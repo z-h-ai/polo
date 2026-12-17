@@ -21,10 +21,14 @@
  */
 
 import { BROWSER_TOOL_ACTION_MENU } from './browser-tool-runtime.ts';
+// POO-400: the dangerous pattern moved to the zero-dependency agreement policy
+// module (shared with the authorization core's second gate); re-exported below.
+import { DEFAULT_DANGEROUS_PATTERN } from './browser-agreement-policy.ts';
 import { withTimeout } from './llm-tool.ts';
-import { getBrowserFastDeciderConfig } from '../config/storage.ts';
-import { getLlmCredentialKey, type LlmConnection } from '../config/llm-connections.ts';
+import { BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS, getBrowserFastDeciderConfig } from '../config/storage.ts';
+import { type LlmConnection } from '../config/llm-connections.ts';
 import { startInvocationCredentialProxy } from '../credentials/invocation-credential-proxy.ts';
+import type { CredentialId } from '../credentials/types.ts';
 import type { ManagedBillingHooks } from '../credentials/managed-billing-observation.ts';
 
 // ============================================================================
@@ -147,13 +151,13 @@ export function isExecutableCommand(command: string, snapshotText: string): bool
  * via the managed config (P2). Matches the CLICK TARGET's element name,
  * or any navigate URL.
  */
-export const DEFAULT_DANGEROUS_PATTERN = new RegExp(
-  [
-    '\\b(save|saved|delete|remove|submit|confirm|pay|payment|checkout|purchase|buy\\s+now|place\\s+order|book\\s+now|sign\\s+out|log\\s+out|send|transfer)\\b',
-    '(保存|删除|移除|提交|确认|支付|付款|结算|购买|下单|预订|退出登录|发送|转账|注销)',
-  ].join('|'),
-  'i',
-);
+/** Dangerous-action detection (P2 policy input, informational in P1).
+ *  Default categories from the v2 retest blacklist; configurable upstream
+ *  via the managed config (P2). Matches the CLICK TARGET's element name,
+ *  or any navigate URL.
+ *  POO-400: the pattern itself lives in browser-agreement-policy.ts (zero
+ *  dependencies, shared with the authorization core); re-exported verbatim. */
+export { DEFAULT_DANGEROUS_PATTERN };
 
 export function isDangerousCommand(command: string, snapshotText: string): boolean {
   const parsed = parseFastCommand(command);
@@ -374,7 +378,7 @@ export interface ManagedBrowserTransport {
  */
 export function createBrowserFastDecider(deps: {
   resolveTransport: () => Promise<ManagedBrowserTransport>;
-  resolveApiKey: (credentialKey: string) => Promise<string | null>;
+  resolveApiKey: (id: CredentialId) => Promise<string | null>;
   getConfig?: () => ReturnType<typeof getBrowserFastDeciderConfig>;
 }): BrowserFastDeciderFn & { dispose(): Promise<void> } {
   const pending = new Set<Promise<FastDeciderResult>>();
@@ -388,8 +392,10 @@ export function createBrowserFastDecider(deps: {
       return { suggestedCommand: null, agreement: 'none', dangerous: false, paths: [] };
     }
     if (disposed) return unavailable();
-    const requestedTimeout = config?.timeoutMs ?? 3000;
-    const timeoutMs = Number.isFinite(requestedTimeout) ? Math.min(30000, Math.max(1000, requestedTimeout)) : 3000;
+    const requestedTimeout = config?.timeoutMs ?? BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = Number.isFinite(requestedTimeout)
+      ? Math.min(30000, Math.max(1000, requestedTimeout))
+      : BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS;
     const controller = new AbortController();
     controllers.add(controller);
     const cancel = () => controller.abort();
@@ -423,7 +429,11 @@ export function createBrowserFastDecider(deps: {
         const missing: FastDeciderPathOutcome[] = BROWSER_FAST_MODELS.filter(p => !allowed.has(p.model))
           .map(p => ({ ...p, command: null, latencyMs: 0, error: 'Model is not in the current Admin catalog' }));
         if (!available.length) return { suggestedCommand: null, agreement: 'none', dangerous: false, paths: missing };
-        const apiKey = await deps.resolveApiKey(getLlmCredentialKey(connection.slug, 'api_key'));
+        // POO-400 DEFECT-01: pass the credential Id object (the CredentialManager
+        // store key) — a config-store key string like `llm::<slug>::api_key` can
+        // never be parsed by the credential layer and made the fast layer
+        // permanently unavailable in managed deployments.
+        const apiKey = await deps.resolveApiKey({ type: 'llm_api_key', connectionSlug: connection.slug });
         assertCurrent();
         if (!apiKey) throw new Error('Managed Polo credential is unavailable');
         let baseUrl: string, capability: string;

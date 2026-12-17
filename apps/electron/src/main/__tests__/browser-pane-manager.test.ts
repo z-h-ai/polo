@@ -6,6 +6,9 @@
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { BrowserNavigationBlockedError } from '../browser-navigation-scheme'
 import { BrowserActionNotDispatched, isPageChangeRefusal } from '@polo-ai/shared/agent/browser-action-authorization'
 import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
@@ -953,6 +956,318 @@ describe('BrowserPaneManager', () => {
     expect((caught as Error).message).toContain(BROWSER_NAVIGATE_BLOCKED_TAG)
     expect((caught as Error).message).toContain('"file:"')
     expect(page.loadURL.mock.calls.length).toBe(callsBefore)
+  })
+
+  // POO-400 U3 (EXT-11): drag joined the authorized native dispatch mapping —
+  // before this card the mapping lacked drag/upload and any authorized call
+  // died with "Browser command binding changed".
+  it('authorized drag dispatches through the native drag method', async () => {
+    manager.createInstance('auth-drag-1')
+    const instance = (manager as any).instances.get('auth-drag-1')
+
+    const coreFacts = {
+      documentId: 'doc:1',
+      url: 'https://example.com/',
+      frameUrl: 'https://example.com/',
+      connected: true,
+      tag: 'div',
+      role: '',
+      name: '',
+      href: '',
+      inputType: '',
+      formText: '',
+      fields: {},
+      hasInlineMutation: false,
+      zoomFactor: 1,
+    }
+    ;(instance as any).cdp = {
+      inspectAction: mock(async () => coreFacts),
+      withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+      // review G1: the drag branch now re-checks like every other mapped
+      // method; the real CDP no-ops when no guard store is active, mirror that.
+      beforeActionInput: mock(async () => {}),
+      drag: mock(async () => {}),
+    }
+    const facts = { ...coreFacts, browserId: 'auth-drag-1' }
+
+    await manager.executeAuthorizedAction(
+      'auth-drag-1',
+      ['drag', '100', '200', '300', '400'],
+      facts,
+      'drag',
+      [100, 200, 300, 400],
+      'b'.repeat(36),
+      Date.now() + 60_000,
+    )
+
+    expect((instance.cdp.drag as any).mock.calls.length).toBe(1)
+    expect((instance.cdp.drag as any).mock.calls[0]).toEqual([100, 200, 300, 400])
+    expect(instance.lastAction).toMatchObject({ tool: 'browser_drag', status: 'succeeded' })
+  })
+
+  // POO-400 U3 (EXT-11): the authorized upload runs uploadFile's exact shared
+  // validation (workspace whitelist + sensitive-file refusal) before touching
+  // the page.
+  it('authorized upload validates paths through the shared whitelist before dispatch', async () => {
+    // validateFilePath compares the file's REAL path against the RAW allowed
+    // dirs (home ∪ tmpdir) — on macOS tmpdir() is /var/... while its real
+    // path is /private/var/..., so an os.tmpdir() fixture would be (correctly,
+    // per the existing shared semantics) denied. Use a homedir fixture, which
+    // is the path class production uploads actually whitelist.
+    const dir = mkdtempSync(join(homedir(), 'poo400-upload-'))
+    try {
+    const file = join(dir, 'report.txt')
+    writeFileSync(file, 'x')
+    const realFile = realpathSync(file)
+
+    manager.createInstance('auth-upload-1')
+    const instance = (manager as any).instances.get('auth-upload-1')
+    const coreFacts = {
+      documentId: 'doc:1',
+      url: 'https://example.com/',
+      frameUrl: 'https://example.com/',
+      connected: true,
+      tag: 'input',
+      role: '',
+      name: '',
+      href: '',
+      inputType: 'file',
+      formText: '',
+      fields: {},
+      hasInlineMutation: false,
+      zoomFactor: 1,
+    }
+    ;(instance as any).cdp = {
+      inspectAction: mock(async () => coreFacts),
+      withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+      // review G1: upload re-checks after path validation; no-op without a
+      // guard store, like the real CDP.
+      beforeActionInput: mock(async () => {}),
+      setFileInputFiles: mock(async () => ({
+        ref: '@e3',
+        box: { x: 0, y: 0, width: 10, height: 10 },
+        clickPoint: { x: 5, y: 5 },
+      })),
+    }
+    const facts = { ...coreFacts, browserId: 'auth-upload-1' }
+
+    await manager.executeAuthorizedAction(
+      'auth-upload-1',
+      ['upload', '@e3', realFile],
+      facts,
+      'upload',
+      ['@e3', [realFile]],
+      'c'.repeat(36),
+      Date.now() + 60_000,
+    )
+
+    expect((instance.cdp.setFileInputFiles as any).mock.calls.length).toBe(1)
+    // validateFilePath resolves symlinks — the page receives the real path.
+    expect((instance.cdp.setFileInputFiles as any).mock.calls[0]).toEqual(['@e3', [realFile]])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  // POO-400 U3 (risk R5): a path outside the allowed directories must be a
+  // not-dispatched verdict. A plain Error here would fall into perform's
+  // "dispatched; outcome unverified" fence and be audited as outcome_unverified
+  // even though nothing reached the page.
+  it('authorized upload outside allowed directories is refused as not dispatched', async () => {
+    manager.createInstance('auth-upload-2')
+    const instance = (manager as any).instances.get('auth-upload-2')
+    const coreFacts = {
+      documentId: 'doc:1',
+      url: 'https://example.com/',
+      frameUrl: 'https://example.com/',
+      connected: true,
+      tag: 'input',
+      role: '',
+      name: '',
+      href: '',
+      inputType: 'file',
+      formText: '',
+      fields: {},
+      hasInlineMutation: false,
+      zoomFactor: 1,
+    }
+    ;(instance as any).cdp = {
+      inspectAction: mock(async () => coreFacts),
+      withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+      setFileInputFiles: mock(async () => ({})),
+    }
+    const facts = { ...coreFacts, browserId: 'auth-upload-2' }
+    const outside = '/opt/poo-400-outside/probe.txt'
+
+    let caught: unknown
+    try {
+      await manager.executeAuthorizedAction(
+        'auth-upload-2',
+        ['upload', '@e3', outside],
+        facts,
+        'upload',
+        ['@e3', [outside]],
+        'd'.repeat(36),
+        Date.now() + 60_000,
+      )
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(BrowserActionNotDispatched)
+    expect((caught as Error).message).toContain('[BROWSER_PRE_DISPATCH]')
+    expect((caught as Error).message).toContain('outside allowed directories')
+    // perform's outcome_unverified fence only triggers on errors whose text
+    // says "dispatched; outcome" — this verdict must never carry it.
+    expect(String(caught)).not.toContain('dispatched; outcome')
+    expect(String(caught)).not.toContain('outcome_unverified')
+    expect((instance.cdp.setFileInputFiles as any).mock.calls.length).toBe(0)
+  })
+
+  // POO-400 review G1: drag and upload used to dispatch page input WITHOUT
+  // calling cdp.beforeActionInput(), so withActionGuard's digest / zoom /
+  // revocation checks never ran for these two verbs (all ten other mapped
+  // methods run them). The stub wires the guard the way the real
+  // AsyncLocalStorage store does: the first beforeActionInput inside the
+  // dispatch runs the rejecting check once, and NO input method may be
+  // reached afterwards.
+  const guardRejectionFacts = {
+    documentId: 'doc:1',
+    url: 'https://example.com/',
+    frameUrl: 'https://example.com/',
+    connected: true,
+    tag: 'input',
+    role: '',
+    name: '',
+    href: '',
+    inputType: 'file',
+    formText: '',
+    fields: {},
+    hasInlineMutation: false,
+    zoomFactor: 1,
+  }
+  function stubRejectingGuard(instance: any, order: string[]) {
+    let guardChecked = false
+    const cdp: any = {
+      inspectAction: mock(async () => guardRejectionFacts),
+      withActionGuard: mock(async (_check: unknown, dispatch: () => Promise<unknown>) => {
+        order.push('guard')
+        // Mirrors BrowserCdp.beforeActionInput: run check+assertCurrent once.
+        cdp.beforeActionInput = mock(async () => {
+          if (guardChecked) return
+          guardChecked = true
+          order.push('recheck')
+          throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+        })
+        return dispatch()
+      }),
+    }
+    ;(instance as any).cdp = cdp
+    return cdp
+  }
+
+  it('authorized drag re-runs the guard before input and dispatches nothing when it rejects', async () => {
+    manager.createInstance('auth-drag-2')
+    const instance = (manager as any).instances.get('auth-drag-2')
+    const order: string[] = []
+    const cdp = stubRejectingGuard(instance, order)
+    cdp.drag = mock(async () => {})
+    const facts = { ...guardRejectionFacts, browserId: 'auth-drag-2' }
+
+    let caught: unknown
+    try {
+      await manager.executeAuthorizedAction(
+        'auth-drag-2',
+        ['drag', '1', '2', '3', '4'],
+        facts,
+        'drag',
+        [1, 2, 3, 4],
+        'e'.repeat(36),
+        Date.now() + 60_000,
+      )
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(BrowserActionNotDispatched)
+    expect((caught as Error).message).toContain('[BROWSER_PRE_DISPATCH]')
+    // The re-check rejected BEFORE any page input: no drag, no side effect.
+    expect(order).toEqual(['guard', 'recheck'])
+    expect((cdp.drag as any).mock.calls.length).toBe(0)
+  })
+
+  it('authorized upload re-runs the guard after path validation and dispatches nothing when it rejects', async () => {
+    // resolveUploadPaths runs BEFORE the re-check, so the fixture needs a
+    // whitelisted (homedir) file to reach the guard rejection (see the
+    // macOS /var vs /private/var note on the upload validation test above).
+    const dir = mkdtempSync(join(homedir(), 'poo400-upload-'))
+    try {
+      const file = join(dir, 'report.txt')
+      writeFileSync(file, 'x')
+      const realFile = realpathSync(file)
+
+      manager.createInstance('auth-upload-3')
+      const instance = (manager as any).instances.get('auth-upload-3')
+      const order: string[] = []
+      const cdp = stubRejectingGuard(instance, order)
+      cdp.setFileInputFiles = mock(async () => ({}))
+      const facts = { ...guardRejectionFacts, browserId: 'auth-upload-3' }
+
+      let caught: unknown
+      try {
+        await manager.executeAuthorizedAction(
+          'auth-upload-3',
+          ['upload', '@e3', realFile],
+          facts,
+          'upload',
+          ['@e3', [realFile]],
+          'f'.repeat(36),
+          Date.now() + 60_000,
+        )
+      } catch (error) {
+        caught = error
+      }
+
+      expect(caught).toBeInstanceOf(BrowserActionNotDispatched)
+      expect((caught as Error).message).toContain('[BROWSER_PRE_DISPATCH]')
+      expect(order).toEqual(['guard', 'recheck'])
+      expect((cdp.setFileInputFiles as any).mock.calls.length).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  // POO-400 U3 (risk R4): the remote capability channel forwards authorized
+  // dispatches without inspecting the method — without this gate an authorized
+  // upload would bypass the channel's uploadFile refusal.
+  it('remote capability channel refuses an authorized upload before dispatch', async () => {
+    const instanceId = manager.createForSession('remote:ws-cap:s-cap', { show: false, allowReuseManual: false, workspaceId: 'ws-cap' })
+
+    let caught: unknown
+    try {
+      await (manager as any).dispatchCapability({
+        v: 1,
+        method: 'executeAuthorizedAction',
+        workspaceId: 'ws-cap',
+        sessionId: 's-cap',
+        args: [
+          instanceId,
+          ['upload', '@e3', '/tmp/whatever.txt'],
+          { browserId: instanceId, connected: true, url: 'https://example.com/', zoomFactor: 1, tag: 'input', role: '', name: '', href: '', inputType: 'file', formText: '', fields: {}, hasInlineMutation: false, documentId: '', frameUrl: '' },
+          'upload',
+          ['@e3', ['/tmp/whatever.txt']],
+          'e'.repeat(36),
+          Date.now() + 60_000,
+        ],
+      })
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(BrowserActionNotDispatched)
+    expect((caught as Error).message).toContain('[BROWSER_PRE_DISPATCH]')
+    expect((caught as Error).message).toContain('remote agent')
+    expect((caught as Error).message).toContain('nothing was executed')
   })
 
   it('focus brings the instance window to front', async () => {

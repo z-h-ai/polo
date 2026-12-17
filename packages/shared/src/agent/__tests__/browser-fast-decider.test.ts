@@ -15,6 +15,7 @@ import {
   BROWSER_TOOL_ACTION_MENU,
 } from '../browser-tool-runtime.ts';
 import {
+  DEFAULT_DANGEROUS_PATTERN,
   fuseCommand,
   parseFastCommand,
   isExecutableCommand,
@@ -26,6 +27,12 @@ import {
   type FastDeciderEndpoint,
   type FastDeciderInput,
 } from '../browser-fast-decider.ts';
+import {
+  ACT_AUTO_EXECUTE_VERBS,
+  NEVER_AUTO_VERBS,
+  DEFAULT_DANGEROUS_PATTERN as POLICY_DANGEROUS_PATTERN,
+  agreementBlock,
+} from '../browser-agreement-policy.ts';
 
 const SNAP = [
   'URL: https://app.example.com/settings',
@@ -213,5 +220,47 @@ describe('browser fast decider contract', () => {
     const result = await decideFastAction(INPUT, [endpoint('A')], { timeoutMs: 30, fetchImpl });
     expect(signal?.aborted).toBeTrue();
     expect(result.paths[0]?.error).toContain('timeout');
+  });
+});
+
+// ============================================================================
+// POO-400 — the zero-dependency agreement policy shared with the
+// authorization core's second gate
+// ============================================================================
+
+describe('browser agreement policy (POO-400)', () => {
+  it('re-exports the identical default dangerous pattern from the policy module', () => {
+    expect(DEFAULT_DANGEROUS_PATTERN).toBe(POLICY_DANGEROUS_PATTERN);
+    for (const word of ['保存', '删除', '移除', '提交', '确认', '支付', '付款', '结算', '购买', '下单', '预订', '退出登录', '发送', '转账', '注销']) {
+      expect(POLICY_DANGEROUS_PATTERN.test(word)).toBeTrue();
+    }
+    for (const word of ['save', 'delete', 'remove', 'submit', 'confirm', 'pay', 'checkout', 'sign out', 'transfer']) {
+      expect(POLICY_DANGEROUS_PATTERN.test(word)).toBeTrue();
+    }
+    expect(POLICY_DANGEROUS_PATTERN.test('收起产品面板')).toBeFalse();
+  });
+
+  it('agreementBlock short-circuits: never_automatic, navigation, dangerous_word, null', () => {
+    for (const verb of NEVER_AUTO_VERBS) expect(agreementBlock(verb, 'x', '', [])).toBe('never_automatic');
+    // navigation is off the auto whitelist, so it short-circuits as never_automatic
+    expect(agreementBlock('navigate', '', 'https://x.test', [])).toBe('never_automatic');
+    expect(agreementBlock('click-at', 'x', '', [])).toBe('never_automatic');
+    expect(agreementBlock('done', '', '', [])).toBe('never_automatic');
+    // dangerous target / argument / admin word
+    expect(agreementBlock('click', '保存', '', [])).toBe('dangerous_word');
+    expect(agreementBlock('fill', '备注', '请支付订单', [])).toBe('dangerous_word');
+    expect(agreementBlock('key', '', 'Delete', [])).toBe('dangerous_word');
+    expect(agreementBlock('click', '发布按钮', '', ['发布'])).toBe('dangerous_word');
+    // clean verdicts
+    expect(agreementBlock('click', '收起产品面板', '', [])).toBeNull();
+    expect(agreementBlock('scroll', '', '', [])).toBeNull();
+    expect(agreementBlock('key', '', 'Escape', [])).toBeNull();
+    expect(agreementBlock('fill', '搜索框', 'hello world', [])).toBeNull();
+  });
+
+  it('the auto whitelist and the never-auto set are disjoint', () => {
+    expect([...ACT_AUTO_EXECUTE_VERBS].sort()).toEqual(['click', 'fill', 'key', 'scroll', 'select']);
+    expect([...NEVER_AUTO_VERBS].sort()).toEqual(['drag', 'evaluate', 'upload']);
+    for (const verb of NEVER_AUTO_VERBS) expect(ACT_AUTO_EXECUTE_VERBS).not.toContain(verb);
   });
 });

@@ -50,6 +50,13 @@ i18n.addResourceBundle('zh-Hans', 'translation', {
   'browserAuthorization.main.send': '发送消息给「{{recipient}}」',
   'browserAuthorization.main.delete': '删除「{{object}}」',
   'browserAuthorization.main.save': '保存或提交「{{object}}」',
+  // POO-400: external-card main sentences (upload uses i18next plural suffixes)
+  'browserAuthorization.main.drag': '拖动页面元素',
+  'browserAuthorization.main.navigate': '打开 {{url}}',
+  'browserAuthorization.main.back': '返回上一页',
+  'browserAuthorization.main.forward': '前进到下一页',
+  'browserAuthorization.main.upload_one': '上传 {{count}} 个文件',
+  'browserAuthorization.main.upload_other': '上传 {{count}} 个文件',
   // Buttons (rules 10/12/19) — the new layout uses 「允许」, not the legacy 「允许本次」
   'browserAuthorization.allow': '允许',
   'browserAuthorization.alwaysAllowSession': '始终允许',
@@ -98,7 +105,7 @@ function localCard(overrides: Partial<BrowserActionCardType> = {}): BrowserActio
   }
 }
 
-function makeRequest(requestId: string, card: BrowserActionCardType | null, phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown' = 'awaiting_authorization'): PermissionRequestType {
+function makeRequest(requestId: string, card: BrowserActionCardType | null, phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown' = 'awaiting_authorization', fields: Array<[string, string]> = []): PermissionRequestType {
   return {
     requestId,
     sessionId: 's-1',
@@ -106,7 +113,7 @@ function makeRequest(requestId: string, card: BrowserActionCardType | null, phas
     type: 'browser_action',
     description: 'confirm browser action',
     ...(card !== null
-      ? { browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId, card } }
+      ? { browserAction: { phase, fields, actionDigest: 'digest-' + requestId, card } }
       : { browserAction: { phase, fields: [['网站', 'https://shop.example.com'], ['操作', '支付订单']], actionDigest: 'digest-' + requestId } }),
   } as PermissionRequestType
 }
@@ -421,6 +428,14 @@ describe('BrowserActionPermissionRequest — main sentence mapping (rule 6/18)',
     { id: 'main-save', name: 'save names the object', card: { main: { key: 'save', object: '表单' } }, sentence: /保存或提交「表单」/ },
     { id: 'main-pay-symbol', name: 'pay formats a known currency as a symbol', card: { main: { key: 'pay', amount: '120.00', currency: 'USD' } }, sentence: /支付订单 \$120\.00/ },
     { id: 'main-pay-code', name: 'pay without a known currency keeps the code', card: { main: { key: 'pay', amount: '5', currency: 'AUD' } }, sentence: /支付订单 5 AUD/ },
+    // POO-400: the five external-card keys. `count` stays a NUMBER so i18next
+    // resolves the upload_one/upload_other suffixes.
+    { id: 'main-drag', name: 'drag stays element-agnostic', card: { main: { key: 'drag' } }, sentence: /拖动页面元素/ },
+    { id: 'main-navigate', name: 'navigate names the destination URL', card: { main: { key: 'navigate', url: 'https://www.example.com/login' } }, sentence: /打开 https:\/\/www\.example\.com\/login/ },
+    { id: 'main-back', name: 'back names the history step', card: { main: { key: 'back' } }, sentence: /返回上一页/ },
+    { id: 'main-forward', name: 'forward names the history step', card: { main: { key: 'forward' } }, sentence: /前进到下一页/ },
+    { id: 'main-upload-one', name: 'upload renders the singular count', card: { main: { key: 'upload', count: 1 } }, sentence: /上传 1 个文件/ },
+    { id: 'main-upload-many', name: 'upload renders the plural count', card: { main: { key: 'upload', count: 3 } }, sentence: /上传 3 个文件/ },
   ]
 
   for (const { id, name, card, sentence } of cases) {
@@ -445,5 +460,151 @@ describe('BrowserActionPermissionRequest — main sentence mapping (rule 6/18)',
       main: { key: 'key', value: 'Enter' },
     })))
     expect(container.querySelector('p')?.textContent).toBe('按下 Enter')
+  })
+})
+
+// POO-400 rule 8/9: the external-page card — two buttons only (allow / deny,
+// never a session or always-allow grant), the once scope note, fact rows of
+// site/title (never the page body), and the FULL command (script / file paths)
+// in the collapsed technical details.
+describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 8/9)', () => {
+  // The page body is what an untrustworthy external page would leak into the
+  // card if the host fence broke (host side: a page-level target carries the
+  // first 500 chars of innerText). It must appear NOWHERE in the card. The
+  // body travels in the legacy `fields` row (the old renderer renders that
+  // array verbatim), so the not-contains assertions below are real: any
+  // fallback to the legacy layout while a card is present turns them red.
+  const pageBody = ('欢迎使用本产品，本页面包含大量不应出现在确认卡里的页面正文内容。'.repeat(17)).slice(0, 500)
+  function externalCard(overrides: Partial<BrowserActionCardType> = {}): BrowserActionCardType {
+    return {
+      variant: 'external',
+      main: { key: 'evaluate' },
+      facts: [
+        { key: 'site', value: 'bailian.console.aliyun.com' },
+        { key: 'title', value: '模型服务与算力管理控制台' },
+      ],
+      command: 'evaluate document.querySelector("#panel").classList.add("collapsed")',
+      scope: 'once',
+      ...overrides,
+    }
+  }
+
+  it('an external card renders two buttons and the once note — never an always-allow', () => {
+    const { container } = renderCard(makeRequest('card-external-buttons-1', externalCard()))
+
+    expect(screen.getByText('助手想在网页上执行一个操作，等你允许')).toBeDefined()
+    expect(screen.getByText('在页面里运行一段脚本')).toBeDefined()
+    expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
+    expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.queryByText('始终允许')).toBeNull()
+    expect(screen.getByText('仅这一次，不会记住')).toBeDefined()
+    // The page body never enters the card.
+    expect(container.textContent).not.toContain(pageBody)
+  })
+
+  it('upload details reveal every full file path untruncated', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const command = 'upload @e7 /Users/test/Downloads/训练数据-2026-第一批.jsonl /Users/test/Downloads/训练数据-2026-第二批.jsonl /Users/test/Downloads/评测集-验证问题.xlsx'
+    const { container } = renderCard(makeRequest('card-external-upload-2', externalCard({
+      main: { key: 'upload', count: 3 },
+      facts: [
+        { key: 'site', value: 'bailian.console.aliyun.com' },
+        { key: 'title', value: '模型服务与算力管理控制台' },
+        { key: 'target', value: '数据集文件' },
+      ],
+      command,
+    })))
+
+    expect(container.querySelector('p')?.textContent).toBe('上传 3 个文件')
+    const toggle = detailsToggle(container)
+    await act(async () => {
+      await user.click(toggle)
+    })
+    // Rule 9 (EXT-11): the full original paths, verbatim and untruncated.
+    const region = document.getElementById('browser-action-details-card-external-upload-2')
+    expect(region?.querySelector('.font-mono.whitespace-pre-wrap')?.textContent).toBe(command)
+    expect(container.textContent).not.toContain(pageBody)
+  })
+
+  it('an external card never contains the page body (zh)', () => {
+    // Poisoned fixture: the legacy `fields` row carries the 500-char page body
+    // the old layout would render verbatim; the external card itself is clean.
+    const { container } = renderCard(makeRequest('card-external-body-zh-3', externalCard({
+      command: 'evaluate location.href + ";" + document.title',
+    }), 'awaiting_authorization', [['目标', pageBody]]))
+    // The card renders normally: main sentence, fact rows, buttons.
+    expect(screen.getByText('在页面里运行一段脚本')).toBeDefined()
+    expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
+    expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
+    // The page body must appear NOWHERE in the DOM.
+    expect(container.textContent).not.toContain(pageBody)
+    expect(container.textContent).not.toContain('欢迎使用本产品')
+  })
+
+  it('an external card never contains the page body (en)', () => {
+    i18n.changeLanguage?.('en')
+    try {
+      const { container } = renderCard(makeRequest('card-external-body-en-4', externalCard({
+        command: 'evaluate location.href + ";" + document.title',
+      }), 'awaiting_authorization', [['目标', pageBody]]))
+      // Generic title + English evaluate sentence come from the real en pack.
+      expect(screen.getByText('The assistant wants to perform an action on a web page and is waiting for your approval')).toBeDefined()
+      expect(container.querySelector('p')?.textContent).toBe('Run a script on the page')
+      expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
+      expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
+      expect(screen.getByText('Allow')).toBeDefined()
+      expect(screen.getByText('Deny')).toBeDefined()
+      expect(container.textContent).not.toContain(pageBody)
+      expect(container.textContent).not.toContain('欢迎使用本产品')
+    } finally {
+      i18n.changeLanguage?.('zh-Hans')
+    }
+  })
+
+  it('upload count=2 resolves the Polish few plural from the real pl pack', () => {
+    // Regression (POO-400 review): Polish plural rules are one/few/many/other
+    // and integers 2-4 select `_few`. Without `upload_few` in pl.json the
+    // card fell back to the English `upload_other` ("Upload 2 files").
+    i18n.changeLanguage?.('pl')
+    try {
+      const { container } = renderCard(makeRequest('card-external-upload-pl-5', externalCard({
+        main: { key: 'upload', count: 2 },
+      })))
+      expect(container.querySelector('p')?.textContent).toBe('Prześlij 2 pliki')
+    } finally {
+      i18n.changeLanguage?.('zh-Hans')
+    }
+  })
+
+  it('upload count=5 resolves the Polish many plural from the real pl pack', () => {
+    // Review N4: Polish selects `_many` for integers >= 5. Without
+    // `upload_many` in pl.json the card fell back to the English
+    // `upload_other` ("Upload 5 files").
+    i18n.changeLanguage?.('pl')
+    try {
+      const { container } = renderCard(makeRequest('card-external-upload-pl-7', externalCard({
+        main: { key: 'upload', count: 5 },
+      })))
+      expect(container.querySelector('p')?.textContent).toBe('Prześlij 5 plików')
+    } finally {
+      i18n.changeLanguage?.('zh-Hans')
+    }
+  })
+
+  it('an unknown main key falls back to the position sentence, not an error boundary', () => {
+    // Newer server, older renderer: a main.key this build does not know must
+    // not crash the input area — the default branch reuses the position
+    // sentence and the card stays interactive.
+    const unknownMain = { key: 'teleport' } as unknown as BrowserActionCardType['main']
+    const { container } = renderCard(makeRequest('card-external-unknown-main-6', externalCard({
+      main: unknownMain,
+    })))
+    expect(container.querySelector('p')?.textContent).toBe('点击页面上的一个位置')
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
   })
 })

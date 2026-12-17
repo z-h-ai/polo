@@ -328,6 +328,19 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
                 throw "Installed NSIS container is missing run helper $required"
             }
         }
+        # POO-399: the photon image-library wasm must ship next to the pi agent
+        # bundle — without it image reads skip decode/resize: images within
+        # the inline byte budget are still sent as-is, and only images over
+        # that budget report "component unavailable" (existence and non-empty
+        # only). The legacy predecessor container is validated by
+        # Test-LegacyInstalledContainer, which must not require this artifact.
+        $photonWasmPath = Join-Path $appRoot "resources\pi-agent-server\photon_rs_bg.wasm"
+        if (-not (Test-Path -LiteralPath $photonWasmPath -PathType Leaf)) {
+            throw "Installed NSIS container is missing the Pi agent image-library artifact: $photonWasmPath"
+        }
+        if (-not ((Get-Item -LiteralPath $photonWasmPath).Length -gt 0)) {
+            throw "Installed NSIS container has an empty Pi agent image-library artifact: $photonWasmPath"
+        }
     }
     $removedSidecar = Join-Path $appRoot "resources\session-mcp-server"
     if (Test-Path -LiteralPath $removedSidecar) {

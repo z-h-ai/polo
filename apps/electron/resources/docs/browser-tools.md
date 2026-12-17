@@ -40,7 +40,8 @@ Recommended flow:
 3. `snapshot` — inspect accessible elements and get refs (`@e1`, `@e2`, ...)
 4. `find <query>` — quickly narrow to matching refs by keyword
 5. `click` / `fill` / `select` — interact using refs
-6. `screenshot --annotated` (or `screenshot-region`) — visual verification when needed
+
+Only when your current model can view images: `screenshot --annotated` (or `screenshot-region`) for visual verification; otherwise rely on `snapshot` and `find`.
 
 ---
 
@@ -54,6 +55,7 @@ browser_tool({ command: "navigate https://example.com" })
 browser_tool({ command: "snapshot" })
 browser_tool({ command: "find login button" })
 browser_tool({ command: "suggest 点击「登录」" })
+browser_tool({ command: "act 收起产品面板" })
 browser_tool({ command: "click @e12" })
 browser_tool({ command: "click-at 350 200" })
 browser_tool({ command: "drag 100 200 300 400" })
@@ -68,7 +70,7 @@ browser_tool({ command: "paste Name\tAge\nAlice\t30" })
 browser_tool({ command: "scroll down 800" })
 browser_tool({ command: "back" })
 browser_tool({ command: "forward" })
-browser_tool({ command: "evaluate document.title" })
+browser_tool({ command: "evaluate location.href" })
 browser_tool({ command: "console 50 warn" })
 browser_tool({ command: "screenshot" })
 browser_tool({ command: "screenshot --annotated" })
@@ -126,6 +128,11 @@ Returns an accessibility tree with refs and element metadata.
 ### `find <query>`
 Performs keyword search over the snapshot accessibility nodes (`role`, `name`, `value`, `description`) and returns matching refs.
 
+### `act <sub-step>`
+Run ONE planned sub-step through the two-model fast layer and Host authorization. It auto-executes only when BOTH fast models agree on the same command, the target exists in the snapshot, the target and arguments contain no dangerous word, and Admin enabled automatic execution; otherwise it asks the user with a confirmation card or returns guidance (no agreement, no local match, or the switch is off) — replan and dispatch the command directly instead.
+
+On EXTERNAL pages (top-level origin is not 127.0.0.1 / localhost / [::1]) these show a confirmation card instead of failing: `evaluate`, `drag`, `upload`, every key press, button clicks whose text is not on the no-confirm whitelist, input into elements with input listeners, navigation/history whose destination or text hits a dangerous word, and business actions whose object cannot be parsed.
+
 ### `suggest <sub-step>`
 Ask the fast decider layer to locate a planned sub-step on the current page. Input the sub-step you already planned (e.g. `suggest 点击「登录」`); two fast models run in parallel against the current snapshot and the tool returns:
 
@@ -133,7 +140,7 @@ Ask the fast decider layer to locate a planned sub-step on the current page. Inp
 - A `⚠ Dangerous-looking target` warning when the target looks like save/delete/submit/pay/…
 - Per-path raw answers and latencies
 
-Read-only by design: **nothing is executed**. Verify the suggested ref (e.g. with `find` or the element name in the last `snapshot`) and run the command yourself. When paths disagree or the decider is unconfigured, decide the next command manually. Snapshots larger than 120 elements are rejected — narrow first (`find <query>`).
+Read-only by design: **nothing is executed**. Verify the suggested ref (e.g. with `find` or the element name in the last `snapshot`) and run the command yourself. When paths disagree or the decider is unconfigured, decide the next command manually. Snapshots larger than 120 elements are prefiltered locally: only the snapshot lines matching the sub-step's keywords (at most 120) go to the fast decider; when nothing matches, the tool returns guidance without calling the decider — rephrase with the element's visible text or narrow with `find <query>`.
 
 ### `click <ref> [waitFor] [timeoutMs]`
 Click an element ref from `snapshot`. Optional wait modes: `none`, `navigation`, `network-idle`.
@@ -191,7 +198,7 @@ Read or write the page clipboard programmatically.
 Convenience command: writes text to clipboard then triggers Ctrl+V (or Cmd+V on Mac). Equivalent to `set-clipboard <text>` followed by `key v meta`/`key v control`. Escape handling is identical to `set-clipboard`, which makes TSV-style bulk data entry reliable.
 
 ### `screenshot` / `screenshot --annotated` / `screenshot --png` / `screenshot-region ...`
-Capture full-window or targeted screenshots. `--annotated` overlays `@eN` labels on interactive elements for easier ref debugging. Screenshots are **JPEG by default**; pass `--png` for lossless output (`--png` works on both `screenshot` and `screenshot-region`).
+Capture full-window or targeted screenshots. `--annotated` overlays `@eN` labels on interactive elements for easier ref debugging. Screenshots only help when your current model can view images; otherwise rely on `snapshot` and `find`. Screenshots are **JPEG by default**; pass `--png` for lossless output (`--png` works on both `screenshot` and `screenshot-region`).
 
 ### `screenshot --save <path.png>`
 Saves the screenshot as PNG into the **session working directory** and returns three lines: the saved size, `Saved to: <relative path>` (relative paths resolve against the working directory; a missing extension defaults to `.png`), and the viewport. The viewport line reports the CSS size and the DPR derived from the PNG: `Viewport: <w>x<h> @ DPR <dpr>`. Two variants tell you the numbers are less certain: `Viewport: <w>x<h> @ DPR <dpr> (CSS size mismatch)` when the page's CSS size and the PNG pixels do not agree (the values come from the PNG), and `Viewport: <w>x<h> px (CSS size unavailable)` when only the PNG size is known (no DPR). `Viewport: unknown` means neither was available. Constraints:

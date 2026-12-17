@@ -3274,7 +3274,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
       permit.started=true
     }
-    const allowed:Record<string,string>={navigate:'navigate',back:'goBack',forward:'goForward',click:'click', 'click-at':'clickAt', fill:'fill',type:'type',select:'select',key:'sendKey',paste:'sendKey'}
+    // POO-400 rule 6/EXT-11: drag and upload are card-gated on external pages
+    // and can now reach this dispatcher through an authorized lease. evaluate
+    // deliberately stays unmapped (pre-dispatch re-check is POO-292's scope).
+    const allowed:Record<string,string>={navigate:'navigate',back:'goBack',forward:'goForward',click:'click', 'click-at':'clickAt', fill:'fill',type:'type',select:'select',key:'sendKey',paste:'sendKey',drag:'drag',upload:'upload'}
     if(facts.browserId!==id||allowed[parts[0]??'']!==method)throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser command binding changed; nothing was executed')
     const check=async(point?:{x:number;y:number})=>{
       let current:BrowserActionFacts
@@ -3297,6 +3300,27 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         case 'navigate':await instance.cdp.beforeActionInput();return this.navigate(id,args[0] as string)
         case 'goBack':await instance.cdp.beforeActionInput();return this.goBack(id)
         case 'goForward':await instance.cdp.beforeActionInput();return this.goForward(id)
+        // POO-400 review G1: drag and upload must re-run the fact-digest /
+        // zoom / revocation checks BEFORE any page input, exactly like the
+        // other ten mapped methods. CDP.drag sends mouse events directly and
+        // setFileInputFiles never consults the guard, so without this call
+        // withActionGuard's checks never ran for these two verbs.
+        case 'drag':await instance.cdp.beforeActionInput();return this.drag(id,args[0] as number,args[1] as number,args[2] as number,args[3] as number)
+        case 'upload':{
+          // POO-400 EXT-11: the authorized upload reuses uploadFile's exact
+          // validation (workspace whitelist + sensitive-file refusal). A
+          // validation failure used to surface as a plain Error, which
+          // perform's catch reports as "dispatched; outcome unverified" —
+          // here NOTHING reached the page, so the verdict must be
+          // not-dispatched (risk R5).
+          const ref=args[0] as string
+          const filePaths=args[1] as string[]
+          let safePaths:string[]
+          try{safePaths=await this.resolveUploadPaths(filePaths)}
+          catch(error){throw new BrowserActionNotDispatched(`[BROWSER_PRE_DISPATCH] ${error instanceof Error?error.message:String(error)}; nothing was executed`)}
+          await instance.cdp.beforeActionInput()
+          return instance.cdp.setFileInputFiles(ref,safePaths)
+        }
         default:throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Unsupported authorized command; nothing was executed')
       }
     },assertCurrent).then(value=>{if(permit.revoked)throw Error('Browser input was dispatched before cancellation; verify its original outcome');return value})
@@ -4162,9 +4186,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   // validateUploadFilePath removed — uses shared validateFilePath from @polo-ai/server-core/handlers
 
-  async uploadFile(id: string, ref: string, filePaths: string[]): Promise<ElementGeometry> {
-    const instance = this.requireAliveInstance(id)
-
+  /**
+   * POO-400: the upload path validation extracted from {@link uploadFile} so
+   * the authorized `upload` dispatch (executeAuthorizedAction) runs the SAME
+   * workspace whitelist and sensitive-file refusal. Code moved verbatim —
+   * semantics unchanged.
+   */
+  private async resolveUploadPaths(filePaths: string[]): Promise<string[]> {
     const safePaths: string[] = []
     for (const p of filePaths) {
       const workspaceId = this.resolveLaunchWorkspaceId()
@@ -4172,6 +4200,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       if (!existsSync(safePath)) throw new Error(`File not found: ${p}`)
       safePaths.push(safePath)
     }
+    return safePaths
+  }
+
+  async uploadFile(id: string, ref: string, filePaths: string[]): Promise<ElementGeometry> {
+    const instance = this.requireAliveInstance(id)
+
+    const safePaths = await this.resolveUploadPaths(filePaths)
 
     return instance.cdp.setFileInputFiles(ref, safePaths)
   }
@@ -6073,6 +6108,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       case 'executeAuthorizedAction': {
         const [instanceId,parts,facts,method,values,handle,expiresAt]=args as [string,string[],BrowserActionFacts,string,unknown[],string,number]
         this.requireOwnedInstance(instanceId,ownerKey)
+        // POO-400 risk R4: this channel serves REMOTE agents and forwards the
+        // authorized dispatch without inspecting the method — the new native
+        // `upload` mapping would otherwise bypass the uploadFile refusal
+        // below. Local topology never enters here.
+        if(method==='upload')throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] File upload from a remote agent is not supported; nothing was executed')
         return this.executeAuthorizedAction(instanceId,parts,facts,method,values,handle,expiresAt)
       }
       case 'inspectBrowserAction': {

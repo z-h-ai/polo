@@ -635,7 +635,13 @@ export type BrowserActionMain =
   | { key: 'pay'; amount: string; currency: string }
   | { key: 'send'; recipient: string }
   | { key: 'delete'; object: string }
-  | { key: 'save'; object: string };
+  | { key: 'save'; object: string }
+  // POO-400: main sentences of the EXTERNAL confirmation card (rule 9).
+  | { key: 'drag' }
+  | { key: 'upload'; count: number }
+  | { key: 'navigate'; url: string }
+  | { key: 'back' }
+  | { key: 'forward' };
 
 /**
  * POO-378: structured browser action confirmation card (one-sentence main +
@@ -643,7 +649,7 @@ export type BrowserActionMain =
  * which stays byte-identical for old renderers.
  */
 export interface BrowserActionCard {
-  variant: 'local' | 'business';
+  variant: 'local' | 'business' | 'external';
   main: BrowserActionMain;
   /** Fact rows; when `label` is omitted the renderer shows only `value`. */
   facts: Array<{ key: string; label?: string; value: string }>;

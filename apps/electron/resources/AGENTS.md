@@ -39,7 +39,7 @@ These files are used by electron-builder or the app directly, not synced to user
 | `source.png` | Default source icon |
 | `generate-icons.sh` | Icon generation script |
 | `bridge-mcp-server/` | Bundled MCP server for Codex/Copilot API source bridge |
-| `pi-agent-server/` | Pi backend model subprocess bundle (staged at build time) |
+| `pi-agent-server/` | Pi backend model subprocess bundle (staged at build time). Carries `photon_rs_bg.wasm` next to `index.js` — the agent's image library loads it from its own directory, so packaged assistant image reads work (POO-399). Never synced to user home; both staging paths (build main + runtime helpers) must keep copying it, and the final-artifact validators fail the build if it is missing. |
 | `builtin-skills/` | Read-only app-shipped Skills (`*/SKILL.md`) served in place via `getBundledSkillsRoot()` — never synced to user home and never copied out; users cannot edit or remove them, and a same-slug user Skill always overrides one (POO-110). Dev note: edits here are picked up after restart or a skills-cache clear (5-minute TTL; the watcher only listens on user directories). |
 
 ## Removed Resources

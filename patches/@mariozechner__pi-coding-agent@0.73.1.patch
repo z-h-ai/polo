@@ -1,0 +1,82 @@
+diff --git a/dist/core/tools/read.js b/dist/core/tools/read.js
+index 951e34531767818cfcc237875ad9c43cc924099f..4b166f0c498aeb4c109876cd9c23dd6f9092e6c7 100644
+--- a/dist/core/tools/read.js
++++ b/dist/core/tools/read.js
+@@ -6,7 +6,7 @@ import { Type } from "typebox";
+ import { getReadmePath } from "../../config.js";
+ import { keyHint, keyText } from "../../modes/interactive/components/keybinding-hints.js";
+ import { getLanguageFromPath, highlightCode } from "../../modes/interactive/theme/theme.js";
+-import { formatDimensionNote, resizeImage } from "../../utils/image-resize.js";
++import { formatDimensionNote, isImageProcessorAvailable, resizeImage } from "../../utils/image-resize.js";
+ import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.js";
+ import { resolveReadPath } from "./path-utils.js";
+ import { getTextOutput, invalidArgText, replaceTabs, shortenPath, str } from "./render-utils.js";
+@@ -170,7 +170,12 @@ export function createReadToolDefinition(cwd, options) {
+                                 // Resize image if needed before sending it back to the model.
+                                 const resized = await resizeImage({ type: "image", data: base64, mimeType });
+                                 if (!resized) {
+-                                    let textNote = `Read image file [${mimeType}]\n[Image omitted: could not be resized below the inline image size limit.]`;
++                                    // POO-399: distinguish "image library unavailable" (a packaging
++                                    // defect) from a genuinely unresizable image, and report each honestly.
++                                    const processorAvailable = await isImageProcessorAvailable();
++                                    let textNote = processorAvailable
++                                        ? `Read image file [${mimeType}]\n[Image omitted: could not be resized below the inline image size limit.]`
++                                        : `Read image file [${mimeType}]\n[Image omitted: the image processing component is unavailable in this installation, so the image could not be resized to fit the inline image size limit.]`;
+                                     if (nonVisionImageNote)
+                                         textNote += `\n${nonVisionImageNote}`;
+                                     content = [{ type: "text", text: textNote }];
+diff --git a/dist/utils/image-resize.js b/dist/utils/image-resize.js
+index 5acb52eb8b416e31082190b361c185962f556af9..b5d3c9857d1097f1695b8bfc7a416f625bc76b5e 100644
+--- a/dist/utils/image-resize.js
++++ b/dist/utils/image-resize.js
+@@ -35,6 +35,22 @@ export async function resizeImage(img, options) {
+     const inputBase64Size = Buffer.byteLength(img.data, "utf-8");
+     const photon = await loadPhoton();
+     if (!photon) {
++        // POO-399: the image library is unavailable (its wasm is missing in
++        // this installation). Pixel dimensions cannot be measured, so fall
++        // back to the byte budget only: payloads below the inline limit are
++        // shipped AS-IS instead of being silently omitted; anything larger
++        // still returns null and the read tool reports the honest reason.
++        if (inputBase64Size < opts.maxBytes) {
++            return {
++                data: img.data,
++                mimeType: img.mimeType ?? "image/png",
++                originalWidth: 0,
++                originalHeight: 0,
++                width: 0,
++                height: 0,
++                wasResized: false,
++            };
++        }
+         return null;
+     }
+     let image;
+@@ -134,4 +150,10 @@ export function formatDimensionNote(result) {
+     const scale = result.originalWidth / result.width;
+     return `[Image: original ${result.originalWidth}x${result.originalHeight}, displayed at ${result.width}x${result.height}. Multiply coordinates by ${scale.toFixed(2)} to map to original image.]`;
+ }
++/**
++ * POO-399: availability probe for the image library. The read tool uses it
++ * to distinguish "library unavailable" (honest error, byte-budget fallback)
++ * from "image genuinely too large / corrupt" (original upstream message).
++ */
++export async function isImageProcessorAvailable() { return (await loadPhoton()) !== null; }
+ //# sourceMappingURL=image-resize.js.map
+\ No newline at end of file
+diff --git a/dist/utils/photon.js b/dist/utils/photon.js
+index 3078895bedba898ce26c439b6123425834ca2586..ed3b14ba8678dcae4d34009c8ca70869c9325065 100644
+--- a/dist/utils/photon.js
++++ b/dist/utils/photon.js
+@@ -33,6 +33,11 @@ function pathOrNull(file) {
+ function getFallbackWasmPaths() {
+     const execDir = path.dirname(process.execPath);
+     return [
++        // POO-399: in the packaged agent bundle the library's `__dirname` is
++        // frozen to the build machine, so look for the wasm next to THIS
++        // module first — import.meta.url resolves to the bundle file, and the
++        // packaging stages photon_rs_bg.wasm into that exact directory.
++        path.join(path.dirname(fileURLToPath(import.meta.url)), WASM_FILENAME),
+         path.join(execDir, WASM_FILENAME),
+         path.join(execDir, "photon", WASM_FILENAME),
+         path.join(process.cwd(), WASM_FILENAME),

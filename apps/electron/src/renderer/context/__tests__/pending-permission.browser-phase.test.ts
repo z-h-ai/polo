@@ -51,6 +51,29 @@ const cardedBrowserCard = (requestId: string, phase: Phase): PermissionRequest =
   browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId, card: businessCard },
 })
 
+// POO-400 rule 8: the external-page card variant. Queue logic reads phases and
+// the mere presence of a card — the external variant must behave identically
+// (a settled re-emit leaves the queue to the info reminder, never the input area).
+const externalCard: Card = {
+  variant: 'external',
+  main: { key: 'evaluate' },
+  facts: [
+    { key: 'site', value: 'bailian.console.aliyun.com' },
+    { key: 'title', value: '模型服务与算力管理控制台' },
+  ],
+  command: 'evaluate location.href + ";" + document.title',
+  scope: 'once',
+}
+
+const externalBrowserCard = (requestId: string, phase: Phase): PermissionRequest => ({
+  requestId,
+  sessionId: 's',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId, card: externalCard },
+})
+
 const toolCard = (requestId: string): PermissionRequest => ({
   requestId,
   sessionId: 's',
@@ -180,6 +203,23 @@ describe('POO-378 card-bearing browser requests leave the queue to the info remi
     expect(upsertPendingPermission([], oldServerSettled)).toEqual([oldServerSettled])
     const queue = [cardedBrowserCard('carded-1', 'awaiting_authorization')]
     expect(upsertPendingPermission(queue, oldServerSettled)).toEqual([cardedBrowserCard('carded-1', 'awaiting_authorization'), oldServerSettled])
+  })
+
+  test('a settled EXTERNAL card leaves the queue to the info reminder like any carded browser request', () => {
+    // POO-400: an external settled re-emit (timeout/abort/page-changed) is
+    // retired from the queue — its reminder travels as the info message; a
+    // live external card still enqueues normally.
+    const live = externalBrowserCard('external-live-2', 'awaiting_authorization')
+    expect(upsertPendingPermission([externalBrowserCard('external-settled-1', 'dispatched_outcome_unknown'), live], externalBrowserCard('external-settled-1', 'invalidated_before_dispatch')))
+      .toEqual([live])
+    expect(upsertPendingPermission([live], externalBrowserCard('external-settled-1', 'invalidated_before_dispatch')))
+      .toEqual([live])
+    // ...and completion drops every external card, keeping card-less requests.
+    const externalAwaiting = externalBrowserCard('external-awaiting', 'awaiting_authorization')
+    const externalSettled = externalBrowserCard('external-settled', 'dispatched_outcome_unknown')
+    const plainSettled = browserCard('plain-settled', 'invalidated_before_dispatch')
+    expect(retainPermissionsAfterComplete([externalAwaiting, externalSettled, plainSettled]))
+      .toEqual([plainSettled])
   })
 
   test('complete drops every browser card that carries a card and keeps other requests', () => {
