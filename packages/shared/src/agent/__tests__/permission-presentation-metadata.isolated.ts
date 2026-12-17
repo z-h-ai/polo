@@ -723,6 +723,12 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         isHeadless: true,
       });
       try {
+        // POO-363: PiAgent does not self-initialize its mode state and the
+        // pre-init fallback is the shared default 'allow-all'. POO-412: the
+        // folder card only fires in ask mode for attended sessions, so this
+        // card test must explicitly run the session in 'ask'.
+        initializeModeState(`${TEST_SESSION_ID}-pi-folder`, 'ask');
+
         // SessionManager sets this for desktop / non-hidden / non-mini sessions.
         (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
 
@@ -782,6 +788,85 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(String((deniedSent.at(-1) as { reason?: string }).reason)).toContain('User denied access to ~/Documents');
       } finally {
         agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi-folder`);
+      }
+    });
+
+    it('POO-412: Pi in allow-all mode with the capability bit lets a personal-folder read through with zero cards (rule 13)', async () => {
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'ws-poo412', name: 'Poo412', rootPath: '/tmp/poo412-pi' } as never,
+        session: {
+          id: `${TEST_SESSION_ID}-pi-allowall`,
+          workspaceRootPath: '/tmp/poo412-pi',
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        } as never,
+        isHeadless: true,
+      });
+      try {
+        initializeModeState(`${TEST_SESSION_ID}-pi-allowall`, 'allow-all');
+        // SessionManager sets this for desktop / non-hidden / non-mini sessions.
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+        };
+        const sent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+
+        await (agent as unknown as {
+          handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        }).handlePreToolUseRequest({
+          requestId: 'pi-perm-poo412-1',
+          toolName: 'Read',
+          input: { file_path: '~/Downloads/report.pdf' },
+        });
+
+        expect(requests).toHaveLength(0);
+        // The pipeline continued past the guard and returned the ~-expanded input.
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo412-1', action: 'modify' });
+      } finally {
+        agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi-allowall`);
+      }
+    });
+
+    it('POO-412: Claude in allow-all mode with the capability bit lets a personal-folder read through with zero cards (rule 13)', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo412-claude-allowall-'));
+      const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+      const agent = new ClaudeAgent({
+        ...createMockBackendConfig({
+          workspace: createMockWorkspace({ rootPath: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-allowall`, workspaceRootPath: root, workingDirectory: root, permissionMode: 'allow-all' }),
+          canonicalSkills: authority,
+        }),
+        sessionCallbackOwnerToken: 'poo412-claude-allowall-owner',
+      });
+      try {
+        // SessionManager sets this for desktop / non-hidden / non-mini sessions.
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+        };
+
+        duringQuery = async (options) => {
+          const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+          expect(hook).toBeDefined();
+
+          const result = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo412-a1', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo412-a1', {})) as { continue: boolean };
+          expect(result.continue).toBe(true);
+        };
+
+        await drain(agent.chat('allow-all folder probe'));
+        expect(requests).toHaveLength(0);
+      } finally {
+        duringQuery = undefined;
+        agent.destroy();
+        await rm(root, { recursive: true, force: true });
       }
     });
   });

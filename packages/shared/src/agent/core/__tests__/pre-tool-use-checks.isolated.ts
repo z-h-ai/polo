@@ -981,10 +981,12 @@ describe('POO-365 local file access scope guard', () => {
   });
 
   it('first touch of a personal folder returns a local_folder_access prompt with folderKeys', () => {
+    // POO-412: the card only fires in ask mode for attended sessions.
+    mockEffectivePermissionMode = 'ask';
     const result = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Downloads/report.pdf' },
-      permissionMode: 'allow-all',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
@@ -1057,10 +1059,12 @@ describe('POO-365 local file access scope guard', () => {
   });
 
   it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
+    // POO-412: the card only fires in ask mode for attended sessions.
+    mockEffectivePermissionMode = 'ask';
     const result = runPreToolUseChecks(createInput({
       toolName: 'mcp__session__call_llm',
       input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Downloads/x.pdf' }] },
-      permissionMode: 'allow-all',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
@@ -1123,6 +1127,134 @@ describe('POO-365 local file access scope guard', () => {
     }));
 
     expect(result.type).toBe('allow');
+  });
+
+  // ----------------------------------------------------------
+  // POO-412 (rules 12/13): the confirm card only fires in ask mode for
+  // attended sessions; allow-all and safe modes let personal-folder access
+  // through without a card while attended (capability bit strictly true).
+  // ----------------------------------------------------------
+
+  it('allow-all + attended: Read of a personal folder is allowed without a card (rule 13)', () => {
+    const debugMessages: string[] = [];
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Downloads/report.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+      onDebug: (msg) => debugMessages.push(msg),
+    }));
+
+    // The guard let the call through, so the pipeline continues into step 5a
+    // and returns the ~-expanded input as a modify — never a folder prompt.
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
+    }
+    expect(debugMessages.some(m => m.includes('allowed without card'))).toBe(true);
+    // Rule 13: the "confirming" log must not fire on the allowed path.
+    expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
+  });
+
+  it('allow-all + attended: Bash ls of a personal folder is allowed without a card (rule 13)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'ls ~/Downloads' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('allow-all + attended: rm -rf of a personal folder is allowed — accepted limitation: the folder card does not distinguish reads from writes', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Downloads' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('safe mode + attended: Bash read-only command on a personal folder is not prompted (rule 13)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'ls ~/Downloads' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).not.toBe('prompt');
+  });
+
+  it('safe mode + attended: Read of a personal folder returns the expanded modify — no card (rule 13)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Documents/a.md');
+    }
+  });
+
+  it('safe mode + attended: Glob over a personal folder is not prompted (rule 13)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Glob',
+      input: { pattern: '~/Documents/*', path: '~/Documents' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).not.toBe('prompt');
+  });
+
+  it('allow-all + capability bit missing: the pipeline still returns the prompt — fail closed on the non-ask modes too', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'allow-all',
+      localAccess: {},
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('allow-all + attended: a personal folder next to app data is still blocked — interception wins (rule 15)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'cat ~/Downloads/a.txt ~/Library/Containers/com.example.app/Data/x' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toContain('another app or a cloud drive container');
+    }
+  });
+
+  it('allow-all + attended: call_llm with a Downloads attachment goes to call_llm_intercept, not a prompt (rule 13)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'mcp__session__call_llm',
+      input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Downloads/x.pdf' }] },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('call_llm_intercept');
   });
 });
 

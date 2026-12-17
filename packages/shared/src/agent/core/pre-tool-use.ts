@@ -691,10 +691,13 @@ export interface LocalAccessGuardInput {
   /** Sink that registers newly designated paths into the session store. */
   addDesignatedPaths?: (paths: string[]) => void;
   /**
-   * Capability bit (rule 11): may this session show the in-app confirm card?
-   * The PIPELINE still returns the `local_folder_access` prompt either way —
-   * classification stays in one place; the AGENT turns a false bit into the
-   * unattended deny before any card is created.
+   * Capability bit (rules 11/12/13): may this session show the in-app confirm
+   * card, i.e. is a user present? POO-412: when strictly true and the
+   * effective mode is NOT ask, it also lets a `local_folder_access`
+   * classification through the pipeline without a card (rule 13). When false
+   * or missing, the PIPELINE still returns the `local_folder_access` prompt
+   * in every mode — classification stays in one place; the AGENT turns a
+   * false bit into the unattended deny before any card is created.
    */
   allowAskingUser?: boolean;
 }
@@ -763,6 +766,12 @@ function withPermissionModeContext(reason: string, sessionId: string, effectiveM
  * or a `local_folder_access` prompt (first touch of a personal folder not
  * yet remembered for the session).
  *
+ * POO-412 (rules 12/13): the caller decides whether the returned prompt is
+ * actually surfaced. Only ask mode with the asking capability bit shows the
+ * card; in the other modes an attended session proceeds without one, and an
+ * unattended session keeps getting the prompt (which the agent then denies
+ * with the rule-11 guidance).
+ *
  * Design point 6: this runs BEFORE the pipeline's own step-5a `~` expansion,
  * so a confirm result must carry the expansion itself — `modifiedInput` on
  * the prompt is the expanded input and is applied by the agent on approval.
@@ -809,6 +818,8 @@ function evaluateLocalAccessScope(
     }
 
     // confirm — first touch of a personal folder not remembered this session.
+    // POO-412: whether this becomes a surfaced card is decided by the caller
+    // (step 1.5), which logs "confirming" only on the paths that return it.
     const folders = result.folders ?? [];
     if (folders.length === 0) return null;
     const folderKeys = [...folders];
@@ -817,7 +828,6 @@ function evaluateLocalAccessScope(
     // the prompt path here so an approved call executes with expanded paths.
     const pathExpansion = expandToolPaths(toolName, input, onDebug);
     const modifiedInput = pathExpansion.modified ? pathExpansion.input : undefined;
-    onDebug?.(`Local access guard: confirming ${toolName} — folders: ${folderKeys.join(', ')}`);
     return {
       type: 'prompt',
       promptType: 'local_folder_access',
@@ -897,13 +907,32 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // session tools (`call_llm`, `spawn_session`) whose early returns at step 4
   // would otherwise bypass classification entirely.
   //
-  // Rule 09 (one card per call): this step returns the guard's prompt
-  // immediately, so the ask-mode "confirm before change" card at step 6 is
-  // never reached for the same call — the guard prompt IS the call's card.
+  // POO-412 (rules 12/13): every mode reaches the guard, but the confirm
+  // prompt is only RETURNED in ask mode for an attended session (capability
+  // bit strictly true). In allow-all and safe modes an attended session
+  // proceeds past the guard with a debug log and no card; unattended
+  // sessions (bit false or missing) in every mode still get the prompt,
+  // which the agent turns into the rule-11 unattended deny. Block results
+  // (blanket scans, other apps' data, other projects) always return.
+  //
+  // Rule 09 (one card per call): when this step returns the guard's prompt,
+  // the ask-mode "confirm before change" card at step 6 is never reached for
+  // the same call — the guard prompt IS the call's card.
   // ============================================================
   if (ctx.localAccess) {
     const accessResult = evaluateLocalAccessScope(ctx.localAccess, toolName, input, ctx, onDebug);
-    if (accessResult) return accessResult;
+    if (
+      accessResult &&
+      accessResult.type === 'prompt' &&
+      accessResult.promptType === 'local_folder_access' &&
+      effectivePermissionMode !== 'ask' &&
+      ctx.localAccess.allowAskingUser === true
+    ) {
+      onDebug?.(`Local access guard: personal folder access allowed without card (${effectivePermissionMode} mode, attended) — ${(accessResult.folderKeys ?? []).join(', ')}`);
+    } else if (accessResult) {
+      onDebug?.(`Local access guard: confirming ${toolName} — folders: ${(accessResult.folderKeys ?? []).join(', ')}`);
+      return accessResult;
+    }
   }
 
   // ============================================================
