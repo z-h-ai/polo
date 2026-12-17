@@ -2476,7 +2476,7 @@ describe('registerAdminHandlers', () => {
     // issued together (the token refresh still gates them all) and the
     // response only lands after all three complete — so the config sync is
     // issued strictly after every one of them finished. Staggered delays make
-    // a serial implementation fail the completion assertions below.
+    // a serial implementation fail the issue-offset assertions below.
     const completions: string[] = []
     // POO-415 review: completion order alone cannot distinguish "issued in
     // parallel" from "issued serially, completed in the same order" — record
