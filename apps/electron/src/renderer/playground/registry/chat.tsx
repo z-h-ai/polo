@@ -164,7 +164,7 @@ const sampleBrowserExternalClickPermissionRequest: PermissionRequest = {
         { key: 'site', value: 'bailian.console.aliyun.com' },
         { key: 'title', value: '模型服务与算力管理控制台' },
       ],
-      command: 'click 「收起产品面板与概览说明（不影响已保存的配置）」',
+      command: 'click @e18',
       scope: 'once',
     },
   },

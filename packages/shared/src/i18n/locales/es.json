@@ -336,6 +336,7 @@
   "browserAuthorization.main.selectUnnamed": "Elegir «{{value}}» de una lista de la página",
   "browserAuthorization.main.send": "Enviar un mensaje a «{{recipient}}»",
   "browserAuthorization.main.type": "Teclear «{{value}}» en la posición de entrada actual",
+  "browserAuthorization.main.upload_few": "Subir {{count}} archivos",
   "browserAuthorization.main.upload_one": "Subir {{count}} archivo",
   "browserAuthorization.main.upload_other": "Subir {{count}} archivos",
   "browserAuthorization.newTitle.business": "El asistente va a completar una acción sensible; necesita tu confirmación",

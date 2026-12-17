@@ -336,6 +336,7 @@
   "browserAuthorization.main.selectUnnamed": "Wybierz „{{value}}” z listy na stronie",
   "browserAuthorization.main.send": "Wyślij wiadomość do „{{recipient}}”",
   "browserAuthorization.main.type": "Wpisz „{{value}}” w bieżącym miejscu wprowadzania",
+  "browserAuthorization.main.upload_few": "Prześlij {{count}} pliki",
   "browserAuthorization.main.upload_one": "Prześlij {{count}} plik",
   "browserAuthorization.main.upload_other": "Prześlij {{count}} plików",
   "browserAuthorization.newTitle.business": "Asystent ma zakończyć wrażliwą operację; wymagane jest Twoje potwierdzenie",

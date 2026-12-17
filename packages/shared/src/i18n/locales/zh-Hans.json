@@ -336,6 +336,7 @@
   "browserAuthorization.main.selectUnnamed": "在页面上的一个列表里选择「{{value}}」",
   "browserAuthorization.main.send": "发送消息给「{{recipient}}」",
   "browserAuthorization.main.type": "在当前输入位置输入「{{value}}」",
+  "browserAuthorization.main.upload_few": "上传 {{count}} 个文件",
   "browserAuthorization.main.upload_one": "上传 {{count}} 个文件",
   "browserAuthorization.main.upload_other": "上传 {{count}} 个文件",
   "browserAuthorization.newTitle.business": "助手要完成一个敏感操作，等你确认",

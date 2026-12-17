@@ -105,7 +105,7 @@ function localCard(overrides: Partial<BrowserActionCardType> = {}): BrowserActio
   }
 }
 
-function makeRequest(requestId: string, card: BrowserActionCardType | null, phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown' = 'awaiting_authorization'): PermissionRequestType {
+function makeRequest(requestId: string, card: BrowserActionCardType | null, phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown' = 'awaiting_authorization', fields: Array<[string, string]> = []): PermissionRequestType {
   return {
     requestId,
     sessionId: 's-1',
@@ -113,7 +113,7 @@ function makeRequest(requestId: string, card: BrowserActionCardType | null, phas
     type: 'browser_action',
     description: 'confirm browser action',
     ...(card !== null
-      ? { browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId, card } }
+      ? { browserAction: { phase, fields, actionDigest: 'digest-' + requestId, card } }
       : { browserAction: { phase, fields: [['网站', 'https://shop.example.com'], ['操作', '支付订单']], actionDigest: 'digest-' + requestId } }),
   } as PermissionRequestType
 }
@@ -469,8 +469,12 @@ describe('BrowserActionPermissionRequest — main sentence mapping (rule 6/18)',
 // in the collapsed technical details.
 describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 8/9)', () => {
   // The page body is what an untrustworthy external page would leak into the
-  // card if the host fence broke. It must appear NOWHERE in the card.
-  const pageBody = '页面正文：欢迎使用本产品，本文档包含大量不应出现在确认卡里的内容……'
+  // card if the host fence broke (host side: a page-level target carries the
+  // first 500 chars of innerText). It must appear NOWHERE in the card. The
+  // body travels in the legacy `fields` row (the old renderer renders that
+  // array verbatim), so the not-contains assertions below are real: any
+  // fallback to the legacy layout while a card is present turns them red.
+  const pageBody = ('欢迎使用本产品，本页面包含大量不应出现在确认卡里的页面正文内容。'.repeat(17)).slice(0, 500)
   function externalCard(overrides: Partial<BrowserActionCardType> = {}): BrowserActionCardType {
     return {
       variant: 'external',
@@ -525,10 +529,18 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
   })
 
   it('an external card never contains the page body (zh)', () => {
+    // Poisoned fixture: the legacy `fields` row carries the 500-char page body
+    // the old layout would render verbatim; the external card itself is clean.
     const { container } = renderCard(makeRequest('card-external-body-zh-3', externalCard({
       command: 'evaluate location.href + ";" + document.title',
-    })))
-    expect(container.textContent).toContain('在页面里运行一段脚本')
+    }), 'awaiting_authorization', [['目标', pageBody]]))
+    // The card renders normally: main sentence, fact rows, buttons.
+    expect(screen.getByText('在页面里运行一段脚本')).toBeDefined()
+    expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
+    expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
+    // The page body must appear NOWHERE in the DOM.
     expect(container.textContent).not.toContain(pageBody)
     expect(container.textContent).not.toContain('欢迎使用本产品')
   })
@@ -538,14 +550,46 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
     try {
       const { container } = renderCard(makeRequest('card-external-body-en-4', externalCard({
         command: 'evaluate location.href + ";" + document.title',
-      })))
+      }), 'awaiting_authorization', [['目标', pageBody]]))
       // Generic title + English evaluate sentence come from the real en pack.
       expect(screen.getByText('The assistant wants to perform an action on a web page and is waiting for your approval')).toBeDefined()
       expect(container.querySelector('p')?.textContent).toBe('Run a script on the page')
+      expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
+      expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
+      expect(screen.getByText('Allow')).toBeDefined()
+      expect(screen.getByText('Deny')).toBeDefined()
       expect(container.textContent).not.toContain(pageBody)
       expect(container.textContent).not.toContain('欢迎使用本产品')
     } finally {
       i18n.changeLanguage?.('zh-Hans')
     }
+  })
+
+  it('upload count=2 resolves the Polish few plural from the real pl pack', () => {
+    // Regression (POO-400 review): Polish plural rules are one/few/many/other
+    // and integers 2-4 select `_few`. Without `upload_few` in pl.json the
+    // card fell back to the English `upload_other` ("Upload 2 files").
+    i18n.changeLanguage?.('pl')
+    try {
+      const { container } = renderCard(makeRequest('card-external-upload-pl-5', externalCard({
+        main: { key: 'upload', count: 2 },
+      })))
+      expect(container.querySelector('p')?.textContent).toBe('Prześlij 2 pliki')
+    } finally {
+      i18n.changeLanguage?.('zh-Hans')
+    }
+  })
+
+  it('an unknown main key falls back to the position sentence, not an error boundary', () => {
+    // Newer server, older renderer: a main.key this build does not know must
+    // not crash the input area — the default branch reuses the position
+    // sentence and the card stays interactive.
+    const unknownMain = { key: 'teleport' } as unknown as BrowserActionCardType['main']
+    const { container } = renderCard(makeRequest('card-external-unknown-main-6', externalCard({
+      main: unknownMain,
+    })))
+    expect(container.querySelector('p')?.textContent).toBe('点击页面上的一个位置')
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
   })
 })
