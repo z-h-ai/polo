@@ -337,6 +337,7 @@
   "browserAuthorization.main.send": "Nachricht an „{{recipient}}“ senden",
   "browserAuthorization.main.type": "„{{value}}“ an der aktuellen Eingabeposition tippen",
   "browserAuthorization.main.upload_few": "{{count}} Dateien hochladen",
+  "browserAuthorization.main.upload_many": "{{count}} Dateien hochladen",
   "browserAuthorization.main.upload_one": "{{count}} Datei hochladen",
   "browserAuthorization.main.upload_other": "{{count}} Dateien hochladen",
   "browserAuthorization.newTitle.business": "Der Assistent ist dabei, eine heikle Aktion abzuschließen; deine Bestätigung ist erforderlich",

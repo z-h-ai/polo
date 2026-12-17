@@ -337,6 +337,7 @@
   "browserAuthorization.main.send": "Üzenet küldése ide: „{{recipient}}”",
   "browserAuthorization.main.type": "„{{value}}” begépelése az aktuális beviteli helyre",
   "browserAuthorization.main.upload_few": "{{count}} fájl feltöltése",
+  "browserAuthorization.main.upload_many": "{{count}} fájl feltöltése",
   "browserAuthorization.main.upload_one": "{{count}} fájl feltöltése",
   "browserAuthorization.main.upload_other": "{{count}} fájl feltöltése",
   "browserAuthorization.newTitle.business": "Az asszisztens egy érzékeny műveletet fejez be; a te megerősítésed szükséges",

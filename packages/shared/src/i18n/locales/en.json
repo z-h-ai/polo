@@ -337,6 +337,7 @@
   "browserAuthorization.main.send": "Send a message to “{{recipient}}”",
   "browserAuthorization.main.type": "Type “{{value}}” at the current input position",
   "browserAuthorization.main.upload_few": "Upload {{count}} files",
+  "browserAuthorization.main.upload_many": "Upload {{count}} files",
   "browserAuthorization.main.upload_one": "Upload {{count}} file",
   "browserAuthorization.main.upload_other": "Upload {{count}} files",
   "browserAuthorization.newTitle.business": "The assistant is about to complete a sensitive action; your confirmation is required",

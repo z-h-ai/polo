@@ -337,6 +337,7 @@
   "browserAuthorization.main.send": "「{{recipient}}」にメッセージを送信",
   "browserAuthorization.main.type": "現在の入力位置に「{{value}}」を入力",
   "browserAuthorization.main.upload_few": "ファイルを {{count}} 件アップロード",
+  "browserAuthorization.main.upload_many": "ファイルを {{count}} 件アップロード",
   "browserAuthorization.main.upload_one": "ファイルを {{count}} 件アップロード",
   "browserAuthorization.main.upload_other": "ファイルを {{count}} 件アップロード",
   "browserAuthorization.newTitle.business": "アシスタントが機微な操作を完了しようとしています。確認が必要です",

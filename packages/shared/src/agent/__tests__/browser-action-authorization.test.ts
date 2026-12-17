@@ -1000,9 +1000,13 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
-  // a dangerous fill VALUE with a clean target (rule 4: arguments match too)
-  f=fixture();enableAutoAccept(f);makeExternal(f);f.facts.name='备注'
-  run=f.auth.perform(['fill','@e1','请支付订单'],f.dispatch,{automatic:true,agreement:'auto'})
+  // a dangerous fill VALUE with a clean target (rule 4: arguments match too).
+  // Review N2: the value is ONLY in the DEFAULT word list (结算 — not a
+  // pay/send/delete/save classifier word, not in the configured list), and
+  // the fixture's own 'Pay order' form text is cleared, so the card comes
+  // solely from the default-list × fill-argument wiring (review P1-A views).
+  f=fixture();enableAutoAccept(f);makeExternal(f);f.facts.name='备注';f.facts.formText='';f.facts.fields={}
+  run=f.auth.perform(['fill','@e1','结算'],f.dispatch,{automatic:true,agreement:'auto'})
   req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)
@@ -1076,10 +1080,14 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   const req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
- for(const name of ['Logout','Buy'])test('the default dangerous word list keeps an agreed click on the card path: '+name,async()=>{
+ for(const name of ['结算','预订'])test('the default dangerous word list keeps an agreed click on the card path: '+name,async()=>{
   // Review F2e: pure-function tests pin DEFAULT_DANGEROUS_PATTERN in
   // isolation; these pin the end-to-end perform outcome — a default-list
   // target under a full agreement request still shows a card, zero dispatch.
+  // Review N3: the targets are ONLY in the default list (not pay/send/
+  // delete/save classifier words, not in the configured list), so deleting
+  // the default-list match itself would turn these red — the kind gate
+  // alone cannot produce this card.
   const f=fixture();makeExternal(f);f.facts.name=name;enableAutoAccept(f)
   const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
   const req=await pending(f);expect(f.effects).toBe(0)

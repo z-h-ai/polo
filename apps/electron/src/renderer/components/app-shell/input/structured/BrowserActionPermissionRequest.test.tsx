@@ -580,6 +580,21 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
     }
   })
 
+  it('upload count=5 resolves the Polish many plural from the real pl pack', () => {
+    // Review N4: Polish selects `_many` for integers >= 5. Without
+    // `upload_many` in pl.json the card fell back to the English
+    // `upload_other` ("Upload 5 files").
+    i18n.changeLanguage?.('pl')
+    try {
+      const { container } = renderCard(makeRequest('card-external-upload-pl-7', externalCard({
+        main: { key: 'upload', count: 5 },
+      })))
+      expect(container.querySelector('p')?.textContent).toBe('Prześlij 5 plików')
+    } finally {
+      i18n.changeLanguage?.('zh-Hans')
+    }
+  })
+
   it('an unknown main key falls back to the position sentence, not an error boundary', () => {
     // Newer server, older renderer: a main.key this build does not know must
     // not crash the input area — the default branch reuses the position
