@@ -426,21 +426,22 @@ export function ProjectConversationEmptyState({
         // stored message is the expanded body; a non-matching `/名称` goes
         // out verbatim.
         const expandedMessage = expandPromptInvocation(message, promptTemplates)
-        // Hand the conversation to the real ChatPage, then deliver the
-        // first message through the trusted send path (the deep-link flow's
-        // short delay lets the panel mount and register the session).
+        // Hand the conversation to the real ChatPage, then deliver the first
+        // message through the trusted send path. POO-415: no fixed delay —
+        // the session was registered and marked loaded BEFORE this navigation
+        // (App.addSession → atoms/sessions), and ChatPage's
+        // ensureMessagesLoaded returns immediately for a new session, so the
+        // send can fire as soon as navigate() switched the route.
         navigate(routes.view.allSessions(session.id))
-        window.setTimeout(() => {
-          onSendMessage(
-            session.id,
-            expandedMessage,
-            attachments,
-            skillSlugs,
-            undefined,
-            elementReferences,
-            projectAssetRefs,
-          )
-        }, 100)
+        onSendMessage(
+          session.id,
+          expandedMessage,
+          attachments,
+          skillSlugs,
+          undefined,
+          elementReferences,
+          projectAssetRefs,
+        )
         // U11: the accepted first send consumes this scope's blocked-send
         // notice marker (the guidance did its job) along with the served
         // draft — the project conversation starts clean.

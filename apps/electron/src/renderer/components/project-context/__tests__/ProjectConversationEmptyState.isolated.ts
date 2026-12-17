@@ -533,8 +533,9 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(calls.createCalls).toBe(1))
     expect(navigatedTo).toEqual(['session:session-1'])
-    // The deep-link handoff delay lets the panel mount before the send.
-    await waitFor(() => expect(calls.sendCalls).toBe(1), { timeout: 2000 })
+    // POO-415: the session is registered and loaded before navigation, so the
+    // first send fires immediately after navigate() — no fixed handoff delay.
+    await waitFor(() => expect(calls.sendCalls).toBe(1))
   })
 
   it('a failed create sends NOTHING and the next send retries the create (never fabricates a session)', async () => {
