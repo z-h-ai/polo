@@ -1179,9 +1179,10 @@ export default function App() {
         })
     })
     // POO-415 review: the body reads only refs (loadSessionsFromServerRef
-    // carries the current wrapper) — no reactive value is used, and re-
-    // registering on every wrapper identity change would churn the listener.
-  }, [])
+    // carries the current wrapper) — no reactive value beyond the failure
+    // copy's locale is used, and re-registering on every wrapper identity
+    // change would churn the listener.
+  }, [t])
 
   const refreshSessionListMetadataFromServer = useCallback(async (options: SessionListRefreshOptions = {}): Promise<Map<string, SessionMeta> | null> => {
     const {
