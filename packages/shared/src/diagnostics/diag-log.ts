@@ -136,8 +136,10 @@ const EVENT_FIELDS = {
   // POO-413 (PERF-M1): the bootstrap entry (dist/entry.cjs) records the V8
   // compile-cache outcome BEFORE the main bundle loads — the API's status
   // code and the cache directory, nothing else (a fixed code when the data
-  // directory itself is unavailable).
-  compile_cache_status: ['status', 'dir'],
+  // directory itself is unavailable). `reason` is the failure's bare errno
+  // code (ENOTDIR, EACCES, …) produced by the entry's pure extractor — the
+  // raw message never crosses the handoff.
+  compile_cache_status: ['status', 'dir', 'reason'],
 } as const;
 
 /**

@@ -69,9 +69,10 @@ function userDataRelativeDir(dir: string): string | undefined {
  * bundle boundary as an in-process handoff (see compile-cache.ts), because
  * the diagnostic-log writer is only usable from here (after
  * `initDiagEvents`) and cannot fit the entry's size budget. Consumes the
- * handoff and writes the whitelisted `compile_cache_status` record — status
- * code and the data-directory-relative cache directory (L10), never any
- * other content.
+ * handoff and writes the whitelisted `compile_cache_status` record — the
+ * status code, the data-directory-relative cache directory (L10) and, on a
+ * failure, the errno reason code only (never the raw message, N4) — never
+ * any other content.
  */
 export function recordStartupCompileCacheStatus(): void {
   const handoff = consumeCompileCacheHandoff()
@@ -80,6 +81,9 @@ export function recordStartupCompileCacheStatus(): void {
     event: 'compile_cache_status',
     status: handoff.status,
     dir: handoff.dir === undefined ? undefined : userDataRelativeDir(handoff.dir),
+    // The handoff's reason is already a bare errno code; the key is omitted
+    // entirely when there is none, like `dir` above.
+    ...(handoff.reason === undefined ? {} : { reason: handoff.reason }),
   })
 }
 

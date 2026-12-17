@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   COMPILE_CACHE_DIR_NAME,
+  compileCacheFailureReason,
   consumeCompileCacheHandoff,
   getMainBundlePath,
   resolveCompileCacheDir,
@@ -67,6 +68,31 @@ describe('getMainBundlePath (the entry require target)', () => {
   it('is always main.cjs in the SAME directory as the entry', () => {
     expect(getMainBundlePath('/app/dist')).toBe(join('/app/dist', 'main.cjs'))
     expect(getMainBundlePath('/app/dist/')).toBe(join('/app/dist/', 'main.cjs'))
+  })
+})
+
+describe('compileCacheFailureReason (the errno code only — never free text, N4)', () => {
+  it('extracts the errno code from a Node-style failure message', () => {
+    expect(compileCacheFailureReason("ENOTDIR: not a directory, scandir '/data/Polo AI/cache'")).toBe('ENOTDIR')
+    expect(compileCacheFailureReason('Failed to enable compile cache: EACCES: permission denied')).toBe('EACCES')
+  })
+
+  it('prefers an Error\'s code over its message', () => {
+    const error = new Error('ENOTDIR would also be in the message') as Error & { code?: string }
+    error.code = 'EEXIST'
+    expect(compileCacheFailureReason(error)).toBe('EEXIST')
+  })
+
+  it('falls back to the message when the Error has no code', () => {
+    expect(compileCacheFailureReason(new Error('boom: ENOENT happened'))).toBe('ENOENT')
+  })
+
+  it('returns undefined for a code-less Error, non-strings and path-only text', () => {
+    expect(compileCacheFailureReason(new Error('boom'))).toBeUndefined()
+    expect(compileCacheFailureReason(undefined)).toBeUndefined()
+    expect(compileCacheFailureReason(null)).toBeUndefined()
+    expect(compileCacheFailureReason(42)).toBeUndefined()
+    expect(compileCacheFailureReason('/Users/name/Library/Application Support/Polo AI/node-compile-cache')).toBeUndefined()
   })
 })
 

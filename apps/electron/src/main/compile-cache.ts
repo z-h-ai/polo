@@ -77,6 +77,37 @@ export interface CompileCacheStatusHandoff {
   status: string
   /** The directory the cache actually resolves to, when known. */
   dir?: string
+  /**
+   * The failure's errno code ONLY (e.g. ENOTDIR, EACCES), when the status is
+   * `failed` — produced by {@link compileCacheFailureReason} below. Never the
+   * API's raw message: free text can carry absolute paths (review N4).
+   */
+  reason?: string
+}
+
+/**
+ * The errno code inside a compile-cache failure — and nothing else.
+ * Accepts a message string or an Error(-like) value (its `code` first, then
+ * its `message`), splits the text on non-alphanumeric characters and returns
+ * the first token shaped like an errno code (`/^E[A-Z0-9]{2,}$/`). Returns
+ * `undefined` when there is no such token, so a handoff either carries a
+ * code or no `reason` at all — never any other text (N4).
+ */
+export function compileCacheFailureReason(source: unknown): string | undefined {
+  const candidate = source as { code?: unknown; message?: unknown } | string | undefined
+  const text =
+    typeof candidate === 'string'
+      ? candidate
+      : typeof candidate?.code === 'string'
+        ? candidate.code
+        : typeof candidate?.message === 'string'
+          ? candidate.message
+          : undefined
+  if (typeof text !== 'string') return undefined
+  for (const token of text.split(/[^A-Za-z0-9]+/)) {
+    if (/^E[A-Z0-9]{2,}$/.test(token)) return token
+  }
+  return undefined
 }
 
 const COMPILE_CACHE_HANDOFF = Symbol.for('polo.compile-cache.handoff')

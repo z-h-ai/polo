@@ -23,7 +23,7 @@
  */
 import { app } from 'electron'
 import { constants as moduleConstants, enableCompileCache } from 'node:module'
-import { getMainBundlePath, resolveCompileCacheDir, setCompileCacheHandoff, type CompileCacheStatusHandoff } from './compile-cache'
+import { compileCacheFailureReason, getMainBundlePath, resolveCompileCacheDir, setCompileCacheHandoff, type CompileCacheStatusHandoff } from './compile-cache'
 
 /** The handoff carries the API's status code as a stable label. */
 function compileCacheStatusLabel(status: number | undefined): string {
@@ -36,9 +36,11 @@ function compileCacheStatusLabel(status: number | undefined): string {
 
 /**
  * Enable the compile cache under the user data directory; the outcome is
- * the API's status code and the directory it actually resolves to —
- * nothing else (PERFM-01/02: the diag tail must be able to tell
- * "enabled at <userData>/node-compile-cache" from "unavailable: <reason>").
+ * the API's status code and the directory it actually resolves to — plus,
+ * on a failure, ONLY the errno reason code (`compileCacheFailureReason`:
+ * never the raw message, which can carry absolute paths). PERFM-01/02: the
+ * diag tail must be able to tell "enabled at <userData>/node-compile-cache"
+ * from "unavailable: <reason>".
  */
 function resolveCompileCacheOutcome(): CompileCacheStatusHandoff {
   const cacheDir = resolveCompileCacheDir(
@@ -48,6 +50,7 @@ function resolveCompileCacheOutcome(): CompileCacheStatusHandoff {
   // Fallback (PERFM-02's "unavailable" family): no data directory, no cache.
   let status = 'no-data-dir'
   let dir: string | undefined
+  let reason: string | undefined
   if (cacheDir !== null) {
     dir = cacheDir
     try {
@@ -55,11 +58,13 @@ function resolveCompileCacheOutcome(): CompileCacheStatusHandoff {
       status = compileCacheStatusLabel(result?.status)
       // The API reports the directory it actually stores into — record that.
       if (typeof result?.directory === 'string') dir = result.directory
-    } catch {
+      if (status === 'failed') reason = compileCacheFailureReason(result?.message)
+    } catch (error) {
       status = 'failed'
+      reason = compileCacheFailureReason(error)
     }
   }
-  return { status, dir }
+  return reason === undefined ? { status, dir } : { status, dir, reason }
 }
 
 function bootstrap(): void {

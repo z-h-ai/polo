@@ -7,7 +7,8 @@
  * writer cannot fit the entry's size budget. `diag-events
  * .recordStartupCompileCacheStatus()` — called from main/index.ts right
  * after initDiagEvents() — turns the handoff into the whitelisted
- * `compile_cache_status` record: status code and directory ONLY.
+ * `compile_cache_status` record: status code, directory, and on a failure
+ * the bare errno reason code ONLY (never the raw message, N4).
  *
  * Run per-file: `bun test ./apps/electron/src/main/__tests__/diag-events.compile-cache.isolated.ts`
  * (isolated: `mock.module` pollutes the process registry — never run in the
@@ -81,5 +82,28 @@ it('records the no-data-dir fallback without a dir field', () => {
   expect(writtenEvents.at(-1)).toEqual({
     event: 'compile_cache_status',
     status: 'no-data-dir',
+  })
+})
+
+it('passes the handoff\'s errno reason through to the record (N4: a code, not text)', () => {
+  setCompileCacheHandoff({ status: 'failed', dir: '/data/Polo AI/node-compile-cache', reason: 'ENOTDIR' })
+  recordStartupCompileCacheStatus()
+  expect(writtenEvents.at(-1)).toEqual({
+    event: 'compile_cache_status',
+    status: 'failed',
+    dir: 'node-compile-cache',
+    reason: 'ENOTDIR',
+  })
+})
+
+it('omits the reason KEY entirely when the handoff carries none', () => {
+  setCompileCacheHandoff({ status: 'failed', dir: '/data/Polo AI/node-compile-cache' })
+  recordStartupCompileCacheStatus()
+  const event = writtenEvents.at(-1)!
+  expect('reason' in event).toBe(false)
+  expect(event).toEqual({
+    event: 'compile_cache_status',
+    status: 'failed',
+    dir: 'node-compile-cache',
   })
 })
