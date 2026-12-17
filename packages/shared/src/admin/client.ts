@@ -287,6 +287,11 @@ import {
   type AdminRecordAppUsageResponse,
   type AdminFinishAppRunInput,
   type AdminFinishAppRunResponse,
+  type AssistantBillingCapabilities,
+  type AssistantPreparationRejection,
+  type AssistantSettlementAcknowledgement,
+  type AdminAssistantPreparationResponse,
+  type AdminSettleAssistantRunResponse,
   type AdminEntries,
   type ConsoleHandoffTarget,
   type AdminDesktopLoginInitInput,
@@ -295,6 +300,10 @@ import {
   type AdminDesktopLoginPollResponse,
   DESKTOP_LOGIN_ERROR_CODES,
 } from './types.ts';
+import type {
+  BillingAssistantPreparationInput,
+  BillingAssistantSettlementInput,
+} from './billing-runtime-contract.ts';
 import { z, type ZodType } from 'zod';
 import {
   GenerativeUiCapabilitySchema,
@@ -356,6 +365,9 @@ import {
   AdminStartAppRunResponseSchema,
   AdminRecordAppUsageResponseSchema,
   AdminFinishAppRunResponseSchema,
+  AdminAssistantPreparationResponseSchema,
+  AdminAssistantPreparationRejectionSchema,
+  AdminAssistantSettlementResponseSchema,
 } from './schemas.ts';
 import {
   createResolveLaunchPath,
@@ -976,6 +988,16 @@ function contractQuerySuffix(contract?: 'r1' | 'r3'): string {
     : '';
 }
 
+/**
+ * POO-408 (POO-194 route A): validate the deterministic start refusal the
+ * admin echoes about THIS prepare attempt. Anything off-contract is dropped —
+ * the caller must never learn a foreign identity from an error body.
+ */
+function readAssistantPreparationRejection(value: unknown): AssistantPreparationRejection | undefined {
+  const result = AdminAssistantPreparationRejectionSchema.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
 interface AdminRequestOptions {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   accessToken?: string;
@@ -1069,6 +1091,30 @@ export class AdminClient {
       // back on: the browser start button renders disabled with the
       // "unavailable" copy instead.
       browserLoginEnabled: (response as { browserLoginEnabled?: unknown }).browserLoginEnabled === true,
+    };
+  }
+
+  /**
+   * POO-409 W1 (POO-194 route A): read the assistant billing capability
+   * versions off the same PUBLIC config endpoint. Interface discovery only —
+   * it is never an authorization grant, so it carries no access token and can
+   * never trip the 401 refresh boundary. A missing or non-positive version
+   * means the deployment predates that contract: the client keeps the legacy
+   * behaviour instead of guessing an upgrade.
+   */
+  async getAssistantBillingCapabilities(): Promise<AssistantBillingCapabilities> {
+    const response = await this.request<AdminAuthConfig>('/api/auth/config', {
+      method: 'GET',
+    });
+    const record = response as unknown as Record<string, unknown>;
+    const version = (key: string): boolean => {
+      const value = record[key];
+      return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 1;
+    };
+    return {
+      preparation: version('assistantPreparationVersion'),
+      recovery: version('assistantRecoveryVersion'),
+      settlement: version('assistantSettlementVersion'),
     };
   }
 
@@ -2327,6 +2373,41 @@ export class AdminClient {
     if (result.run.runId !== input.runId) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
     if (result.run.status !== 'running') throw new AdminError('This App run is already finalized', 'run_finalized');
     return { run: { runId: result.run.runId, status: result.run.status } };
+  }
+
+  /**
+   * POO-408 (POO-194 route A): the single combined assistant preparation —
+   * one idempotent POST carries both the start and the admission, so a client
+   * that holds the capability can no longer land between the two stages.
+   * Identity is echoed and compared: a response naming another run or another
+   * request fails closed instead of binding billing to a foreign run. A
+   * deterministic start refusal rides `details.assistantPreparation` (read by
+   * `readSafeErrorDetails`).
+   */
+  async prepareAssistantRequest(
+    accessToken: string,
+    input: { runId: string; admission: BillingAssistantPreparationInput['admission'] },
+    options?: { signal?: AbortSignal },
+  ): Promise<AdminAssistantPreparationResponse> {
+    const response = await this.request<unknown>('/api/billing/assistant-requests', {
+      method: 'POST',
+      accessToken,
+      body: { runId: input.runId, admission: input.admission },
+      signal: options?.signal,
+    });
+    const result = this.readSuccessResponse(response, AdminAssistantPreparationResponseSchema);
+    if (result.runId !== input.runId || result.request.requestId !== input.admission.requestId) {
+      throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
+    }
+    return {
+      request: {
+        requestId: result.request.requestId,
+        state: result.request.state,
+        providerCorrelation: result.request.providerCorrelation,
+      },
+      idempotent: result.idempotent,
+      runId: result.runId,
+    };
   }
 
   /** Read an original admission without creating it or returning transport secrets. */
@@ -4446,7 +4527,11 @@ export class AdminClient {
     return getSafeAdminErrorMessage(errorCode, status);
   }
 
-  private readSafeErrorDetails(data: unknown): { retryAfter?: number; window?: SupportReportRateLimitWindow } | undefined {
+  private readSafeErrorDetails(data: unknown): {
+    retryAfter?: number;
+    window?: SupportReportRateLimitWindow;
+    assistantPreparation?: AssistantPreparationRejection;
+  } | undefined {
     if (!data || typeof data !== 'object') return undefined;
     const record = data as Record<string, unknown>;
     const nested = record.details && typeof record.details === 'object'
@@ -4466,10 +4551,19 @@ export class AdminClient {
     const window = SUPPORT_REPORT_RATE_LIMIT_WINDOWS.find(
       candidate => candidate === nested?.window || candidate === record.window,
     );
-    if (retryAfter === undefined && window === undefined) return undefined;
+    // POO-408 (POO-194 route A): a combined prepare that was refused before
+    // sending answers with the refusal receipt of THIS attempt. Only a receipt
+    // the contract defines is kept — an off-shape body is dropped, never
+    // trusted as evidence about the caller's own identity.
+    const preparation = nested?.assistantPreparation;
+    const assistantPreparation = preparation === undefined
+      ? undefined
+      : readAssistantPreparationRejection(preparation);
+    if (retryAfter === undefined && window === undefined && assistantPreparation === undefined) return undefined;
     return {
       ...(retryAfter !== undefined ? { retryAfter } : {}),
       ...(window !== undefined ? { window } : {}),
+      ...(assistantPreparation !== undefined ? { assistantPreparation } : {}),
     };
   }
 

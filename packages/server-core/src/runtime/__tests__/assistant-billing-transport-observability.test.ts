@@ -25,7 +25,7 @@ function capture(calls: { client: Partial<AdminClient> } ): { lines: string[]; t
 test('every billing hop logs phase, monotonic duration and error code without payload', async () => {
   const { lines, transport } = capture({
     client: {
-      startAssistantRun: async () => admitted,
+      startAssistantRun: async () => ({ run: { runId: '0'.repeat(32), status: 'running' as const } }),
       admitAppRequest: async () => admitted,
       recordAppUsage: async () => { throw new AdminFailure('Usage refused', 'insufficient_credit', 402) },
     },

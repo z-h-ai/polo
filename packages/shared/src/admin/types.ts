@@ -64,6 +64,36 @@ export interface AdminAuthConfig {
    * public config endpoint as `phoneAuthEnabled`.
    */
   browserLoginEnabled: boolean;
+  /**
+   * POO-408 (POO-194 route A): capability discovery versions carried by the
+   * same public config endpoint. A field's absence in a validated old config
+   * means the deployment predates that contract and the client must keep the
+   * legacy behaviour; a positive integer advertises contract v1. Interface
+   * discovery only — never an authorization grant.
+   */
+  assistantPreparationVersion?: number;
+  assistantRecoveryVersion?: number;
+  assistantSettlementVersion?: number;
+}
+
+/**
+ * POO-409 W1: the negotiated assistant billing contracts of one deployment,
+ * derived from the auth-config capability versions. `preparation` = the
+ * single-round-trip combined prepare; `recovery` = the server owns offline
+ * recovery of an unknown prepare outcome (which alone unlocks the delayed
+ * `admitted/` journal timing); `settlement` = the single-round-trip settle.
+ */
+export interface AssistantBillingCapabilities {
+  preparation: boolean;
+  recovery: boolean;
+  settlement: boolean;
+}
+
+/** POO-408: the deterministic start refusal receipt of THIS attempt. */
+export interface AssistantPreparationRejection {
+  runId: string;
+  requestId: string;
+  phase: 'start_rejected';
 }
 
 export interface AdminPhoneAuthChallengeConfig {
@@ -832,6 +862,19 @@ export interface AdminErrorDetails {
   window?: SupportReportRateLimitWindow;
   /** POO-223: server-side correlation id of a failed request (POL-292 header or polo-admin body). */
   requestId?: string;
+  /**
+   * POO-408 (POO-194 route A): the validated `start_rejected` receipt of a
+   * combined-prepare refusal. Present only when the server's own structured
+   * annex passes the contract shape — the client never trusts a loose body.
+   */
+  assistantPreparation?: AssistantPreparationRejection;
+  /**
+   * POO-408: the settled usage acknowledgement of a settlement whose closure
+   * was deterministically refused after the fact (409 `run_finalized`). The
+   * report itself succeeded and replays idempotently, so the caller must not
+   * lose the fact it just banked.
+   */
+  assistantSettlement?: AssistantSettlementAcknowledgement;
 }
 
 export class AdminError extends Error {
@@ -899,4 +942,34 @@ export interface AdminFinishAppRunResponse {
   runId: string;
   status: AdminFinishAppRunInput['status'];
   settlement?: 'pending' | 'confirmed' | 'no_charge';
+}
+
+/** POO-408 (POO-194 route A): one combined assistant preparation — the flat
+ * acknowledgement the client derives from the wire contract. */
+export interface AdminAssistantPreparationResponse {
+  request: { requestId: string; state: 'admitted'; providerCorrelation: { nonce: string; header: 'X-Polo-Request-Id' } };
+  idempotent: boolean;
+  runId: string;
+}
+
+/** POO-408: one single-round-trip assistant settlement. The terminal projection
+ * `run` is present only when THIS round trip attempted the run's closure. */
+export interface AdminSettleAssistantRunResponse {
+  runId: string;
+  requestId: string;
+  recorded: boolean;
+  settlement?: 'pending' | 'confirmed' | 'no_charge';
+  resolution?: 'platform_absorbed';
+  run?: { runId: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'timed_out' };
+}
+
+/** The settled usage acknowledgement that rides `details.assistantSettlement`
+ * when a settle's closure was refused after the fact. */
+export interface AssistantSettlementAcknowledgement {
+  runId: string;
+  requestId: string;
+  recorded?: boolean;
+  settlement?: 'pending' | 'confirmed' | 'no_charge';
+  resolution?: 'platform_absorbed';
+  run?: { runId: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'timed_out' };
 }

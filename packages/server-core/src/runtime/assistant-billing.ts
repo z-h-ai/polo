@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { z } from 'zod'
-import type { AdminFinishAppRunResponse } from '@polo-ai/shared/admin'
+import type { AdminFinishAppRunResponse, AssistantBillingCapabilities } from '@polo-ai/shared/admin'
 import { join } from 'node:path'
 import { CONFIG_DIR } from '@polo-ai/shared/config'
 import { AdminError } from '@polo-ai/shared/admin'
@@ -23,7 +23,7 @@ import {
 import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol'
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
-import { billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
+import { billingAssistantPreparationResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
@@ -51,6 +51,13 @@ function noteQuarantined(
 }
 
 export interface AssistantBillingTransport {
+  /** POO-409 W1: interface discovery for the assistant admission protocol.
+   * Optional — a transport without it negotiates the legacy two-step. */
+  capabilities?(scope: AssistantBillingJournalScope, context?: ManagedBillingContext): Promise<AssistantBillingCapabilities>
+  /** POO-409 W1: one combined preparation (start + admission in one
+   * idempotent round trip). Optional — only consulted when the discovered
+   * preparation contract is advertised. */
+  prepare?(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
   start(scope: AssistantBillingJournalScope, input: { subjectKind: 'polo_assistant'; productSpaceId: string; runId: string }, context?: ManagedBillingContext): Promise<unknown>
   admit(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
   report(scope: AssistantBillingJournalScope, input: BillingRuntimeUsageInput): Promise<{ settlement?: 'pending' | 'confirmed' | 'no_charge'; resolution?: 'platform_absorbed' }>
@@ -109,6 +116,14 @@ export class AssistantBillingCoordinator {
       assertActive()
       const transport = this.transport()
       if (!transport) throw new Error('Trusted assistant billing is unavailable')
+      // POO-409 W1: discovery cannot create billable work, so it runs before an
+      // admission intent is staged. A transport without the discovery hook
+      // negotiates the legacy two-step.
+      const capabilities: AssistantBillingCapabilities = transport.capabilities
+        ? await transport.capabilities(scope, context)
+        : { preparation: false, recovery: false, settlement: false }
+      const combined = Boolean(transport.prepare) && capabilities.preparation
+      assertActive()
       const runId = randomUUID(), requestId = randomUUID()
       const admission = { ...facts, productSpaceId: scope.productSpaceId, requestId }
       const key = this.outbox.stageAdmission(scope, runId, admission)
@@ -118,10 +133,20 @@ export class AssistantBillingCoordinator {
       // read this through lease.settlement() to report metering honestly.
       let settlement: AssistantSettlement = 'unknown'
       try {
-        await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
-        started = true
-        assertActive()
-        const admitted = billingRuntimeAdmissionResponseSchema.parse(await transport.admit(scope, runId, admission, context))
+        let admitted: { request: { requestId: string; providerCorrelation: { nonce: string; header: 'X-Polo-Request-Id' } } }
+        if (combined) {
+          // The server may commit the start before returning any response, so
+          // a failure from here on is never treated as "nothing happened".
+          started = true
+          const prepared = billingAssistantPreparationResponseSchema.parse(await transport.prepare!(scope, runId, admission, context))
+          if (prepared.runId !== runId) throw new Error('Assistant preparation changed its original run')
+          admitted = prepared
+        } else {
+          await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
+          started = true
+          assertActive()
+          admitted = billingRuntimeAdmissionResponseSchema.parse(await transport.admit(scope, runId, admission, context))
+        }
         if (admitted.request.requestId !== requestId) throw new Error('Assistant admission changed its original identity')
         assertActive()
         let completed = false
@@ -151,7 +176,15 @@ export class AssistantBillingCoordinator {
             // excludes, so it must be listed explicitly to stay definitive.
             ['insufficient_credit', 'quota_exhausted', 'budget_exhausted', 'in_flight_limit'].includes(error.errorCode)
             || error.status !== undefined && error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status))
-          if (!started && definitivelyDenied) this.outbox.discardRejectedAdmission(key)
+          // POO-409 W1: a combined prepare answers a deterministic start refusal
+          // with a validated receipt of THIS attempt. Only that exact identity
+          // may retire the unsent intent; any other refusal may have committed
+          // the start and must go through the finish probe below.
+          const rejection = error instanceof AdminError ? error.details?.assistantPreparation : undefined
+          const freshStartRejected = combined && definitivelyDenied
+            && rejection?.phase === 'start_rejected'
+            && rejection.runId === runId && rejection.requestId === requestId
+          if (freshStartRejected || !started && definitivelyDenied) this.outbox.discardRejectedAdmission(key)
           else {
             // This catch precedes the return of the send ticket: no provider
             // request can have been sent. A transient admission failure can still

@@ -1,6 +1,7 @@
 import type { AdminClient } from '@polo-ai/shared/admin'
 import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { createLogger } from '@polo-ai/shared/utils'
+import { createAssistantBillingCapabilityCache } from './assistant-billing-capability'
 import type { AssistantBillingTransport } from './assistant-billing'
 
 const log = createLogger('assistant-billing')
@@ -29,7 +30,7 @@ function note(phase: AssistantBillingTransportPhase, startedAt: number, error: u
     ...(status !== undefined ? { status } : {}),
   })
 }
-type AssistantBillingTransportPhase = 'start' | 'admit' | 'report' | 'inspect' | 'finish'
+type AssistantBillingTransportPhase = 'capabilities' | 'prepare' | 'start' | 'admit' | 'report' | 'inspect' | 'finish'
 
 /** Session resolution remains owned by the trusted Admin session coordinator. */
 export function createAssistantBillingTransport(
@@ -38,7 +39,23 @@ export function createAssistantBillingTransport(
   // AdminClient owns the existing bounded HTTP deadline (15s by default).
   // Do not add a shorter caller timer: admission includes provider verification
   // and reservation, which may still be committing after a 5s disconnect.
+  // POO-409 W1: interface discovery is bounded per billing identity (60s) and
+  // is never an authorization grant — the probe itself carries no token.
+  const readCapabilities = createAssistantBillingCapabilityCache(async scope => {
+    const s = await session(scope)
+    return s.client.getAssistantBillingCapabilities()
+  })
   return {
+    capabilities: async (scope, context) => observe('capabilities', async () => {
+      context?.signal?.throwIfAborted()
+      return readCapabilities(scope)
+    }),
+    prepare: async (scope, runId, input, context) => observe('prepare', async () => {
+      context?.signal?.throwIfAborted()
+      const s = await session(scope)
+      context?.signal?.throwIfAborted()
+      return s.client.prepareAssistantRequest(s.accessToken, { runId, admission: input }, context)
+    }),
     start: async (scope, input, context) => observe('start', async () => {
       context?.signal?.throwIfAborted()
       const s = await session(scope)
