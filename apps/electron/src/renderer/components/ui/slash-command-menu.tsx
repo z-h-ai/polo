@@ -5,6 +5,7 @@ import { Check, Minimize2, NotebookPen } from 'lucide-react'
 import { Icon_Folder } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
 import { filterBySearchQuery } from '@polo-ai/shared/search'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
 import {
   buildPromptTemplatesSection,
   matchSlashTrigger,
@@ -459,6 +460,10 @@ export function InlineSlashCommand({
   const listRef = React.useRef<HTMLDivElement>(null)
   const { t } = useTranslation()
   const [selectedIndex, setSelectedIndex] = React.useState(0)
+  // POO-414 review fix: fallback preload retry while the panel is open; the
+  // internal bump re-renders and filterSections recomputes with the pinyin
+  // tiers once the module lands mid-typing.
+  usePinyinMatcherRefresh(open || filter !== '')
   const filteredSections = filterSections(sections, filter)
   const flatItems = flattenSections(filteredSections)
   // POO-402 U4 (rule 12): card-anchored position, measured per open + filter

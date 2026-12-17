@@ -22,6 +22,7 @@ import type { ProjectPrompt, CreateProjectPromptInput, UpdateProjectPromptInput 
 import { useCompensateForStoplight, STOPLIGHT_LEFT_INSET } from '@/context/StoplightContext'
 import { cn } from '@/lib/utils'
 import { filterBySearchQuery } from '@polo-ai/shared/search'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { formatSkillRelativeTime } from '@/components/project-skills/project-skills-utils'
@@ -320,12 +321,17 @@ export function ProjectPromptsPage({
   const { t } = useTranslation()
   const [searchQuery, setSearchQuery] = useState('')
 
+  // POO-414 review fix: this page is itself a search surface, so its mount is
+  // the「面板打开」trigger — retry the preload if the startup idle prefetch
+  // failed, and recompute `filtered` once the pinyin tiers land.
+  const pinyinReadyBump = usePinyinMatcherRefresh(true)
+
   // CMD-11: the page's search box screens by name (verbatim → initials →
   // full pinyin) and description (verbatim) — the SAME matcher as the
   // composer surfaces.
   const filtered = useMemo(
     () => filterBySearchQuery(prompts, searchQuery, prompt => ({ name: prompt.name, description: prompt.description })),
-    [prompts, searchQuery],
+    [prompts, searchQuery, pinyinReadyBump],
   )
 
   return (

@@ -151,8 +151,9 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
 
 // POO-414 R5: warm the pinyin matcher once startup settles, so CJK search
 // upgrades from substring matching to the pinyin tiers without a visible miss
-// window. Failure keeps substring mode; the next filter call-site does not
-// retry by design (the search stays functional either way).
+// window. Failure keeps substring mode; the search entries retry the preload
+// via usePinyinMatcherRefresh (panel open / query typed), so a failed warm-up
+// is no longer permanent.
 const scheduleIdle = window.requestIdleCallback?.bind(window)
   ?? ((callback: () => void) => window.setTimeout(callback, 2000))
 scheduleIdle(() => {

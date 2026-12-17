@@ -24,6 +24,7 @@ import type {
 } from '@polo-ai/shared/protocol'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { matchSearchQuery } from '@polo-ai/shared/search'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import {
@@ -187,6 +188,11 @@ export function ProjectSkillsListPanel({
 
   const normalizedQuery = searchQuery.trim().toLowerCase()
 
+  // POO-414 review fix: this page is itself a search surface, so its mount is
+  // the「面板打开」trigger — retry the preload if the startup idle prefetch
+  // failed, and recompute the three filtered lists once the pinyin tiers land.
+  const pinyinReadyBump = usePinyinMatcherRefresh(true)
+
   // POO-305 D8 (CMD-11): both lists screen through the SAME pinyin matcher as
   // the composer surfaces — name verbatim → initials → full pinyin, then the
   // description (verbatim). The slug keeps its raw-substring screen so
@@ -197,7 +203,7 @@ export function ProjectSkillsListPanel({
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [skills, searchQuery, normalizedQuery])
+  }, [skills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   const filteredSpaceSkills = useMemo(() => {
     if (!normalizedQuery) return spaceSkills
@@ -205,7 +211,7 @@ export function ProjectSkillsListPanel({
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [spaceSkills, searchQuery, normalizedQuery])
+  }, [spaceSkills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   // POO-403 U3: the system group screens through the SAME matcher as the
   // other groups so a search reaches the bundled skill too.
@@ -215,7 +221,7 @@ export function ProjectSkillsListPanel({
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [systemSkills, searchQuery, normalizedQuery])
+  }, [systemSkills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   const handleToggleEnablement = useCallback(async (
     skillRefKind: ProjectSkillRefKind,

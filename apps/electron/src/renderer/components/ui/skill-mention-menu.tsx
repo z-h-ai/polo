@@ -41,6 +41,7 @@ import {
   clampFloatLeft,
 } from '@/components/ui/viewport-portal'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
 import { filterBySearchQuery } from '@polo-ai/shared/search'
 import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 import { insertMentionText } from '@/components/ui/mention-menu'
@@ -172,9 +173,14 @@ export function useInlineSkillMention({
   // Current input state for handleSelect (no stale closures).
   const currentInputRef = React.useRef({ value: '', cursorPosition: 0 })
 
+  // POO-414 review fix: if the startup idle prefetch failed, opening the panel
+  // (or typing a filter) retries the preload; the bump recomputes `filtered`
+  // once the pinyin tiers land so results typed during the load window upgrade.
+  const pinyinReadyBump = usePinyinMatcherRefresh(isOpen || filter !== '')
+
   const filtered = React.useMemo(
     () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
-    [skills, filter],
+    [skills, filter, pinyinReadyBump],
   )
 
   const handleInputChange = React.useCallback((value: string, cursorPosition: number) => {
@@ -289,9 +295,13 @@ export function InlineSkillMention({
   const listRef = React.useRef<HTMLDivElement>(null)
   const [panelPos, setPanelPos] = React.useState<{ left: number; bottom: number; width: number; listMax: number } | null>(null)
 
+  // POO-414 review fix: fallback preload retry + recompute bump (see
+  // useInlineSkillMention above).
+  const pinyinReadyBump = usePinyinMatcherRefresh(open || filter !== '')
+
   const filtered = React.useMemo(
     () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
-    [skills, filter],
+    [skills, filter, pinyinReadyBump],
   )
 
   const isOpen = open && filtered.length > 0
