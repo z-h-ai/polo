@@ -354,6 +354,20 @@ export function scrollFlatSelectionIntoView(list: HTMLDivElement | null) {
   if (selected) selected.scrollIntoView({ block: 'nearest' })
 }
 
+/** 紧凑抽屉的固定竖向开销：抓手 mt-4+h-2 (24) + 页头 p-4 一行标题 (56) +
+ *  底部提示行 (40) + 外层 pb-6 (24) + 列表自身 py-1 (8) ≈ 152。DrawerContent
+ *  只有 max-h-[80vh] 且自身不滚动，列表若仍用 440 封顶，窗高 <727px 起内容
+ *  从底部被裁掉（600px 高裁约 100px）——最后一行与底部提示行够不到。 */
+export const FLAT_DRAWER_FIXED_RESERVE = 152
+
+/** 抽屉列表高度：80vh 扣掉上述固定开销，再套用与浮面板相同的
+ *  [120, FLAT_LIST_MAX_HEIGHT] 区间（FLAT-14 可滚动、可选：600px 高的
+ *  窗口里最后一行与底部提示行仍可达）。纯函数，参数为视口高。 */
+export function flatDrawerListMaxHeight(viewportHeight: number): number {
+  const available = Math.round(viewportHeight * 0.8) - FLAT_DRAWER_FIXED_RESERVE
+  return Math.max(120, Math.min(FLAT_LIST_MAX_HEIGHT, available))
+}
+
 /** 「@ 项目文件 · / 模式与提示词 · $ 技能」—— 三个面板同一行（Q7 / C3）。 */
 export function FlatFooter() {
   const { t } = useTranslation()

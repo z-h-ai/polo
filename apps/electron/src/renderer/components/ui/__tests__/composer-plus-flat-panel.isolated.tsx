@@ -363,6 +363,14 @@ describe('紧凑抽屉 — 单视图同一分组列表（规则 18）', () => {
     expect(handlers.pickedPrompts).toEqual(['发布检查清单'])
     expect(handlers.openChanges).toEqual([false])
   })
+
+  it('M2: the drawer list height follows the viewport (not the 440 float cap)', async () => {
+    renderPlusDrawer()
+    const flat = await import('../../ui/flat-panel')
+    const list = document.querySelector('[data-slot="drawer-content"] [role="listbox"]') as HTMLElement
+    expect(list).toBeTruthy()
+    expect(list.style.maxHeight).toBe(`${flat.flatDrawerListMaxHeight(window.innerHeight)}px`)
+  })
 })
 
 // ============================================================================

@@ -158,6 +158,34 @@ describe('flatListMaxHeight — 高度扣除预留并封顶', () => {
   })
 })
 
+describe('flatDrawerListMaxHeight — 抽屉列表随视口收紧（M2）', () => {
+  it('a 600px-tall window shrinks the list so list + fixed reserve fits in 80vh', () => {
+    const height = flat.flatDrawerListMaxHeight(600)
+    // 列表 + 固定开销 ≤ 80vh：最后一行与底部提示行都落在 DrawerContent 内。
+    expect(height + flat.FLAT_DRAWER_FIXED_RESERVE).toBeLessThanOrEqual(600 * 0.8)
+    expect(height).toBeLessThan(flat.FLAT_LIST_MAX_HEIGHT)
+  })
+
+  it('tall windows still cap at FLAT_LIST_MAX_HEIGHT; tiny windows floor at 120', () => {
+    expect(flat.flatDrawerListMaxHeight(1200)).toBe(flat.FLAT_LIST_MAX_HEIGHT)
+    expect(flat.flatDrawerListMaxHeight(300)).toBe(120)
+  })
+
+  it('fit invariant holds whenever the 80vh budget can afford the 120 floor; below it the floor governs', () => {
+    for (let viewport = 200; viewport <= 2000; viewport += 50) {
+      const height = flat.flatDrawerListMaxHeight(viewport)
+      if (viewport * 0.8 - flat.FLAT_DRAWER_FIXED_RESERVE >= 120) {
+        // 预算够：列表 + 固定开销全部落在 80vh 内（FLAT-14 可达）。
+        expect(height + flat.FLAT_DRAWER_FIXED_RESERVE).toBeLessThanOrEqual(viewport * 0.8 + 1)
+        expect(height).toBeGreaterThanOrEqual(120)
+      } else {
+        // 预算不够：套外面板同款 120 可用性下限（极矮窗口由 vaul 自身处理）。
+        expect(height).toBe(120)
+      }
+    }
+  })
+})
+
 describe('FlatFooter — 底部提示行', () => {
   it('renders the three hint labels (@ 项目文件 · / 模式与提示词 · $ 技能)', () => {
     renderPanel([{ id: 'skills', title: '技能', rows: [itemRow('row-a', '发布检查清单')] }], {

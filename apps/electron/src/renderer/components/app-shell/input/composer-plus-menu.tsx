@@ -46,6 +46,7 @@ import {
   FlatSkillIcon,
   FLAT_FOOTER_RESERVE,
   flatBottomAbove,
+  flatDrawerListMaxHeight,
   flatLeftAligned,
   flatListMaxHeight,
   isSelectableRow,
@@ -559,6 +560,7 @@ export function ComposerPlusDrawer({
             selectedIndex={selectedIndex}
             onHoverIndex={setSelectedIndex}
             footer={<FlatFooter />}
+            listMaxHeight={flatDrawerListMaxHeight(window.innerHeight)}
           />
         </div>
       </DrawerContent>
