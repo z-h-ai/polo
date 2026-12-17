@@ -1008,6 +1008,19 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)
  })
  test('business actions never ride the agreement even when both models agree',async()=>{const f=fixture();enableAutoAccept(f);const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.variant).toBe('business');expect(req.browserAction.card?.scope).toBe('once');f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('an agreement never auto-executes while the page facts are incomplete',async()=>{
+  // Review F1: an oversized field truncates the probe (incomplete=true) and
+  // kindOf then answers 'unknown' BEFORE any dangerous-word check — a clean
+  // -labeled button on a payment form must get the card, never ride the
+  // agreement. The form text stays free of admin words so ONLY the
+  // incomplete gate stands between this click and auto-execution.
+  const f=fixture();makeExternal(f);f.facts.name='立即开通';f.facts.formText='会员开通 订单金额199元'
+  f.facts.fields={orderId:'SUB-9',recipient:'服务商',amount:'199',currency:'CNY'};f.facts.incomplete=true
+  enableAutoAccept(f)
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
  test('loopback pages ignore agreement and keep the POO-378 behavior',async()=>{
   // safe mode + agreement auto: still the local card, still turn-scoped
   const f=fixture();enableAutoAccept(f);makeLocal(f)

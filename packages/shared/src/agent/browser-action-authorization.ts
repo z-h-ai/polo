@@ -721,8 +721,13 @@ export class BrowserActionAuthorization {
                 : verb === 'key' ? keyStroke(parts).key
                     : '';
         const agreementVerdict = agreementBlock(verb, agreementTargetText, agreementArgumentText, policy.policy.dangerousWords);
+        // Review F1: an incomplete probe (an oversized field was truncated)
+        // makes kindOf answer 'unknown' BEFORE any dangerous-word check — the
+        // agreement must never fire on a half-read page; the forced card
+        // decides instead (宁多弹卡).
         const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
             && policy.policy.autoAcceptEnabled
+            && !facts.incomplete
             && (kind === 'ordinary' || kind === 'unknown')
             && agreementVerdict === null
             && !this.deniedCommands.has(auditBase.commandDigest);

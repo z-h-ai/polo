@@ -63,6 +63,22 @@ test('an act-originated loopback action follows the permission mode',async()=>{
 	}
 })
 // ---------- POO-400 U2: agreement verdict, prefilter, guidance texts ----------
+test('an act agreement cannot auto-execute while the page facts are incomplete',async()=>{
+  // Review F1, act layer: both fast models agree on a clean-labeled button of
+  // a payment form, but the probe was truncated (incomplete=true) — perform
+  // must force the confirmation card instead of riding the agreement.
+  let effects=0,confirmations=0
+  const policy={productSpaceId:'11111111-1111-4111-8111-111111111111',configVersion:'1',policy:{...defaultBrowserPolicy(),autoAcceptEnabled:true},policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
+  const authorization=new BrowserActionAuthorization({scope:()=>({accountId:'a',productSpaceId:'11111111-1111-4111-8111-111111111111',sessionId:'s',generation:1}),assertCurrent:()=>{},policy:async()=>policy,facts:async()=>({browserId:'b',documentId:'d',url:'https://shop.example/',frameUrl:'https://shop.example/',connected:true,tag:'button',role:'button',name:'立即开通',href:'',inputType:'',formText:'会员开通 订单金额199元',fields:{orderId:'SUB-9',recipient:'服务商',amount:'199',currency:'CNY'},hasInlineMutation:false,incomplete:true}),userMessages:()=>[{id:'user',text:'开通会员'}],confirm:()=>{confirmations++},retryDelay:async()=>{}})
+  const result:FastDeciderResult={agreement:'both',suggestedCommand:'click @e1',dangerous:false,paths:[{name:'A',command:'click @e1',latencyMs:1},{name:'B',command:'click @e1',latencyMs:1}]}
+  const fns={detectChallenge:async()=>({detected:false,provider:'',signals:[]}),readBrowserPolicy:async()=>policy,authorizeCommand:(parts:string[],dispatch:()=>Promise<unknown>,context?:{automatic?:boolean;agreement?:'auto'|'confirm'})=>authorization.perform(parts,dispatch,context),click:async()=>{effects++},evaluate:async()=>({url:'https://shop.example/',title:'Shop',scrollX:0,scrollY:0,width:800,height:600}),snapshot:async()=>({url:'https://shop.example/',title:'Shop',nodes:[{ref:'@e1',role:'button',name:'立即开通'}]})}as unknown as BrowserPaneFns
+  const run=executeBrowserToolCommand({command:'act 立即开通',sessionId:'s',fns,getFastDecider:()=>async()=>result})
+  for(let i=0;i<50&&!confirmations;i++)await new Promise(r=>setTimeout(r,1))
+  expect(confirmations).toBe(1);expect(effects).toBe(0)
+  authorization.cancel()
+  await expect(run).rejects.toThrow('denied or cancelled')
+  expect(effects).toBe(0)
+})
 test('act carries confirm for off-whitelist verbs and dangerous targets',async()=>{
   // navigate: not on the auto whitelist
   let f=runtimeFixture()
