@@ -121,6 +121,7 @@ import {
   setRuntimeProductSpaceRestricted,
   stopRegisteredProductSpaceExecutionsForSpace,
   isSwitchInProgress,
+  onRuntimeScopeChanged,
   revokeRuntimeProductSpaceFence,
   revokeRuntimeProductSpaceFenceIfBoundLocked,
 } from '../../runtime/product-space-executions'
@@ -407,6 +408,46 @@ class AdminSessionChangedError extends Error {
 type ProductSpaceConnectionScope = { accountId: string; productSpaceId: string }
 type ProductSpaceConnectionSelection = { connectionSlug: string; model?: string }
 let productSpaceAppConnectionResolver: ((scope: ProductSpaceConnectionScope) => Promise<ProductSpaceConnectionSelection>) | null = null
+
+/**
+ * POO-415: cached managed-compute selection per scope key (admin origin +
+ * account + space), valid for PRODUCT_SPACE_SELECTION_TTL_MS, so session
+ * creation and per-turn starts stop re-pulling the managed connection table
+ * on every round. Discipline (rule 03):
+ * - The fence / switch / offline / restriction preconditions run on EVERY
+ *   resolve and are never served from the cache.
+ * - A hit must still find the cached connection in the local store; a
+ *   missing connection bypasses the cache and re-syncs (never falls back to
+ *   a user-owned endpoint).
+ * - Only a SUCCESSFUL sync is cached; failures propagate and cache nothing.
+ * - Invalidated by any changed connection-table commit (digest compare, the
+ *   same trigger as adminConnectionsSyncedListener), every admin session
+ *   end, and every runtime scope (account/space) change.
+ */
+interface ProductSpaceSelectionCacheEntry {
+  selection: ProductSpaceConnectionSelection
+  expiresAt: number
+}
+const PRODUCT_SPACE_SELECTION_TTL_MS = 60_000
+const productSpaceSelectionCache = new Map<string, ProductSpaceSelectionCacheEntry>()
+const inFlightProductSpaceSelections = new Map<string, Promise<ProductSpaceConnectionSelection>>()
+
+function productSpaceSelectionCacheKey(
+  adminUrl: string,
+  scope: ProductSpaceConnectionScope,
+): string {
+  return `${adminUrl}\u241f${scope.accountId}\u241f${scope.productSpaceId}`
+}
+
+function clearProductSpaceSelectionCache(): void {
+  productSpaceSelectionCache.clear()
+}
+
+/** @internal Test-only reset for the module-scoped selection cache. */
+export function __resetProductSpaceSelectionCacheForTests(): void {
+  productSpaceSelectionCache.clear()
+  inFlightProductSpaceSelections.clear()
+}
 
 /** Installed by the trusted Admin session owner, never supplied by a renderer. */
 export async function resolveProductSpaceConnection(scope: ProductSpaceConnectionScope): Promise<ProductSpaceConnectionSelection> {
@@ -936,19 +977,55 @@ export function registerAdminHandlers(
   const sessions = new AdminSessionCoordinator(
     closeCatalogAuthorizationForAccount,
   )
+  // POO-415: any committed runtime scope change (space commit/switch,
+  // account rebind, fence revoke) invalidates the compute selection cache.
+  onRuntimeScopeChanged(clearProductSpaceSelectionCache)
   productSpaceAppConnectionResolver = async scope => {
+    // Preconditions run on EVERY resolve — a cached selection never bypasses
+    // the fence/switch/offline/restriction gates.
     if (!isRuntimeFenceBoundToAccount(scope.accountId)
       || getRuntimeActiveProductSpace() !== scope.productSpaceId
       || isSwitchInProgress() || isRuntimeOfflineReadOnly()
       || isRuntimeProductSpaceRestricted(scope.productSpaceId)) {
       throw new Error('Original ProductSpace is not active')
     }
-    const synced = await syncAdminConnections({
-      adminUrl: requireAdminUrl(), manager: getCredentialManager(), sessions, deps,
-      requiredScope: scope,
+    const adminUrl = requireAdminUrl()
+    const cacheKey = productSpaceSelectionCacheKey(adminUrl, scope)
+    const cached = productSpaceSelectionCache.get(cacheKey)
+    if (cached && Date.now() < cached.expiresAt) {
+      // A hit must still exist locally: the connection may have been deleted
+      // since (by hand or by another flow). Bypass the cache and re-resolve
+      // from a fresh sync — never fall back to a user-owned endpoint.
+      if (getLlmConnection(cached.selection.connectionSlug)) {
+        return cached.selection
+      }
+      productSpaceSelectionCache.delete(cacheKey)
+    }
+    const existing = inFlightProductSpaceSelections.get(cacheKey)
+    if (existing) return existing
+    const pending = (async (): Promise<ProductSpaceConnectionSelection> => {
+      const synced = await syncAdminConnections({
+        adminUrl, manager: getCredentialManager(), sessions, deps,
+        requiredScope: scope,
+      })
+      if (!synced.defaultConnection) throw new Error('Space compute is not ready')
+      return { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
+    })()
+    inFlightProductSpaceSelections.set(cacheKey, pending)
+    void pending.catch(() => {}).finally(() => {
+      if (inFlightProductSpaceSelections.get(cacheKey) === pending) {
+        inFlightProductSpaceSelections.delete(cacheKey)
+      }
     })
-    if (!synced.defaultConnection) throw new Error('Space compute is not ready')
-    return { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
+    const selection = await pending
+    // A failed sync rejected above and cached nothing. A scope change or a
+    // changed commit that landed while the sync was in flight already cleared
+    // the map; storing after the await keeps only the fresh winner.
+    productSpaceSelectionCache.set(cacheKey, {
+      selection,
+      expiresAt: Date.now() + PRODUCT_SPACE_SELECTION_TTL_MS,
+    })
+    return selection
   }
 
   // POO-248: single-flight bounded token refresh for the App runtime's Admin
@@ -4222,6 +4299,9 @@ async function endAdminSession(
     accountId => deps?.onAdminSessionEnding?.(accountId),
   )
   if (!transition) return false
+  // POO-415: an ending session invalidates every cached compute selection —
+  // the next resolution must come from a fresh, re-verified sync.
+  clearProductSpaceSelectionCache()
   const { session: ending, cleanup, transitionEpoch: ownedTransitionEpoch } = transition
   // R38-1/R39-1: this flow OWNS the immutable transition epoch returned by
   // beginEnding. It never reads the mutable global active epoch, so a newer
@@ -4788,6 +4868,9 @@ async function syncAdminConnections(args: {
     const shouldFireListener = committedDigest !== lastFiredAdminConnectionsDigest
     lastFiredAdminConnectionsDigest = committedDigest
     if (shouldFireListener) {
+      // POO-415: the committed connection table (slugs, default models,
+      // configVersion) changed — any cached compute selection may be stale.
+      clearProductSpaceSelectionCache()
       try {
         await adminConnectionsSyncedListener?.()
       } catch (error) {

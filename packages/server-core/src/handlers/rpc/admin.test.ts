@@ -45,6 +45,10 @@ type StoredTokens = {
   userId: string
   username: string
   displayName?: string
+  // The real credential store persists the verified identity's role and
+  // group memberships (persistVerifiedAdminUser writes them verbatim).
+  role?: string
+  groupIds?: string[]
 }
 
 type TestConnection = {
@@ -637,7 +641,17 @@ mock.module('@polo-ai/shared/credentials', () => ({
   },
 }))
 
-const { readApiKey, registerAdminHandlers } = await import('./admin')
+const {
+  readApiKey,
+  registerAdminHandlers,
+  resolveProductSpaceConnection,
+  __resetAdminConnectionsSyncedListenerForTests,
+  __resetProductSpaceSelectionCacheForTests,
+} = await import('./admin')
+const {
+  setRuntimeActiveProductSpace,
+  setRuntimeActiveProductSpaceAccount,
+} = await import('../../runtime/product-space-executions')
 
 function createHarness() {
   const handlers = new Map<string, HandlerFn>()
@@ -3138,5 +3152,132 @@ describe('original native installation session transport', () => {
     release();expect((await result).error?.message).toContain('Original installation session changed')
     expect(adminClientCalls.map(call=>call.method)).toEqual(['refresh'])
     expect(managerState.tokens.accessToken).toBe('b')
+  })
+})
+
+describe('POO-415 product-space compute selection cache', () => {
+  const SCOPE = { accountId: 'user-1', productSpaceId: 'space-1' }
+  const scopedConnectionsResponse = (configVersion: string, defaultModel: string) => ({
+    configVersion,
+    productSpaceId: SCOPE.productSpaceId,
+    connections: [{ ...adminConnection(), slug: 'polo-space-space-1', defaultModel }],
+    defaultConnection: 'polo-space-space-1',
+  })
+  const connectionPulls = () => adminClientCalls.filter(call => call.method === 'getLlmConnections')
+
+  beforeEach(() => {
+    __resetProductSpaceSelectionCacheForTests()
+    __resetAdminConnectionsSyncedListenerForTests()
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: SCOPE.accountId,
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-model')
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
+  })
+
+  afterEach(() => {
+    setRuntimeActiveProductSpace(null)
+    __resetProductSpaceSelectionCacheForTests()
+  })
+
+  it('caches the selection per scope: the second resolve within the lifetime does not re-pull the connection table', async () => {
+    createHarness()
+    const first = await resolveProductSpaceConnection(SCOPE)
+    expect(first).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    const second = await resolveProductSpaceConnection(SCOPE)
+    expect(second).toEqual(first)
+    expect(connectionPulls()).toHaveLength(1)
+  })
+
+  it('re-syncs once the 60s cache lifetime has passed', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    const realNow = Date.now
+    Date.now = () => realNow() + 61_000
+    try {
+      const selection = await resolveProductSpaceConnection(SCOPE)
+      expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+      expect(connectionPulls()).toHaveLength(2)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it('drops the cache when a connection sync commits a changed digest', async () => {
+    const { syncConnections } = createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    // An explicit sync commits a CHANGED table (new config version + default
+    // model) — a cached selection must not survive it.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v2', 'new-space-model')
+    expect(await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ success: true })
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
+    expect(connectionPulls()).toHaveLength(3)
+  })
+
+  it('bypasses the cache and re-syncs when the cached connection no longer exists locally', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    configState.connections = []
+    configState.defaultConnection = null
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    // The fresh sync reinstalls the MANAGED selection — never a user-owned
+    // endpoint fallback.
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
+    expect(configState.connections.map(connection => connection.slug)).toEqual(['polo-space-space-1'])
+  })
+
+  it('does not fall back when the deleted connection is gone server-side too — the original error surfaces', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    configState.connections = []
+    configState.defaultConnection = null
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v3',
+      productSpaceId: SCOPE.productSpaceId,
+      connections: [],
+      defaultConnection: null,
+    })
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('Space compute is not ready')
+  })
+
+  it('merges concurrent resolves for the same scope into one connection-table pull', async () => {
+    createHarness()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    adminClientBehavior.getLlmConnections = async () => {
+      await gate
+      return scopedConnectionsResponse('config-v1', 'space-model')
+    }
+    const first = resolveProductSpaceConnection(SCOPE)
+    const second = resolveProductSpaceConnection(SCOPE)
+    release()
+    const [a, b] = await Promise.all([first, second])
+    expect(a).toBe(b)
+    expect(connectionPulls()).toHaveLength(1)
+  })
+
+  it('never serves a cached selection across a scope change — preconditions run every time and the cache is cleared', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    // A fence replacement must fail closed even with a warm cache.
+    setRuntimeActiveProductSpace('space-2')
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('Original ProductSpace is not active')
+    expect(connectionPulls()).toHaveLength(1)
+    // Back on the original scope: the scope change cleared the cache, so this
+    // resolve re-syncs instead of serving the pre-switch entry.
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId)
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
   })
 })
