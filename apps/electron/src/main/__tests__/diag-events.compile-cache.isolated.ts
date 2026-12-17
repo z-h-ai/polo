@@ -26,7 +26,9 @@ mock.module('@polo-ai/shared/admin', () => ({
   setAdminClientIdentity: () => true,
   classifyAdminClientIdentity: () => null,
 }))
-mock.module('electron', () => ({ app: { getVersion: () => '0.0.0-test', isPackaged: false } }))
+mock.module('electron', () => ({
+  app: { getVersion: () => '0.0.0-test', isPackaged: false, getPath: () => '/data/Polo AI' },
+}))
 
 const { recordStartupCompileCacheStatus } = await import('../diag-events')
 const { setCompileCacheHandoff } = await import('../compile-cache')
@@ -37,21 +39,40 @@ it('writes nothing when no handoff is present (main bundle without the entry)', 
   expect(writtenEvents.length).toBe(before)
 })
 
-it('records exactly status and dir — the whitelisted fields, nothing else', () => {
+it('records exactly status and dir — the dir RELATIVE to userData, no username (L10)', () => {
   setCompileCacheHandoff({ status: 'enabled', dir: '/data/Polo AI/node-compile-cache/v22.21.1-x' })
   recordStartupCompileCacheStatus()
   expect(writtenEvents).toEqual([
     {
       event: 'compile_cache_status',
       status: 'enabled',
-      dir: '/data/Polo AI/node-compile-cache/v22.21.1-x',
+      dir: 'node-compile-cache/v22.21.1-x',
     },
   ])
 })
 
+it('keeps the instance suffix visible in the relative dir (L10)', () => {
+  setCompileCacheHandoff({ status: 'enabled', dir: '/data/Polo AI/instance-2/node-compile-cache/v22.21.1-x' })
+  recordStartupCompileCacheStatus()
+  expect(writtenEvents.at(-1)).toEqual({
+    event: 'compile_cache_status',
+    status: 'enabled',
+    dir: 'instance-2/node-compile-cache/v22.21.1-x',
+  })
+})
+
+it('drops the dir when it is NOT under userData — no absolute path can leak (L10)', () => {
+  setCompileCacheHandoff({ status: 'enabled', dir: '/elsewhere/username/cache' })
+  recordStartupCompileCacheStatus()
+  expect(writtenEvents.at(-1)).toEqual({
+    event: 'compile_cache_status',
+    status: 'enabled',
+  })
+})
+
 it('consumes the handoff — a second call cannot double-write the record', () => {
   recordStartupCompileCacheStatus()
-  expect(writtenEvents.length).toBe(1)
+  expect(writtenEvents.length).toBe(3)
 })
 
 it('records the no-data-dir fallback without a dir field', () => {
