@@ -46,6 +46,14 @@ import {
   type SystemSkillRow,
 } from './project-skills-utils'
 
+/**
+ * R3: the shared selected-row highlight for the three groups (project / space /
+ * system). One module constant so the value — an arbitrary inset-shadow class
+ * the shadow rule currently flags — is spelled exactly once; the named
+ * utility class / allowlist cleanup is a tracked follow-up.
+ */
+const selectedSkillRowClassName = 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+
 export interface ProjectSkillsListPanelProps {
   scope: ProjectSkillsScope
   /** Optional externally loaded project skills (falls back to pskillList). */
@@ -538,7 +546,7 @@ export function ProjectSkillsListPanel({
                       className={cn(
                         'group flex items-center gap-2 rounded-[8px] px-2 py-2 cursor-pointer transition-colors',
                         isSelected
-                          ? 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+                          ? selectedSkillRowClassName
                           : 'hover:bg-foreground/[0.04]',
                       )}
                     >
@@ -629,7 +637,7 @@ export function ProjectSkillsListPanel({
                         'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
                         onSelectSpaceSkill ? 'cursor-pointer' : '',
                         isSelected
-                          ? 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+                          ? selectedSkillRowClassName
                           : 'hover:bg-foreground/[0.04]',
                       )}
                     >
@@ -703,7 +711,7 @@ export function ProjectSkillsListPanel({
                         'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
                         onSelectSystemSkill ? 'cursor-pointer' : '',
                         isSelected
-                          ? 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+                          ? selectedSkillRowClassName
                           : 'hover:bg-foreground/[0.04]',
                       )}
                     >

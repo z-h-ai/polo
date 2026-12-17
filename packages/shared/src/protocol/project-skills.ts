@@ -124,7 +124,7 @@ export const ProjectCallableSkillSchema = z.object({
   icon: z.string().nullable(),
   /** 'system' = built into the app, read-only, always appended last. */
   source: z.enum(['project', 'space', 'system']),
-  /** Project skills only (the project-skill row id); null for space skills. */
+  /** Project skills only (the project-skill row id); null for space and system skills. */
   skillId: z.string().nullable(),
   /** Display name of the owning space for space skills; null when unknown. */
   spaceName: z.string().nullable(),

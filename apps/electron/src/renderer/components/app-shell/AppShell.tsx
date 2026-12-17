@@ -1142,9 +1142,6 @@ function AppShellContent({
 
   // Skills state (workspace-scoped)
   const [skills, setSkills] = React.useState<LoadedSkill[]>([])
-  // POO-403 U3: the read-only system skill selected in the skills page
-  // (at most one bundled row exists).
-  const [selectedSystemSkillSlug, setSelectedSystemSkillSlug] = useState<string | null>(null)
   const availableCreatorSkillVersions = useCreatorSkillSafetyMonitor(
     skills,
     activeWorkspaceId || undefined,
@@ -2286,6 +2283,9 @@ function AppShellContent({
   const [projectSkillsViewOpen, setProjectSkillsViewOpen] = useState(false)
   const [selectedProjectSkillId, setSelectedProjectSkillId] = useState<string | null>(null)
   const [selectedSpaceSkillSlug, setSelectedSpaceSkillSlug] = useState<string | null>(null)
+  // POO-403 U3: the read-only system skill selected in the skills page
+  // (at most one bundled row exists).
+  const [selectedSystemSkillSlug, setSelectedSystemSkillSlug] = useState<string | null>(null)
   const [projectSkillsMain, setProjectSkillsMain] = useState<'detail' | 'review'>('detail')
   const [projectSkillsHistoryOpen, setProjectSkillsHistoryOpen] = useState(false)
   const [projectSkillsList, setProjectSkillsList] = useState<ProjectSkill[]>([])
