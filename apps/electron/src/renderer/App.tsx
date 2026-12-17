@@ -2875,14 +2875,16 @@ export default function App() {
       optimisticUserMessageId = userMessage.id
 
       // POO-415 review: the rollback below must restore everything the
-      // optimistic write touches, so capture the pre-send list timestamp.
+      // optimistic write touches, so capture the pre-send list timestamp and
+      // the exact timestamp this write stamps.
       const preSendLastMessageAt = store.get(sessionAtomFamily(sessionId))?.lastMessageAt
+      const optimisticLastMessageAt = Date.now()
 
       // Optimistic UI update - add user message and set processing state
       updateSessionById(sessionId, (s) => ({
         messages: [...s.messages, userMessage],
         isProcessing: true,
-        lastMessageAt: Date.now()
+        lastMessageAt: optimisticLastMessageAt
       }))
 
       // POO-415 (rule 01): for a plain-text send the account check runs AFTER
@@ -2895,12 +2897,17 @@ export default function App() {
       // ran the check before their store step above — it never runs twice.
       if (!hasAttachmentsForSend && await checkAdminAccountDisabledBeforeSend()) {
         updateSessionById(sessionId, (s) => ({
-          // POO-415 review: restore the pre-send values, not hardcoded ones —
-          // isProcessing: false would stamp over a still-running previous
-          // turn on a mid-stream append, and leaving lastMessageAt bumped
-          // would float a BLOCKED send to the top of the session list.
-          isProcessing: sendingMidStream,
-          lastMessageAt: preSendLastMessageAt,
+          // POO-415 review: the pre-send capture is a FALLBACK, not a verdict
+          // about the present. The previous turn may have settled while the
+          // check was in flight — an idle session must not be left stamped
+          // processing — and a second send blocked in the same window must
+          // not resurrect the flag its rollback already cleared: only a send
+          // that appended to a RUNNING turn keeps the current flag.
+          // lastMessageAt is restored only while it still holds THIS send's
+          // optimistic timestamp, so a newer send's bump is never rolled
+          // back and a blocked send never floats the list.
+          isProcessing: sendingMidStream ? s.isProcessing : false,
+          lastMessageAt: s.lastMessageAt === optimisticLastMessageAt ? preSendLastMessageAt : s.lastMessageAt,
           messages: optimisticUserMessageId
             ? stripFailedOptimisticMessage(s.messages, optimisticUserMessageId)
             : s.messages,
@@ -2978,10 +2985,11 @@ export default function App() {
       // draft already returned through applySendFailure above).
       handleProjectLostError(error, store.get(sessionMetaMapAtom).get(sessionId)?.projectId)
       updateSessionById(sessionId, (s) => ({
-        // POO-415 review: restore the pre-send flag — on a mid-stream append
-        // a hardcoded false would stamp over the previous turn that is still
-        // running.
-        isProcessing: sendingMidStream,
+        // POO-415 review: the pre-send capture is a FALLBACK, not a verdict
+        // about the present — the previous turn may have settled while the
+        // send was failing, so only a send that appended to a RUNNING turn
+        // keeps the current flag; every other failure clears it.
+        isProcessing: sendingMidStream ? s.isProcessing : false,
         messages: optimisticUserMessageId
           ? stripFailedOptimisticMessage(s.messages, optimisticUserMessageId)
           : s.messages,
