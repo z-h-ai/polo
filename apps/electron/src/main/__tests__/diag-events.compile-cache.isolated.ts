@@ -32,7 +32,7 @@ mock.module('electron', () => ({
 }))
 
 const { recordStartupCompileCacheStatus } = await import('../diag-events')
-const { setCompileCacheHandoff } = await import('../compile-cache')
+const { compileCacheFailureReason, setCompileCacheHandoff } = await import('../compile-cache')
 
 it('writes nothing when no handoff is present (main bundle without the entry)', () => {
   const before = writtenEvents.length
@@ -98,6 +98,43 @@ it('passes the handoff\'s errno reason through to the record (N4: a code, not te
 
 it('omits the reason KEY entirely when the handoff carries none', () => {
   setCompileCacheHandoff({ status: 'failed', dir: '/data/Polo AI/node-compile-cache' })
+  recordStartupCompileCacheStatus()
+  const event = writtenEvents.at(-1)!
+  expect('reason' in event).toBe(false)
+  expect(event).toEqual({
+    event: 'compile_cache_status',
+    status: 'failed',
+    dir: 'node-compile-cache',
+  })
+})
+
+it('turns the real-machine description-only failure into a reason CODE (PERFM-02: failed + ENOTDIR)', () => {
+  // A plain file occupying the cache-directory path: Electron 39 (Node
+  // 22.21) reports {"status":0,"message":"Cannot create cache directory:
+  // not a directory"} — no E… token in the message, only the errno
+  // description. The reason must still be the bare code, never the text.
+  const reason = compileCacheFailureReason('Cannot create cache directory: not a directory')
+  expect(reason).toBe('ENOTDIR')
+  setCompileCacheHandoff({ status: 'failed', dir: '/data/Polo AI/node-compile-cache', reason })
+  recordStartupCompileCacheStatus()
+  expect(writtenEvents.at(-1)).toEqual({
+    event: 'compile_cache_status',
+    status: 'failed',
+    dir: 'node-compile-cache',
+    reason: 'ENOTDIR',
+  })
+})
+
+it('records failed WITHOUT a reason key when nothing maps the failure to a code', () => {
+  // Mirrors the entry's wiring: an unrecognized reason never becomes a
+  // `reason` field (no raw message fragments in the diag log, N4).
+  const reason = compileCacheFailureReason('Cannot create cache directory: unexpected internal condition')
+  expect(reason).toBeUndefined()
+  setCompileCacheHandoff(
+    reason === undefined
+      ? { status: 'failed', dir: '/data/Polo AI/node-compile-cache' }
+      : { status: 'failed', dir: '/data/Polo AI/node-compile-cache', reason },
+  )
   recordStartupCompileCacheStatus()
   const event = writtenEvents.at(-1)!
   expect('reason' in event).toBe(false)

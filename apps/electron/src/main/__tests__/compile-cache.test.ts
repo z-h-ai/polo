@@ -103,6 +103,26 @@ describe('compileCacheFailureReason (the errno code only — never free text, N4
     expect(compileCacheFailureReason(42)).toBeUndefined()
     expect(compileCacheFailureReason('/Users/name/Library/Application Support/Polo AI/node-compile-cache')).toBeUndefined()
   })
+
+  it('maps Node\'s errno DESCRIPTIONS back to their codes when the message carries no E… token (PERFM-02, real-machine mode)', () => {
+    // Exactly what Electron 39 (Node 22.21) reports when a plain file
+    // occupies the cache directory path — status FAILED, message without
+    // any E… code: {"status":0,"message":"Cannot create cache directory:
+    // not a directory"}.
+    expect(compileCacheFailureReason('Cannot create cache directory: not a directory')).toBe('ENOTDIR')
+    expect(compileCacheFailureReason('Cannot create cache directory: permission denied')).toBe('EACCES')
+    expect(compileCacheFailureReason('Cannot create cache directory: read-only file system')).toBe('EROFS')
+  })
+
+  it('keeps a token-level errno ahead of a description match', () => {
+    // The description table holds "not a directory" → ENOTDIR, but the
+    // token scan runs first and over both texts.
+    expect(compileCacheFailureReason('Cannot create cache directory: not a directory, EACCES elsewhere')).toBe('EACCES')
+  })
+
+  it('returns undefined when neither tokens nor errno descriptions match', () => {
+    expect(compileCacheFailureReason('Cannot create cache directory: unexpected internal condition')).toBeUndefined()
+  })
 })
 
 describe('entry.ts wiring (source-level: the require target is the helper)', () => {

@@ -1,7 +1,8 @@
 /**
  * POO-413 (PERF-M1) — pure helpers behind the bootstrap entry
  * (`./entry.ts` → `dist/entry.cjs`), split out so bun test can exercise them
- * without loading Electron: this module imports nothing but `path`.
+ * without loading Electron: this module statically imports nothing but
+ * `path` (the failure path requires `util` lazily — see below).
  *
  * The entry must stay tiny (≤ 8 KB bundled, gated by
  * `scripts/assert-production-electron-output.ts`), so everything it needs is
@@ -89,6 +90,93 @@ export interface CompileCacheStatusHandoff {
 const ERRNO_CODE_PATTERN = /^E[A-Z0-9]{2,}$/
 
 /**
+ * Minimal errno-description fallback, used ONLY where
+ * `util.getSystemErrorMap` does not exist (bun's test runner — bun 1.3
+ * implements `getSystemErrorName` but not the map). Production always runs
+ * on Electron's Node, which has the map, so the dynamic table below is the
+ * only shipped path; this list exists so the unit tests can pin the same
+ * mapping under bun. Descriptions are copied verbatim from Node's own error
+ * table and cover the failure modes a cache-directory creation can
+ * realistically hit — never a second source of truth to grow by hand.
+ */
+const FALLBACK_ERRNO_DESCRIPTIONS: ReadonlyArray<readonly [string, string]> = [
+  ['ENOTDIR', 'not a directory'],
+  ['EACCES', 'permission denied'],
+  ['EROFS', 'read-only file system'],
+  ['ENOENT', 'no such file or directory'],
+  ['EEXIST', 'file already exists'],
+  ['EISDIR', 'is a directory'],
+  ['ENOSPC', 'no space left on device'],
+  ['ENAMETOOLONG', 'name too long'],
+  ['EPERM', 'operation not permitted'],
+]
+
+/** Longest description first, so the most specific match wins. */
+interface ErrnoDescriptionEntry {
+  readonly code: string
+  readonly description: string
+}
+
+/**
+ * Node's errno table — `Map<errno number, [code, description]>` — or
+ * `undefined` where it does not exist. The require is lazy on purpose: the
+ * entry bundle is a CJS chunk under a hard ≤ 8 KB budget, and a static ESM
+ * import of a builtin drags esbuild's `__toESM` interop helpers into it
+ * (~1.5 KB for this one import) — while the table is only ever needed on a
+ * failure, never at startup. Probing via `typeof` (instead of importing)
+ * also degrades cleanly on bun's test runner, which (as of bun 1.3) does
+ * not export `getSystemErrorMap` at all.
+ */
+function getSystemErrorMapSafe(): Map<number, [string, string]> | undefined {
+  try {
+    const util = require('util') as typeof import('util')
+    return typeof util.getSystemErrorMap === 'function' ? util.getSystemErrorMap() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+let errnoDescriptionIndex: ReadonlyArray<ErrnoDescriptionEntry> | undefined
+
+/**
+ * Reverse index: Node's OWN errno description → code, built lazily (once a
+ * failure message actually needs it) from `util.getSystemErrorMap()`
+ * (errno → [code, description], e.g. ENOTDIR → "not a directory"). Sorted
+ * longest-description-first because the texts are substring-matched: a
+ * longer description ("file already exists") must be tested before any
+ * shorter description contained in it. Descriptions are lowercased for the
+ * same case-insensitive match.
+ */
+function getErrnoDescriptionIndex(): ReadonlyArray<ErrnoDescriptionEntry> {
+  if (errnoDescriptionIndex !== undefined) return errnoDescriptionIndex
+  const entries: ErrnoDescriptionEntry[] = []
+  const systemErrorMap = getSystemErrorMapSafe()
+  if (systemErrorMap !== undefined) {
+    for (const [code, description] of systemErrorMap.values()) {
+      if (ERRNO_CODE_PATTERN.test(code) && typeof description === 'string' && description !== '') {
+        entries.push({ code, description: description.toLowerCase() })
+      }
+    }
+  } else {
+    for (const [code, description] of FALLBACK_ERRNO_DESCRIPTIONS) {
+      entries.push({ code, description })
+    }
+  }
+  entries.sort((a, b) => b.description.length - a.description.length)
+  errnoDescriptionIndex = entries
+  return entries
+}
+
+/** The errno whose description appears in `text`, most specific first. */
+function errnoCodeFromDescription(text: string): string | undefined {
+  const haystack = text.toLowerCase()
+  for (const { code, description } of getErrnoDescriptionIndex()) {
+    if (haystack.includes(description)) return code
+  }
+  return undefined
+}
+
+/**
  * The errno code inside a compile-cache failure — and nothing else.
  * Accepts a message string or an Error(-like) value. A `code` that matches
  * `/^E[A-Z0-9]{2,}$/` AS A WHOLE is returned directly. Otherwise the `code`
@@ -96,9 +184,16 @@ const ERRNO_CODE_PATTERN = /^E[A-Z0-9]{2,}$/
  * errno-shaped token wins — except a bare `ERR` token, the fragment an
  * `ERR_`-prefixed internal code (`ERR_INVALID_ARG_VALUE`, …) splits into:
  * it passes the pattern but is not an errno, so it is skipped (its other
- * fragments never start with `E`). Returns `undefined` when there is no
- * such token, so a handoff either carries a code or no `reason` at all —
- * never any other text (N4).
+ * fragments never start with `E`).
+ *
+ * Last resort (the real-machine mode, PERFM-02): when the text carries no
+ * errno-shaped token at all, it is substring-matched against the errno
+ * descriptions of Node's own error table (`getErrnoDescriptionIndex` above,
+ * longest first) — e.g. Electron 39's `module.enableCompileCache()` against
+ * a cache directory occupied by a plain file reports `{"status":0,
+ * "message":"Cannot create cache directory: not a directory"}`, which maps
+ * to ENOTDIR. Returns `undefined` when nothing is recognized, so a handoff
+ * either carries a code or no `reason` at all — never any other text (N4).
  */
 export function compileCacheFailureReason(source: unknown): string | undefined {
   const candidate = source as { code?: unknown; message?: unknown } | string | undefined
@@ -114,6 +209,14 @@ export function compileCacheFailureReason(source: unknown): string | undefined {
     for (const token of text.split(/[^A-Za-z0-9]+/)) {
       if (token !== 'ERR' && ERRNO_CODE_PATTERN.test(token)) return token
     }
+  }
+  // No token anywhere: try the errno descriptions. The token scan has to
+  // complete over BOTH texts first, so a token-level code in any of them
+  // keeps precedence over a description match.
+  for (const text of texts) {
+    if (typeof text !== 'string') continue
+    const fromDescription = errnoCodeFromDescription(text)
+    if (fromDescription !== undefined) return fromDescription
   }
   return undefined
 }
