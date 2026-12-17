@@ -867,6 +867,33 @@ describe('BrowserCDP', () => {
       expect(match.call(save, inner)).toBe(false)
     })
 
+    it('button-input value/alt precede placeholder and title, and the gate is localName', async () => {
+      // Accessibility-name order: a button-type input DISPLAYS its value, so
+      // placeholder/title attributes must not outrank it on the card.
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<input id="mixed" type="submit" value="保存" placeholder="搜索" title="查看">',
+        '<input id="img" type="image" alt="登录" title="查看">',
+        '<input id="upper" type="SUBMIT" value="保存">',
+        '<button id="plain" value="表单值">可见文字</button>',
+        '<button id="typed" type="submit" value="表单值">可见文字</button>',
+      ].join('')
+      const probe = evalProbe(labelDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('mixed'))).toBe('保存')
+      expect(probe.call(q('img'))).toBe('登录')
+      // The type attribute is read case-insensitively ( XHTML too).
+      expect(probe.call(q('upper'))).toBe('保存')
+      // A <button> keeps its probe result — its label reaches facts.name
+      // through innerText and its value attribute is invisible fallback
+      // text; this pins the input-only gate.
+      expect(probe.call(q('plain'))).toBe('')
+      expect(probe.call(q('typed'))).toBe('')
+    })
+
     /** Shared mock for the two-stage landing hit: DOM.getNodeForLocation
      *  answers from a queue of backendNodeIds, DOM.resolveNode maps
      *  backendNodeId→objectId, and Runtime.callFunctionOn runs the REAL

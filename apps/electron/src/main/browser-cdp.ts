@@ -993,25 +993,31 @@ export class BrowserCDP {
             }
           }
           if (labelText) return labelText;
+          // POO-400 DEFECT-02: <input> has no innerText, so button-type
+          // inputs show their value as the only visible label and image
+          // inputs show their alt — the SAME order the accessibility name
+          // uses, so these branches run BEFORE placeholder and title: a
+          // submit button that also carries placeholder/title attributes
+          // must be named 「保存」, not 「搜索」/「查看」. Without these
+          // branches the card falls back to the positional sentence and the
+          // dangerous-word check cannot see e.g. 「保存」 on
+          // <input type=submit value=保存>.
+          // The DOM value property is read on purpose: a dirty value IS
+          // the currently displayed label for button/reset/submit inputs.
+          // Gated on localName (tagName lowercases in XHTML documents) of
+          // the INPUT element itself: a plain <button> keeps its existing
+          // probe result — its label already reaches facts.name through
+          // innerText and its value attribute is only invisible fallback
+          // text, so it must not leak into the card.
+          const type = trim(target.getAttribute('type')).toLowerCase();
+          if (target.localName === 'input') {
+            if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }
+            if (type === 'submit' || type === 'button' || type === 'reset') { const value = trim(target.value); if (value) return value; }
+          }
           const placeholder = trim(target.getAttribute('placeholder'));
           if (placeholder) return placeholder;
           const title = trim(target.getAttribute('title'));
           if (title) return title;
-          // POO-400 DEFECT-02: <input> has no innerText, so button-type
-          // inputs show their value as the only visible label and image
-          // inputs show their alt. Without these branches the card falls
-          // back to the positional sentence and the dangerous-word check
-          // cannot see e.g. 「保存」 on <input type=submit value=保存>.
-          // The DOM value property is read on purpose: a dirty value IS
-          // the currently displayed label for button/reset/submit inputs.
-          // Gated on the INPUT element itself: a plain <button> keeps its
-          // existing probe result (its label already reaches facts.name
-          // through innerText).
-          const type = trim(target.getAttribute('type')).toLowerCase();
-          if (target.tagName === 'INPUT') {
-            if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }
-            if (type === 'submit' || type === 'button' || type === 'reset') { const value = trim(target.value); if (value) return value; }
-          }
           return '';
         }` });
         // Review P3-A: same 500-char bound as `name`/pageTitle.
