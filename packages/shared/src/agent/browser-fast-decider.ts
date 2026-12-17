@@ -26,8 +26,9 @@ import { BROWSER_TOOL_ACTION_MENU } from './browser-tool-runtime.ts';
 import { DEFAULT_DANGEROUS_PATTERN } from './browser-agreement-policy.ts';
 import { withTimeout } from './llm-tool.ts';
 import { getBrowserFastDeciderConfig } from '../config/storage.ts';
-import { getLlmCredentialKey, type LlmConnection } from '../config/llm-connections.ts';
+import { type LlmConnection } from '../config/llm-connections.ts';
 import { startInvocationCredentialProxy } from '../credentials/invocation-credential-proxy.ts';
+import type { CredentialId } from '../credentials/types.ts';
 import type { ManagedBillingHooks } from '../credentials/managed-billing-observation.ts';
 
 // ============================================================================
@@ -377,7 +378,7 @@ export interface ManagedBrowserTransport {
  */
 export function createBrowserFastDecider(deps: {
   resolveTransport: () => Promise<ManagedBrowserTransport>;
-  resolveApiKey: (credentialKey: string) => Promise<string | null>;
+  resolveApiKey: (id: CredentialId) => Promise<string | null>;
   getConfig?: () => ReturnType<typeof getBrowserFastDeciderConfig>;
 }): BrowserFastDeciderFn & { dispose(): Promise<void> } {
   const pending = new Set<Promise<FastDeciderResult>>();
@@ -426,7 +427,11 @@ export function createBrowserFastDecider(deps: {
         const missing: FastDeciderPathOutcome[] = BROWSER_FAST_MODELS.filter(p => !allowed.has(p.model))
           .map(p => ({ ...p, command: null, latencyMs: 0, error: 'Model is not in the current Admin catalog' }));
         if (!available.length) return { suggestedCommand: null, agreement: 'none', dangerous: false, paths: missing };
-        const apiKey = await deps.resolveApiKey(getLlmCredentialKey(connection.slug, 'api_key'));
+        // POO-400 DEFECT-01: pass the credential Id object (the CredentialManager
+        // store key) — a config-store key string like `llm::<slug>::api_key` can
+        // never be parsed by the credential layer and made the fast layer
+        // permanently unavailable in managed deployments.
+        const apiKey = await deps.resolveApiKey({ type: 'llm_api_key', connectionSlug: connection.slug });
         assertCurrent();
         if (!apiKey) throw new Error('Managed Polo credential is unavailable');
         let baseUrl: string, capability: string;

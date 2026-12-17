@@ -349,6 +349,12 @@ export function isValidSlug(slug: string): boolean {
  * Get credential key for an LLM connection.
  * Format: llm::{slug}::{credentialType}
  *
+ * @deprecated This is the key format used inside connection configuration,
+ * not an account string the credential store can resolve. To read a
+ * connection's stored credential, use the credential Id
+ * `{ type: 'llm_api_key', connectionSlug }` instead (e.g. via
+ * `CredentialManager.getLlmApiKey`).
+ *
  * @param slug - Connection slug
  * @param credentialType - Type of credential ('api_key' or 'oauth_token')
  * @returns Credential key string
