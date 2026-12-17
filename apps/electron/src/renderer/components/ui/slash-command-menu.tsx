@@ -4,7 +4,7 @@ import { Command as CommandPrimitive } from 'cmdk'
 import { Check, Minimize2, NotebookPen } from 'lucide-react'
 import { Icon_Folder } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
-import { filterBySearchQuery } from '@polo-ai/shared/search'
+import { filterBySearchQuery, preloadPinyinMatcher } from '@polo-ai/shared/search'
 import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
 import {
   buildPromptTemplatesSection,
@@ -847,6 +847,17 @@ export function useInlineSlashCommand({
     // POO-305 D3: the trigger recognizes Han characters and `-` (`/整` opens).
     const slashFilter = matchSlashTrigger(textBeforeCursor)
     const slashMatch = slashFilter !== null
+
+    // POO-414 review: kick the pinyin preload as soon as a `/` trigger is
+    // detected. The no-matches branch below closes the panel WITHOUT rendering
+    // InlineSlashCommand, so the panel's own usePinyinMatcherRefresh retry
+    // never fires — while the matcher is still loading, a pinyin-only filter
+    // (`/zlbz`) screens to zero rows and the panel closes even though results
+    // exist one module-load later. Idempotent; resets its cached promise on
+    // failure, so this is also the retry path for a failed startup prefetch.
+    if (slashMatch) {
+      void preloadPinyinMatcher().catch(() => {})
+    }
 
     // Only show menu if we have sections with items
     const hasItems = sections.some(s => s.items.length > 0)
