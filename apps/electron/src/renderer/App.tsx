@@ -999,8 +999,10 @@ export default function App() {
   // context version share one in-flight promise so `sessions:get` fires once
   // per context. A settled load (or the internal rollback retry, which clears
   // the entry first) always starts a fresh one, and a load for a NEW context
-  // version never joins an older one.
-  const sessionsLoadInFlightRef = useRef<{ contextVersion: number; promise: Promise<void> } | null>(null)
+  // version never joins an older one. POO-415 review: the account session
+  // epoch rides the key too — an in-flight load of a superseded account must
+  // never be joined by (or serve) the new account's shell entry.
+  const sessionsLoadInFlightRef = useRef<{ contextVersion: number; accountSessionEpoch: number; promise: Promise<void> } | null>(null)
   // The rollback retries live inside runSessionListLoad but must start a
   // FRESH wrapped load; the ref breaks the wrapper↔body reference cycle.
   const loadSessionsFromServerRef = useRef<() => Promise<void>>(() => Promise.resolve())
@@ -1133,10 +1135,15 @@ export default function App() {
   // POO-415: single-flight wrapper — see sessionsLoadInFlightRef above.
   const loadSessionsFromServer = useCallback(async () => {
     const contextVersion = productSpaceRef.current.contextVersion
+    const accountSessionEpoch = accountSessionEpochRef.current
     const inFlight = sessionsLoadInFlightRef.current
-    if (inFlight && inFlight.contextVersion === contextVersion) return inFlight.promise
+    if (
+      inFlight
+      && inFlight.contextVersion === contextVersion
+      && inFlight.accountSessionEpoch === accountSessionEpoch
+    ) return inFlight.promise
     const promise = runSessionListLoad()
-    sessionsLoadInFlightRef.current = { contextVersion, promise }
+    sessionsLoadInFlightRef.current = { contextVersion, accountSessionEpoch, promise }
     void promise.catch(() => {}).finally(() => {
       if (sessionsLoadInFlightRef.current?.promise === promise) {
         sessionsLoadInFlightRef.current = null
@@ -1171,7 +1178,10 @@ export default function App() {
           toast.error(t('productSpace.rollback.failed'))
         })
     })
-  }, [loadSessionsFromServer])
+    // POO-415 review: the body reads only refs (loadSessionsFromServerRef
+    // carries the current wrapper) — no reactive value is used, and re-
+    // registering on every wrapper identity change would churn the listener.
+  }, [])
 
   const refreshSessionListMetadataFromServer = useCallback(async (options: SessionListRefreshOptions = {}): Promise<Map<string, SessionMeta> | null> => {
     const {
@@ -2720,6 +2730,18 @@ export default function App() {
 
       sendAttemptId = captureSendAttempt(sessionId)
 
+      // POO-415 review fix (S3): the baseline order here is capture → account
+      // check → attachment store. An attachment send keeps that order: the
+      // disabled verdict runs BEFORE any file is persisted into the session
+      // folder or any partial-failure warning bubble is appended, and the
+      // early return needs no rollback because no optimistic bubble exists
+      // yet. The check runs exactly once per send — the no-attachment path
+      // runs it after the optimistic bubble below instead (rule 01).
+      const hasAttachmentsForSend = !!attachments?.length
+      if (hasAttachmentsForSend && await checkAdminAccountDisabledBeforeSend()) {
+        return
+      }
+
       // Capture pre-send processing state so we can flag mid-stream sends
       // for the queued badge (#616 follow-up — covers Pi steer path which
       // returns status 'accepted', not 'queued').
@@ -2855,14 +2877,15 @@ export default function App() {
         lastMessageAt: Date.now()
       }))
 
-      // POO-415 (rule 01): the account check runs AFTER the optimistic bubble
-      // is on screen — the first send no longer waits one admin round trip
-      // (87-243 ms) before the user's own message appears. A DISABLED verdict
-      // still blocks the send: undo the bubble and the processing flag here
-      // (the account-disabled banner itself comes from the check); an
+      // POO-415 (rule 01): for a plain-text send the account check runs AFTER
+      // the optimistic bubble is on screen — the first send no longer waits
+      // one admin round trip (87-243 ms) before the user's own message
+      // appears. A DISABLED verdict still blocks the send: undo the bubble
+      // here (the account-disabled banner itself comes from the check); an
       // unexpected throw from the check falls through to the shared failure
-      // path below, which strips the same bubble.
-      if (await checkAdminAccountDisabledBeforeSend()) {
+      // path below, which strips the same bubble. Attachment sends already
+      // ran the check before their store step above — it never runs twice.
+      if (!hasAttachmentsForSend && await checkAdminAccountDisabledBeforeSend()) {
         updateSessionById(sessionId, (s) => ({
           isProcessing: false,
           messages: optimisticUserMessageId
