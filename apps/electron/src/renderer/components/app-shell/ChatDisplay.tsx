@@ -1777,9 +1777,18 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   }, [pendingPermission, pendingCredential, pendingQuestion])
 
   // Memoize turn grouping - avoids O(n) iteration on every render/keystroke
+  // POO-416 C3: the previous result feeds back into groupMessagesByTurn so
+  // turns with unchanged sources keep their object identity — that lets the
+  // TurnCard memo comparator (activities/response identity checks) skip every
+  // historical card during streaming instead of re-rendering the whole
+  // conversation per text delta.
+  const previousTurnsRef = React.useRef<Turn[]>([])
   const allTurns = React.useMemo(() => {
-    if (!session) return []
-    return groupMessagesByTurn(session.messages, { isSessionProcessing: session.isProcessing })
+    const nextTurns = session
+      ? groupMessagesByTurn(session.messages, { isSessionProcessing: session.isProcessing }, previousTurnsRef.current)
+      : []
+    previousTurnsRef.current = nextTurns
+    return nextTurns
   }, [session?.messages, session?.isProcessing])
 
   // Keep ref in sync for scroll handler

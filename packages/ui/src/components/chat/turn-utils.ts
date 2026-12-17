@@ -95,6 +95,70 @@ export interface AuthRequestTurn {
 
 export type Turn = AssistantTurn | UserTurn | SystemTurn | AuthRequestTurn
 
+// ============================================================================
+// POO-416 C3 — Structural sharing across groupMessagesByTurn calls
+// ============================================================================
+
+/**
+ * What a freshly built turn was made of. A previous turn object may only be
+ * reused when its recorded provenance is EXACTLY the same:
+ * - `sourceMessages` — the sorted message references that produced the turn
+ *   (contiguous slice of the sorted array), compared element-wise by
+ *   reference;
+ * - `consumedExternalMessages` — message references OUTSIDE the turn whose
+ *   data the flush read (the unanswered-queue head's `skillMentions` and any
+ *   steered rows drained into this turn). Same references ⇒ same reads ⇒
+ *   same output, so reuse is sound;
+ * - `isSessionProcessing` — the option value that shaped the turn.
+ *
+ * Recorded in a module-level WeakMap keyed by the turn object: the `Turn`
+ * type stays free of bookkeeping fields (the shared UI package and the
+ * playground keep their shape), and entries die with their turns.
+ */
+interface TurnProvenance {
+  sourceMessages: Message[]
+  consumedExternalMessages: Message[]
+  isSessionProcessing: boolean | undefined
+}
+
+const turnProvenanceByTurn = new WeakMap<Turn, TurnProvenance>()
+
+function recordTurnProvenance(
+  turn: Turn,
+  sourceMessages: Message[],
+  consumedExternalMessages: Message[],
+  isSessionProcessing: boolean | undefined,
+): void {
+  turnProvenanceByTurn.set(turn, { sourceMessages, consumedExternalMessages, isSessionProcessing })
+}
+
+/** Reuse identity key: assistant turns by turnId, standalone turns by their
+ * single message's id (they carry no turnId). */
+function turnReuseKey(turn: Turn): string {
+  switch (turn.type) {
+    case 'assistant': return `assistant:${turn.turnId}`
+    case 'auth-request': return `auth-request:${turn.message.id}`
+    case 'user': return `user:${turn.message.id}`
+    case 'system': return `system:${turn.message.id}`
+  }
+}
+
+/** Element-wise reference equality of the full provenance. Any difference —
+ * one swapped message, one extra/missing key, another option value — means
+ * NO reuse (fresh object), never a guessed reuse. */
+function provenanceMatches(a: TurnProvenance, b: TurnProvenance): boolean {
+  if (a.isSessionProcessing !== b.isSessionProcessing) return false
+  if (a.sourceMessages.length !== b.sourceMessages.length) return false
+  for (let i = 0; i < a.sourceMessages.length; i++) {
+    if (a.sourceMessages[i] !== b.sourceMessages[i]) return false
+  }
+  if (a.consumedExternalMessages.length !== b.consumedExternalMessages.length) return false
+  for (let i = 0; i < a.consumedExternalMessages.length; i++) {
+    if (a.consumedExternalMessages[i] !== b.consumedExternalMessages[i]) return false
+  }
+  return true
+}
+
 /**
  * Build a stable UI identity key for an assistant turn card.
  *
@@ -457,14 +521,26 @@ export interface GroupTurnsOptions {
  *
  * POO-293 B5: the used-skills FIFO dequeue rules are likewise turnId-free —
  * they depend only on WHICH flush site fires (see the rules comment inside).
+ *
+ * POO-416 C3: pass the PREVIOUS result as `previous` (backward-compatible
+ * optional third argument) to let unchanged turns be reused as the SAME
+ * objects. For every fresh turn the function records what it was built from
+ * (sorted message references + the external messages the flush consumed +
+ * the option value, in a module-level WeakMap); a previous turn with the same
+ * key (turnId, or the standalone message id) whose recorded provenance
+ * matches element-wise is returned in place of the fresh one. The returned
+ * value is field-for-field identical to a call without `previous`.
  */
-export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOptions = {}): Turn[] {
+export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOptions = {}, previous?: Turn[]): Turn[] {
   // Sort by timestamp for correct chronological order
   // This ensures correct turn grouping even if messages are added out of order during streaming
   const sortedMessages = [...messages].sort((a, b) => a.timestamp - b.timestamp)
 
   const turns: Turn[] = []
   let currentTurn: AssistantTurn | null = null
+  // POO-416 C3: the sorted message references that built the OPEN turn —
+  // recorded into the WeakMap when the turn is flushed, then reset.
+  let currentTurnSourceMessages: Message[] = []
   // POO-293: FIFO queue of user messages that have not been answered yet. An
   // assistant turn's named used-skills come from the QUEUE HEAD's
   // skillMentions snapshot, so a queued / steer message the user sends while
@@ -552,6 +628,10 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     const queueHeadAtFlush = unansweredUserMessages[0]
     const lookahead = lookAfterCurrentFlushSite()
     const drainedMentionSnapshots: Message['skillMentions'][] = []
+    // POO-416 C3: the steered rows drained INTO this turn are inputs to its
+    // usedSkills — captured as references and recorded in the provenance so
+    // structural sharing can verify them.
+    const drainedSteeredMessages: Message[] = []
     if (dequeueAnsweredUserMessage === 'always' || (dequeueAnsweredUserMessage && flushedTurn)) {
       unansweredUserMessages.shift()
       // POO-293 B6 (rule 8) with the B7 delayed judgment: the drain rides
@@ -569,7 +649,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // drains; `undefined` (direct sends, queued, legacy rows) never.
       if (lookahead !== 'work-first') {
         while (unansweredUserMessages[0]?.steered === true) {
-          drainedMentionSnapshots.push(unansweredUserMessages.shift()!.skillMentions)
+          const steeredRow = unansweredUserMessages.shift()!
+          drainedSteeredMessages.push(steeredRow)
+          drainedMentionSnapshots.push(steeredRow.skillMentions)
         }
       }
     }
@@ -653,7 +735,17 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       }
 
       turns.push(currentTurn)
+      // POO-416 C3: record what built this flushed turn — its own sorted
+      // message references plus the external messages the flush consumed
+      // (queue head read for usedSkills, and any steered rows drained in).
+      recordTurnProvenance(
+        currentTurn,
+        currentTurnSourceMessages,
+        queueHeadAtFlush ? [queueHeadAtFlush, ...drainedSteeredMessages] : drainedSteeredMessages,
+        options.isSessionProcessing,
+      )
       currentTurn = null
+      currentTurnSourceMessages = []
     }
   }
 
@@ -673,11 +765,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // (see FlushDequeueDecision), so the head is simply kept; the next
       // turn-ending flush releases it.
       flushCurrentTurn(false)
-      turns.push({
+      const authRequestTurn: Turn = {
         type: 'auth-request',
         message,
         timestamp: message.timestamp,
-      })
+      }
+      recordTurnProvenance(authRequestTurn, [message], [], options.isSessionProcessing)
+      turns.push(authRequestTurn)
       continue
     }
 
@@ -694,11 +788,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // next message lost its own). The head stays queued until a real
       // turn-ending flush below releases it.
       flushCurrentTurn(false)
-      turns.push({
+      const userTurn: Turn = {
         type: 'user',
         message,
         timestamp: message.timestamp,
-      })
+      }
+      recordTurnProvenance(userTurn, [message], [], options.isSessionProcessing)
+      turns.push(userTurn)
       // POO-293: flushed turns read the queue head BEFORE this message is
       // enqueued — the enqueue must stay after flushCurrentTurn().
       unansweredUserMessages.push(message)
@@ -719,7 +815,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
           isComplete: false,
           timestamp: message.timestamp,
         }
+        currentTurnSourceMessages = []
       }
+      currentTurnSourceMessages.push(message)
       const statusActivity: ActivityItem = {
         id: message.id,
         type: 'status',
@@ -746,6 +844,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
             status: 'completed',
             content: message.content,
           }
+          // POO-416 C3: this message's content landed in the turn — it is
+          // part of the turn's provenance.
+          currentTurnSourceMessages.push(message)
         }
       }
       continue  // Don't create a separate system turn
@@ -762,11 +863,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // release the head 'always' — with or without an open turn the error
       // ended whatever the queued message awaited.
       flushCurrentTurn(isInterruption, isInterruption ? true : 'always')
-      turns.push({
+      const systemTurn: Turn = {
         type: 'system',
         message,
         timestamp: message.timestamp,
-      })
+      }
+      recordTurnProvenance(systemTurn, [message], [], options.isSessionProcessing)
+      turns.push(systemTurn)
       continue
     }
 
@@ -785,7 +888,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
           isComplete: false,
           timestamp: message.timestamp,
         }
+        currentTurnSourceMessages = []
       }
+      currentTurnSourceMessages.push(message)
       // Add plan as an activity so it gets time-sorted with other activities
       currentTurn.activities.push({
         id: message.id,
@@ -821,7 +926,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
           isComplete: false,
           timestamp: message.timestamp,
         }
+        currentTurnSourceMessages = []
       }
+      currentTurnSourceMessages.push(message)
       // Always add to current turn (ignoring turnId differences)
       // Pass existing activities for incremental depth calculation
       currentTurn.activities.push(messageToActivity(message, currentTurn.activities))
@@ -847,7 +954,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
             isComplete: false,
             timestamp: message.timestamp,
           }
+          currentTurnSourceMessages = []
         }
+        currentTurnSourceMessages.push(message)
         // Always add to current turn as activity (ignoring turnId differences)
         // Pending messages show as 'running' until we know they're complete
         // Include parentId for intermediate messages to support nesting within subagents
@@ -889,7 +998,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
           isComplete: !message.isStreaming,
           timestamp: message.timestamp,
         }
+        currentTurnSourceMessages = []
       }
+      currentTurnSourceMessages.push(message)
 
       // Set as response on current turn (ignoring turnId differences)
       currentTurn.response = {
@@ -935,6 +1046,41 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
   // queue head); while the session is live this is a snapshot of the turn
   // still in progress, so the queued user message stays queued.
   flushCurrentTurn(false, options.isSessionProcessing === false)
+
+  // POO-416 C3: swap fresh turns for previous turns whose recorded provenance
+  // matches exactly. Anything that cannot prove identity — a turn the caller
+  // built by hand (no provenance entry), a different turnId, one changed
+  // source message, another option value — stays a fresh object. With
+  // identical inputs the reused object is field-for-field what the fresh
+  // computation produced (same sources ⇒ same deterministic output).
+  if (previous && previous.length > 0 && turns.length > 0) {
+    const reuseCandidates = new Map<string, Turn[]>()
+    for (const prevTurn of previous) {
+      if (!turnProvenanceByTurn.has(prevTurn)) continue
+      const key = turnReuseKey(prevTurn)
+      const queue = reuseCandidates.get(key)
+      if (queue) queue.push(prevTurn)
+      else reuseCandidates.set(key, [prevTurn])
+    }
+    if (reuseCandidates.size > 0) {
+      for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
+        const freshTurn = turns[turnIndex]!
+        const freshProvenance = turnProvenanceByTurn.get(freshTurn)
+        if (!freshProvenance) continue
+        const queue = reuseCandidates.get(turnReuseKey(freshTurn))
+        if (!queue || queue.length === 0) continue
+        for (let candidateIndex = 0; candidateIndex < queue.length; candidateIndex++) {
+          const candidate = queue[candidateIndex]!
+          const candidateProvenance = turnProvenanceByTurn.get(candidate)
+          if (!candidateProvenance) continue
+          if (!provenanceMatches(candidateProvenance, freshProvenance)) continue
+          queue.splice(candidateIndex, 1)
+          turns[turnIndex] = candidate
+          break
+        }
+      }
+    }
+  }
 
   return turns
 }
