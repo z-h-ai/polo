@@ -3353,12 +3353,9 @@ describe('POO-415 product-space compute selection cache', () => {
       pullIndex += 1
       if (pullIndex === 1) {
         await gate
-        return {
-          configVersion: 'config-v1',
-          productSpaceId: SCOPE.productSpaceId,
-          connections: [{ ...adminConnection(), slug: 'polo-space-space-1', defaultModel: 'space-model' }],
-          defaultConnection: null,
-        }
+        // A VALID pre-commit selection — the guard under test must fence it
+        // from the cache even though the resolve itself succeeds.
+        return scopedConnectionsResponse('config-v1', 'space-model')
       }
       return scopedConnectionsResponse('config-v2', 'new-space-model')
     }
@@ -3376,9 +3373,15 @@ describe('POO-415 product-space compute selection cache', () => {
     expect(fresh).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
     expect(connectionPulls()).toHaveLength(3)
     release()
-    // The stale resolve never cached: its sync carries no default selection,
-    // so it fails closed without writing anything.
-    await expect(stale).rejects.toThrow('Space compute is not ready')
+    // The stale resolve carries a VALID pre-commit selection, but its commit
+    // lands AFTER the newer table — its own digest clear must not re-earn
+    // freshness (round-2 review, finding 3): it settles without writing the
+    // cache, so the next resolve re-syncs instead of serving the pre-commit
+    // table.
+    expect(await stale).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    const afterStale = await resolveProductSpaceConnection(SCOPE)
+    expect(afterStale).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
+    expect(connectionPulls()).toHaveLength(4)
   })
 
   it('never serves a cached selection across an account/space switch — the resolver clears on a changed scope', async () => {
