@@ -10,17 +10,23 @@ import { devtoolsCspPlugin } from './vite.devtools-csp-plugin'
 // SENTRY_ORG, SENTRY_PROJECT to CI secrets. See CLAUDE.md "Sentry Error Tracking" section.
 // import { sentryVitePlugin } from '@sentry/vite-plugin'
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [
     react({
       babel: {
-        plugins: [
-          // Jotai HMR support: caches atom instances in globalThis.jotaiAtomCache
-          // so that HMR module re-execution returns stable atom references
-          // instead of creating new (empty) atoms that orphan existing data.
-          'jotai/babel/plugin-debug-label',
-          ['jotai/babel/plugin-react-refresh', { customAtomNames: ['atomFamily'] }],
-        ],
+        plugins:
+          command === 'serve'
+            ? [
+                // Jotai HMR support (dev only, POO-414 R3): caches atom instances
+                // in globalThis.jotaiAtomCache so that HMR module re-execution
+                // returns stable atom references instead of creating new (empty)
+                // atoms that orphan existing data. Keeping these out of
+                // `vite build` avoids the babel pass (and its atom-name
+                // bookkeeping) in the shipped bundle.
+                'jotai/babel/plugin-debug-label',
+                ['jotai/babel/plugin-react-refresh', { customAtomNames: ['atomFamily'] }],
+              ]
+            : [],
       },
     }),
     tailwindcss(),
@@ -102,4 +108,4 @@ export default defineConfig({
       'Cross-Origin-Embedder-Policy': 'credentialless',
     },
   }
-})
+}))
