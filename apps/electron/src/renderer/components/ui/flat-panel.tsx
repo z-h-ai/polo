@@ -47,13 +47,15 @@ export function FlatSkillIcon({ icon }: { icon: string | null | undefined }) {
 }
 
 /**
- * 行内「空间」小标签的 i18n 键：只有空间技能带标签，项目技能不带。
- * POO-403 会给 `'system'` 返回 `'chat.skillPicker.systemTag'`（系统技能）。
+ * 行内「空间」小标签的 i18n 键：空间技能带「空间」、内置系统技能带「系统」
+ * （POO-403 U4），项目技能不带。
  */
 export function skillSourceTagKey(source: ProjectCallableSkill['source']): string | undefined {
   switch (source) {
     case 'space':
       return 'chat.skillPicker.spaceTag'
+    case 'system':
+      return 'chat.skillPicker.systemTag'
     default:
       return undefined
   }
