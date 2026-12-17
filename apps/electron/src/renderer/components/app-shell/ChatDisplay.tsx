@@ -812,11 +812,18 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // skills view — the same renderer-local bus the draft cards use. The event
   // carries the session's project binding so AppShell can scope-check it;
   // sessions without a projectId have no skills view to open.
+  // POO-416 review fix 2 (props audit): completed TurnCards skip re-render,
+  // so the frozen callback a card captured kept the session snapshot — a
+  // project binding landing after mount left the click silently inert
+  // (projectId stayed undefined in the frozen closure). Read the CURRENT
+  // session through a ref and keep a stable identity.
+  const openUsedSkillSessionRef = React.useRef(session)
+  openUsedSkillSessionRef.current = session
   const handleOpenUsedSkill = useCallback((skill: UsedSkill) => {
-    const projectId = (session as { projectId?: string } | null)?.projectId
+    const projectId = (openUsedSkillSessionRef.current as { projectId?: string } | null)?.projectId
     if (!projectId) return
     publishOpenUsedSkill({ projectId, skill })
-  }, [session])
+  }, [])
 
   // Input is only disabled when explicitly disabled (e.g., agent needs activation)
   // User can type during streaming - submitting will stop the stream and send
@@ -884,6 +891,79 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
   // Navigation for session branching
   const { navigate } = useNavigation()
+
+  // POO-416 review fix 2: completed TurnCards skip re-render, so the inline
+  // branch closure a card captured froze its session snapshot — the
+  // auto-generated title landing after mount made「分支」name branches from
+  // the STALE title. Read the CURRENT session / createSession / navigation /
+  // i18n through a ref (same discipline as chatReferenceOptionsRef) and keep
+  // a stable identity so the card's frozen reference is always current. The
+  // supportsBranching gate stays at the JSX call site so non-branching
+  // sessions still receive `undefined` (no BranchDropdown rendered).
+  const turnBranchStateRef = React.useRef({
+    session,
+    createSession: appShellContext?.onCreateSession,
+    navigate,
+    t,
+  })
+  turnBranchStateRef.current = {
+    session,
+    createSession: appShellContext?.onCreateSession,
+    navigate,
+    t,
+  }
+  const handleBranchTurn = React.useCallback(async (messageId: string, options?: { newPanel?: boolean }) => {
+    const { session, createSession, navigate, t } = turnBranchStateRef.current
+    // Belt-and-suspenders for a card frozen while the gate was open: if the
+    // session stopped supporting branching since, do nothing (the call-site
+    // gate + the comparator's onBranch check hide the affordance on the next
+    // ChatDisplay render anyway).
+    if (!session?.supportsBranching) return
+    try {
+      const child = await createSession(
+        session.workspaceId,
+        {
+          branchFromMessageId: messageId,
+          branchFromSessionId: session.id,
+          // POO-179: the branch name is persisted session
+          // metadata, so it stays the untranslated baseline
+          // form; localizing it here would freeze a
+          // translation into the session list forever.
+          name: `Branch of ${session.name || 'Untitled'}`,
+          // Keep branch on the same backend/provider by inheriting parent session settings.
+          llmConnection: session.llmConnection,
+          model: session.model,
+          permissionMode: session.permissionMode,
+          workingDirectory: session.workingDirectory,
+          enabledSourceSlugs: session.enabledSourceSlugs,
+        }
+      )
+      navigate(routes.view.allSessions(child.id), { newPanel: resolveBranchNewPanelOption(options) })
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : t('chat.failedToCreateBranch')
+      // POO-205 C6: coded project-binding errors map to
+      // their per-locale copy (the transport preserves
+      // the code; the raw message is the server's
+      // canonical zh-Hans text, not the user's locale).
+      const code = (error as { code?: unknown } | null)?.code
+      // Matching stays on the raw server error text; only the
+      // replacement guidance copy is localized.
+      const message = code === 'BRANCH_PROJECT_MISMATCH'
+        ? t('errors.branchProjectMismatch')
+        : code === 'prj_not_found'
+        // POO-205 C7a: branch source membership is
+        // re-proved server-side — reuse the projects
+        // panel's recovery copy (C1), no new key.
+        ? t('projectMembers.error.notFound')
+        : code === 'PROJECT_CONTEXT_UNAVAILABLE'
+        ? t('errors.projectContextUnavailable')
+        : rawMessage.includes('source and target providers must match')
+        || rawMessage.includes('same provider/backend')
+        ? t('chat.branchProviderMismatch')
+        : rawMessage
+      toast.error(t('toast.couldNotCreateBranch'), { description: message })
+    }
+  }, [])
 
   // Get isDark from useTheme hook for overlay theme
   // This accounts for scenic themes (like Haze) that force dark mode
@@ -1675,12 +1755,20 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     })
   }
 
+  // POO-416 review fix 2 (props audit): same frozen-closure hazard as the
+  // branch handler — a completed card's follow-up「保存并发送」kept the send
+  // gate (session + disabled/connection flags) from its last render, so a
+  // flag flipping afterwards never reached the frozen copy. Read the current
+  // gate through a ref and keep a stable identity.
+  const followUpSendGateRef = React.useRef({ session, isInputDisabled, disableSend, connectionUnavailable, t })
+  followUpSendGateRef.current = { session, isInputDisabled, disableSend, connectionUnavailable, t }
   const handleSaveAndSendFollowUp = useCallback((_target: {
     messageId: string
     annotationId: string
     note: string
     selectedText: string
   }) => {
+    const { session, isInputDisabled, disableSend, connectionUnavailable, t } = followUpSendGateRef.current
     if (!session) return
 
     if (isInputDisabled || disableSend || connectionUnavailable) {
@@ -1696,7 +1784,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         detail: { sessionId: session.id },
       }))
     }, 0)
-  }, [session, isInputDisabled, disableSend, connectionUnavailable])
+  }, [])
 
   // Handle stop request from InputContainer
   // silent=true when redirecting (sending new message), silent=false when user clicks Stop button
@@ -2313,53 +2401,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         compactMode={compactMode}
                         sendMessageKey={sendMessageKey}
                         openAnnotationRequest={openAnnotationRequest}
-                        onBranch={session?.supportsBranching ? async (messageId: string, options?: { newPanel?: boolean }) => {
-                          if (!session) return
-                          try {
-                            const child = await appShellContext.onCreateSession(
-                              session.workspaceId,
-                              {
-                                branchFromMessageId: messageId,
-                                branchFromSessionId: session.id,
-                                // POO-179: the branch name is persisted session
-                                // metadata, so it stays the untranslated baseline
-                                // form; localizing it here would freeze a
-                                // translation into the session list forever.
-                                name: `Branch of ${session.name || 'Untitled'}`,
-                                // Keep branch on the same backend/provider by inheriting parent session settings.
-                                llmConnection: session.llmConnection,
-                                model: session.model,
-                                permissionMode: session.permissionMode,
-                                workingDirectory: session.workingDirectory,
-                                enabledSourceSlugs: session.enabledSourceSlugs,
-                              }
-                            )
-                            navigate(routes.view.allSessions(child.id), { newPanel: resolveBranchNewPanelOption(options) })
-                          } catch (error) {
-                            const rawMessage = error instanceof Error ? error.message : t('chat.failedToCreateBranch')
-                            // POO-205 C6: coded project-binding errors map to
-                            // their per-locale copy (the transport preserves
-                            // the code; the raw message is the server's
-                            // canonical zh-Hans text, not the user's locale).
-                            const code = (error as { code?: unknown } | null)?.code
-                            // Matching stays on the raw server error text; only the
-                            // replacement guidance copy is localized.
-                            const message = code === 'BRANCH_PROJECT_MISMATCH'
-                              ? t('errors.branchProjectMismatch')
-                              : code === 'prj_not_found'
-                              // POO-205 C7a: branch source membership is
-                              // re-proved server-side — reuse the projects
-                              // panel's recovery copy (C1), no new key.
-                              ? t('projectMembers.error.notFound')
-                              : code === 'PROJECT_CONTEXT_UNAVAILABLE'
-                              ? t('errors.projectContextUnavailable')
-                              : rawMessage.includes('source and target providers must match')
-                              || rawMessage.includes('same provider/backend')
-                              ? t('chat.branchProviderMismatch')
-                              : rawMessage
-                            toast.error(t('toast.couldNotCreateBranch'), { description: message })
-                          }
-                        } : undefined}
+                        // POO-416 review fix 2: stable ref-reading handler —
+                        // a completed card's frozen identity stays current.
+                        onBranch={session?.supportsBranching ? handleBranchTurn : undefined}
                         onAddAnnotation={async (messageId, annotation) => {
                           if (!session) return
                           try {

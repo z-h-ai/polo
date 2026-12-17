@@ -160,6 +160,18 @@ function baseSession(id = 'perf'): Session {
   } as Session
 }
 
+/** Epochs keyed by TURN identity, not by snapshot timing. Each assistant
+ * turn renders exactly one mocked markdown leaf, in turn order, so leaf at
+ * DOM index i belongs to turn `a{i}` — the message id the wrapper's turnKey
+ * (`assistant:msg:a{i}`) is derived from. Keying by turn keeps attribution
+ * correct even if leaves are re-created or reordered mid-run. */
+const turnKeyOf = (turnIndex: number): string => `assistant:msg:a${turnIndex}`
+const epochByTurnKey = (nodes: HTMLElement[]): Map<string, number> => {
+  const epochs = new Map<string, number>()
+  nodes.forEach((node, index) => epochs.set(turnKeyOf(index), Number(node.dataset.epoch ?? '0')))
+  return epochs
+}
+
 const streamStart = Date.now()
 /** Realistic text delta: the streaming message grows by one WORD per delta
  * (the response-buffer logic shows content only after enough words AND a
@@ -187,27 +199,32 @@ describe('POO-416 C6-④ history TurnCard render count under streaming', () => {
 
     // Delta 1 flips isProcessing (the session starts streaming): the
     // groupMessagesByTurn options change, so rule 02 mandates ONE full
-    // rebuild at the stream start, and the streaming card sits in its
-    // response-buffer window for the first ~500ms. The render-count contract
-    // covers the INCREMENTS — the baseline is taken once the stream is
-    // settled (buffer resolved, all cards visible).
+    // rebuild at the stream start. THAT commit is the baseline: from delta 2
+    // on, history cards must never render again — across the buffer window,
+    // the buffer resolve AND the whole storm. (The previous baseline at
+    // delta 72 was taken ~70 increments too late and would have missed any
+    // re-render in the first 71.) Baselines are keyed by turn identity; the
+    // streaming card shows no markdown leaf until its response buffer
+    // resolves, so its own baseline is captured when the leaf first appears.
     let streamedContent = 'answer 5'
-    let epochsBaseline: string[] = []
+    let epochsBaseline = new Map<string, number>()
+    let streamingEpochBaseline: number | null = null
     for (let delta = 1; delta <= 200; delta++) {
       streamedContent = `${streamedContent} word${delta}`
       const next = withStreamingContent(session, streamedContent)
       await act(async () => { mountedView.rerender(h(ChatDisplay, { session: next, ...noopProps() })) })
+      const nodes = markdownNodes()
+      if (delta === 1) {
+        epochsBaseline = epochByTurnKey(nodes)
+        expect(epochsBaseline.size).toBe(HISTORY_TURNS - 1)
+      }
+      if (streamingEpochBaseline === null && nodes.length === HISTORY_TURNS) {
+        streamingEpochBaseline = Number(nodes[HISTORY_TURNS - 1]?.dataset.epoch ?? 0)
+      }
       if (delta === 20) {
         // Pause past the response buffer's 500ms minimum — a live stream is
         // seconds old by its twentieth delta.
         await act(async () => { await new Promise(resolve => setTimeout(resolve, 700)) })
-      }
-      if (delta === 72) {
-        // Buffer resolved (the ≥60-word high-confidence threshold cleared on
-        // the way here) and the streaming card visible — the settled stream
-        // state the render-count contract is measured against.
-        epochsBaseline = markdownNodes().map(node => node.dataset.epoch ?? '')
-        expect(epochsBaseline.length).toBe(HISTORY_TURNS)
       }
       if (delta === 120) {
         // Give the streaming card's 300ms content throttle time to advance
@@ -216,16 +233,18 @@ describe('POO-416 C6-④ history TurnCard render count under streaming', () => {
       }
     }
 
-    const epochsAfterStorm = markdownNodes().map(node => node.dataset.epoch)
-    expect(epochsAfterStorm.length).toBe(HISTORY_TURNS)
+    const epochsAfterStorm = epochByTurnKey(markdownNodes())
+    expect(epochsAfterStorm.size).toBe(HISTORY_TURNS)
+    expect(streamingEpochBaseline).not.toBeNull()
     // THE CONTRACT: history cards' markdown leaves never re-rendered across
     // the 199 streaming increments.
     for (let turnIndex = 0; turnIndex < HISTORY_TURNS - 1; turnIndex++) {
-      expect(epochsAfterStorm[turnIndex]).toBe(epochsBaseline[turnIndex])
+      expect(epochsAfterStorm.get(turnKeyOf(turnIndex))).toBe(epochsBaseline.get(turnKeyOf(turnIndex)))
     }
     // Streaming card: its markdown leaf re-rendered as the throttled buffer
     // advanced (visible after the buffer window, updating through the storm).
-    expect(Number(epochsAfterStorm[HISTORY_TURNS - 1])).toBeGreaterThan(Number(epochsBaseline[HISTORY_TURNS - 1]))
+    expect(epochsAfterStorm.get(turnKeyOf(HISTORY_TURNS - 1))!)
+      .toBeGreaterThan(streamingEpochBaseline!)
 
     // The stream ends: the throttle flushes the FINAL content immediately
     // (ResponseCard effect — "streaming ended - show final content").
@@ -237,5 +256,51 @@ describe('POO-416 C6-④ history TurnCard render count under streaming', () => {
 
     // Sanity: the streamed content really landed in the DOM.
     expect(mountedView.container.textContent).toContain('word200')
+  })
+
+  it('a non-turn prop flip (distillWriteDisabled) renders each completed history card exactly once', async () => {
+    // POO-416 review fix 2: the memo comparator historically ignored the
+    // non-turn props, so once the completed cards started skipping renders
+    // (stable callback adapters), an async prop flip froze into the cards'
+    // last rendered value. distillWriteDisabled is the review's named case:
+    // the POO-358 capability verdict lands after mount, and a card frozen at
+    // `false` would keep the historical distill card writable (rule 16).
+    // The comparator must unfreeze each card for EXACTLY that one commit —
+    // not zero (stale prop) and not a per-render storm.
+    const session = baseSession()
+    let view: ReturnType<typeof render>
+    await act(async () => { view = render(h(ChatDisplay, { session, ...noopProps(), distillWriteDisabled: false })) })
+    const mountedView = view!
+
+    const markdownNodes = () => Array.from(mountedView.container.querySelectorAll('[data-testid="mock-markdown"]')) as HTMLElement[]
+    expect(markdownNodes().length).toBe(HISTORY_TURNS)
+    const epochsAtMount = epochByTurnKey(markdownNodes())
+
+    // Flip the non-turn prop WITHOUT touching session/isProcessing — the
+    // turns memo does not recompute, so every card's turn-derived identities
+    // stay identical and only the flipped prop may justify a re-render.
+    await act(async () => { mountedView.rerender(h(ChatDisplay, { session, ...noopProps(), distillWriteDisabled: true })) })
+
+    const epochsAfterFlip = epochByTurnKey(markdownNodes())
+    expect(epochsAfterFlip.size).toBe(HISTORY_TURNS)
+    // The epoch counter is GLOBAL (one increment per markdown leaf render),
+    // so "each card rendered exactly once" is the conjunction of: the flip
+    // commit produced exactly HISTORY_TURNS leaf renders in total, and every
+    // node advanced (no card skipped) — pigeonhole, that is exactly one
+    // render per card. (Per-node `after - before === 1` does NOT hold: the
+    // other cards' MOUNT renders also sit between a node's two values.)
+    const maxEpoch = (epochs: Map<string, number>): number => Math.max(...epochs.values())
+    expect(maxEpoch(epochsAfterFlip) - maxEpoch(epochsAtMount)).toBe(HISTORY_TURNS)
+    for (let turnIndex = 0; turnIndex < HISTORY_TURNS; turnIndex++) {
+      const key = turnKeyOf(turnIndex)
+      expect(epochsAfterFlip.get(key)!).toBeGreaterThan(epochsAtMount.get(key)!)
+    }
+
+    // A follow-up rerender with the SAME prop value must freeze them again.
+    await act(async () => { mountedView.rerender(h(ChatDisplay, { session, ...noopProps(), distillWriteDisabled: true })) })
+    const epochsAfterSettle = epochByTurnKey(markdownNodes())
+    for (let turnIndex = 0; turnIndex < HISTORY_TURNS; turnIndex++) {
+      expect(epochsAfterSettle.get(turnKeyOf(turnIndex))).toBe(epochsAfterFlip.get(turnKeyOf(turnIndex)))
+    }
   })
 })
