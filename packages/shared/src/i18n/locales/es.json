@@ -708,7 +708,6 @@
   "chat.skillPicker.systemTag": "Sistema",
   "chat.sourcesCount": "{{count}} fuentes",
   "chat.sourcesTooltip": "Fuentes",
-  "chat.statusBanner.accountDisabled": "This account has been disabled. Please contact your administrator. The current conversation is preserved.",
   "chat.statusBanner.aiConfigSyncFailed": "AI configuration sync failed",
   "chat.statusBanner.aiConfigSyncing": "Syncing the AI configuration for this space…",
   "chat.statusBanner.billingBudgetExhausted": "El presupuesto del período para este espacio se agotó. El envío está en pausa por ahora.",

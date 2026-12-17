@@ -385,6 +385,13 @@ const appCatalogCacheBehavior: {
 } = {
   denyWriteError: null,
 }
+const credentialStoreBehavior: {
+  // POO-415 review follow-up: simulates a throwing credential-store read
+  // (keychain failure) for exactly ONE call, then self-clears.
+  getAdminTokensError: Error | null
+} = {
+  getAdminTokensError: null,
+}
 const adminSessionEnding = jest.fn(async (_accountId: string) => {})
 const adminSessionStarted = jest.fn(async (_accountId: string) => {})
 const retainedCatalogAppIds = jest.fn(async (
@@ -401,6 +408,11 @@ const mockCredentialManager = {
     return { status: managerState.tokens ? 'found' as const : 'absent' as const }
   },
   async getAdminTokens(): Promise<StoredTokens | null> {
+    if (credentialStoreBehavior.getAdminTokensError) {
+      const error = credentialStoreBehavior.getAdminTokensError
+      credentialStoreBehavior.getAdminTokensError = null
+      throw error
+    }
     return managerState.tokens
   },
   async setAdminTokens(tokens: StoredTokens): Promise<void> {
@@ -836,6 +848,7 @@ beforeEach(() => {
   appCatalogCache.clear()
   appCatalogAccess.clear()
   appCatalogCacheBehavior.denyWriteError = null
+  credentialStoreBehavior.getAdminTokensError = null
 
   adminClientBehavior.login = async () => ({
     accessToken: 'access-token',
@@ -6104,6 +6117,29 @@ describe('POO-415 compute-selection prefetch', () => {
     expect(adminSessionEnding).not.toHaveBeenCalled()
     expect(managerState.tokens).toMatchObject({ accessToken: 'leeway-access-token' })
     expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a throwing credential-store read degrades the prefetch to `failed` instead of escaping the handler', async () => {
+    // POO-415 review follow-up: the token pre-check lives INSIDE the try. A
+    // keychain-level read failure (getAdminTokens throwing) must never escape
+    // a handler that cannot throw — it degrades to `failed` with zero
+    // consequence, exactly like any other prefetch failure.
+    const harness = await setup()
+    credentialStoreBehavior.getAdminTokensError = new Error('keychain unavailable')
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'failed' })
+    // Zero consequence: no admin request at all (the connection table was
+    // never consulted), no session ending, credentials and the trusted mirror
+    // intact.
+    expect(adminClientCalls).toHaveLength(0)
+    expect(connectionCalls()).toHaveLength(0)
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).not.toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+    // The failure was transient (throw-once): the follow-up prefetch walks
+    // the network again and warms the cache as usual.
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: true })
+    expect(connectionCalls()).toHaveLength(1)
   })
 
   it('a deterministic non-session-ending rejection during prefetch leaves all local state alone', async () => {

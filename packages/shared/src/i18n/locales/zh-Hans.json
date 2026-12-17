@@ -708,7 +708,6 @@
   "chat.skillPicker.systemTag": "系统",
   "chat.sourcesCount": "{{count}} 个数据源",
   "chat.sourcesTooltip": "数据源",
-  "chat.statusBanner.accountDisabled": "账号已被禁用，请联系管理员。当前会话内容不受影响。",
   "chat.statusBanner.aiConfigSyncFailed": "AI 配置同步失败",
   "chat.statusBanner.aiConfigSyncing": "正在同步空间 AI 配置…",
   "chat.statusBanner.billingBudgetExhausted": "本空间的周期预算已用完，发送暂时暂停。",
