@@ -356,7 +356,9 @@ export abstract class BaseAgent implements AgentBackend {
    * turn — desktop sources on non-hidden, non-mini sessions ONLY, WITHOUT
    * the edit-popover exception of allowRequestUserInput. When false, a
    * `local_folder_access` prompt is denied with the unattended guidance
-   * before any card is created.
+   * before any card is created. POO-412 (rule 13): in a non-ask mode, being
+   * true also lets personal-folder access pass through the pipeline without
+   * a card.
    */
   allowLocalFolderAsking = false;
   /**

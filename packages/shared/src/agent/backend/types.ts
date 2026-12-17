@@ -838,7 +838,9 @@ export interface AgentBackend {
    * turn — desktop sources on non-hidden, non-mini sessions ONLY (deliberately
    * WITHOUT the edit-popover exception of request_user_input). Every other
    * combination fails closed: the agent denies `local_folder_access` prompts
-   * with the unattended guidance before any card is created.
+   * with the unattended guidance before any card is created. POO-412
+   * (rule 13): in a non-ask mode, being true also lets personal-folder
+   * access pass through the pipeline without a card.
    */
   allowLocalFolderAsking: boolean;
 

@@ -1780,6 +1780,10 @@ export class ClaudeAgent extends BaseAgent {
                   // denied with the unattended guidance BEFORE any card is
                   // created (the legacy "no handler → block with generic
                   // reason" path is replaced for this type by the guidance).
+                  // POO-412 (rule 12): a local_folder_access prompt only
+                  // reaches this path when the effective mode is ask AND the
+                  // session is attended — in the other modes the pipeline
+                  // lets an attended session through without a card.
                   const isFolderAccess = checkResult.promptType === 'local_folder_access';
                   const folderList = (checkResult.folderKeys ?? []).join(', ');
 
