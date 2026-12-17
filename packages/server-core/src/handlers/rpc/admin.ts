@@ -416,8 +416,15 @@ type ProductSpaceConnectionSelection = { connectionSlug: string; model?: string 
  * prefetch resolve must stay zero-consequence on a session-ending auth
  * failure (see `syncAdminConnections`); real callers omit it and keep the
  * existing semantics untouched.
+ *
+ * POO-415 review follow-up: `settling` marks a prefetch flight whose failure
+ * has ALREADY been adjudicated as prefetch-owned (see the sync's catch) and
+ * is only waiting for its in-flight entry to be deleted. A REAL resolve must
+ * never join a settling flight — it would inherit the prefetch's
+ * non-session-ending semantics for its own operation.
  */
-type ProductSpaceAppConnectionResolverOptions = { prefetchIntent?: { prefetch: boolean } }
+type ProductSpacePrefetchIntent = { prefetch: boolean; settling?: boolean }
+type ProductSpaceAppConnectionResolverOptions = { prefetchIntent?: ProductSpacePrefetchIntent }
 let productSpaceAppConnectionResolver: ((scope: ProductSpaceConnectionScope, options?: ProductSpaceAppConnectionResolverOptions) => Promise<ProductSpaceConnectionSelection>) | null = null
 
 /**
@@ -452,9 +459,11 @@ const inFlightProductSpaceSelections = new Map<string, {
   /**
    * POO-415: MUTABLE prefetch intent shared with the running sync. A REAL
    * resolve joining this flight flips it to false so the sync's failure
-   * handling reverts to full real-operation semantics.
+   * handling reverts to full real-operation semantics. The sync's catch sets
+   * `settling` on a prefetch-owned failure so the doomed flight stops
+   * absorbing joiners during the microtasks before its entry is deleted.
    */
-  prefetchIntent: { prefetch: boolean }
+  prefetchIntent: ProductSpacePrefetchIntent
 }>()
 /**
  * POO-415 review: bumped by every clear. An in-flight resolve started under
@@ -515,25 +524,29 @@ async function prefetchProductSpaceSelection(): Promise<AdminPrefetchComputeSele
   const scope = captureTrustedSessionScope()
   if (!scope) return { prefetched: false, reason: 'no-scope' }
   if (!productSpaceAppConnectionResolver) return { prefetched: false, reason: 'unavailable' }
-  // POO-415: never reach `ensureValidTokens`' refresh boundary from a
-  // prefetch. An access token that is expired (or inside isExpired's leeway)
-  // would make that boundary attempt a refresh whose DEFINITE refusal (401 /
-  // TOKEN_REVOKED / ACCOUNT_DISABLED / 403) ends the whole session — exactly
-  // the trigger "idle a while, then open the project page" hits. Give up
-  // here with NO request at all; the next REAL operation re-validates on the
-  // existing path (same `isExpired` the boundary consults).
-  const tokens = await getCredentialManager().getAdminTokens()
-  if (
-    !tokens?.refreshToken
-    || getCredentialManager().isExpired({
-      value: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      expiresAt: tokens.expiresAt,
-    })
-  ) {
-    return { prefetched: false, reason: 'token-expired' }
-  }
   try {
+    // POO-415: never reach `ensureValidTokens`' refresh boundary from a
+    // prefetch. An access token that is expired (or inside isExpired's leeway)
+    // would make that boundary attempt a refresh whose DEFINITE refusal (401 /
+    // TOKEN_REVOKED / ACCOUNT_DISABLED / 403) ends the whole session — exactly
+    // the trigger "idle a while, then open the project page" hits. Give up
+    // here with NO request at all; the next REAL operation re-validates on the
+    // existing path (same `isExpired` the boundary consults).
+    // POO-415 review follow-up: the token pre-check lives INSIDE the try so a
+    // throwing credential-store read (keychain failure) cannot escape a
+    // handler that must never throw — it degrades to `failed` like any other
+    // prefetch failure.
+    const tokens = await getCredentialManager().getAdminTokens()
+    if (
+      !tokens?.refreshToken
+      || getCredentialManager().isExpired({
+        value: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: tokens.expiresAt,
+      })
+    ) {
+      return { prefetched: false, reason: 'token-expired' }
+    }
     await productSpaceAppConnectionResolver(scope, { prefetchIntent: { prefetch: true } })
     return { prefetched: true }
   } catch {
@@ -1113,6 +1126,12 @@ export function registerAdminHandlers(
       && existing.invalidationEpoch === productSpaceSelectionInvalidationEpoch
       && existing.fenceGeneration === getRuntimeFenceGeneration()
       && existing.accountGeneration === getTrustedAccountGeneration()
+      // POO-415 review follow-up: a prefetch flight whose failure the sync's
+      // catch has ALREADY adjudicated as prefetch-owned is SETTLING — it only
+      // awaits its `.finally` cleanup. Joining it in that window would hand
+      // the prefetch's non-session-ending semantics to a real operation, so
+      // the joiner starts its own flight instead.
+      && !existing.prefetchIntent?.settling
     ) {
       // POO-415: a REAL resolve joining a prefetch flight adopts its
       // consequences — from this point the joined sync's failure handling must
@@ -4909,9 +4928,11 @@ async function syncAdminConnections(args: {
    * prefetch sync must never end the session on an auth failure nor run the
    * destructive temporary-failure cleanup; a REAL resolve joining the flight
    * flips the flag (see the resolver's join) so the catch below reads the
-   * live value and reverts to full real-operation semantics.
+   * live value and reverts to full real-operation semantics. When the catch
+   * adjudicates the failure as prefetch-owned it stamps `settling` on this
+   * same object before rethrowing.
    */
-  prefetchIntent?: { prefetch: boolean }
+  prefetchIntent?: ProductSpacePrefetchIntent
 }): Promise<{
   defaultModel?: string
   configVersion: string
@@ -5073,6 +5094,17 @@ async function syncAdminConnections(args: {
     // flipped the flag off (see the resolver's join), and the failure must
     // then keep its full real-operation consequences below.
     const isPrefetchSync = args.prefetchIntent?.prefetch === true
+    if (isPrefetchSync && args.prefetchIntent) {
+      // POO-415 review follow-up: the failure is prefetch-owned. Stamp the
+      // flight SETTLING synchronously, before the rethrow propagates — the
+      // in-flight entry is only deleted a few microtasks later by the
+      // resolver's `.finally`, and a REAL resolve issued inside that window
+      // would otherwise join the doomed flight and inherit the prefetch's
+      // non-session-ending semantics for its own operation. The join refuses
+      // a settling flight, so such a resolve starts its OWN flight with full
+      // real-operation semantics.
+      args.prefetchIntent.settling = true
+    }
     if (isSessionEndingAuthFailure(error)) {
       // POO-415: a PREFETCH runs in the background before the user has acted
       // on anything, so its failure must be zero-consequence — a genuine auth

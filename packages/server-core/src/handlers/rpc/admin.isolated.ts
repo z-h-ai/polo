@@ -6043,6 +6043,99 @@ describe('POO-415 compute-selection prefetch', () => {
     expect(adminSessionEnding).not.toHaveBeenCalled()
   })
 
+  it('a REAL resolve joining an in-flight prefetch runs the FULL real cleanup on a temporary failure', async () => {
+    // POO-415 review follow-up (cleanup parity): once a real resolve has
+    // joined a prefetch flight, the join flipped the intent — the failure
+    // handling must be indistinguishable from a resolve that never had a
+    // prefetch involved. The POO-286 temporary cleanup (keep the current
+    // space's connections, drop the foreign ones, clear the config version,
+    // never end the session) must run exactly as in the no-prefetch case.
+    const harness = await setup()
+    configState.connections = [
+      adminConnection({ slug: 'polo-space-space-a', managedBy: 'admin' }),
+      adminConnection({ slug: 'polo-space-space-b', managedBy: 'admin' }),
+    ]
+    managerState.llmApiKeys.set('polo-space-space-a', 'key-space-a')
+    managerState.llmApiKeys.set('polo-space-space-b', 'key-space-b')
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => { entered.resolve(); return delayed.promise }
+    void harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+      .then(() => null, () => null)
+    await entered.promise
+    // The user hits Enter while the warm-up is in flight; the joined flight
+    // then fails with a temporary (non-auth) error.
+    const real = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    delayed.reject(new TestAdminError('admin outage', 'NETWORK_ERROR'))
+    await expect(real).rejects.toThrow('admin outage')
+    // Identical to the no-prefetch temporary-failure cleanup.
+    expect(configState.connections.map(connection => connection.slug)).toEqual(['polo-space-space-a'])
+    expect(configState.adminConfigVersion).toBeUndefined()
+    expect(managerState.llmApiKeys.get('polo-space-space-a')).toBe('key-space-a')
+    expect(managerState.llmApiKeys.has('polo-space-space-b')).toBe(false)
+    expect(managerState.deletedCredentialSlugs).toEqual(['polo-space-space-b'])
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a token inside the 5-minute leeway window also bails the prefetch out before any request', async () => {
+    const harness = await setup()
+    // Not yet expired — but inside isExpired's 5-minute leeway. Feeding it to
+    // the refresh boundary would START a refresh; the prefetch must refuse
+    // here with NO request at all, exactly like the already-expired case.
+    managerState.tokens = {
+      accessToken: 'leeway-access-token',
+      refreshToken: 'leeway-refresh-token',
+      expiresAt: Date.now() + 60_000,
+      userId: 'user-1',
+      username: 'admin',
+    }
+    let refreshAttempts = 0
+    adminClientBehavior.refresh = async () => {
+      refreshAttempts += 1
+      throw new TestAdminError('refresh refused', 'UNAUTHORIZED', { status: 401 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'token-expired' })
+    expect(refreshAttempts).toBe(0)
+    expect(connectionCalls()).toHaveLength(0)
+    // Zero consequence: the ending callback never fired and the tokens are
+    // exactly as they were.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'leeway-access-token' })
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a deterministic non-session-ending rejection during prefetch leaves all local state alone', async () => {
+    // POO-415 review follow-up (deterministic denial): a business-level
+    // FORBIDDEN is neither session-ending (business RPCs keep the narrower
+    // isSessionEndingAuthFailure set) nor temporary. A REAL resolve in this
+    // spot would run the fail-closed total wipe of ALL managed connections —
+    // the prefetch must rethrow before that branch instead: no session end,
+    // no wipe, no version clear.
+    const harness = await setup()
+    configState.connections = [
+      adminConnection({ slug: 'polo-space-space-a', managedBy: 'admin' }),
+      adminConnection({ slug: 'polo-space-space-b', managedBy: 'admin' }),
+    ]
+    managerState.llmApiKeys.set('polo-space-space-a', 'key-space-a')
+    managerState.llmApiKeys.set('polo-space-space-b', 'key-space-b')
+    const versionBefore = configState.adminConfigVersion
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('space compute denied', 'FORBIDDEN', { status: 403 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'failed' })
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(configState.connections.map(connection => connection.slug).sort())
+      .toEqual(['polo-space-space-a', 'polo-space-space-b'])
+    expect(managerState.llmApiKeys.get('polo-space-space-a')).toBe('key-space-a')
+    expect(managerState.llmApiKeys.get('polo-space-space-b')).toBe('key-space-b')
+    expect(managerState.deletedCredentialSlugs).toEqual([])
+    expect(configState.adminConfigVersion).toBe(versionBefore)
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
   it('a REAL resolve joining an in-flight prefetch shares the single sync', async () => {
     const harness = await setup()
     const response = {
@@ -6082,6 +6175,68 @@ describe('POO-415 compute-selection prefetch', () => {
     expect(adminSessionEnding).toHaveBeenCalledTimes(1)
     expect(managerState.tokens).toBeNull()
     expect(getSyncTrustedProductSpaceAccountId()).toBeNull()
+  })
+
+  it('a REAL resolve issued inside the prefetch-failure window never joins the settling flight', async () => {
+    // POO-415 review follow-up: between the sync's catch adjudicating the
+    // failure as prefetch-owned (the rethrow) and the resolver's `.finally`
+    // deleting the in-flight entry there is a microtask window. A real
+    // resolve issued inside it used to JOIN the doomed flight and inherit
+    // the prefetch's non-session-ending semantics. The test fires the real
+    // resolve EXACTLY inside that window — deterministically, with no
+    // timers — via a one-shot getter on the failing error: the sync's catch
+    // reads `status` while classifying the failure, i.e. synchronously AFTER
+    // the settling stamp and strictly BEFORE the entry cleanup runs.
+    const harness = await setup()
+    const successResponse = {
+      productSpaceId: 'space-a', configVersion: 'space-a-v1', defaultConnection: 'polo-space-space-a',
+      connections: [adminConnection({ slug: 'polo-space-space-a', apiKey: encryptedApiKey('dedicated-a'), defaultModel: 'space-model' })],
+    }
+    let requestIndex = 0
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => {
+      const index = requestIndex++
+      if (index === 0) {
+        entered.resolve()
+        return delayed.promise
+      }
+      // The real resolve's OWN flight (post-fix): a healthy sync.
+      return successResponse
+    }
+    const prefetching = harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    await entered.promise
+    let windowFired = false
+    let real: Promise<unknown> | null = null
+    const windowError = new TestAdminError('admin outage', 'NETWORK_ERROR')
+    Object.defineProperty(windowError, 'status', {
+      configurable: true,
+      get() {
+        if (real === null) {
+          windowFired = true
+          real = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+        }
+        return undefined
+      },
+    })
+    delayed.reject(windowError)
+    // The prefetch RPC only reports `failed` after the sync's catch ran, so
+    // awaiting it proves the window getter did (or did not) fire.
+    expect(await prefetching).toEqual({ prefetched: false, reason: 'failed' })
+    if (real === null || !windowFired) throw new Error('the settling-window getter never fired')
+    // The real resolve started its OWN flight (second network sync) and
+    // succeeds through it — joining the settling flight would have ridden
+    // the doomed request instead (one call total, and the join would flip
+    // `prefetch` off, turning this very failure into a full real-operation
+    // cleanup).
+    const joined: unknown = await real
+    expect(joined).toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(connectionCalls()).toHaveLength(2)
+    // The prefetch-owned failure stayed zero-consequence even though a real
+    // resolve was issued mid-window.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).not.toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
   })
 })
 

@@ -1732,6 +1732,43 @@ describe('ProjectConversationEmptyState compute-selection prefetch (POO-415)', (
     expect(calls.prefetchCalls).toBe(1)
   })
 
+  it('after the 10s window elapses, input and focus each re-arm another warm-up', async () => {
+    const calls = makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    // The throttle reads Date.now() — stub the clock the same way the other
+    // isolated fixtures do, so the 10s window can be advanced deterministically.
+    const realDateNow = Date.now
+    let now = realDateNow()
+    Date.now = () => now
+    try {
+      renderEmptyState(contextValue)
+      await act(async () => {})
+      // The mount warm-up armed the throttle window at `now`.
+      expect(calls.prefetchCalls).toBe(1)
+
+      // Advance past the 10s window: the next input-change re-arm fires
+      // another warm-up (the cache only lives 60s — a user still typing
+      // after the window must not hit the cold path on Enter).
+      now += 10_001
+      fireEvent.click(screen.getByTestId('empty-state-type'))
+      await act(async () => {})
+      expect(calls.prefetchCalls).toBe(2)
+
+      // Another full window later, a composer focus re-arms it again.
+      now += 10_001
+      fireEvent.click(screen.getByTestId('empty-state-focus'))
+      await act(async () => {})
+      expect(calls.prefetchCalls).toBe(3)
+    } finally {
+      Date.now = realDateNow
+    }
+  })
+
   it('a rejected prefetch never breaks rendering or the first send', async () => {
     const calls = makeHarness()
     adminPrefetchImpl = async () => {

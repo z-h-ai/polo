@@ -620,15 +620,13 @@ export default function App() {
     const nextSpaceId = productSpace.activeProductSpaceId ?? null
     billingResetSpaceIdRef.current = nextSpaceId
     if (prevSpaceId !== null && prevSpaceId !== nextSpaceId) {
-      // POO-177: a space switch discards the managed billing classes too —
-      // the new space re-adjudicates on its own first send. account-disabled
-      // keeps standing (unchanged); only its stale reset fact is dropped.
-      const prev = runtimeChatAccessIssueRef.current
-      if (prev === null || isManagedBillingIssue(prev) || prev === 'quota-exhausted') {
-        commitBillingLatch(null)
-      } else {
-        setRuntimeQuotaResetAt(undefined)
-      }
+      // POO-177: a space switch discards the whole billing latch (managed
+      // classes and the period quota with its reset fact alike) — the new
+      // space re-adjudicates on its own first send. POO-415 review: the
+      // account-disabled class that used to keep standing across a switch is
+      // gone — an ACCOUNT_DISABLED verdict now ends the login session through
+      // the shared auth-failure flow instead of latching a banner.
+      commitBillingLatch(null)
       resetBillingLatchLease()
     }
   }, [productSpace.activeProductSpaceId, commitBillingLatch, resetBillingLatchLease])
@@ -2646,9 +2644,7 @@ export default function App() {
   }, [updateSessionById])
 
   const checkAdminAccountDisabledBeforeSend = useCallback(async (): Promise<boolean> => {
-    if (!currentAdminUser || runtimeChatAccessIssue === 'account-disabled') {
-      return runtimeChatAccessIssue === 'account-disabled'
-    }
+    if (!currentAdminUser) return false
 
     // POO-415: a definite ACCOUNT_DISABLED verdict IS the end of the login
     // session — route it through the shared auth-failure flow so the
@@ -2679,7 +2675,6 @@ export default function App() {
   }, [
     currentAdminUser,
     handleAdminAuthFailure,
-    runtimeChatAccessIssue,
   ])
 
   // POO-177 QUOTA-01: the opaque send attempt. Captured BEFORE any send RPC
@@ -2901,11 +2896,15 @@ export default function App() {
       // POO-415 (rule 01): for a plain-text send the account check runs AFTER
       // the optimistic bubble is on screen — the first send no longer waits
       // one admin round trip (87-243 ms) before the user's own message
-      // appears. A DISABLED verdict still blocks the send: undo the bubble
-      // here (the account-disabled banner itself comes from the check); an
-      // unexpected throw from the check falls through to the shared failure
-      // path below, which strips the same bubble. Attachment sends already
-      // ran the check before their store step above — it never runs twice.
+      // appears. A DISABLED verdict still blocks the send, but it no longer
+      // latches a banner: the verdict routes through the shared auth-failure
+      // flow, which takes the workbench — and with it the session table —
+      // down together with the login session. The rollback below is therefore
+      // the defensive fallback for the plain-text path (a no-op once the
+      // session table has been cleared); an unexpected throw from the check
+      // falls through to the shared failure path below, which strips the same
+      // bubble. Attachment sends already ran the check before their store
+      // step above — it never runs twice.
       if (!hasAttachmentsForSend && await checkAdminAccountDisabledBeforeSend()) {
         updateSessionById(sessionId, (s) => ({
           // POO-415 review: the pre-send capture is a FALLBACK, not a verdict
