@@ -17,6 +17,7 @@ import noDirectFileOpen from './eslint-rules/no-direct-file-open.cjs'
 import noInlineSourceAuthCheck from './eslint-rules/no-inline-source-auth-check.cjs'
 import noHardcodedZIndex from './eslint-rules/no-hardcoded-z-index.cjs'
 import noNonstandardShadows from './eslint-rules/no-nonstandard-shadows.cjs'
+import noLucideNamespaceImport from './eslint-rules/no-lucide-namespace-import.cjs'
 
 export default [
   // Ignore patterns
@@ -85,6 +86,12 @@ export default [
           'no-nonstandard-shadows': noNonstandardShadows,
         },
       },
+      // Custom icon rules
+      'craft-icons': {
+        rules: {
+          'no-lucide-namespace-import': noLucideNamespaceImport,
+        },
+      },
     },
     settings: {
       react: {
@@ -132,6 +139,10 @@ export default [
         ],
         allowInlineNone: true,
       }],
+
+      // POO-414 R4: namespace imports of lucide-react defeat tree-shaking and
+      // pulled every icon module into the first-screen renderer closure.
+      'craft-icons/no-lucide-namespace-import': 'error',
 
       // Enforce centralized action registry for keyboard shortcuts
       'no-restricted-imports': ['error', {

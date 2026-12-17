@@ -1,4 +1,4 @@
-import * as Icons from 'lucide-react'
+import { Check, LayoutGrid } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { CatalogApp } from '@polo-ai/shared/admin'
 import { Button } from '@/components/ui/button'
@@ -59,7 +59,7 @@ export function ManageHomeAppsDialog({
         </DialogHeader>
         {apps.length === 0 ? (
           <div className="flex min-h-24 flex-col items-center justify-center rounded-xl border border-dashed border-foreground/15 px-6 text-center">
-            <Icons.LayoutGrid className="mb-2 size-5 text-muted-foreground" />
+            <LayoutGrid className="mb-2 size-5 text-muted-foreground" />
             <p className="text-sm font-medium">{t('homeApps.manage.empty')}</p>
           </div>
         ) : (
@@ -100,7 +100,7 @@ export function ManageHomeAppsDialog({
                           : 'border-foreground/25',
                       )}
                     >
-                      {selected && <Icons.Check className="size-3.5" strokeWidth={2.5} />}
+                      {selected && <Check className="size-3.5" strokeWidth={2.5} />}
                     </span>
                     <AppArtwork app={app} />
                     <span className="min-w-0">

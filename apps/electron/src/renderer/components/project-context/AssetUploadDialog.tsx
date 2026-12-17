@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
-import * as Icons from 'lucide-react'
+import { Check, Copy, Eye, EyeOff, FileArchive, FileUp, FolderOpen, Loader2 } from 'lucide-react'
 import {
   type PcAssetDto,
   type PcCapabilitiesCompat,
@@ -353,7 +353,7 @@ export function AssetUploadForm({
         )}
         data-testid={`${testIdPrefix}-pick`}
       >
-        <Icons.FileUp className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+        <FileUp className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
         <span className="text-[13px] text-foreground">
           {picked ? repickLabel : pickLabel}
         </span>
@@ -385,8 +385,8 @@ export function AssetUploadForm({
               data-testid={`${testIdPrefix}-digest-toggle`}
             >
               {digestRevealed
-                ? <Icons.EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                : <Icons.Eye className="h-3.5 w-3.5" aria-hidden="true" />}
+                ? <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                : <Eye className="h-3.5 w-3.5" aria-hidden="true" />}
             </button>
             <button
               type="button"
@@ -397,8 +397,8 @@ export function AssetUploadForm({
               data-testid={`${testIdPrefix}-digest-copy`}
             >
               {digestCopied
-                ? <Icons.Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                : <Icons.Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                ? <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
             </button>
           </dd>
         </dl>
@@ -409,7 +409,7 @@ export function AssetUploadForm({
           role="status"
           data-testid={`${testIdPrefix}-preparing`}
         >
-          <Icons.Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
           <span>
             {t(prepPhase === 'verifying' ? 'projectContext.upload.verifying' : 'projectContext.upload.preparing')}
           </span>
@@ -455,7 +455,7 @@ export function AssetUploadForm({
           data-testid={`${testIdPrefix}-submitting-note`}
         >
           <span className="flex items-center gap-2">
-            <Icons.Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
             <span>{t('projectContext.upload.submitting')}</span>
             {progressPercent !== null && (
               <span className="shrink-0 tabular-nums" data-testid={`${testIdPrefix}-progress-percent`}>
@@ -854,7 +854,7 @@ export function AssetUploadDialog({
               data-testid="pc-upload-drop-overlay"
             >
               <span className="flex items-center gap-2 text-[13px] font-medium text-accent">
-                <Icons.FileUp className="h-4 w-4" aria-hidden="true" />
+                <FileUp className="h-4 w-4" aria-hidden="true" />
                 {t('projectContext.upload.dropHint')}
               </span>
             </div>
@@ -908,7 +908,7 @@ export function AssetUploadDialog({
                       onClick={() => void pickSmart()}
                       data-testid="pc-upload-pick-smart"
                     >
-                      <Icons.FileUp className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                      <FileUp className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                       <span className="text-[13px] text-foreground">{t('projectContext.upload.batch.pickFiles')}</span>
                       <span className="text-[11px] text-muted-foreground">{t('projectContext.upload.batch.pickFilesHint')}</span>
                     </button>
@@ -919,7 +919,7 @@ export function AssetUploadDialog({
                         onClick={() => void pickFolder()}
                         data-testid="pc-upload-pick-folder"
                       >
-                        <Icons.FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
                         {t('projectContext.upload.batch.pickFolder')}
                       </button>
                       <button
@@ -928,7 +928,7 @@ export function AssetUploadDialog({
                         onClick={() => void pickZip()}
                         data-testid="pc-upload-pick-zip"
                       >
-                        <Icons.FileArchive className="h-3.5 w-3.5" aria-hidden="true" />
+                        <FileArchive className="h-3.5 w-3.5" aria-hidden="true" />
                         {t('projectContext.upload.batch.pickZip')}
                       </button>
                     </div>

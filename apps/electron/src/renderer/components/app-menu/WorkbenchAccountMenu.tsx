@@ -1,6 +1,7 @@
 import { WorkbenchMenuSubContent } from '@/components/ui/workbench-controls'
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
+// eslint-disable-next-line craft-icons/no-lucide-namespace-import -- by-name dynamic icon lookup (Icons[name], POO-414 R4 exception); named imports cannot express it
 import * as Icons from "lucide-react"
 import { isMac } from "@/lib/platform"
 import { useActionLabel } from "@/actions"

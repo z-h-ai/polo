@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { Archive, Bookmark, FileText, MoreHorizontal, Trash2 } from 'lucide-react'
 import type { PcEntrySummaryDto } from '@polo-ai/shared/protocol'
 import {
   DropdownMenu,
@@ -61,7 +61,7 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
         data-testid={`pc-fact-row-asset-${asset.id}`}
         data-selected={selected ? 'true' : 'false'}
       >
-        <Icons.FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span className="truncate text-[13px] font-medium text-foreground" title={asset.name}>
@@ -74,7 +74,7 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
             <span>{formatAssetDate(markedAt)}</span>
           </div>
         </div>
-        <Icons.Bookmark
+        <Bookmark
           className="h-4 w-4 shrink-0 text-accent"
           fill="currentColor"
           aria-hidden="true"
@@ -147,13 +147,13 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
                 data-testid={`pc-fact-menu-${entry.id}`}
                 className="rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
               >
-                <Icons.MoreHorizontal className="h-4 w-4" />
+                <MoreHorizontal className="h-4 w-4" />
               </button>
             </DropdownMenuTrigger>
             <StyledDropdownMenuContent align="end" sideOffset={6}>
               {onArchive && (
                 <StyledDropdownMenuItem onClick={() => onArchive(entry)} data-testid={`pc-fact-action-archive-${entry.id}`}>
-                  <Icons.Archive className="h-3.5 w-3.5" />
+                  <Archive className="h-3.5 w-3.5" />
                   <span className="flex-1">{t('projectContext.actions.archive')}</span>
                 </StyledDropdownMenuItem>
               )}
@@ -161,7 +161,7 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
                 <>
                   <StyledDropdownMenuSeparator />
                   <StyledDropdownMenuItem onClick={() => onDelete(entry)} variant="destructive" data-testid={`pc-fact-action-delete-${entry.id}`}>
-                    <Icons.Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5" />
                     <span className="flex-1">{t('projectContext.actions.delete')}</span>
                   </StyledDropdownMenuItem>
                 </>

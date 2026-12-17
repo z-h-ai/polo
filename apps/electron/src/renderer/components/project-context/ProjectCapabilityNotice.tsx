@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { Lock } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { pcCapabilityCopyKeys, type PcCapabilityState } from './useProjectAssets'
 
@@ -24,7 +24,7 @@ export function ProjectCapabilityNotice({ state, onRetry }: {
       data-testid="pc-capability-notice"
       data-state={state}
     >
-      <Icons.Lock className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+      <Lock className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
       <p className="text-[13px] text-foreground" data-testid="pc-capability-title">{t(copy.titleKey)}</p>
       <p className="text-[12px] text-muted-foreground" data-testid="pc-capability-hint">{t(copy.hintKey)}</p>
       {onRetry && (

@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { BadgeCheck, Bookmark, Download, Eye, FileText, FolderDown, History, MoreHorizontal, RefreshCw, RotateCcw, RotateCw, Trash2 } from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { fileExtensionOf, isTextClassFile } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
@@ -352,7 +352,7 @@ export function AssetRow({
       data-confirmed={currentConfirmed ? 'true' : 'false'}
       data-processing={asset.current.processing}
     >
-      <Icons.FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
 
       <div className="min-w-0 flex-1">
         {/* Main line: the file name + the 「事实源」 light badge (POO-368
@@ -401,7 +401,7 @@ export function AssetRow({
               className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-accent/10 px-1.5 py-px text-[11px] font-medium text-accent"
               data-testid={`pc-asset-factsource-${asset.id}`}
             >
-              <Icons.Bookmark className="h-3 w-3" aria-hidden="true" fill="currentColor" />
+              <Bookmark className="h-3 w-3" aria-hidden="true" fill="currentColor" />
               {t('projectContext.badges.factSource')}
             </span>
           )}
@@ -468,7 +468,7 @@ export function AssetRow({
           )}
           data-testid={`pc-asset-bookmark-${asset.id}`}
         >
-          <Icons.Bookmark
+          <Bookmark
             className="h-4 w-4"
             fill={currentConfirmed ? 'currentColor' : 'none'}
           />
@@ -497,13 +497,13 @@ export function AssetRow({
               disabled={busy}
               className="relative shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <Icons.MoreHorizontal className="h-4 w-4" />
+              <MoreHorizontal className="h-4 w-4" />
             </button>
           </DropdownMenuTrigger>
           <StyledDropdownMenuContent align="end" sideOffset={6}>
             {onPreview && previewable && (
               <StyledDropdownMenuItem onClick={() => onPreview(asset)} data-testid={`pc-asset-action-preview-${asset.id}`}>
-                <Icons.Eye className="h-3.5 w-3.5" />
+                <Eye className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.preview')}</span>
               </StyledDropdownMenuItem>
             )}
@@ -513,7 +513,7 @@ export function AssetRow({
                 data-testid={`pc-asset-action-download-${asset.id}`}
                 title={t('projectContext.actions.downloadHint')}
               >
-                <Icons.Download className="h-3.5 w-3.5" />
+                <Download className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.download')}</span>
               </StyledDropdownMenuItem>
             )}
@@ -529,13 +529,13 @@ export function AssetRow({
                 data-testid={`pc-asset-action-fetch-local-${asset.id}`}
                 title={t('projectContext.actions.fetchToLocalHint')}
               >
-                <Icons.FolderDown className="h-3.5 w-3.5" />
+                <FolderDown className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.fetchToLocal')}</span>
               </StyledDropdownMenuItem>
             )}
             {onReplace && canReplace && (
               <StyledDropdownMenuItem onClick={() => onReplace(asset)} data-testid={`pc-asset-action-replace-${asset.id}`}>
-                <Icons.RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.replace')}</span>
               </StyledDropdownMenuItem>
             )}
@@ -549,7 +549,7 @@ export function AssetRow({
                 can only answer pc_forbidden. */}
             {onIndexRetry && canIndexRetry && asset.current.processing === 'failed' && (
               <StyledDropdownMenuItem onClick={() => onIndexRetry(asset)} data-testid={`pc-asset-action-index-retry-${asset.id}`}>
-                <Icons.RotateCcw className="h-3.5 w-3.5" />
+                <RotateCcw className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.indexRetry')}</span>
               </StyledDropdownMenuItem>
             )}
@@ -559,7 +559,7 @@ export function AssetRow({
             {onRebuild && asset.current.processing === 'failed' && (
               canManage ? (
                 <StyledDropdownMenuItem onClick={() => onRebuild(asset)} data-testid={`pc-asset-action-rebuild-${asset.id}`}>
-                  <Icons.RotateCw className="h-3.5 w-3.5" />
+                  <RotateCw className="h-3.5 w-3.5" />
                   <span className="flex-1">{t('projectContext.actions.rebuild')}</span>
                 </StyledDropdownMenuItem>
               ) : (
@@ -568,7 +568,7 @@ export function AssetRow({
                   data-testid={`pc-asset-action-rebuild-${asset.id}`}
                   data-rebuild-blocked="true"
                 >
-                  <Icons.RotateCw className="h-3.5 w-3.5" />
+                  <RotateCw className="h-3.5 w-3.5" />
                   <span className="flex-1">{t('projectContext.actions.rebuildNeedsManager')}</span>
                 </StyledDropdownMenuItem>
               )
@@ -576,7 +576,7 @@ export function AssetRow({
             {/* POO-261 D13: the version history overlay. */}
             {onShowVersions && (
               <StyledDropdownMenuItem onClick={() => onShowVersions(asset)} data-testid={`pc-asset-action-versions-${asset.id}`}>
-                <Icons.History className="h-3.5 w-3.5" />
+                <History className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.viewVersions')}</span>
               </StyledDropdownMenuItem>
             )}
@@ -587,7 +587,7 @@ export function AssetRow({
                 onClick={() => onSetConfirmed(asset, !currentConfirmed)}
                 data-testid={`pc-asset-action-confirm-${asset.id}`}
               >
-                <Icons.BadgeCheck className="h-3.5 w-3.5" />
+                <BadgeCheck className="h-3.5 w-3.5" />
                 <span className="flex-1">
                   {currentConfirmed ? t('projectContext.actions.unsetConfirmed') : t('projectContext.actions.setConfirmed')}
                 </span>
@@ -597,7 +597,7 @@ export function AssetRow({
               <>
                 <StyledDropdownMenuSeparator />
                 <StyledDropdownMenuItem onClick={() => onDelete(asset)} variant="destructive" data-testid={`pc-asset-action-delete-${asset.id}`}>
-                  <Icons.Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" />
                   <span className="flex-1">{t('projectContext.actions.delete')}</span>
                 </StyledDropdownMenuItem>
               </>

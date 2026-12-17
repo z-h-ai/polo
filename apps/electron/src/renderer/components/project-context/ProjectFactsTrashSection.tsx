@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useAppShellContext } from '@/context/AppShellContext'
 import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
@@ -82,7 +82,7 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
           onClick={onBack}
           data-testid="pc-facts-trash-back"
         >
-          <Icons.ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           {t('projectContext.facts.backToList')}
         </Button>
         <span className="text-[12px] text-muted-foreground">{t('projectContext.facts.trashEmptyHint')}</span>
@@ -94,7 +94,7 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
           disabled={facts.loading}
           data-testid="pc-facts-trash-refresh"
         >
-          <Icons.RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
           {t('projectContext.trash.refresh')}
         </Button>
       </div>
@@ -132,7 +132,7 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
 
             {!facts.loading && !facts.errorKey && facts.items.length === 0 && (
               <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
-                <Icons.Trash2 className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                <Trash2 className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                 <p className="text-[13px] text-foreground">{t('projectContext.facts.trashEmptyTitle')}</p>
                 <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.trashEmptyHint')}</p>
               </div>

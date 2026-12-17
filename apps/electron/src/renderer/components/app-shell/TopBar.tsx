@@ -33,7 +33,7 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
 import { useInsertionEffect, useMemo, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import * as Icons from "lucide-react"
+import { Bell, ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, RefreshCw, Settings, UserRound, X } from "lucide-react"
 import { useAtomValue } from "jotai"
 import { sessionMetaMapAtom } from "@/atoms/sessions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
@@ -48,7 +48,7 @@ import { requestNewMainWindow } from "@/lib/new-window-request"
 import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
 import { getSessionTitle } from "@/utils/session"
-import { ChevronRight, UserRound } from "lucide-react"
+import { ChevronRight } from "lucide-react"
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -74,7 +74,7 @@ const MAX_NOTIFICATION_ITEMS = 6
 function TabIcon({ tab }: { tab: TabInstance }) {
   const isPaymentCenter = tab.id === PAYMENT_CENTER_TAB_ID
   if (tab.isLoading) {
-    return <Icons.Loader2 className="h-3.5 w-3.5 animate-spin text-foreground/65" strokeWidth={1.5} />
+    return <Loader2 className="h-3.5 w-3.5 animate-spin text-foreground/65" strokeWidth={1.5} />
   }
   // POO-259 (review F10): production CSP `img-src` allows https:/data: but
   // NOT http: — a mask image fed from an http: admin origin (dev/self-hosted)
@@ -104,7 +104,7 @@ function TabIcon({ tab }: { tab: TabInstance }) {
     // the icon simply not loaded — or a non-CSP-maskable favicon) the
     // payment tab shows the client's own Coins mark — the same lucide icon
     // as the「积分与用量」menu entry. The icon is NEVER left empty.
-    return <Icons.Coins className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
+    return <Coins className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
   }
   if (tab.favicon) {
     return <img src={tab.favicon} alt="" className="h-3.5 w-3.5 shrink-0" />
@@ -116,14 +116,14 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   // already uses for container-ish nodes (FolderOpen on the local-folders
   // row) — not a generic web page globe.
   if (tab.type === "project") {
-    return <Icons.FolderOpen className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
+    return <FolderOpen className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
   }
   // POO-392: the settings tab shows the same gear the 设置 menu entries use —
   // never the web page globe fallback.
   if (tab.type === "settings") {
-    return <Icons.Settings className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
+    return <Settings className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
   }
-  return <Icons.Globe2 className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
+  return <Globe2 className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
 }
 
 export function TopBar() {
@@ -441,7 +441,7 @@ export function TopBar() {
               : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
           )}
         >
-          <Icons.House className="size-[17px] flex-none" strokeWidth={1.7} />
+          <House className="size-[17px] flex-none" strokeWidth={1.7} />
           <span className="max-md:hidden">{t("topbar.home")}</span>
         </button>
 
@@ -513,7 +513,7 @@ export function TopBar() {
                     closeTab(tab.id)
                   }}
                 >
-                  <Icons.X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <X className="h-3.5 w-3.5" strokeWidth={1.5} />
                 </button>
               )}
             </div>
@@ -531,7 +531,7 @@ export function TopBar() {
             onClick={() => activeWebAppNavigation?.goBack()}
             aria-label={t("topbar.nav.back")}
           >
-            <Icons.ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
+            <ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
           </button>
           <button
             type="button"
@@ -540,7 +540,7 @@ export function TopBar() {
             onClick={() => activeWebAppNavigation?.goForward()}
             aria-label={t("topbar.nav.forward")}
           >
-            <Icons.ChevronRight className="h-4 w-4" strokeWidth={1.5} />
+            <ChevronRight className="h-4 w-4" strokeWidth={1.5} />
           </button>
           <button
             type="button"
@@ -550,8 +550,8 @@ export function TopBar() {
             aria-label={activeWebAppNavigation?.isLoading ? t("topbar.nav.stop") : t("topbar.nav.reload")}
           >
             {activeWebAppNavigation?.isLoading
-              ? <Icons.X className="h-4 w-4" strokeWidth={1.5} />
-              : <Icons.RefreshCw className="h-4 w-4" strokeWidth={1.5} />}
+              ? <X className="h-4 w-4" strokeWidth={1.5} />
+              : <RefreshCw className="h-4 w-4" strokeWidth={1.5} />}
           </button>
         </div>
       )}
@@ -568,7 +568,7 @@ export function TopBar() {
               aria-label={t("topbar.notifications.label")}
               className="titlebar-no-drag relative grid size-[32px] place-items-center rounded-[8px] text-foreground/50 outline-none hover:bg-foreground/5 client-material-fg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring client-material-fg-muted"
             >
-              <Icons.Bell className="size-4" strokeWidth={1.7} />
+              <Bell className="size-4" strokeWidth={1.7} />
               {unreadSessions.length > 0 && (
                 <span className="absolute right-[6px] top-[6px] size-[5px] rounded-full border border-background bg-workbench-info" />
               )}

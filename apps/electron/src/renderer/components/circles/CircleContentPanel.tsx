@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import * as Icons from 'lucide-react'
+import { LayoutGrid, LoaderCircle, UserRoundX } from 'lucide-react'
 import { MemberAppCard } from '@/components/tab-browser/MemberAppCard'
 import type { AppCatalogInstance } from '@/hooks/useAppCatalog'
 import { useMemberAppActions } from '@/hooks/useMemberAppActions'
@@ -213,7 +213,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
           className="mt-[16px] flex items-center gap-[8px] rounded-[13px] border border-border px-4 py-3 text-xs text-muted-foreground"
           data-testid="circle-content-relations-loading"
         >
-          <Icons.LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+          <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
           {t('poo70.c4.content.relationsLoading')}
         </div>
       )
@@ -265,7 +265,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
         data-testid="circle-content-exited"
       >
         <span className="grid size-[52px] place-items-center rounded-[14px] bg-muted text-muted-foreground">
-          <Icons.UserRoundX className="size-[25px]" aria-hidden="true" />
+          <UserRoundX className="size-[25px]" aria-hidden="true" />
         </span>
         <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
           {t('poo70.c4.content.exitedTitle')}
@@ -335,7 +335,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
           data-testid="circle-content-empty"
         >
           <span className="grid size-[52px] place-items-center rounded-[14px] bg-info/10 text-info">
-            <Icons.LayoutGrid className="size-[25px]" aria-hidden="true" />
+            <LayoutGrid className="size-[25px]" aria-hidden="true" />
           </span>
           <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
             {t('poo70.c4.content.emptyTitle')}
@@ -357,7 +357,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
                 className="mt-[12px] flex items-center gap-[8px] rounded-[13px] border border-border px-4 py-3 text-xs text-muted-foreground"
                 data-testid="circle-content-loading"
               >
-                <Icons.LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+                <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
                 {t('poo70.c4.content.loading')}
               </div>
             )}
