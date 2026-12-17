@@ -1249,18 +1249,19 @@ async function executeSingleCommand(args: {
       // saw — the SAME refs re-rendered from the fresh snapshot plus the URL
       // line, compared line by line with the original candidate lines.
       // Review G2: a `key` suggestion targets the FOCUSED element, so the
-      // original snapshot's focused node line joins the comparison (its
-      // "(focused)" marker is part of the rendered line). When the original
-      // snapshot has no focused node only the candidate lines are compared.
+      // focused node lines join the comparison (the "(focused)" marker is
+      // part of the rendered line). Review N1: the comparison is SYMMETRIC —
+      // each side renders its OWN snapshot's focused node — so focus landing
+      // on any node after the models ran (including one the prefilter
+      // dropped) also reads as a page change; two snapshots without a
+      // focused node compare equal.
       const candidateLines = [
         `URL: ${original.url}`,
         ...prefiltered.map((node) => formatNodeLine(node)),
       ];
       const originalFocused = original.nodes.find((node) => node.focused) ?? null;
       const focusedLine = originalFocused ? formatNodeLine(originalFocused) : null;
-      const currentFocused = originalFocused
-        ? current.nodes.find((candidate) => candidate.ref === originalFocused.ref)
-        : undefined;
+      const currentFocused = current.nodes.find((node) => node.focused) ?? null;
       const currentFocusedLine = currentFocused ? formatNodeLine(currentFocused) : null;
       const currentLines = [
         `URL: ${current.url}`,
@@ -1269,7 +1270,7 @@ async function executeSingleCommand(args: {
           return fresh ? formatNodeLine(fresh) : null;
         }),
       ];
-      const focusedChanged = focusedLine !== null && currentFocusedLine !== focusedLine;
+      const focusedChanged = currentFocusedLine !== focusedLine;
       if (currentLines.some((line) => line === null) || focusedChanged || currentLines.join('\n') !== candidateLines.join('\n')) {
         return { output: 'Page changed while locating the action; re-observe. Nothing was executed.', appendReleaseHint: true };
       }

@@ -200,10 +200,12 @@ test('act prefiltered comparison passes when the focused line is unchanged',asyn
   expect(r.output).toContain('Two-model action executed through browser authorization')
   expect(sent).toBe(1);expect(f.authorizations).toBe(1);expect(f.authorizedParts[0]).toEqual(['key','Enter'])
 })
-test('act prefiltered comparison ignores fresh focus when the original snapshot had none',async()=>{
-  // Original snapshot without a focused node → only the candidate rows are
-  // compared; focus appearing somewhere else afterwards is not a change of
-  // what the models saw (review G2).
+test('act prefiltered comparison rejects fresh focus when the original snapshot had none',async()=>{
+  // Original snapshot without a focused node → review N1 made the focused
+  // row comparison SYMMETRIC: the fresh snapshot's focused line (even a
+  // non-candidate node the prefilter dropped) is compared against `null`,
+  // so focus landing anywhere after the models ran is a page change and the
+  // `key` stroke is never sent (review G2).
   const f=runtimeFixture()
   f.setNodes(prefilterNodes())
   f.result.suggestedCommand='key Enter'
@@ -212,8 +214,8 @@ test('act prefiltered comparison ignores fresh focus when the original snapshot 
   ;(f.fns as unknown as Record<string,unknown>).sendKey=async()=>{sent++}
   const drifted:PrefilterNode[]=[{ref:'@e1',role:'button',name:'收起产品面板'},{ref:'@e2',role:'link',name:'噪音2',focused:true},...Array.from({length:128},(_,i)=>({ref:`@e${i+3}`,role:'link',name:`噪音${i+3}`}))]
   const r=await executeBrowserToolCommand({command:'act 收起产品面板',sessionId:'s',fns:f.fns,getFastDecider:()=>async()=>{f.setNodes(drifted);return f.result}})
-  expect(r.output).toContain('Two-model action executed through browser authorization')
-  expect(sent).toBe(1)
+  expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
+  expect(sent).toBe(0);expect(f.authorizations).toBe(0)
 })
 // ---------- POO-400 review G3: prefilter guards from the locked Plan ----------
 test('act with no extractable keywords returns guidance instead of a top-120 fallback',async()=>{
