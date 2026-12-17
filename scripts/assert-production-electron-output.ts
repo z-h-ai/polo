@@ -562,7 +562,11 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  *
  * Measured AFTER R1–R5 landed (electron:build renderer output, POO-414 branch,
  * 2026-12-17): 7,612,171 bytes of JS+CSS from the main entry's manifest import
- * closure. ×1.05, rounded up to whole KB → 7,993,344. Baseline before the
+ * closure. Re-measured after the review fix replaced the last lucide-react
+ * namespace import (WorkbenchAccountMenu explicit icon map): 6,804,839 bytes
+ * (15 files). ×1.05, rounded up to whole KB → 7,145,472; the card's target
+ * line 7,864,320 is the upper bound, the smaller value wins → 7,145,472.
+ * Baseline before the
  * card (v0.75.0, same build+measurement on 63431bc77, 2026-12-17):
  * 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is the same
  * baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
@@ -571,7 +575,7 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * heavy module back into the startup path), not intentional changes: raising
  * it requires a re-measurement and a note in the perf card.
  */
-export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_993_344
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_145_472
 
 interface ViteManifestNode {
   file?: string
