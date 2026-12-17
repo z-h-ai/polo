@@ -14,10 +14,12 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initializeModeState, cleanupModeState } from '../../mode-manager.ts';
+import { permissionsConfigCache } from '../../permissions-config.ts';
 import { runPreToolUseChecks, type PreToolUseInput, type PermissionManagerLike, type PrerequisiteManagerLike } from '../pre-tool-use.ts';
 import { LOCAL_ACCESS_GUIDANCE } from '../local-access-scope.ts';
 
 const SESSION_ID = 'poo412-folder-card-mode';
+const originalConfigDir = process.env.POLO_AI_CONFIG_DIR;
 
 function createMockPermissionManager(): PermissionManagerLike {
   return {
@@ -75,10 +77,17 @@ describe('POO-412 folder card vs the real permission-mode check', () => {
       })
     );
     process.env.POLO_AI_CONFIG_DIR = configDir;
+    // Review O1: a merged config cached by an earlier test in the same
+    // process would shadow the temp default.json — drop it so the env var
+    // above is picked up on the next read (same pattern as
+    // permissions-config-polo-ai-cli-flag.test.ts).
+    permissionsConfigCache.clear();
   });
 
   afterAll(() => {
-    delete process.env.POLO_AI_CONFIG_DIR;
+    if (originalConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+    else process.env.POLO_AI_CONFIG_DIR = originalConfigDir;
+    permissionsConfigCache.clear();
     rmSync(configDir, { recursive: true, force: true });
   });
 
