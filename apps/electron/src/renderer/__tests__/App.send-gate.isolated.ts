@@ -603,7 +603,7 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
   it('a blocked MID-STREAM append keeps the previous turn running and never rolls the list timestamp back', async () => {
     await mountToSessionShim()
     // The previous turn is still streaming when the append fires.
-    const previousTurnMessage = { id: 'assistant-1', role: 'assistant', content: 'still streaming', timestamp: 1 }
+    const previousTurnMessage = { id: 'assistant-1', role: 'assistant' as const, content: 'still streaming', timestamp: 1 }
     getDefaultStore().set(sessionAtomFamily(FIXTURE_SESSION_ID), {
       ...fixtureSession(),
       messages: [previousTurnMessage],
