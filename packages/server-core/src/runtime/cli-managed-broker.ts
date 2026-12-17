@@ -6,8 +6,9 @@ import { homedir } from 'node:os'
 import { z } from 'zod'
 import { hasManagedCliMarkers, getAdminUrl, getLlmConnection, sameDesktopManagedOwner, type DesktopManagedOwner, type DesktopManagedDescriptor, type LlmConnection } from '@polo-ai/shared/config'
 import { getCredentialManager, startInvocationCredentialProxy, isInsufficientCreditCode, isInFlightLimitCode, type InvocationCredentialProxy } from '@polo-ai/shared/credentials'
+import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import { RootedSessionStorage } from '@polo-ai/shared/sessions'
-import { processIdentityMatches } from '@polo-ai/shared/utils'
+import { createLogger, processIdentityMatches, processIdentityQueryCount } from '@polo-ai/shared/utils'
 import { PRODUCT_SPACE_CONTRACT_VERSION, ProductSpaceIdSchema, ProductSpaceExecutionScopeSchema } from '@polo-ai/shared/product-spaces'
 import type { RpcServer, RequestContext } from '../transport/types'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
@@ -89,6 +90,9 @@ export function managedConnectionFingerprint(connection: LlmConnection | null | 
 }
 
 const brokers = new Set<CliManagedBroker>()
+/** POO-407 W0: per-request process-identity accounting. Counts and pids only —
+ * never argv, request bodies, credentials or lease/thread identifiers. */
+const processIdentityLog = createLogger('cli-managed')
 export class CliManagedBroker {
   private leases = new Map<string, Lease>()
   private finished = new Map<string, string>()
@@ -160,14 +164,40 @@ export class CliManagedBroker {
     if (!credential) throw new Error('POLO_COMPUTE_UNAVAILABLE')
     const fingerprint = managedConnectionFingerprint(connection)
     let lease: Lease | undefined
-    const current = () => !this.closed && !!lease && !lease.revoked && Date.now() <= lease.expiresAt && proof.ownerCurrent() && captured.current()
+    // POO-407 W0: the OS birth-marker queries of ONE model request are
+    // attributed to that request and logged as counts. Only the admission chain
+    // runs the attributed closure below; `Lease.current` keeps the identical
+    // evaluation without attribution, so the 1s broker timer and heartbeats
+    // never pollute a request's sample. Attribution is exact because every
+    // counted query is a synchronous OS call.
+    let requestPsQueries: number | undefined
+    const evaluateCurrent = () => !this.closed && !!lease && !lease.revoked && Date.now() <= lease.expiresAt && proof.ownerCurrent() && captured.current()
       && managedConnectionFingerprint(getLlmConnection(connection.slug)) === fingerprint
+    const current = () => {
+      const before = processIdentityQueryCount()
+      try { return evaluateCurrent() }
+      finally { if (requestPsQueries !== undefined) requestPsQueries += processIdentityQueryCount() - before }
+    }
+    const openRequestPsWindow = () => { if (requestPsQueries === undefined) requestPsQueries = 0 }
+    const noteRequestPsQueries = (phase: 'admission' | 'request') => {
+      if (requestPsQueries === undefined) return
+      processIdentityLog.info('ps queries', { pid: process.pid, phase, psQueries: requestPsQueries })
+    }
     const hooks = createAssistantBillingHooks({ subjectKind: 'polo_assistant', accountId: captured.owner.accountId, productSpaceId: captured.owner.productSpaceId, adminOrigin: captured.owner.adminOrigin }, current)
     const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: connection.baseUrl, credential, credentialHeaders: [{ name: 'authorization', format: 'bearer' }] }, {
-      managedPolicy: { allowedModels }, assertExecutionCurrent: () => { if (!current()) throw new Error('POLO_MANAGED_REVOKED') },
+      managedPolicy: { allowedModels }, assertExecutionCurrent: () => { openRequestPsWindow(); if (!current()) throw new Error('POLO_MANAGED_REVOKED') },
       billing: { beforeSend: async (facts, context) => {
-        try { return await hooks.beforeSend(facts, context) }
-        catch (error) {
+        openRequestPsWindow()
+        try {
+          const admission = await hooks.beforeSend(facts, context)
+          noteRequestPsQueries('admission')
+          return { ...admission, complete: async (result: ManagedBillingResult) => {
+            try { return await admission.complete(result) }
+            finally { noteRequestPsQueries('request'); requestPsQueries = undefined }
+          } }
+        } catch (error) {
+          noteRequestPsQueries('admission')
+          requestPsQueries = undefined
           const raw = (error as { errorCode?: string })?.errorCode
           // POO-239: the definitive post-paid in-flight ceiling carries its own
           // sentinel so the renderer's localized bubble matches the 409 answer
@@ -187,7 +217,7 @@ export class CliManagedBroker {
         if (!captured.current() || !proof.ownerCurrent() || ctx.signal?.aborted || this.closed || this.disconnected.has(ctx.clientId)) throw new Error('POLO_MANAGED_REVOKED')
         if ([...this.leases.values()].some(l => l.input.threadId === input.threadId && l.active)) throw new Error('POLO_MANAGED_THREAD_BUSY')
         const scope = ProductSpaceExecutionScopeSchema.parse({ contractVersion: PRODUCT_SPACE_CONTRACT_VERSION, executionId: randomUUID(), accountId: captured.owner.accountId, productSpaceId: captured.owner.productSpaceId, workspaceId: 'cli', subject: { kind: 'built_in_app', builtInAppId: 'polo_assistant' } })
-        lease = { input, descriptor, proxy, clientId: ctx.clientId, ownerCurrent: proof.ownerCurrent, current, active: true, revoked: false, expiresAt: Date.now() + 15000, entry: undefined! }
+        lease = { input, descriptor, proxy, clientId: ctx.clientId, ownerCurrent: proof.ownerCurrent, current: evaluateCurrent, active: true, revoked: false, expiresAt: Date.now() + 15000, entry: undefined! }
         lease.entry = registerProductSpaceExecution({ scope, kind: 'cli_execution', ref: input.threadId, name: `Polo CLI · ${captured.space.name}`, generation: 0,
           isActive: () => lease!.active, getStatus: () => lease!.revoked ? 'stopping' : lease!.runtime ? 'running' : 'preparing', stop: () => this.stop(lease!) })
         this.leases.set(descriptor.leaseId, lease)

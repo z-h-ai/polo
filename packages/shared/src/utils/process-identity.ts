@@ -16,6 +16,27 @@ function sleepSync(ms: number): void {
 }
 
 /**
+ * POO-407 W0: monotonic count of the OS birth-marker queries THIS process has
+ * actually performed — one `ps` spawn per query on macOS/Windows, one `/proc`
+ * read on Linux. The counter ticks at the OS call itself, so a bounded-retry
+ * round counts each attempt it makes; it is the per-request subprocess cost the
+ * managed broker attributes to a model request.
+ *
+ * Counts only. Nothing about the target process beyond its pid is ever
+ * recorded, and no argv, path, output or credential is logged anywhere.
+ */
+let birthIdentityQueryCount = 0
+
+/**
+ * Read the counter. Measure a code path as `after - before` — the counter is
+ * deliberately never resettable, so concurrent readers cannot lose each
+ * other's samples.
+ */
+export function processIdentityQueryCount(): number {
+  return birthIdentityQueryCount
+}
+
+/**
  * Return a stable, OS-observed birth marker for a currently running process.
  * A PID alone is deliberately not accepted as an identity because PIDs are
  * reused after process exit.
@@ -33,6 +54,7 @@ export function getProcessBirthIdentity(pid: number): string | null {
     let marker: string | null = null
     try {
       if (process.platform === 'linux') {
+        birthIdentityQueryCount++
         const statText = readFileSync(`/proc/${pid}/stat`, 'utf-8')
         const endOfCommand = statText.lastIndexOf(')')
         if (endOfCommand < 0) marker = null
@@ -54,6 +76,7 @@ export function getProcessBirthIdentity(pid: number): string | null {
         const [executable, ...args] = command
         if (!executable) marker = null
         else {
+          birthIdentityQueryCount++
           const result = spawnSync(executable, args, {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
