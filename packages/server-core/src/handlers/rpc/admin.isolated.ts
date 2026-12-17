@@ -5901,6 +5901,37 @@ describe('ProductSpace App dedicated compute resolution', () => {
     expect(managerState.llmApiKeys.has('polo-space-space-a')).toBe(false)
   })
 
+  it('a new resolve after A→B→A never joins the in-flight started under the older fence generation', async () => {
+    const responseA = await setup()
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => { entered.resolve(); return delayed.promise }
+    const stale = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+      .then(() => null, error => error)
+    await entered.promise
+    // POO-415: A→B→A moves the fence generation twice while the first resolve
+    // hangs, and the invalidation epoch NOT at all. The second resolve for the
+    // same scope must start its OWN sync — joining the stale flight would ride
+    // a request whose assertScope is already doomed (and, in a test, deadlock
+    // on it).
+    setRuntimeActiveProductSpace('space-b')
+    setRuntimeActiveProductSpace('space-a')
+    adminClientBehavior.getLlmConnections = async () => ({ ...responseA, configVersion: 'current-version' })
+    await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    const installed = structuredClone(configState)
+    delayed.reject(new TestAdminError('old A network failed', 'NETWORK_ERROR'))
+    const failure = await stale
+    // The stale flight's late failure leaves the freshly synced table untouched…
+    expect(configState).toEqual(installed)
+    expect(failure?.name).toBe('AdminSessionChangedError')
+    // …and the new resolve's selection stays cached: a follow-up resolve is a
+    // cache hit with zero extra network calls.
+    const callsBefore = adminClientCalls.filter(call => call.method === 'getLlmConnections').length
+    expect(await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' }))
+      .toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(adminClientCalls.filter(call => call.method === 'getLlmConnections')).toHaveLength(callsBefore)
+  })
+
   for (const returnToA of [false, true]) {
     it(`preserves current credentials when old A lookup rejects after ${returnToA ? 'A-B-A' : 'A-B'} and a successful current sync`, async () => {
       const responseA = await setup()
@@ -5931,6 +5962,11 @@ describe('ProductSpace App dedicated compute resolution', () => {
   it('keeps current-space credentials when the current scope lookup fails temporarily (POO-286)', async () => {
     await setup()
     await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    // POO-415: the selection cache now serves a warm resolve within its TTL
+    // (no lookup, no failure — strictly better than the POO-286 path). Bust
+    // it so THIS test actually exercises the lookup it was written for: a
+    // failing current-scope sync. Assertions below are untouched.
+    __resetProductSpaceSelectionCacheForTests()
     adminClientBehavior.getLlmConnections = async () => { throw new TestAdminError('current network failed', 'NETWORK_ERROR') }
     await expect(resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })).rejects.toThrow('current network failed')
     // POO-286: a temporary failure says nothing about the directory contents,

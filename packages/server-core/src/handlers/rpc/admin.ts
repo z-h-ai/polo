@@ -105,6 +105,7 @@ import {
   beginAccountTransition,
   captureCompleteTrustedSessionScopeToken,
   captureTrustedSessionScope,
+  getTrustedAccountGeneration,
   isTrustedSessionScopeTokenCurrent,
   settleAccountTransition,
   setSyncTrustedProductSpaceAccountId,
@@ -444,6 +445,10 @@ const inFlightProductSpaceSelections = new Map<string, {
   promise: Promise<ProductSpaceConnectionSelection>
   /** Invalidation epoch this resolve was started under. */
   invalidationEpoch: number
+  /** POO-415: fence generation this resolve was started under. */
+  fenceGeneration: number
+  /** POO-415: trusted account generation this resolve was started under. */
+  accountGeneration: number
 }>()
 /**
  * POO-415 review: bumped by every clear. An in-flight resolve started under
@@ -1069,14 +1074,28 @@ export function registerAdminHandlers(
       productSpaceSelectionCache.delete(cacheKey)
     }
     const existing = inFlightProductSpaceSelections.get(cacheKey)
-    // POO-415 review: an in-flight resolve stamped before an invalidation
-    // carries the pre-commit table — never join it.
-    if (existing && existing.invalidationEpoch === productSpaceSelectionInvalidationEpoch) {
+    // POO-415: an in-flight resolve stamped before an invalidation carries
+    // the pre-commit table — never join it. Joining also requires the fence
+    // and account generations to be UNCHANGED since the flight started: a
+    // space switch A→B→A (or an account-generation bump) leaves the
+    // invalidation epoch untouched but puts the old flight on a fence that
+    // no longer exists — its sync's assertScope will fail it as a session
+    // change, so a new resolve must start its OWN sync instead of riding the
+    // doomed one (and in tests, deadlocking on it).
+    if (
+      existing
+      && existing.invalidationEpoch === productSpaceSelectionInvalidationEpoch
+      && existing.fenceGeneration === getRuntimeFenceGeneration()
+      && existing.accountGeneration === getTrustedAccountGeneration()
+    ) {
       return existing.promise
     }
     // The epoch this resolve started under — the reference the sync's
-    // pre-clear commit epoch is compared against below.
+    // pre-clear commit epoch is compared against below. The fence/account
+    // generations ride along as the join reference (see the join above).
     const resolveStartEpoch = productSpaceSelectionInvalidationEpoch
+    const resolveStartFenceGeneration = getRuntimeFenceGeneration()
+    const resolveStartAccountGeneration = getTrustedAccountGeneration()
     const pending = (async (): Promise<ProductSpaceConnectionSelection> => {
       const synced = await syncAdminConnections({
         adminUrl, manager: getCredentialManager(), sessions, deps,
@@ -1105,6 +1124,8 @@ export function registerAdminHandlers(
     inFlightProductSpaceSelections.set(cacheKey, {
       promise: pending,
       invalidationEpoch: resolveStartEpoch,
+      fenceGeneration: resolveStartFenceGeneration,
+      accountGeneration: resolveStartAccountGeneration,
     })
     void pending.catch(() => {}).finally(() => {
       if (inFlightProductSpaceSelections.get(cacheKey)?.promise === pending) {
