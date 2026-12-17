@@ -75,7 +75,7 @@ export interface BrowserFastDeciderPathConfig {
 
 export interface BrowserFastDeciderConfig {
   enabled?: boolean;        // default true
-  timeoutMs?: number;       // suggestion deadline, default 3000; original billing cleanup remains tracked
+  timeoutMs?: number;       // suggestion deadline, default 10000; original billing cleanup remains tracked
   /** @deprecated Ignored: the current ProductSpace Admin catalog owns routing. */
   paths?: BrowserFastDeciderPathConfig[];
 }
@@ -697,9 +697,14 @@ export function setBrowserToolEnabled(enabled: boolean): void {
   import('../agent/session-scoped-tools.ts').then(m => m.invalidateAllSessionToolsCaches()).catch(() => {});
 }
 
+/** POO-400 DEFECT-03: time budget for the two fast models (clamped to 1000-30000 elsewhere). */
+export const BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS = 10000;
+/** POO-113's original default. Too short for real fast-model latency (measured 1.8–3.8 s per path on staging); the layer could not run at all before v0.74.0, so a stored 3000 is read as "unset". */
+export const LEGACY_BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS = 3000;
+
 /** Defaults shared by getBrowserFastDeciderConfig() and the admin-channel setter (POO-113). */
 const BROWSER_FAST_DECIDER_DEFAULTS: { timeoutMs: number; paths: BrowserFastDeciderPathConfig[] } = {
-  timeoutMs: 3000,
+  timeoutMs: BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS,
   paths: [],
 };
 
@@ -707,10 +712,18 @@ const BROWSER_FAST_DECIDER_DEFAULTS: { timeoutMs: number; paths: BrowserFastDeci
  * Get the browser fast decider config (POO-113 managed config).
  * Sensible defaults when absent: enabled with no paths — the decider then
  * resolves zero endpoints and `browser_tool suggest` degrades gracefully.
+ * A stored timeoutMs equal to the legacy 3000 default — or an absent one —
+ * is read back as the current default: the fast layer never ran before
+ * v0.74.0 (credential defect), so 3000 cannot be a deliberate user choice.
  */
 export function getBrowserFastDeciderConfig(): BrowserFastDeciderConfig {
   const config = loadStoredConfig();
-  return config?.browserFastDecider ?? { enabled: true, ...BROWSER_FAST_DECIDER_DEFAULTS };
+  const stored = config?.browserFastDecider ?? { enabled: true, ...BROWSER_FAST_DECIDER_DEFAULTS };
+  const timeoutMs = stored.timeoutMs === undefined
+    || stored.timeoutMs === LEGACY_BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS
+    ? BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS
+    : stored.timeoutMs;
+  return { ...stored, timeoutMs };
 }
 
 /**

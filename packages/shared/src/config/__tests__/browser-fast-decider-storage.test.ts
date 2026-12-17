@@ -62,9 +62,9 @@ describe('browser fast decider storage (POO-113 admin rollout switch)', () => {
 
     const output = runEval(configDir, 'setBrowserFastDeciderEnabled(false); console.log(JSON.stringify(getBrowserFastDeciderConfig()))')
 
-    expect(JSON.parse(output)).toEqual({ enabled: false, timeoutMs: 3000, paths: [] })
+    expect(JSON.parse(output)).toEqual({ enabled: false, timeoutMs: 10000, paths: [] })
     const config = JSON.parse(readFileSync(configPath, 'utf-8'))
-    expect(config.browserFastDecider).toEqual({ enabled: false, timeoutMs: 3000, paths: [] })
+    expect(config.browserFastDecider).toEqual({ enabled: false, timeoutMs: 10000, paths: [] })
   })
 
   it('keeps the default-on semantics when written with enabled=true', () => {
@@ -72,9 +72,9 @@ describe('browser fast decider storage (POO-113 admin rollout switch)', () => {
 
     const output = runEval(configDir, 'setBrowserFastDeciderEnabled(true); console.log(JSON.stringify(getBrowserFastDeciderConfig()))')
 
-    expect(JSON.parse(output)).toEqual({ enabled: true, timeoutMs: 3000, paths: [] })
+    expect(JSON.parse(output)).toEqual({ enabled: true, timeoutMs: 10000, paths: [] })
     const config = JSON.parse(readFileSync(configPath, 'utf-8'))
-    expect(config.browserFastDecider).toEqual({ enabled: true, timeoutMs: 3000, paths: [] })
+    expect(config.browserFastDecider).toEqual({ enabled: true, timeoutMs: 10000, paths: [] })
   })
 
   it('preserves existing timeoutMs/paths and only flips enabled', () => {
@@ -100,5 +100,46 @@ describe('browser fast decider storage (POO-113 admin rollout switch)', () => {
       timeoutMs: 5000,
       paths: [{ name: 'A', connectionSlug: 'fast-model', model: 'ignored' }],
     })
+  })
+
+  // POO-400 DEFECT-03: the stored legacy default 3000 is read back as the
+  // current 10000 default — the fast layer never ran before v0.74.0, so a
+  // stored 3000 cannot be a deliberate user choice.
+  it('reads a stored legacy default timeoutMs of 3000 as the current 10000 default', () => {
+    const { configDir, configPath } = setupConfigDir()
+    const existingConfig = JSON.parse(readFileSync(configPath, 'utf-8'))
+    existingConfig.browserFastDecider = { enabled: true, timeoutMs: 3000, paths: [] }
+    writeFileSync(configPath, JSON.stringify(existingConfig, null, 2), 'utf-8')
+
+    const output = runEval(configDir, 'console.log(JSON.stringify(getBrowserFastDeciderConfig()))')
+
+    expect(JSON.parse(output)).toEqual({ enabled: true, timeoutMs: 10000, paths: [] })
+    // The stored value itself is not rewritten by the getter.
+    const config = JSON.parse(readFileSync(configPath, 'utf-8'))
+    expect(config.browserFastDecider).toEqual({ enabled: true, timeoutMs: 3000, paths: [] })
+  })
+
+  it('reads a stored custom timeoutMs verbatim', () => {
+    const { configDir, configPath } = setupConfigDir()
+    const existingConfig = JSON.parse(readFileSync(configPath, 'utf-8'))
+    existingConfig.browserFastDecider = { enabled: true, timeoutMs: 6500, paths: [] }
+    writeFileSync(configPath, JSON.stringify(existingConfig, null, 2), 'utf-8')
+
+    const output = runEval(configDir, 'console.log(JSON.stringify(getBrowserFastDeciderConfig()))')
+
+    expect(JSON.parse(output)).toEqual({ enabled: true, timeoutMs: 6500, paths: [] })
+  })
+
+  it('reads a missing timeoutMs field as the current 10000 default', () => {
+    const { configDir, configPath } = setupConfigDir()
+    const existingConfig = JSON.parse(readFileSync(configPath, 'utf-8'))
+    existingConfig.browserFastDecider = { enabled: true, paths: [] }
+    writeFileSync(configPath, JSON.stringify(existingConfig, null, 2), 'utf-8')
+
+    const output = runEval(configDir, 'console.log(JSON.stringify(getBrowserFastDeciderConfig()))')
+
+    expect(JSON.parse(output)).toEqual({ enabled: true, timeoutMs: 10000, paths: [] })
+    const config = JSON.parse(readFileSync(configPath, 'utf-8'))
+    expect(config.browserFastDecider).toEqual({ enabled: true, paths: [] })
   })
 })

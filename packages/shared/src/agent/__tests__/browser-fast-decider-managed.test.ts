@@ -12,7 +12,7 @@ import type { ManagedBillingResult } from '../../credentials/managed-billing-obs
 const input = { snapshotText: '@e1 [button] "Help"\n@e2 [button] "Delete"', substep: 'Click Help' }
 const models = ['deepseek-flash', 'glm-5.3-flash']
 
-async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged?: boolean; noBilling?: boolean; revoke?: boolean; retry?: boolean; slow?: boolean; signal?: AbortSignal; admissionBarrier?: Promise<void>; transportBarrier?: Promise<void>; settlementBarrier?: Promise<void>; timeoutMs?: number; viaCredentialStore?: boolean } = {}) {
+async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged?: boolean; noBilling?: boolean; revoke?: boolean; retry?: boolean; slow?: boolean; upstreamDelayMs?: number; useDefaultTimeout?: boolean; signal?: AbortSignal; admissionBarrier?: Promise<void>; transportBarrier?: Promise<void>; settlementBarrier?: Promise<void>; timeoutMs?: number; viaCredentialStore?: boolean } = {}) {
   const requests: Array<{ model: string; authorization: string | undefined; nonce: string | undefined; body: any }> = []
   const admissions: string[] = [], receipts: ManagedBillingResult[] = []
   let current = true, closed = 0
@@ -23,6 +23,10 @@ async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged
       const body = JSON.parse(text)
       requests.push({ model: body.model, authorization: req.headers.authorization, nonce: req.headers['x-polo-request-id'] as string, body })
       res.on('close', () => { closed++ })
+      if (options.upstreamDelayMs) {
+        setTimeout(() => reply(res, body.model), options.upstreamDelayMs)
+        return
+      }
       if (options.slow) {
         res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"choices":['); return
       }
@@ -86,7 +90,10 @@ async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged
   const decider = createBrowserFastDecider({
     resolveTransport: async () => { await options.transportBarrier; return transport },
     resolveApiKey,
-    getConfig: () => ({ enabled: true, timeoutMs: options.timeoutMs ?? (options.slow ? 1000 : 3000),
+    getConfig: () => ({ enabled: true,
+      // DEFECT-03: `useDefaultTimeout` omits timeoutMs entirely so the product
+      // default (not a fixture value) governs the deadline.
+      timeoutMs: options.useDefaultTimeout ? undefined : options.timeoutMs ?? (options.slow ? 1000 : 3000),
       // A malicious/stale local config must have no authority over routing.
       paths: [{ name: 'A', model: 'unbilled', connectionSlug: 'byok-provider' }],
     }),
@@ -158,6 +165,19 @@ describe('browser fast layer uses the main model managed transport', () => {
       expect(f.admissions).toHaveLength(2)
       expect(f.receipts).toHaveLength(2)
       expect(f.receipts.every(r => r.provenance !== 'provider_final')).toBeTrue()
+    } finally { await f.close() }
+  })
+  // POO-400 DEFECT-03 regression: real staging fast-model latency measured
+  // 1.8–3.8 s per path. With no configured timeoutMs the product default must
+  // absorb that — the old 3000 ms default cancelled both paths at ~3 s and
+  // returned "transport unavailable".
+  it('succeeds with a 3.5 s upstream latency when the config has no timeoutMs (product default)', async () => {
+    const f = await fixture({ upstreamDelayMs: 3500, useDefaultTimeout: true })
+    try {
+      const result = await f.decider(input)
+      expect(result.agreement).toBe('both')
+      expect(result.suggestedCommand).toBe('click @e1')
+      expect(result.paths.every(p => p.command === 'click @e1' && p.error === undefined)).toBeTrue()
     } finally { await f.close() }
   })
   it('sends nothing for a stopped turn', async () => {

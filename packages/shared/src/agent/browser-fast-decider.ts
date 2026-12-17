@@ -25,7 +25,7 @@ import { BROWSER_TOOL_ACTION_MENU } from './browser-tool-runtime.ts';
 // module (shared with the authorization core's second gate); re-exported below.
 import { DEFAULT_DANGEROUS_PATTERN } from './browser-agreement-policy.ts';
 import { withTimeout } from './llm-tool.ts';
-import { getBrowserFastDeciderConfig } from '../config/storage.ts';
+import { BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS, getBrowserFastDeciderConfig } from '../config/storage.ts';
 import { type LlmConnection } from '../config/llm-connections.ts';
 import { startInvocationCredentialProxy } from '../credentials/invocation-credential-proxy.ts';
 import type { CredentialId } from '../credentials/types.ts';
@@ -392,8 +392,10 @@ export function createBrowserFastDecider(deps: {
       return { suggestedCommand: null, agreement: 'none', dangerous: false, paths: [] };
     }
     if (disposed) return unavailable();
-    const requestedTimeout = config?.timeoutMs ?? 3000;
-    const timeoutMs = Number.isFinite(requestedTimeout) ? Math.min(30000, Math.max(1000, requestedTimeout)) : 3000;
+    const requestedTimeout = config?.timeoutMs ?? BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = Number.isFinite(requestedTimeout)
+      ? Math.min(30000, Math.max(1000, requestedTimeout))
+      : BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS;
     const controller = new AbortController();
     controllers.add(controller);
     const cancel = () => controller.abort();
