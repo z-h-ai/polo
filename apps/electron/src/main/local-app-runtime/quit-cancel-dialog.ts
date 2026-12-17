@@ -41,8 +41,7 @@ export class QuitCancelPromptCoordinator {
 
 /** Localized system dialog explaining why the quit was cancelled, offering
  * "retry quit" (re-runs the guarded shutdown) vs "keep using the app".
- * i18n is resolved inside the function per the main-process convention
- * (see phone-auth-challenge-window.ts). */
+ * i18n is resolved inside the function per the main-process convention. */
 export async function showQuitCancelledDialog(
   reason: QuitCancelReason,
 ): Promise<QuitCancelPromptAction> {

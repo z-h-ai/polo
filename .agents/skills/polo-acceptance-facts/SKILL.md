@@ -4,7 +4,7 @@ name: polo-acceptance-facts
 
 # polo 客户端验收事实
 
-polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副作用。启动命令：`bun apps/electron/e2e/live-admin/launch.ts`，收尾：同命令 `stop`，登录：`apps/electron/e2e/live-admin/login.ts`。机器可读事实在同目录 `acceptance-facts.json`。
+polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副作用。启动命令：`bun apps/electron/e2e/live-admin/launch.ts`，收尾：同命令 `stop`，登录：`apps/electron/e2e/live-admin/login.ts`（浏览器授权登录；假服务自动批准，真实地址需人工在浏览器里确认）。机器可读事实在同目录 `acceptance-facts.json`。
 
 ## 1. 服务端地址怎么配
 

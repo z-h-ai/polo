@@ -71,9 +71,6 @@ async function main(): Promise<void> {
     build({
       absWorkingDir: rootDirectory,
       bundle: true,
-      define: {
-        __POLO_AI_TRUSTED_PHONE_AUTH_E2E__: 'true',
-      },
       entryPoints: ['apps/electron/src/preload/bootstrap.ts'],
       external: ['electron'],
       format: 'cjs',

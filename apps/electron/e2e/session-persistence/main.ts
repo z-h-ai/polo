@@ -69,8 +69,6 @@ const screenshotDirectory = process.env.POLO_AI_E2E_SCREENSHOT_DIR?.trim() || un
 const showWindow = process.env.POLO_AI_E2E_SHOW_WINDOW === '1'
 const requestedConfigDirectory = process.env.POLO_AI_CONFIG_DIR
 
-const identifier = 'session-persistence-e2e'
-const password = 'session-persistence-password'
 /** The account the polo-admin fixture issues (scripts/electron-session-persistence-e2e.ts). */
 const e2eUserId = 'session-persistence-e2e-user'
 /** Space A of the two-space scenarios (S1/S2): the enterprise the login commits. */
@@ -250,19 +248,6 @@ async function textOf(selector: string): Promise<string> {
   return evaluate<string>(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`)
 }
 
-async function fill(selector: string, value: string): Promise<void> {
-  await evaluate(`
-    (() => {
-      const element = document.querySelector(${JSON.stringify(selector)});
-      if (!(element instanceof HTMLInputElement)) throw new Error('Input not found');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(element, ${JSON.stringify(value)});
-      element.dispatchEvent(new Event('input', { bubbles: true }));
-      element.dispatchEvent(new Event('change', { bubbles: true }));
-    })()
-  `)
-}
-
 async function click(selector: string): Promise<void> {
   await evaluate(`
     (() => {
@@ -270,16 +255,6 @@ async function click(selector: string): Promise<void> {
       if (!(element instanceof HTMLElement)) throw new Error('Element not found: ' + ${JSON.stringify(selector)});
       element.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
       element.click();
-    })()
-  `)
-}
-
-async function submit(selector: string): Promise<void> {
-  await evaluate(`
-    (() => {
-      const element = document.querySelector(${JSON.stringify(selector)});
-      if (!(element instanceof HTMLFormElement)) throw new Error('Form not found');
-      element.requestSubmit();
     })()
   `)
 }
@@ -322,13 +297,8 @@ async function waitForDirectEntry(found: string, forbidden: string, label: strin
 
 async function waitForLoginPage(): Promise<void> {
   await waitForSelector(LOGIN_STEP_SELECTOR)
-  await waitForSelector('[data-testid="admin-password-login-form"]')
-  // Auth config discovery has settled (the submit button only renders after
-  // it); the button stays disabled until the consent is ticked, which the
-  // sign-in helper below handles.
-  await waitFor('login submit button', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]') !== null`,
-  ))
+  // POO-401: the browser start button renders only after config discovery.
+  await waitForSelector('[data-testid="admin-browser-login-start"]')
   await new Promise(resolve => setTimeout(resolve, 300))
 }
 
@@ -344,23 +314,16 @@ async function assertNoLoginSurface(where: string): Promise<void> {
   }
 }
 
-/** The password sign-in through the production OnboardingWizard (zh-Hans page). */
+/** The browser sign-in through the production OnboardingWizard (zh-Hans page,
+ * POO-401): the fixture's poll answers ready; the wizard leaves once the
+ * session persisted (waitForHomeAfterSignIn). */
 async function signInThroughProductionUi(): Promise<void> {
-  await waitForSelector('[data-testid="admin-password-login-form"]')
-  await fill('#admin-identifier', identifier)
-  await fill('#admin-password', password)
-  // The consent may survive a re-login round; only tick it when unticked.
-  const consented = await evaluate<boolean>(`(() => {
-    const box = document.querySelector('[data-testid="login-trust-consent"]')
-    if (!box) return false
-    const input = box.matches('input') ? box : box.querySelector('input')
-    return input ? input.checked === true : box.getAttribute('aria-checked') === 'true'
-  })()`)
-  if (!consented) await click('[data-testid="login-trust-consent"]')
-  await waitFor('enabled password login button', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]')?.hasAttribute('disabled') === false`,
+  await waitForSelector('[data-testid="admin-browser-login-start"]')
+  await waitFor('the browser login button is clickable', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-browser-login-start"]')?.hasAttribute('disabled') === false`,
   ))
-  await submit('[data-testid="admin-password-login-form"]')
+  await click('[data-testid="admin-browser-login-start"]')
+  await waitForSelector('[data-testid="admin-browser-login-waiting"]')
 }
 
 /** Home after a sign-in: the wizard leaves once the session persisted. */
@@ -488,7 +451,7 @@ async function runS2Assert(): Promise<void> {
 
   // The account menu RPC path must clear the encrypted credentials.
   await waitForSelector(LOGIN_STEP_SELECTOR)
-  await waitForSelector('[data-testid="admin-password-login-form"]')
+  await waitForSelector('[data-testid="admin-browser-login-start"]')
   if (await getCredentialManager().getAdminTokens()) {
     throw new Error('Logout did not clear the encrypted Admin credentials')
   }
@@ -578,7 +541,7 @@ async function runS5Assert(): Promise<void> {
  */
 async function runS6Assert(): Promise<void> {
   await waitForSelector(LOGIN_STEP_SELECTOR)
-  await waitForSelector('[data-testid="admin-password-login-form"]')
+  await waitForSelector('[data-testid="admin-browser-login-start"]')
   const message = await evaluate<string>(`
     (() => {
       const alert = document.querySelector('[data-testid="admin-login-step"] [role="alert"]')

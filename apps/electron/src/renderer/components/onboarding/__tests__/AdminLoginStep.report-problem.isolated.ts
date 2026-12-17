@@ -31,15 +31,11 @@ const { AdminLoginStep } = await import('../AdminLoginStep')
 
 const ERROR = 'Invalid username or password. Please try again.'
 
-function renderStep(props: { errorMessage?: string; isLoading?: boolean; phoneAuthEnabled?: boolean; onReportProblem?: () => void }) {
+function renderStep(props: { errorMessage?: string; isLoading?: boolean; onReportProblem?: () => void }) {
   return render(createElement(I18nextProvider, { i18n }, createElement(AdminLoginStep, {
     errorMessage: props.errorMessage,
     isLoading: props.isLoading ?? false,
-    phoneAuthEnabled: props.phoneAuthEnabled ?? false,
-    onClearError: () => {},
-    onSendPhoneCode: async () => ({ success: false as const, errorCode: 'phone_auth_disabled' }),
-    onVerifyPhoneCode: async () => false,
-    onSubmit: () => {},
+    browserLoginEnabled: true,
     onReportProblem: props.onReportProblem,
   })))
 }
@@ -60,7 +56,7 @@ describe('AdminLoginStep report-problem entry (POO-226 · OBS-FB-01)', () => {
     expect(entry()!.disabled).toBe(false)
     // It sits inside the error block, next to the reason.
     expect(entry()!.closest('[role="alert"]')?.textContent).toContain(ERROR)
-    expect(screen.getByTestId('admin-password-login-form')).toBeTruthy()
+    expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy()
 
     fireEvent.click(entry()!)
     expect(onReportProblem).toHaveBeenCalledTimes(1)
@@ -71,14 +67,6 @@ describe('AdminLoginStep report-problem entry (POO-226 · OBS-FB-01)', () => {
     renderStep({ errorMessage: ERROR, onReportProblem: () => {} })
     await screen.findByTestId('admin-login-report-problem')
     expect(entry()!.textContent).toBe('报告问题')
-  })
-
-  it('is there in the verification-code scene as well', async () => {
-    renderStep({ errorMessage: ERROR, phoneAuthEnabled: true, onReportProblem: () => {} })
-    await screen.findByTestId('admin-login-report-problem')
-    expect(entry()!.textContent).toBe('Report a problem')
-    // The error block (and with it the entry) is shared by both scenes.
-    expect(screen.getByLabelText('Phone number')).toBeTruthy()
   })
 
   it('is disabled while a sign-in is in flight, and a click does nothing', async () => {
@@ -99,7 +87,7 @@ describe('AdminLoginStep report-problem entry (POO-226 · OBS-FB-01)', () => {
 
     cleanup()
     renderStep({ onReportProblem: () => {} })
-    await screen.findByTestId('admin-password-login-form')
+    await screen.findByTestId('admin-browser-login-start')
     expect(entry()).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
   })

@@ -47,6 +47,15 @@ function mockJsonFetch(responseBody: unknown, status = 200) {
   }) as typeof globalThis.fetch;
 }
 
+/** POO-401: a valid DesktopLoginInitResponse body for the init tests. */
+const DESKTOP_LOGIN_FLOW = {
+  flowId: 'a'.repeat(43),
+  pollToken: 'b'.repeat(43),
+  authorizeUrl: 'https://admin.example.com/desktop-login?flow=' + 'a'.repeat(43),
+  pollIntervalMs: 1000,
+  expiresAt: '2026-12-16T12:00:00.000Z',
+};
+
 /** Await a request that must reject and hand back the typed AdminError. */
 async function captureAdminError(promise: Promise<unknown>): Promise<AdminError> {
   try {
@@ -155,6 +164,70 @@ describe('AdminClient', () => {
     const result = await client.getAuthConfig();
 
     expect(result).toEqual({ phoneAuthEnabled: false, browserLoginEnabled: false });
+  });
+
+  // POO-401: the optional UI language rides the init body so the browser page
+  // matches the app; absent language keeps the historical empty body.
+  it('forwards the UI language on the desktop-login init body', async () => {
+    mockJsonFetch(DESKTOP_LOGIN_FLOW);
+
+    const client = new AdminClient('https://admin.example.com');
+    await client.initDesktopLogin({ lang: 'zh' });
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(JSON.parse(String(fetchCalls[0]!.init.body))).toEqual({ lang: 'zh' });
+  });
+
+  it('keeps the desktop-login init body empty when no language is given', async () => {
+    mockJsonFetch(DESKTOP_LOGIN_FLOW);
+
+    const client = new AdminClient('https://admin.example.com');
+    await client.initDesktopLogin();
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(JSON.parse(String(fetchCalls[0]!.init.body))).toEqual({});
+  });
+
+  it('retries the desktop-login init once with an empty body when an old server rejects the language field', async () => {
+    fetchCalls = [];
+    const responses: Response[] = [
+      new Response(JSON.stringify({ message: 'Validation failed' }), { status: 400 }),
+      new Response(JSON.stringify(DESKTOP_LOGIN_FLOW), { status: 200 }),
+    ];
+    let call = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      return responses[call++]!;
+    }) as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com');
+    const result = await client.initDesktopLogin({ lang: 'en' });
+
+    expect(result.flowId).toBe(DESKTOP_LOGIN_FLOW.flowId);
+    expect(fetchCalls).toHaveLength(2);
+    expect(JSON.parse(String(fetchCalls[0]!.init.body))).toEqual({ lang: 'en' });
+    expect(JSON.parse(String(fetchCalls[1]!.init.body))).toEqual({});
+  });
+
+  it('surfaces desktop-login rate limiting and disable answers without retrying', async () => {
+    for (const status of [429, 403]) {
+      fetchCalls = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        fetchCalls.push({ url, init: init ?? {} });
+        return new Response(
+          JSON.stringify({ error: status === 429 ? 'rate_limited' : 'browser_login_disabled' }),
+          { status },
+        );
+      }) as typeof globalThis.fetch;
+
+      const client = new AdminClient('https://admin.example.com');
+      const error = await captureAdminError(client.initDesktopLogin({ lang: 'en' }));
+
+      expect(error.status).toBe(status);
+      expect(fetchCalls).toHaveLength(1);
+    }
   });
 
   it('discovers the public browser redirect challenge contract', async () => {

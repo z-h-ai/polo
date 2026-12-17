@@ -23,7 +23,6 @@ import { RoutedClient } from '../transport/routed-client'
 import { buildClientApi } from '../transport/build-api'
 import { CHANNEL_MAP } from '../transport/channel-map'
 import { buildAdminPreloadApi } from './admin-api'
-import type { PhoneAuthChallengeWindowController } from './phone-auth-challenge'
 import { createCallbackServer } from '@polo-ai/shared/auth/callback-server'
 import { CHATGPT_OAUTH_CONFIG } from '@polo-ai/shared/auth/chatgpt-oauth-config'
 import {
@@ -40,9 +39,6 @@ import type { ConfirmDialogSpec, FileDialogSpec, BrowserCapabilityRequest } from
 import type { RpcClient } from '@polo-ai/server-core/transport'
 import type { RemoteServerConfig } from '@polo-ai/core/types'
 import {
-  PHONE_AUTH_CHALLENGE_CLOSE_CHANNEL,
-  PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL,
-  PHONE_AUTH_CHALLENGE_OPEN_CHANNEL,
   RPC_CHANNELS,
   SHELL_OPEN_PATH_CHANNEL,
   SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL,
@@ -336,40 +332,7 @@ client.onConnectionStateChanged((state) => {
 }
 
 // Admin auth — explicit, testable preload surface for admin-managed deployments.
-// Plaintext loopback issuers are a build-time capability. The production
-// preload build pins this constant to false; only the local native E2E bundle
-// pins it to true. Renderer input, discovery data, and runtime environment
-// variables therefore cannot weaken the production HTTPS requirement.
-declare const __POLO_AI_TRUSTED_PHONE_AUTH_E2E__: boolean
-const trustedPhoneAuthE2eMode = (
-  typeof __POLO_AI_TRUSTED_PHONE_AUTH_E2E__ === 'boolean'
-  && __POLO_AI_TRUSTED_PHONE_AUTH_E2E__ === true
-)
-// POO-151: production hosts the challenge issuer page in an app-owned window
-// (无感 unless the provider demands interaction) instead of the system
-// browser. E2E builds keep the open-external mock — no window, no browser.
-const phoneAuthChallengeWindow: PhoneAuthChallengeWindowController | undefined = (
-  trustedPhoneAuthE2eMode
-    ? undefined
-    : {
-        open: url => ipcRenderer.invoke(PHONE_AUTH_CHALLENGE_OPEN_CHANNEL, url),
-        close: challengeId => ipcRenderer.invoke(PHONE_AUTH_CHALLENGE_CLOSE_CHANNEL, challengeId),
-        onClosed: listener => {
-          const handler = (_event: unknown, challengeId: unknown) => listener(challengeId)
-          ipcRenderer.on(PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL, handler)
-          return () => {
-            ipcRenderer.removeListener(PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL, handler)
-          }
-        },
-      }
-)
-Object.assign(api, buildAdminPreloadApi(client, {
-  allowInsecureLoopbackIssuer: trustedPhoneAuthE2eMode,
-  openExternal: trustedPhoneAuthE2eMode
-    ? url => ipcRenderer.invoke('__phone-auth-e2e:open-external', url)
-    : url => shell.openExternal(url),
-  challengeWindow: phoneAuthChallengeWindow,
-}))
+Object.assign(api, buildAdminPreloadApi(client))
 
 // ── performOAuth ─────────────────────────────────────────────────────────
 // Multi-step orchestration: callback server (local) → oauth:start (server) →

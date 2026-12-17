@@ -266,7 +266,6 @@ const electronApiExplicit: Record<string, unknown> = {
   },
   onCircleReturnCandidate: () => UNSUBSCRIBE,
   adminLogout: async () => {},
-  adminAcquirePhoneAuthChallenge: async () => ({}),
   debugLog: () => {},
   unwatchSessionFiles: async () => {},
   memberCircles: {

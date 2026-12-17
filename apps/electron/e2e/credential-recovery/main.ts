@@ -68,6 +68,8 @@ const COPY = {
   resetDone: '已备份并重置',
   headline: '让团队的每一步',
   passwordLogin: '密码登录',
+  /** POO-401: the current login card's single action (zh-Hans pinned renderer). */
+  browserLogin: '浏览器授权登录',
   dialogTitle: '备份并重置本机登录凭据文件',
   resetAction: '备份并重置',
   home: '首页',
@@ -268,14 +270,22 @@ interface CaptureScene {
   stateChecks: VisibleCheck[]
 }
 
-const LOGIN_PAGE = '登录页（密码登录）'
+/** Baseline modes drive the pre-POO-401 renderer, whose password form still exists. */
+const isBaseline = mode.startsWith('before-')
+const LOGIN_PAGE = isBaseline ? '登录页（密码登录）' : '登录页（浏览器授权登录）'
 const SIGNED_OUT = '未登录用户'
 const recoveryEntry: VisibleCheck = { selector: '[data-testid="credential-store-recovery"]', text: COPY.detected }
 const unreadableCode: VisibleCheck = { selector: '[data-testid="admin-login-step"]', text: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }
-const passwordPanel: VisibleCheck = { selector: '[data-testid="admin-login-step"]', text: COPY.passwordLogin }
+/** The login panel identity: browser action (current) or password view (baseline). */
+const loginPanel: VisibleCheck = isBaseline
+  ? { selector: '[data-testid="admin-login-step"]', text: COPY.passwordLogin }
+  : { selector: '[data-testid="admin-login-step"]', text: COPY.browserLogin }
 const resetDone: VisibleCheck = { selector: '[data-testid="credential-store-reset-done"]', text: COPY.resetDone }
 const headlineIdentity = { headline: { selector: '[data-testid="admin-login-step"] h1', text: COPY.headline } }
-const accountIdentity = { account: { selector: '#admin-identifier', text: identifier } }
+/** The sign-in target identity: the typed identifier (baseline) or the action (current). */
+const accountIdentity = isBaseline
+  ? { account: { selector: '#admin-identifier', text: identifier } as VisibleCheck }
+  : { account: { selector: '[data-testid="admin-browser-login-start"]', text: COPY.browserLogin } as VisibleCheck }
 const dialogNode = '[data-testid="credential-store-reset-confirm"]'
 const dataUnreadableAtStartup = 'E2E fixture：启动前写入 256 字节不可读的 credentials.enc'
 const dataUnreadableBeforeSignIn = 'E2E fixture：登录前写入 256 字节不可读的 credentials.enc；账号 credential-recovery-e2e'
@@ -371,12 +381,17 @@ function backupFiles(): string[] {
 
 async function waitForLoginPage(): Promise<void> {
   await waitForSelector('[data-testid="admin-login-step"]')
-  await waitForSelector('[data-testid="admin-password-login-form"]')
-  // Auth config discovery has settled (the form renders only after it).
-  await waitFor('auth config discovery', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="credential-store-reset"]') !== null
-      || document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]') !== null`,
-  ))
+  if (isBaseline) {
+    // Pre-POO-401 renderer: the password form renders after discovery.
+    await waitForSelector('[data-testid="admin-password-login-form"]')
+    await waitFor('auth config discovery', () => evaluate<boolean>(
+      `document.querySelector('[data-testid="credential-store-reset"]') !== null
+        || document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]') !== null`,
+    ))
+  } else {
+    // POO-401: the browser start button renders after config discovery.
+    await waitForSelector('[data-testid="admin-browser-login-start"]')
+  }
   await new Promise(resolve => setTimeout(resolve, 300))
 }
 
@@ -391,8 +406,11 @@ async function assertRecoveryEntry(expectedCopyFragment: string): Promise<void> 
   }
   const resetAction = await textOf('[data-testid="credential-store-reset"]')
   if (!resetAction) throw new Error('Recovery entry has no reset action')
-  // The login form stays available behind the entry.
-  await waitForSelector('[data-testid="admin-password-login-form"]')
+  // The login surface stays available behind the entry (browser action on the
+  // current renderer, the password form on the baseline one).
+  await waitForSelector(isBaseline
+    ? '[data-testid="admin-password-login-form"]'
+    : '[data-testid="admin-browser-login-start"]')
 }
 
 async function openConfirmDialog(): Promise<string> {
@@ -408,25 +426,38 @@ async function assertResetDoneNotice(): Promise<void> {
   if (!notice.includes(COPY.resetDone)) {
     throw new Error(`Reset notice does not state the outcome: ${JSON.stringify(notice)}`)
   }
-  await waitForSelector('[data-testid="admin-password-login-form"]')
+  await waitForSelector(isBaseline
+    ? '[data-testid="admin-password-login-form"]'
+    : '[data-testid="admin-browser-login-start"]')
 }
 
 async function signInThroughProductionUi(): Promise<void> {
-  await waitForSelector('[data-testid="admin-password-login-form"]')
-  await fill('#admin-identifier', identifier)
-  await fill('#admin-password', password)
-  // The consent may survive a reset (it did not get unchecked); only tick it.
-  const consented = await evaluate<boolean>(`(() => {
-    const box = document.querySelector('[data-testid="login-trust-consent"]')
-    if (!box) return false
-    const input = box.matches('input') ? box : box.querySelector('input')
-    return input ? input.checked === true : box.getAttribute('aria-checked') === 'true'
-  })()`)
-  if (!consented) await click('[data-testid="login-trust-consent"]')
-  await waitFor('enabled password login button', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]')?.hasAttribute('disabled') === false`,
+  if (isBaseline) {
+    // Baseline renderer: the pre-POO-401 password form.
+    await waitForSelector('[data-testid="admin-password-login-form"]')
+    await fill('#admin-identifier', identifier)
+    await fill('#admin-password', password)
+    // The consent may survive a reset (it did not get unchecked); only tick it.
+    const consented = await evaluate<boolean>(`(() => {
+      const box = document.querySelector('[data-testid="login-trust-consent"]')
+      if (!box) return false
+      const input = box.matches('input') ? box : box.querySelector('input')
+      return input ? input.checked === true : box.getAttribute('aria-checked') === 'true'
+    })()`)
+    if (!consented) await click('[data-testid="login-trust-consent"]')
+    await waitFor('enabled password login button', () => evaluate<boolean>(
+      `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]')?.hasAttribute('disabled') === false`,
+    ))
+    await submit('[data-testid="admin-password-login-form"]')
+    return
+  }
+  // POO-401 renderer: wait until the browser action is clickable (discovery
+  // settled), click it, and hold on the waiting block until the flow resolves.
+  await waitFor('enabled browser login button', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-browser-login-start"]')?.hasAttribute('disabled') === false`,
   ))
-  await submit('[data-testid="admin-password-login-form"]')
+  await click('[data-testid="admin-browser-login-start"]')
+  await waitForSelector('[data-testid="admin-browser-login-waiting"]')
 }
 
 async function assertSignedInThroughRebuiltStore(): Promise<void> {
@@ -470,7 +501,7 @@ async function runStartupCheck(): Promise<void> {
   if (await getCredentialManager().getAdminTokens()) throw new Error('Unreadable store yielded tokens')
   await capture('01-entry-before-sign-in', {
     object: LOGIN_PAGE, state: '应用启动后、尚未尝试登录', role: SIGNED_OUT, data: dataUnreadableAtStartup,
-    identity: headlineIdentity, stateChecks: [recoveryEntry, unreadableCode, passwordPanel],
+    identity: headlineIdentity, stateChecks: [recoveryEntry, unreadableCode, loginPanel],
   })
 
   // OBS-REC-03: the dialog names the custom model key loss before anything runs.
@@ -512,7 +543,7 @@ async function runStartupCheck(): Promise<void> {
   }
   await capture('04-after-reset-sign-in-again', {
     object: LOGIN_PAGE, state: '备份并重置完成、等待重新登录', role: SIGNED_OUT, data: dataRebuiltStore,
-    identity: headlineIdentity, stateChecks: [resetDone, passwordPanel],
+    identity: headlineIdentity, stateChecks: [resetDone, loginPanel],
   })
 
   await signInThroughProductionUi()
@@ -534,7 +565,7 @@ async function runLoginFailed(): Promise<void> {
   if (earlyEntry) throw new Error('Recovery entry shown for a healthy store')
   await capture('01-login-page-healthy', {
     object: LOGIN_PAGE, state: '凭据文件正常、尚未登录', role: SIGNED_OUT, data: 'E2E fixture：空配置目录（无凭据文件）',
-    identity: headlineIdentity, stateChecks: [passwordPanel],
+    identity: headlineIdentity, stateChecks: [loginPanel],
   })
 
   // The store becomes unreadable after the startup probe: only the sign-in
@@ -557,7 +588,7 @@ async function runLoginFailed(): Promise<void> {
   }
   await capture('03-after-reset-sign-in-again', {
     object: LOGIN_PAGE, state: '备份并重置完成、等待重新登录', role: SIGNED_OUT, data: dataRebuiltStore,
-    identity: { ...headlineIdentity, ...accountIdentity }, stateChecks: [resetDone, passwordPanel],
+    identity: { ...headlineIdentity, ...accountIdentity }, stateChecks: [resetDone, loginPanel],
   })
 
   await signInThroughProductionUi()
@@ -590,7 +621,7 @@ async function runBaseline(scenario: 'startup' | 'login-failed'): Promise<void> 
   await assertNoRecoveryEntry()
   await capture('01-login-page', {
     object: LOGIN_PAGE, state: '应用启动后、尚未尝试登录', role: SIGNED_OUT, data: dataUnreadableAtStartup,
-    identity: headlineIdentity, stateChecks: [passwordPanel],
+    identity: headlineIdentity, stateChecks: [loginPanel],
   })
 
   if (scenario === 'login-failed') writeFileSync(storePath, UNREADABLE_BYTES, { mode: 0o600 })
