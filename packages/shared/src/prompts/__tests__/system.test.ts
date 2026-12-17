@@ -10,6 +10,7 @@ mock.module('../../config/preferences.ts', () => ({
 }))
 
 import { getSystemPrompt } from '../system'
+import { PERMISSION_MODE_CONFIG } from '../../agent/mode-types'
 
 const GIT_CONVENTIONS_HEADING = '## Git Conventions'
 const CO_AUTHOR_TRAILER = 'Co-Authored-By: Polo AI <agents-noreply@polo.ai>'
@@ -39,24 +40,40 @@ describe('system prompt guidance', () => {
 
 describe('POO-365 local file access scope guidance', () => {
   const FINDING_FILES_HEADING = '## Finding files'
+  const ASK_MODE_NAME = PERMISSION_MODE_CONFIG['ask'].displayName
   const PERSONAL_FOLDERS_SENTENCE =
-    "In every mode, Polo asks before the first access to the user's Desktop, Documents or Downloads folder, and blocks searches of the whole home directory or of another app's storage."
+    `Polo asks before the first access to the user's Desktop, Documents or Downloads folder only in **${ASK_MODE_NAME}** mode; in an attended session the other modes read them without asking. In every mode, Polo blocks searches of the whole home directory or of another app's storage.`
 
-  it('default prompt carries the Finding files section and the personal-folders guard sentence', () => {
+  /** POO-412: default and compact presets share the same section wording. */
+  function assertFindingFilesGuidance(prompt: string) {
+    expect(prompt).toContain(FINDING_FILES_HEADING)
+    // The confirm card is ask-mode-only for interactive sessions; the other
+    // modes read directly, and unattended sessions are refused with guidance.
+    expect(prompt).toContain('in interactive sessions')
+    expect(prompt).toContain(`only in **${ASK_MODE_NAME}** mode`)
+    expect(prompt).toContain('Treat these folders as read-only')
+    expect(prompt).toContain(PERSONAL_FOLDERS_SENTENCE)
+    // The allow-all row promises a prompt-free experience again (POO-412).
+    expect(prompt).toContain('Full autonomous execution. No prompts.')
+    // The ask row names the personal-folder confirmation.
+    expect(prompt).toContain('which the user confirms')
+    // The old "every mode asks" wording is gone.
+    expect(prompt).not.toContain('Polo asks the user before the first access to each of these folders')
+    expect(prompt).not.toContain('In every mode, Polo asks before the first access')
+    expect(prompt).not.toContain('Asks only before the first access')
+  }
+
+  it('default prompt carries the Finding files section with the ask-mode-only card wording', () => {
     const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
 
-    expect(prompt).toContain(FINDING_FILES_HEADING)
-    expect(prompt).toContain('Polo asks the user before the first access to each of these folders')
-    expect(prompt).toContain(PERSONAL_FOLDERS_SENTENCE)
-    // The allow-all row no longer promises a prompt-free experience.
-    expect(prompt).toContain("Full autonomous execution. Asks only before the first access to the user's personal folders.")
-    expect(prompt).not.toContain('No prompts.')
+    assertFindingFilesGuidance(prompt)
   })
 
   it('mini preset stays free of the Finding files section', () => {
     const mini = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', 'mini')
 
     expect(mini).not.toContain(FINDING_FILES_HEADING)
+    expect(mini).not.toContain('Treat these folders as read-only')
     expect(mini).not.toContain(PERSONAL_FOLDERS_SENTENCE)
   })
 
@@ -72,9 +89,7 @@ describe('POO-365 local file access scope guidance', () => {
       { compact: true }
     )
 
-    expect(compact).toContain(FINDING_FILES_HEADING)
-    expect(compact).toContain('Polo asks the user before the first access to each of these folders')
-    expect(compact).toContain(PERSONAL_FOLDERS_SENTENCE)
+    assertFindingFilesGuidance(compact)
   })
 })
 
