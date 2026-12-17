@@ -74,6 +74,7 @@ describe('preparePlatformRuntime', () => {
     const shared = join(root, 'packages', 'shared', 'src')
     const piServer = join(root, 'packages', 'pi-agent-server', 'src')
     const koffi = join(modules, 'koffi')
+    const photonNode = join(modules, '@silvia-odwyer', 'photon-node')
     const bunFixture = join(root, 'fixture bun')
     const uvFixture = join(root, 'fixture uv')
 
@@ -83,6 +84,7 @@ describe('preparePlatformRuntime', () => {
     mkdirSync(shared, { recursive: true })
     mkdirSync(piServer, { recursive: true })
     mkdirSync(join(koffi, 'lib'), { recursive: true })
+    mkdirSync(photonNode, { recursive: true })
     mkdirSync(join(koffi, 'build', 'koffi', 'darwin_x64'), { recursive: true })
     writeFileSync(join(root, 'package.json'), JSON.stringify({
       dependencies: { '@anthropic-ai/claude-agent-sdk': '0.2.113' },
@@ -99,6 +101,9 @@ describe('preparePlatformRuntime', () => {
     writeFileSync(join(koffi, 'indirect.js'), 'module.exports = {}\n')
     writeFileSync(join(koffi, 'index.d.ts'), 'export {}\n')
     writeFileSync(join(koffi, 'build', 'koffi', 'darwin_x64', 'koffi.node'), 'fixture')
+    // POO-399: the photon image-library wasm the helpers staging must carry
+    // next to the pi bundle.
+    writeFileSync(join(photonNode, 'photon_rs_bg.wasm'), 'photon wasm fixture bytes')
     for (const file of [
       'unified-network-interceptor.ts',
       'interceptor-common.ts',
@@ -134,6 +139,8 @@ describe('preparePlatformRuntime', () => {
       join(electronDir, 'node_modules', '@vscode', 'ripgrep', 'bin', 'rg'),
       join(electronDir, 'packages', 'shared', 'src', 'unified-network-interceptor.ts'),
       join(electronDir, 'resources', 'pi-agent-server', 'index.js'),
+      // POO-399: the helpers staging copies the image-library wasm as well.
+      join(electronDir, 'resources', 'pi-agent-server', 'photon_rs_bg.wasm'),
     ]) {
       expect(existsSync(path)).toBe(true)
     }

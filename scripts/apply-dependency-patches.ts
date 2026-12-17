@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * POO-304 (D8) — apply the two vendored Office preview patches to
+ * POO-304 (D8) — apply the vendored dependency patches to
  * `node_modules` after install (root `postinstall`).
  *
  * The three Office preview libraries are version-pinned
@@ -12,6 +12,24 @@
  *   (a hostile bubble-chart series name executed script on hover);
  * - `@extend-ai/react-xlsx` — routes external hyperlinks through the host's
  *   `onOpenLink` callback instead of a raw `window.open`.
+ *
+ * POO-399 adds a third, behavior patch for the pinned agent runtime
+ * `@mariozechner/pi-coding-agent@0.73.1` (its exports hide the internal
+ * modules, so the fix rides this same mechanism instead of a wrapper):
+ *
+ * - `dist/utils/photon.js` — prepend "the directory of this module itself"
+ *   (`import.meta.url`) to the wasm fallback list, because the packaged
+ *   bundle freezes the library's `__dirname` to the build machine;
+ * - `dist/utils/image-resize.js` — when the library cannot load, ship the
+ *   original image bytes while they fit the inline byte budget, and export
+ *   an `isImageProcessorAvailable()` probe;
+ * - `dist/core/tools/read.js` — report "the image processing component is
+ *   unavailable in this installation" only when the probe says so, keeping
+ *   the original message for genuinely unresizable images.
+ *
+ * One patch file, one atomic `git apply`; the marker lives in
+ * `image-resize.js`, which both other files depend on (the probe export and
+ * the honest-message import).
  *
  * Why this shape (Plan D8 / Alternatives rejected): the repo has no
  * `patchedDependencies` precedent and the CI-pinned bun 1.3.10 does not
@@ -68,6 +86,15 @@ export const PATCH_TARGETS: readonly PatchTarget[] = [
     packageName: '@extend-ai/react-xlsx',
     markerFile: 'dist/index.js',
     marker: 'onOpenLink',
+  },
+  // POO-399: agent runtime image-library fix (wasm fallback + honest
+  // unavailable message). Marker lives in image-resize.js — the export both
+  // patched consumers depend on.
+  {
+    patchFile: 'patches/@mariozechner__pi-coding-agent@0.73.1.patch',
+    packageName: '@mariozechner/pi-coding-agent',
+    markerFile: 'dist/utils/image-resize.js',
+    marker: 'isImageProcessorAvailable',
   },
 ]
 

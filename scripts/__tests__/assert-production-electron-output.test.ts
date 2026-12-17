@@ -24,8 +24,11 @@ import { join } from 'node:path'
 import {
   assertDocumentTextWorkerChunkInMainOutput,
   assertOfficePatchShapesInRendererOutput,
+  assertPiAgentImageRuntimeInStagedOutput,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
+  findPiAgentImageMarkerProblems,
+  PI_AGENT_IMAGE_PATCH_FILE,
 } from '../assert-production-electron-output'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
@@ -305,6 +308,219 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     () => {
       const result = assertDocumentTextWorkerChunkInMainOutput(MAIN_DIST)
       expect(result.bytes).toBeGreaterThan(0)
+    },
+  )
+})
+
+/**
+ * POO-399 — the pi agent image-runtime gate (staged resource + dist copy).
+ * Same convention as the Office shapes above: NO handwritten bundle shapes —
+ * the positive fixture composes the REAL patched pi-coding-agent dist files
+ * (their patched state is guarded by `apply-dependency-patches.test.ts`),
+ * and the negative variants are in-memory restore transforms that undo
+ * exactly one patch contribution (marker gone, every other byte untouched).
+ */
+describe('assert-production-electron-output (POO-399 pi agent image runtime)', () => {
+  const PI_DIST = join(REPO_ROOT, 'node_modules', '@mariozechner', 'pi-coding-agent', 'dist')
+  const piDistExists = existsSync(PI_DIST)
+
+  // The staged bundle inlines photon.js + image-resize.js + read.js AND the
+  // rest of the library — notably `core/extensions/loader.js`, whose own
+  // `path.dirname(fileURLToPath(import.meta.url))` is the look-alike that
+  // made the old bare-dirname fallback marker match an UNPATCHED bundle
+  // (review P2). Composing the real files keeps that ambiguity in the
+  // fixture, exactly as the bundle carries it.
+  const realBundle = () =>
+    [
+      readFileSync(join(PI_DIST, 'utils', 'photon.js'), 'utf8'),
+      readFileSync(join(PI_DIST, 'utils', 'image-resize.js'), 'utf8'),
+      readFileSync(join(PI_DIST, 'core', 'tools', 'read.js'), 'utf8'),
+      readFileSync(join(PI_DIST, 'core', 'extensions', 'loader.js'), 'utf8'),
+    ].join('\n')
+
+  /** Restore transform — remove the photon.js fallback-list entry (patch one). */
+  function withoutFallbackMarker(content: string): string {
+    return content.replace(
+      'path.join(path.dirname(fileURLToPath(import.meta.url)), WASM_FILENAME),\n',
+      '',
+    )
+  }
+
+  /** Restore transform — remove the probe export/call/import names (patch two + three). */
+  function withoutProbeMarker(content: string): string {
+    return content
+      .replace(
+        'export async function isImageProcessorAvailable() { return (await loadPhoton()) !== null; }',
+        'export async function imageProcessorProbeRemoved() { return false; }',
+      )
+      .replace(
+        'const processorAvailable = await isImageProcessorAvailable();',
+        'const processorAvailable = false;',
+      )
+      .replace(
+        'import { formatDimensionNote, isImageProcessorAvailable, resizeImage }',
+        'import { formatDimensionNote, resizeImage }',
+      )
+  }
+
+  /** Restore transform — revert the honest message to the original wording (patch three). */
+  function withoutHonestMarker(content: string): string {
+    return content.replace(
+      '[Image omitted: the image processing component is unavailable in this installation, so the image could not be resized to fit the inline image size limit.]',
+      '[Image omitted: could not be resized below the inline image size limit.]',
+    )
+  }
+
+  /** Temp layout with `index.js` + `photon_rs_bg.wasm` in one location. */
+  function makeLocation(
+    root: string,
+    name: string,
+    content: string,
+    wasm: Buffer | null,
+  ): string {
+    const dir = join(root, name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'index.js'), content)
+    if (wasm !== null) writeFileSync(join(dir, 'photon_rs_bg.wasm'), wasm)
+    return dir
+  }
+
+  it.skipIf(!piDistExists)(
+    'the REAL patched dists carry all three markers (fixture precondition)',
+    () => {
+      const content = realBundle()
+      expect(findPiAgentImageMarkerProblems(content)).toEqual([])
+      expect(existsSync(join(REPO_ROOT, PI_AGENT_IMAGE_PATCH_FILE))).toBe(true)
+    },
+  )
+
+  it.skipIf(!piDistExists)(
+    'NEGATIVE: loader.js bare-dirname look-alike with the patch entry reverted still reports the missing fallback marker',
+    () => {
+      // Review P2 regression: the old bare `path\d*\.dirname(fileURLToPath
+      // \d*\(import\.meta\.url\)\)` marker already matched upstream's
+      // extensions/loader.js in an UNPATCHED bundle (1 occurrence), so a
+      // reverted patch passed the gate. After reverting exactly the patched
+      // fallback entry, the look-alike must NOT satisfy the marker.
+      const original = realBundle()
+      const restored = withoutFallbackMarker(original)
+      // Precondition: the look-alike IS still present (loader.js), only the
+      // patched join entry is gone.
+      expect(restored).toContain('path.dirname(fileURLToPath(import.meta.url))')
+      expect(restored).not.toContain(
+        'path.join(path.dirname(fileURLToPath(import.meta.url)), WASM_FILENAME)',
+      )
+      expect(findPiAgentImageMarkerProblems(restored)).toEqual([
+        expect.stringMatching(/wasm fallback-list marker/),
+      ])
+    },
+  )
+
+  it.skipIf(!piDistExists)(
+    'passes when both locations carry the real bundle and a non-empty wasm',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo399-assert-'))
+      try {
+        const content = realBundle()
+        const staged = makeLocation(root, 'staged', content, Buffer.from('wasm-bytes'))
+        const distCopy = makeLocation(root, 'dist-copy', content, Buffer.from('wasm-bytes'))
+        const result = assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)
+        expect(result.checkedDirs).toEqual([staged, distCopy])
+        expect(result.bytes).toBe('wasm-bytes'.length)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(!piDistExists)(
+    'fails closed when the staged wasm is MISSING, naming the file and the patch',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo399-assert-'))
+      try {
+        const content = realBundle()
+        const staged = makeLocation(root, 'staged', content, null)
+        const distCopy = makeLocation(root, 'dist-copy', content, Buffer.from('wasm-bytes'))
+        expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+          /photon_rs_bg\.wasm is MISSING/,
+        )
+        expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+          new RegExp(PI_AGENT_IMAGE_PATCH_FILE.replaceAll('.', '\\.')),
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(!piDistExists)('fails closed on an EMPTY staged wasm', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo399-assert-'))
+    try {
+      const content = realBundle()
+      const staged = makeLocation(root, 'staged', content, Buffer.alloc(0))
+      const distCopy = makeLocation(root, 'dist-copy', content, Buffer.from('wasm-bytes'))
+      expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+        /photon_rs_bg\.wasm is EMPTY/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!piDistExists)(
+    'each missing marker turns the gate red and the other two stay satisfied',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo399-assert-'))
+      try {
+        const wasm = Buffer.from('wasm-bytes')
+        const variants: Array<[string, (content: string) => string, RegExp]> = [
+          ['no-fallback', withoutFallbackMarker, /wasm fallback-list marker/],
+          ['no-probe', withoutProbeMarker, /availability probe marker/],
+          ['no-honest', withoutHonestMarker, /honest unavailable-message marker/],
+        ]
+        for (const [name, transform, expectedProblem] of variants) {
+          const original = realBundle()
+          const restored = transform(original)
+          // The transform must have bitten AND removed exactly its marker —
+          // the other two markers must remain (isolation proof).
+          expect(restored).not.toBe(original)
+          expect(findPiAgentImageMarkerProblems(restored)).toEqual([expect.stringMatching(expectedProblem)])
+          const staged = makeLocation(root, name, restored, wasm)
+          const distCopy = makeLocation(root, `${name}-dist`, realBundle(), wasm)
+          expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+            expectedProblem,
+          )
+          // The failing directory is named in the error.
+          expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+            new RegExp(name.replaceAll('-', '\\-')),
+          )
+          rmSync(staged, { recursive: true, force: true })
+          rmSync(distCopy, { recursive: true, force: true })
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(!piDistExists)(
+    'a missing dist-copy index.js fails closed while the staged location stays green',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo399-assert-'))
+      try {
+        const content = realBundle()
+        const staged = makeLocation(root, 'staged', content, Buffer.from('wasm-bytes'))
+        const distCopy = makeLocation(root, 'dist-copy', content, Buffer.from('wasm-bytes'))
+        rmSync(join(distCopy, 'index.js'))
+        expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+          /index\.js is MISSING or EMPTY/,
+        )
+        expect(() => assertPiAgentImageRuntimeInStagedOutput(staged, distCopy)).toThrow(
+          new RegExp(distCopy.replaceAll('/', '\\/')),
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
     },
   )
 })
