@@ -192,6 +192,10 @@ export default [
   // types come from the leaf @polo-ai/shared/skills/types subpath instead.
   {
     files: ['src/renderer/**/*.{ts,tsx}'],
+    // POO-403 R1: bun test files never go through the Vite renderer bundle, so
+    // the koffi-chain rationale below does not apply to them; they may keep
+    // importing values from shared barrels.
+    ignores: ['**/__tests__/**', '**/*.test.ts', '**/*.isolated.ts', '**/*.isolated.tsx'],
     rules: {
       'no-restricted-imports': ['error', {
         paths: [
