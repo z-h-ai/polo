@@ -1,9 +1,9 @@
 /**
- * POO-306 D5 — the inline `$` skill panel and its state hook.
+ * POO-402 U3 — the inline `$` skill panel as a FLAT panel (rule 11/12/13).
  *
  * This file previously hosted the deprecated pre-POO-196 `@` skill picker
- * (unused anywhere — verified before this rewrite); the POO-306 card owns the
- * path now and re-uses the two export names for the new surface.
+ * (unused anywhere — verified before the POO-306 rewrite); the POO-306 card
+ * owns the path now and re-uses the two export names for the new surface.
  *
  * Trigger (D5 / PLUS-03, rule table in the card's Proof): `$` opens the
  * panel only at line start or after whitespace — full-width `＄ ¥ ￥` count
@@ -20,22 +20,19 @@
  * (`insertMentionText`), so the editor renders its existing badge and one
  * message may carry several.
  *
- * Structure mirrors `useInlineSlashCommand` (slash-command-menu.tsx): the
- * hook owns trigger/filter/caret-anchor state; the component is the float
- * (ViewportPortal + `z-dropdown`), does its own document-level keydown
- * routing while open, and never steals focus from the composer.
- *
- * POO-397 U4 — the panel body IS the shared tabbed big panel
- * (PickerBigPanel): with a prompts directory in (规则 06: absent/empty → no
- * tabs) the 技能｜常用提示词 tabs ride on top, the `$filter` line stays a
- * READONLY display (the search term lives in the composer body), and the
- * panel width follows the composer container (规则 01, clamped). The
- * keyboard walks the CURRENT tab's filtered list; ⌘1/⌘2 switch tabs
- * (IME-composing keys never route); a prompt Enter goes through the host's
- * `onPickPromptName` (the `/名称 ` insertion lives in FreeFormInput — the
- * `/`-trigger strip path must NOT run here, wrong trigger family).
+ * POO-402 — the panel body is the shared flat panel (rule 11): ONE skills
+ * group (a single section shows no header) + the 「创建技能…」 tail
+ * row only while there is no filter word. No tabs, no search box, no
+ * readonly `$filter` line, no prompts group (C1 — `$` lists skills only).
+ * Position follows the composer card (rule 12, same geometry as the 「+」
+ * panel: bottom on the card's top edge, left edges aligned, card width);
+ * without a card ref it keeps the caret anchor. With a filter word the
+ * footer hint line and the tail row collapse (rule 13); the keyboard walks
+ * the flat list (↑↓ / Enter / Esc — space belongs to the draft here).
  */
 import * as React from 'react'
+import { useTranslation } from 'react-i18next'
+import { Plus } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
   ViewportPortal,
@@ -47,8 +44,22 @@ import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-ancho
 import { filterBySearchQuery } from '@polo-ai/shared/search'
 import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 import { insertMentionText } from '@/components/ui/mention-menu'
-import { PickerBigPanel, clampComposerPanelWidth } from '@/components/ui/PickerBigPanel'
-import type { PickerPanelMode, PickerPanelPrompt } from '@/components/ui/PickerBigPanel'
+import { clampComposerPanelWidth } from '@/components/ui/composer-panel-geometry'
+import {
+  FlatFooter,
+  FlatPanel,
+  FlatSkillIcon,
+  FLAT_FOOTER_RESERVE,
+  flatBottomAbove,
+  flatLeftAligned,
+  flatListMaxHeight,
+  isSelectableRow,
+  scrollFlatSelectionIntoView,
+  skillSourceTagKey,
+  useFlatPanelKeyboard,
+  type FlatRow,
+  type FlatSection,
+} from '@/components/ui/flat-panel'
 
 // ============================================================================
 // Trigger rule (pure — the rule-table test asserts THIS, not the hook)
@@ -148,13 +159,6 @@ export interface UseInlineSkillMentionReturn {
   /** Replaces the trigger + filter with the mention; returns the new value
    * and the caret position right after the inserted badge text. */
   handleSelect: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number }
-  /** 复查 F2 — splices the ACTIVE trigger..caret range out of the hook's
-   * STORED value+caret snapshot (never reads the live DOM): the prompt pick's
-   * strip path uses this so a program-moved caret cannot re-scope the removal.
-   * `start` is the trigger index in the ORIGINAL value; `cursorPosition` is
-   * the caret position in the RETURNED value (the removal point). Null when
-   * no trigger is active — the caller must NOT strip anything then. */
-  stripActiveTrigger: () => { value: string; cursorPosition: number; start: number } | null
 }
 
 export function useInlineSkillMention({
@@ -229,23 +233,6 @@ export function useInlineSkillMention({
     setTriggerStart(-1)
   }, [])
 
-  // 复查 F2 — the stored-snapshot strip for the PROMPT pick (mirror of the
-  // slash hook's slashStart strip, slash-command-menu.tsx). Every path that
-  // closes the hook resets triggerStart to −1, so `triggerStart < 0` is
-  // exactly "no active trigger"; stripping then would cut the draft before
-  // the caret (帮我整理 $周报 → 「帮我整理 」丢失). The range comes from the
-  // snapshot `currentInputRef` — NOT a live DOM re-match, which a
-  // program-moved caret turns into the wrong interval.
-  const stripActiveTrigger = React.useCallback((): { value: string; cursorPosition: number; start: number } | null => {
-    if (triggerStart < 0) return null
-    const { value, cursorPosition } = currentInputRef.current
-    return {
-      value: `${value.slice(0, triggerStart)}${value.slice(cursorPosition)}`,
-      cursorPosition: triggerStart,
-      start: triggerStart,
-    }
-  }, [triggerStart])
-
   return {
     isOpen,
     filter,
@@ -254,7 +241,6 @@ export function useInlineSkillMention({
     handleInputChange,
     close,
     handleSelect,
-    stripActiveTrigger,
   }
 }
 
@@ -267,24 +253,21 @@ export interface InlineSkillMentionProps {
   onOpenChange: (open: boolean) => void
   skills: ProjectCallableSkill[]
   filter?: string
+  /** Caret anchor (the hook's position) — the fallback when no composer
+   * card ref is available. */
   position: { x: number; y: number }
   onSelect: (skill: ProjectCallableSkill) => void
-  /** 「添加技能到项目…」 tail row; absent renders the row disabled. */
-  onOpenProjectSkills?: () => void
+  /** POO-403 U4: the 「创建技能…」 tail row — the shell opens a new session
+   * prefilled with the system skill-creator mention (no panel of its own);
+   * absent renders the row disabled. */
+  onCreateSkill?: () => void
   className?: string
-  // --- POO-397 U4 extension props (absent → the current single-column
-  // behavior: no tabs, skills keyboard only) ---
-  /** The project's prompts directory — absent/empty renders NO tab header
-   * (规则 06: the panel falls back to the current single column). */
-  promptTemplates?: ReadonlyArray<PickerPanelPrompt>
-  /** A prompt row's pick — the host inserts `/名称 ` (POO-305 D3 semantics
-   * over the `$` trigger, NOT the `/` strip path). */
-  onPickPromptName?: (name: string) => void
-  /** The prompts tab's 「新建常用提示词…」 tail row; absent renders disabled. */
-  onCreatePrompt?: () => void
   /** POO-397 规则 01 — the composer container's live width; the panel clamps
    * it to [420, viewport − 16] (safe default 480). */
   composerWidth?: number
+  /** POO-402 规则 12 — the composer card (FreeFormInput's containerRef): the
+   * panel pins to its top edge and matches its width instead of the caret. */
+  composerRef?: React.RefObject<HTMLElement | null>
 }
 
 const PANEL_MAX_HEIGHT = 440
@@ -296,106 +279,129 @@ export function InlineSkillMention({
   filter = '',
   position,
   onSelect,
-  onOpenProjectSkills,
+  onCreateSkill,
   className,
-  promptTemplates,
-  onPickPromptName,
-  onCreatePrompt,
   composerWidth,
+  composerRef,
 }: InlineSkillMentionProps) {
+  const { t } = useTranslation()
   const menuRef = React.useRef<HTMLDivElement>(null)
-  const [selectedIndex, setSelectedIndex] = React.useState(0)
-  // POO-397 规则 03: the panel's active tab. `$` always opens on the skills
-  // tab (reset below); ⌘1/⌘2 and the tab header switch it.
-  const [mode, setMode] = React.useState<PickerPanelMode>('skills')
+  const listRef = React.useRef<HTMLDivElement>(null)
+  const [panelPos, setPanelPos] = React.useState<{ left: number; bottom: number; width: number; listMax: number } | null>(null)
 
   const filtered = React.useMemo(
     () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
     [skills, filter],
   )
 
-  // 规则 06: no directory (or an empty one) → no tab header, single column.
-  const hasPromptsRow = !!promptTemplates && promptTemplates.length > 0
-  // The prompts tab's own filtered list — the SAME matcher the list renders.
-  const promptsFiltered = React.useMemo(
-    () => (hasPromptsRow
-      ? filterBySearchQuery([...promptTemplates], filter, prompt => ({ name: prompt.name, description: prompt.description ?? '' }))
-      : []),
-    [promptTemplates, filter, hasPromptsRow],
+  const isOpen = open && filtered.length > 0
+  const close = React.useCallback(() => onOpenChange(false), [onOpenChange])
+  // C1（规则 11）: with a filter word the tail row AND the footer collapse.
+  const showTail = filter === ''
+
+  // 技能一组（单组不显示标题）；行 = 图标 + 名称 + 描述（+ 空间标签）。
+  const sections = React.useMemo<FlatSection[]>(() => {
+    const skillRows: FlatRow[] = filtered.map((skill) => {
+      const tagKey = skillSourceTagKey(skill.source)
+      return {
+        kind: 'item',
+        id: `skill:${skill.slug}`,
+        testid: 'skill-picker-row',
+        icon: <FlatSkillIcon icon={skill.icon} />,
+        name: skill.name,
+        tag: tagKey
+          ? (
+              <span
+                data-testid="skill-picker-space-tag"
+                className="shrink-0 rounded bg-foreground/5 px-1 py-0.5 text-[12px] leading-none text-muted-foreground"
+              >
+                {t(tagKey)}
+              </span>
+            )
+          : undefined,
+        description: skill.description || undefined,
+        title: skill.description ? `${skill.name} — ${skill.description}` : skill.name,
+        run: () => {
+          onSelect(skill)
+          onOpenChange(false)
+        },
+      }
+    })
+    if (showTail) {
+      skillRows.push({
+        kind: 'tail',
+        id: 'skills-add',
+        testid: 'skill-picker-add',
+        icon: <Plus className="h-4 w-4" aria-hidden="true" />,
+        // POO-403 U4: the tail row is the guided create entry — the shell
+        // opens a new session prefilled with the system skill-creator mention.
+        name: t('chat.skillPicker.createSkill'),
+        // 宿主没传回调 → 该行置灰、不可选（规则 06）。
+        run: onCreateSkill
+          ? () => {
+              onCreateSkill()
+              onOpenChange(false)
+            }
+          : undefined,
+      })
+    }
+    return [{ id: 'skills', title: t('chat.plusMenu.skills'), rows: skillRows }]
+  }, [t, filtered, showTail, onSelect, onOpenChange, onCreateSkill])
+
+  // 键盘按扁平列表序号（规则 08 的 ↑↓/Enter/Esc；空格属于正在输入的草稿，
+  // 不路由——这是输入中的浮层，与「+」面板不同）。
+  const selectableRows = React.useMemo(
+    () => sections.flatMap(section => section.rows.filter(isSelectableRow)),
+    [sections],
   )
+  const { selectedIndex, setSelectedIndex } = useFlatPanelKeyboard({
+    open: isOpen,
+    rows: selectableRows,
+    onClose: close,
+    spaceActivates: false,
+  })
 
-  // `$` opens on the skills tab — every open transition re-anchors it.
-  React.useEffect(() => {
-    if (open) setMode('skills')
-  }, [open])
-
-  // Reset selection when the filter moves OR the tab switches (selection
-  // 归 0 — the new tab's walk restarts on its first row, 306 复查 P1).
+  // 筛选词变化 → 高亮回到第一行（306 复查 P1：序号与渲染同源）。
   React.useEffect(() => {
     setSelectedIndex(0)
-  }, [filter, mode])
+  }, [filter, setSelectedIndex])
 
-  // Keyboard navigation while the panel floats. ↑↓/Enter/Tab walk the
-  // CURRENT tab's filtered list — the same memo the highlight renders. IME
-  // composition keys belong to the input method — never select with them
-  // (R-AT, same as the other inline menus).
-  React.useEffect(() => {
-    if (!open || filtered.length === 0) return
-
-    const activeLen = mode === 'skills' ? filtered.length : promptsFiltered.length
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return
-      // POO-397 规则 03: ⌘1/⌘2 switch tabs (⌘2 only when the prompts tab
-      // exists).
-      if ((e.metaKey || e.ctrlKey) && e.key === '1') {
-        e.preventDefault()
-        setMode('skills')
-        return
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === '2') {
-        e.preventDefault()
-        if (hasPromptsRow) setMode('prompts')
-        return
-      }
-      switch (e.key) {
-        case 'ArrowDown':
-          e.preventDefault()
-          if (activeLen > 0) setSelectedIndex(prev => (prev + 1) % activeLen)
-          break
-        case 'ArrowUp':
-          e.preventDefault()
-          if (activeLen > 0) setSelectedIndex(prev => (prev - 1 + activeLen) % activeLen)
-          break
-        case 'Enter':
-        case 'Tab':
-          e.preventDefault()
-          if (mode === 'skills') {
-            if (filtered[selectedIndex]) {
-              onSelect(filtered[selectedIndex]!)
-              onOpenChange(false)
-            }
-          } else {
-            const pickedPrompt = promptsFiltered[selectedIndex]
-            if (pickedPrompt) {
-              onPickPromptName?.(pickedPrompt.name)
-              onOpenChange(false)
-            }
-          }
-          break
-        case 'Escape':
-          e.preventDefault()
-          onOpenChange(false)
-          break
-      }
+  // 位置与宽度（规则 12，与「+」面板同一套几何）：贴输入框卡片上沿、等宽、
+  // 左缘对齐；有底部提示行时列表高扣掉预留，没有时不扣。没有卡片 rect
+  // （markup 测试 / 未接线）时维持贴光标的现状锚点。
+  React.useLayoutEffect(() => {
+    if (!isOpen) {
+      setPanelPos(null)
+      return
     }
+    const reserve = showTail ? FLAT_FOOTER_RESERVE : 0
+    const rect = composerRef?.current?.getBoundingClientRect()
+    if (rect) {
+      const width = clampComposerPanelWidth(rect.width > 0 ? rect.width : composerWidth)
+      setPanelPos({
+        left: flatLeftAligned(rect.left, width),
+        bottom: flatBottomAbove(rect.top),
+        width,
+        listMax: flatListMaxHeight(rect.top, reserve),
+      })
+      return
+    }
+    const width = clampComposerPanelWidth(composerWidth)
+    setPanelPos({
+      left: clampFloatLeft(position.x, width),
+      bottom: clampFloatBottom(position.y, PANEL_MAX_HEIGHT),
+      width,
+      listMax: flatListMaxHeight(position.y, reserve),
+    })
+  }, [isOpen, showTail, composerRef, composerWidth, position.x, position.y])
 
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, filtered, promptsFiltered, mode, selectedIndex, onSelect, onOpenChange, onPickPromptName, hasPromptsRow])
+  React.useEffect(() => {
+    scrollFlatSelectionIntoView(listRef.current)
+  }, [selectedIndex, isOpen])
 
   // Close on click outside.
   React.useEffect(() => {
-    if (!open) return
+    if (!isOpen) return
 
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
@@ -405,68 +411,32 @@ export function InlineSkillMention({
 
     document.addEventListener('mousedown', handleClickOutside)
     return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [open, onOpenChange])
-
-  // Scroll the keyboard selection into view.
-  React.useEffect(() => {
-    if (!menuRef.current) return
-    const selectedEl = menuRef.current.querySelector('[data-selected="true"]')
-    if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' })
-  }, [selectedIndex])
+  }, [isOpen, onOpenChange])
 
   // R-AT: viewport-anchored floats close on viewport/layout change.
-  useCloseOnViewportResize(open && filtered.length > 0, () => onOpenChange(false))
+  useCloseOnViewportResize(isOpen, close)
 
-  if (!open || filtered.length === 0) return null
-
-  // POO-397 规则 01: the panel is composer-equal-width, clamped to the
-  // viewport (safe default 480 — never NaN in markup/SSR contexts). The
-  // anchor stays the caret.
-  const panelWidth = clampComposerPanelWidth(composerWidth)
-  const bottomPosition = clampFloatBottom(position.y, PANEL_MAX_HEIGHT)
-  const leftPosition = clampFloatLeft(position.x, panelWidth)
+  if (!isOpen || !panelPos) return null
 
   return (
     <ViewportPortal>
       <div
         ref={menuRef}
         data-testid="inline-skill-mention"
-        className={cn(
-          'fixed z-dropdown flex flex-col overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small',
-          className,
-        )}
+        className={cn('fixed z-dropdown', className)}
         style={{
-          left: leftPosition,
-          bottom: bottomPosition,
-          width: panelWidth,
-          maxHeight: PANEL_MAX_HEIGHT,
+          left: panelPos.left,
+          bottom: panelPos.bottom,
+          width: panelPos.width,
         }}
       >
-        <PickerBigPanel
-          mode={mode}
-          onModeChange={setMode}
-          hasPromptsRow={hasPromptsRow}
-          skills={skills}
-          prompts={promptTemplates ?? []}
-          selectedSkill={selectedIndex}
-          selectedPrompt={selectedIndex}
-          onHoverSkill={setSelectedIndex}
-          onHoverPrompt={setSelectedIndex}
-          onPickSkill={(skill) => {
-            onSelect(skill)
-            onOpenChange(false)
-          }}
-          onPickPrompt={(template) => {
-            onPickPromptName?.(template.name)
-            onOpenChange(false)
-          }}
-          onOpenProjectSkills={onOpenProjectSkills}
-          onCreatePrompt={onCreatePrompt}
-          // The search term lives in the composer body — the panel shows the
-          // READONLY `$filter` line (same display as the old small header).
-          searchValue={filter}
-          onSearchValueChange={() => {}}
-          searchDisplay={filter ? `$${filter}` : '$'}
+        <FlatPanel
+          listRef={listRef}
+          sections={sections}
+          selectedIndex={selectedIndex}
+          onHoverIndex={setSelectedIndex}
+          footer={showTail ? <FlatFooter /> : undefined}
+          listMaxHeight={panelPos.listMax}
         />
       </div>
     </ViewportPortal>

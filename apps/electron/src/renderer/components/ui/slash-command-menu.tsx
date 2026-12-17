@@ -29,6 +29,22 @@ import {
 } from '@/components/ui/viewport-portal'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import { PERMISSION_MODE_CONFIG, PERMISSION_MODE_ORDER, type PermissionMode } from '@polo-ai/shared/agent/modes'
+import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
+import { composerSkillMentionItem } from '@/components/ui/skill-mention-menu'
+import { insertMentionText } from '@/components/ui/mention-menu'
+import { clampComposerPanelWidth } from '@/components/ui/composer-panel-geometry'
+import {
+  FLAT_FOOTER_RESERVE,
+  FLAT_LIST_MAX_HEIGHT,
+  FlatFooter,
+  FlatPanel,
+  FlatSkillIcon,
+  flatBottomAbove,
+  flatLeftAligned,
+  flatListMaxHeight,
+  skillSourceTagKey,
+  type FlatSection,
+} from '@/components/ui/flat-panel'
 
 // ============================================================================
 // Types
@@ -38,7 +54,7 @@ import { PERMISSION_MODE_CONFIG, PERMISSION_MODE_ORDER, type PermissionMode } fr
 export type SlashCommandId = PermissionMode | 'compact' | 'goal' | 'goal-end'
 
 /** Union type for all item types in the slash menu */
-export type SlashItemType = 'command' | 'folder'
+export type SlashItemType = 'command' | 'folder' | 'skill'
 
 export interface SlashCommand {
   id: SlashCommandId
@@ -67,13 +83,21 @@ export interface SlashFolderItem {
   path: string
 }
 
+/** POO-402 U4: skill item for the `/` panel's skills group — a thin wrapper
+ * carrying the callable skill the pick routes through `onSelectSkill`. */
+export interface SlashSkillItem {
+  id: string
+  type: 'skill'
+  skill: ProjectCallableSkill
+}
+
 /** Section with header for the inline slash menu */
 export interface SlashSection {
   id: string
   label: string
   /** POO-179: i18n key resolved at render time (see SlashCommand.labelKey). */
   labelKey?: string
-  items: (SlashCommand | SlashFolderItem | SlashPromptItem)[]
+  items: (SlashCommand | SlashFolderItem | SlashPromptItem | SlashSkillItem)[]
 }
 
 export interface CommandGroup {
@@ -151,16 +175,14 @@ export const DEFAULT_SLASH_COMMAND_GROUPS: CommandGroup[] = [
 const MENU_CONTAINER_STYLE = 'min-w-[200px] overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small'
 const MENU_LIST_STYLE = 'max-h-[260px] overflow-y-auto py-1'
 const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 rounded-[6px] mx-1 px-2 py-1.5 text-[14px]'
-const MENU_ITEM_SELECTED = 'bg-foreground/5'
-const MENU_SECTION_HEADER = 'px-3 py-1.5 mb-0.5 text-[14px] font-medium text-muted-foreground border-b border-foreground/5'
 
-// POO-397 规则 05 — the INLINE `/` panel only (the button-triggered
-// SlashCommandMenu keeps its own sizing): width clamps to [440, 480], the
-// list grows to ~360. Built-in grouping/order/filter rules untouched.
+// POO-397 规则 05 → POO-402 U4: the flat `/` panel follows the composer card
+// (rule 12/14) via clampComposerPanelWidth; these constants now serve only the
+// FALLBACK anchor (no card rect — markup tests / unwired hosts) where the old
+// caret-anchored sizing is kept verbatim.
 const INLINE_MENU_MIN_WIDTH = 440
 const INLINE_MENU_MAX_WIDTH = 480
 const INLINE_MENU_LIST_MAX_HEIGHT = 360
-const INLINE_MENU_LIST_STYLE = 'max-h-[360px] overflow-y-auto py-1'
 
 // ============================================================================
 // Shared: Filter utilities
@@ -182,14 +204,21 @@ function isFolder(item: SlashCommand | SlashFolderItem | SlashPromptItem): item 
 }
 
 /** POO-305 D3: check if an item is a project prompt row */
-function isPrompt(item: SlashCommand | SlashFolderItem | SlashPromptItem): item is SlashPromptItem {
+function isPrompt(item: SlashCommand | SlashFolderItem | SlashPromptItem | SlashSkillItem): item is SlashPromptItem {
   return 'type' in item && item.type === 'prompt'
+}
+
+/** POO-402 U4: check if an item is a callable-skill row */
+function isSkill(item: SlashCommand | SlashFolderItem | SlashPromptItem | SlashSkillItem): item is SlashSkillItem {
+  return 'type' in item && item.type === 'skill'
 }
 
 /** Filter sections by label/id, keeping sections grouped. P3-17: prompt rows
  * rank by MATCH TIER through the same tier-sorted matcher the 「+」 second
  * layer uses (CMD-11) — the `/` panel used to keep the raw directory order;
- * built-in commands/folders keep the substring rule and their order. */
+ * built-in commands/folders keep the substring rule and their order.
+ * POO-402 U4: skill rows screen through the SAME pinyin matcher as the `$`
+ * panel (rule 15: 输入词后各组一起筛，技能用与 `$` 相同的匹配器). */
 function filterSections(sections: SlashSection[], filter: string): SlashSection[] {
   if (!filter) return sections
   const lowerFilter = filter.toLowerCase()
@@ -197,22 +226,26 @@ function filterSections(sections: SlashSection[], filter: string): SlashSection[
   return sections
     .map(section => {
       const prompts = section.items.filter(isPrompt)
-      const others = section.items.filter((item): item is SlashCommand | SlashFolderItem => !isPrompt(item))
+      const skills = section.items.filter(isSkill)
+      const others = section.items.filter((item): item is SlashCommand | SlashFolderItem => !isPrompt(item) && !isSkill(item))
       const keptPrompts = prompts.length > 0
         ? filterBySearchQuery(prompts, filter, item => ({ name: item.name, description: item.description }))
+        : []
+      const keptSkills = skills.length > 0
+        ? filterBySearchQuery(skills, filter, item => ({ name: item.skill.name, description: item.skill.description }))
         : []
       const keptOthers = others.filter(item =>
         item.label.toLowerCase().includes(lowerFilter) ||
         item.id.toLowerCase().includes(lowerFilter) ||
         item.description?.toLowerCase().includes(lowerFilter)
       )
-      return { ...section, items: [...keptOthers, ...keptPrompts] }
+      return { ...section, items: [...keptOthers, ...keptPrompts, ...keptSkills] }
     })
     .filter(section => section.items.length > 0)
 }
 
 /** Flatten sections into a single array of items */
-function flattenSections(sections: SlashSection[]): (SlashCommand | SlashFolderItem | SlashPromptItem)[] {
+function flattenSections(sections: SlashSection[]): (SlashCommand | SlashFolderItem | SlashPromptItem | SlashSkillItem)[] {
   return sections.flatMap(section => section.items)
 }
 
@@ -391,8 +424,19 @@ export interface InlineSlashCommandProps {
   onSelectFolder: (path: string) => void
   /** POO-305 D3: picking a prompt row inserts `/名称 ` at the body start. */
   onSelectPrompt?: (name: string) => void
+  /** POO-402 U4 (rule 16): picking a skill row replaces the `/filter` with
+   * the `[skill:slug] ` mention through the host's handler. */
+  onSelectSkill?: (skill: ProjectCallableSkill) => void
   filter?: string
   position: { x: number; y: number }
+  /** POO-402 规则 12 — the composer card (FreeFormInput's containerRef): the
+   * panel pins to its top edge and matches its width. Only a MISSING element
+   * (no ref / unmounted) falls back to the caret anchor; a zero-size rect
+   * still takes the card path, with the width falling back to composerWidth. */
+  composerRef?: React.RefObject<HTMLElement | null>
+  /** POO-397 规则 01 — the composer container's live width; the card-anchored
+   * path falls back to it when the card rect is unmeasurable (markup). */
+  composerWidth?: number
   className?: string
 }
 
@@ -404,8 +448,11 @@ export function InlineSlashCommand({
   onSelectCommand,
   onSelectFolder,
   onSelectPrompt,
+  onSelectSkill,
   filter = '',
   position,
+  composerRef,
+  composerWidth,
   className,
 }: InlineSlashCommandProps) {
   const menuRef = React.useRef<HTMLDivElement>(null)
@@ -414,6 +461,9 @@ export function InlineSlashCommand({
   const [selectedIndex, setSelectedIndex] = React.useState(0)
   const filteredSections = filterSections(sections, filter)
   const flatItems = flattenSections(filteredSections)
+  // POO-402 U4 (rule 12): card-anchored position, measured per open + filter
+  // flip (the footer's presence changes the list's height reserve).
+  const [cardPos, setCardPos] = React.useState<{ left: number; bottom: number; width: number; listMax: number } | null>(null)
 
   // Reset selection when filter changes
   React.useEffect(() => {
@@ -430,8 +480,10 @@ export function InlineSlashCommand({
   }, [selectedIndex])
 
   // Handle item selection
-  const handleSelect = React.useCallback((item: SlashCommand | SlashFolderItem | SlashPromptItem) => {
-    if (isFolder(item)) {
+  const handleSelect = React.useCallback((item: SlashCommand | SlashFolderItem | SlashPromptItem | SlashSkillItem) => {
+    if (isSkill(item)) {
+      onSelectSkill?.(item.skill)
+    } else if (isFolder(item)) {
       onSelectFolder(item.path)
     } else if (isPrompt(item)) {
       onSelectPrompt?.(item.name)
@@ -439,7 +491,29 @@ export function InlineSlashCommand({
       onSelectCommand(item.id)
     }
     onOpenChange(false)
-  }, [onSelectCommand, onSelectFolder, onSelectPrompt, onOpenChange])
+  }, [onSelectCommand, onSelectFolder, onSelectPrompt, onSelectSkill, onOpenChange])
+
+  // Card-following geometry (rule 12, same set as the 「+」/`$` panels); the
+  // footer hint exists only without a filter word, so the height reserve
+  // flips with it.
+  React.useLayoutEffect(() => {
+    if (!open) {
+      setCardPos(null)
+      return
+    }
+    const rect = composerRef?.current?.getBoundingClientRect()
+    if (!rect) return
+    // markup 环境的卡片 rect 可能是 0 宽（无布局）——与「+」/`$` 面板同一
+    // 回退：用宿主量的 composerWidth，再退到安全默认 480。
+    const width = clampComposerPanelWidth(rect.width > 0 ? rect.width : composerWidth)
+    const reserve = filter === '' ? FLAT_FOOTER_RESERVE : 0
+    setCardPos({
+      left: flatLeftAligned(rect.left, width),
+      bottom: flatBottomAbove(rect.top),
+      width,
+      listMax: Math.min(FLAT_LIST_MAX_HEIGHT, flatListMaxHeight(rect.top, reserve)),
+    })
+  }, [open, composerRef, composerWidth, filter])
 
   // Keyboard navigation
   // Don't attach listener when no items - allows Enter to propagate to input handler
@@ -499,111 +573,111 @@ export function InlineSlashCommand({
   // Hide if no results or not open
   if (!open || flatItems.length === 0) return null
 
-  const bottomPosition = clampFloatBottom(position.y, INLINE_MENU_LIST_MAX_HEIGHT)
-  const leftPosition = clampFloatLeft(position.x, INLINE_MENU_MIN_WIDTH)
+  // POO-402 U4: the panel body is the shared flat panel — 组标题沿用现有
+  // labelKey（FlatPanel 只在多组时显示标题），行 = 图标 + 名称 + 描述（C4
+  // 单行式，替换 POO-397 的两行式提示词行），模式行的当前对勾挪到 trailing。
+  const flatSections: FlatSection[] = filteredSections.map(section => ({
+    id: section.id,
+    title: section.labelKey ? t(section.labelKey, section.label) : section.label,
+    rows: section.items.map((item) => {
+      if (isSkill(item)) {
+        const tagKey = skillSourceTagKey(item.skill.source)
+        return {
+          kind: 'item' as const,
+          id: `skill:${item.skill.slug}`,
+          testid: 'slash-skill-row',
+          icon: <FlatSkillIcon icon={item.skill.icon} />,
+          name: item.skill.name,
+          tag: tagKey
+            ? (
+                <span
+                  data-testid="skill-picker-space-tag"
+                  className="shrink-0 rounded bg-foreground/5 px-1 py-0.5 text-[12px] leading-none text-muted-foreground"
+                >
+                  {t(tagKey)}
+                </span>
+              )
+            : undefined,
+          description: item.skill.description || undefined,
+          title: item.skill.description ? `${item.skill.name} — ${item.skill.description}` : item.skill.name,
+          run: () => handleSelect(item),
+        }
+      }
+      if (isFolder(item)) {
+        return {
+          kind: 'item' as const,
+          id: `folder:${item.id}`,
+          icon: <Icon_Folder className={MENU_ICON_SIZE} strokeWidth={1.75} />,
+          name: item.label,
+          description: item.description,
+          run: () => handleSelect(item),
+        }
+      }
+      if (isPrompt(item)) {
+        return {
+          kind: 'item' as const,
+          id: `prompt:${item.id}`,
+          testid: 'prompt-picker-row',
+          icon: <NotebookPen className="h-4 w-4" aria-hidden="true" />,
+          name: item.name,
+          description: item.description,
+          title: item.description ? `${item.name} — ${item.description}` : item.name,
+          run: () => handleSelect(item),
+        }
+      }
+      const isActive = activeCommands.includes(item.id)
+      const label = item.labelKey
+        ? t(item.labelKey, item.label)
+        : MODE_COMMAND_IDS.has(item.id)
+          ? t(`mode.${item.id}`, item.label)
+          : item.label
+      return {
+        kind: 'item' as const,
+        id: `cmd:${item.id}`,
+        icon: item.icon,
+        name: label,
+        trailing: isActive
+          ? (
+              <span className="ml-auto flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-current">
+                <Check className="h-2.5 w-2.5 text-white dark:text-black" strokeWidth={3} />
+              </span>
+            )
+          : undefined,
+        run: () => handleSelect(item),
+      }
+    }),
+  }))
 
-  // Track current item index across all sections
-  let currentItemIndex = 0
+  // 有卡片 rect → 跟随输入框（规则 12）；拿不到 → 维持贴光标的现状锚点
+  // （markup 测试 / 未接线宿主），宽度仍是 [440, 480] 的回退。
+  const style = cardPos
+    ? { left: cardPos.left, bottom: cardPos.bottom, width: cardPos.width }
+    : {
+        left: clampFloatLeft(position.x, INLINE_MENU_MIN_WIDTH),
+        bottom: clampFloatBottom(position.y, INLINE_MENU_LIST_MAX_HEIGHT),
+        minWidth: INLINE_MENU_MIN_WIDTH,
+        maxWidth: INLINE_MENU_MAX_WIDTH,
+      }
 
   return (
     <ViewportPortal>
       <div
         ref={menuRef}
         data-inline-menu
-        className={cn('fixed z-dropdown', MENU_CONTAINER_STYLE, className)}
-        style={{ left: leftPosition, bottom: bottomPosition, minWidth: INLINE_MENU_MIN_WIDTH, maxWidth: INLINE_MENU_MAX_WIDTH }}
+        className={cn('fixed z-dropdown', className)}
+        style={style}
       >
-      <div ref={listRef} className={INLINE_MENU_LIST_STYLE}>
-        {filteredSections.map((section, sectionIndex) => (
-          <React.Fragment key={section.id}>
-            {/* Section header */}
-            <div className={MENU_SECTION_HEADER}>
-              {section.labelKey ? t(section.labelKey, section.label) : section.label}
-            </div>
-
-            {/* Section items */}
-            {section.items.map((item) => {
-              const itemIndex = currentItemIndex++
-              const isSelected = itemIndex === selectedIndex
-
-              if (isPrompt(item)) {
-                // POO-305 D3 (CMD-04): prompt rows show the name and the
-                // description, name first. POO-397 规则 05: two-line layout —
-                // name on line one (truncated), description on line two (one
-                // line, truncated). Icon / data-selected / keyboard behavior
-                // unchanged.
-                return (
-                  <div
-                    key={`${section.id}-${item.id}`}
-                    data-selected={isSelected}
-                    onClick={() => handleSelect(item)}
-                    onMouseEnter={() => setSelectedIndex(itemIndex)}
-                    className={cn(
-                      MENU_ITEM_STYLE,
-                      isSelected && MENU_ITEM_SELECTED
-                    )}
-                  >
-                    <div className="shrink-0 text-muted-foreground">
-                      <NotebookPen className={MENU_ICON_SIZE} strokeWidth={1.75} />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="truncate">{item.name}</div>
-                      <div className="truncate text-[13px] leading-[1.4] text-muted-foreground">{item.description}</div>
-                    </div>
-                  </div>
-                )
-              }
-
-              if (isFolder(item)) {
-                // Folder item - single line with path
-                return (
-                  <div
-                    key={`${section.id}-${item.id}`}
-                    data-selected={isSelected}
-                    onClick={() => handleSelect(item)}
-                    onMouseEnter={() => setSelectedIndex(itemIndex)}
-                    className={cn(
-                      MENU_ITEM_STYLE,
-                      isSelected && MENU_ITEM_SELECTED
-                    )}
-                  >
-                    <div className="shrink-0 text-muted-foreground">
-                      <Icon_Folder className={MENU_ICON_SIZE} strokeWidth={1.75} />
-                    </div>
-                    <div className="flex-1 min-w-0 truncate">
-                      <span>{item.label}</span>
-                      <span className="text-muted-foreground ml-1.5">{item.description}</span>
-                    </div>
-                  </div>
-                )
-              } else {
-                // Command item
-                const isActive = activeCommands.includes(item.id)
-                return (
-                  <div
-                    key={item.id}
-                    data-selected={isSelected}
-                    onClick={() => handleSelect(item)}
-                    onMouseEnter={() => setSelectedIndex(itemIndex)}
-                    className={cn(
-                      MENU_ITEM_STYLE,
-                      isSelected && MENU_ITEM_SELECTED
-                    )}
-                  >
-                    <CommandItemContent command={item} isActive={isActive} />
-                  </div>
-                )
-              }
-            })}
-
-          </React.Fragment>
-        ))}
-      </div>
-      {/* Always-visible footer hint for @ mentions */}
-      <div className="h-px bg-border/50 mx-2" />
-      <div className="px-3 py-2.5 select-none text-xs text-muted-foreground">
-        {t('commands.useAtMentionHint')}
-      </div>
+        <FlatPanel
+          listRef={listRef}
+          sections={flatSections}
+          selectedIndex={selectedIndex}
+          onHoverIndex={setSelectedIndex}
+          // C3（规则 17）：没有筛选词时同一行底部提示；有筛选词时收起。
+          footer={filter === '' ? <FlatFooter /> : undefined}
+          listMaxHeight={cardPos
+            ? cardPos.listMax
+            : flatListMaxHeight(position.y, filter === '' ? FLAT_FOOTER_RESERVE : 0)}
+        />
       </div>
     </ViewportPortal>
   )
@@ -648,6 +722,11 @@ export interface UseInlineSlashCommandOptions {
   homeDir?: string
   /** POO-305 D3: the project's prompts — appends the 「常用提示词」 group. */
   promptTemplates?: ReadonlyArray<SlashPromptTemplate>
+  /** POO-402 U4 (rule 15): the project's callable skills — appends the
+   * 「技能」 group AFTER 最近工作目录. Empty `/` lists ALL of them; a filter
+   * screens them through the `$` panel's pinyin matcher. No directory or an
+   * empty one renders no group (the section drops out). */
+  skills?: ProjectCallableSkill[]
 }
 
 export interface UseInlineSlashCommandReturn {
@@ -662,6 +741,10 @@ export interface UseInlineSlashCommandReturn {
   handleSelectFolder: (path: string) => string
   /** POO-305 D3: strips the typed `/filter` token and returns the remainder. */
   handleSelectPrompt: (name: string) => string
+  /** POO-402 U4 (rule 16): replaces the `/filter` token with the
+   * `[skill:slug] ` mention at the trigger position (the SHARED
+   * insertMentionText path, same as the `$` panel). */
+  handleSelectSkill: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number }
 }
 
 export function useInlineSlashCommand({
@@ -672,6 +755,7 @@ export function useInlineSlashCommand({
   recentFolders = [],
   homeDir,
   promptTemplates,
+  skills,
 }: UseInlineSlashCommandOptions): UseInlineSlashCommandReturn {
   const [isOpen, setIsOpen] = React.useState(false)
   const [filter, setFilter] = React.useState('')
@@ -730,8 +814,25 @@ export function useInlineSlashCommand({
       })
     }
 
+    // POO-402 U4 (rule 15): the skills group rides LAST (after 最近工作
+    // 目录). Empty `/` lists ALL skills; the panel's filterSections screens
+    // them. No directory / an empty one → no group (an empty section would
+    // drop out of filterSections anyway).
+    if (skills && skills.length > 0) {
+      result.push({
+        id: 'skills',
+        label: 'Skills',
+        labelKey: 'chat.plusMenu.skills',
+        items: skills.map(skill => ({
+          id: skill.slug,
+          type: 'skill' as const,
+          skill,
+        })),
+      })
+    }
+
     return result
-  }, [recentFolders, homeDir, promptTemplates])
+  }, [recentFolders, homeDir, promptTemplates, skills])
 
   const handleInputChange = React.useCallback((value: string, cursorPosition: number) => {
     // Store current state for handleSelect
@@ -851,6 +952,21 @@ export function useInlineSlashCommand({
     return result
   }, [inputRef, slashStart])
 
+  // POO-402 U4 (rule 16): picking a skill splices the `/filter` token into
+  // the `[skill:slug] ` mention — ONE insertion path with the `$` panel
+  // (insertMentionText over the stored trigger position). With no active
+  // trigger nothing is stripped: the current value + caret come back
+  // unchanged and the caller must not write them.
+  const handleSelectSkill = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number } => {
+    const { value: currentValue, cursorPosition } = currentInputRef.current
+    if (slashStart < 0) {
+      return { value: currentValue, cursorPosition }
+    }
+    const result = insertMentionText(currentValue, cursorPosition, slashStart, composerSkillMentionItem(skill))
+    setIsOpen(false)
+    return result
+  }, [slashStart])
+
   const close = React.useCallback(() => {
     setIsOpen(false)
     setFilter('')
@@ -868,5 +984,6 @@ export function useInlineSlashCommand({
     handleSelectCommand,
     handleSelectFolder,
     handleSelectPrompt,
+    handleSelectSkill,
   }
 }

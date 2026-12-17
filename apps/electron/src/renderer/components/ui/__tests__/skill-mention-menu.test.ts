@@ -188,7 +188,7 @@ describe('composition forwarding — IME letters reach the `$` filter (CMD-11)',
     document.body.innerHTML = ''
   })
 
-  it('compositionstart + typing fb forwards `$fb` to the filter; the panel opens with the header $fb', async () => {
+  it('compositionstart + typing fb forwards `$fb` to the filter; the panel opens with the matched row', async () => {
     const { view } = renderCompositionHarness()
     const editor = view.getByRole('textbox')
 
@@ -204,11 +204,12 @@ describe('composition forwarding — IME letters reach the `$` filter (CMD-11)',
     fireEvent.input(editor, { data: 'fb', inputType: 'insertCompositionText', isComposing: true })
 
     // The filter RECEIVED the composing letters — the panel floats with the
-    // `$fb` header and the matched row (the regular onInput path would have
-    // thrown above if it had fired during composition).
+    // matched row (the regular onInput path would have thrown above if it
+    // had fired during composition; POO-402 removed the readonly `$fb`
+    // header, so the ROW is the observable).
     const panel = await waitFor(() => {
       const el = screen.getByTestId('inline-skill-mention')
-      expect(el.textContent).toContain('$fb')
+      expect(el.textContent).toContain('发布检查清单')
       return el
     })
     expect(panel.textContent).toContain('发布检查清单')

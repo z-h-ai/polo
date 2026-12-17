@@ -14,6 +14,12 @@ import {
   type ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
 import { i18n as sharedI18n, getDateLocale } from '@polo-ai/shared/i18n'
+// POO-403 R1: the `@polo-ai/shared/skills` barrel also re-exports storage.ts /
+// bundled.ts, whose chain reaches the koffi native plugin — importing it from
+// the renderer fails the Vite build. Constants and types come from the
+// leaf `skills/types` subpath (see the no-restricted-imports guard in
+// eslint.config.mjs).
+import { SYSTEM_SKILL_CREATOR_SLUG, type LoadedSkill } from '@polo-ai/shared/skills/types'
 import { decodeRpcErrorCodeFromMessage } from '../../../shared/rpc-error-bridge'
 
 export interface ProjectSkillsScope {
@@ -29,6 +35,37 @@ export interface SpaceSkillRow {
   icon?: string
   /** SKILL.md body (frontmatter stripped) for the read-only space-skill preview. */
   content?: string
+}
+
+/**
+ * POO-403 U3: one bundled system skill shown in the skills page's「系统技能」
+ * group — same shape as a space row, but read-only everywhere (no enablement,
+ * no copy/export/delete).
+ */
+export interface SystemSkillRow {
+  slug: string
+  name: string
+  description: string
+  icon?: string
+  /** SKILL.md body (frontmatter stripped) for the read-only system preview. */
+  content?: string
+}
+
+/** Map a bundled LoadedSkill (frontmatter + body) to the system-skill row. */
+export function toSystemSkillRow(skill: LoadedSkill): SystemSkillRow {
+  return {
+    slug: skill.slug,
+    name: skill.metadata.name,
+    description: skill.metadata.description ?? '',
+    icon: skill.metadata.icon,
+    ...(skill.content !== undefined ? { content: skill.content } : {}),
+  }
+}
+
+/** The bundled system skill row for this workspace's skill list, if shipped. */
+export function selectSystemSkillRow<T extends LoadedSkill>(skills: readonly T[]): SystemSkillRow | null {
+  const match = skills.find((s) => s.source === 'bundled' && s.slug === SYSTEM_SKILL_CREATOR_SLUG)
+  return match ? toSystemSkillRow(match) : null
 }
 
 /**
@@ -182,6 +219,8 @@ export function activateProjectSkillsNav(params: {
 export interface ResolvedProjectSkillsSelection {
   projectSkillId: string | null
   spaceSkillSlug: string | null
+  /** POO-403 U3: the selected read-only system skill (at most one exists). */
+  systemSlug: string | null
 }
 
 /**
@@ -208,25 +247,35 @@ export function resolveProjectSkillsSelection(params: {
   viewOpen: boolean
   selectedProjectSkillId: string | null
   selectedSpaceSkillSlug: string | null
+  /** POO-403 U3: the selected read-only system skill (at most one exists). */
+  selectedSystemSkillSlug?: string | null
   skills: readonly Pick<ProjectSkill, 'id'>[]
   spaceSkills?: readonly Pick<SpaceSkillRow, 'slug'>[]
+  systemSkills?: readonly Pick<SystemSkillRow, 'slug'>[]
 }): ResolvedProjectSkillsSelection {
-  if (!params.viewOpen) return { projectSkillId: null, spaceSkillSlug: null }
+  if (!params.viewOpen) return { projectSkillId: null, spaceSkillSlug: null, systemSlug: null }
 
   // A live space-skill detail keeps its selection (project id must stay null).
   const spaceSkillLive = params.selectedSpaceSkillSlug != null
     && (params.spaceSkills === undefined
       || params.spaceSkills.some((s) => s.slug === params.selectedSpaceSkillSlug))
-  if (spaceSkillLive) return { projectSkillId: null, spaceSkillSlug: params.selectedSpaceSkillSlug }
+  if (spaceSkillLive) return { projectSkillId: null, spaceSkillSlug: params.selectedSpaceSkillSlug, systemSlug: null }
+
+  // POO-403 U3: same rule for the system skill — a live selection keeps its
+  // read-only detail; a vanished row (bundle without the skill) falls back.
+  const systemSkillLive = params.selectedSystemSkillSlug != null
+    && (params.systemSkills === undefined
+      || params.systemSkills.some((s) => s.slug === params.selectedSystemSkillSlug))
+  if (systemSkillLive) return { projectSkillId: null, spaceSkillSlug: null, systemSlug: params.selectedSystemSkillSlug ?? null }
 
   const selectedExists = params.selectedProjectSkillId != null
     && params.skills.some((s) => s.id === params.selectedProjectSkillId)
-  if (selectedExists) return { projectSkillId: params.selectedProjectSkillId, spaceSkillSlug: null }
+  if (selectedExists) return { projectSkillId: params.selectedProjectSkillId, spaceSkillSlug: null, systemSlug: null }
 
-  if (params.isCompact) return { projectSkillId: null, spaceSkillSlug: null }
+  if (params.isCompact) return { projectSkillId: null, spaceSkillSlug: null, systemSlug: null }
 
   // Desktop fallback / default: first project skill, or none (empty state).
-  return { projectSkillId: params.skills[0]?.id ?? null, spaceSkillSlug: null }
+  return { projectSkillId: params.skills[0]?.id ?? null, spaceSkillSlug: null, systemSlug: null }
 }
 
 /**
@@ -249,6 +298,7 @@ export type ProjectSkillsOverlayState =
   | 'review'
   | 'project-detail'
   | 'space-detail'
+  | 'system-detail'
   | 'hidden'
   | 'empty'
 
@@ -257,15 +307,20 @@ export function resolveProjectSkillsOverlayState(params: {
   main: 'detail' | 'review'
   selectedProjectSkill: Pick<ProjectSkill, 'id'> | null
   selectedSpaceSkill: Pick<SpaceSkillRow, 'slug'> | null
+  /** POO-403 U3: the selected bundled system skill (at most one exists). */
+  selectedSystemSkill?: Pick<SystemSkillRow, 'slug'> | null
   hasProjectSkills: boolean
   /** POO-253 v2 (render-review R4-2): space rows keep the compact list alive. */
   hasSpaceSkills?: boolean
+  /** POO-403 U3: system rows keep the compact list alive the same way. */
+  hasSystemSkills?: boolean
 }): ProjectSkillsOverlayState {
   if (params.main === 'review') return 'review'
   if (params.selectedProjectSkill) return 'project-detail'
   if (params.selectedSpaceSkill) return 'space-detail'
+  if (params.selectedSystemSkill) return 'system-detail'
   if (params.isCompact) {
-    return (params.hasProjectSkills || params.hasSpaceSkills === true) ? 'hidden' : 'empty'
+    return (params.hasProjectSkills || params.hasSpaceSkills === true || params.hasSystemSkills === true) ? 'hidden' : 'empty'
   }
   return 'empty'
 }
@@ -316,7 +371,7 @@ export function resolveProjectSkillsEscapeTarget(params: {
 }): ProjectSkillsEscapeTarget {
   if (params.historyOpen) return 'close-history'
   if (params.main === 'review') return 'back-to-detail'
-  if (params.isCompact && (params.overlayState === 'project-detail' || params.overlayState === 'space-detail')) return 'back-to-list'
+  if (params.isCompact && (params.overlayState === 'project-detail' || params.overlayState === 'space-detail' || params.overlayState === 'system-detail')) return 'back-to-list'
   return 'close-view'
 }
 
@@ -770,4 +825,34 @@ export function subscribeOpenProjectSkillsView(
 ): () => void {
   openProjectSkillsViewListeners.add(listener)
   return () => { openProjectSkillsViewListeners.delete(listener) }
+}
+
+/** POO-403 U4: what the guided-create entries ask for — a skill (the bundled
+ * polo-skill-creator walkthrough) or a prompt (the same walkthrough, starting
+ * from the prompt opening). */
+export type GuidedCreateKind = 'skill' | 'prompt'
+
+/**
+ * POO-403 U4: one of the composer/empty-state 「创建技能…」/「新建常用提示词…」
+ * entries asks the shell to open a NEW-SESSION route prefilled with the
+ * `[skill:polo-skill-creator]` mention + the kind's opening line. Same
+ * renderer-local bus discipline as the events above: the views know only the
+ * project id, the shell owns the navigation and the prefill.
+ */
+export interface GuidedCreateInChatBusEvent {
+  projectId: string
+  kind: GuidedCreateKind
+}
+
+const guidedCreateListeners = new Set<(event: GuidedCreateInChatBusEvent) => void>()
+
+export function publishGuidedCreateInChat(event: GuidedCreateInChatBusEvent): void {
+  for (const listener of guidedCreateListeners) listener(event)
+}
+
+export function subscribeGuidedCreateInChat(
+  listener: (event: GuidedCreateInChatBusEvent) => void,
+): () => void {
+  guidedCreateListeners.add(listener)
+  return () => { guidedCreateListeners.delete(listener) }
 }

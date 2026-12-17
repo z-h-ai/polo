@@ -45,6 +45,13 @@ export type SkillSource = 'bundled' | 'global' | 'workspace' | 'project';
 export const AGENTS_PLUGIN_NAME = '.agents';
 
 /**
+ * The single built-in skill that appears in the callable skill catalog and the
+ * project skills page as a read-only "system" skill (POO-403). The other
+ * bundled skills stay hidden from those surfaces.
+ */
+export const SYSTEM_SKILL_CREATOR_SLUG = 'polo-skill-creator';
+
+/**
  * A loaded skill with parsed content
  */
 export interface LoadedSkill {
