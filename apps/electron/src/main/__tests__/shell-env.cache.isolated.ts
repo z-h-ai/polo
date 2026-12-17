@@ -513,6 +513,43 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(cache!.vars.POLO_SV_TEST_B).toBeUndefined()
   })
 
+  it('HIT and the shell dropped a key the PARENT env carried: restored to that value (N3)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', POLO_SV_TEST_B: 'cached-two' })
+    loadShellEnv() // MISS
+    // The parent process carried its own value before the HIT re-applied the
+    // cached one — the pre-application snapshot must record it.
+    process.env.POLO_SV_TEST_B = 'from-parent'
+    loadShellEnv() // HIT
+
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one' }))
+    }
+    await sleep(20)
+
+    // The restore goes back to the snapshot, not to "deleted".
+    expect(process.env.POLO_SV_TEST_B).toBe('from-parent')
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    // The rewritten cache still loses the dropped key.
+    expect(readShellEnvCache(cachePath())!.vars.POLO_SV_TEST_B).toBeUndefined()
+  })
+
+  it('HIT and the shell dropped a key whose original value was the EMPTY string: restored to empty (N3)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', POLO_SV_TEST_B: 'cached-two' })
+    loadShellEnv() // MISS
+    // A defined-but-empty original must not be treated as "nothing to
+    // restore" (falsy-but-defined).
+    process.env.POLO_SV_TEST_B = ''
+    loadShellEnv() // HIT
+
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one' }))
+    }
+    await sleep(20)
+
+    expect(process.env.POLO_SV_TEST_B).toBe('')
+    expect(readShellEnvCache(cachePath())!.vars.POLO_SV_TEST_B).toBeUndefined()
+  })
+
   it('collection failure: the unchanged fallback PATH applies and NO cache is written', () => {
     shellEnvRuntime.runShellSync = () => {
       throw new Error('stub shell failed')
