@@ -228,6 +228,17 @@ function requestUpstream(
   })
 }
 
+/** POO-409 W0: one admission-timing record — `ok:false` with the machine
+ * errorCode when the chain failed before send, `ok:true` with the duration
+ * once the provider request went out. Codes and duration only, never content. */
+function noteAdmissionTiming(startedAt: number, sent: boolean, error: unknown): void {
+  const source = error as { errorCode?: unknown } | null
+  const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
+  writeDiagEvent({ event: 'credential_proxy_admission', ok: sent,
+    durationMs: Math.round((performance.now() - startedAt) * 1000) / 1000,
+    ...(errorCode !== undefined ? { errorCode } : {}) })
+}
+
 function credentialSecrets(target: InvocationCredentialProxyTarget): Buffer[] {
   const secrets = new Set<string>()
   if (target.credential) secrets.add(target.credential)
@@ -403,6 +414,15 @@ export async function startInvocationCredentialProxy(
     let completed = false
     let privateCorrelation: string | undefined
     let admissionPending = false
+    // POO-409 W0: the per-request beforeSend→send duration of the trusted
+    // billing chain. Monotonic clock, exactly one record, no payload.
+    const admissionStartedAt = performance.now()
+    let admissionNoted = false
+    const noteAdmissionOnce = (sent: boolean, error: unknown) => {
+      if (admissionNoted) return
+      admissionNoted = true
+      noteAdmissionTiming(admissionStartedAt, sent, error)
+    }
     const complete = async (ended: boolean) => {
       if (!lease || completed) return
       completed = true
@@ -461,6 +481,7 @@ export async function startInvocationCredentialProxy(
         response,
         controller.signal,
       )
+      noteAdmissionOnce(true, undefined)
       if (lease) observation = new ManagedBillingObservation(upstream, requestedModel, requestKind)
       // Disposing/cancelling the child stops original transport, without
       // losing its already-admitted receipt or automatically resending it.
@@ -470,6 +491,7 @@ export async function startInvocationCredentialProxy(
       try { await proxyResponse(upstream, response, secrets, observation, () => complete(true)) }
       finally { response.off('close', abortUpstream); await complete(false) }
     } catch (error) {
+      noteAdmissionOnce(false, error)
       await complete(false).catch(() => {})
       const code = (error as { errorCode?: string })?.errorCode
       const insufficientCredit = !!options.billing && isInsufficientCreditCode(code)

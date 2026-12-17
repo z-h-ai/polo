@@ -101,6 +101,11 @@ const EVENT_FIELDS = {
   // child actually saw. A flood of identical rejections coalesces like the
   // other failure families below.
   credential_proxy_rejected: ['status', 'reason', 'suppressedCount'],
+  // POO-409 W0: one managed model request's admission timing — the monotonic
+  // beforeSend→send duration of the trusted billing chain (plus the machine
+  // errorCode when the admission fails before send). Counts, durations and
+  // codes only: never the request body, the model name or a credential.
+  credential_proxy_admission: ['ok', 'durationMs', 'errorCode'],
   // POO-240 P7: the first-entry default-project command's closure. Outcomes
   // and codes only — never the project name or the target project id.
   default_project_ensure: ['spaceKind', 'outcome', 'reason', 'errorCode', 'status', 'durationMs'],
