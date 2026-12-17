@@ -858,20 +858,22 @@ describe('extractDesignatedPathTokens', () => {
     expect(extractDesignatedPathTokens('https://en.wikipedia.org/wiki/Foo_(bar)/baz')).toEqual([]);
   });
 
-  it('POO-412 R3: two paths glued with fullwidth punctuation and no space designate only the first', () => {
-    // Accepted fail-closed tradeoff (review R3): without a space the
-    // pre-split cannot re-join the halves, so only the FIRST path comes
-    // back — recovered via the clean right-glued prefix — alongside the
-    // inert whole-tail candidate. `/Users/<user>/Documents` must NOT appear.
+  it('POO-412 R4: two paths glued with fullwidth punctuation and no space both designate', () => {
+    // The fullwidth mark is a RUN boundary now: the first run yields the
+    // inert whole candidate plus its clean prefix, then scanning resumes
+    // after `，` / `、` and the second spelling designates on its own
+    // (the R3 pre-split model could only ever recover the first path).
     expect(extractDesignatedPathTokens('~/Desktop，~/Documents')).toEqual([
       normalizeAccessPath('~/Desktop，~/Documents'),
       normalizeAccessPath('~/Desktop'),
+      normalizeAccessPath('~/Documents'),
     ]);
     expect(extractDesignatedPathTokens('~/Desktop、~/Documents')).toEqual([
       normalizeAccessPath('~/Desktop、~/Documents'),
       normalizeAccessPath('~/Desktop'),
+      normalizeAccessPath('~/Documents'),
     ]);
-    // With a space both paths designate as usual.
+    // With a space both paths designate as usual (unchanged).
     expect(extractDesignatedPathTokens('~/Desktop， ~/Documents')).toEqual([
       normalizeAccessPath('~/Desktop'),
       normalizeAccessPath('~/Documents'),
@@ -924,10 +926,6 @@ describe('extractDesignatedPathTokens', () => {
       // Exact equality: the named file itself is the ONLY designation.
       expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(text)]);
     }
-    // A CJK-glued token does not BEGIN with a path, so the pre-split still
-    // applies there and the severed `~/Desktop/` tail designates nothing at
-    // all (fail-closed; the folder must never come back).
-    expect(extractDesignatedPathTokens('帮我看~/Desktop/【紧急】报告.pdf')).toEqual([]);
   });
 
   it('POO-412 R3: volume spellings with fullwidth punctuation designate only the pasted path', () => {
@@ -984,6 +982,13 @@ describe('extractDesignatedPathTokens', () => {
       normalizeAccessPath('~/Downloads/a.pdf的内容'),
       normalizeAccessPath('~/Downloads/a.pdf'),
     ]);
+    // Same for a CJK-glued token whose name segment keeps the glued CJK
+    // (`归档` is followed by `/`): only the trailing prose (`发我`) is inert
+    // weight on the whole candidate.
+    expect(extractDesignatedPathTokens('把~/Documents归档/x.pdf发我')).toEqual([
+      normalizeAccessPath('~/Documents归档/x.pdf发我'),
+      normalizeAccessPath('~/Documents归档/x.pdf'),
+    ]);
   });
 
   it('POO-412 R3: glued-prose and quote regressions keep their exact designations', () => {
@@ -1000,6 +1005,16 @@ describe('extractDesignatedPathTokens', () => {
       normalizeAccessPath('~/Desktop/NFC-桌面探针.txt'),
     ]);
     expect(extractDesignatedPathTokens('~/a[1].pdf')).toEqual([normalizeAccessPath('~/a[1].pdf')]);
+    // Two spellings glued with `，` plus trailing prose: the first run ends
+    // at the clause mark, scanning resumes after it, and the second
+    // spelling designates through its own clean prefix (its whole candidate
+    // carries the inert `比较一下` tail).
+    expect(extractDesignatedPathTokens('把~/Desktop/a.txt，~/Documents/b.txt比较一下')).toEqual([
+      normalizeAccessPath('~/Desktop/a.txt，~/Documents/b.txt比较一下'),
+      normalizeAccessPath('~/Desktop/a.txt'),
+      normalizeAccessPath('~/Documents/b.txt比较一下'),
+      normalizeAccessPath('~/Documents/b.txt'),
+    ]);
   });
 
   it('POO-412 R3: home roots and their ancestors still designate nothing', () => {
@@ -1018,10 +1033,22 @@ describe('extractDesignatedPathTokens', () => {
       '(~/)',
       'shell 里 cd ~ 是什么意思？',
       'cd ${HOME} 然后看看',
+      '~/Desktop/../..',
     ];
     for (const spelling of spellings) {
       expect(extractDesignatedPathTokens(spelling)).toEqual([]);
     }
+  });
+
+  it('POO-412 R4: a parent-walk spelling registers only the resolved residual file, never a home ancestor', () => {
+    // `~/Desktop/../)x` — the run ends at the unmatched `)`. The whole
+    // candidate normalizes to a concrete junk path UNDER home
+    // (`<HOME>/)x`), while the clean prefix (`~/Desktop/../` — the home
+    // root itself) is rejected by the home-ancestor filter. A junk
+    // under-home file is not a protected folder; the invariant that matters
+    // is that no home root, ancestor or personal folder comes out.
+    expect(normalizeAccessPath('~/Desktop/../)x')).toBe(join(HOME, ')x'));
+    expect(extractDesignatedPathTokens('~/Desktop/../)x')).toEqual([normalizeAccessPath('~/Desktop/../)x')]);
   });
 
   it('POO-412 R3: a bracketed spelling directly under home designates only itself, never a folder', () => {
@@ -1034,11 +1061,126 @@ describe('extractDesignatedPathTokens', () => {
     expect(extractDesignatedPathTokens(`${HOME}/【x】`)).toEqual([`${HOME}/【x`]);
   });
 
+  // ============================================================
+  // POO-412 R4: one path run at a time
+  // ============================================================
+
+  it('POO-412 R4: a CJK-prefixed volume spelling never spawns the home-territory twin path', () => {
+    const user = basename(HOME);
+    const twinSuspects: Array<[string, string]> = [
+      [`帮我看/Volumes/备份盘${HOME}/Desktop`, `/Volumes/备份盘${HOME}/Desktop`],
+      [`帮我看/Volumes/备份（1）${HOME}/Desktop`, `/Volumes/备份（1）${HOME}/Desktop`],
+      [`帮我看/Volumes/移动硬盘：备份${HOME}/Documents`, `/Volumes/移动硬盘：备份${HOME}/Documents`],
+      [`帮我看/Volumes/Backup盘/Users/${user}/Documents`, `/Volumes/Backup盘/Users/${user}/Documents`],
+      [`帮我看/Volumes/Backup(1)${HOME}/Documents`, `/Volumes/Backup(1)${HOME}/Documents`],
+      [
+        '文件在/Volumes/备份（旧）/Library/Containers/com.apple.mail/Data/x',
+        '/Volumes/备份（旧）/Library/Containers/com.apple.mail/Data/x',
+      ],
+      [`帮我比较/Volumes/备份盘${HOME}/Desktop和${HOME}/Desktop`, `/Volumes/备份盘${HOME}/Desktop和${HOME}/Desktop`],
+    ];
+    for (const [message, spelling] of twinSuspects) {
+      // Exact equality: the pasted spelling itself (one run), NOTHING else.
+      // The R3 pre-split model re-designated the home-territory tail
+      // (`${HOME}/Desktop`, `${HOME}/Documents`, `/Library/Containers/…`)
+      // as a second path out of these spellings — fail-open.
+      expect(extractDesignatedPathTokens(message)).toEqual([normalizeAccessPath(spelling)]);
+    }
+    // The `和` conjunction glued to a following `/` is NAME continuation:
+    // both spellings stay ONE inert run and neither designates.
+    const bothSpellings = extractDesignatedPathTokens(`帮我比较/Volumes/备份盘${HOME}/Desktop和${HOME}/Desktop`);
+    expect(bothSpellings).not.toContain(normalizeAccessPath(`${HOME}/Desktop`));
+    // Fullwidth clause punctuation DOES end the run: the message tail rides
+    // on the inert whole candidate, the volume path designates via its
+    // clean prefix — and the home-territory tail must not come back.
+    expect(extractDesignatedPathTokens(`帮我看/Volumes/Backup(1)${HOME}/Desktop，谢谢`)).toEqual([
+      normalizeAccessPath(`/Volumes/Backup(1)${HOME}/Desktop，谢谢`),
+      normalizeAccessPath(`/Volumes/Backup(1)${HOME}/Desktop`),
+    ]);
+  });
+
+  it('POO-412 R4: a CJK-glued filename with fullwidth punctuation designates the FILE', () => {
+    // The glued CJK prefix starts the scan mid-token; the run extends
+    // across the fullwidth marks to the end of the spelling. The R3
+    // severed-guard behavior of returning [] here is gone (fail-closed
+    // fixed), and the parent folder is still never designated.
+    expect(extractDesignatedPathTokens('帮我看~/Desktop/【紧急】报告.pdf')).toEqual([
+      normalizeAccessPath('~/Desktop/【紧急】报告.pdf'),
+    ]);
+    expect(extractDesignatedPathTokens('帮我看~/Desktop/「会议纪要」.docx')).toEqual([
+      normalizeAccessPath('~/Desktop/「会议纪要」.docx'),
+    ]);
+    expect(extractDesignatedPathTokens('帮我看~/Desktop/（临时）截图.png')).toEqual([
+      normalizeAccessPath('~/Desktop/（临时）截图.png'),
+    ]);
+    expect(extractDesignatedPathTokens('帮我看~/Downloads/（1）安装包.dmg')).toEqual([
+      normalizeAccessPath('~/Downloads/（1）安装包.dmg'),
+    ]);
+    // The `：` inside the filename follows a digit and is followed by a
+    // name character — it stays part of the name, no truncation.
+    expect(extractDesignatedPathTokens('帮我看~/Desktop/会议纪要：第3版.docx')).toEqual([
+      normalizeAccessPath('~/Desktop/会议纪要：第3版.docx'),
+    ]);
+    // Prose glued after the spelling rides on the inert whole candidate;
+    // the clean prefix is the file itself.
+    expect(extractDesignatedPathTokens('把~/Desktop/【紧急】报告.pdf发给我，谢谢')).toEqual([
+      normalizeAccessPath('~/Desktop/【紧急】报告.pdf发给我，谢谢'),
+      normalizeAccessPath('~/Desktop/【紧急】报告.pdf'),
+    ]);
+  });
+
+  it('POO-412 R4: brackets and quotes around or inside spellings stay one run', () => {
+    // Matched ASCII brackets are filename characters; the closing bracket
+    // that ends outer prose terminates the run before it. Each start
+    // consumes its run before the next begins, so paired spellings both
+    // designate and no parent folder leaks out.
+    expect(extractDesignatedPathTokens('(~/Desktop/a.txt)(~/Documents/b.txt)')).toEqual([
+      normalizeAccessPath('~/Desktop/a.txt)(~/Documents/b.txt'),
+      normalizeAccessPath('~/Desktop/a.txt'),
+      normalizeAccessPath('~/Documents/b.txt'),
+    ]);
+    expect(extractDesignatedPathTokens('帮我看(~/Desktop/a.txt)和(~/Documents/b.txt)')).toEqual([
+      normalizeAccessPath('~/Desktop/a.txt)和(~/Documents/b.txt'),
+      normalizeAccessPath('~/Desktop/a.txt'),
+      normalizeAccessPath('~/Documents/b.txt'),
+    ]);
+    expect(extractDesignatedPathTokens('把文件(~/Desktop/a.txt)发我')).toEqual([
+      normalizeAccessPath('~/Desktop/a.txt)发我'),
+      normalizeAccessPath('~/Desktop/a.txt'),
+    ]);
+    expect(extractDesignatedPathTokens('他说"~/Desktop/a.txt"然后看~/Documents/b.txt')).toEqual([
+      normalizeAccessPath('~/Desktop/a.txt"然后看~/Documents/b.txt'),
+      normalizeAccessPath('~/Desktop/a.txt'),
+      normalizeAccessPath('~/Documents/b.txt'),
+    ]);
+    expect(extractDesignatedPathTokens('`~/Desktop/a.pdf`和`~/Documents/b.pdf`')).toEqual([
+      normalizeAccessPath('~/Desktop/a.pdf`和`~/Documents/b.pdf'),
+      normalizeAccessPath('~/Desktop/a.pdf'),
+      normalizeAccessPath('~/Documents/b.pdf'),
+    ]);
+    expect(extractDesignatedPathTokens('看~/Documents/[2024]/a.pdf')).toEqual([
+      normalizeAccessPath('~/Documents/[2024]/a.pdf'),
+    ]);
+    expect(extractDesignatedPathTokens('看~/Desktop/a(1)/b.pdf')).toEqual([
+      normalizeAccessPath('~/Desktop/a(1)/b.pdf'),
+    ]);
+  });
+
+  it('POO-412 R4: URL tails and prose fragments designate nothing (regression guard)', () => {
+    expect(extractDesignatedPathTokens('<path>/x')).toEqual([]);
+    expect(extractDesignatedPathTokens('参见https://example.com/a/b和http://x.y/z')).toEqual([]);
+    expect(extractDesignatedPathTokens('(bar)/baz')).toEqual([]);
+    expect(extractDesignatedPathTokens('foo(bar)')).toEqual([]);
+  });
+
   it('POO-412 R3: pathological repeated prose tokens produce no designations (bounded work)', () => {
     // No timing assertions (they would be flaky); the bounded-slice work is
     // reported in the fix notes. These inputs took seconds before the window.
     expect(extractDesignatedPathTokens('是/否'.repeat(8000))).toEqual([]);
     expect(extractDesignatedPathTokens('新增/修改'.repeat(8000))).toEqual([]);
+    // R4: the resume pointer skips past each consumed run, so this pattern
+    // yields at most a handful of candidates (585 under the R3 model).
+    expect(extractDesignatedPathTokens('第1项/X说明'.repeat(4200)).length).toBeLessThanOrEqual(5);
   });
 });
 
