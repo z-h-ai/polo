@@ -336,18 +336,22 @@ export function loadShellEnv(): void {
       const pathCount = process.env.PATH.split(':').length
       mainLog.info(`[shell-env] PATH has ${pathCount} entries`)
     }
-    activeShellEnvRefresh = {
+    // `cached !== null` implies the cache file existed, i.e. cachePath was a
+    // real path; a local binding keeps the refresh state non-null for the
+    // module-level re-anchor handle below.
+    const refresh: ShellEnvRefreshInputs = {
       shell,
       cacheKey,
       cachedVars: cached.vars,
-      cachePath,
+      cachePath: cachePath!,
       childEnv,
       startupFilePaths,
       baseline,
       guard,
       layerPrefix: {},
     }
-    scheduleShellEnvRefresh(activeShellEnvRefresh)
+    activeShellEnvRefresh = refresh
+    scheduleShellEnvRefresh(refresh)
     return
   }
   // Every non-hit path (miss, failure) leaves nothing to re-anchor.
