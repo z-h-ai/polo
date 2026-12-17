@@ -511,6 +511,11 @@ function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
 
           let applied = 0
           for (const change of changes) {
+            // L7: the VITE_ filter (the dev-mode protection) applies to the
+            // refresh exactly as it does at startup — a key the fresh
+            // collection introduces or changes is skipped here, while the
+            // raw map still lands in the rewritten cache.
+            if (shouldSkipEnvVar(change.key)) continue
             if (change.value === null) {
               // Fresh DROPPED a key the cache had (H1): undo the injection
               // only while the process still carries exactly the anchored

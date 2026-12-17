@@ -497,6 +497,30 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(logLines.join('\n')).toContain('[shell-env] Adding common paths as fallback')
   })
 
+  it('the refresh NEVER applies VITE_ keys — introduced or changed (L7)', async () => {
+    // MISS collects a VITE_ key into the RAW cache (the filter is apply-time).
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', VITE_SV_TEST: 'dev-url' })
+    loadShellEnv()
+    expect(process.env.VITE_SV_TEST).toBeUndefined()
+
+    loadShellEnv() // HIT
+    // The background collection CHANGES the VITE_ value and INTRODUCES another.
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'two', VITE_SV_TEST: 'other-url', VITE_SV_OTHER: 'new-url' }))
+    }
+    await sleep(20)
+
+    // The dev-mode protection holds on the refresh path: no VITE_ value ever
+    // reaches process.env of a packaged app.
+    expect(process.env.VITE_SV_TEST).toBeUndefined()
+    expect(process.env.VITE_SV_OTHER).toBeUndefined()
+    expect(process.env.POLO_SV_TEST_A).toBe('two')
+    // The raw keys still land in the rewritten cache (apply-time filter).
+    const cache = readShellEnvCache(cachePath())!
+    expect(cache.vars.VITE_SV_TEST).toBe('other-url')
+    expect(cache.vars.VITE_SV_OTHER).toBe('new-url')
+  })
+
   it('the background re-collection FAILS: warning only, environment and cache untouched (M4)', async () => {
     shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', PATH: '/stub/bin:/usr/bin' })
     loadShellEnv() // MISS — cache written
