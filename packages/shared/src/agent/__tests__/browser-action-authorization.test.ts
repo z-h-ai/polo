@@ -1246,4 +1246,24 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(req2.browserAction.card?.variant).toBe('external')
   h.abort.abort();await expect(run2).rejects.toThrow('denied or cancelled')
  })
+ test('DEFECT-02: a save-labelled input forces the external card under full agreement (danger word rides display.targetLabel)',async()=>{
+  // <input type=submit value=保存> carries its label ONLY in display.targetLabel
+  // (no innerText, facts.name stays empty by design). The agreement view reads
+  // targetLabel, so the dangerous word must block the auto-execution here —
+  // before the label probe learned input values this auto-dispatched cardless.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.role='';f.facts.name='';f.facts.inputType='button'
+  f.facts.display={targetLabel:'保存'}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  expect(req.browserAction.card?.main).toEqual({key:'click',target:'保存'})
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('DEFECT-02: a clean-text input still auto-executes under full agreement',async()=>{
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.role='';f.facts.name='';f.facts.inputType='button'
+  f.facts.display={targetLabel:'查看记录'}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect((f.audits.filter(e=>(e as any).result==='dispatched').at(-1) as any)?.reason).toBe('two_model_agreement')})
 })

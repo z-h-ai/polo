@@ -997,6 +997,21 @@ export class BrowserCDP {
           if (placeholder) return placeholder;
           const title = trim(target.getAttribute('title'));
           if (title) return title;
+          // POO-400 DEFECT-02: <input> has no innerText, so button-type
+          // inputs show their value as the only visible label and image
+          // inputs show their alt. Without these branches the card falls
+          // back to the positional sentence and the dangerous-word check
+          // cannot see e.g. 「保存」 on <input type=submit value=保存>.
+          // The DOM value property is read on purpose: a dirty value IS
+          // the currently displayed label for button/reset/submit inputs.
+          // Gated on the INPUT element itself: a plain <button> keeps its
+          // existing probe result (its label already reaches facts.name
+          // through innerText).
+          const type = trim(target.getAttribute('type')).toLowerCase();
+          if (target.tagName === 'INPUT') {
+            if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }
+            if (type === 'submit' || type === 'button' || type === 'reset') { const value = trim(target.value); if (value) return value; }
+          }
           return '';
         }` });
         // Review P3-A: same 500-char bound as `name`/pageTitle.
@@ -1011,7 +1026,16 @@ export class BrowserCDP {
     // and getBoxModel use the visible viewport. Keep hit tests correct after scroll.
     const metrics=await this.send('Page.getLayoutMetrics')
     const viewport=metrics.cssVisualViewport??metrics.visualViewport
-    return this.send('DOM.getNodeForLocation',{x:Math.round(x+(viewport.pageX??0)),y:Math.round(y+(viewport.pageY??0)),includeUserAgentShadowDOM:true})
+    // POO-400 OBS-01a: includeUserAgentShadowDOM must stay FALSE. With it
+    // enabled Chromium reports hits inside a form control's user-agent shadow
+    // root (e.g. <input type=submit> resolves to the input's #document-fragment),
+    // and Node.contains() below does not cross the shadow boundary — so every
+    // authorized click on an input/textarea/select was refused as a changed
+    // landing target. The UA shadow is browser-internal structure the page
+    // cannot place foreign elements into, so resolving the hit back to the
+    // host element is safe: a click actually covered by a DIFFERENT element
+    // still resolves to that other element and keeps failing the match.
+    return this.send('DOM.getNodeForLocation',{x:Math.round(x+(viewport.pageX??0)),y:Math.round(y+(viewport.pageY??0)),includeUserAgentShadowDOM:false})
   }
 
   async actionPointMatches(targetId:string,x:number,y:number):Promise<boolean>{

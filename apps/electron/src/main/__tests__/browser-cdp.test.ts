@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { Window } from 'happy-dom'
 
 // Mock logger before import
 mock.module('../logger', () => {
@@ -733,6 +734,137 @@ describe('BrowserCDP', () => {
       expect(facts.display?.pageTitle).toHaveLength(500)
       expect(facts.display?.targetLabel).toBe(longLabel.slice(0, 500))
       expect(facts.display?.targetLabel).toHaveLength(500)
+    })
+  })
+
+  describe('POO-400 landing check and button-input labels (OBS-01a / DEFECT-02)', () => {
+    /** The probes live as functionDeclaration STRINGS sent through
+     *  Runtime.callFunctionOn. These helpers capture the REAL shipped strings
+     *  from the CDP mock and execute them against happy-dom elements, so the
+     *  tests exercise the actual probe source, not a copy. */
+    const evalProbe = (declaration: string, win: any) =>
+      new Function('document', 'return (' + declaration + ')')(win.document) as (...args: unknown[]) => unknown
+
+    function captureInspectProbes() {
+      let labelDeclaration = ''
+      const coreFacts = {
+        connected: true, frameUrl: '', tag: 'input', role: '', name: '', href: '',
+        inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false,
+      }
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') return { result: { type: 'object', objectId: 'obj-target' } }
+          if (params?.expression === 'document.title') return { result: { type: 'string', value: 'T' } }
+          return {}
+        }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 7 } }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('aria-labelledby')) {
+            labelDeclaration = params.functionDeclaration
+            return { result: { type: 'string', value: '' } }
+          }
+          return { result: { value: coreFacts } }
+        }
+        return {}
+      })
+      return { wc, labelDeclaration: () => labelDeclaration }
+    }
+
+    it('the label probe reads the value of button-type inputs and the alt of image inputs (DEFECT-02)', async () => {
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<input id="save" type="submit" value="保存">',
+        '<input id="order" type="button" value="Submit order">',
+        '<input id="logo" type="image" alt="登录">',
+        '<input id="named" type="submit" value="保存" aria-label="自定义名称">',
+        '<button id="plain" type="button">保存</button>',
+      ].join('')
+      const probe = evalProbe(labelDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('save'))).toBe('保存')
+      expect(probe.call(q('order'))).toBe('Submit order')
+      expect(probe.call(q('logo'))).toBe('登录')
+      // aria-label still wins over the new value branch.
+      expect(probe.call(q('named'))).toBe('自定义名称')
+      // A real <button> keeps its existing probe result — the value branch is
+      // INPUT-only (its label already reaches facts.name through innerText).
+      expect(probe.call(q('plain'))).toBe('')
+    })
+
+    it('the button-input label probe reports the dirty value — the currently shown label', async () => {
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="reset" value="保存">'
+      const probe = evalProbe(labelDeclaration(), win)
+      const dirty: any = win.document.querySelector('#save')
+      dirty.value = '脏值'
+      expect(probe.call(dirty)).toBe('脏值')
+    })
+
+    it('actionPointMatches resolves the hit without the user-agent shadow tree (OBS-01a)', async () => {
+      let nodeForLocation: any
+      let matchDeclaration = ''
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 3, pageY: 0 } }
+        if (method === 'DOM.getNodeForLocation') { nodeForLocation = params; return { backendNodeId: 42 } }
+        if (method === 'DOM.resolveNode') return { object: { objectId: params?.backendNodeId === 42 ? 'obj-hit' : 'obj-target' } }
+        if (method === 'Runtime.callFunctionOn') {
+          matchDeclaration = params.functionDeclaration
+          return { result: { value: true } }
+        }
+        return {}
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      await expect(cdp.actionPointMatches('7', 10, 20)).resolves.toBe(true)
+
+      expect(nodeForLocation.includeUserAgentShadowDOM).toBe(false)
+      expect(nodeForLocation.x).toBe(13)
+      expect(nodeForLocation.y).toBe(20)
+      // The comparison itself stays `this===hit||this.contains(hit)` — the fix
+      // is the resolution, not a looser match.
+      expect(matchDeclaration).toContain('this===hit||this.contains(hit)')
+    })
+
+    it('the landing match counts a shadow-root hit as NOT contained — why the flag must stay false', async () => {
+      let matchDeclaration = ''
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: 0 } }
+        if (method === 'DOM.getNodeForLocation') return { backendNodeId: 42 }
+        if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-' + params?.backendNodeId } }
+        if (method === 'Runtime.callFunctionOn') {
+          matchDeclaration = params.functionDeclaration
+          return { result: { value: true } }
+        }
+        return {}
+      })
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.actionPointMatches('7', 1, 2)
+
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="submit"><button id="other">x</button>'
+      const match = evalProbe(matchDeclaration, win) as (this: any, hit: any) => boolean
+      const save = win.document.querySelector('#save')!
+      const other = win.document.querySelector('#other')!
+      // Hit resolves to the target itself → authorized click proceeds.
+      expect(match.call(save, save)).toBe(true)
+      // Hit resolves to a different element → still refused.
+      expect(match.call(save, other)).toBe(false)
+      // A hit INSIDE the target's shadow root is not contained — the exact
+      // refusal mode Chromium produced for form controls before the flag
+      // change (Node.contains does not cross the shadow boundary).
+      const shadow = (save as any).attachShadow({ mode: 'open' })
+      const inner = win.document.createElement('span')
+      shadow.appendChild(inner)
+      expect(match.call(save, inner)).toBe(false)
     })
   })
 })
