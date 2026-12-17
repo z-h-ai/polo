@@ -44,12 +44,14 @@ function directiveOf(policy: string, name: string): string[] | null {
   return null
 }
 
-// Baseline script-src sources — captured at the POO-304 CSP change (D8). Any
-// NEW source must fail this test and get a security review.
+// Baseline script-src sources — captured at the POO-304 CSP change (D8);
+// POO-414 removed the DevTools-only `http://localhost:8097` from the two pages
+// that carried it (rule 04: CSP only narrows). Any NEW source must fail this
+// test and get a security review.
 const BASELINE_SCRIPT_SRC: Record<string, string[]> = {
-  'index.html': ["'self'", "'unsafe-inline'", "'unsafe-eval'", "'wasm-unsafe-eval'", 'http://localhost:8097'],
+  'index.html': ["'self'", "'unsafe-inline'", "'unsafe-eval'", "'wasm-unsafe-eval'"],
   'browser-area.html': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"],
-  'playground.html': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", 'http://localhost:8097'],
+  'playground.html': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"],
   'canvas-popout.html': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"],
   'browser-toolbar.html': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"],
   'browser-empty-state.html': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"],
