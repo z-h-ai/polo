@@ -77,6 +77,11 @@ export interface RichTextInputHandle {
   value: string
   /** Selection start position in text model */
   selectionStart: number
+  /** POO-414 review: what the editor ACTUALLY draws — DOM text + DOM caret,
+   * the same read `handleInput` performs. `value`/`selectionStart` hold the
+   * last COMMITTED frame (composition updates neither), so readers that must
+   * see composing text (the pinyin-landing rerun) go through this. */
+  getRenderedInput: () => { value: string; selectionStart: number }
   /** Set the text value */
   setValue: (value: string) => void
   /** Set selection range */
@@ -562,6 +567,19 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       blur: () => divRef.current?.blur(),
       get value() { return lastValueRef.current },
       get selectionStart() { return cursorPositionRef.current },
+      getRenderedInput: () => {
+        const element = divRef.current
+        if (!element) return { value: lastValueRef.current, selectionStart: cursorPositionRef.current }
+        // Same DOM read `handleInput` performs (minus the event-dependent
+        // lone-BR resolution, which needs the inputType): Chromium's empty
+        // caret host reads as empty, a drawn newline as '\n'.
+        const isSingleBreak = element.childNodes.length === 1
+          && element.firstChild?.nodeName === 'BR'
+        return {
+          value: isSingleBreak ? '' : getTextFromElement(element),
+          selectionStart: getCursorPosition(element, cursorPositionRef.current),
+        }
+      },
       setValue: (newValue: string) => {
         lastValueRef.current = newValue
       },

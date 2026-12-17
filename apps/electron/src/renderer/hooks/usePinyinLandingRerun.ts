@@ -17,17 +17,24 @@ import { preloadPinyinMatcher } from '@polo-ai/shared/search'
  * re-closes honestly; a failed preload re-arms, so every zero-row keystroke
  * behind a trigger retries a failed startup prefetch.
  *
- * The rerun reads the LIVE input element, not the hook's last-handled
- * snapshot: the host rewrites the draft WITHOUT notifying the hooks (send
- * clears it via `setInput('')`, session switches / `craft:insert-text` write
- * it directly), and rerunning the stale snapshot popped a ghost panel over
- * the emptied draft after the message went out. When no live element is
- * reachable it falls back to the snapshot.
+ * The rerun reads the LIVE input — preferring the editor's rendered input
+ * (DOM text + caret), then the handle's `value`/`selectionStart`, then the
+ * hook's last-handled snapshot: the host rewrites the draft WITHOUT
+ * notifying the hooks (send clears it via `setInput('')`, session switches /
+ * `craft:insert-text` write it directly), and rerunning the stale snapshot
+ * popped a ghost panel over the emptied draft after the message went out.
+ * The rendered read matters because the committed refs LAG composition:
+ * mid-IME-frame only the DOM shows the composing query.
  */
 /** The read-only element shape both entry hooks' inputRef exposes. */
 export interface PinyinLandingInputElement {
   value: string
   selectionStart: number
+  /** POO-414 review round 2: what the editor draws RIGHT NOW (DOM text +
+   * caret) — during IME composition `value`/`selectionStart` still hold the
+   * last COMMITTED frame, so the rerun prefers this reader when present
+   * (real RichTextInputHandle exposes it; plain fixtures may omit it). */
+  getRenderedInput?: () => { value: string; selectionStart: number }
 }
 
 /** The entry hook's last-handled input snapshot (the rerun's fallback). */
@@ -98,9 +105,18 @@ export function usePinyinLandingRerun({ inputRef, lastInputRef }: UsePinyinLandi
     if (pinyinLandedTick === 0 || !closedByNoHitsRef.current) return
     closedByNoHitsRef.current = false
     const element = inputRef.current
+    // POO-414 review round 2: `element.value/selectionStart` hold the last
+    // COMMITTED frame and lag IME composition — during a composing frame the
+    // editor only exposes the query through getRenderedInput() (the DOM
+    // truth handleInput draws). Read rendered → value → snapshot.
+    const rendered = element?.getRenderedInput?.()
     const snapshot = lastInputRef.current ?? { value: '', cursorPosition: 0 }
-    const value = element?.value ?? snapshot.value
-    const cursorPosition = element ? element.selectionStart : snapshot.cursorPosition
+    const value = rendered?.value ?? element?.value ?? snapshot.value
+    const cursorPosition = rendered
+      ? rendered.selectionStart
+      : element
+        ? element.selectionStart
+        : snapshot.cursorPosition
     handleInputChangeRef.current(value, cursorPosition)
   }, [pinyinLandedTick, inputRef, lastInputRef])
 

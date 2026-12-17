@@ -699,6 +699,11 @@ export interface SlashCommandInputElement {
   getCaretRect?: () => DOMRect | null
   value: string
   selectionStart: number
+  /** POO-414 review: what the editor draws RIGHT NOW (DOM text + caret) —
+   * during IME composition `value`/`selectionStart` still hold the last
+   * COMMITTED frame, so readers that must see composing text prefer this.
+   * Present on the real RichTextInputHandle; plain fixtures may omit it. */
+  getRenderedInput?: () => { value: string; selectionStart: number }
 }
 
 /**

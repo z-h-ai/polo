@@ -13,7 +13,10 @@
  *   3. a send that clears the draft during the wait (submitMessage →
  *      setInput('')) does NOT pop the ghost panel — the review's regression;
  *   4. a failed preload re-arms: the next zero-row keystroke retries, and a
- *      still-nonmatching query re-closes honestly after landing.
+ *      still-nonmatching query re-closes honestly after landing;
+ *   5. an IME composition frame (committed frame stale, query visible only
+ *      through getRenderedInput) reopens with the COMPOSING query — the
+ *      unfiltered-pop regression.
  *
  * The mocked matcher mirrors the real module's loading face: substring-only
  * until the (mocked) preload resolves, pinyin initials after.
@@ -44,8 +47,8 @@ const pendingPreloads: DeferredPreload[] = []
 
 /** Per-name initials (hardcoded for the fixtures — the tiers under test). */
 const INITIALS: Record<string, string> = {
-  发布检查清单: 'fbjcqd', // 发布检查清单 → f b j c q d
-  整理本周周报: 'zbzbzb', // 整理本周周报 → z l b z z b
+  发布检查清单: 'fbjcqd', // 发布检查清单 → initials f b j c q d = 'fbjcqd'
+  整理本周周报: 'zlbzzb', // 整理本周周报 → initials z l b z z b = 'zlbzzb'
 }
 
 mock.module('@polo-ai/shared/search', () => ({
@@ -163,6 +166,24 @@ function rewriteDraftBehindHook<TInput extends { value: string; selectionStart: 
   })
 }
 
+/** An IME composition frame: the hook receives the composing query through
+ * its composition companion (the host's ONLY mid-composition feed) while the
+ * handle's committed value/caret stay on the last confirmed frame — the
+ * composing text is visible ONLY through getRenderedInput (real
+ * RichTextInputHandle contract). */
+function composeFrame<TInput extends { value: string; selectionStart: number; getRenderedInput?: () => { value: string; selectionStart: number } }, THook extends { handleInputChange: (value: string, caret: number) => void }>(
+  harness: HookHarness<TInput, THook>,
+  composing: string,
+  committed: string,
+) {
+  act(() => {
+    harness.inputRef.current.value = committed
+    harness.inputRef.current.selectionStart = committed.length
+    harness.inputRef.current.getRenderedInput = () => ({ value: composing, selectionStart: composing.length })
+    harness.hookRef.current!.handleInputChange(composing, composing.length)
+  })
+}
+
 /** Resolves every pending (mocked) preload — the chunk "lands". */
 async function landPinyin() {
   await act(async () => {
@@ -269,6 +290,21 @@ describe('useInlineSkillMention — the `$` landing rerun (shared hook)', () => 
     await settle()
     expect(harness.hookRef.current!.isOpen).toBe(false)
   })
+
+  it('a composing frame reopens with the COMPOSING query, not the committed text', async () => {
+    const harness = renderSkillHook()
+    // Real-handle contract mid-IME: the committed frame stays '' while the
+    // editor draws `$fb`; the hook only sees the frame through the
+    // composition companion + getRenderedInput.
+    composeFrame(harness, '$fb', '')
+    expect(harness.hookRef.current!.isOpen).toBe(false)
+
+    await landPinyin()
+    // isOpen AND the filter: reading the stale committed value here yields
+    // either a closed panel (no trigger) or an UNFILTERED one — both wrong.
+    await waitFor(() => expect(harness.hookRef.current!.isOpen).toBe(true))
+    expect(harness.hookRef.current!.filter).toBe('fb')
+  })
 })
 
 describe('useInlineSlashCommand — the `/` landing rerun (shared hook)', () => {
@@ -330,5 +366,18 @@ describe('useInlineSlashCommand — the `/` landing rerun (shared hook)', () => 
     await landPinyin()
     await settle()
     expect(harness.hookRef.current!.isOpen).toBe(false)
+  })
+
+  it('a composing frame reopens with the COMPOSING query, not the committed text', async () => {
+    const harness = renderSlashHook()
+    // Committed `/` + composing `/zlbz` (review repro): reading the stale
+    // committed frame opens an UNFILTERED panel (filter '') — the filter
+    // assertion is what catches it.
+    composeFrame(harness, '/zlbz', '/')
+    expect(harness.hookRef.current!.isOpen).toBe(false)
+
+    await landPinyin()
+    await waitFor(() => expect(harness.hookRef.current!.isOpen).toBe(true))
+    expect(harness.hookRef.current!.filter).toBe('zlbz')
   })
 })
