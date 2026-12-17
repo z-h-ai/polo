@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { resolve } from 'path'
 import { officeXlsxWorkerPlugin } from './vite.office-xlsx-plugin'
+import { devtoolsCspPlugin } from './vite.devtools-csp-plugin'
 
 // NOTE: Source map upload to Sentry is intentionally disabled.
 // To re-enable, uncomment the sentryVitePlugin below and add SENTRY_AUTH_TOKEN,
@@ -27,6 +28,10 @@ export default defineConfig({
     // Blob URL and emit the self-contained `assets/xlsx-worker.js` (see the
     // plugin header for the verified office-spike wiring).
     officeXlsxWorkerPlugin(),
+    // POO-414 (R2): dev-server-only CSP entry for the React DevTools script —
+    // the source index.html (and therefore the built artifact) must not carry
+    // http://localhost:8097.
+    devtoolsCspPlugin(),
     // Sentry source map upload — intentionally disabled. See CLAUDE.md for re-enabling instructions.
     // sentryVitePlugin({
     //   org: process.env.SENTRY_ORG,
