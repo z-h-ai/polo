@@ -230,7 +230,9 @@ export function assertOfficePatchShapesInRendererOutput(
  * and refuses to convert in-process when it is missing, so an output tree
  * without this file means every document-to-text extraction fails in the
  * packaged app. Fail closed the same way here — the three chunk states
- * (missing / empty / no entry marker) plus ONE reverse check:
+ * (missing / empty / no entry marker), the POO-413 office-library positive
+ * check (review M2: the chunk must actually CARRY markitdown-js), plus ONE
+ * reverse check:
  *
  * - the chunk-side marker is the worker ENTRY's own fail-loud literal
  *   ("document-text-worker must be spawned as a worker_threads Worker"),
@@ -240,11 +242,16 @@ export function assertOfficePatchShapesInRendererOutput(
  *   into the main bundle), so a stale/overwritten chunk failed nothing: the
  *   same WEAK-MARKER failure the U4 P0 review caught for the renderer patch
  *   markers (see the file header above);
- * - the reverse check: main.cjs must NOT carry that literal — its presence
- *   means the worker entry leaked INTO the main bundle (its parentPort guard
- *   would throw at main-process startup instead of the conversion running on
- *   a worker thread). Missing main.cjs fails closed too: an unreadable main
- *   bundle cannot prove the negative.
+ * - the POO-413 positive check (review M2): the chunk must carry markitdown-js'
+ *   converter-selection literal ({@link MARKITDOWN_JS_MARKER}) — a chunk
+ *   rebuilt without the office conversion chain (or with the library moved
+ *   elsewhere) would silently push every attachment conversion onto the
+ *   in-thread fallback or fail it;
+ * - the reverse check: main.cjs must NOT carry the entry literal — its
+ *   presence means the worker entry leaked INTO the main bundle (its
+ *   parentPort guard would throw at main-process startup instead of the
+ *   conversion running on a worker thread). Missing main.cjs fails closed
+ *   too: an unreadable main bundle cannot prove the negative.
  */
 export const DOCUMENT_TEXT_WORKER_CHUNK_FILE = 'document-text-worker.cjs'
 
@@ -270,15 +277,21 @@ const MAIN_BUNDLE_FILE = 'main.cjs'
 export const MAIN_BUNDLE_MAX_BYTES = 36_000_000
 
 /**
- * POO-413 (PERF-M4) — the PDF parsing library's package-name literal. The
- * office conversion path must keep markitdown-js (and its pdf-parse chain,
- * ~17 MB) OUT of the main bundle: the literal appears 20× in a bundle of the
- * library chain and 0× in the real POO-413 main.cjs (verified against the
- * electron:build:main output). It survives bundling untouched (a string
- * literal no minifier drops), and the WORKER chunk legitimately carries it —
- * this assertion reads main.cjs ONLY.
+ * POO-413 (PERF-M4, review M2) — the office-conversion library marker.
+ * markitdown-js (and its pdf-parse chain, ~17 MB) must live ONLY in the
+ * document-text worker chunk. The package name `pdf-parse-tt-message-gone`
+ * was reviewed as having NO discrimination power: in the built output it
+ * appears ONLY inside esbuild's `// node_modules/…` path banners (20× in the
+ * real worker chunk, 0× as a string literal) — a minified build strips the
+ * banners, so a main.cjs carrying the whole library would still lack the
+ * marker and the absence assertion would idle. The marker below is
+ * markitdown-js' OWN converter-selection failure literal — code a minifier
+ * cannot drop — verified against the real electron:build:main output: exactly
+ * 1× in the worker chunk (the positive check lives in
+ * {@link assertDocumentTextWorkerChunkInMainOutput}), 0× in main.cjs, 0× in
+ * Polo's own sources (comments and test strings only, which bundling strips).
  */
-export const PDF_LIBRARY_MARKER = 'pdf-parse-tt-message-gone'
+export const MARKITDOWN_JS_MARKER = 'No suitable converter found'
 
 /**
  * POO-413 (PERF-M4) — the bootstrap entry (the Electron `main` module) and
@@ -322,9 +335,9 @@ export function assertMainBundleBudgetAndMarkers(
       `Main bundle is over the size budget: ${mainBundlePath} is ${bytes} bytes, budget ${MAIN_BUNDLE_MAX_BYTES} (${Math.round(bytes / 1_000_000)} MB > 36 MB). The office-conversion libraries belong in the worker chunk — check for a reintroduced markitdown-js import and rebuild (POO-413).`,
     )
   }
-  if (content.includes(PDF_LIBRARY_MARKER)) {
+  if (content.includes(MARKITDOWN_JS_MARKER)) {
     throw new Error(
-      `Main bundle carries the PDF parsing library (marker "${PDF_LIBRARY_MARKER}" found in ${mainBundlePath}) — markitdown-js and its pdf-parse chain belong ONLY in the document-text worker chunk; remove the static import and rebuild (POO-413).`,
+      `Main bundle carries the office conversion library (markitdown-js marker "${MARKITDOWN_JS_MARKER}" found in ${mainBundlePath}) — markitdown-js and its pdf-parse chain belong ONLY in the document-text worker chunk; remove the static import and rebuild (POO-413).`,
     )
   }
   return { bytes }
@@ -444,6 +457,13 @@ export function assertDocumentTextWorkerChunkInMainOutput(
   if (!content.includes(DOCUMENT_TEXT_WORKER_ENTRY_MARKER)) {
     throw new Error(
       `Document-text worker chunk carries no entry marker ("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}"): ${chunkPath} — stale or overwritten chunk (even one that still mentions parentPort, which main.cjs also carries); rebuild the electron main bundle (POO-318).`,
+    )
+  }
+  // POO-413 (review M2): the office conversion chain must actually be IN the
+  // chunk — markitdown-js' own literal, verified once in the real chunk.
+  if (!content.includes(MARKITDOWN_JS_MARKER)) {
+    throw new Error(
+      `Document-text worker chunk carries no office-conversion library marker ("${MARKITDOWN_JS_MARKER}", markitdown-js' own literal): ${chunkPath} — the conversion chain is missing from the chunk (stale rebuild, or the library moved); rebuild the electron main bundle (POO-413).`,
     )
   }
   const mainBundlePath = join(mainDistDir, MAIN_BUNDLE_FILE)
@@ -598,7 +618,7 @@ function main(): number {
   // bootstrap entry artifact, and both entry points.
   const mainBundle = assertMainBundleBudgetAndMarkers(mainDistDir)
   console.log(
-    `[assert-production-electron-output] Main bundle ${mainBundle.bytes} bytes (budget ${MAIN_BUNDLE_MAX_BYTES}); PDF-library markers absent.`,
+    `[assert-production-electron-output] Main bundle ${mainBundle.bytes} bytes (budget ${MAIN_BUNDLE_MAX_BYTES}); office-library markers absent.`,
   )
   const bootstrapEntry = assertBootstrapEntryArtifact(mainDistDir)
   console.log(

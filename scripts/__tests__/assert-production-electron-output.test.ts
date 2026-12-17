@@ -35,7 +35,7 @@ import {
   extraMetadataMainOf,
   findPiAgentImageMarkerProblems,
   MAIN_BUNDLE_MAX_BYTES,
-  PDF_LIBRARY_MARKER,
+  MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
 } from '../assert-production-electron-output'
 
@@ -259,15 +259,16 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     }
   })
 
-  it('passes on a chunk carrying the entry-unique marker beside a clean main.cjs', () => {
+  it('passes on a chunk carrying the entry-unique AND office-library markers beside a clean main.cjs', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
     try {
       const chunkPath = join(root, 'document-text-worker.cjs')
       // The minified REAL chunk keeps the entry's fail-loud literal (a string
-      // no minifier can drop) AND the `.parentPort` property access.
+      // no minifier can drop), the `.parentPort` property access, AND
+      // markitdown-js' own conversion literal (POO-413 review M2).
       writeFileSync(
         chunkPath,
-        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)")`,
+        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
       )
       writeFileSync(join(root, 'main.cjs'), '/* the main bundle never mentions the worker entry */')
       const result = assertDocumentTextWorkerChunkInMainOutput(root)
@@ -278,11 +279,30 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     }
   })
 
+  it('a chunk whose office-conversion library literal is gone fails (POO-413 review M2: stale rebuild without markitdown-js)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      // Entry marker present, office library NOT — the positive check must
+      // catch it (the negative direction of the M2 marker swap).
+      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      writeFileSync(join(root, 'main.cjs'), 'clean main bundle')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(
+        /no office-conversion library marker/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('the worker entry leaking INTO main.cjs turns the assertion red (reverse direction)', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
     try {
       const chunkPath = join(root, 'document-text-worker.cjs')
-      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      writeFileSync(
+        chunkPath,
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
+      )
       // Someone imported the worker entry into the main bundle: its parentPort
       // guard (and the marker literal) shipped inside main.cjs.
       writeFileSync(
@@ -300,7 +320,7 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     try {
       writeFileSync(
         join(root, 'document-text-worker.cjs'),
-        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`,
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
       )
       expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/Main bundle MISSING/)
     } finally {
@@ -534,13 +554,16 @@ describe('assert-production-electron-output (POO-399 pi agent image runtime)', (
 })
 
 /**
- * POO-413 (PERF-M4) — the main bundle budget (①), the PDF-library marker
- * absence (②), and the bootstrap entry (③: artifact budget + BOTH entry
- * points). One positive and one negative per assertion, on temp fixtures;
- * the real built output is exercised when present (the full-build gate rides
- * the electron:build tail via `--require-output`).
+ * POO-413 (PERF-M4, review M2) — the main bundle budget (①), the
+ * office-library marker absence (②: markitdown-js' own literal, which
+ * survives minification — the old package-name marker lived only in esbuild
+ * banner comments and would idle on a minified build), and the bootstrap
+ * entry (③: artifact budget + BOTH entry points). One positive and one
+ * negative per assertion, on temp fixtures; the real built output is
+ * exercised when present (the full-build gate rides the electron:build tail
+ * via `--require-output`).
  */
-describe('assert-production-electron-output (POO-413 main bundle budget + PDF marker)', () => {
+describe('assert-production-electron-output (POO-413 main bundle budget + office-library marker)', () => {
   it('① positive: a main.cjs under the budget without the marker passes, bytes returned', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo413-budget-ok-'))
     try {
@@ -565,7 +588,7 @@ describe('assert-production-electron-output (POO-413 main bundle budget + PDF ma
     }
   })
 
-  it('② positive: main.cjs content WITHOUT the PDF-library marker passes', () => {
+  it('② positive: main.cjs content WITHOUT the office-library marker passes', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo413-marker-ok-'))
     try {
       writeFileSync(join(root, 'main.cjs'), 'const conversion = "on the worker thread"')
@@ -575,12 +598,14 @@ describe('assert-production-electron-output (POO-413 main bundle budget + PDF ma
     }
   })
 
-  it('② negative: a main.cjs carrying the PDF-library package marker fails (stale bundle)', () => {
+  it('② negative: a main.cjs carrying the markitdown-js literal fails (the library bundled back)', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo413-marker-bad-'))
     try {
-      writeFileSync(join(root, 'main.cjs'), `const converter = require("${PDF_LIBRARY_MARKER}/lib/pdf-parse.js")`)
+      // A minified bundle: the OLD package-name banner comment would be
+      // stripped here, but the library's own code literal cannot be.
+      writeFileSync(join(root, 'main.cjs'), `var u=function(){return"${MARKITDOWN_JS_MARKER}"}`)
       expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(
-        new RegExp(`PDF parsing library.*"${PDF_LIBRARY_MARKER}"`),
+        new RegExp(`office conversion library.*"${MARKITDOWN_JS_MARKER}"`),
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
