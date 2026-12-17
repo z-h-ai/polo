@@ -14,8 +14,12 @@ import {
   type ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
 import { i18n as sharedI18n, getDateLocale } from '@polo-ai/shared/i18n'
-import type { LoadedSkill } from '@polo-ai/shared/skills'
-import { SYSTEM_SKILL_CREATOR_SLUG } from '@polo-ai/shared/skills'
+// POO-403 R1: the `@polo-ai/shared/skills` barrel also re-exports storage.ts /
+// bundled.ts, whose chain reaches the koffi native plugin — importing it from
+// the renderer fails the Vite build. Constants and types come from the
+// leaf `skills/types` subpath (see the no-restricted-imports guard in
+// eslint.config.mjs).
+import { SYSTEM_SKILL_CREATOR_SLUG, type LoadedSkill } from '@polo-ai/shared/skills/types'
 import { decodeRpcErrorCodeFromMessage } from '../../../shared/rpc-error-bridge'
 
 export interface ProjectSkillsScope {

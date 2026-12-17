@@ -186,6 +186,10 @@ export default [
   // support report client builds on AdminClient, whose dependency chain reaches
   // the credential store (koffi) and the config file storage; importing it from
   // the renderer fails the Vite build. The renderer uses the contract entry.
+  // POO-403 R1: the skills barrel has the same failure mode — it re-exports
+  // storage.ts/bundled.ts, whose chain reaches the koffi native plugin. Type
+  // imports are erased at compile time, so they stay allowed; constants and
+  // types come from the leaf @polo-ai/shared/skills/types subpath instead.
   {
     files: ['src/renderer/**/*.{ts,tsx}'],
     rules: {
@@ -194,6 +198,11 @@ export default [
           {
             name: '@polo-ai/shared/support/report-client',
             message: 'Submission runs in the main process. Import the contract from @polo-ai/shared/support instead.',
+          },
+          {
+            name: '@polo-ai/shared/skills',
+            allowTypeImports: true,
+            message: 'The skills barrel pulls storage.ts/bundled.ts into the renderer bundle (koffi) and fails the Vite build. Import constants and types from @polo-ai/shared/skills/types instead.',
           },
         ],
       }],
