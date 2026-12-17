@@ -2719,6 +2719,10 @@ export default function App() {
     // first await (the lease must describe the send that actually fires, not
     // the model a later catch happens to find) and read in the catch.
     let sendAttemptId: string | undefined
+    // POO-415 review: the pre-send processing flag, hoisted so BOTH the
+    // disabled-verdict rollback and the failure path restore it instead of
+    // stamping isProcessing: false over a still-running previous turn.
+    let sendingMidStream = false
     try {
       if (chatAccessStatus) {
         return
@@ -2745,7 +2749,7 @@ export default function App() {
       // Capture pre-send processing state so we can flag mid-stream sends
       // for the queued badge (#616 follow-up — covers Pi steer path which
       // returns status 'accepted', not 'queued').
-      const sendingMidStream = store.get(sessionAtomFamily(sessionId))?.isProcessing === true
+      sendingMidStream = store.get(sessionAtomFamily(sessionId))?.isProcessing === true
 
       // Step 1: Store attachments and get persistent metadata
       // POO-330 (D1-2): the flow fork lives in lib/attachment-send — path-flow
@@ -2870,6 +2874,10 @@ export default function App() {
       }
       optimisticUserMessageId = userMessage.id
 
+      // POO-415 review: the rollback below must restore everything the
+      // optimistic write touches, so capture the pre-send list timestamp.
+      const preSendLastMessageAt = store.get(sessionAtomFamily(sessionId))?.lastMessageAt
+
       // Optimistic UI update - add user message and set processing state
       updateSessionById(sessionId, (s) => ({
         messages: [...s.messages, userMessage],
@@ -2887,7 +2895,12 @@ export default function App() {
       // ran the check before their store step above — it never runs twice.
       if (!hasAttachmentsForSend && await checkAdminAccountDisabledBeforeSend()) {
         updateSessionById(sessionId, (s) => ({
-          isProcessing: false,
+          // POO-415 review: restore the pre-send values, not hardcoded ones —
+          // isProcessing: false would stamp over a still-running previous
+          // turn on a mid-stream append, and leaving lastMessageAt bumped
+          // would float a BLOCKED send to the top of the session list.
+          isProcessing: sendingMidStream,
+          lastMessageAt: preSendLastMessageAt,
           messages: optimisticUserMessageId
             ? stripFailedOptimisticMessage(s.messages, optimisticUserMessageId)
             : s.messages,
@@ -2965,7 +2978,10 @@ export default function App() {
       // draft already returned through applySendFailure above).
       handleProjectLostError(error, store.get(sessionMetaMapAtom).get(sessionId)?.projectId)
       updateSessionById(sessionId, (s) => ({
-        isProcessing: false,
+        // POO-415 review: restore the pre-send flag — on a mid-stream append
+        // a hardcoded false would stamp over the previous turn that is still
+        // running.
+        isProcessing: sendingMidStream,
         messages: optimisticUserMessageId
           ? stripFailedOptimisticMessage(s.messages, optimisticUserMessageId)
           : s.messages,
