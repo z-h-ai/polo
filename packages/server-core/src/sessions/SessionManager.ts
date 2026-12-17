@@ -230,7 +230,7 @@ import { resolveAuthEnvVars } from '@polo-ai/shared/config'
 import { getLastApiError } from '@polo-ai/shared/interceptor'
 import { isParentTaskTool } from '@polo-ai/shared/utils/toolNames'
 import { restoreFiles } from '@polo-ai/shared/utils/bundle-files'
-import { getCredentialManager, accountToCredentialId } from '@polo-ai/shared/credentials'
+import { getCredentialManager, type CredentialId } from '@polo-ai/shared/credentials'
 import { PoloMcpClient, McpClientPool, McpPoolServer } from '@polo-ai/shared/mcp'
 import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, type QuestionRequest, type QuestionResolution, type QuestionResolutionResult, type InvocationSource, RPC_CHANNELS, generateMessageId, GENUI_MODEL_CONTEXT_MAX_QUEUE, CodedError, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
 import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta, type SkillMentionResolution } from '@polo-ai/core/types'
@@ -393,6 +393,16 @@ interface PiTurnAnchorsIndex {
 
 function getPiTurnAnchorsPath(sessionPath: string): string {
   return join(sessionPath, 'meta', PI_TURN_ANCHORS_FILE)
+}
+
+/**
+ * POO-400 DEFECT-01: the browser fast layer resolves its invocation credential
+ * by the CredentialManager store Id (`{ type: 'llm_api_key', connectionSlug }`)
+ * — the same key admin connections are written under — never by a
+ * config-store key string, which the credential layer cannot parse.
+ */
+export async function resolveSessionCredentialValue(id: CredentialId): Promise<string | null> {
+  return (await getCredentialManager().get(id))?.value ?? null
 }
 
 async function writePrivateSidecar(filePath: string, content: string): Promise<void> {
@@ -8409,12 +8419,7 @@ export class SessionManager implements ISessionManager {
                 },
               }
             },
-            resolveApiKey: async (credentialKey) => {
-              const id = accountToCredentialId(credentialKey)
-              if (!id) return null
-              const stored = await getCredentialManager().get(id)
-              return stored?.value ?? null
-            },
+            resolveApiKey: resolveSessionCredentialValue,
           }), managed),
         }, this.runtimeOwnerTokenOf(managed))
       }

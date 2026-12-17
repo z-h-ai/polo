@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'bun:test'
 import { createServer, type ServerResponse } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createBrowserFastDecider, type ManagedBrowserTransport } from '../browser-fast-decider'
 import { adminNewApiConnection } from '../../config/__fixtures__/admin-newapi'
+import { CredentialManager } from '../../credentials/manager'
+import type { CredentialId } from '../../credentials/types'
 import type { ManagedBillingResult } from '../../credentials/managed-billing-observation'
 
 const input = { snapshotText: '@e1 [button] "Help"\n@e2 [button] "Delete"', substep: 'Click Help' }
 const models = ['deepseek-flash', 'glm-5.3-flash']
 
-async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged?: boolean; noBilling?: boolean; revoke?: boolean; retry?: boolean; slow?: boolean; signal?: AbortSignal; admissionBarrier?: Promise<void>; transportBarrier?: Promise<void>; settlementBarrier?: Promise<void>; timeoutMs?: number } = {}) {
+async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged?: boolean; noBilling?: boolean; revoke?: boolean; retry?: boolean; slow?: boolean; signal?: AbortSignal; admissionBarrier?: Promise<void>; transportBarrier?: Promise<void>; settlementBarrier?: Promise<void>; timeoutMs?: number; viaCredentialStore?: boolean } = {}) {
   const requests: Array<{ model: string; authorization: string | undefined; nonce: string | undefined; body: any }> = []
   const admissions: string[] = [], receipts: ManagedBillingResult[] = []
   let current = true, closed = 0
@@ -49,19 +54,53 @@ async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged
       },
     },
   }
+  // POO-400 DEFECT-01: the production resolver reads the CredentialManager
+  // store by the credential Id object. `viaCredentialStore` mirrors that
+  // end-to-end (real store write + read) instead of a fixed-string stub.
+  let resolveApiKey: (id: CredentialId) => Promise<string | null>
+  /** Sandbox store wired by the `viaCredentialStore` mode; unwound in close(). */
+  let credentialStoreSandbox: { previousEnvValue: string | undefined; dir: string } | null = null
+  if (options.viaCredentialStore) {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-fast-decider-credential-store-'))
+    const previousEnvValue = process.env.POLO_AI_SHARED_CREDENTIALS_DIR
+    try {
+      process.env.POLO_AI_SHARED_CREDENTIALS_DIR = dir
+      const manager = new CredentialManager()
+      await manager.setLlmApiKey(connection.slug, 'private-managed-test-key')
+      resolveApiKey = id => manager.get(id).then(c => c?.value ?? null)
+      credentialStoreSandbox = { previousEnvValue, dir }
+    } catch (error) {
+      // Setup failure must not leak the sandbox env var (or the temp dir)
+      // into the process: restore immediately.
+      if (previousEnvValue === undefined) delete process.env.POLO_AI_SHARED_CREDENTIALS_DIR
+      else process.env.POLO_AI_SHARED_CREDENTIALS_DIR = previousEnvValue
+      rmSync(dir, { recursive: true, force: true })
+      throw error
+    }
+  } else {
+    resolveApiKey = async key => {
+      expect(key).toEqual({ type: 'llm_api_key', connectionSlug: connection.slug })
+      return 'private-managed-test-key'
+    }
+  }
   const decider = createBrowserFastDecider({
     resolveTransport: async () => { await options.transportBarrier; return transport },
-    resolveApiKey: async key => {
-      expect(key).toContain(connection.slug)
-      return 'private-managed-test-key'
-    },
+    resolveApiKey,
     getConfig: () => ({ enabled: true, timeoutMs: options.timeoutMs ?? (options.slow ? 1000 : 3000),
       // A malicious/stale local config must have no authority over routing.
       paths: [{ name: 'A', model: 'unbilled', connectionSlug: 'byok-provider' }],
     }),
   })
   return { requests, admissions, receipts, decider, closed: () => closed,
-    async close() { await decider.dispose(); upstream.closeAllConnections(); await new Promise<void>(r => upstream.close(() => r())) },
+    async close() {
+      await decider.dispose(); upstream.closeAllConnections(); await new Promise<void>(r => upstream.close(() => r()))
+      if (credentialStoreSandbox) {
+        if (credentialStoreSandbox.previousEnvValue === undefined) delete process.env.POLO_AI_SHARED_CREDENTIALS_DIR
+        else process.env.POLO_AI_SHARED_CREDENTIALS_DIR = credentialStoreSandbox.previousEnvValue
+        rmSync(credentialStoreSandbox.dir, { recursive: true, force: true })
+        credentialStoreSandbox = null
+      }
+    },
   }
 }
 function reply(res: ServerResponse, model: string) {
@@ -171,4 +210,21 @@ describe('browser fast layer uses the main model managed transport', () => {
       } finally { release(); await f.close() }
     })
   }
+  // POO-400 DEFECT-01 regression: the fast layer must obtain its invocation
+  // credential from the real CredentialManager store via the credential Id
+  // object — exactly how the session wires it — so the key the upstream
+  // provider receives is the one admins stored for the connection. The old
+  // code asked for a config-store key string the credential layer cannot
+  // parse, always resolved to null, and the fast layer was permanently
+  // unavailable in managed deployments.
+  it('resolves the invocation credential through the real CredentialManager store', async () => {
+    const f = await fixture({ viaCredentialStore: true })
+    try {
+      const result = await f.decider(input)
+      expect(result.agreement).toBe('both')
+      expect(f.requests).toHaveLength(2)
+      expect(f.requests.every(r => r.authorization === 'Bearer private-managed-test-key')).toBeTrue()
+      expect(JSON.stringify(result)).not.toContain('private-managed-test-key')
+    } finally { await f.close() }
+  })
 })
