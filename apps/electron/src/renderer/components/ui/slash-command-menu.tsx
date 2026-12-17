@@ -430,8 +430,9 @@ export interface InlineSlashCommandProps {
   filter?: string
   position: { x: number; y: number }
   /** POO-402 规则 12 — the composer card (FreeFormInput's containerRef): the
-   * panel pins to its top edge and matches its width. Without it (or without
-   * a measurable rect) the panel keeps the caret anchor. */
+   * panel pins to its top edge and matches its width. Only a MISSING element
+   * (no ref / unmounted) falls back to the caret anchor; a zero-size rect
+   * still takes the card path, with the width falling back to composerWidth. */
   composerRef?: React.RefObject<HTMLElement | null>
   /** POO-397 规则 01 — the composer container's live width; the card-anchored
    * path falls back to it when the card rect is unmeasurable (markup). */

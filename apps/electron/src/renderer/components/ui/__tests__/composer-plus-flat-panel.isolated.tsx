@@ -278,6 +278,23 @@ describe('「+」扁平面板 — 键盘（规则 08）', () => {
     expect(handlers.uploads).toBe(0)
     expect(handlers.openChanges).toEqual([])
   })
+
+  it('L4: modified select keys (⌘/Ctrl/Alt + Enter/Tab/Space) do NOT pick', () => {
+    const { handlers } = renderPlusPanel()
+    for (const meta of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }]) {
+      keyDown('Enter', meta)
+      keyDown('Tab', meta)
+      keyDown(' ', meta)
+    }
+    expect(handlers.uploads).toBe(0)
+    expect(handlers.openChanges).toEqual([])
+    // 修饰键组合属于系统/应用层（⌘Enter 提交等），面板不吞。
+    expect(selectedRow().getAttribute('data-testid')).toBe('composer-plus-upload')
+    // 普通键仍选中。
+    keyDown('Enter')
+    expect(handlers.uploads).toBe(1)
+    expect(handlers.openChanges).toEqual([false])
+  })
 })
 
 describe('「+」扁平面板 — 关闭', () => {

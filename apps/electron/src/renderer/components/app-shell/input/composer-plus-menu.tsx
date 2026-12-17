@@ -298,9 +298,6 @@ export interface ComposerPlusMenuProps extends ComposerPlusEntriesProps {
   onOpenChange: (open: boolean) => void
   /** The 「+」 button — excluded from the click-outside close. */
   anchorRef: React.RefObject<HTMLElement | null>
-  /** D1: kept for the host contract (focus return lives in the host's
-   * onOpenChange since POO-402 — every close path funnels through it). */
-  onRequestComposerFocus?: () => void
   /** POO-397 规则 01 — the composer container's live width; clamped to
    * [420, viewport − 16]; absent/unknown → safe default 480. */
   composerWidth?: number

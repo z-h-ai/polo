@@ -328,6 +328,9 @@ export function useFlatPanelKeyboard({
         case 'Tab':
         case ' ': {
           if (e.key === ' ' && !spaceActivates) return
+          // L4: 修饰键组合属于应用/系统快捷键（⌘Enter 提交、⌘Tab 切换等），
+          // 不路由成「选中」——否则「+」面板里 ⌘Enter 会执行第 0 行。
+          if (e.metaKey || e.ctrlKey || e.altKey) return
           e.preventDefault()
           e.stopPropagation()
           rows[selectedIndex]?.run?.()

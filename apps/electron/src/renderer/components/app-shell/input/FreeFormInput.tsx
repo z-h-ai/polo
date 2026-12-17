@@ -2025,17 +2025,18 @@ export function FreeFormInput({
   // handleInlineSkillSelect.
   const handleInlineSlashSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
     const { value: nextValue, cursorPosition } = inlineSlash.handleSelectSkill(skill)
-    setInput(nextValue)
-    syncToParent(nextValue)
+    // L1: the slashStart<0 branch returns the UNCHANGED snapshot and its
+    // contract says the caller must not write it back — same guard as the
+    // `$` panel's handleInlineSkillSelect above.
+    if (nextValue) {
+      setInput(nextValue)
+      syncToParent(nextValue)
+    }
     setTimeout(() => {
       richInputRef.current?.focus()
       richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
     }, 0)
   }, [inlineSlash, syncToParent, richInputRef])
-
-  // POO-402 U3: the `$` panel lists skills only — its prompt-pick path
-  // (handleInlineSkillPromptSelect and the hook's stripActiveTrigger) went
-  // away with the tabbed panel.
 
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
@@ -2249,9 +2250,6 @@ export function FreeFormInput({
           composerRef={containerRef}
           // POO-397 规则 01: the panel is composer-equal-width.
           composerWidth={composerWidth}
-          // D1 (复查 P3 小项): ← collapses the second layer; focus must go
-          // back to the composer, not fall to body.
-          onRequestComposerFocus={() => richInputRef.current?.focus()}
           onUpload={() => { setPlusMenuOpen(false); handleAttachClick() }}
           onMentionFile={() => { setPlusMenuOpen(false); openProjectFileMention() }}
           skills={composerSkills}
@@ -2259,10 +2257,10 @@ export function FreeFormInput({
           onSkillsRetry={() => composerSkillsStatus?.retry()}
           onOpenProjectSkills={() => { setPlusMenuOpen(false); onOpenProjectSkills?.() }}
           onPickSkill={(skill) => insertComposerSkillAtCaret(skill)}
-          // POO-305 D4 (CMD-12): the fourth row + its second layer. Picking a
-          // prompt goes through the SAME insertion as the `/` panel (D3);
-          // passing `promptTemplates` (non-project: undefined) is what lights
-          // the row up. P2-1: the directory's degradation faces ride along.
+          // POO-305 D4: picking a prompt goes through the SAME insertion as
+          // the `/` panel (D3); passing `promptTemplates` (non-project:
+          // undefined) is what lights the 常用提示词 group up. P2-1: the
+          // directory's degradation faces ride along.
           promptTemplates={plusPromptTemplates}
           promptsLoadFailed={composerPromptsStatus?.loadFailed}
           promptsLoading={composerPromptsStatus?.loading}
