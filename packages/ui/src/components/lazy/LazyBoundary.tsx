@@ -35,11 +35,15 @@
  *   fetched. When the failure is in a file that chunk statically imports, the
  *   sub-chunk url is unchanged and stays cache-rejected — this boundary
  *   cannot recover that; it needs a higher-level reset (e.g. app reload).
- * - the fallback imports the raw chunk, while Rollup may have rewritten the
- *   main-path import of a statically-referenced chunk to pick a facade export
- *   (`import(...).then(e => e.a)`), so the two promise results have DIFFERENT
- *   namespace shapes. Consumers must extract the component through
- *   `pickChunkExport`, never read it off the namespace directly.
+ * - the fallback imports the raw chunk namespace, but on chunks that ALSO
+ *   bundle other statically-referenced modules (mermaid's
+ *   `looksLikeMermaidSource`, the PDF overlay's react-pdf Document/Page/pdfjs)
+ *   Rollup turns the chunk's own export into a facade and rewrites the
+ *   main-path import to pick it (`import(...).then(e => e.a)`) — the main path
+ *   then resolves to the facade `{ X }` while the fallback sees the raw
+ *   `{ M, a: { X }, l }`. A chunk whose statically-referenced exports are only
+ *   its own keeps the direct shape. Consumers must extract the component
+ *   through `pickChunkExport`, never read it off the namespace directly.
  */
 
 import * as React from 'react'
@@ -110,11 +114,17 @@ export function loadChunkWithFreshUrl<TModule>(
   }
 }
 
+/** Test isolation only: clears the per-url fallback memo between test cases. */
+export function __resetChunkRetryMemoForTests(): void {
+  freshUrlImports.clear()
+}
+
 /**
  * Resolves a named export from either namespace shape the two load paths
  * produce: the direct chunk namespace `{ X }`, or Rollup's facade shape
- * `{ a: { X } }` that the fallback's raw `import()` sees for chunks whose
- * main-path import was rewritten to `import(...).then(e => e.a)`.
+ * `{ a: { X } }` that the fallback's raw `import()` sees when the chunk also
+ * bundles statically-referenced modules and the main-path import was rewritten
+ * to `import(...).then(e => e.a)`.
  */
 export function pickChunkExport(ns: object, name: string): unknown {
   const direct = (ns as Record<string, unknown>)[name]

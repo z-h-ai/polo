@@ -15,22 +15,28 @@
  * The retry helpers are covered here too: `failedChunkUrl` parsing, the
  * per-original-url fallback memoization in `loadChunkWithFreshUrl`,
  * `pickChunkExport` over both namespace shapes (the direct chunk namespace and
- * Rollup's facade `{ a: { X } }`, which the fallback's raw import sees for
- * statically-referenced chunks), and the full failure → retry → content path
- * through a wrapper-shaped loader.
+ * Rollup's facade `{ a: { X } }`, which the fallback's raw import sees when the
+ * chunk also bundles statically-referenced modules), and the full
+ * failure → retry → content path through a wrapper-shaped loader.
  * Run per-file: `bun test --isolate ./packages/ui/src/components/lazy/__tests__/LazyBoundary.retry.test.ts`
  */
 
-import { describe, it, expect, afterEach } from 'bun:test'
+import { describe, it, expect, afterEach, beforeEach } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 
 if (typeof window === 'undefined') GlobalRegistrator.register()
 
 const React = await import('react')
 const { render, fireEvent, cleanup, waitFor } = await import('@testing-library/react')
-const { LazyBoundary, failedChunkUrl, loadChunkWithFreshUrl, pickChunkExport } = await import('../LazyBoundary')
+const { LazyBoundary, failedChunkUrl, loadChunkWithFreshUrl, pickChunkExport, __resetChunkRetryMemoForTests } = await import('../LazyBoundary')
 
 afterEach(cleanup)
+
+// The fallback memo is keyed by the original failed url only; clear it so the
+// cases below do not leak fallback state into each other.
+beforeEach(() => {
+  __resetChunkRetryMemoForTests()
+})
 
 /** Loader failing on the first `failures` calls, succeeding afterwards. */
 function makeLoader(failures: number) {
@@ -253,15 +259,14 @@ describe('pickChunkExport (direct vs Rollup facade namespace)', () => {
 
 describe('lazy wrapper composition (loadChunkWithFreshUrl + pickChunkExport)', () => {
   it('facade-shaped fallback namespace → content renders (the production chunk shape)', async () => {
-    // unique url: successful fallbacks stay memoized per original url, so a
-    // url reused from an earlier test would skip the importByUrl path entirely
-    const chunkUrl = 'file:///app.asar/assets/FacadeChunk-abc123.js'
+    const chunkUrl = 'file:///app.asar/assets/MarkdownMermaidBlock-abc123.js'
     let attempts = 0
     const importUrls: string[] = []
     const Content = (props: { label: string }) =>
       React.createElement('div', { 'data-testid': 'lazy-content' }, props.label)
-    // Rollup rewrites the main-path import of a statically-referenced chunk to
-    // pick its facade export; it fails with the same Chromium message, and the
+    // The chunk also bundles statically-referenced modules (mermaid's
+    // looksLikeMermaidSource), so Rollup rewrites the main-path import to pick
+    // its facade export; it fails with the same Chromium message, and the
     // fallback's raw import returns the facade namespace `{ M, a: { X }, l }`.
     const loader = loadChunkWithFreshUrl(() => {
       attempts += 1
@@ -284,6 +289,35 @@ describe('lazy wrapper composition (loadChunkWithFreshUrl + pickChunkExport)', (
     expect(attempts).toBe(1)
     expect(importUrls).toHaveLength(1)
     expect(loaderBox.calls).toBe(2)
+  })
+
+  it('a main-path load resolving straight to the facade shape also renders', async () => {
+    let loadCalls = 0
+    const importUrls: string[] = []
+    const Content = (props: { label: string }) =>
+      React.createElement('div', { 'data-testid': 'lazy-content' }, props.label)
+    // No failure at all: Rollup's rewritten main-path import resolves to the
+    // facade export `{ a: { X } }` directly; pickChunkExport handles it.
+    const loaderBox = {
+      createLazyComponent: () =>
+        React.lazy(() =>
+          loadChunkWithFreshUrl(() => {
+            loadCalls += 1
+            return Promise.resolve({ M: {}, a: { X: Content }, l: {} })
+          }, (url) => {
+            importUrls.push(url)
+            return Promise.reject(new Error('importByUrl must not be called'))
+          })().then((m) => ({ default: pickChunkExport(m, 'X') })),
+        ),
+      get calls() {
+        return loadCalls + importUrls.length
+      },
+    }
+    const { findByTestId, queryByTestId } = renderBoundary(loaderBox)
+    expect((await findByTestId('lazy-content')).textContent).toBe('loaded')
+    expect(queryByTestId('lazy-block-failed')).toBeNull()
+    expect(importUrls).toHaveLength(0)
+    expect(loaderBox.calls).toBe(1)
   })
 })
 
@@ -325,6 +359,37 @@ describe('loadChunkWithFreshUrl fallback memoization (per original url)', () => 
     // new fallback import (its ?retry= timestamp differs in practice, where a
     // user click separates the attempts; within one millisecond it may not)
     expect(importUrls).toHaveLength(2)
+  })
+
+  it('loaders sharing an in-flight fallback all reject when it fails; the next attempt re-initiates', async () => {
+    const chunkUrl = 'file:///app.asar/assets/MemoConcurrentChunk-abc123.js'
+    const failure = new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`)
+    const importUrls: string[] = []
+    let rejectFallback!: (reason: Error) => void
+    const loader = loadChunkWithFreshUrl(() => Promise.reject(failure), (url) => {
+      importUrls.push(url)
+      return new Promise((_resolve, reject) => {
+        rejectFallback = reject
+      })
+    })
+    // two concurrent attempts: the second shares the first's in-flight fallback.
+    // `.catch((e) => e)` attached up front keeps every derived promise handled.
+    const first = loader().catch((error) => error)
+    const second = loader().catch((error) => error)
+    // both loaders are async: drain one macrotask so both catch handlers have
+    // reached the memo lookup before asserting
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(importUrls).toHaveLength(1)
+    rejectFallback(new Error('shared fallback failed'))
+    expect((await first).message).toBe('shared fallback failed')
+    expect((await second).message).toBe('shared fallback failed')
+    // the shared rejection evicted the memo entry: the next attempt really
+    // initiates a new fallback import
+    const third = loader().catch((error) => error)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(importUrls).toHaveLength(2)
+    rejectFallback(new Error('re-initiated fallback failed'))
+    expect((await third).message).toBe('re-initiated fallback failed')
   })
 
   it('a successful fallback stays memoized for the document lifetime', async () => {
