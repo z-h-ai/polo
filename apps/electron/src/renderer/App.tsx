@@ -2716,10 +2716,6 @@ export default function App() {
 
       sendAttemptId = captureSendAttempt(sessionId)
 
-      if (await checkAdminAccountDisabledBeforeSend()) {
-        return
-      }
-
       // Capture pre-send processing state so we can flag mid-stream sends
       // for the queued badge (#616 follow-up — covers Pi steer path which
       // returns status 'accepted', not 'queued').
@@ -2854,6 +2850,23 @@ export default function App() {
         isProcessing: true,
         lastMessageAt: Date.now()
       }))
+
+      // POO-415 (rule 01): the account check runs AFTER the optimistic bubble
+      // is on screen — the first send no longer waits one admin round trip
+      // (87-243 ms) before the user's own message appears. A DISABLED verdict
+      // still blocks the send: undo the bubble and the processing flag here
+      // (the account-disabled banner itself comes from the check); an
+      // unexpected throw from the check falls through to the shared failure
+      // path below, which strips the same bubble.
+      if (await checkAdminAccountDisabledBeforeSend()) {
+        updateSessionById(sessionId, (s) => ({
+          isProcessing: false,
+          messages: optimisticUserMessageId
+            ? stripFailedOptimisticMessage(s.messages, optimisticUserMessageId)
+            : s.messages,
+        }))
+        return
+      }
 
       // Step 6: Send to Claude with processed attachments + stored attachments for persistence.
       // Desktop interactive turns explicitly declare their invocation source so
