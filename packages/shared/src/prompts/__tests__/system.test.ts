@@ -42,7 +42,7 @@ describe('POO-365 local file access scope guidance', () => {
   const FINDING_FILES_HEADING = '## Finding files'
   const ASK_MODE_NAME = PERMISSION_MODE_CONFIG['ask'].displayName
   const PERSONAL_FOLDERS_SENTENCE =
-    `Polo asks before the first access to the user's Desktop, Documents or Downloads folder only in **${ASK_MODE_NAME}** mode; in the other modes it reads them without asking. In every mode, Polo blocks searches of the whole home directory or of another app's storage.`
+    `Polo asks before the first access to the user's Desktop, Documents or Downloads folder only in **${ASK_MODE_NAME}** mode; in an attended session the other modes read them without asking. In every mode, Polo blocks searches of the whole home directory or of another app's storage.`
 
   /** POO-412: default and compact presets share the same section wording. */
   function assertFindingFilesGuidance(prompt: string) {

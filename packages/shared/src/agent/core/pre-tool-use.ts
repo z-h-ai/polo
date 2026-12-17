@@ -781,7 +781,14 @@ function evaluateLocalAccessScope(
   toolName: string,
   input: Record<string, unknown>,
   ctx: PreToolUseInput,
-  onDebug?: (message: string) => void
+  onDebug?: (message: string) => void,
+  /**
+   * POO-412 (rule 13): provided by the caller, which owns the effective
+   * mode and the asking capability bit. Runs BEFORE the `~` expansion so
+   * the pass-through path does no wasted work; when it returns true the
+   * confirm prompt is dropped and the call proceeds without a card.
+   */
+  shouldSkipFolderConfirm?: (folderKeys: string[]) => boolean
 ): PreToolUseCheckResult | null {
   try {
     // Rule 01: path-shaped words of the CURRENT human turn's message become
@@ -818,16 +825,20 @@ function evaluateLocalAccessScope(
     }
 
     // confirm — first touch of a personal folder not remembered this session.
-    // POO-412: whether this becomes a surfaced card is decided by the caller
-    // (step 1.5), which logs "confirming" only on the paths that return it.
+    // POO-412: whether this becomes a surfaced card is decided by the
+    // caller's predicate. It runs before the expansion below so the
+    // pass-through path performs no redundant work (the pipeline's own
+    // step-5a expansion covers a proceeding call).
     const folders = result.folders ?? [];
     if (folders.length === 0) return null;
     const folderKeys = [...folders];
+    if (shouldSkipFolderConfirm?.(folderKeys)) return null;
     const command = typeof input.command === 'string' ? input.command : undefined;
     // The pipeline's own `~` expansion (step 5a) has not run yet — expand for
     // the prompt path here so an approved call executes with expanded paths.
     const pathExpansion = expandToolPaths(toolName, input, onDebug);
     const modifiedInput = pathExpansion.modified ? pathExpansion.input : undefined;
+    onDebug?.(`Local access guard: confirming ${toolName} — folders: ${folderKeys.join(', ')}`);
     return {
       type: 'prompt',
       promptType: 'local_folder_access',
@@ -920,21 +931,33 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // the same call — the guard prompt IS the call's card.
   // ============================================================
   if (ctx.localAccess) {
-    const accessResult = evaluateLocalAccessScope(ctx.localAccess, toolName, input, ctx, onDebug);
-    // POO-412: only the personal-folder confirm prompt is ever skippable.
-    const isFolderConfirm = accessResult?.type === 'prompt' && accessResult.promptType === 'local_folder_access';
-    if (isFolderConfirm && effectivePermissionMode !== 'ask' && ctx.localAccess.allowAskingUser === true) {
-      onDebug?.(`Local access guard: personal folder access allowed without card (${effectivePermissionMode} mode, attended) — ${(accessResult.folderKeys ?? []).join(', ')}`);
-    } else if (accessResult) {
-      // The "confirming" log moved here from evaluateLocalAccessScope so it
-      // only fires when the card is actually returned (never on the
-      // pass-through path above); block results already logged "blocking"
-      // inside the classifier wrapper.
-      if (isFolderConfirm) {
-        onDebug?.(`Local access guard: confirming ${toolName} — folders: ${(accessResult.folderKeys ?? []).join(', ')}`);
+    const accessResult = evaluateLocalAccessScope(
+      ctx.localAccess,
+      toolName,
+      input,
+      ctx,
+      onDebug,
+      // POO-412 (rules 12/13): only the personal-folder confirm prompt is
+      // ever skippable. The predicate is whitelisted to the two non-ask
+      // modes (a future fourth mode must not silently fall into the
+      // pass-through branch) and requires the capability bit strictly true.
+      // It runs inside evaluateLocalAccessScope BEFORE its `~` expansion, so
+      // a passing call does the expansion exactly once (pipeline step 5a)
+      // and never logs "confirming".
+      (folderKeys) => {
+        const passThrough =
+          (effectivePermissionMode === 'allow-all' || effectivePermissionMode === 'safe') &&
+          ctx.localAccess!.allowAskingUser === true;
+        if (passThrough) {
+          onDebug?.(`Local access guard: personal folder access allowed without card (${effectivePermissionMode} mode, attended) — ${folderKeys.join(', ')}`);
+        }
+        return passThrough;
       }
-      return accessResult;
-    }
+    );
+    // Block results already logged "blocking" inside the classifier wrapper;
+    // a returned prompt logs "confirming" right before evaluateLocalAccessScope
+    // hands it back, so every surfaced card is logged exactly once.
+    if (accessResult) return accessResult;
   }
 
   // ============================================================

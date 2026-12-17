@@ -2284,9 +2284,10 @@ export class PiAgent extends BaseAgent {
    * POO-365: the single prompt path for every `prompt` pipeline result — used
    * by both the direct `case 'prompt'` and the post-source-activation re-run.
    *
-   * POO-412 (rule 12): a `local_folder_access` prompt only REACHES this path
-   * when the effective mode is ask AND the session is attended — in the other
-   * modes the pipeline lets an attended session through without a card.
+   * POO-412 (rules 12/13/14): a `local_folder_access` prompt reaches this
+   * path when the effective mode is ask (attended or not), or when the
+   * session is unattended in any mode (rule 14); only a non-ask mode with an
+   * attended session skips the card (rule 13).
    *
    * `local_folder_access` rules (POO-365 rules 07/08/11):
    * - capability bit false, or no handler → deny with the unattended guidance

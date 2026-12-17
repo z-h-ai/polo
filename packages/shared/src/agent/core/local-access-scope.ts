@@ -69,7 +69,11 @@ const APP_DATA_LIBRARY_SUFFIXES = [
   'Library/Application Support/AddressBook',
 ] as const;
 
-/** Guidance text returned to the model (exact wording from the card Spec). */
+/**
+ * Guidance text returned to the model (POO-412: wording kept in sync with
+ * the system prompt — no "Polo asks the user once" promise; tests assert
+ * `blanketScan` and `unattended` verbatim).
+ */
 export const LOCAL_ACCESS_GUIDANCE = {
   blanketScan:
     'Blocked by Polo: this command would search the whole home directory ' +

@@ -375,6 +375,6 @@ Independent of permission rules, Polo guards where the assistant looks for local
 
 **Explicit designation.** You designate a location by setting it as the session's working directory, attaching the folder to the conversation, or pasting its full path into your message. Project material lives in the project's own tools and skills; the assistant will say so if it is missing there instead of widening the search.
 
-**Unattended sessions.** Automations, messaging-channel sessions, and spawned subagents cannot answer confirmation cards. Access that would need approval is denied automatically with guidance: put the full path in the automation prompt, or set the workspace's default working directory.
+**Unattended sessions.** Automations, messaging-channel sessions, and spawned subagents cannot answer confirmation cards. Access to the personal folders is denied automatically for unattended sessions in every mode — including `Execute` and `Explore`, which would let an attended session through — with guidance: put the full path in the automation prompt, or set the workspace's default working directory.
 
 **Known limits.** The guard is best-effort and lexical. It cannot see paths assembled at runtime by scripts or dynamically constructed commands, so it protects against unintentional broad scans, not deliberate circumvention.
