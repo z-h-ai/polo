@@ -1620,6 +1620,14 @@ export default function App() {
       // carrying the session-expired copy so re-signing in is the visible
       // remedy, instead of a blank error line.
       enterAdminLogin(i18n.t('onboarding.adminLogin.sessionExpired'))
+    } else if (getAdminErrorCode(failure) === 'ACCOUNT_DISABLED') {
+      // POO-415: a definite ACCOUNT_DISABLED verdict (send-gate preflight or
+      // boot VALIDATE) ends the login session exactly like the other auth
+      // failures — the workbench must come down so strict
+      // useProductSpaceContext readers never run unprovided — and the login
+      // step opens carrying the disabled copy (the remedy is contacting the
+      // administrator, not silent re-entry).
+      enterAdminLogin(i18n.t('onboarding.adminLogin.accountDisabled'))
     } else {
       enterAdminLogin()
     }
@@ -2642,12 +2650,17 @@ export default function App() {
       return runtimeChatAccessIssue === 'account-disabled'
     }
 
+    // POO-415: a definite ACCOUNT_DISABLED verdict IS the end of the login
+    // session — route it through the shared auth-failure flow so the
+    // workbench (and the ProductSpaceProvider the landing page's strict
+    // useProductSpaceContext readers depend on) is torn down together with
+    // the account state. The old ad-hoc trio here left appState 'ready' with
+    // a null provider value and crashed the whole surface into the root
+    // error boundary the moment the verdict landed.
     try {
       const validation = await window.electronAPI.adminValidate()
       if (!validation.loggedIn && isAdminAccountDisabledResult(validation)) {
-        setRuntimeChatAccessIssue('account-disabled')
-        invalidateProductSpaceDeepLinkRefresh()
-        commitCurrentAdminUser(null)
+        handleAdminAuthFailure({ errorCode: 'ACCOUNT_DISABLED' })
         return true
       }
     } catch (error) {
@@ -2657,9 +2670,7 @@ export default function App() {
         status: Number(readErrorField(error, 'status')),
         message: getErrorText(error),
       })) {
-        setRuntimeChatAccessIssue('account-disabled')
-        invalidateProductSpaceDeepLinkRefresh()
-        commitCurrentAdminUser(null)
+        handleAdminAuthFailure({ errorCode: 'ACCOUNT_DISABLED' })
         return true
       }
     }
@@ -2667,8 +2678,7 @@ export default function App() {
     return false
   }, [
     currentAdminUser,
-    commitCurrentAdminUser,
-    invalidateProductSpaceDeepLinkRefresh,
+    handleAdminAuthFailure,
     runtimeChatAccessIssue,
   ])
 

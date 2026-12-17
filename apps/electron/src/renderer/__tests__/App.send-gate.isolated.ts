@@ -1,9 +1,12 @@
 /** POO-415 review (finding 3): the S3 send path — real App.handleSendMessage
  * driven through the real shell context. The card's rule 01 (account check
- * still gates the MODEL request) and its rollback contract are pinned here:
- * a DISABLED verdict (normal return or disabled-shaped RPC rejection) removes
- * the optimistic bubble and never calls sendMessage; any other rejection or
- * an offline-shaped answer sends normally and keeps the bubble.
+ * still gates the MODEL request) is pinned here: a DISABLED verdict (normal
+ * return or disabled-shaped RPC rejection) never calls sendMessage and ends
+ * the LOGIN SESSION through the shared auth-failure flow — the workbench and
+ * its ProductSpaceProvider come down with the verdict (no root-error-boundary
+ * crash from provider-less strict readers) and the login step opens carrying
+ * the account-disabled copy; any other rejection or an offline-shaped answer
+ * sends normally and keeps the bubble.
  *
  * The ChatPage subtree is replaced by a shim (the established App.isolated
  * mock style): the shim reads onSendMessage off the REAL AppShellContext and
@@ -520,24 +523,31 @@ async function mountToSessionShim() {
 }
 
 describe('POO-415 S3: the pre-send account gate around the optimistic send', () => {
-  it('a DISABLED verdict (normal return) removes the optimistic bubble, clears processing, and never calls sendMessage', async () => {
+  // POO-415 fix2: a DISABLED verdict IS the end of the login session. The
+  // shared auth-failure flow tears the workbench down (so the provider-less
+  // strict readers never crash into the root error boundary) and opens the
+  // login step carrying the accountDisabled copy. The account teardown also
+  // empties the session table — the optimistic bubble cannot reappear
+  // anywhere — and the model request is never issued.
+  async function expectDisabledLoginTakeover() {
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+    expect(screen.getByRole('alert').textContent).toContain(i18n.t('onboarding.adminLogin.accountDisabled'))
+    expect(screen.queryByText(i18n.t('errors.crash.title'))).toBeNull()
+    expect(getDefaultStore().get(sessionAtomFamily(FIXTURE_SESSION_ID))).toBeNull()
+    expect(sendCalls).toHaveLength(0)
+  }
+
+  it('a DISABLED verdict (normal return) ends the login session: login takeover with the disabled copy, no crash, never calls sendMessage', async () => {
     await mountToSessionShim()
     sendPathValidateOverride = async () => ({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' })
-    const baselineLastMessageAt = sessionState().lastMessageAt
 
     await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send')) })
     await waitFor(() => expect(adminValidateCalls).toBe(1))
 
-    expect(sendCalls).toHaveLength(0)
-    const state = sessionState()
-    expect(state.messages).toHaveLength(0)
-    expect(state.isProcessing).toBe(false)
-    // POO-415 review (finding 4): the rollback restores the pre-send list
-    // timestamp — a blocked send must not float the session to the top.
-    expect(state.lastMessageAt).toBe(baselineLastMessageAt)
+    await expectDisabledLoginTakeover()
   })
 
-  it('a DISABLED-shaped RPC rejection removes the optimistic bubble and never calls sendMessage', async () => {
+  it('a DISABLED-shaped RPC rejection ends the login session the same way and never calls sendMessage', async () => {
     await mountToSessionShim()
     sendPathValidateOverride = async () => {
       throw Object.assign(new Error('Account disabled by the administrator'), { errorCode: 'ACCOUNT_DISABLED' })
@@ -546,10 +556,7 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send')) })
     await waitFor(() => expect(adminValidateCalls).toBe(1))
 
-    expect(sendCalls).toHaveLength(0)
-    const state = sessionState()
-    expect(state.messages).toHaveLength(0)
-    expect(state.isProcessing).toBe(false)
+    await expectDisabledLoginTakeover()
   })
 
   it('a NON-disabled rejection sends normally: the bubble is kept and sendMessage fires', async () => {
@@ -567,7 +574,7 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     expect(state.messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
   })
 
-  it('an attachment send checks the account BEFORE any byte is stored — a disabled verdict stores nothing', async () => {
+  it('an attachment send checks the account BEFORE any byte is stored — a disabled verdict stores nothing and ends the login session', async () => {
     await mountToSessionShim()
     sendPathValidateOverride = async () => ({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' })
 
@@ -579,10 +586,7 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     // session folder, no warning bubble is appended, and the model request is
     // never fired.
     expect(gateEvents).toEqual(['validate'])
-    expect(sendCalls).toHaveLength(0)
-    const state = sessionState()
-    expect(state.messages).toHaveLength(0)
-    expect(state.isProcessing).toBe(false)
+    await expectDisabledLoginTakeover()
   })
 
   it('a healthy attachment send validates exactly once, stores, and delivers the stored attachment', async () => {
@@ -600,7 +604,7 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     expect(state.messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
   })
 
-  it('a blocked MID-STREAM append keeps the previous turn running and never rolls the list timestamp back', async () => {
+  it('a blocked MID-STREAM append under a disabled verdict also ends in the login takeover and never calls sendMessage', async () => {
     await mountToSessionShim()
     // The previous turn is still streaming when the append fires.
     const previousTurnMessage = { id: 'assistant-1', role: 'assistant' as const, content: 'still streaming', timestamp: 1 }
@@ -610,19 +614,15 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
       isProcessing: true,
     })
     sendPathValidateOverride = async () => ({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' })
-    const runningLastMessageAt = sessionState().lastMessageAt
 
     await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send')) })
     await waitFor(() => expect(adminValidateCalls).toBe(1))
 
-    expect(sendCalls).toHaveLength(0)
-    const state = sessionState()
-    // The append's optimistic bubble is stripped…
-    expect(state.messages).toEqual([previousTurnMessage])
-    // …but the still-running previous turn keeps its processing flag…
-    expect(state.isProcessing).toBe(true)
-    // …and the list timestamp is restored to the pre-append value, not
-    // clobbered with the blocked append's bump.
-    expect(state.lastMessageAt).toBe(runningLastMessageAt)
+    // POO-415 fix2: the disabled teardown empties the session table (disabled
+    // = session end), so the per-turn rollback contract (previous turn keeps
+    // running, list timestamp restored) is superseded by the account surface
+    // going away wholesale — no send, no crash, login takeover.
+    await expectDisabledLoginTakeover()
+    expect(getDefaultStore().get(sessionAtomFamily(FIXTURE_SESSION_ID))).toBeNull()
   })
 })
