@@ -131,7 +131,13 @@ function makeHarness() {
       handlers.set(channel, handler)
     },
   } as unknown as RpcServer
-  const logger = { debug() {}, info() {}, warn() {}, error() {} }
+  const loggerCalls: string[] = []
+  const logger = {
+    debug() {},
+    info(message?: unknown) { loggerCalls.push(String(message)) },
+    warn(message?: unknown) { loggerCalls.push(String(message)) },
+    error(message?: unknown) { loggerCalls.push(String(message)) },
+  }
   const deps = {
     sessionStorage: storage,
     sessionManager: {
@@ -171,6 +177,7 @@ function makeHarness() {
     storedPaths: () => readdirSync(attachmentsDir),
     mdPaths: () => readdirSync(attachmentsDir).filter(name => name.endsWith('.md')),
     readMd: (name: string) => readFileSync(join(attachmentsDir, name), 'utf8'),
+    logs: () => loggerCalls.join('\n'),
   }
 }
 
@@ -262,6 +269,32 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
       isProjectSession: false,
       attachmentType: 'office',
     })
+  })
+
+  it('ok over the character cap — the markdown is the truncated text and the truncation is logged (L9)', async () => {
+    const harness = makeHarness()
+    enableTestDiagLog()
+    const previousMaxChars = EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
+    EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars = 10
+    try {
+      fakeBehaviour = { kind: 'text', text: 'a'.repeat(25) }
+      const stored = await harness.storeBase64({
+        type: 'office',
+        path: '/user-selected/report.docx',
+        name: 'report.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: OFFICE_BYTES.length,
+        base64: OFFICE_BASE64,
+      })
+      expect(stored.markdownPath).toBeDefined()
+      // The stored markdown is the CAPPED body — silent data loss is at
+      // least discoverable in the log (L9).
+      expect(harness.readMd(harness.mdPaths()[0]!)).toBe('a'.repeat(10))
+      expect(harness.logs()).toContain('truncated at 10 characters')
+      expect(readDiagEvents()).toEqual([])
+    } finally {
+      EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars = previousMaxChars
+    }
   })
 
   it('failed — the failure reason rides the error chain (M3), paths stay out of the diag record', async () => {

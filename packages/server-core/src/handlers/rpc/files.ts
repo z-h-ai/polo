@@ -204,7 +204,15 @@ async function convertOfficeAttachmentText(
     // reach the thrown error (and through the outer wraps, the diagnostic
     // record), so a support engineer can tell WHY the conversion failed.
     const result = await convertDocumentTextInWorker(workerScript, safePath, logger, { includeFailureReason: true })
-    if (result.status === 'ok') return result.text
+    if (result.status === 'ok') {
+      // POO-413 review (L9): the runner caps the body at its character limit;
+      // the truncation is surfaced in the log so silent data loss is
+      // discoverable from a support package.
+      if (result.truncated) {
+        logger.warn(`Office conversion: the converted text was truncated at ${EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars} characters`)
+      }
+      return result.text
+    }
     if (result.status === 'unsupported') return ''
     if (result.status === 'timeout') {
       throw new Error(result.reason ?? `Conversion timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs} ms`)
