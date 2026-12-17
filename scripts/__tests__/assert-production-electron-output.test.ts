@@ -33,7 +33,7 @@ import {
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
   FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
   findPiAgentImageMarkerProblems,
-  FORBIDDEN_INDEX_HTML_STRINGS,
+  FORBIDDEN_RENDERER_HTML_STRINGS,
   PI_AGENT_IMAGE_PATCH_FILE,
   RENDERER_FONT_LICENSE_FILES,
   RENDERER_FONT_LICENSES_RELATIVE_DIR,
@@ -565,7 +565,7 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
   })
 
   it('each forbidden external/devtools string in a built page fails the gate, naming the string', () => {
-    for (const needle of FORBIDDEN_INDEX_HTML_STRINGS) {
+    for (const needle of FORBIDDEN_RENDERER_HTML_STRINGS) {
       const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
       try {
         writeRendererDist(root, CLEAN_INDEX_HTML.replace('</head>', `${needle}</head>`))
@@ -665,7 +665,6 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
 
       writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({
         'index.html': { file: 'assets/index-entry.js', imports: ['_ghost.js'] },
-        'assets/index-entry.js': undefined,
       }))
       expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/unknown key "_ghost\.js"/)
     } finally {

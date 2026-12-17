@@ -440,7 +440,7 @@ export function assertPiAgentImageRuntimeInStagedOutput(
  * Google Fonts origins removed by R1 and the React DevTools origin removed
  * from the artifact CSP by R2.
  */
-export const FORBIDDEN_INDEX_HTML_STRINGS: readonly string[] = [
+export const FORBIDDEN_RENDERER_HTML_STRINGS: readonly string[] = [
   'fonts.googleapis.com',
   'fonts.gstatic.com',
   'localhost:8097',
@@ -490,7 +490,7 @@ export function assertRendererHtmlFilesAreSelfContained(
       problems.push(`${htmlFile}: unreadable built page`)
       continue
     }
-    const found = FORBIDDEN_INDEX_HTML_STRINGS.filter((needle) => content.includes(needle))
+    const found = FORBIDDEN_RENDERER_HTML_STRINGS.filter((needle) => content.includes(needle))
     if (found.length > 0) {
       problems.push(
         `${htmlFile} carries forbidden external/devtools entries (${found.join(', ')}) — POO-414 R1/R2: fonts are self-hosted (renderer/fonts.css) and the DevTools wiring is dev-server-only (vite.devtools-csp-plugin.ts); no packaged page may reference these origins.`,
