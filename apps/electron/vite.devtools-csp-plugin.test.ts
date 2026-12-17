@@ -78,23 +78,46 @@ describe('vite.devtools-csp-plugin', () => {
   })
 
   it('the full dev transform adds BOTH the CSP entry and the script tag', () => {
-    const result = transformDevToolsHtml(CSP_WITHOUT_DEVTOOLS)
+    const result = transformDevToolsHtml(CSP_WITHOUT_DEVTOOLS, '/index.html')
     expect(result.html).toContain(DEVTOOLS_CSP_ENTRY)
     expect(result.tags).toEqual([
       { tag: 'script', attrs: { src: DEVTOOLS_SCRIPT_URL }, injectTo: 'body-prepend' },
     ])
   })
 
-  it('exposes a serve-only plugin whose transformIndexHtml handler rewrites the page', () => {
+  it('the transform covers exactly the two pages the old injection guard had (index + playground)', () => {
+    for (const pagePath of ['/index.html', '/playground.html']) {
+      const result = transformDevToolsHtml(CSP_WITHOUT_DEVTOOLS, pagePath)
+      expect(result.html).toContain(DEVTOOLS_CSP_ENTRY)
+      expect(result.tags).toHaveLength(1)
+    }
+  })
+
+  it('secondary dev-server pages are NOT transformed (no CSP entry, no script tag)', () => {
+    for (const pagePath of ['/browser-area.html', '/browser-toolbar.html', '/browser-empty-state.html', '/canvas-popout.html']) {
+      const result = transformDevToolsHtml(CSP_WITHOUT_DEVTOOLS, pagePath)
+      expect(result.html).toBe(CSP_WITHOUT_DEVTOOLS)
+      expect(result.html).not.toContain('8097')
+      expect(result.tags).toHaveLength(0)
+    }
+  })
+
+  it('exposes a serve-only plugin whose transformIndexHtml handler scopes by page path', () => {
     const plugin = devtoolsCspPlugin()
     expect(plugin.name).toBe('polo-devtools-csp')
     expect(plugin.apply).toBe('serve')
     // The transform is an object form carrying the shared handler (no explicit
     // `order` — Vite's type only allows 'pre' | 'post' | null, and the default
-    // position is what this text rewriting wants).
-    const transform = plugin.transformIndexHtml as { handler: typeof transformDevToolsHtml }
-    expect(transform.handler(CSP_WITHOUT_DEVTOOLS).html).toContain(DEVTOOLS_CSP_ENTRY)
-    expect(transform.handler(CSP_WITHOUT_DEVTOOLS).tags).toHaveLength(1)
+    // position is what this text rewriting wants). The handler reads the
+    // transform context's page path.
+    const transform = plugin.transformIndexHtml as {
+      handler: (html: string, ctx: { path: string }) => ReturnType<typeof transformDevToolsHtml>
+    }
+    expect(transform.handler(CSP_WITHOUT_DEVTOOLS, { path: '/index.html' }).html).toContain(DEVTOOLS_CSP_ENTRY)
+    expect(transform.handler(CSP_WITHOUT_DEVTOOLS, { path: '/index.html' }).tags).toHaveLength(1)
+    // A secondary page passes through untouched.
+    expect(transform.handler(CSP_WITHOUT_DEVTOOLS, { path: '/browser-area.html' }).tags).toHaveLength(0)
+    expect(transform.handler(CSP_WITHOUT_DEVTOOLS, { path: '/browser-area.html' }).html).not.toContain('8097')
   })
 
   it('the REAL renderer index.html has no devtools origin in any form and no injection guard', () => {

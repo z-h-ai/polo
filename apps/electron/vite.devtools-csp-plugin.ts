@@ -69,12 +69,27 @@ export function addDevToolsCspEntry(html: string): string {
 }
 
 /**
- * The full dev-server HTML transform: CSP entry plus the injected script tag.
+ * The dev-server pages the React DevTools wiring applies to (POO-414 review
+ * fix): exactly the two pages the pre-card injection guard covered — the main
+ * window and the playground. The secondary renderer pages (browser area /
+ * toolbar / empty state, canvas popout, protocol test) never carried the
+ * injection, so the dev server must not add it to them either.
  */
-export function transformDevToolsHtml(html: string): {
+export const DEVTOOLS_HTML_PAGE_PATHS: readonly string[] = ['/index.html', '/playground.html']
+
+/**
+ * The full dev-server HTML transform: CSP entry plus the injected script tag.
+ * `pagePath` (the transform context's URL path, e.g. `/playground.html`)
+ * scopes the wiring to the pages in {@link DEVTOOLS_HTML_PAGE_PATHS}; omitted
+ * (or matching a scoped page) means the transform applies.
+ */
+export function transformDevToolsHtml(html: string, pagePath?: string): {
   html: string
   tags: { tag: string; attrs: { src: string }; injectTo: 'body-prepend' }[]
 } {
+  if (pagePath !== undefined && !DEVTOOLS_HTML_PAGE_PATHS.includes(pagePath)) {
+    return { html, tags: [] }
+  }
   return {
     html: addDevToolsCspEntry(html),
     tags: [
@@ -95,7 +110,9 @@ export function devtoolsCspPlugin(): Plugin {
     // rewriting of the served HTML, nothing needs to run before/after other
     // plugins' transforms.
     transformIndexHtml: {
-      handler: transformDevToolsHtml,
+      handler(html, ctx) {
+        return transformDevToolsHtml(html, ctx.path)
+      },
     },
   }
 }
