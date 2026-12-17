@@ -29,6 +29,7 @@ import {
 } from '../../runtime/switch-lock-internal'
 import {
   getAccountTransitionEpoch,
+  getSyncTrustedProductSpaceAccountId,
   setSyncTrustedProductSpaceAccountId,
 } from './trusted-product-space-account'
 import { mkdtempSync } from 'node:fs'
@@ -660,6 +661,7 @@ const {
   refreshAppRuntimeAdminSession,
   registerAdminHandlers,
   resolveProductSpaceAppConnection,
+  __resetProductSpaceSelectionCacheForTests,
   __bumpProductSpaceCatalogSyncFenceForTests,
   __latestProductSpaceCatalogSyncInvocationForTests,
   __productSpaceCatalogSyncScopeCountForTests,
@@ -733,6 +735,7 @@ function createHarness(observe?: (runtime: HarnessRuntime) => void) {
     logout: requiredHandler(handlers, RPC_CHANNELS.admin.LOGOUT),
     authLogout: requiredHandler(handlers, RPC_CHANNELS.auth.LOGOUT),
     syncConnections: requiredHandler(handlers, RPC_CHANNELS.admin.SYNC_CONNECTIONS),
+    prefetchComputeSelection: requiredHandler(handlers, RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
     syncAppCatalog: requiredHandler(handlers, RPC_CHANNELS.admin.SYNC_APP_CATALOG),
     productSpaceCatalog: requiredHandler(handlers, RPC_CHANNELS.productSpace.CATALOG),
     productSpaceListSkills: requiredHandler(handlers, RPC_CHANNELS.productSpace.LIST_SKILLS),
@@ -2063,6 +2066,7 @@ describe('registerAdminHandlers', () => {
       'login',
       'logout',
       'paymentHandoff',
+      'prefetchComputeSelection',
       'previewOrganizationJoin',
       'productSpaceCatalog',
       'productSpaceListSkills',
@@ -5758,6 +5762,91 @@ describe('registerAdminHandlers', () => {
   })
 })
 
+// Placed BEFORE the dedicated-compute-resolution describe on purpose: that
+// suite currently contains two PRE-EXISTING per-test timeouts that abort the
+// bun run at their point (they fail on the untouched baseline too), and any
+// describe registered after them would never execute.
+describe('POO-415 compute-selection prefetch', () => {
+  function connectionCalls() {
+    return adminClientCalls.filter(call => call.method === 'getLlmConnections')
+  }
+
+  // Same shape as the dedicated-compute-resolution harness below, plus the
+  // prefetch RPC surface. The login-path connection sync happens BEFORE the
+  // behavior override, so the call log is reset to keep the counts here
+  // scoped to the prefetch/resolve calls under test.
+  async function setup() {
+    const harness = createHarness()
+    await harness.login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+    setRuntimeActiveProductSpaceAccount('user-1')
+    setRuntimeActiveProductSpace('space-a')
+    setSyncTrustedProductSpaceAccountId('user-1')
+    adminClientBehavior.getLlmConnections = async () => ({
+      productSpaceId: 'space-a', configVersion: 'space-a-v1', defaultConnection: 'polo-space-space-a',
+      connections: [adminConnection({ slug: 'polo-space-space-a', apiKey: encryptedApiKey('dedicated-a'), defaultModel: 'space-model' })],
+    })
+    __resetProductSpaceSelectionCacheForTests()
+    adminClientCalls.length = 0
+    return harness
+  }
+
+  it('a cold prefetch warms the cache so the first real resolve issues no second sync', async () => {
+    const harness = await setup()
+    expect(connectionCalls()).toHaveLength(0)
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: true })
+    expect(connectionCalls()).toHaveLength(1)
+    // The warmed cache serves the real resolve — one network sync total, and
+    // the same selection the cold path would have produced.
+    expect(await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' }))
+      .toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(connectionCalls()).toHaveLength(1)
+  })
+
+  it('does nothing without a trusted session scope', async () => {
+    const harness = await setup()
+    // Break the synchronous trusted mirror: the capture must fail closed and
+    // the prefetch must not reach the network at all.
+    setSyncTrustedProductSpaceAccountId('user-2')
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: false, reason: 'no-scope' })
+    expect(connectionCalls()).toHaveLength(0)
+  })
+
+  it('a session-ending auth failure during prefetch stays zero-consequence and caches nothing', async () => {
+    const harness = await setup()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('session revoked', 'UNAUTHORIZED', { status: 401 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: false, reason: 'failed' })
+    // POO-415: the prefetch must NOT end the session — no ending callback,
+    // credentials intact, trusted mirror intact.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).not.toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+    // Nothing was cached: a second prefetch walks the network again (and
+    // fails the same zero-consequence way).
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: false, reason: 'failed' })
+    expect(connectionCalls()).toHaveLength(2)
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+  })
+
+  it('the same auth failure without prefetch still ends the session (regression control)', async () => {
+    await setup()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('session revoked', 'UNAUTHORIZED', { status: 401 })
+    }
+    await expect(resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })).rejects.toThrow('session revoked')
+    expect(adminSessionEnding).toHaveBeenCalled()
+    expect(managerState.tokens).toBeNull()
+  })
+
+  it('does not touch the network when the cache is already hot', async () => {
+    const harness = await setup()
+    await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    expect(connectionCalls()).toHaveLength(1)
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: true })
+    expect(connectionCalls()).toHaveLength(1)
+  })
+})
 
 describe('ProductSpace App dedicated compute resolution', () => {
   async function setup() {

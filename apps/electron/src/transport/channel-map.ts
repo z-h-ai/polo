@@ -205,6 +205,8 @@ export const CHANNEL_MAP = {
   adminVerifyPhoneAuthCode: invoke(RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE),
   adminSetPassword: invoke(RPC_CHANNELS.admin.SET_PASSWORD),
   adminValidate: invoke(RPC_CHANNELS.admin.VALIDATE),
+  // POO-415: compute-selection cache warm-up (project landing page mount).
+  adminPrefetchComputeSelection: invoke(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
   adminLogout: invoke(RPC_CHANNELS.admin.LOGOUT),
   adminGetStatus: invoke(RPC_CHANNELS.admin.GET_STATUS),
   adminSyncConnections: invoke(RPC_CHANNELS.admin.SYNC_CONNECTIONS),

@@ -251,6 +251,15 @@ export function ProjectConversationEmptyState({
     return () => window.removeEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
   }, [tabShell])
 
+  // POO-415: landing-mount warm-up of the scoped compute-selection cache, so
+  // the first send's sessions:create no longer waits on a cold admin
+  // round-trip (a cache hit makes this call do no network work at all).
+  // Fire-and-forget: no state, no re-render, and the submit path NEVER waits
+  // on it. Optional call — e2e harness preloads don't enumerate this method.
+  useEffect(() => {
+    void window.electronAPI.adminPrefetchComputeSelection?.().catch(() => {})
+  }, [accountId, productSpaceId])
+
   // The panel host (push/drawer + suspension) and the P9 entry roster — the
   // empty state has no session, so no tool pane can occupy the right column.
   const laneRef = useRef<HTMLDivElement | null>(null)

@@ -13,6 +13,7 @@ type AdminPreloadApi = Pick<
   | 'adminVerifyPhoneAuthCode'
   | 'adminSetPassword'
   | 'adminValidate'
+  | 'adminPrefetchComputeSelection'
   | 'adminLogout'
   | 'adminGetStatus'
   | 'adminSyncConnections'
@@ -88,6 +89,10 @@ export function buildAdminPreloadApi(
       client.invoke(RPC_CHANNELS.admin.SET_PASSWORD, password),
     adminValidate: () =>
       client.invoke(RPC_CHANNELS.admin.VALIDATE),
+    // POO-415: compute-selection cache warm-up — the main side swallows every
+    // failure, so the renderer fire-and-forgets it.
+    adminPrefetchComputeSelection: () =>
+      client.invoke(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
     adminLogout: () =>
       client.invoke(RPC_CHANNELS.admin.LOGOUT),
     adminGetStatus: () =>

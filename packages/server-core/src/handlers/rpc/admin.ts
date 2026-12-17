@@ -104,6 +104,7 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import {
   beginAccountTransition,
   captureCompleteTrustedSessionScopeToken,
+  captureTrustedSessionScope,
   isTrustedSessionScopeTokenCurrent,
   settleAccountTransition,
   setSyncTrustedProductSpaceAccountId,
@@ -294,6 +295,9 @@ export const HANDLED_CHANNELS = [
   // Registered inline below but previously missing from this manifest —
   // the registration coverage test (registration.test.ts) counts them.
   RPC_CHANNELS.admin.PAYMENT_HANDOFF,
+  // POO-415: renderer-triggered compute-selection warm-up (registered inline
+  // below); zero-consequence by contract, so no error/diag surface.
+  RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION,
   // POO-177 QUOTA-01: manual billing refresh — a scoped preflight read.
   RPC_CHANNELS.admin.REFRESH_BILLING,
   // POO-326: admin-entries gates + console handoff ticket — both resolve on
@@ -406,7 +410,14 @@ class AdminSessionChangedError extends Error {
 
 type ProductSpaceConnectionScope = { accountId: string; productSpaceId: string }
 type ProductSpaceConnectionSelection = { connectionSlug: string; model?: string }
-let productSpaceAppConnectionResolver: ((scope: ProductSpaceConnectionScope) => Promise<ProductSpaceConnectionSelection>) | null = null
+/**
+ * POO-415: the optional second argument carries the prefetch intent. A
+ * prefetch resolve must stay zero-consequence on a session-ending auth
+ * failure (see `syncAdminConnections`); real callers omit it and keep the
+ * existing semantics untouched.
+ */
+type ProductSpaceAppConnectionResolverOptions = { prefetch?: boolean }
+let productSpaceAppConnectionResolver: ((scope: ProductSpaceConnectionScope, options?: ProductSpaceAppConnectionResolverOptions) => Promise<ProductSpaceConnectionSelection>) | null = null
 
 /**
  * POO-415: cached managed-compute selection per scope key (admin origin +
@@ -470,6 +481,34 @@ export async function resolveProductSpaceConnection(scope: ProductSpaceConnectio
 
 /** Compatibility name for the existing App runtime consumer. */
 export const resolveProductSpaceAppConnection = resolveProductSpaceConnection
+
+/**
+ * POO-415: result of the renderer-triggered compute-selection prefetch. The
+ * Electron wire shape mirrors `AdminPrefetchComputeSelectionResult` in
+ * apps/electron/src/shared/types.ts — keep the two in step.
+ */
+type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'failed' }
+
+/**
+ * POO-415: event-driven warm-up of the scoped compute-selection cache, fired
+ * when the project landing page mounts. Runs the SAME resolver the first
+ * `sessions:create` would run (its preconditions, single-flight and
+ * invalidation rules all apply unchanged) so the user's first send stops
+ * waiting on the admin round-trip when the cache is cold. Zero-consequence
+ * by construction: no trusted scope → no request at all; every failure is
+ * swallowed and the next REAL operation re-resolves exactly as before.
+ */
+async function prefetchProductSpaceSelection(): Promise<AdminPrefetchComputeSelectionResult> {
+  const scope = captureTrustedSessionScope()
+  if (!scope) return { prefetched: false, reason: 'no-scope' }
+  if (!productSpaceAppConnectionResolver) return { prefetched: false, reason: 'unavailable' }
+  try {
+    await productSpaceAppConnectionResolver(scope, { prefetch: true })
+    return { prefetched: true }
+  } catch {
+    return { prefetched: false, reason: 'failed' }
+  }
+}
 
 export type AppRuntimeAdminSessionRefreshScope = {
   accountId: string
@@ -1000,7 +1039,7 @@ export function registerAdminHandlers(
   // SERVE a foreign entry; the clear keeps an old entry from sitting out its
   // remaining TTL and being served after switching back.
   let lastResolvedProductSpaceScope: ProductSpaceConnectionScope | null = null
-  productSpaceAppConnectionResolver = async scope => {
+  productSpaceAppConnectionResolver = async (scope, options) => {
     // Preconditions run on EVERY resolve — a cached selection never bypasses
     // the fence/switch/offline/restriction gates.
     if (!isRuntimeFenceBoundToAccount(scope.accountId)
@@ -1042,6 +1081,7 @@ export function registerAdminHandlers(
       const synced = await syncAdminConnections({
         adminUrl, manager: getCredentialManager(), sessions, deps,
         requiredScope: scope,
+        prefetch: options?.prefetch,
       })
       if (!synced.defaultConnection) throw new Error('Space compute is not ready')
       const selection = { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
@@ -2188,6 +2228,12 @@ export function registerAdminHandlers(
       displayName: tokens?.displayName ?? tokens?.username ?? null,
     }
   })
+
+  // POO-415: the project landing page fires this on mount to warm the
+  // compute-selection cache. The handler never throws and never logs — a
+  // prefetch failure is zero-consequence by contract (see
+  // prefetchProductSpaceSelection).
+  server.handle(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION, () => prefetchProductSpaceSelection())
 
   server.handle(RPC_CHANNELS.admin.SYNC_CONNECTIONS, async () => {
     try {
@@ -4800,6 +4846,8 @@ async function syncAdminConnections(args: {
   session?: AdminSessionSnapshot
   deps?: Pick<HandlerDeps, 'onAdminSessionEnding' | 'platform'>
   requiredScope?: ProductSpaceConnectionScope
+  /** POO-415: prefetch syncs must never end the session on an auth failure. */
+  prefetch?: boolean
 }): Promise<{
   defaultModel?: string
   configVersion: string
@@ -4958,6 +5006,11 @@ async function syncAdminConnections(args: {
   } catch (error) {
     if (error instanceof AdminSessionChangedError) throw error
     if (isSessionEndingAuthFailure(error)) {
+      // POO-415: a PREFETCH runs in the background before the user has acted
+      // on anything, so its failure must be zero-consequence — a genuine auth
+      // failure is left for the next REAL operation to diagnose on this very
+      // path (which still ends the session exactly as before).
+      if (args.prefetch) throw error
       const ended = await endAdminSession(
         args.manager,
         args.deps,

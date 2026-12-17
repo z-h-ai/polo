@@ -210,14 +210,20 @@ function setEntryState(state: ProjectEntryState) {
 interface EmptyStateHarness {
   createCalls: number
   sendCalls: number
+  prefetchCalls: number
 }
+
+/** POO-415: the compute-selection warm-up stub's behavior, swapped per test
+ * (default: the resolved no-scope answer — most cases don't care). */
+let adminPrefetchImpl: () => Promise<{ prefetched: boolean; reason?: string }> = async () =>
+  ({ prefetched: false, reason: 'no-scope' })
 
 /** Installs the pm transport stubs and hands back the per-test counters the
  * test's own context closure increments. POO-205 contract: the roster reads
  * the PROJECT members (pm:listProjectMembers); the 添加成员 page reads the
  * ORGANIZATION roster (pm:listOrganizationColleagues) — no invitations. */
 function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = {}): EmptyStateHarness {
-  const calls: EmptyStateHarness = { createCalls: 0, sendCalls: 0 }
+  const calls: EmptyStateHarness = { createCalls: 0, sendCalls: 0, prefetchCalls: 0 }
   const viewerRole = options.viewerRole ?? SCOPE.viewerRole
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
@@ -240,6 +246,12 @@ function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = 
         ],
       }),
       pcSearchAssets: async () => [],
+      // POO-415: the landing warm-up RPC — counted so the mount contract is
+      // observable; the surface itself must never await the result.
+      adminPrefetchComputeSelection: async () => {
+        calls.prefetchCalls += 1
+        return adminPrefetchImpl()
+      },
       // P2-3: the landing page reads the SHARED prompt directory atom (same
       // cache as the conversation composer) — one prompt rides the stub.
       ppromptList: async () => ({
@@ -384,6 +396,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh-Hans')
   navigatedTo.length = 0
   composerFocusCalls = 0
+  adminPrefetchImpl = async () => ({ prefetched: false, reason: 'no-scope' })
   setActiveProject(ACTIVE_PROJECT)
   setEntryState(PROJECT_ENTRY_IDLE)
   jotaiStore.set(projectEntrySendNoticesAtom, [])
@@ -1649,6 +1662,105 @@ describe('ProjectConversationEmptyState 个人项目落地页 (POO-269 UI-2b)', 
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
     expect(memberReads.roster).toBe(1)
     expect(memberReads.colleagues).toBe(0)
+  })
+})
+
+/**
+ * POO-415: the landing page warms the scoped compute-selection cache on
+ * mount, so the first send's sessions:create no longer waits on a cold admin
+ * round-trip. The surface fire-and-forgets the call: no state, no re-render,
+ * and the submit path never waits on it.
+ */
+describe('ProjectConversationEmptyState compute-selection prefetch (POO-415)', () => {
+  it('mount fires exactly one prefetch for this component scope', async () => {
+    const calls = makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    const view = renderEmptyState(contextValue)
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+
+    // Re-render with the same scope identity: no second warm-up.
+    view.rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE },
+    ))))
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+
+    // A REMOUNT is a new landing visit: one more warm-up.
+    view.unmount()
+    renderEmptyState(contextValue)
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(2)
+  })
+
+  it('a rejected prefetch never breaks rendering or the first send', async () => {
+    const calls = makeHarness()
+    adminPrefetchImpl = async () => {
+      throw new Error('fixture prefetch failure')
+    }
+    const contextValue = {
+      onCreateSession: async () => {
+        calls.createCalls += 1
+        return { id: 'session-pf', productSpaceId: SCOPE.productSpaceId, accountId: SCOPE.accountId, projectId: ACTIVE_PROJECT.projectId }
+      },
+      onSendMessage: () => {
+        calls.sendCalls += 1
+      },
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+    expect(calls.prefetchCalls).toBe(1)
+    // The surface is fully rendered despite the rejected warm-up.
+    expect(screen.getByTestId('project-entry-empty')).toBeTruthy()
+    expect(screen.getByTestId('empty-state-send')).toBeTruthy()
+
+    // The trusted first send goes out untouched by the prefetch failure.
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(calls.createCalls).toBe(1))
+    expect(calls.sendCalls).toBe(1)
+    expect(navigatedTo).toEqual(['session:session-pf'])
+  })
+
+  it('the submit path never waits for the prefetch to settle', async () => {
+    const calls = makeHarness()
+    let releasePrefetch: (value: { prefetched: boolean }) => void = () => {}
+    const pendingPrefetch = new Promise<{ prefetched: boolean }>(resolve => {
+      releasePrefetch = resolve
+    })
+    adminPrefetchImpl = () => pendingPrefetch
+    const contextValue = {
+      onCreateSession: async () => {
+        calls.createCalls += 1
+        return { id: 'session-gate', productSpaceId: SCOPE.productSpaceId, accountId: SCOPE.accountId, projectId: ACTIVE_PROJECT.projectId }
+      },
+      onSendMessage: () => {
+        calls.sendCalls += 1
+      },
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+
+    // The prefetch is STILL pending, yet the create→send handoff completes.
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(calls.createCalls).toBe(1))
+    expect(calls.sendCalls).toBe(1)
+
+    // Settle the dangling warm-up so the harness ends without a hung handle.
+    await act(async () => {
+      releasePrefetch({ prefetched: true })
+      await pendingPrefetch
+    })
   })
 })
 
