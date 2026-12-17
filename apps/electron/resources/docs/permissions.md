@@ -365,11 +365,11 @@ This provides a smooth transition from exploration to implementation with user o
 
 ## Local file access scope
 
-Independent of permission rules and mode, Polo guards where the assistant looks for local files:
+Independent of permission rules, Polo guards where the assistant looks for local files; the permission mode decides whether a confirmation card appears:
 
 **Search order.** The assistant looks in order and stops at the first hit: (1) the session folder, the attached files and the working directory; (2) in a project conversation, the project tools and the project or workspace `skills/` folder; (3) only for a personal document, one of `~/Desktop`, `~/Documents` or `~/Downloads`.
 
-**Ask before personal folders.** Before the first access to each of these three folders in a session, Polo shows an in-app confirmation card. "Allow" approves that one call; "Always allow" remembers that folder for the rest of the session; "Deny" tells the assistant to move on. The memory is per session and expires with it.
+**Personal folders.** In `Ask to Edit` mode, the user confirms the first access to each of these three folders in a session: "Allow" approves that one call; "Always allow" remembers that folder for the rest of the session; "Deny" tells the assistant to move on. The memory is per session and expires with it. In the other modes (`Execute` and `Explore`), an attended session reads these folders directly, without a card. The assistant is instructed to treat these folders as read-only: it must not delete, move or overwrite anything there unless the user explicitly asked for that exact change.
 
 **Blanket scans are blocked.** Searching the whole home directory, `/`, `~/Library`, or another app's storage (`~/Library/Containers`, Group Containers, cloud-drive providers, mail, messages, browser data) is blocked silently in every mode — there is no one-click override. These locations are only readable when you explicitly designate them.
 

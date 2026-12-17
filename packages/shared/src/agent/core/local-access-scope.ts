@@ -8,7 +8,12 @@
  *                        own project dir under ~/Polo/项目文件, user-selected
  *                        working directory, attachments, user-designated paths
  * - `personal-folders` — Desktop / Documents / Downloads and non-startup
- *                        /Volumes mounts → confirm card on first access
+ *                        /Volumes mounts → confirm card on first access,
+ *                        but ONLY in ask mode with a user present (POO-412);
+ *                        in the other modes an attended session passes
+ *                        through without a card, and unattended sessions
+ *                        are denied by the agent (the classifier itself
+ *                        stays mode-agnostic)
  * - `app-data`         — other apps' containers & cloud drives (macOS only)
  *                        → silent block
  * - `other-project-files` — ~/Polo/项目文件 outside the session's own project
@@ -70,8 +75,8 @@ export const LOCAL_ACCESS_GUIDANCE = {
     'Blocked by Polo: this command would search the whole home directory ' +
     '(or a whole-disk or app-data location). Do not retry with another broad path. ' +
     "Look inside the session folder, the attached files, the working directory and the project's own files first. " +
-    'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads ' +
-    '(Polo asks the user once). Otherwise ask the user where the file is.',
+    'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads. ' +
+    'Otherwise ask the user where the file is.',
   appData: (path: string, operand?: string) =>
     `Blocked by Polo: "${path}" belongs to another app or a cloud drive container. ` +
     'Polo only reads it when the user explicitly provides it. Do not work around this. ' +
