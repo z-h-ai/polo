@@ -91,10 +91,12 @@ export {
   ImageCardStack,
   type MarkdownProps,
   type RenderMode,
-  // POO-414 R5: NOTHING from the Tiptap editor module is re-exported here
-  // (the subpath '@polo-ai/ui/tiptap' owns the editor and its types) — even a
-  // type-only re-export survives bundling as a side-effect import and drags
-  // @tiptap/* into every consumer's graph (verified in the built chunk maps).
+  // POO-414 R5: NOTHING from the Tiptap editor module is re-exported here —
+  // the subpath '@polo-ai/ui/tiptap' owns the editor AND its types, so the
+  // barrel keeps no reference to the module at all. (An explicit
+  // `export type … from` WOULD be erased at compile time and cost no bundle
+  // bytes — excluding it keeps tiptap types out of the barrel's API surface,
+  // not out of the bundle.)
   type MarkdownDatatableBlockProps,
   type MarkdownSpreadsheetBlockProps,
   type MarkdownImageBlockProps,

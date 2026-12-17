@@ -3,9 +3,9 @@
  *
  * `@tiptap/*` is only rendered by the playground planner; shipping it through
  * the main package barrel pinned the whole Tiptap graph onto every consumer
- * of `@polo-ai/ui`. The value exports live on this subpath instead — import
- * the editor from `@polo-ai/ui/tiptap`. The props/engine types remain
- * re-exported (type-only) from the main barrel for signature compatibility.
+ * of `@polo-ai/ui`. The editor AND its props/engine types live on this
+ * subpath only — import them from `@polo-ai/ui/tiptap`; the main barrel
+ * re-exports nothing from this module.
  */
 
 export { TiptapMarkdownEditor, type TiptapMarkdownEditorProps, type MarkdownEngine } from './components/markdown/TiptapMarkdownEditor'

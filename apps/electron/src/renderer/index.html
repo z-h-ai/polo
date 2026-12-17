@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: file: thumbnail:; connect-src 'self' https: http://localhost:* ws://localhost:* wss://localhost:* http://127.0.0.1:* ws://127.0.0.1:* wss://127.0.0.1:* wss:; font-src 'self' data:; worker-src 'self' blob:; object-src 'self' file:;">
   <title>Polo AI</title>
-  <!-- Fonts (Inter v21 / JetBrains Mono v24) are self-hosted: the 40 @font-face
-       rules Google used to serve live in ./fonts.css, imported before the app
-       styles in main.tsx. Files and OFL license texts: assets/fonts/. -->
   <!-- React DevTools wiring is NOT in this file at all: the built artifact
        must not reference the devtools origin in any form (POO-414 R2/R6).
        The serve-only vite.devtools-csp-plugin.ts adds the CSP entry AND the

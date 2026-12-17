@@ -18,7 +18,8 @@ export {
   type MarkdownPreviewSpec,
 } from './markdown-preview-helpers'
 export { ImageCardStack, type ImageCardStackProps, type ImageCardStackItem } from './ImageCardStack'
-// POO-414 R5: NOTHING from './TiptapMarkdownEditor' is re-exported here —
-// even a type-only re-export survives bundling as a side-effect import and
-// drags @tiptap/* into every consumer's graph (verified in the built chunk
-// maps). The editor and its types live on '@polo-ai/ui/tiptap' only.
+// POO-414 R5: NOTHING from './TiptapMarkdownEditor' is re-exported here — the
+// editor AND its types live on '@polo-ai/ui/tiptap' only, so this barrel keeps
+// no reference to the module. (An explicit `export type … from` WOULD be
+// erased at compile time and cost no bundle bytes — excluding it keeps tiptap
+// types out of this barrel's API surface, not out of the bundle.)
