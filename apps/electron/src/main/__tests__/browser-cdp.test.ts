@@ -866,5 +866,108 @@ describe('BrowserCDP', () => {
       shadow.appendChild(inner)
       expect(match.call(save, inner)).toBe(false)
     })
+
+    /** Shared mock for the two-stage landing hit: DOM.getNodeForLocation
+     *  answers from a queue of backendNodeIds, DOM.resolveNode maps
+     *  backendNodeId→objectId, and Runtime.callFunctionOn runs the REAL
+     *  shipped comparison against happy-dom elements via objectId→element. */
+    function createTwoStageHitMock(byObjectId: Record<string, any>, nodeToObject: Record<number, string>, backends: number[]) {
+      const hitLookups: any[] = []
+      const declarations: string[] = []
+      const win = new Window()
+      const queue = [...backends]
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: 0 } }
+        if (method === 'DOM.getNodeForLocation') { hitLookups.push(params); return { backendNodeId: queue.shift() } }
+        if (method === 'DOM.resolveNode') return { object: { objectId: nodeToObject[params?.backendNodeId] } }
+        if (method === 'Runtime.callFunctionOn') {
+          declarations.push(params.functionDeclaration)
+          const match = evalProbe(params.functionDeclaration, win) as (this: any, hit: any) => boolean
+          return { result: { value: match.call(byObjectId[params.objectId], byObjectId[params.arguments[0].objectId]) } }
+        }
+        return {}
+      })
+      return { wc, hitLookups: () => hitLookups, declarations: () => declarations }
+    }
+
+    it('a hit resolved back to the UA-shadow host matches after ONE shadow-free lookup', async () => {
+      // Target = the form control. Backend node 42 is a node inside the
+      // control's UA shadow that resolves back to the host — the SAME
+      // element — so the first (shadow-free) stage matches and no second
+      // lookup happens.
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="submit"><button id="other">x</button>'
+      const save: any = win.document.querySelector('#save')
+      const other = win.document.querySelector('#other')
+      const { wc, hitLookups, declarations } = createTwoStageHitMock(
+        { 'obj-target': save, 'obj-hit': save, 'obj-other': other },
+        { 7: 'obj-target', 42: 'obj-hit' },
+        [42],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 10, 20)).resolves.toBe(true)
+      expect(hitLookups()).toHaveLength(1)
+      expect(hitLookups()[0].includeUserAgentShadowDOM).toBe(false)
+      expect(declarations()).toHaveLength(1)
+    })
+
+    it('a target inside a UA shadow tree matches on the second, shadow-inclusive lookup', async () => {
+      // Stage 1 (flag false): the hit resolves to the <video> HOST — not the
+      // target play button inside the UA shadow → refused. Stage 2 (flag
+      // true): the hit resolves to the target itself → allowed. Both stages
+      // must run the IDENTICAL comparison function.
+      const win = new Window()
+      win.document.body.innerHTML = '<video id="player" controls></video><button id="other">x</button>'
+      const player: any = win.document.querySelector('#player')
+      const other = win.document.querySelector('#other')
+      const shadow = player.attachShadow({ mode: 'open' })
+      const playButton = win.document.createElement('button')
+      shadow.appendChild(playButton)
+      const { wc, hitLookups, declarations } = createTwoStageHitMock(
+        { 'obj-target': playButton, 'obj-host': player, 'obj-play': playButton, 'obj-other': other },
+        { 7: 'obj-target', 99: 'obj-host', 42: 'obj-play' },
+        [99, 42],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 1, 2)).resolves.toBe(true)
+      expect(hitLookups()).toHaveLength(2)
+      expect(hitLookups().map((p: any) => p.includeUserAgentShadowDOM)).toEqual([false, true])
+      expect(declarations()).toHaveLength(2)
+      expect(declarations()[0]).toBe(declarations()[1])
+      expect(declarations()[0]).toContain('this===hit||this.contains(hit)')
+    })
+
+    it('an unrelated element in both stages stays refused', async () => {
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="submit"><button id="other">x</button>'
+      const save: any = win.document.querySelector('#save')
+      const other = win.document.querySelector('#other')
+      const { wc, hitLookups } = createTwoStageHitMock(
+        { 'obj-target': save, 'obj-other': other },
+        { 7: 'obj-target', 99: 'obj-other', 98: 'obj-other' },
+        [99, 98],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 1, 2)).resolves.toBe(false)
+      expect(hitLookups()).toHaveLength(2)
+      expect(hitLookups().map((p: any) => p.includeUserAgentShadowDOM)).toEqual([false, true])
+    })
+
+    it('a hit on a descendant of the target matches in the first shadow-free stage', async () => {
+      const win = new Window()
+      win.document.body.innerHTML = '<div id="card"><span id="inner">x</span><button id="elsewhere">y</button></div>'
+      const card: any = win.document.querySelector('#card')
+      const inner = win.document.querySelector('#inner')
+      const elsewhere = win.document.querySelector('#elsewhere')
+      const { wc, hitLookups } = createTwoStageHitMock(
+        { 'obj-target': card, 'obj-inner': inner, 'obj-elsewhere': elsewhere },
+        { 7: 'obj-target', 55: 'obj-inner' },
+        [55],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 5, 5)).resolves.toBe(true)
+      expect(hitLookups()).toHaveLength(1)
+      expect(hitLookups()[0].includeUserAgentShadowDOM).toBe(false)
+    })
   })
 })

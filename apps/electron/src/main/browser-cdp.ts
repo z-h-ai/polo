@@ -1021,29 +1021,50 @@ export class BrowserCDP {
     return { ...read.result.value, hasInlineMutation:hasInputListeners,targetId,zoomFactor:this.webContents.getZoomFactor(),url: frame.url, documentId: frame.id + ':' + frame.loaderId, display };
   }
 
-  private async nodeAtViewportPoint(x:number,y:number):Promise<{backendNodeId:number}>{
+  private async nodeAtViewportPoint(x:number,y:number,includeUserAgentShadowDOM=false):Promise<{backendNodeId:number}>{
     // DOM.getNodeForLocation takes document coordinates, while native input
     // and getBoxModel use the visible viewport. Keep hit tests correct after scroll.
     const metrics=await this.send('Page.getLayoutMetrics')
     const viewport=metrics.cssVisualViewport??metrics.visualViewport
-    // POO-400 OBS-01a: includeUserAgentShadowDOM must stay FALSE. With it
-    // enabled Chromium reports hits inside a form control's user-agent shadow
-    // root (e.g. <input type=submit> resolves to the input's #document-fragment),
-    // and Node.contains() below does not cross the shadow boundary — so every
-    // authorized click on an input/textarea/select was refused as a changed
-    // landing target. The UA shadow is browser-internal structure the page
-    // cannot place foreign elements into, so resolving the hit back to the
-    // host element is safe: a click actually covered by a DIFFERENT element
-    // still resolves to that other element and keeps failing the match.
-    return this.send('DOM.getNodeForLocation',{x:Math.round(x+(viewport.pageX??0)),y:Math.round(y+(viewport.pageY??0)),includeUserAgentShadowDOM:false})
+    // POO-400 OBS-01a: the default lookup keeps includeUserAgentShadowDOM
+    // FALSE. With it enabled Chromium reports hits inside a form control's
+    // user-agent shadow root (e.g. <input type=submit> resolves to the
+    // input's #document-fragment), and Node.contains() below does not cross
+    // the shadow boundary — so every authorized click on an
+    // input/textarea/select was refused as a changed landing target. The UA
+    // shadow is browser-internal structure the page cannot place foreign
+    // elements into, so resolving the hit back to the host element is safe:
+    // a click actually covered by a DIFFERENT element still resolves to that
+    // other element and keeps failing the match.
+    // POO-400 review follow-up: the flag is a parameter so the landing
+    // recheck (actionPointMatches) can retry with TRUE — a target that
+    // itself lives inside a UA shadow tree (a <video controls> play button,
+    // a date field's internals) resolves to its HOST under the default and
+    // was refused, which passed before OBS-01a. The default stays false so
+    // click-at inspect and the strict landing lookup stay consistent.
+    return this.send('DOM.getNodeForLocation',{x:Math.round(x+(viewport.pageX??0)),y:Math.round(y+(viewport.pageY??0)),includeUserAgentShadowDOM})
   }
 
   async actionPointMatches(targetId:string,x:number,y:number):Promise<boolean>{
-    const hit=await this.nodeAtViewportPoint(x,y)
+    // POO-400 review follow-up: two-stage landing hit.
+    // Stage 1 keeps the strict OBS-01a resolution (no UA shadow tree): a hit
+    // inside a form control's shadow root resolves back to the HOST element,
+    // which restores authorized clicks on the control itself.
+    // Stage 2 runs only when stage 1 missed, and retries the lookup with the
+    // UA shadow tree INCLUDED so a target inside such a tree (video play
+    // button, date-field internals) can match the hit Chromium reports
+    // there — the one class OBS-01a's host-resolution regressed. Both stages
+    // run the IDENTICAL comparison string; nothing else is loosened.
     const target=await this.send('DOM.resolveNode',{backendNodeId:Number(targetId)})
-    const actual=await this.send('DOM.resolveNode',{backendNodeId:hit.backendNodeId})
-    const match=await this.send('Runtime.callFunctionOn',{objectId:target.object.objectId,arguments:[{objectId:actual.object.objectId}],returnByValue:true,functionDeclaration:'function(hit){return this===hit||this.contains(hit)}'})
-    return match.result.value===true
+    const matchDeclaration='function(hit){return this===hit||this.contains(hit)}'
+    const hitMatches=async (includeUserAgentShadowDOM:boolean):Promise<boolean>=>{
+      const hit=await this.nodeAtViewportPoint(x,y,includeUserAgentShadowDOM)
+      const actual=await this.send('DOM.resolveNode',{backendNodeId:hit.backendNodeId})
+      const match=await this.send('Runtime.callFunctionOn',{objectId:target.object.objectId,arguments:[{objectId:actual.object.objectId}],returnByValue:true,functionDeclaration:matchDeclaration})
+      return match.result.value===true
+    }
+    if (await hitMatches(false)) return true
+    return hitMatches(true)
   }
 
   async fillElement(ref: string, value: string): Promise<ElementGeometry> {
