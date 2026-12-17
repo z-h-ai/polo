@@ -2044,11 +2044,17 @@ const DESIGNATION_START_DELIMITERS = new Set([';', ',', '(', ')', '[', ']', '{',
 
 /**
  * POO-412 (review R1): fullwidth punctuation SPLITS a whitespace token into
- * independent substrings before any candidate is generated — two paths glued
- * with `，` (`~/Desktop，~/Documents`) become two designations instead of one
- * mangled token. Every character here is non-ASCII (a subset of the boundary
- * characters below); splitting on them removes them from the candidate text
- * entirely, because they are separators, never part of a path.
+ * independent substrings before candidates are generated — but only for
+ * tokens that do not already BEGIN with a path spelling (those are
+ * designated whole, see {@link extractDesignatedPathTokens}; fullwidth
+ * brackets are legal filename characters). Review R3: two paths glued with
+ * `，` and NO space (`~/Desktop，~/Documents`) now designate only the FIRST
+ * path, recovered via the clean right-glued prefix; recovering the second
+ * would require re-joining the split halves, so this stays a fail-closed
+ * tradeoff. With a space both paths designate as usual. Every character
+ * here is non-ASCII (a subset of the boundary characters below); splitting
+ * on them removes them from the candidate text entirely, because they are
+ * separators, never part of a path.
  */
 const DESIGNATION_FULLWIDTH_SPLITS = /[，。；：！？、（）【】「」『』《》〈〉“”‘’]/;
 
@@ -2076,20 +2082,49 @@ function isDesignationBoundaryChar(ch: string): boolean {
 }
 
 /**
+ * POO-412 (review R3): upper bound for ONE interior candidate slice. A real
+ * path spelling never exceeds PATH_MAX (4096 on Linux, 1024 on macOS), and
+ * the clean right-glued prefix cut always sits near the front, so the tail
+ * this window drops is prose, never a path. Without it a pathological token
+ * (`是/否` repeated thousands of times) slices to the token end at every
+ * interior start — O(n²) on every tool call, since the pipeline re-runs the
+ * extraction each time. Whole path-shaped tokens are exempt (a single
+ * candidate, already linear).
+ */
+const MAX_DESIGNATION_SLICE = 4096;
+
+/**
  * POO-412 (review R1): candidates derived from ONE slice — the whole slice
  * (CJK inside a filename stays part of the path: `~/Desktop/NFC-桌面探针.txt`)
  * plus, when right-glued prose follows an ASCII letter/digit
  * (`~/Downloads/a.pdf的内容`, `…a.pdf再看…`), the clean prefix ending just
- * before that character. The cut only fires after an ASCII alphanumeric, so
- * a CJK segment inside a filename (`NFC-桌面探针`) is never truncated
- * mid-name and `/Volumes/备份盘/Users/…` (slash before CJK) keeps no prefix.
+ * before that character.
+ *
+ * POO-412 (review R3): the FIRST cut point decides, and it looks at the
+ * WHOLE contiguous non-ASCII run starting there, plus the character right
+ * after the run. When that character can continue a path spelling (`/`,
+ * ASCII alnum, `.`, `_`, `-`), the run is part of the NAME (`Desktop旧/`,
+ * `Library缓存/`, `报告第2版/a.pdf`) and no prefix is cut. Otherwise (end
+ * of slice, fullwidth punctuation, other ASCII like `(`, `,`, `:`) the run
+ * is prose glued onto the path and the clean prefix is returned alongside
+ * the whole slice. The cut still only fires after an ASCII alphanumeric, so
+ * a CJK segment preceded by punctuation or a slash inside a filename
+ * (`NFC-桌面探针`, `/Volumes/备份盘/Users/…`) is never a cut candidate.
  */
 function designationCandidatesFromSlice(slice: string): string[] {
   const candidates = [slice];
   for (let i = 1; i < slice.length; i++) {
     const ch = slice[i] ?? '';
     if (ch.charCodeAt(0) >= 128 && /[A-Za-z0-9]/.test(slice[i - 1] ?? '')) {
-      candidates.push(slice.slice(0, i));
+      // Walk the contiguous non-ASCII run from the cut point, then decide
+      // once — later cut points inside the same tail are never consulted.
+      let runEnd = i;
+      while (runEnd < slice.length && (slice[runEnd] ?? '').charCodeAt(0) >= 128) runEnd++;
+      const next = slice[runEnd] ?? '';
+      // A character that can continue a path spelling means the non-ASCII
+      // run belongs to the name — keep the slice whole. End-of-slice and
+      // every other character mean prose follows — cut the clean prefix.
+      if (!next || !/[A-Za-z0-9/._-]/.test(next)) candidates.push(slice.slice(0, i));
       break;
     }
   }
@@ -2103,12 +2138,16 @@ function designationCandidatesFromSlice(slice: string): string[] {
  * spellings count (`/…`, `~/…`, `$HOME/…`, `$USER/…`, `%USERPROFILE%…`,
  * drive letters) — natural-language mentions of a folder never match.
  *
- * POO-412: (a) fullwidth punctuation first splits each whitespace token into
- * substrings, then a substring whose BEGINNING is already a path spelling is
- * designated WHOLE — candidates are never cut out of its interior, so a
- * volume-prefixed home spelling (`/Volumes/备份盘/Users/<user>/Desktop`)
- * cannot re-designate `/Users/<user>/Desktop` and reopen the guard inside
- * home; (b) otherwise a path may start after delimiter punctuation or any
+ * POO-412: (a) a whitespace token whose BEGINNING is already a path spelling
+ * is designated WHOLE — fullwidth brackets inside a filename are filename
+ * characters (`~/Desktop/【紧急】报告.pdf`), so such a token is never
+ * pre-split and never yields interior candidates, and a volume-prefixed home
+ * spelling (`/Volumes/备份盘/Users/<user>/Desktop`) cannot re-designate
+ * `/Users/<user>/Desktop` and reopen the guard inside home. Tokens that do
+ * NOT begin with a path go through fullwidth pre-splitting first; there, two
+ * paths glued with `，` and no space designate only the first (fail-closed
+ * tradeoff, see {@link DESIGNATION_FULLWIDTH_SPLITS}); (b) otherwise a path
+ * may start after delimiter punctuation or any
  * non-ASCII character (glued forms like `内容：/Users/x/a.pdf`), and each
  * start yields the run-to-the-end candidate plus the clean right-glued
  * prefix (`~/Downloads/a.pdf的内容`); (c) the home directory itself and any
@@ -2132,6 +2171,11 @@ export function extractDesignatedPathTokens(text: string): string[] {
     const register = (candidate: string, requireDeep: boolean): void => {
       const token = stripSurroundingQuotes(candidate).replace(trailing, '');
       if (!token || !isPathLikeToken(token)) return;
+      // Review R3: cheap pre-filter for LONG candidates before the (more
+      // expensive) normalization — a 500+ character run without a single
+      // ASCII alphanumeric is prose around slashes (`是/否是/否…`), never a
+      // path spelling. Short candidates keep the exact checks below.
+      if (token.length > 512 && !/[A-Za-z0-9]/.test(token)) return;
       const norm = normalizeAccessPath(token);
       if (!norm || !isAbsoluteLike(norm) || norm === '/') return;
       // Review O3: a drive root (`C:/`, `C:\`) designates an entire disk.
@@ -2155,13 +2199,33 @@ export function extractDesignatedPathTokens(text: string): string[] {
       out.push(norm);
     };
     for (const rawToken of text.split(/\s+/)) {
-      for (const sub of rawToken.split(DESIGNATION_FULLWIDTH_SPLITS)) {
+      // Review R3: a whitespace token that BEGINS with a path spelling is ONE
+      // path — fullwidth brackets/parentheses are legal filename characters
+      // (`~/Desktop/【紧急】报告.pdf`), so pre-splitting such a token cut the
+      // parent folder back out (`~/Desktop/`) and re-opened the guard on the
+      // whole folder. Designate the whole token plus its clean right-glued
+      // prefix; never split it, never start candidates inside it.
+      const unquotedToken = stripSurroundingQuotes(rawToken);
+      if (unquotedToken && isPathLikeToken(unquotedToken)) {
+        for (const candidate of designationCandidatesFromSlice(unquotedToken)) register(candidate, false);
+        continue;
+      }
+      const subs = rawToken.split(DESIGNATION_FULLWIDTH_SPLITS);
+      // The split removed fullwidth punctuation INSIDE the token, so a
+      // candidate that runs to the end of its substring may be truncated
+      // mid-spelling — the `~/Desktop/` tail cut out of
+      // `帮我看~/Desktop/【紧急】报告.pdf` must never designate the folder.
+      const severedBySplit = subs.length > 1;
+      for (const sub of subs) {
         if (!sub) continue;
         const unquoted = stripSurroundingQuotes(sub);
         if (unquoted && isPathLikeToken(unquoted)) {
           // The substring IS a path spelling — designate it whole (plus the
           // right-glued prefix); never cut candidates out of its interior.
-          for (const candidate of designationCandidatesFromSlice(unquoted)) register(candidate, false);
+          for (const candidate of designationCandidatesFromSlice(unquoted)) {
+            if (severedBySplit && candidate.endsWith('/')) continue;
+            register(candidate, false);
+          }
           continue;
         }
         const n = sub.length;
@@ -2169,7 +2233,14 @@ export function extractDesignatedPathTokens(text: string): string[] {
           if (start > 0 && !isDesignationBoundaryChar(sub[start - 1] ?? '')) continue;
           // Check the start character BEFORE slicing — O(n) overall.
           if (!canBeginAPath(sub[start] ?? '')) continue;
-          for (const candidate of designationCandidatesFromSlice(sub.slice(start))) register(candidate, true);
+          // Review R3: window the slice — a path spelling never exceeds
+          // PATH_MAX and the dropped tail is prose, so interior starts cost
+          // O(window) instead of O(rest of the token).
+          const slice = sub.slice(start, Math.min(n, start + MAX_DESIGNATION_SLICE));
+          for (const candidate of designationCandidatesFromSlice(slice)) {
+            if (severedBySplit && candidate.endsWith('/')) continue;
+            register(candidate, true);
+          }
         }
       }
     }

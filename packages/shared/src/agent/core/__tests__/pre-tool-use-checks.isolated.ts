@@ -1136,6 +1136,82 @@ describe('POO-365 local file access scope guard', () => {
     }
   });
 
+  it('POO-412 R3: a bracketed Desktop path designates the FILE — other Desktop files still hit the guard', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    // A real DesignationStore: `has` matches by containment, so a wrongly
+    // registered `~/Desktop` FOLDER would allow reads of any Desktop file.
+    const store = new DesignationStore();
+    const run = (filePath: string) => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: filePath },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '帮我看一下 ~/Desktop/【紧急】报告.pdf',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The named file itself is designated: the read goes through, no card.
+    const named = run('~/Desktop/【紧急】报告.pdf');
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Desktop/【紧急】报告.pdf')]);
+    expect(named.type).toBe('modify');
+    if (named.type === 'modify') {
+      expect(named.input.file_path).toBe('/Users/test/Desktop/【紧急】报告.pdf');
+    }
+
+    // ONLY the file was designated — another Desktop file still gets the card.
+    const other = run('~/Desktop/其他.pdf');
+    expect(other.type).toBe('prompt');
+    if (other.type === 'prompt') {
+      expect(other.promptType).toBe('local_folder_access');
+      expect(other.folderKeys).toEqual(['~/Desktop']);
+    }
+
+    // Contrast: registering the folder itself on the SAME store flips the
+    // exact same call to a pass-through — proof the assertion above bites.
+    store.add(normalizeAccessPath('~/Desktop'));
+    expect(run('~/Desktop/其他.pdf').type).toBe('modify');
+  });
+
+  it('POO-412 R3: a CJK-glued Library spelling does not designate ~/Library — app data stays blocked', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const mailContainer = `${homedir()}/Library/Containers/com.apple.mail/Data/y`;
+    const run = () => runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: `cat ${mailContainer}` },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '帮我看一下 ~/Library缓存/x 的内容',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // Only the glued spelling itself is designated — `~/Library` is NOT in
+    // the store, so the Mail container read stays blocked (rule 02).
+    const result = run();
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Library缓存/x')]);
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toContain('another app or a cloud drive container');
+    }
+
+    // Contrast: actually registering ~/Library on the SAME store flips the
+    // exact same call away from block — proof the block assertion bites.
+    store.add(normalizeAccessPath('~/Library'));
+    expect(run().type).not.toBe('block');
+  });
+
   it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
     // POO-412: the card only fires in ask mode for attended sessions.
     mockEffectivePermissionMode = 'ask';
