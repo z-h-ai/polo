@@ -296,10 +296,18 @@ export function loadShellEnv(): void {
 
   const userDataPath = shellEnvRuntime.getUserDataPath()
   const cachePath = userDataPath !== null ? shellEnvCacheFilePath(userDataPath) : null
+  // M1: FREEZE the key inputs at startup. The background refresh must judge
+  // drift against the exact inputs this key was computed from — recomputing
+  // the child env (HOME / USER / TMPDIR) or the ZDOTDIR at refresh time would
+  // hash a DIFFERENT key than the startup one, so every rewritten cache
+  // missed again on the next launch. Only the startup-file hashes are
+  // re-taken (the files may legitimately change after launch).
+  const childEnv = shellChildEnv(shell)
+  const startupFilePaths = shellStartupFilePaths(shell, process.env.ZDOTDIR)
   const cacheKey = computeShellEnvCacheKey({
     shellPath: shell,
-    shellEnv: shellChildEnv(shell),
-    startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env.ZDOTDIR)),
+    shellEnv: childEnv,
+    startupFiles: hashStartupFiles(startupFilePaths),
   })
 
   const cached = cachePath !== null ? readShellEnvCache(cachePath) : null
@@ -326,7 +334,17 @@ export function loadShellEnv(): void {
       const pathCount = process.env.PATH.split(':').length
       mainLog.info(`[shell-env] PATH has ${pathCount} entries`)
     }
-    activeShellEnvRefresh = { shell, cacheKey, cachedVars: cached.vars, cachePath, baseline, guard, layerPrefix: {} }
+    activeShellEnvRefresh = {
+      shell,
+      cacheKey,
+      cachedVars: cached.vars,
+      cachePath,
+      childEnv,
+      startupFilePaths,
+      baseline,
+      guard,
+      layerPrefix: {},
+    }
     scheduleShellEnvRefresh(activeShellEnvRefresh)
     return
   }
@@ -338,7 +356,7 @@ export function loadShellEnv(): void {
     const output = shellEnvRuntime.runShellSync(shellEnvCommandOf(shell), {
       encoding: 'utf-8',
       timeout: SHELL_SYNC_TIMEOUT_MS,
-      env: shellChildEnv(shell),
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
@@ -389,12 +407,18 @@ export function loadShellEnv(): void {
 
 /** Everything ONE cache-hit launch's background refresh needs (H1: the
  * pre-application snapshot rides along for the deletion restore; H2: the
- * re-anchorable guard and the app's layered prefixes). */
+ * re-anchorable guard and the app's layered prefixes; M1: the FROZEN key
+ * inputs — the refresh never recomputes the child env or the ZDOTDIR). */
 interface ShellEnvRefreshInputs {
   shell: string
   cacheKey: string
   cachedVars: Record<string, string>
   cachePath: string
+  /** The fixed child env, frozen at startup (the exec env AND the key input). */
+  childEnv: Record<string, string | undefined>
+  /** The startup-file paths, frozen at startup — only their hashes are
+   * re-taken by the refresh. */
+  startupFilePaths: string[]
   /** Pre-application `process.env` values of the applied keys — the restore
    * targets when the re-collection reports a key the shell dropped. */
   baseline: Record<string, string | undefined>
@@ -454,14 +478,14 @@ export function registerShellEnvBaseline(keys: string[]): void {
  * re-collection only logs a warning and keeps everything as-is (rule 04).
  */
 function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
-  const { shell, cacheKey, cachedVars, cachePath, baseline, guard, layerPrefix } = inputs
+  const { shell, cacheKey, cachedVars, cachePath, childEnv, startupFilePaths, baseline, guard, layerPrefix } = inputs
   setTimeout(() => {
     shellEnvRuntime.runShellAsync(
       shellEnvCommandOf(shell),
       {
         encoding: 'utf-8',
         timeout: SHELL_SYNC_TIMEOUT_MS,
-        env: shellChildEnv(shell),
+        env: childEnv,
       },
       (error, stdout) => {
         if (error !== null || typeof stdout !== 'string') {
@@ -470,14 +494,17 @@ function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
         }
         try {
           const fresh = parseShellEnvOutput(stdout)
-          // Recompute the key against the CURRENT startup files: if they
-          // changed since launch, the fresh collection reflects them and the
-          // rewritten cache must carry the matching key (the next launch then
-          // hits instead of re-collecting).
+          // Recompute the key against the FROZEN startup inputs (M1): the
+          // same shell path, the same fixed child env and the same startup-
+          // file PATHS — only the file hashes are re-taken. If a file changed
+          // since launch, the fresh collection reflects it and the rewritten
+          // cache carries the matching key (the next launch then hits instead
+          // of re-collecting) while a drifted parent env cannot produce a
+          // key the next launch would never compute.
           const currentKey = computeShellEnvCacheKey({
             shellPath: shell,
-            shellEnv: shellChildEnv(shell),
-            startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env.ZDOTDIR)),
+            shellEnv: childEnv,
+            startupFiles: hashStartupFiles(startupFilePaths),
           })
           const changes = diffShellEnv(cachedVars, fresh)
           if (changes.length === 0 && currentKey === cacheKey) return

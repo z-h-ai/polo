@@ -56,6 +56,7 @@ const {
 const savedEnv: Record<string, string | undefined> = {}
 const TOUCHED_ENV_KEYS = [
   'SHELL',
+  'HOME',
   'VITE_DEV_SERVER_URL',
   'ZDOTDIR',
   'POLO_AI_INSTANCE',
@@ -381,6 +382,61 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(process.env.PATH).toBe('/app-modified:/usr/bin')
     // The drift IS a difference — the cache still moves forward.
     expect(readShellEnvCache(cachePath())!.vars.PATH).toBe('/fresh/bin:/usr/bin')
+  })
+
+  it('the refresh re-hashes the startup files and rewrites the cache key when they changed after launch (M1)', async () => {
+    const zdot = join(temp, 'zdot-drift')
+    mkdirSync(zdot, { recursive: true })
+    const zshrc = join(zdot, '.zshrc')
+    writeFileSync(zshrc, 'export POLO_SV_TEST_A=one')
+    process.env.ZDOTDIR = zdot
+
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one' })
+    loadShellEnv() // MISS — the cache carries the CURRENT file hash
+    const firstKey = readShellEnvCache(cachePath())!.key
+
+    loadShellEnv() // HIT
+    // The startup file changes AFTER launch; the background collection
+    // answers the SAME variables.
+    writeFileSync(zshrc, 'export POLO_SV_TEST_A=changed')
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one' }))
+    }
+    await sleep(20)
+
+    // The cache is rewritten under the NEW key: the next launch hits instead
+    // of re-collecting (M1), even though the variables did not change.
+    const cache = readShellEnvCache(cachePath())!
+    expect(cache.key).not.toBe(firstKey)
+    expect(cache.key).toMatch(/^[0-9a-f]{64}$/)
+    expect(cache.vars.POLO_SV_TEST_A).toBe('one')
+  })
+
+  it('the refresh runs with the FROZEN startup child env and key inputs, not the mid-process env (M1)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one' })
+    loadShellEnv() // MISS
+    const cacheBefore = readShellEnvCache(cachePath())
+
+    loadShellEnv() // HIT
+    // The parent env drifts after launch: HOME changes and a ZDOTDIR appears.
+    // The refresh must keep the STARTUP inputs (the exact env the key was
+    // computed from) — otherwise the recomputed key would differ from the
+    // startup one and the rewritten cache would miss again next launch.
+    process.env.HOME = '/poo413/elsewhere'
+    process.env.ZDOTDIR = '/poo413/elsewhere-zdot'
+    let seenAsyncEnv: Record<string, string | undefined> | null = null
+    shellEnvRuntime.runShellAsync = (_command, options, onResult) => {
+      seenAsyncEnv = (options as { env?: Record<string, string | undefined> }).env ?? null
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one' }))
+    }
+    await sleep(20)
+
+    // The spawned refresh runs under the FROZEN child env…
+    expect(seenAsyncEnv).not.toBeNull()
+    expect(seenAsyncEnv!.HOME).not.toBe('/poo413/elsewhere')
+    // …and an identical collection over unchanged key inputs leaves the
+    // cache untouched (no rewrite, no bogus new key).
+    expect(readShellEnvCache(cachePath())).toEqual(cacheBefore)
   })
 
   it('HIT and the shell DROPPED a key: the injection is undone and the rewritten cache loses the key (H1)', async () => {
