@@ -487,18 +487,18 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
 /**
  * The first-screen static closure budget (POO-414 R6 / PERFR-05).
  *
- * Measured AFTER R1–R5 landed (electron:build on POO-414/perf/renderer-first-screen
- * commit f78ef9eb2, 2026-12-17): 9,710,123 bytes of JS+CSS from the main
- * entry's manifest import closure. ×1.05, rounded up to whole KB → 10,195,968.
- * Baseline before the card (v0.75.0, same build+measurement on 63431bc77,
- * 2026-12-17): 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is
- * the same baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
+ * Measured AFTER R1–R5 landed (electron:build renderer output, POO-414 branch,
+ * 2026-12-17): 7,612,171 bytes of JS+CSS from the main entry's manifest import
+ * closure. ×1.05, rounded up to whole KB → 7,993,344. Baseline before the
+ * card (v0.75.0, same build+measurement on 63431bc77, 2026-12-17):
+ * 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is the same
+ * baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
  * Inter/JetBrains Mono/KaTeX fonts) sit outside the import graph and are NOT
  * counted. The budget catches a REGRESSION (a new static import dragging a
  * heavy module back into the startup path), not intentional changes: raising
  * it requires a re-measurement and a note in the perf card.
  */
-export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 10_195_968
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_993_344
 
 interface ViteManifestNode {
   file?: string
