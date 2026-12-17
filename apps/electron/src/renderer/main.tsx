@@ -13,6 +13,9 @@ import { Toaster } from '@/components/ui/sonner'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
 import { initReactI18next } from 'react-i18next'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles so the
+// Inter / JetBrains Mono families are defined before any surface resolves them.
+import './fonts.css'
 import './index.css'
 
 // Initialize i18n before any React rendering. No LanguageDetector: navigator
