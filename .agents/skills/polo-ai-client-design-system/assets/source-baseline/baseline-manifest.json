@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "7651b925d1fdb9ddc95ce25f3ce9b81f1a7c7c8fef92d8d016331eec1a7125a5",
+  "input_fingerprint": "f03cde837d92578a56fc2879c473d9bb300bfce99420e16e8973f0bccb93a47d",
   "inputs": {
     "lockfiles": {
       "bun.lock": "ba9f57f454d20e3da7a1ca31e6c8495bc04f744f3cd41a0467d11dc2b79e3d43",
@@ -1370,7 +1370,7 @@
       "packages/shared/src/colors/types.ts": "17e5d908feb4f6bcdd712dad2f44ec04eff989714d3cedabd15579ccc2cded3a",
       "packages/shared/src/colors/validate.ts": "ea03f0b3f18cb8e0315aa19a945994c7df2679a5c22f75c9cb70c96b80bc8107",
       "packages/shared/src/config/home-quick-access.ts": "b5268f9996ceb8962f0c63d9d34374fb22866df88f74c204eb760555ac3f0671",
-      "packages/shared/src/config/llm-connections.ts": "3a8a562fd0c1d4d1d09a32b7cc114df33d5699b5a812b3b73a59aca603311460",
+      "packages/shared/src/config/llm-connections.ts": "1e33207e67b845ae2213a977ff5b1c57760f215424cd14fe30af9431d2450152",
       "packages/shared/src/config/models.ts": "224e417638b70447745a5df96c8466413b799fee4295f22e7a3142823c7761f3",
       "packages/shared/src/config/theme.ts": "910d8d7e24d21aba3b8da184c17037fb4115e1addbf0a40646070b00d149d1b5",
       "packages/shared/src/creator-skills/metadata.ts": "690c9d78c91484ecdc51708bceeda8c8baa417777f5ed6dc09364e9d2caa7d53",
@@ -1852,7 +1852,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "b975c0b37cfb73546fbbe531f04b264cc04f4f82",
+    "head": "eed76a62b922d32731a060cd7e12934d74ea3d74",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
