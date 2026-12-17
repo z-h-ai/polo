@@ -286,6 +286,18 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
     if (-not ((Get-Item -LiteralPath $documentTextWorkerPath).Length -gt 0)) {
         throw "Installed NSIS container has an empty document-text worker artifact: $documentTextWorkerPath"
     }
+    # POO-413: the bootstrap entry must ship next to main.cjs — existence and
+    # non-empty only (the build pipeline verifies its syntax; Electron's
+    # packaged `main` points at it, so a current release without it cannot
+    # start). Previous predecessors have no entry.cjs and are validated by
+    # Test-LegacyInstalledContainer instead.
+    $bootstrapEntryPath = Join-Path $appRoot "dist\entry.cjs"
+    if (-not (Test-Path -LiteralPath $bootstrapEntryPath -PathType Leaf)) {
+        throw "Installed NSIS container is missing the bootstrap entry artifact: $bootstrapEntryPath"
+    }
+    if (-not ((Get-Item -LiteralPath $bootstrapEntryPath).Length -gt 0)) {
+        throw "Installed NSIS container has an empty bootstrap entry artifact: $bootstrapEntryPath"
+    }
     $uvManifest = Get-Content -LiteralPath $uvManifestPath -Raw | ConvertFrom-Json
     $uvLock = Get-Content -LiteralPath $uvLockPath -Raw | ConvertFrom-Json
     $uvTarget = $uvLock.targets."win32-$Arch"
