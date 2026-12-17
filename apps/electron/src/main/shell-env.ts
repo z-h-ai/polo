@@ -460,6 +460,14 @@ let activeShellEnvRefresh: ShellEnvRefreshInputs | null = null
  * modification cannot be separated — the old anchor stays and the guard
  * keeps refusing to clobber the app-owned value. No-op when the launch took
  * a non-hit path (nothing to re-anchor).
+ *
+ * N1: registration is IDEMPOTENT for an unchanged value (its empty slice
+ * must not wipe the remembered layer) and ACCUMULATES across calls — each
+ * new layer lands in FRONT of the previously remembered prefix. Every
+ * further rewrite of such a key must be followed by another registration:
+ * a layer the app adds WITHOUT re-registering cannot be separated, so that
+ * key is not folded for the rest of the process (the CACHE still moves
+ * forward).
  */
 export function registerShellEnvBaseline(keys: string[]): void {
   const refresh = activeShellEnvRefresh
@@ -468,10 +476,14 @@ export function registerShellEnvBaseline(keys: string[]): void {
     const current = process.env[key]
     if (typeof current !== 'string') continue
     const anchor = refresh.guard[key]
-    if (anchor !== undefined && current.endsWith(anchor)) {
-      refresh.layerPrefix[key] = current.slice(0, current.length - anchor.length)
-      refresh.guard[key] = current
-    }
+    if (anchor === undefined || !current.endsWith(anchor)) continue
+    // Idempotent (N1): re-registering the UNCHANGED value must not touch the
+    // remembered layer — its fresh slice would be empty and wipe it.
+    if (current === anchor) continue
+    // Accumulate (N1): the slice holds only the NEW delta, so it goes in
+    // FRONT of the previously remembered prefix.
+    refresh.layerPrefix[key] = current.slice(0, current.length - anchor.length) + (refresh.layerPrefix[key] ?? '')
+    refresh.guard[key] = current
   }
 }
 

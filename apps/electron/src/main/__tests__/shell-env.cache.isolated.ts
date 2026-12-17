@@ -384,6 +384,33 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(readShellEnvCache(cachePath())!.vars.PATH).toBe('/fresh/bin:/usr/bin')
   })
 
+  it('registerShellEnvBaseline is idempotent and ACCUMULATES layers across calls (N1)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ PATH: '/usr/bin' })
+    loadShellEnv() // MISS — cached PATH '/usr/bin'
+    loadShellEnv() // HIT
+
+    // The app layers its bin dirs and registers…
+    process.env.PATH = `/app/bin:/app/uv:${process.env.PATH}`
+    registerShellEnvBaseline(['PATH'])
+    // …re-registers the UNCHANGED value (must be a no-op for the layer)…
+    registerShellEnvBaseline(['PATH'])
+    // …then prepends ANOTHER layer and registers again.
+    process.env.PATH = `/new/tool/dir:${process.env.PATH}`
+    registerShellEnvBaseline(['PATH'])
+
+    // The shell now answers a drifted PATH.
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ PATH: '/freshshell/bin:/usr/bin' }))
+    }
+    await sleep(20)
+
+    // EVERY registered layer stays in front of the folded fresh value — the
+    // bundled bin dirs cannot disappear from the folded PATH (N1).
+    expect(process.env.PATH).toBe('/new/tool/dir:/app/bin:/app/uv:/freshshell/bin:/usr/bin')
+    // And the cache moves forward with the fresh value.
+    expect(readShellEnvCache(cachePath())!.vars.PATH).toBe('/freshshell/bin:/usr/bin')
+  })
+
   it('the refresh re-hashes the startup files and rewrites the cache key when they changed after launch (M1)', async () => {
     const zdot = join(temp, 'zdot-drift')
     mkdirSync(zdot, { recursive: true })
