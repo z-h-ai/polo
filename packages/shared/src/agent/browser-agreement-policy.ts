@@ -55,12 +55,16 @@ export function agreementBlock(verb: string, targetText: string, argumentText: s
   // Review F4: the page text is attacker-controlled — fold fullwidth forms
   // with NFKC and strip Unicode format characters (\p{Cf}, e.g. U+200B)
   // BEFORE matching. Review N5: COMBINING MARKS (\p{M}) sneak past that fold
-  // (del\u0301ete, S\u0335ave, 保\uFE0F存), so they are stripped too — and
-  // they must be stripped BEFORE NFKC: NFKC composes base + mark into one
-  // letter (l + ◌́ → ĺ), which no later mark strip can undo. Stripping only
+  // (del\u0301ete, S\u0335ave, 保\uFE0F存), so they are stripped on BOTH
+  // sides of NFKC. BEFORE NFKC: NFKC composes base + mark into one letter
+  // (l + ◌́ → ĺ), which no later mark strip can undo. AFTER NFKC as well:
+  // NFKC can EXPAND non-mark code points into combining marks (143 code
+  // points across U+0020..U+323AF; the ones that hit the word lists are the
+  // halfwidth voiced point U+FF9E and semi-voiced point U+FF9F, which unfold
+  // into U+3099/U+309A so sa\uFF9Eve must read as "save"). Stripping only
   // widens the match text — it can only produce MORE cards. kindOf keeps its
   // own (unchanged) classification.
-  const text = (targetText + ' ' + argumentText).replace(/\p{M}/gu, '').normalize('NFKC').replace(/\p{Cf}/gu, '');
+  const text = (targetText + ' ' + argumentText).replace(/\p{M}/gu, '').normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\p{M}/gu, '');
   if (DEFAULT_DANGEROUS_PATTERN.test(text) || configuredWords.some(word => text.toLowerCase().includes(word.toLowerCase())))
     return 'dangerous_word';
   return null;

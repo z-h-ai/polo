@@ -217,6 +217,22 @@ test('act prefiltered comparison rejects fresh focus when the original snapshot 
   expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
   expect(sent).toBe(0);expect(f.authorizations).toBe(0)
 })
+test('act prefiltered comparison rejects the focused node disappearing',async()=>{
+  // Symmetric comparison's other direction (review N1): the ORIGINAL
+  // snapshot has a focused node, but by the time the fresh snapshot is
+  // taken that node is no longer focused and nothing else is — the current
+  // snapshot renders NO focused line, so `null` must not compare equal to
+  // the original focused line and the `key` stroke is never sent (G2).
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'登录按钮'},{ref:'@e2',role:'textbox',name:'搜索框',focused:true},...Array.from({length:128},(_,i)=>({ref:`@e${i+3}`,role:'link',name:`噪音${i+3}`}))])
+  f.result.suggestedCommand='key Enter'
+  f.result.paths=[{name:'A',command:'key Enter',latencyMs:1},{name:'B',command:'key Enter',latencyMs:1}]
+  let sent=0
+  ;(f.fns as unknown as Record<string,unknown>).sendKey=async()=>{sent++}
+  const r=await executeBrowserToolCommand({command:'act 登录',sessionId:'s',fns:f.fns,getFastDecider:()=>async()=>{f.setNodes([{ref:'@e1',role:'button',name:'登录按钮'},{ref:'@e2',role:'textbox',name:'搜索框'},...Array.from({length:128},(_,i)=>({ref:`@e${i+3}`,role:'link',name:`噪音${i+3}`}))]);return f.result}})
+  expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
+  expect(sent).toBe(0);expect(f.authorizations).toBe(0)
+})
 // ---------- POO-400 review G3: prefilter guards from the locked Plan ----------
 test('act with no extractable keywords returns guidance instead of a top-120 fallback',async()=>{
   // A single stopword Han char extracts NO keywords; the prefilter must not
