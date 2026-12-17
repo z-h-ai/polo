@@ -168,9 +168,11 @@ describe('browser fast layer uses the main model managed transport', () => {
     } finally { await f.close() }
   })
   // POO-400 DEFECT-03 regression: real staging fast-model latency measured
-  // 1.8–3.8 s per path. With no configured timeoutMs the product default must
-  // absorb that — the old 3000 ms default cancelled both paths at ~3 s and
-  // returned "transport unavailable".
+  // 2–10 s per path (the B path's tail reached 9.7 s, one act took 10.0 s).
+  // With no configured timeoutMs the product default must absorb that — the
+  // old 3000 ms default cancelled both paths at ~3 s and returned
+  // "transport unavailable". The explicit per-test timeouts keep bun's 5 s
+  // default from cutting these slow fixtures short.
   it('succeeds with a 3.5 s upstream latency when the config has no timeoutMs (product default)', async () => {
     const f = await fixture({ upstreamDelayMs: 3500, useDefaultTimeout: true })
     try {
@@ -179,7 +181,16 @@ describe('browser fast layer uses the main model managed transport', () => {
       expect(result.suggestedCommand).toBe('click @e1')
       expect(result.paths.every(p => p.command === 'click @e1' && p.error === undefined)).toBeTrue()
     } finally { await f.close() }
-  })
+  }, 15000)
+  it('succeeds with an 11.5 s upstream tail latency when the config has no timeoutMs (product default)', async () => {
+    const f = await fixture({ upstreamDelayMs: 11500, useDefaultTimeout: true })
+    try {
+      const result = await f.decider(input)
+      expect(result.agreement).toBe('both')
+      expect(result.suggestedCommand).toBe('click @e1')
+      expect(result.paths.every(p => p.command === 'click @e1' && p.error === undefined)).toBeTrue()
+    } finally { await f.close() }
+  }, 30000)
   it('sends nothing for a stopped turn', async () => {
     const controller = new AbortController(); controller.abort()
     const f = await fixture({ signal: controller.signal })

@@ -75,7 +75,7 @@ export interface BrowserFastDeciderPathConfig {
 
 export interface BrowserFastDeciderConfig {
   enabled?: boolean;        // default true
-  timeoutMs?: number;       // suggestion deadline, default 10000; original billing cleanup remains tracked
+  timeoutMs?: number;       // suggestion deadline, default 15000; original billing cleanup remains tracked
   /** @deprecated Ignored: the current ProductSpace Admin catalog owns routing. */
   paths?: BrowserFastDeciderPathConfig[];
 }
@@ -698,8 +698,8 @@ export function setBrowserToolEnabled(enabled: boolean): void {
 }
 
 /** POO-400 DEFECT-03: time budget for the two fast models (clamped to 1000-30000 elsewhere). */
-export const BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS = 10000;
-/** POO-113's original default. Too short for real fast-model latency (measured 1.8–3.8 s per path on staging); the layer could not run at all before v0.74.0, so a stored 3000 is read as "unset". */
+export const BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS = 15000;
+/** POO-113's original default. Too short for real fast-model latency (measured 2–10 s per path on staging); the layer could not run at all before v0.74.0, so a stored 3000 is read as "unset". */
 export const LEGACY_BROWSER_FAST_DECIDER_DEFAULT_TIMEOUT_MS = 3000;
 
 /** Defaults shared by getBrowserFastDeciderConfig() and the admin-channel setter (POO-113). */
