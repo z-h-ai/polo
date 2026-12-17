@@ -79,6 +79,19 @@ test('an act agreement cannot auto-execute while the page facts are incomplete',
   await expect(run).rejects.toThrow('denied or cancelled')
   expect(effects).toBe(0)
 })
+test('act carries confirm for an agreed fill whose typed value hits a dangerous word',async()=>{
+  // Review F2f: the act branch parses the SAME parameter views the dispatcher
+  // uses — the fill VALUE must reach agreementBlock so the authorization
+  // layer is asked for 'confirm', never 'auto'.
+  const f=runtimeFixture()
+  f.result.suggestedCommand='fill @e1 删除'
+  f.result.paths=[{name:'A',command:'fill @e1 删除',latencyMs:1},{name:'B',command:'fill @e1 删除',latencyMs:1}]
+  ;(f.fns as unknown as Record<string,unknown>).fill=async()=>{}
+  const r=await executeBrowserToolCommand({command:'act 清空输入框',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(f.contexts[0]!.agreement).toBe('confirm')
+  expect(r.output).toContain('Two-model action confirmed by the user and executed through browser authorization.')
+  expect(f.authorizedParts[0]).toEqual(['fill','@e1','删除'])
+})
 test('act carries confirm for off-whitelist verbs and dangerous targets',async()=>{
   // navigate: not on the auto whitelist
   let f=runtimeFixture()

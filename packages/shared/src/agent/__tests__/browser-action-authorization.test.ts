@@ -1007,7 +1007,18 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)
  })
- test('business actions never ride the agreement even when both models agree',async()=>{const f=fixture();enableAutoAccept(f);const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.variant).toBe('business');expect(req.browserAction.card?.scope).toBe('once');f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('business actions never ride the agreement even when both models agree',async()=>{
+  // Review F2a: the FORM TEXT decides the business kind and the target text
+  // itself is clean (a subscribe button inside a payment form) — only the
+  // kind condition stands between this click and auto-execution.
+  const f=fixture();makeExternal(f);f.facts.name='立即开通';f.facts.formText='Pay order'
+  f.facts.fields={orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'}
+  enableAutoAccept(f)
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('business')
+  expect(req.browserAction.card?.scope).toBe('once')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
  test('an agreement never auto-executes while the page facts are incomplete',async()=>{
   // Review F1: an oversized field truncates the probe (incomplete=true) and
   // kindOf then answers 'unknown' BEFORE any dangerous-word check — a clean
@@ -1017,6 +1028,59 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   const f=fixture();makeExternal(f);f.facts.name='立即开通';f.facts.formText='会员开通 订单金额199元'
   f.facts.fields={orderId:'SUB-9',recipient:'服务商',amount:'199',currency:'CNY'};f.facts.incomplete=true
   enableAutoAccept(f)
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('an agreement confirm request forces the card for an ordinary fill and dispatches once allowed',async()=>{
+  // Review F2b: act sends agreement:'confirm' but NO test passed it straight
+  // to perform. The fill value stays clear of BOTH word lists so the kind is
+  // genuinely 'ordinary' — the card can only come from the confirm flag (the
+  // suggested 删除 would be kindOf-'unknown' via the admin list and would not
+  // guard this condition).
+  const f=fixture();makeExternal(f);enableAutoAccept(f)
+  const run=f.auth.perform(['fill','@e1','填写备注'],f.dispatch,{automatic:true,agreement:'confirm'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  expect(req.browserAction.card?.main).toEqual({key:'fill',target:'计算',value:'填写备注'})
+  expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)
+  expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(1)})
+ test('an agreement confirm request forces the card for a clean navigation and dispatches once allowed',async()=>{
+  const f=fixture();makeExternal(f);enableAutoAccept(f)
+  const run=f.auth.perform(['navigate','https://example.test/help'],f.dispatch,{automatic:true,agreement:'confirm'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  expect(req.browserAction.card?.main).toEqual({key:'navigate',url:'https://example.test/help'})
+  expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)})
+ test('a legacy automatic call without agreement keeps the old behavior and never audits two_model_agreement',async()=>{
+  // Review F2c: callers from before POO-400 pass automatic without agreement —
+  // an unknown external action still asks, an ordinary one still dispatches
+  // free, and no audit event may claim two_model_agreement.
+  const f=fixture();makeExternal(f);f.facts.name='继续';enableAutoAccept(f)
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+  const g=fixture();makeExternal(g);g.facts.name='打开项目详情';enableAutoAccept(g)
+  await g.auth.perform(['click','@e1'],g.dispatch,{automatic:true});expect(g.effects).toBe(1);expect(g.request).toBeUndefined()
+  expect([...f.audits,...g.audits].some(e=>(e as any).reason==='two_model_agreement')).toBe(false)})
+ test('the key name joins the agreement danger match (key Delete never auto-executes)',async()=>{
+  // Review F2d: agreementArgumentText wires keyStroke(parts).key into the
+  // verdict. 'delete' is dropped from the ADMIN list here so the default
+  // -pattern hit comes ONLY through the key wiring (and review F5's
+  // classifier-text gate must not mask it either).
+  const f=fixture();makeExternal(f);f.facts.tag='input';f.facts.role='';f.facts.name='搜索框';f.facts.inputType='text'
+  f.policy.policy.dangerousWords=f.policy.policy.dangerousWords.filter(word=>word!=='delete')
+  enableAutoAccept(f)
+  const run=f.auth.perform(['key','Delete'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ for(const name of ['Logout','Buy'])test('the default dangerous word list keeps an agreed click on the card path: '+name,async()=>{
+  // Review F2e: pure-function tests pin DEFAULT_DANGEROUS_PATTERN in
+  // isolation; these pin the end-to-end perform outcome — a default-list
+  // target under a full agreement request still shows a card, zero dispatch.
+  const f=fixture();makeExternal(f);f.facts.name=name;enableAutoAccept(f)
   const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
   const req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
