@@ -13,7 +13,7 @@
  */
 import { describe, it, expect } from 'bun:test';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   classifyBashCommand,
   classifyLocalToolCall,
@@ -825,6 +825,75 @@ describe('extractDesignatedPathTokens', () => {
       join(HOME, 'Downloads', 'a.pdf'),
       join(HOME, 'Documents', 'b.md'),
     ]);
+  });
+
+  it('POO-412 R1: never cuts inner candidates out of a path-shaped token (volume-prefixed home spellings)', () => {
+    const user = basename(HOME);
+    const texts = [
+      `/Volumes/备份盘/Users/${user}/Desktop`,
+      `/Volumes/Backup(1)/Users/${user}/Documents`,
+      `/Volumes/备份盘/Users/${user}/Library/Containers/com.apple.mail/Data/x`,
+    ];
+    const forbiddenPrefixes = [join(HOME, 'Desktop'), join(HOME, 'Documents'), join(HOME, 'Library')];
+    for (const text of texts) {
+      const out = extractDesignatedPathTokens(text);
+      // The pasted path itself still designates (as a whole).
+      expect(out).toContain(normalizeAccessPath(text));
+      // …but no inner candidate may re-designate the home-territory suffix.
+      for (const entry of out) {
+        for (const prefix of forbiddenPrefixes) {
+          expect(entry.startsWith(prefix)).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('POO-412 R1: natural-language slashes and URL tails produce no root-level junk', () => {
+    expect(extractDesignatedPathTokens('是/否')).toEqual([]);
+    expect(extractDesignatedPathTokens('和/或')).toEqual([]);
+    expect(extractDesignatedPathTokens('看看这个/那个')).toEqual([]);
+    expect(extractDesignatedPathTokens('~/Documents/[2024]/a.pdf')).toEqual([
+      normalizeAccessPath('~/Documents/[2024]/a.pdf'),
+    ]);
+    expect(extractDesignatedPathTokens('https://en.wikipedia.org/wiki/Foo_(bar)/baz')).toEqual([]);
+  });
+
+  it('POO-412 R1: fullwidth punctuation splits two glued tilde paths into exactly two designations', () => {
+    expect(extractDesignatedPathTokens('~/Desktop，~/Documents')).toEqual([
+      normalizeAccessPath('~/Desktop'),
+      normalizeAccessPath('~/Documents'),
+    ]);
+  });
+
+  it('POO-412 R1: a path right-glued to CJK registers the clean path alongside the whole-tail candidate', () => {
+    const out = extractDesignatedPathTokens('先看~/Documents/a.pdf再看~/Desktop/NFC-桌面探针.txt最后结束');
+    expect(out).toContain(normalizeAccessPath('~/Documents/a.pdf'));
+    expect(out).toContain(normalizeAccessPath('~/Desktop/NFC-桌面探针.txt'));
+  });
+
+  it('POO-412 R2: paired curly quotes, angle quotes and backticks strip cleanly', () => {
+    expect(extractDesignatedPathTokens('“~/Documents”')).toEqual([normalizeAccessPath('~/Documents')]);
+    expect(extractDesignatedPathTokens('‘~/Documents’')).toEqual([normalizeAccessPath('~/Documents')]);
+    expect(extractDesignatedPathTokens('〈~/Documents〉')).toEqual([normalizeAccessPath('~/Documents')]);
+    expect(extractDesignatedPathTokens('`~/Desktop/a.pdf`')).toEqual([normalizeAccessPath('~/Desktop/a.pdf')]);
+    // A lone CLOSING curly quote rides on the path and must be stripped too.
+    expect(extractDesignatedPathTokens('~/Documents”')).toEqual([normalizeAccessPath('~/Documents')]);
+  });
+
+  it('POO-412 R2: closing punctuation after a fullwidth colon does not ride onto the path', () => {
+    expect(extractDesignatedPathTokens('“内容：~/Desktop/a.txt”')).toEqual([normalizeAccessPath('~/Desktop/a.txt')]);
+  });
+
+  it('POO-412 R1: a 50k-char CJK token without paths returns no designations (no candidate explosion)', () => {
+    const big = '帮我看一下这个流程到底应该怎么处理'.repeat(3000);
+    expect(big).not.toMatch(/\s|[/~$%A-Za-z0-9]/);
+    expect(extractDesignatedPathTokens(big)).toEqual([]);
+  });
+
+  it('POO-412 O3: Windows drive roots are never designated (lexical check, even on macOS)', () => {
+    expect(extractDesignatedPathTokens('C:/')).toEqual([]);
+    expect(extractDesignatedPathTokens('C:\\')).toEqual([]);
+    expect(extractDesignatedPathTokens('C:')).toEqual([]);
   });
 });
 

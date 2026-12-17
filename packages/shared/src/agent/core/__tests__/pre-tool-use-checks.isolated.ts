@@ -5,6 +5,7 @@
  * which are shared by both agent backends (ClaudeAgent, PiAgent).
  */
 import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { homedir } from 'node:os';
 
 // ============================================================
 // Module mocks (must be before imports of the module under test)
@@ -113,7 +114,7 @@ import {
   type PrerequisiteManagerLike,
   type LocalAccessGuardInput,
 } from '../pre-tool-use.ts';
-import { LOCAL_ACCESS_GUIDANCE, normalizeAccessPath } from '../local-access-scope.ts';
+import { DesignationStore, LOCAL_ACCESS_GUIDANCE, normalizeAccessPath } from '../local-access-scope.ts';
 
 // ============================================================
 // Test helpers
@@ -1065,8 +1066,12 @@ describe('POO-365 local file access scope guard', () => {
   it('POO-412: a bare ~ in the human message designates nothing — reading under home still prompts', () => {
     mockEffectivePermissionMode = 'ask';
     const added: string[][] = [];
-    const designated = new Set<string>();
-    const result = runPreToolUseChecks(createInput({
+    // A real DesignationStore (not a Set): the classifier consults it with
+    // the EXPANDED path (`/Users/<home>/Documents/a.md`), and `has` matches
+    // by containment — so a wrongly registered home directory WOULD match
+    // and the prompt assertion below actually bites (review R3).
+    const store = new DesignationStore();
+    const run = () => runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Documents/a.md' },
       permissionMode: 'ask',
@@ -1074,13 +1079,13 @@ describe('POO-365 local file access scope guard', () => {
         currentTurnUserMessage: 'shell 里 cd ~ 是什么意思？',
         addDesignatedPaths: (paths) => {
           added.push(paths);
-          for (const p of paths) designated.add(p);
+          for (const p of paths) store.add(p);
         },
-        designatedPaths: {
-          has: (p: string) => designated.has(p),
-        },
+        designatedPaths: store,
       }),
     }));
+
+    const result = run();
 
     // The bare `~` must not designate the home directory: the store sink
     // receives zero paths and the personal-folder card still fires.
@@ -1089,6 +1094,16 @@ describe('POO-365 local file access scope guard', () => {
     if (result.type === 'prompt') {
       expect(result.promptType).toBe('local_folder_access');
       expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+
+    // Contrast (review R3): adding the home directory to the SAME store
+    // flips this exact call to a pass-through (modify) — proof that the
+    // prompt assertion above has discriminating power.
+    store.add(homedir());
+    const contrast = run();
+    expect(contrast.type).toBe('modify');
+    if (contrast.type === 'modify') {
+      expect(contrast.input.file_path).toBe('/Users/test/Documents/a.md');
     }
   });
 

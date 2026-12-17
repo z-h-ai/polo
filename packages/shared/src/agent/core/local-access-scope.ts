@@ -2043,10 +2043,31 @@ export function deriveLastCdTarget(command: string, ctx?: LocalAccessScopeContex
 const DESIGNATION_START_DELIMITERS = new Set([';', ',', '(', ')', '[', ']', '{', '}', '"', "'", '`']);
 
 /**
- * POO-412: whether a path may start right AFTER this character inside a
- * whitespace token — after a delimiter punctuation character, or after any
- * non-ASCII character (covers CJK glued directly onto a path, e.g.
- * `帮我看~/Downloads/a.pdf`, with no punctuation at all).
+ * POO-412 (review R1): fullwidth punctuation SPLITS a whitespace token into
+ * independent substrings before any candidate is generated — two paths glued
+ * with `，` (`~/Desktop，~/Documents`) become two designations instead of one
+ * mangled token. Every character here is non-ASCII (a subset of the boundary
+ * characters below); splitting on them removes them from the candidate text
+ * entirely, because they are separators, never part of a path.
+ */
+const DESIGNATION_FULLWIDTH_SPLITS = /[，。；：！？、（）【】「」『』《》〈〉“”‘’]/;
+
+/**
+ * POO-412 (review R1): whether a character can BEGIN a path spelling —
+ * checked on the candidate start BEFORE anything is sliced, so a 50k-char
+ * CJK token costs one O(n) scan instead of an O(n²) slice-and-test at every
+ * offset. Letters admit drive-letter spellings (`C:/…`); `isPathLikeToken`
+ * filters the false positives downstream.
+ */
+function canBeginAPath(ch: string): boolean {
+  return ch === '/' || ch === '~' || ch === '$' || ch === '%' || /^[A-Za-z]$/.test(ch);
+}
+
+/**
+ * POO-412 (review R1): whether a path may start right AFTER this character
+ * inside a whitespace token — after a delimiter punctuation character, or
+ * after any non-ASCII character (covers CJK glued directly onto a path,
+ * e.g. `帮我看~/Downloads/a.pdf`, with no punctuation at all).
  */
 function isDesignationBoundaryChar(ch: string): boolean {
   const code = ch.charCodeAt(0);
@@ -2055,19 +2076,24 @@ function isDesignationBoundaryChar(ch: string): boolean {
 }
 
 /**
- * POO-412: start offsets of the path candidates inside one whitespace token
- * — the token start, right after each delimiter, and right after each
- * non-ASCII character. Each candidate runs to the END of the token: CJK
- * inside a filename (`NFC-桌面探针.txt`) must stay part of the path, while
- * ASCII letters/digits never become boundaries mid-token, so
- * `https://example.com/a/b` is never cut and never recognized.
+ * POO-412 (review R1): candidates derived from ONE slice — the whole slice
+ * (CJK inside a filename stays part of the path: `~/Desktop/NFC-桌面探针.txt`)
+ * plus, when right-glued prose follows an ASCII letter/digit
+ * (`~/Downloads/a.pdf的内容`, `…a.pdf再看…`), the clean prefix ending just
+ * before that character. The cut only fires after an ASCII alphanumeric, so
+ * a CJK segment inside a filename (`NFC-桌面探针`) is never truncated
+ * mid-name and `/Volumes/备份盘/Users/…` (slash before CJK) keeps no prefix.
  */
-function designationCandidateStarts(rawToken: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < rawToken.length - 1; i++) {
-    if (isDesignationBoundaryChar(rawToken[i] ?? '')) starts.push(i + 1);
+function designationCandidatesFromSlice(slice: string): string[] {
+  const candidates = [slice];
+  for (let i = 1; i < slice.length; i++) {
+    const ch = slice[i] ?? '';
+    if (ch.charCodeAt(0) >= 128 && /[A-Za-z0-9]/.test(slice[i - 1] ?? '')) {
+      candidates.push(slice.slice(0, i));
+      break;
+    }
   }
-  return starts;
+  return candidates;
 }
 
 /**
@@ -2077,9 +2103,15 @@ function designationCandidateStarts(rawToken: string): number[] {
  * spellings count (`/…`, `~/…`, `$HOME/…`, `$USER/…`, `%USERPROFILE%…`,
  * drive letters) — natural-language mentions of a folder never match.
  *
- * POO-412: (a) a path may also start after delimiter punctuation or any
- * non-ASCII character inside a whitespace token (glued CJK/punctuation
- * forms like `内容：/Users/x/a.pdf`); (b) the home directory itself and any
+ * POO-412: (a) fullwidth punctuation first splits each whitespace token into
+ * substrings, then a substring whose BEGINNING is already a path spelling is
+ * designated WHOLE — candidates are never cut out of its interior, so a
+ * volume-prefixed home spelling (`/Volumes/备份盘/Users/<user>/Desktop`)
+ * cannot re-designate `/Users/<user>/Desktop` and reopen the guard inside
+ * home; (b) otherwise a path may start after delimiter punctuation or any
+ * non-ASCII character (glued forms like `内容：/Users/x/a.pdf`), and each
+ * start yields the run-to-the-end candidate plus the clean right-glued
+ * prefix (`~/Downloads/a.pdf的内容`); (c) the home directory itself and any
  * of its ancestors (`~`, `~/`, `$HOME`, `/Users`, `/`, …) are NEVER
  * returned — such a spelling in a sentence would otherwise designate the
  * whole home territory and silently disable the guard inside it. Concrete
@@ -2092,23 +2124,53 @@ export function extractDesignatedPathTokens(text: string): string[] {
     if (!text || typeof text !== 'string') return [];
     const out: string[] = [];
     const seen = new Set<string>();
+    // Trailing delimiters (ASCII and fullwidth) ride along when a message
+    // glues punctuation onto the path; the path itself ends before them.
+    // Review R2: closing curly quotes, the closing angle quote and the
+    // backtick strip too (opening marks are boundaries / pre-split already).
+    const trailing = /[.,;:!?)\]}'"`，。；！？、：）】」』》〉”’]+$/u;
+    const register = (candidate: string, requireDeep: boolean): void => {
+      const token = stripSurroundingQuotes(candidate).replace(trailing, '');
+      if (!token || !isPathLikeToken(token)) return;
+      const norm = normalizeAccessPath(token);
+      if (!norm || !isAbsoluteLike(norm) || norm === '/') return;
+      // Review O3: a drive root (`C:/`, `C:\`) designates an entire disk.
+      if (/^[A-Za-z]:\/$/.test(norm)) return;
+      // Review R1: a normalized candidate without a single ASCII
+      // alphanumeric (`/否` out of `是/否`) is natural language around a
+      // slash, not a path spelling.
+      if (!/[A-Za-z0-9]/.test(norm)) return;
+      // Review R1: a path may only START mid-token when the fragment is a
+      // real location — a root-level remainder cut out of prose (`/baz` out
+      // of a URL's `(bar)/baz`, `/否` out of `是/否`) designates nothing.
+      // A pasted whole spelling (`/tmp`) keeps designating.
+      if (requireDeep && norm.split('/').filter(Boolean).length < 2) return;
+      // POO-412: never designate a home root or anything ABOVE it —
+      // `isLocalPathWithin(homeRoot, norm)` is true exactly when `norm` is
+      // the home root itself or one of its ancestors.
+      if (homeRoots().some((h) => isLocalPathWithin(h, norm))) return;
+      const key = foldPath(norm);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(norm);
+    };
     for (const rawToken of text.split(/\s+/)) {
-      for (const start of designationCandidateStarts(rawToken)) {
-        const candidate = rawToken.slice(start);
-        // Trailing delimiters (ASCII and fullwidth) ride along when a message
-        // glues punctuation onto the path; the path itself ends before them.
-        const token = stripSurroundingQuotes(candidate).replace(/[.,;:!?)\]}'"，。；！？、：）】」』》]+$/u, '');
-        if (!token || !isPathLikeToken(token)) continue;
-        const norm = normalizeAccessPath(token);
-        if (!norm || !isAbsoluteLike(norm) || norm === '/') continue;
-        // POO-412: never designate a home root or anything ABOVE it —
-        // `isLocalPathWithin(homeRoot, norm)` is true exactly when `norm` is
-        // the home root itself or one of its ancestors.
-        if (homeRoots().some((h) => isLocalPathWithin(h, norm))) continue;
-        const key = foldPath(norm);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(norm);
+      for (const sub of rawToken.split(DESIGNATION_FULLWIDTH_SPLITS)) {
+        if (!sub) continue;
+        const unquoted = stripSurroundingQuotes(sub);
+        if (unquoted && isPathLikeToken(unquoted)) {
+          // The substring IS a path spelling — designate it whole (plus the
+          // right-glued prefix); never cut candidates out of its interior.
+          for (const candidate of designationCandidatesFromSlice(unquoted)) register(candidate, false);
+          continue;
+        }
+        const n = sub.length;
+        for (let start = 0; start < n; start++) {
+          if (start > 0 && !isDesignationBoundaryChar(sub[start - 1] ?? '')) continue;
+          // Check the start character BEFORE slicing — O(n) overall.
+          if (!canBeginAPath(sub[start] ?? '')) continue;
+          for (const candidate of designationCandidatesFromSlice(sub.slice(start))) register(candidate, true);
+        }
       }
     }
     return out;
