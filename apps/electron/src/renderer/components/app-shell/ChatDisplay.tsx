@@ -645,6 +645,21 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onOpenAsset: (assetId, item) => onOpenProjectFile?.(assetId, item),
   }), [session?.id, onOpenProjectFile])
 
+  // POO-416 C3: STABLE adapters for the conversation-reference chips. The
+  // TurnCard memo comparator compares onOpenProjectAsset/onOpenProjectEntry
+  // by identity — fresh inline arrows re-rendered every completed history
+  // card on every ChatDisplay render (per streaming delta), defeating the
+  // turn structure sharing above. Adapting through stable callbacks keeps
+  // the identical forwarding behavior.
+  const handleOpenProjectAssetForTurn = useCallback(
+    (assetId: string, item?: { version?: number | null; name?: string }) => onOpenProjectAsset?.(assetId, item),
+    [onOpenProjectAsset],
+  )
+  const handleOpenProjectEntryForTurn = useCallback(
+    (entryId: string, item?: { version?: number | null; name?: string }) => onOpenProjectEntry?.(entryId, item),
+    [onOpenProjectEntry],
+  )
+
   // POO-304 (D2): the unified conversation-reference opener. Project-file /
   // fact-entry links in chat markdown open through `browserArea.openFile`
   // with a `ref`; until U2 teaches Main about refs the wire guard rejects
@@ -2283,8 +2298,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onLoadRelatedEntry={onLoadRelatedEntry}
                         // POO-304 (U3/D12): the row's item is a ProjectRefItem —
                         // adapted onto the loose chip callback shape.
-                        onOpenProjectAsset={(assetId, item) => onOpenProjectAsset?.(assetId, item)}
-                        onOpenProjectEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
+                        onOpenProjectAsset={handleOpenProjectAssetForTurn}
+                        onOpenProjectEntry={handleOpenProjectEntryForTurn}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.
                         chatTransferProgressByToolUseId={chatTransferProgressByToolUseId}
