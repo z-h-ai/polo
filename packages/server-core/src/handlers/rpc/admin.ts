@@ -1761,12 +1761,13 @@ export function registerAdminHandlers(
     }
   })
 
-  server.handle(RPC_CHANNELS.admin.VALIDATE, async () => {
-    const adminUrl = getAdminUrl()
-    if (!adminUrl) {
-      return { loggedIn: false }
-    }
-
+  // POO-415: concurrent VALIDATE calls (boot gate, pre-send check, the
+  // post-wakeup revalidation) share ONE in-flight round trip per admin origin
+  // instead of stacking duplicate request groups. Single-flight ONLY — the
+  // result is never cached and each settled run removes its own entry, so the
+  // next validate always performs a fresh remote check (an account-disabled
+  // verdict is a security decision and must never ride a stale answer).
+  const runAdminValidate = async (adminUrl: string) => {
     const manager = getCredentialManager()
     const tokenResult = await ensureValidTokens(
       adminUrl,
@@ -1812,30 +1813,50 @@ export function registerAdminHandlers(
         sessions,
         requestContext,
       )
-      let validation: Awaited<ReturnType<typeof client.validate>>
-      try {
-        validation = await client.validate(tokenResult.tokens.accessToken)
-      } catch (error) {
-        // POO-314 review F2: the refresh-boundary classification applies to
-        // the validate() call ONLY. The surrounding try used to cover the
-        // whole validated block, so a business 403 thrown by
-        // syncAdminConnections (or the capability refreshes) deleted
-        // credentials through the boundary classifier. Sync failures keep
-        // their own sync_failed path below; non-boundary validate failures
-        // fall through to the outer temporary/offline handling.
-        if (isSessionEndingRefreshBoundaryFailure(error)) {
-          const ended = await endAdminSession(
-            manager,
-            deps,
-            sessions,
-            requestContext.session,
-            'validate_failed',
-          )
-          if (!ended) return staleAdminValidationResult()
-          return { loggedIn: false, ...toAdminRpcError(error) }
-        }
-        throw error
+      // POO-415 (rule 02): the validate round trip and the two best-effort
+      // capability refreshes start AT THE SAME TIME and the handler waits for
+      // all three, so both remote caches are fresh when a SUCCESS response
+      // returns — only the serial waiting changed. Each refresh still
+      // swallows its own failure (it can never reject), so the rejection that
+      // reaches the outer catch below is still the validate() error ONLY.
+      const validateOutcome = await Promise.all([
+        (async (): Promise<
+          | { kind: 'validated'; validation: Awaited<ReturnType<typeof client.validate>> }
+          | { kind: 'ended'; error: unknown }
+          | { kind: 'stale' }
+        > => {
+          try {
+            return { kind: 'validated', validation: await client.validate(tokenResult.tokens.accessToken) }
+          } catch (error) {
+            // POO-314 review F2: the refresh-boundary classification applies to
+            // the validate() call ONLY. A business 403 thrown by
+            // syncAdminConnections (or the capability refreshes) must never
+            // delete credentials through the boundary classifier. Sync
+            // failures keep their own sync_failed path below; non-boundary
+            // validate failures fall through to the outer temporary/offline
+            // handling.
+            if (isSessionEndingRefreshBoundaryFailure(error)) {
+              const ended = await endAdminSession(
+                manager,
+                deps,
+                sessions,
+                requestContext.session,
+                'validate_failed',
+              )
+              if (!ended) return { kind: 'stale' }
+              return { kind: 'ended', error }
+            }
+            throw error
+          }
+        })(),
+        refreshGenerativeUiRemoteCapability(client, tokenResult.tokens.accessToken),
+        refreshWebAppArtifactPolicy(client, tokenResult.tokens.accessToken),
+      ]).then(([outcome]) => outcome)
+      if (validateOutcome.kind === 'stale') return staleAdminValidationResult()
+      if (validateOutcome.kind === 'ended') {
+        return { loggedIn: false, ...toAdminRpcError(validateOutcome.error) }
       }
+      const validation = validateOutcome.validation
       if (!validation.valid) {
         // POO-314: only a DEFINITE negative verdict ends the session. A bare
         // `{valid:false}` with no code (a server that has not shipped POL-333,
@@ -1880,15 +1901,11 @@ export function registerAdminHandlers(
         // same `errorCode` the other validation results use.
         return { loggedIn: false, errorCode: definiteValidateVerdictErrorCode(validation) }
       }
-      // /api/capabilities also carries the org-level generativeUI.inline
-      // toggle. VALIDATE is the production path that runs on every logged-in
-      // boot and after login (before any turn), so refresh the synchronous
-      // toggle cache here — the creator-artifact capabilities RPC alone has no
-      // production caller, which left the remote switch ineffective. The
-      // web_app artifact policy rides the same refresh (POO-102): it gates
-      // generate_app registration and the pin path.
-      await refreshGenerativeUiRemoteCapability(client, tokenResult.tokens.accessToken);
-      await refreshWebAppArtifactPolicy(client, tokenResult.tokens.accessToken);
+      // The two refreshes above also carry the org-level generativeUI.inline
+      // toggle and the web_app artifact policy (POO-102): VALIDATE is the
+      // production path that runs on every logged-in boot and after login
+      // (before any turn), and the creator-artifact capabilities RPC alone
+      // has no production caller, which left the remote switch ineffective.
       const verifiedSession = await persistVerifiedAdminUser(
         manager,
         sessions,
@@ -1954,6 +1971,24 @@ export function registerAdminHandlers(
       }
       throw error
     }
+  }
+
+  const inFlightValidations = new Map<string, ReturnType<typeof runAdminValidate>>()
+  server.handle(RPC_CHANNELS.admin.VALIDATE, async () => {
+    const adminUrl = getAdminUrl()
+    if (!adminUrl) {
+      return { loggedIn: false }
+    }
+    const existing = inFlightValidations.get(adminUrl)
+    if (existing) return existing
+    const pending = runAdminValidate(adminUrl)
+    inFlightValidations.set(adminUrl, pending)
+    void pending.catch(() => {}).finally(() => {
+      if (inFlightValidations.get(adminUrl) === pending) {
+        inFlightValidations.delete(adminUrl)
+      }
+    })
+    return pending
   })
 
   server.handle(RPC_CHANNELS.admin.LOGOUT, async () => {
@@ -4133,12 +4168,38 @@ async function persistVerifiedAdminUser(
         role: user.role,
         groupIds: user.groupIds,
       }
+      // POO-415: VALIDATE runs before every turn, so the identical verified
+      // identity used to rewrite the credential store each time. When the
+      // verified user fields match the stored tokens field-for-field, the
+      // write (and its generation advance) changes nothing observable — skip
+      // it and hand back the current snapshot unchanged. The server remains
+      // authoritative: ANY field difference still writes.
+      const verifiedIdentityMatchesStored =
+        current.userId === updated.userId
+        && current.username === updated.username
+        && (current.displayName ?? undefined) === updated.displayName
+        && current.role === updated.role
+        && storedGroupIdsEqual(current.groupIds, updated.groupIds)
+      if (verifiedIdentityMatchesStored) {
+        return sessions.createSnapshot(current)
+      }
       sessions.advanceGeneration()
       await manager.setAdminTokens(updated)
       return sessions.createSnapshot(updated)
     },
   )
   return persisted.applied ? persisted.value! : null
+}
+
+/** POO-415: strict element-wise comparison for the optional groupIds field. */
+function storedGroupIdsEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  const leftIds = left ?? []
+  const rightIds = right ?? []
+  return leftIds.length === rightIds.length
+    && leftIds.every((id, index) => id === rightIds[index])
 }
 
 class AdminCredentialDeletionError extends Error {

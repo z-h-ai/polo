@@ -2458,18 +2458,46 @@ describe('registerAdminHandlers', () => {
       displayName: 'Admin User',
     }
     configState.adminConfigVersion = 'config-v0'
-    adminClientBehavior.validate = async (accessToken: string) => ({
-      valid: true,
-      configVersion: 'config-v1',
-      user: {
-        id: 'user-1',
-        username: 'admin',
-        displayName: 'Admin User',
-        role: 'admin',
-        groupIds: [],
-      },
-      seenAccessToken: accessToken,
-    })
+    // POO-415: the validate round trip and the two capability refreshes are
+    // issued together (the token refresh still gates them all) and the
+    // response only lands after all three complete — so the config sync is
+    // issued strictly after every one of them finished. Staggered delays make
+    // a serial implementation fail the completion assertions below.
+    const completions: string[] = []
+    adminClientBehavior.validate = async (accessToken: string) => {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      completions.push('validate')
+      return {
+        valid: true,
+        configVersion: 'config-v1',
+        user: {
+          id: 'user-1',
+          username: 'admin',
+          displayName: 'Admin User',
+          role: 'admin',
+          groupIds: [],
+        },
+        seenAccessToken: accessToken,
+      }
+    }
+    adminClientBehavior.getGenerativeUiCapability = async () => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      completions.push('capabilities')
+      return {}
+    }
+    adminClientBehavior.getWebAppArtifactPolicy = async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      completions.push('artifact-policy')
+      return { enabled: true, maxBundleBytes: 512 * 1024, maxFileCount: 1 }
+    }
+    adminClientBehavior.getLlmConnections = async () => {
+      completions.push('sync')
+      return {
+        configVersion: 'config-v1',
+        connections: [adminConnection()],
+        defaultConnection: 'admin-anthropic',
+      }
+    }
     const { validate } = createHarness()
 
     const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
@@ -2478,9 +2506,15 @@ describe('registerAdminHandlers', () => {
       loggedIn: true,
       configVersion: 'config-v1',
     })
-    expect(adminClientCalls.map(call => call.method)).toEqual([
-      'refresh', 'validate', 'getGenerativeUiCapability', 'getWebAppArtifactPolicy', 'getLlmConnections',
+    expect(adminClientCalls[0]!.method).toBe('refresh')
+    // All three validated requests were issued (in some order) before the
+    // config sync — and all three COMPLETED before it was even issued.
+    expect(adminClientCalls.slice(1, 4).map(call => call.method).sort()).toEqual([
+      'getGenerativeUiCapability', 'getWebAppArtifactPolicy', 'validate',
     ])
+    expect(completions.slice(0, 3).sort()).toEqual(['artifact-policy', 'capabilities', 'validate'])
+    expect(completions[3]).toBe('sync')
+    expect(adminClientCalls[4]!.method).toBe('getLlmConnections')
     expect(adminClientCalls.find(call => call.method === 'validate')?.accessToken).toBe('fresh-access-token')
     expect(managerState.tokens).toMatchObject({
       accessToken: 'fresh-access-token',
@@ -2489,6 +2523,95 @@ describe('registerAdminHandlers', () => {
       username: 'admin',
     })
     expect(configState.adminConfigVersion).toBe('config-v1')
+  })
+
+  it('POO-415: concurrent validate calls share one in-flight round trip, without result caching', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+      role: 'admin',
+      groupIds: [],
+    }
+    // Hold the remote validate open so both callers provably overlap.
+    let releaseValidate!: () => void
+    const validateGate = new Promise<void>(resolve => { releaseValidate = resolve })
+    adminClientBehavior.validate = async () => {
+      await validateGate
+      return {
+        valid: true,
+        configVersion: 'config-v1',
+        user: {
+          id: 'user-1',
+          username: 'admin',
+          displayName: 'Admin User',
+          role: 'admin',
+          groupIds: [],
+        },
+      }
+    }
+    const { validate } = createHarness()
+
+    const first = validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    const second = validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    releaseValidate()
+    const [firstResult, secondResult] = await Promise.all([first, second])
+
+    // Same shared in-flight promise → one result object, one request group.
+    expect(firstResult).toBe(secondResult)
+    expect(firstResult).toMatchObject({ loggedIn: true, configVersion: 'config-v1' })
+    expect(adminClientCalls.filter(call => call.method === 'validate')).toHaveLength(1)
+    expect(adminClientCalls.filter(call => call.method === 'getGenerativeUiCapability')).toHaveLength(1)
+    expect(adminClientCalls.filter(call => call.method === 'getWebAppArtifactPolicy')).toHaveLength(1)
+    expect(adminClientCalls.filter(call => call.method === 'getLlmConnections')).toHaveLength(1)
+
+    // Single-flight only — a settled validate never serves the next caller
+    // from memory: the next call performs a fresh remote round trip.
+    await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(adminClientCalls.filter(call => call.method === 'validate')).toHaveLength(2)
+  })
+
+  it('POO-415: skips the credential write when the verified user matches the stored tokens field-for-field', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+      role: 'admin',
+      groupIds: [],
+    }
+    const setAdminTokensSpy = jest.spyOn(mockCredentialManager, 'setAdminTokens')
+    const { validate } = createHarness()
+
+    // Two sequential validates over an unchanged verified identity: the
+    // identity fields already match the stored tokens, so neither run
+    // rewrites the credential store.
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(setAdminTokensSpy).not.toHaveBeenCalled()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'access-token', userId: 'user-1' })
+
+    // The server stays authoritative: any identity field difference writes.
+    adminClientBehavior.validate = async () => ({
+      valid: true,
+      configVersion: 'config-v1',
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Renamed Admin',
+        role: 'admin',
+        groupIds: [],
+      },
+    })
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(setAdminTokensSpy).toHaveBeenCalledTimes(1)
+    expect(managerState.tokens).toMatchObject({ displayName: 'Renamed Admin' })
+    setAdminTokensSpy.mockRestore()
   })
 
   it('returns a revoked-token signal when refresh fails during validate', async () => {
