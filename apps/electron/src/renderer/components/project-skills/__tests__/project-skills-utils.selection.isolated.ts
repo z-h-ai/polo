@@ -165,6 +165,43 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       systemSkills: [],
     })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null, systemSlug: null })
   })
+
+  it('POO-403 R5: two live selections coexisting — priority is space > system > project (current behavior pinned)', () => {
+    // Space beats system: the live read-only space detail keeps the view and
+    // the system selection is ignored.
+    expect(resolveProjectSkillsSelection({
+      ...view,
+      isCompact: false,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: 'space-skill',
+      selectedSystemSkillSlug: 'polo-skill-creator',
+      skills: skills(['a']),
+      spaceSkills: [{ slug: 'space-skill' }],
+      systemSkills: [{ slug: 'polo-skill-creator' }],
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: 'space-skill', systemSlug: null })
+    // System beats project: the live read-only system detail keeps the view
+    // even though the project id is still set.
+    expect(resolveProjectSkillsSelection({
+      ...view,
+      isCompact: false,
+      selectedProjectSkillId: 'a',
+      selectedSpaceSkillSlug: null,
+      selectedSystemSkillSlug: 'polo-skill-creator',
+      skills: skills(['a']),
+      systemSkills: [{ slug: 'polo-skill-creator' }],
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: 'polo-skill-creator' })
+    // Same order on compact (the priority check precedes any compact branch).
+    expect(resolveProjectSkillsSelection({
+      ...view,
+      isCompact: true,
+      selectedProjectSkillId: 'a',
+      selectedSpaceSkillSlug: 'space-skill',
+      selectedSystemSkillSlug: 'polo-skill-creator',
+      skills: skills(['a']),
+      spaceSkills: [{ slug: 'space-skill' }],
+      systemSkills: [{ slug: 'polo-skill-creator' }],
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: 'space-skill', systemSlug: null })
+  })
 })
 
 // ============================================================================
@@ -578,7 +615,7 @@ describe('resolveProjectSkillsEscapeTarget (POO-393 U3 逐层退)', () => {
     })).toBe('back-to-detail')
   })
 
-  it('层 3（仅 compact）：detail → 清选中回列表（project-detail 与 space-detail 同判）', () => {
+  it('层 3（仅 compact）：detail → 清选中回列表（project-detail / space-detail / system-detail 同判）', () => {
     expect(resolveProjectSkillsEscapeTarget({
       isCompact: true,
       historyOpen: false,
@@ -590,6 +627,13 @@ describe('resolveProjectSkillsEscapeTarget (POO-393 U3 逐层退)', () => {
       historyOpen: false,
       main: 'detail',
       overlayState: 'space-detail',
+    })).toBe('back-to-list')
+    // POO-403 R5: the read-only system detail escapes through the same layer.
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: true,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'system-detail',
     })).toBe('back-to-list')
   })
 
@@ -605,6 +649,13 @@ describe('resolveProjectSkillsEscapeTarget (POO-393 U3 逐层退)', () => {
       historyOpen: false,
       main: 'detail',
       overlayState: 'space-detail',
+    })).toBe('close-view')
+    // POO-403 R5: the system detail follows the same desktop path.
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: false,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'system-detail',
     })).toBe('close-view')
   })
 

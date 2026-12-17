@@ -9,7 +9,7 @@ mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined
 GlobalRegistrator.register()
 setupI18n()
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { cleanup, fireEvent, render, screen, waitFor, within } = await import('@testing-library/react')
 const { I18nextProvider } = await import('react-i18next')
 
 const toastErrorCalls: Array<unknown[]> = []
@@ -718,11 +718,13 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     // Group title + count.
     expect(screen.getByTestId('project-skills-group-system-toggle').textContent).toContain('系统技能')
 
-    // Read-only row anatomy: a real button, selected highlight, and NO switch.
+    // Read-only row anatomy: a real button, selected highlight, and NO switch
+    // (R5: assert on the actual role INSIDE the row — the old testid query
+    // targeted a testid that never existed, so it could not fail).
     expect(row.getAttribute('role')).toBe('button')
     expect(row.getAttribute('aria-current')).toBe('true')
     expect(row.className).toContain('accent')
-    expect(screen.queryByTestId('system-skill-switch-polo-skill-creator')).toBeNull()
+    expect(within(row).queryByRole('switch')).toBeNull()
 
     // A tap opens the read-only detail with the full row payload.
     fireEvent.click(row)
