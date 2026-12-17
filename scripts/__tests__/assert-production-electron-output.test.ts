@@ -23,11 +23,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   assertDocumentTextWorkerChunkInMainOutput,
+  assertFirstScreenStaticClosureWithinBudget,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
+  assertRendererIndexHtmlIsSelfContained,
+  collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
+  FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
   findPiAgentImageMarkerProblems,
+  FORBIDDEN_INDEX_HTML_STRINGS,
   PI_AGENT_IMAGE_PATCH_FILE,
 } from '../assert-production-electron-output'
 
@@ -523,4 +528,149 @@ describe('assert-production-electron-output (POO-399 pi agent image runtime)', (
       }
     },
   )
+})
+
+/**
+ * POO-414 R6 — the first-screen gates over the built renderer output:
+ * ① index.html carries no Google Fonts origins and no localhost:8097;
+ * ② the first-screen static import closure stays within the measured budget.
+ * Positive and negative per gate; fixtures are synthetic renderer dist dirs.
+ */
+describe('assert-production-electron-output (POO-414 R6 first-screen gates)', () => {
+  const CLEAN_INDEX_HTML = `<!doctype html><html><head>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; font-src 'self' data:;">
+    <link rel="stylesheet" href="./assets/index-entry.css"></head>
+    <body><div id="root"></div><script type="module" src="./assets/index-entry.js"></script></body></html>`
+
+  function writeRendererDist(dir: string, indexHtml: string): string {
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    mkdirSync(join(dir, '.vite'), { recursive: true })
+    writeFileSync(join(dir, 'index.html'), indexHtml)
+    return dir
+  }
+
+  it('a self-contained built index.html passes the external/devtools gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      const result = assertRendererIndexHtmlIsSelfContained(root)
+      expect(result.bytes).toBeGreaterThan(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('each forbidden external/devtools string in the built index.html fails the gate, naming the string', () => {
+    for (const needle of FORBIDDEN_INDEX_HTML_STRINGS) {
+      const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+      try {
+        writeRendererDist(root, CLEAN_INDEX_HTML.replace('</head>', `${needle}</head>`))
+        expect(() => assertRendererIndexHtmlIsSelfContained(root)).toThrow(needle)
+        expect(() => assertRendererIndexHtmlIsSelfContained(root)).toThrow(/POO-414 R1\/R2/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('a missing built index.html fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      mkdirSync(join(root, 'assets'), { recursive: true })
+      expect(() => assertRendererIndexHtmlIsSelfContained(root)).toThrow(/entry HTML MISSING/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  /** Synthetic manifest: entry + one static chunk (+css) + one dynamic chunk. */
+  function writeClosureFixture(dir: string): void {
+    writeRendererDist(dir, CLEAN_INDEX_HTML)
+    writeFileSync(join(dir, '.vite', 'manifest.json'), JSON.stringify({
+      'index.html': {
+        file: 'assets/index-entry.js',
+        css: ['assets/index-entry.css'],
+        imports: ['_vendor.js'],
+        dynamicImports: ['_chart.js'],
+      },
+      '_vendor.js': { file: 'assets/vendor-abc.js', imports: [] },
+      '_chart.js': { file: 'assets/chart-def.js', imports: [] },
+    }))
+    for (const [name, bytes] of [
+      ['assets/index-entry.js', 10],
+      ['assets/index-entry.css', 20],
+      ['assets/vendor-abc.js', 30],
+      ['assets/chart-def.js', 40],
+    ] as const) {
+      writeFileSync(join(dir, name), Buffer.alloc(bytes, 1))
+    }
+  }
+
+  it('the static closure follows static imports and css, and EXCLUDES dynamic imports', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeClosureFixture(root)
+      const files = collectFirstScreenStaticClosureFiles(root).map((f) => f.replaceAll(root + '/', ''))
+      expect(files.sort()).toEqual(['assets/index-entry.css', 'assets/index-entry.js', 'assets/vendor-abc.js'])
+      const result = assertFirstScreenStaticClosureWithinBudget(root, undefined, 60)
+      expect(result.bytes).toBe(60)
+      expect(result.files).toBe(3)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a closure over the budget fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeClosureFixture(root)
+      expect(() => assertFirstScreenStaticClosureWithinBudget(root, undefined, 59)).toThrow(
+        /exceeds the budget 59 bytes/,
+      )
+      expect(() => assertFirstScreenStaticClosureWithinBudget(root, undefined, 59)).toThrow(
+        /POO-414 R5\/R6/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing manifest and a missing/unknown manifest entry fail closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/manifest MISSING or unreadable/)
+
+      writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({ 'other.html': { file: 'assets/x.js' } }))
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/no "index\.html" entry/)
+
+      writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({
+        'index.html': { file: 'assets/index-entry.js', imports: ['_ghost.js'] },
+        'assets/index-entry.js': undefined,
+      }))
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/unknown key "_ghost\.js"/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the shipped budget constant is a finite number above a plausible floor', () => {
+    // Guards against leaving the placeholder at Infinity (the gate would
+    // never fire) or setting it below the fonts-era measured floor.
+    expect(Number.isFinite(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)).toBe(true)
+    expect(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES).toBeGreaterThan(1_000_000)
+    expect(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES).toBeLessThan(20_000_000)
+  })
+
+  it('the REAL built renderer output passes both gates when a build exists', () => {
+    const rendererDist = join(REPO_ROOT, 'apps/electron/dist/renderer')
+    if (!existsSync(join(rendererDist, 'index.html')) || !existsSync(join(rendererDist, '.vite', 'manifest.json'))) {
+      console.log('[poo414] no built renderer output — run electron:build for the real-output check')
+      return
+    }
+    expect(() => assertRendererIndexHtmlIsSelfContained(rendererDist)).not.toThrow()
+    const result = assertFirstScreenStaticClosureWithinBudget(rendererDist)
+    expect(result.bytes).toBeGreaterThan(0)
+    expect(result.bytes).toBeLessThanOrEqual(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)
+  })
 })
