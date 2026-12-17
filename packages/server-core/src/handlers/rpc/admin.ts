@@ -1035,6 +1035,9 @@ export function registerAdminHandlers(
     if (existing && existing.invalidationEpoch === productSpaceSelectionInvalidationEpoch) {
       return existing.promise
     }
+    // The epoch this resolve started under — the reference the sync's
+    // pre-clear commit epoch is compared against below.
+    const resolveStartEpoch = productSpaceSelectionInvalidationEpoch
     const pending = (async (): Promise<ProductSpaceConnectionSelection> => {
       const synced = await syncAdminConnections({
         adminUrl, manager: getCredentialManager(), sessions, deps,
@@ -1042,14 +1045,16 @@ export function registerAdminHandlers(
       })
       if (!synced.defaultConnection) throw new Error('Space compute is not ready')
       const selection = { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
-      // POO-415 review: the sync reports the invalidation epoch it observed
-      // at its commit. An invalidation that landed AFTER that commit — the
-      // concurrent other-path sync that submitted a newer table, or a session
-      // end — must not let THIS resolve write its captured table into the
-      // cache. The commit-epoch read and this write are synchronous with the
-      // commit's own (optional) clear, so the resolver's own digest clear
-      // never invalidates its own fresh result.
-      if (synced.selectionCacheEpochAtCommit === productSpaceSelectionInvalidationEpoch) {
+      // POO-415 review: the sync reports the invalidation epoch observed at
+      // its commit BEFORE its own optional digest clear. Only when that
+      // equals the epoch this resolve STARTED under was the table still the
+      // latest committed one for the whole flight — any intervening
+      // invalidation (the concurrent other-path sync that submitted a newer
+      // table, a session end, or this older sync's own digest clear when it
+      // lands after the newer commit) makes the two differ and fences the
+      // stale result out of the cache. A resolve with no intervening
+      // invalidation — the cold-start first sync included — still caches.
+      if (synced.selectionCacheEpochAtCommit === resolveStartEpoch) {
         productSpaceSelectionCache.set(cacheKey, {
           selection,
           expiresAt: Date.now() + PRODUCT_SPACE_SELECTION_TTL_MS,
@@ -1059,7 +1064,7 @@ export function registerAdminHandlers(
     })()
     inFlightProductSpaceSelections.set(cacheKey, {
       promise: pending,
-      invalidationEpoch: productSpaceSelectionInvalidationEpoch,
+      invalidationEpoch: resolveStartEpoch,
     })
     void pending.catch(() => {}).finally(() => {
       if (inFlightProductSpaceSelections.get(cacheKey)?.promise === pending) {
@@ -4803,11 +4808,13 @@ async function syncAdminConnections(args: {
   session: AdminSessionSnapshot
   /**
    * POO-415 review: the compute-selection invalidation epoch observed at this
-   * sync's commit — read synchronously right after the commit's own optional
-   * digest clear. The selection resolver compares it against the live epoch
-   * before writing the cache, so an invalidation that landed after the commit
-   * (the concurrent other-path sync that submitted a newer table) fences the
-   * stale in-flight result out of the cache.
+   * sync's commit, BEFORE its own optional digest clear. The selection
+   * resolver requires it to equal the epoch its in-flight resolve was
+   * STARTED under: any invalidation that landed while the resolve was in
+   * flight — including the older sync's own digest clear when it commits
+   * after a newer table — makes the two differ and fences the stale result
+   * out of the cache. A resolve whose sync commits with no intervening
+   * invalidation (the cold-start first sync included) still caches.
    */
   selectionCacheEpochAtCommit: number
 }> {
@@ -4919,16 +4926,18 @@ async function syncAdminConnections(args: {
     const committedDigest = adminConnectionsCommitDigest(response.connections, response.configVersion)
     const shouldFireListener = committedDigest !== lastFiredAdminConnectionsDigest
     lastFiredAdminConnectionsDigest = committedDigest
-    // POO-415 review: captured synchronously in the commit's block — the
-    // commit, its optional digest clear and this read cannot interleave, so
-    // this is exactly the epoch this sync's table was the latest committed
-    // one under. Everything that invalidates AFTER the commit bumps past it.
-    let selectionCacheEpochAtCommit = productSpaceSelectionInvalidationEpoch
+    // POO-415 review: captured synchronously in the commit's block BEFORE
+    // this sync's own optional digest clear — the commit, its optional clear
+    // and this read cannot interleave. This is the epoch the in-flight
+    // selection resolve was started under iff NO other path committed a
+    // changed table (or otherwise invalidated) while it was in flight: an
+    // older sync that lands its commit AFTER the newer table and fires its
+    // own digest clear cannot re-earn freshness through its own bump.
+    const selectionCacheEpochAtCommit = productSpaceSelectionInvalidationEpoch
     if (shouldFireListener) {
       // POO-415: the committed connection table (slugs, default models,
       // configVersion) changed — any cached compute selection may be stale.
       clearProductSpaceSelectionCache()
-      selectionCacheEpochAtCommit = productSpaceSelectionInvalidationEpoch
       try {
         await adminConnectionsSyncedListener?.()
       } catch (error) {
