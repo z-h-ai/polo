@@ -8,25 +8,37 @@
  * - a chunk load failure or renderer error inside the chunk shows the
  *   placeholder with a retry affordance — scoped to exactly this boundary,
  *   the rest of the page keeps working (PERFR-04);
- * - retry remounts the children with a fresh lazy instance, which re-runs the
- *   dynamic import. Modern Chromium does not cache failed module fetches, so
- *   a retry genuinely refetches the chunk.
+ * - the boundary OWNS the loader (`createLazyComponent`) and re-executes
+ *   `React.lazy(loader)` on every retry. React 18.3 stores a lazy component's
+ *   load state on a module-level payload: once that payload is `Rejected` it
+ *   is terminal — the same lazy instance re-throws the cached error on every
+ *   render and never calls the loader again, so remounting an element (a new
+ *   key, a different parent) cannot recover. Building a fresh lazy instance
+ *   gives the retry a clean payload and genuinely re-runs the dynamic import;
+ *   modern Chromium does not cache failed module fetches.
  */
 
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '../../lib/utils'
 
-interface LazyBoundaryProps {
+type LazyComponent<TProps> = React.LazyExoticComponent<React.ComponentType<TProps>>
+
+export interface LazyBoundaryProps<TProps> {
   /** Same-size placeholder shown while loading and behind the failure state. */
   placeholder: React.ReactNode
-  /** The lazily loaded content. */
-  children: React.ReactNode
+  /**
+   * Builds a fresh lazy component. Called once on mount and once per retry —
+   * must return a NEW `React.lazy(...)` instance each call.
+   */
+  createLazyComponent: () => LazyComponent<TProps>
+  /** Renders the current lazy component instance with its props. */
+  children: (lazyComponent: LazyComponent<TProps>) => React.ReactNode
 }
 
-interface BoundaryState {
+interface BoundaryState<TProps> {
   failed: boolean
-  attempt: number
+  lazyComponent: LazyComponent<TProps>
 }
 
 /** Visible only while failed: retry affordance layered over the placeholder. */
@@ -55,21 +67,27 @@ function LazyFailureState({ placeholder, onRetry }: { placeholder: React.ReactNo
 }
 
 /**
- * Class boundary owning the failure/attempt state (function components cannot
- * reset cleanly from getDerivedStateFromError across retries).
+ * Class boundary owning the failure state and the current lazy instance
+ * (function components cannot reset cleanly from getDerivedStateFromError
+ * across retries).
  */
-class LazyBoundaryClass extends React.Component<
-  LazyBoundaryProps,
-  BoundaryState
+class LazyBoundaryClass<TProps> extends React.Component<
+  LazyBoundaryProps<TProps>,
+  BoundaryState<TProps>
 > {
-  state: BoundaryState = { failed: false, attempt: 0 }
+  state: BoundaryState<TProps> = { failed: false, lazyComponent: this.props.createLazyComponent() }
 
-  static getDerivedStateFromError(): Partial<BoundaryState> {
+  // Static members cannot reference the class type parameter, so the success
+  // case is spelled out; it is assignable to Partial<BoundaryState<TProps>>.
+  static getDerivedStateFromError(): { failed: true } {
     return { failed: true }
   }
 
   retry = () => {
-    this.setState((previous) => ({ failed: false, attempt: previous.attempt + 1 }))
+    // A rejected lazy payload is terminal; the only recovery is a new lazy
+    // instance that re-runs the loader (see header comment).
+    const freshLazyComponent = this.props.createLazyComponent()
+    this.setState({ failed: false, lazyComponent: freshLazyComponent })
   }
 
   render() {
@@ -78,15 +96,12 @@ class LazyBoundaryClass extends React.Component<
     }
     return (
       <React.Suspense fallback={this.props.placeholder}>
-        {/* attempt key: remount on retry so React.lazy re-runs its loader */}
-        <React.Fragment key={this.state.attempt}>
-          {this.props.children}
-        </React.Fragment>
+        {this.props.children(this.state.lazyComponent)}
       </React.Suspense>
     )
   }
 }
 
-export function LazyBoundary({ placeholder, children }: LazyBoundaryProps) {
-  return <LazyBoundaryClass placeholder={placeholder}>{children}</LazyBoundaryClass>
+export function LazyBoundary<TProps>(props: LazyBoundaryProps<TProps>) {
+  return <LazyBoundaryClass {...props} />
 }

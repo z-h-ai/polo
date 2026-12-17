@@ -11,9 +11,11 @@ import { LazyBoundary } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 import type { ShikiDiffViewerProps } from './ShikiDiffViewer'
 
-const ShikiDiffViewer = React.lazy(() =>
-  import('./ShikiDiffViewer').then((module) => ({ default: module.ShikiDiffViewer })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyShikiDiffViewer = () =>
+  React.lazy(() =>
+    import('./ShikiDiffViewer').then((module) => ({ default: module.ShikiDiffViewer })),
+  )
 
 export type { ShikiDiffViewerProps } from './ShikiDiffViewer'
 
@@ -29,8 +31,11 @@ function DiffViewerPlaceholder({ className }: { className?: string }) {
 
 export function LazyShikiDiffViewer(props: ShikiDiffViewerProps) {
   return (
-    <LazyBoundary placeholder={<DiffViewerPlaceholder className={props.className} />}>
-      <ShikiDiffViewer {...props} />
+    <LazyBoundary
+      placeholder={<DiffViewerPlaceholder className={props.className} />}
+      createLazyComponent={createLazyShikiDiffViewer}
+    >
+      {(ShikiDiffViewer) => <ShikiDiffViewer {...props} />}
     </LazyBoundary>
   )
 }

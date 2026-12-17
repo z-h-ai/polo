@@ -11,9 +11,11 @@ import * as React from 'react'
 import { LazyBoundary } from '../lazy/LazyBoundary'
 import { CodeBlock } from './CodeBlock'
 
-const MarkdownDiffBlock = React.lazy(() =>
-  import('./MarkdownDiffBlock').then((module) => ({ default: module.MarkdownDiffBlock })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyMarkdownDiffBlock = () =>
+  React.lazy(() =>
+    import('./MarkdownDiffBlock').then((module) => ({ default: module.MarkdownDiffBlock })),
+  )
 
 export interface MarkdownDiffBlockProps {
   /** Raw diff text from the markdown code block */
@@ -23,8 +25,11 @@ export interface MarkdownDiffBlockProps {
 
 export function LazyMarkdownDiffBlock({ code, className }: MarkdownDiffBlockProps) {
   return (
-    <LazyBoundary placeholder={<CodeBlock code={code} language="diff" mode="full" className={className} />}>
-      <MarkdownDiffBlock code={code} className={className} />
+    <LazyBoundary
+      placeholder={<CodeBlock code={code} language="diff" mode="full" className={className} />}
+      createLazyComponent={createLazyMarkdownDiffBlock}
+    >
+      {(MarkdownDiffBlock) => <MarkdownDiffBlock code={code} className={className} />}
     </LazyBoundary>
   )
 }

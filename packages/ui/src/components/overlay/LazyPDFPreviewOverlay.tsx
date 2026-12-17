@@ -15,9 +15,11 @@ import { LazyBoundary } from '../lazy/LazyBoundary'
 import { PreviewOverlay } from './PreviewOverlay'
 import type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'
 
-const PDFPreviewOverlay = React.lazy(() =>
-  import('./PDFPreviewOverlay').then((module) => ({ default: module.PDFPreviewOverlay })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyPDFPreviewOverlay = () =>
+  React.lazy(() =>
+    import('./PDFPreviewOverlay').then((module) => ({ default: module.PDFPreviewOverlay })),
+  )
 
 export type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'
 
@@ -51,8 +53,11 @@ function PdfOverlayLoadingPlaceholder(props: PDFPreviewOverlayProps) {
 
 export function LazyPDFPreviewOverlay(props: PDFPreviewOverlayProps) {
   return (
-    <LazyBoundary placeholder={<PdfOverlayLoadingPlaceholder {...props} />}>
-      <PDFPreviewOverlay {...props} />
+    <LazyBoundary
+      placeholder={<PdfOverlayLoadingPlaceholder {...props} />}
+      createLazyComponent={createLazyPDFPreviewOverlay}
+    >
+      {(PDFPreviewOverlay) => <PDFPreviewOverlay {...props} />}
     </LazyBoundary>
   )
 }

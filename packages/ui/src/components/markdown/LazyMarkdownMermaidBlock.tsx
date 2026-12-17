@@ -14,9 +14,11 @@ import * as React from 'react'
 import { LazyBoundary } from '../lazy/LazyBoundary'
 import { CodeBlock } from './CodeBlock'
 
-const MarkdownMermaidBlock = React.lazy(() =>
-  import('./MarkdownMermaidBlock').then((module) => ({ default: module.MarkdownMermaidBlock })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyMarkdownMermaidBlock = () =>
+  React.lazy(() =>
+    import('./MarkdownMermaidBlock').then((module) => ({ default: module.MarkdownMermaidBlock })),
+  )
 
 export interface MarkdownMermaidBlockProps {
   code: string
@@ -40,14 +42,16 @@ export function LazyMarkdownMermaidBlock({ code, className, showExpandButton = t
     <CodeBlock code={code} language="mermaid" mode="full" className={className} />
   )
   return (
-    <LazyBoundary placeholder={sourceBlock}>
-      <MarkdownMermaidBlock
-        code={code}
-        className={className}
-        showExpandButton={showExpandButton}
-        tapToOpen={tapToOpen}
-        minHeight={minHeight}
-      />
+    <LazyBoundary placeholder={sourceBlock} createLazyComponent={createLazyMarkdownMermaidBlock}>
+      {(MarkdownMermaidBlock) => (
+        <MarkdownMermaidBlock
+          code={code}
+          className={className}
+          showExpandButton={showExpandButton}
+          tapToOpen={tapToOpen}
+          minHeight={minHeight}
+        />
+      )}
     </LazyBoundary>
   )
 }

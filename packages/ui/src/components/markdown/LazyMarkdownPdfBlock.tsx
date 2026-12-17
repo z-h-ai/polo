@@ -11,9 +11,11 @@ import * as React from 'react'
 import { LazyBoundary } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 
-const MarkdownPdfBlock = React.lazy(() =>
-  import('./MarkdownPdfBlock').then((module) => ({ default: module.MarkdownPdfBlock })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyMarkdownPdfBlock = () =>
+  React.lazy(() =>
+    import('./MarkdownPdfBlock').then((module) => ({ default: module.MarkdownPdfBlock })),
+  )
 
 export interface MarkdownPdfBlockProps {
   code: string
@@ -34,8 +36,11 @@ function PdfLoadingPlaceholder({ className }: { className?: string }) {
 
 export function LazyMarkdownPdfBlock({ code, className }: MarkdownPdfBlockProps) {
   return (
-    <LazyBoundary placeholder={<PdfLoadingPlaceholder className={className} />}>
-      <MarkdownPdfBlock code={code} className={className} />
+    <LazyBoundary
+      placeholder={<PdfLoadingPlaceholder className={className} />}
+      createLazyComponent={createLazyMarkdownPdfBlock}
+    >
+      {(MarkdownPdfBlock) => <MarkdownPdfBlock code={code} className={className} />}
     </LazyBoundary>
   )
 }

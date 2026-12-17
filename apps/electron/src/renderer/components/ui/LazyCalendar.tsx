@@ -12,9 +12,11 @@ import { LazyBoundary } from '@polo-ai/ui'
 import type { DayPicker } from 'react-day-picker'
 import { cn } from '@/lib/utils'
 
-const Calendar = React.lazy(() =>
-  import('./calendar').then((module) => ({ default: module.Calendar })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyCalendar = () =>
+  React.lazy(() =>
+    import('./calendar').then((module) => ({ default: module.Calendar })),
+  )
 
 /** Same props as the real calendar; type-only import, erased at runtime. */
 type CalendarProps = React.ComponentProps<typeof DayPicker>
@@ -43,8 +45,11 @@ function CalendarPlaceholder({ className }: { className?: string }) {
 
 export function LazyCalendar({ className, ...props }: CalendarProps) {
   return (
-    <LazyBoundary placeholder={<CalendarPlaceholder className={className} />}>
-      <Calendar className={className} {...props} />
+    <LazyBoundary
+      placeholder={<CalendarPlaceholder className={className} />}
+      createLazyComponent={createLazyCalendar}
+    >
+      {(Calendar) => <Calendar className={className} {...props} />}
     </LazyBoundary>
   )
 }

@@ -11,9 +11,11 @@ import { LazyBoundary } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 import type { UnifiedDiffViewerProps } from './UnifiedDiffViewer'
 
-const UnifiedDiffViewer = React.lazy(() =>
-  import('./UnifiedDiffViewer').then((module) => ({ default: module.UnifiedDiffViewer })),
-)
+/** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
+const createLazyUnifiedDiffViewer = () =>
+  React.lazy(() =>
+    import('./UnifiedDiffViewer').then((module) => ({ default: module.UnifiedDiffViewer })),
+  )
 
 export type { UnifiedDiffViewerProps } from './UnifiedDiffViewer'
 
@@ -29,8 +31,11 @@ function DiffViewerPlaceholder({ className }: { className?: string }) {
 
 export function LazyUnifiedDiffViewer(props: UnifiedDiffViewerProps) {
   return (
-    <LazyBoundary placeholder={<DiffViewerPlaceholder className={props.className} />}>
-      <UnifiedDiffViewer {...props} />
+    <LazyBoundary
+      placeholder={<DiffViewerPlaceholder className={props.className} />}
+      createLazyComponent={createLazyUnifiedDiffViewer}
+    >
+      {(UnifiedDiffViewer) => <UnifiedDiffViewer {...props} />}
     </LazyBoundary>
   )
 }
