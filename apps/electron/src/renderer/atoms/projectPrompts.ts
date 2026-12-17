@@ -85,8 +85,11 @@ export function refreshProjectPrompts(): Promise<void> {
 /** What one ppromptList round-trip may answer (the 304 marker included). */
 type PpromptListResult = ListProjectPromptsResponse | { notModified: true; revision: string | null }
 
-/** One in-flight list load per scope key — every instance shares the promise. */
-const inFlightLoads = new Map<string, Promise<void>>()
+/** One in-flight list load per scope key — every instance shares the promise.
+ * The `forced` flag is what a forced refresh compares against: it must never
+ * join (and resolve from) an older NON-forced load that predates the
+ * mutation the forced refresh is answering. */
+const inFlightLoads = new Map<string, { promise: Promise<void>; forced: boolean }>()
 
 /** POO-415: mount/scope-change/focus refresh throttle — a success younger
  * than this (with no error since) skips the refetch, matching the
@@ -122,7 +125,18 @@ export function useProjectPrompts(
     // view-open stack (or several mounted consumers) joins the one request
     // instead of firing one IPC per hook instance.
     const shared = inFlightLoads.get(key)
-    if (shared) return shared
+    if (shared) {
+      // POO-415 review: a FORCED load must never join an older non-forced
+      // in-flight load — that load was issued before the directory mutation
+      // the forced refresh is answering, so joining it would resolve the
+      // save path with the pre-mutation list. Wait for it to settle, then
+      // issue a fresh request. Forced in-flight loads stay shared (the
+      // refreshProjectPrompts() fan-out dedupes on them).
+      if (options?.force && !shared.forced) {
+        return shared.promise.then(() => load(options))
+      }
+      return shared.promise
+    }
     // POO-415: 上次成功加载 30s 内且无错误 → 跳过（挂载/范围变化/聚焦触发
     // 的反复进出不再每次都拉一遍目录）。失败后（loadFailed）与 force 路径
     // （refreshProjectPrompts() 的保存/删除/选中流程）不受限。
@@ -141,7 +155,10 @@ export function useProjectPrompts(
       // only write under the key this load was issued for.
       if (scopeRef.current && projectPromptsScopeKey(scopeRef.current) !== key) return
       // P2-4: a conditional-request 304 keeps the LAST-GOOD list — only the
-      // health and the (possibly refreshed) revision are written.
+      // health and the (possibly refreshed) revision are written. POO-415
+      // review: the 304 IS a server-confirmed freshness receipt, so it also
+      // refreshes the throttle window — otherwise a notModified round trip
+      // leaves `loadedAt` stale and every later trigger re-fetches.
       if ('notModified' in result) {
         const prev = store.get(projectPromptsAtomFamily(key))
         store.set(projectPromptsAtomFamily(key), {
@@ -149,7 +166,7 @@ export function useProjectPrompts(
           canReview: prev.canReview,
           revision: result.revision ?? prev.revision,
           loadFailed: false,
-          loadedAt: prev.loadedAt,
+          loadedAt: Date.now(),
         })
         return
       }
@@ -173,9 +190,9 @@ export function useProjectPrompts(
         loadedAt: prev.loadedAt,
       })
     }).finally(() => {
-      if (inFlightLoads.get(key) === request) inFlightLoads.delete(key)
+      if (inFlightLoads.get(key)?.promise === request) inFlightLoads.delete(key)
     })
-    inFlightLoads.set(key, request)
+    inFlightLoads.set(key, { promise: request, forced: options?.force === true })
     return request
   }, [key, store])
 
