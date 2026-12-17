@@ -2478,7 +2478,13 @@ describe('registerAdminHandlers', () => {
     // issued strictly after every one of them finished. Staggered delays make
     // a serial implementation fail the completion assertions below.
     const completions: string[] = []
+    // POO-415 review: completion order alone cannot distinguish "issued in
+    // parallel" from "issued serially, completed in the same order" — record
+    // how many completions had landed when EACH request was ISSUED. Parallel
+    // issue means all three saw an empty completion list.
+    const issueOffsets: Record<string, number> = {}
     adminClientBehavior.validate = async (accessToken: string) => {
+      issueOffsets.validate = completions.length
       await new Promise(resolve => setTimeout(resolve, 10))
       completions.push('validate')
       return {
@@ -2495,11 +2501,13 @@ describe('registerAdminHandlers', () => {
       }
     }
     adminClientBehavior.getGenerativeUiCapability = async () => {
+      issueOffsets.capabilities = completions.length
       await new Promise(resolve => setTimeout(resolve, 5))
       completions.push('capabilities')
       return {}
     }
     adminClientBehavior.getWebAppArtifactPolicy = async () => {
+      issueOffsets['artifact-policy'] = completions.length
       await new Promise(resolve => setTimeout(resolve, 20))
       completions.push('artifact-policy')
       return { enabled: true, maxBundleBytes: 512 * 1024, maxFileCount: 1 }
@@ -2528,6 +2536,9 @@ describe('registerAdminHandlers', () => {
     ])
     expect(completions.slice(0, 3).sort()).toEqual(['artifact-policy', 'capabilities', 'validate'])
     expect(completions[3]).toBe('sync')
+    // POO-415 review: all three were issued while NOTHING had completed yet
+    // — a serial issue would see its predecessors' completions on the wire.
+    expect(issueOffsets).toEqual({ validate: 0, capabilities: 0, 'artifact-policy': 0 })
     expect(adminClientCalls[4]!.method).toBe('getLlmConnections')
     expect(adminClientCalls.find(call => call.method === 'validate')?.accessToken).toBe('fresh-access-token')
     expect(managerState.tokens).toMatchObject({
