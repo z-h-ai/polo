@@ -187,7 +187,7 @@ const sampleBrowserExternalMissingPermissionRequest: PermissionRequest = {
         { key: 'site', value: 'bailian.console.aliyun.com' },
         { key: 'title', value: '模型服务与算力管理控制台' },
       ],
-      command: 'click 「保存并发布」',
+      command: 'click @e21',
       scope: 'once',
     },
   },
