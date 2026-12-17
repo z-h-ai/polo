@@ -54,10 +54,11 @@ import {
   enqueueDocumentTextConversion,
   EXTRACT_DOCUMENT_TEXT_LIMITS,
   type DocumentTextWorkerHandle,
+  type LocalDocumentTextResult,
 } from './document-text-runner'
 
 export { convertDocumentTextInWorker, documentTextWorkerFactory, enqueueDocumentTextConversion, EXTRACT_DOCUMENT_TEXT_LIMITS }
-export type { DocumentTextWorkerHandle }
+export type { DocumentTextWorkerHandle, LocalDocumentTextResult }
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.file.READ,

@@ -94,14 +94,22 @@ export const documentTextWorkerFactory = {
  * POO-413 review (M3): caller-opted failure diagnostics for LOCAL consumers.
  * The `file:extract-document-text` RPC channel must NEVER pass this (its
  * closed status set is the interface contract — the raw converter error never
- * crosses the wire); the office attachment conversion opts in so its
- * diagnostic record can distinguish an old-format .doc from a corrupt or
- * encrypted file again.
+ * crosses the wire); the office attachment conversion opts in.
  */
 export interface ConvertDocumentTextOptions {
   /** Attach the raw failure message to `failed` / `timeout` results. */
   includeFailureReason?: boolean
 }
+
+/**
+ * POO-413 review (N4): the caller-opted failure-reason extension, LOCAL to
+ * this runner on purpose. `ExtractDocumentTextResult` itself is the RPC wire
+ * DTO (re-exported toward the renderer) and must stay closed — its contract
+ * comment promises the raw error never crosses the wire, and only callers
+ * that explicitly opt in via {@link ConvertDocumentTextOptions} ever see a
+ * `reason`.
+ */
+export type LocalDocumentTextResult = ExtractDocumentTextResult & { reason?: string }
 
 /**
  * POO-318 — one conversion on one one-shot worker, against the wall-clock
@@ -122,13 +130,13 @@ export function convertDocumentTextInWorker(
   safePath: string,
   logger: HandlerDeps['platform']['logger'],
   options?: ConvertDocumentTextOptions,
-): Promise<ExtractDocumentTextResult> {
-  return new Promise<ExtractDocumentTextResult>((resolveResult) => {
+): Promise<LocalDocumentTextResult> {
+  return new Promise<LocalDocumentTextResult>((resolveResult) => {
     const worker = documentTextWorkerFactory.create(workerScript)
     let settled = false
     let budgetTimer: ReturnType<typeof setTimeout> | undefined
 
-    const settle = (result: ExtractDocumentTextResult): Promise<void> => {
+    const settle = (result: LocalDocumentTextResult): Promise<void> => {
       if (settled) return Promise.resolve()
       settled = true
       if (budgetTimer !== undefined) clearTimeout(budgetTimer)
