@@ -2034,11 +2034,58 @@ export function deriveLastCdTarget(command: string, ctx?: LocalAccessScopeContex
 }
 
 /**
+ * POO-412: ASCII punctuation after which a path spelling may start inside a
+ * whitespace token. Fullwidth punctuation and any non-ASCII character are
+ * boundaries too (see {@link isDesignationBoundaryChar}). ASCII `:` is
+ * deliberately absent — URLs (`https://…`) must not be split into
+ * `/`-leading fragments, and `file:/…` stays whole (a known limitation).
+ */
+const DESIGNATION_START_DELIMITERS = new Set([';', ',', '(', ')', '[', ']', '{', '}', '"', "'", '`']);
+
+/**
+ * POO-412: whether a path may start right AFTER this character inside a
+ * whitespace token — after a delimiter punctuation character, or after any
+ * non-ASCII character (covers CJK glued directly onto a path, e.g.
+ * `帮我看~/Downloads/a.pdf`, with no punctuation at all).
+ */
+function isDesignationBoundaryChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code >= 128) return true;
+  return DESIGNATION_START_DELIMITERS.has(ch);
+}
+
+/**
+ * POO-412: start offsets of the path candidates inside one whitespace token
+ * — the token start, right after each delimiter, and right after each
+ * non-ASCII character. Each candidate runs to the END of the token: CJK
+ * inside a filename (`NFC-桌面探针.txt`) must stay part of the path, while
+ * ASCII letters/digits never become boundaries mid-token, so
+ * `https://example.com/a/b` is never cut and never recognized.
+ */
+function designationCandidateStarts(rawToken: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < rawToken.length - 1; i++) {
+    if (isDesignationBoundaryChar(rawToken[i] ?? '')) starts.push(i + 1);
+  }
+  return starts;
+}
+
+/**
  * POO-365 unit 2: extract the path-shaped words of a HUMAN-WRITTEN message
  * (rule 01 — "在人写的消息里贴出它的完整路径"). Purely lexical; the caller
  * feeds the result into a session {@link DesignationStore}. Only strict path
  * spellings count (`/…`, `~/…`, `$HOME/…`, `$USER/…`, `%USERPROFILE%…`,
  * drive letters) — natural-language mentions of a folder never match.
+ *
+ * POO-412: (a) a path may also start after delimiter punctuation or any
+ * non-ASCII character inside a whitespace token (glued CJK/punctuation
+ * forms like `内容：/Users/x/a.pdf`); (b) the home directory itself and any
+ * of its ancestors (`~`, `~/`, `$HOME`, `/Users`, `/`, …) are NEVER
+ * returned — such a spelling in a sentence would otherwise designate the
+ * whole home territory and silently disable the guard inside it. Concrete
+ * paths UNDER home keep designating. Attachments and the selected working
+ * directory enter the store through the user's explicit action elsewhere
+ * and are unaffected.
  */
 export function extractDesignatedPathTokens(text: string): string[] {
   try {
@@ -2046,16 +2093,23 @@ export function extractDesignatedPathTokens(text: string): string[] {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const rawToken of text.split(/\s+/)) {
-      // Trailing delimiters (ASCII and fullwidth) ride along when a message
-      // glues punctuation onto the path; the path itself ends before them.
-      const token = stripSurroundingQuotes(rawToken).replace(/[.,;:!?)\]}'"，。；！？、：）】」』》]+$/u, '');
-      if (!token || !isPathLikeToken(token)) continue;
-      const norm = normalizeAccessPath(token);
-      if (!norm || !isAbsoluteLike(norm) || norm === '/') continue;
-      const key = foldPath(norm);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(norm);
+      for (const start of designationCandidateStarts(rawToken)) {
+        const candidate = rawToken.slice(start);
+        // Trailing delimiters (ASCII and fullwidth) ride along when a message
+        // glues punctuation onto the path; the path itself ends before them.
+        const token = stripSurroundingQuotes(candidate).replace(/[.,;:!?)\]}'"，。；！？、：）】」』》]+$/u, '');
+        if (!token || !isPathLikeToken(token)) continue;
+        const norm = normalizeAccessPath(token);
+        if (!norm || !isAbsoluteLike(norm) || norm === '/') continue;
+        // POO-412: never designate a home root or anything ABOVE it —
+        // `isLocalPathWithin(homeRoot, norm)` is true exactly when `norm` is
+        // the home root itself or one of its ancestors.
+        if (homeRoots().some((h) => isLocalPathWithin(h, norm))) continue;
+        const key = foldPath(norm);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(norm);
+      }
     }
     return out;
   } catch (error) {

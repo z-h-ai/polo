@@ -13,7 +13,7 @@
  */
 import { describe, it, expect } from 'bun:test';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   classifyBashCommand,
   classifyLocalToolCall,
@@ -22,6 +22,7 @@ import {
   normalizeAccessPath,
   deriveLastCdTarget,
   collectToolPathValues,
+  extractDesignatedPathTokens,
   DesignationStore,
   FolderMemory,
   LOCAL_ACCESS_GUIDANCE,
@@ -763,6 +764,67 @@ describe('explicit designation', () => {
   it('plain array designation works', () => {
     const result = classifyBashCommand('ls ~/Downloads', baseContext({ designatedPaths: ['~/Downloads'] }));
     expect(result.action).toBe('allow');
+  });
+});
+
+// ============================================================
+// 9b. extractDesignatedPathTokens (rule 01 / POO-412)
+// ============================================================
+
+describe('extractDesignatedPathTokens', () => {
+  const HOME_PARENT = dirname(HOME);
+
+  it('never designates the home directory itself or its ancestors (POO-412)', () => {
+    for (const spelling of ['~', '~/', '$HOME', '${HOME}', HOME, HOME_PARENT, '/']) {
+      expect(extractDesignatedPathTokens(spelling)).toEqual([]);
+    }
+  });
+
+  it('never designates home spellings embedded in a sentence (POO-412)', () => {
+    const sentences = [
+      'shell 里 cd ~ 是什么意思？',
+      'cd ~/ 然后看看',
+      'cd $HOME 然后看看',
+      'cd ${HOME} 然后看看',
+      `我的主目录是 ${HOME} 请注意`,
+      `从 ${HOME_PARENT} 往下找`,
+      '从 / 开始找',
+    ];
+    for (const sentence of sentences) {
+      expect(extractDesignatedPathTokens(sentence)).toEqual([]);
+    }
+  });
+
+  it('still designates concrete paths under home (POO-412 regression guard)', () => {
+    expect(extractDesignatedPathTokens('~/Documents/a.pdf')).toEqual([join(HOME, 'Documents', 'a.pdf')]);
+    expect(extractDesignatedPathTokens(`${HOME}/project/x`)).toEqual([join(HOME, 'project', 'x')]);
+  });
+
+  it('recognizes an absolute path glued to fullwidth punctuation without a space (POO-412)', () => {
+    const glued = `读一下这个文件，原样告诉我内容：${HOME}/Desktop/NFC-桌面探针.txt`;
+    expect(extractDesignatedPathTokens(glued)).toEqual([join(HOME, 'Desktop', 'NFC-桌面探针.txt')]);
+  });
+
+  it('recognizes tilde paths glued to CJK characters and brackets (POO-412)', () => {
+    expect(extractDesignatedPathTokens('帮我看~/Downloads/a.pdf')).toEqual([join(HOME, 'Downloads', 'a.pdf')]);
+    expect(extractDesignatedPathTokens('路径是~/Documents/a.pdf。')).toEqual([join(HOME, 'Documents', 'a.pdf')]);
+    expect(extractDesignatedPathTokens('（~/Downloads/x.pdf）')).toEqual([join(HOME, 'Downloads', 'x.pdf')]);
+  });
+
+  it('does not designate URLs — no boundary at ASCII colon or between ASCII letters and /', () => {
+    expect(extractDesignatedPathTokens('看 https://example.com/a/b 和 http://x.y/z')).toEqual([]);
+  });
+
+  it('does not designate file:/ spellings — known limitation: ASCII colon is never a boundary', () => {
+    expect(extractDesignatedPathTokens('file:/Users/x/y')).toEqual([]);
+  });
+
+  it('keeps order and deduplicates across a mixed message', () => {
+    const text = `先看 ~/Downloads/a.pdf 再看 ${HOME}/Documents/b.md 最后 ~/Downloads/a.pdf`;
+    expect(extractDesignatedPathTokens(text)).toEqual([
+      join(HOME, 'Downloads', 'a.pdf'),
+      join(HOME, 'Documents', 'b.md'),
+    ]);
   });
 });
 

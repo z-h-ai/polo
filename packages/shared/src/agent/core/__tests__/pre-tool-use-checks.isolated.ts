@@ -113,7 +113,7 @@ import {
   type PrerequisiteManagerLike,
   type LocalAccessGuardInput,
 } from '../pre-tool-use.ts';
-import { LOCAL_ACCESS_GUIDANCE } from '../local-access-scope.ts';
+import { LOCAL_ACCESS_GUIDANCE, normalizeAccessPath } from '../local-access-scope.ts';
 
 // ============================================================
 // Test helpers
@@ -1060,6 +1060,65 @@ describe('POO-365 local file access scope guard', () => {
     expect(added.length).toBeGreaterThan(0);
     expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/report.pdf'))).toBe(true);
     expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/other.txt'))).toBe(true);
+  });
+
+  it('POO-412: a bare ~ in the human message designates nothing — reading under home still prompts', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const designated = new Set<string>();
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: 'shell 里 cd ~ 是什么意思？',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) designated.add(p);
+        },
+        designatedPaths: {
+          has: (p: string) => designated.has(p),
+        },
+      }),
+    }));
+
+    // The bare `~` must not designate the home directory: the store sink
+    // receives zero paths and the personal-folder card still fires.
+    expect(added.flat().length).toBe(0);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('POO-412: a path glued to a fullwidth colon (no space) becomes a designation — no card', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const designated = new Set<string>();
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/NFC-桌面探针.txt' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '读一下这个文件，原样告诉我内容：~/Desktop/NFC-桌面探针.txt',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) designated.add(p);
+        },
+        designatedPaths: {
+          has: (p: string) => designated.has(p),
+        },
+      }),
+    }));
+
+    // The glued `~/Desktop/…` spelling is extracted and designated, so the
+    // read of exactly that path proceeds without the folder card.
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Desktop/NFC-桌面探针.txt')]);
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Desktop/NFC-桌面探针.txt');
+    }
   });
 
   it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
