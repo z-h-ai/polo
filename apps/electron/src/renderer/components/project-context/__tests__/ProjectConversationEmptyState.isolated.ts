@@ -535,7 +535,11 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     expect(navigatedTo).toEqual(['session:session-1'])
     // POO-415: the session is registered and loaded before navigation, so the
     // first send fires immediately after navigate() — no fixed handoff delay.
-    await waitFor(() => expect(calls.sendCalls).toBe(1))
+    // POO-415 review: asserted DIRECTLY (no waitFor) — the send must already
+    // have happened by the time the create receipt was observed; a timer-
+    // based handoff would leave sendCalls at 0 here and the waitFor would
+    // paper over it.
+    expect(calls.sendCalls).toBe(1)
   })
 
   it('a failed create sends NOTHING and the next send retries the create (never fabricates a session)', async () => {
