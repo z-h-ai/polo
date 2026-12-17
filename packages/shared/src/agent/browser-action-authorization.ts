@@ -749,19 +749,26 @@ export class BrowserActionAuthorization {
         // refuse on its own: submit inputs always confirm; submit BUTTONS
         // confirm only when they have no readable text, because a labeled
         // button's text is already covered by the dangerous-word check
-        // （提交型控件：input 一律确认，button 无可读文字才确认）. The
-        // input arm is unconditional on purpose: HTMLButtonElement.type
-        // DEFAULTS to 'submit', so facts.inputType alone is 'submit' for
-        // every plain <button> — without facts.tag === 'input' the gate
-        // would strip the agreement from nearly every agreed click.
-        const labellessSubmit = facts.inputType === 'submit'
-            && (facts.tag === 'input' || !facts.name.trim());
+        // （提交型控件：input 一律确认，button 无可读文字才确认）.
+        // Readable text means at least one letter or number: a name of pure
+        // emoji, icon-font private-use characters (U+F0C7) or zero-width
+        // space renders nothing readable, so it counts as label-less.
+        // <input type=image> submits the form exactly like type=submit, so
+        // BOTH input arms confirm unconditionally; the button arm is
+        // label-gated. The facts.tag === 'input' arm is unconditional on
+        // purpose: HTMLButtonElement.type DEFAULTS to 'submit', so
+        // facts.inputType alone is 'submit' for every plain <button> —
+        // without it the gate would strip the agreement from nearly every
+        // agreed click.
+        const hasReadableText = /\p{L}|\p{N}/u.test(facts.name);
+        const isSubmitControl = ['submit', 'image'].includes(facts.inputType)
+            && (facts.tag === 'input' || !hasReadableText);
         const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
             && policy.policy.autoAcceptEnabled
             && !facts.incomplete
             && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
             && agreementVerdict === null
-            && !labellessSubmit
+            && !isSubmitControl
             && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
         // or it asked 'auto' but this second check refused (rule 5: no

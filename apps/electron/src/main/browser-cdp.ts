@@ -995,8 +995,8 @@ export class BrowserCDP {
           if (labelText) return labelText;
           // POO-400 DEFECT-02: <input> has no innerText, so button-type
           // inputs show their value as the only visible label and image
-          // inputs show their alt — the SAME order the accessibility name
-          // uses, so these branches run BEFORE placeholder and title: a
+          // inputs show their alt — value/alt outrank placeholder and title
+          // here, as they do in the accessibility name of these elements: a
           // submit button that also carries placeholder/title attributes
           // must be named 「保存」, not 「搜索」/「查看」. Without these
           // branches the card falls back to the positional sentence and the
@@ -1004,8 +1004,9 @@ export class BrowserCDP {
           // <input type=submit value=保存>.
           // The DOM value property is read on purpose: a dirty value IS
           // the currently displayed label for button/reset/submit inputs.
-          // Gated on localName (tagName lowercases in XHTML documents) of
-          // the INPUT element itself: a plain <button> keeps its existing
+          // Gated on localName — tagName keeps document case (lowercase in
+          // XHTML, uppercase in HTML) while localName is always lowercase —
+          // of the INPUT element itself: a plain <button> keeps its existing
           // probe result — its label already reaches facts.name through
           // innerText and its value attribute is only invisible fallback
           // text, so it must not leak into the card.
@@ -1061,6 +1062,11 @@ export class BrowserCDP {
     // button, date-field internals) can match the hit Chromium reports
     // there — the one class OBS-01a's host-resolution regressed. Both stages
     // run the IDENTICAL comparison string; nothing else is loosened.
+    // COVERAGE HONESTY: stage 2 is NOT exercised by the e2e fixtures (they
+    // contain no UA-shadow-internal targets) — it is a fallback kept to
+    // preserve the pre-OBS-01a behavior for that class. If Chromium were to
+    // report a ShadowRoot itself for such a hit, the comparison simply
+    // misses again and the action is refused — safe either way.
     const target=await this.send('DOM.resolveNode',{backendNodeId:Number(targetId)})
     const matchDeclaration='function(hit){return this===hit||this.contains(hit)}'
     const hitMatches=async (includeUserAgentShadowDOM:boolean):Promise<boolean>=>{

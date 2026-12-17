@@ -892,6 +892,25 @@ describe('BrowserCDP', () => {
       // text; this pins the input-only gate.
       expect(probe.call(q('plain'))).toBe('')
       expect(probe.call(q('typed'))).toBe('')
+      // Pin the localName gate itself with stub `this` objects: happy-dom
+      // uppercases tagName even in XML documents, so DOM elements alone
+      // cannot separate a tagName gate from a localName gate. The XML stub
+      // (tagName lowercase 'input') must still pass; the button stub must
+      // never leak its value attribute.
+      const stub = (overrides: Record<string, unknown>) => ({
+        nodeType: 1,
+        getAttribute: (attr: string) => (attr === 'type' ? 'submit' : null),
+        value: '保存',
+        alt: '',
+        ...overrides,
+      }) as any
+      // HTML input: tagName uppercase, localName lowercase → value branch.
+      expect(probe.call(stub({ localName: 'input', tagName: 'INPUT' }))).toBe('保存')
+      // XML input: tagName keeps document case (lowercase) — the gate must
+      // still match via localName.
+      expect(probe.call(stub({ localName: 'input', tagName: 'input' }))).toBe('保存')
+      // A button never leaks its value attribute, whatever tagName claims.
+      expect(probe.call(stub({ localName: 'button', tagName: 'input', value: '表单值' }))).toBe('')
     })
 
     /** Shared mock for the two-stage landing hit: DOM.getNodeForLocation
