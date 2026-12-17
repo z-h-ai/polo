@@ -833,6 +833,50 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       }
     });
 
+    it('POO-412 rule 14: Pi in allow-all mode with the capability bit false denies a personal-folder read without any card (unattended)', async () => {
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'ws-poo412-unattended', name: 'Poo412', rootPath: '/tmp/poo412-pi-unattended' } as never,
+        session: {
+          id: `${TEST_SESSION_ID}-pi-unattended`,
+          workspaceRootPath: '/tmp/poo412-pi-unattended',
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        } as never,
+        isHeadless: true,
+      });
+      try {
+        // Rule 14: unattended in EVERY mode — the pipeline still returns the
+        // prompt and the agent denies it directly, even in allow-all.
+        initializeModeState(`${TEST_SESSION_ID}-pi-unattended`, 'allow-all');
+        // Default: allowLocalFolderAsking = false (automation / headless /
+        // mini …) — deliberately NOT set to true here.
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+        };
+        const sent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+
+        await (agent as unknown as {
+          handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        }).handlePreToolUseRequest({
+          requestId: 'pi-perm-poo412-2',
+          toolName: 'Read',
+          input: { file_path: '~/Documents/a.md' },
+        });
+
+        // No card; the model gets the rule-11 unattended guidance instead.
+        expect(requests).toHaveLength(0);
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo412-2', action: 'block' });
+        expect(String((sent.at(-1) as { reason?: string }).reason)).toContain('Unattended session');
+      } finally {
+        agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi-unattended`);
+      }
+    });
+
     it('POO-412: Claude in allow-all mode with the capability bit lets a personal-folder read through with zero cards (rule 13)', async () => {
       const root = await mkdtemp(join(tmpdir(), 'poo412-claude-allowall-'));
       const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
@@ -866,6 +910,9 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       } finally {
         duringQuery = undefined;
         agent.destroy();
+        // ClaudeAgent self-initializes its mode state — clean it up like the
+        // Pi cases above do.
+        cleanupModeState(`${TEST_SESSION_ID}-allowall`);
         await rm(root, { recursive: true, force: true });
       }
     });

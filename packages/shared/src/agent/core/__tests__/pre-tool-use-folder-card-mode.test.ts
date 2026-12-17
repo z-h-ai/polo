@@ -9,7 +9,10 @@
  * `mode-manager` state (no mocks), initializing it per case like
  * `mode-session-state.test.ts` does, and cleaning up in every finally.
  */
-import { describe, it, expect, beforeEach } from 'bun:test';
+import { describe, it, expect, beforeEach, beforeAll, afterAll } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { initializeModeState, cleanupModeState } from '../../mode-manager.ts';
 import { runPreToolUseChecks, type PreToolUseInput, type PermissionManagerLike, type PrerequisiteManagerLike } from '../pre-tool-use.ts';
 import { LOCAL_ACCESS_GUIDANCE } from '../local-access-scope.ts';
@@ -51,6 +54,34 @@ function createInput(overrides?: Partial<PreToolUseInput>): PreToolUseInput {
 }
 
 describe('POO-412 folder card vs the real permission-mode check', () => {
+  let configDir: string;
+
+  beforeAll(() => {
+    // The real mode check merges the app-level default permissions from
+    // POLO_AI_CONFIG_DIR (see permissions-config.ts getAppPermissionsDir —
+    // the env var is read when the config is first loaded, not at import).
+    // Point it at a temp dir with a MINIMAL default.json so the read-only
+    // allowlist is deterministic instead of reading this machine's real
+    // ~/.polo-ai/permissions/default.json. The built-in SAFE_MODE_CONFIG
+    // fallback has NO bash patterns by design, so without this file even
+    // `ls` would be mode-blocked.
+    configDir = mkdtempSync(join(tmpdir(), 'poo412-perms-'));
+    mkdirSync(join(configDir, 'permissions'), { recursive: true });
+    writeFileSync(
+      join(configDir, 'permissions', 'default.json'),
+      JSON.stringify({
+        version: 'poo412-test',
+        allowedBashPatterns: [{ pattern: '^ls\\b', comment: 'List directory contents' }],
+      })
+    );
+    process.env.POLO_AI_CONFIG_DIR = configDir;
+  });
+
+  afterAll(() => {
+    delete process.env.POLO_AI_CONFIG_DIR;
+    rmSync(configDir, { recursive: true, force: true });
+  });
+
   beforeEach(() => {
     cleanupModeState(SESSION_ID);
   });
@@ -65,8 +96,7 @@ describe('POO-412 folder card vs the real permission-mode check', () => {
         localAccess: { allowAskingUser: true },
       }));
 
-      expect(result.type).not.toBe('prompt');
-      expect(result.type).not.toBe('block');
+      expect(result.type).toBe('allow');
     } finally {
       cleanupModeState(SESSION_ID);
     }

@@ -933,7 +933,11 @@ describe('POO-365 local file access scope guard', () => {
     mockIsReadOnlyBashCommandWithConfig.mockImplementation(() => false);
   });
 
-  /** Minimal scope context — no designations, no memory, no asking gate. */
+  /**
+   * Minimal scope context — no designations, no memory; defaults to an
+   * ATTENDED session (POO-412: `allowAskingUser: true`; pass `false` or
+   * drop the bit via `localAccess: {}` for the unattended rule-14 cases).
+   */
   function scopeContext(overrides?: Partial<LocalAccessGuardInput>): LocalAccessGuardInput {
     return { allowAskingUser: true, ...overrides };
   }
@@ -1152,6 +1156,9 @@ describe('POO-365 local file access scope guard', () => {
       expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
     }
     expect(debugMessages.some(m => m.includes('allowed without card'))).toBe(true);
+    // Rule 13 + lazy expansion: the guard's discarded expansion is gone — the
+    // `~` path is expanded exactly once (pipeline step 5a).
+    expect(debugMessages.filter(m => m.includes('Expanding path')).length).toBe(1);
     // Rule 13: the "confirming" log must not fire on the allowed path.
     expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
   });
@@ -1187,7 +1194,9 @@ describe('POO-365 local file access scope guard', () => {
       localAccess: scopeContext(),
     }));
 
-    expect(result.type).not.toBe('prompt');
+    // Deterministic: Bash does no ~ expansion, so the call falls through to
+    // the plain allow result.
+    expect(result.type).toBe('allow');
   });
 
   it('safe mode + attended: Read of a personal folder returns the expanded modify — no card (rule 13)', () => {
@@ -1214,7 +1223,9 @@ describe('POO-365 local file access scope guard', () => {
       localAccess: scopeContext(),
     }));
 
-    expect(result.type).not.toBe('prompt');
+    // Deterministic: Glob IS a path tool, so step 5a expands `path` and the
+    // call comes back as the expanded modify — never a prompt.
+    expect(result.type).toBe('modify');
   });
 
   it('allow-all + capability bit missing: the pipeline still returns the prompt — fail closed on the non-ask modes too', () => {
@@ -1255,6 +1266,102 @@ describe('POO-365 local file access scope guard', () => {
     }));
 
     expect(result.type).toBe('call_llm_intercept');
+  });
+
+  // ----------------------------------------------------------
+  // POO-412 (rule 14): the mode × capability-bit matrix is fail-closed —
+  // in EVERY mode (allow-all, safe AND ask) an unattended session (bit false
+  // or missing) still gets the confirm prompt, which the agent turns into
+  // the rule-11 unattended deny.
+  // ----------------------------------------------------------
+
+  it('safe + capability bit false: the pipeline still returns the prompt — fail closed (rule 14)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('safe + capability bit missing: the pipeline still returns the prompt — fail closed (rule 14)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: {},
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('ask + capability bit false: the pipeline still returns the prompt — fail closed (rule 14)', () => {
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  // ----------------------------------------------------------
+  // POO-412 + NFC-14: external (non-startup) /Volumes mounts sit in the
+  // same personal-folder tier. The pipeline context carries no
+  // `startupVolumeName`, so the classifier detects the startup volume via
+  // mount metadata; `/Volumes/Backup` is a non-startup volume name.
+  // ----------------------------------------------------------
+
+  it('external volume + allow-all + attended: Read on /Volumes/Backup is allowed without a card (rule 13)', () => {
+    const debugMessages: string[] = [];
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '/Volumes/Backup/x.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+      onDebug: (msg) => debugMessages.push(msg),
+    }));
+
+    // Not a prompt: the absolute volume path needs no ~ expansion, so the
+    // call falls through to the plain allow result.
+    expect(result.type).toBe('allow');
+    expect(debugMessages.some(m => m.includes('allowed without card'))).toBe(true);
+    expect(debugMessages.some(m => m.includes('/Volumes/Backup'))).toBe(true);
+    expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
+  });
+
+  it('external volume + ask + attended: Read on /Volumes/Backup returns the folder prompt (rule 12)', () => {
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '/Volumes/Backup/x.txt' },
+      permissionMode: 'ask',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toContain('/Volumes/Backup');
+    }
   });
 });
 
