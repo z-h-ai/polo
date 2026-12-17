@@ -7,7 +7,7 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 import type { UnifiedDiffViewerProps } from './UnifiedDiffViewer'
 
@@ -15,7 +15,7 @@ import type { UnifiedDiffViewerProps } from './UnifiedDiffViewer'
 const createLazyUnifiedDiffViewer = () =>
   React.lazy(() =>
     loadChunkWithFreshUrl(() => import('./UnifiedDiffViewer'))().then((module) => ({
-      default: module.UnifiedDiffViewer,
+      default: pickChunkExport(module, 'UnifiedDiffViewer') as typeof import('./UnifiedDiffViewer')['UnifiedDiffViewer'],
     })),
   )
 

@@ -7,7 +7,7 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 import type { ShikiDiffViewerProps } from './ShikiDiffViewer'
 
@@ -15,7 +15,7 @@ import type { ShikiDiffViewerProps } from './ShikiDiffViewer'
 const createLazyShikiDiffViewer = () =>
   React.lazy(() =>
     loadChunkWithFreshUrl(() => import('./ShikiDiffViewer'))().then((module) => ({
-      default: module.ShikiDiffViewer,
+      default: pickChunkExport(module, 'ShikiDiffViewer') as typeof import('./ShikiDiffViewer')['ShikiDiffViewer'],
     })),
   )
 

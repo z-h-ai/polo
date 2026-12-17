@@ -11,14 +11,14 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from '../lazy/LazyBoundary'
 import { CodeBlock } from './CodeBlock'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyMarkdownMermaidBlock = () =>
   React.lazy(() =>
     loadChunkWithFreshUrl(() => import('./MarkdownMermaidBlock'))().then((module) => ({
-      default: module.MarkdownMermaidBlock,
+      default: pickChunkExport(module, 'MarkdownMermaidBlock') as typeof import('./MarkdownMermaidBlock')['MarkdownMermaidBlock'],
     })),
   )
 

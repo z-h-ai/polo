@@ -11,6 +11,13 @@
  * No JSX on purpose: the standard lane sweep lists `git ls-files '*.test.ts'`,
  * so this file stays extension- and syntax-compatible with it (createElement
  * instead of JSX).
+ *
+ * The retry helpers are covered here too: `failedChunkUrl` parsing, the
+ * per-original-url fallback memoization in `loadChunkWithFreshUrl`,
+ * `pickChunkExport` over both namespace shapes (the direct chunk namespace and
+ * Rollup's facade `{ a: { X } }`, which the fallback's raw import sees for
+ * statically-referenced chunks), and the full failure → retry → content path
+ * through a wrapper-shaped loader.
  * Run per-file: `bun test --isolate ./packages/ui/src/components/lazy/__tests__/LazyBoundary.retry.test.ts`
  */
 
@@ -21,7 +28,7 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 
 const React = await import('react')
 const { render, fireEvent, cleanup, waitFor } = await import('@testing-library/react')
-const { LazyBoundary, failedChunkUrl, loadChunkWithFreshUrl } = await import('../LazyBoundary')
+const { LazyBoundary, failedChunkUrl, loadChunkWithFreshUrl, pickChunkExport } = await import('../LazyBoundary')
 
 afterEach(cleanup)
 
@@ -224,5 +231,113 @@ describe('LazyBoundary retry through loadChunkWithFreshUrl (Chromium failed-fetc
     expect(importUrls[1]?.startsWith(`${chunkUrl}?retry=`)).toBe(true)
     expect(queryByTestId('lazy-block-failed')).toBeNull()
     expect(queryByTestId('lazy-placeholder')).toBeNull()
+    expect(loaderBox.calls).toBe(4) // 2 load attempts + 2 fresh-url imports
+  })
+})
+
+describe('pickChunkExport (direct vs Rollup facade namespace)', () => {
+  const X = (props: { label: string }) => React.createElement('div', null, props.label)
+
+  it('resolves the export from the direct chunk namespace `{ X }`', () => {
+    expect(pickChunkExport({ X }, 'X')).toBe(X)
+  })
+
+  it('resolves the export from a Rollup facade namespace `{ M, a: { X }, l }`', () => {
+    expect(pickChunkExport({ M: {}, a: { X }, l: {} }, 'X')).toBe(X)
+  })
+
+  it('throws naming the missing export and the available ones', () => {
+    expect(() => pickChunkExport({ M: {}, l: {} }, 'X')).toThrow('lazy chunk has no export "X" (exports: M, l)')
+  })
+})
+
+describe('lazy wrapper composition (loadChunkWithFreshUrl + pickChunkExport)', () => {
+  it('facade-shaped fallback namespace → content renders (the production chunk shape)', async () => {
+    // unique url: successful fallbacks stay memoized per original url, so a
+    // url reused from an earlier test would skip the importByUrl path entirely
+    const chunkUrl = 'file:///app.asar/assets/FacadeChunk-abc123.js'
+    let attempts = 0
+    const importUrls: string[] = []
+    const Content = (props: { label: string }) =>
+      React.createElement('div', { 'data-testid': 'lazy-content' }, props.label)
+    // Rollup rewrites the main-path import of a statically-referenced chunk to
+    // pick its facade export; it fails with the same Chromium message, and the
+    // fallback's raw import returns the facade namespace `{ M, a: { X }, l }`.
+    const loader = loadChunkWithFreshUrl(() => {
+      attempts += 1
+      return Promise.reject(new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`))
+    }, (url) => {
+      importUrls.push(url)
+      return Promise.resolve({ M: {}, a: { X: Content }, l: {} })
+    })
+    const loaderBox = {
+      createLazyComponent: () =>
+        React.lazy(() => loader().then((m) => ({ default: pickChunkExport(m, 'X') }))),
+      get calls() {
+        return attempts + importUrls.length
+      },
+    }
+    const { findByTestId, queryByTestId } = renderBoundary(loaderBox)
+    // first mount already recovers through the fresh-url fallback + facade pick
+    expect((await findByTestId('lazy-content')).textContent).toBe('loaded')
+    expect(queryByTestId('lazy-block-failed')).toBeNull()
+    expect(attempts).toBe(1)
+    expect(importUrls).toHaveLength(1)
+    expect(loaderBox.calls).toBe(2)
+  })
+})
+
+describe('loadChunkWithFreshUrl fallback memoization (per original url)', () => {
+  it('two loaders failing on the same original url share one fallback import', async () => {
+    const chunkUrl = 'file:///app.asar/assets/MemoSharedChunk-abc123.js'
+    const failure = new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`)
+    const importUrls: string[] = []
+    let resolveFallback!: (ns: unknown) => void
+    const loader = loadChunkWithFreshUrl(() => Promise.reject(failure), (url) => {
+      importUrls.push(url)
+      return new Promise((resolve) => {
+        resolveFallback = resolve
+      })
+    })
+    const first = loader()
+    const second = loader()
+    // both loaders are async: drain one macrotask so both catch handlers have
+    // reached the memo lookup before asserting
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(importUrls).toHaveLength(1)
+    const shared = { default: 'shared' }
+    resolveFallback(shared)
+    expect(await first).toBe(shared)
+    expect(await second).toBe(shared)
+  })
+
+  it('a failed fallback is evicted, so the next attempt initiates a new one', async () => {
+    const chunkUrl = 'file:///app.asar/assets/MemoFailChunk-def456.js'
+    const failure = new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`)
+    const importUrls: string[] = []
+    const loader = loadChunkWithFreshUrl(() => Promise.reject(failure), (url) => {
+      importUrls.push(url)
+      return Promise.reject(new Error('fallback failed too'))
+    })
+    await expect(loader()).rejects.toThrow('fallback failed too')
+    await expect(loader()).rejects.toThrow('fallback failed too')
+    // each rejected fallback was evicted, so every attempt really initiated a
+    // new fallback import (its ?retry= timestamp differs in practice, where a
+    // user click separates the attempts; within one millisecond it may not)
+    expect(importUrls).toHaveLength(2)
+  })
+
+  it('a successful fallback stays memoized for the document lifetime', async () => {
+    const chunkUrl = 'file:///app.asar/assets/MemoOkChunk-ghi789.js'
+    const failure = new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`)
+    const importUrls: string[] = []
+    const loaded = { default: 'chunk' }
+    const loader = loadChunkWithFreshUrl(() => Promise.reject(failure), (url) => {
+      importUrls.push(url)
+      return Promise.resolve(loaded)
+    })
+    expect(await loader()).toBe(loaded)
+    expect(await loader()).toBe(loaded)
+    expect(importUrls).toHaveLength(1)
   })
 })

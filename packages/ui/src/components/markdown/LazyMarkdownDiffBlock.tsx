@@ -8,14 +8,14 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from '../lazy/LazyBoundary'
 import { CodeBlock } from './CodeBlock'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyMarkdownDiffBlock = () =>
   React.lazy(() =>
     loadChunkWithFreshUrl(() => import('./MarkdownDiffBlock'))().then((module) => ({
-      default: module.MarkdownDiffBlock,
+      default: pickChunkExport(module, 'MarkdownDiffBlock') as typeof import('./MarkdownDiffBlock')['MarkdownDiffBlock'],
     })),
   )
 

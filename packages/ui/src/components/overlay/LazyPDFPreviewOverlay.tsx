@@ -11,7 +11,7 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { FileText, Loader2 } from 'lucide-react'
-import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from '../lazy/LazyBoundary'
 import { PreviewOverlay } from './PreviewOverlay'
 import type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'
 
@@ -19,7 +19,7 @@ import type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'
 const createLazyPDFPreviewOverlay = () =>
   React.lazy(() =>
     loadChunkWithFreshUrl(() => import('./PDFPreviewOverlay'))().then((module) => ({
-      default: module.PDFPreviewOverlay,
+      default: pickChunkExport(module, 'PDFPreviewOverlay') as typeof import('./PDFPreviewOverlay')['PDFPreviewOverlay'],
     })),
   )
 

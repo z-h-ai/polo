@@ -29,6 +29,17 @@
  * of Chromium's "Failed to fetch dynamically imported module: <url>" message;
  * non-fetch errors (renderer errors, other browsers' shapes) carry no url and
  * propagate untouched.
+ *
+ * Two limits of that fallback, both load-bearing:
+ * - it only refreshes the url of the chunk file the dynamic import ITSELF
+ *   fetched. When the failure is in a file that chunk statically imports, the
+ *   sub-chunk url is unchanged and stays cache-rejected — this boundary
+ *   cannot recover that; it needs a higher-level reset (e.g. app reload).
+ * - the fallback imports the raw chunk, while Rollup may have rewritten the
+ *   main-path import of a statically-referenced chunk to pick a facade export
+ *   (`import(...).then(e => e.a)`), so the two promise results have DIFFERENT
+ *   namespace shapes. Consumers must extract the component through
+ *   `pickChunkExport`, never read it off the namespace directly.
  */
 
 import * as React from 'react'
@@ -37,32 +48,42 @@ import { cn } from '../../lib/utils'
 
 type LazyComponent<TProps> = React.LazyExoticComponent<React.ComponentType<TProps>>
 
-/** Prefix of Chromium's dynamic-import failure message, before the module url. */
-const FAILED_FETCH_PREFIX = 'Failed to fetch dynamically imported module:'
+/** Chromium's dynamic-import failure message: prefix + the failed module url. */
+const FAILED_FETCH_PATTERN = /^Failed to fetch dynamically imported module: (\S+)/
 
 /**
  * Extracts the failed module url from a dynamic-import rejection, e.g.
  * `Failed to fetch dynamically imported module: file:///…/assets/X-abc123.js`
- * (trailing whitespace/quotes stripped). Returns `null` when the error carries
- * no parsable url — non-fetch errors are not retryable this way.
+ * (anchored to the message start; trailing whitespace/quotes stripped).
+ * Returns `null` when the error carries no parsable url — non-fetch errors
+ * are not retryable this way.
  */
 export function failedChunkUrl(error: unknown): string | null {
   if (!(error instanceof Error)) return null
-  const prefixIndex = error.message.indexOf(FAILED_FETCH_PREFIX)
-  if (prefixIndex === -1) return null
-  const url = error.message
-    .slice(prefixIndex + FAILED_FETCH_PREFIX.length)
-    .trimStart()
-    .replace(/[\s'"]+$/, '')
-  return url.length > 0 ? url : null
+  const match = FAILED_FETCH_PATTERN.exec(error.message)
+  const url = match?.[1]?.replace(/[\s'"]+$/, '')
+  return url ? url : null
 }
+
+/**
+ * Per-original-url memo of in-flight/done fallback imports. The original url
+ * keeps returning the cached failure for the document lifetime, so every
+ * mount/retry of every boundary would otherwise re-fetch and re-evaluate the
+ * whole chunk under yet another timestamp; sharing one fallback promise keeps
+ * that at most once per url. A failed fallback is evicted so the next attempt
+ * really re-initiates.
+ */
+const freshUrlImports = new Map<string, Promise<unknown>>()
 
 /**
  * Wraps a chunk loader so a failed-fetch retry can actually succeed: the
  * failed url is re-imported with a `?retry=<ts>` query (Chromium caches failed
  * module fetches by url for the document lifetime — see the header comment —
- * so only an unseen url triggers a real fetch). Non-fetch errors rethrow as-is.
- * `importByUrl` exists for test injection only.
+ * so only an unseen url triggers a real fetch). Fallback imports are memoized
+ * per original url (see `freshUrlImports`). The fallback resolves to the
+ * chunk's RAW namespace, which may differ from the main path's Rollup facade
+ * shape — extract the component with `pickChunkExport`. Non-fetch errors
+ * rethrow as-is. `importByUrl` exists for test injection only.
  */
 export function loadChunkWithFreshUrl<TModule>(
   load: () => Promise<TModule>,
@@ -74,9 +95,36 @@ export function loadChunkWithFreshUrl<TModule>(
     } catch (error) {
       const url = failedChunkUrl(error)
       if (!url) throw error
-      return importByUrl(url + (url.includes('?') ? '&' : '?') + 'retry=' + Date.now())
+      let freshImport = freshUrlImports.get(url)
+      if (!freshImport) {
+        freshImport = importByUrl(url + (url.includes('?') ? '&' : '?') + 'retry=' + Date.now())
+        freshUrlImports.set(url, freshImport)
+        // Success stays memoized (an imported module never needs refreshing
+        // again); failure frees the slot so the next retry picks a new url.
+        freshImport.catch(() => {
+          if (freshUrlImports.get(url) === freshImport) freshUrlImports.delete(url)
+        })
+      }
+      return freshImport as Promise<TModule>
     }
   }
+}
+
+/**
+ * Resolves a named export from either namespace shape the two load paths
+ * produce: the direct chunk namespace `{ X }`, or Rollup's facade shape
+ * `{ a: { X } }` that the fallback's raw `import()` sees for chunks whose
+ * main-path import was rewritten to `import(...).then(e => e.a)`.
+ */
+export function pickChunkExport(ns: object, name: string): unknown {
+  const direct = (ns as Record<string, unknown>)[name]
+  if (direct !== undefined) return direct
+  for (const value of Object.values(ns as Record<string, unknown>)) {
+    if (typeof value === 'object' && value !== null && name in value) {
+      return (value as Record<string, unknown>)[name]
+    }
+  }
+  throw new Error(`lazy chunk has no export "${name}" (exports: ${Object.keys(ns).join(', ')})`)
 }
 
 export interface LazyBoundaryProps<TProps> {

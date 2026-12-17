@@ -186,7 +186,7 @@ export {
 } from './components/code-viewer'
 
 // Lazy content boundaries (POO-414 R5)
-export { LazyBoundary, failedChunkUrl, loadChunkWithFreshUrl } from './components/lazy/LazyBoundary'
+export { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from './components/lazy/LazyBoundary'
 
 // Terminal components
 export {

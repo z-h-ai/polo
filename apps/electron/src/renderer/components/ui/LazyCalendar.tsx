@@ -8,7 +8,7 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary, loadChunkWithFreshUrl } from '@polo-ai/ui'
+import { LazyBoundary, loadChunkWithFreshUrl, pickChunkExport } from '@polo-ai/ui'
 import type { DayPicker } from 'react-day-picker'
 import { cn } from '@/lib/utils'
 
@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils'
 const createLazyCalendar = () =>
   React.lazy(() =>
     loadChunkWithFreshUrl(() => import('./calendar'))().then((module) => ({
-      default: module.Calendar,
+      default: pickChunkExport(module, 'Calendar') as typeof import('./calendar')['Calendar'],
     })),
   )
 
