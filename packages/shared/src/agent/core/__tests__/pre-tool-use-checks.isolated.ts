@@ -1286,6 +1286,127 @@ describe('POO-365 local file access scope guard', () => {
       expect(other.promptType).toBe('local_folder_access');
       expect(other.folderKeys).toEqual(['~/Desktop']);
     }
+
+    // Contrast (review R5): registering the Desktop folder itself on the
+    // SAME store flips the exact same call to a pass-through — proof the
+    // prompt assertion above bites.
+    store.add(normalizeAccessPath('~/Desktop'));
+    expect(run('~/Desktop/其他.pdf').type).toBe('modify');
+  });
+
+  it('POO-412 R5: prose glued after the file name designates the FILE — no card', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    // A real DesignationStore: the clean prefix must land in it, and only
+    // the exact file may pass.
+    const store = new DesignationStore();
+    const designated = () => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/a.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '读一下~/Desktop/a.pdf的内容，重点看第1章',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The glued prose (`…a.pdf的内容，重点看第1章`) ends the run AT the
+    // file: the clean spelling is designated and the read of exactly that
+    // path proceeds without the folder card.
+    const result = designated();
+    expect(added.flat()).toContain(normalizeAccessPath('~/Desktop/a.pdf'));
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Desktop/a.pdf');
+    }
+
+    // Contrast: the same call WITHOUT the message (fresh empty store — the
+    // first run's designations must not leak in) gets the confirm card —
+    // proof the assertion above bites.
+    const contrast = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/a.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ designatedPaths: new DesignationStore() }),
+    }));
+    expect(contrast.type).toBe('prompt');
+    if (contrast.type === 'prompt') {
+      expect(contrast.promptType).toBe('local_folder_access');
+      expect(contrast.folderKeys).toEqual(['~/Desktop']);
+    }
+  });
+
+  it('POO-412 R5: a quoted name segment designates the concrete path — the parent still cards', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const run = () => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/其他.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '~/Desktop/"a"/x.pdf',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // Only the quoted spelling itself (whole + de-quoted clean form) is
+    // designated — the fail-open `~/Desktop` parent never lands in the
+    // store, so a read of another Desktop file still gets the card.
+    const result = run();
+    expect(added.flat()).toEqual([
+      normalizeAccessPath('~/Desktop/"a"/x.pdf'),
+      normalizeAccessPath('~/Desktop/a/x.pdf'),
+    ]);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Desktop']);
+    }
+
+    // Contrast: registering the parent folder itself on the SAME store
+    // flips the exact same call to a pass-through — proof the prompt
+    // assertion above bites.
+    store.add(normalizeAccessPath('~/Desktop'));
+    expect(run().type).toBe('modify');
+  });
+
+  it('POO-412 R5: CJK glue before an ASCII bracket keeps the whole spelling — no ~/Documents prefix', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/其他.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '~/Documents备份(旧)/x.pdf',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The bracket group after the glued CJK stays inside the name: ONLY
+    // the whole spelling is designated — the old truncated `~/Documents`
+    // prefix (fail-open) never lands in the store, so a read of another
+    // Documents file still gets the card.
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Documents备份(旧)/x.pdf')]);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
   });
 
   it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
