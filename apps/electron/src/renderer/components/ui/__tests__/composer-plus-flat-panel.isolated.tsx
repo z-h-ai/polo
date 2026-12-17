@@ -180,6 +180,29 @@ describe('「+」扁平面板 — 尾行与降级面', () => {
     expect(handlers.skillRetries).toBe(1)
   })
 
+  it('M1: a FAILED skills load with a still-valid list keeps the old rows selectable (失败行置顶)', () => {
+    const { handlers } = renderPlusPanel({ skillsLoadFailed: true })
+    // 失败行置顶，但旧目录没有被整组隐藏。
+    expect(screen.getByTestId('skill-picker-load-failed')).toBeTruthy()
+    const rows = screen.getAllByTestId('skill-picker-row')
+    expect(rows).toHaveLength(10)
+    // 失败行不占键盘序号：高亮仍在第一行（上传文件）。
+    expect(selectedRow().getAttribute('data-testid')).toBe('composer-plus-upload')
+    // 旧列表的技能行继续可选。
+    fireEvent.click(rows[0]!)
+    expect(handlers.pickedSkills).toEqual(['s1'])
+    expect(handlers.openChanges).toEqual([false])
+  })
+
+  it('M1: a FAILED prompts load keeps the old prompt rows selectable under its status row', () => {
+    const { handlers } = renderPlusPanel({ promptsLoadFailed: true })
+    expect(screen.getByTestId('prompt-picker-load-failed')).toBeTruthy()
+    expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
+    fireEvent.click(screen.getAllByTestId('prompt-picker-row')[0]!)
+    expect(handlers.pickedPrompts).toEqual(['整理本周周报'])
+    expect(handlers.openChanges).toEqual([false])
+  })
+
   it('a FAILED prompts load shows its retry row wired to onPromptsRetry', () => {
     const { handlers } = renderPlusPanel({ promptsLoadFailed: true, promptTemplates: [] })
     const failed = screen.getByTestId('prompt-picker-load-failed')

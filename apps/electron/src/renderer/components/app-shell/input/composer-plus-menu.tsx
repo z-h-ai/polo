@@ -171,6 +171,10 @@ function buildPlusSections({
   })
 
   // ---- 技能（规则 04 全部列出；规则 10 加载失败行；规则 06 尾行）----
+  // M1 (POO-402 R3): 加载失败时失败行置顶，但上一份仍然有效的目录照常渲染
+  // 可选（atoms/projectCallableSkills 的契约就是失败保留旧目录；旧页签面板
+  // 的行为同样是 "any previous list stays visible"）——整组隐藏会让用户在
+  // 一次刷新失败后失去全部可用技能。
   const skillRows: FlatRow[] = []
   if (skillsLoadFailed) {
     skillRows.push({
@@ -181,34 +185,33 @@ function buildPlusSections({
       retryLabel: t('chat.skillPicker.retry'),
       retry: onSkillsRetry,
     })
-  } else {
-    for (const skill of skills) {
-      const tagKey = skillSourceTagKey(skill.source)
-      skillRows.push({
-        kind: 'item',
-        id: `skill:${skill.slug}`,
-        testid: 'skill-picker-row',
-        icon: <FlatSkillIcon icon={skill.icon} />,
-        name: skill.name,
-        // 空间技能在名称后带「空间」小标签（规则 03）。
-        tag: tagKey
-          ? (
-              <span
-                data-testid="skill-picker-space-tag"
-                className="shrink-0 rounded bg-foreground/5 px-1 py-0.5 text-[12px] leading-none text-muted-foreground"
-              >
-                {t(tagKey)}
-              </span>
-            )
-          : undefined,
-        description: skill.description || undefined,
-        title: skill.description ? `${skill.name} — ${skill.description}` : skill.name,
-        run: () => {
-          close()
-          onPickSkill(skill)
-        },
-      })
-    }
+  }
+  for (const skill of skills) {
+    const tagKey = skillSourceTagKey(skill.source)
+    skillRows.push({
+      kind: 'item',
+      id: `skill:${skill.slug}`,
+      testid: 'skill-picker-row',
+      icon: <FlatSkillIcon icon={skill.icon} />,
+      name: skill.name,
+      // 空间技能在名称后带「空间」小标签（规则 03）。
+      tag: tagKey
+        ? (
+            <span
+              data-testid="skill-picker-space-tag"
+              className="shrink-0 rounded bg-foreground/5 px-1 py-0.5 text-[12px] leading-none text-muted-foreground"
+            >
+              {t(tagKey)}
+            </span>
+          )
+        : undefined,
+      description: skill.description || undefined,
+      title: skill.description ? `${skill.name} — ${skill.description}` : skill.name,
+      run: () => {
+        close()
+        onPickSkill(skill)
+      },
+    })
   }
   skillRows.push({
     kind: 'tail',
@@ -227,6 +230,7 @@ function buildPlusSections({
   sections.push({ id: 'skills', title: t('chat.plusMenu.skills'), rows: skillRows })
 
   // ---- 常用提示词（没有目录 = 非项目输入面，整组不出现，规则 05 现状）----
+  // M1: 与技能组同一失败语义——失败行置顶，旧列表继续可选。
   if (promptTemplates !== undefined) {
     const promptRows: FlatRow[] = []
     if (promptsLoadFailed) {
@@ -247,24 +251,23 @@ function buildPlusSections({
         // 无重试动作（重试按钮不渲染）；retryLabel 是状态行的必填字段。
         retryLabel: t('projectPrompts.retry'),
       })
-    } else {
-      for (const template of promptTemplates) {
-        promptRows.push({
-          kind: 'item',
-          id: `prompt:${template.id ?? template.name}`,
-          testid: 'prompt-picker-row',
-          icon: <NotebookPen className="h-4 w-4" aria-hidden="true" />,
-          name: template.name,
-          description: template.description || undefined,
-          title: template.description ? `${template.name} — ${template.description}` : template.name,
-          run: () => {
-            close()
-            // The id rides the panel's round trip; fall back to the name
-            // (unique per project, CMD-08) if a host ever omits it.
-            onPickPrompt?.({ ...template, id: template.id ?? template.name })
-          },
-        })
-      }
+    }
+    for (const template of promptTemplates) {
+      promptRows.push({
+        kind: 'item',
+        id: `prompt:${template.id ?? template.name}`,
+        testid: 'prompt-picker-row',
+        icon: <NotebookPen className="h-4 w-4" aria-hidden="true" />,
+        name: template.name,
+        description: template.description || undefined,
+        title: template.description ? `${template.name} — ${template.description}` : template.name,
+        run: () => {
+          close()
+          // The id rides the panel's round trip; fall back to the name
+          // (unique per project, CMD-08) if a host ever omits it.
+          onPickPrompt?.({ ...template, id: template.id ?? template.name })
+        },
+      })
     }
     promptRows.push({
       kind: 'tail',
