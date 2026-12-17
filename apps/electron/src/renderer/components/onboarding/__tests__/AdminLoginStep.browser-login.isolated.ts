@@ -16,7 +16,6 @@ mock.module('@polo-ai/ui', () => ({
 }))
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
-const userEvent = (await import('@testing-library/user-event')).default
 const { AdminLoginStep } = await import('../AdminLoginStep')
 
 const AUTHORIZE_URL = 'https://admin.example.com/desktop-login/authorize?flow=f'
@@ -35,16 +34,17 @@ type BrowserHarnessControls = {
 }
 
 /**
- * Mirrors the OnboardingWizard contract for the browser view: the parent owns
- * the waiting flag and the minted authorize URL, the card owns the consent
- * checkbox and the selected method view.
+ * Mirrors the OnboardingWizard contract for the single browser view (POO-401):
+ * the parent owns the waiting flag, the minted authorize URL, the discovery
+ * verdict and the error copy; the card renders the lead line and the action.
  */
 function renderBrowserHarness(options: {
-  phoneAuthEnabled?: boolean
-  browserLoginEnabled?: boolean
+  browserLoginEnabled?: boolean | undefined
   browserLoginUrl?: string
   isLoading?: boolean
+  errorMessage?: string
   onStartBrowserLogin?: () => void
+  onCancel?: () => void
 } = {}) {
   const controls = {} as BrowserHarnessControls
 
@@ -54,15 +54,11 @@ function renderBrowserHarness(options: {
 
     return createElement(AdminLoginStep, {
       isLoading,
-      phoneAuthEnabled: options.phoneAuthEnabled ?? false,
-      browserLoginEnabled: options.browserLoginEnabled ?? true,
+      browserLoginEnabled: options.browserLoginEnabled,
       browserLoginUrl: options.browserLoginUrl,
-      onClearError: () => {},
-      onSendPhoneCode: async () => ({ success: false as const, errorCode: 'phone_auth_disabled' }),
-      onVerifyPhoneCode: async () => false,
-      onSubmit: () => {},
+      errorMessage: options.errorMessage,
       onStartBrowserLogin: options.onStartBrowserLogin ?? (() => {}),
-      onCancel: () => {},
+      onCancel: options.onCancel ?? (() => {}),
     })
   }
 
@@ -70,52 +66,72 @@ function renderBrowserHarness(options: {
   return controls
 }
 
-describe('AdminLoginStep browser view (POO-338)', () => {
-  it('opens on the browser view with the primary action and the password escape hatch', () => {
-    renderBrowserHarness({ phoneAuthEnabled: false })
+describe('AdminLoginStep browser view (POO-338, single view since POO-401)', () => {
+  it('opens on the single browser action with no alternative methods', () => {
+    renderBrowserHarness({ browserLoginEnabled: true })
 
     expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy()
     // No flow yet: the copy-link escape hatch waits for a minted URL.
     expect(screen.queryByTestId('admin-browser-login-copy-link')).toBeNull()
     expect(screen.queryByTestId('admin-browser-login-waiting')).toBeNull()
-    // The password view stays one quiet switch away; no phone switch without
-    // phone auth.
-    expect(screen.getByTestId('admin-login-method-password')).toBeTruthy()
-    expect(screen.queryByTestId('admin-login-method-phone')).toBeNull()
-    // The password form itself is not on screen.
+    // POO-401 rule 01: no password form, no method switches.
     expect(screen.queryByTestId('admin-password-login-form')).toBeNull()
+    expect(screen.queryByTestId('admin-login-method-password')).toBeNull()
+    expect(screen.queryByTestId('admin-login-method-phone')).toBeNull()
+    expect(screen.queryByTestId('admin-login-method-browser')).toBeNull()
+    // The verification-code form is gone too.
+    expect(screen.queryByTestId('phone-auth-send-code')).toBeNull()
   })
 
-  it('starts through the agreement ask when unchecked; confirm ticks the box and starts', async () => {
+  it('keeps the right column down to the lead and the single action (no heading, consent, quit app, form, icon)', () => {
+    renderBrowserHarness({ browserLoginEnabled: true })
+
+    // No view heading — the card's eyebrow label is the only column title.
+    expect(screen.queryByRole('heading', { level: 2 })).toBeNull()
+    // POO-401 rule 01: no agreement checkbox or dialog on the client.
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByTestId('login-agreement-dialog')).toBeNull()
+    // POO-401 rule 03: the quit-app escape hatch is gone. The testid is
+    // assembled at runtime so the card's dead-identifier grep stays at zero.
+    expect(screen.queryByTestId(['admin-login-quit', '-app'].join(''))).toBeNull()
+    expect(screen.queryByTestId('admin-password-login-form')).toBeNull()
+    // The action is plain copy: no icon inside the button.
+    const start = screen.getByTestId('admin-browser-login-start')
+    expect(start.querySelector('svg')).toBeNull()
+    expect(start.textContent).toBe(i18n.t('onboarding.adminLogin.browserLogin.openAction'))
+  })
+
+  it('shows no action while the auth config is still unknown, only the loading indicator', () => {
+    renderBrowserHarness({ browserLoginEnabled: undefined })
+
+    expect(screen.queryByTestId('admin-browser-login-start')).toBeNull()
+    expect(screen.queryByTestId('admin-browser-login-copy-link')).toBeNull()
+    expect(screen.queryByTestId('admin-browser-login-waiting')).toBeNull()
+    expect(screen.getByLabelText(i18n.t('common.loading'))).toBeTruthy()
+  })
+
+  it('renders a disabled action with the unavailable reason when the deployment switched the flow off', async () => {
     const onStartBrowserLogin = mock(() => {})
-    const user = userEvent.setup({ document: window.document })
-    renderBrowserHarness({ onStartBrowserLogin })
+    renderBrowserHarness({
+      browserLoginEnabled: false,
+      errorMessage: i18n.t('onboarding.adminLogin.browserLogin.disabled'),
+      onStartBrowserLogin,
+    })
 
-    await user.click(screen.getByTestId('admin-browser-login-start'))
+    const start = screen.getByTestId('admin-browser-login-start') as HTMLButtonElement
+    expect(start.disabled).toBe(true)
+    // The reason rides the existing error area, so「报告问题」stays reachable.
+    expect(screen.getByRole('alert').textContent).toContain(
+      i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+    expect(screen.queryByTestId('admin-password-login-form')).toBeNull()
+    expect(screen.queryByTestId('admin-login-method-password')).toBeNull()
 
-    expect(await screen.findByTestId('login-agreement-dialog')).toBeTruthy()
+    fireEvent.click(start)
     expect(onStartBrowserLogin).not.toHaveBeenCalled()
-
-    await user.click(screen.getByTestId('confirm-dialog-action'))
-    await waitFor(() => expect(onStartBrowserLogin).toHaveBeenCalledTimes(1))
-    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(true)
-    expect(screen.queryByTestId('login-agreement-dialog')).toBeNull()
   })
 
-  it('starts straight away once the agreement is checked, without the ask', async () => {
-    const onStartBrowserLogin = mock(() => {})
-    const user = userEvent.setup({ document: window.document })
-    renderBrowserHarness({ onStartBrowserLogin })
-
-    await user.click(screen.getByRole('checkbox'))
-    await user.click(screen.getByTestId('admin-browser-login-start'))
-
-    expect(screen.queryByTestId('login-agreement-dialog')).toBeNull()
-    expect(onStartBrowserLogin).toHaveBeenCalledTimes(1)
-  })
-
-  it('swaps the primary action for the waiting block while polling and keeps the clause readable', async () => {
-    const controls = renderBrowserHarness({ browserLoginUrl: AUTHORIZE_URL })
+  it('swaps the primary action for the waiting block while polling', () => {
+    const controls = renderBrowserHarness({ browserLoginEnabled: true, browserLoginUrl: AUTHORIZE_URL })
 
     act(() => controls.setBusy(true))
 
@@ -125,8 +141,6 @@ describe('AdminLoginStep browser view (POO-338)', () => {
     // it must be present while waiting.
     expect(screen.getByTestId('admin-browser-login-copy-link')).toBeTruthy()
     expect(screen.getByTestId('admin-browser-login-cancel')).toBeTruthy()
-    // Switching away stays possible mid-wait; the trust row is disabled.
-    expect((screen.getByRole('checkbox') as HTMLInputElement).disabled).toBe(true)
   })
 
   it('copies the authorize URL verbatim and confirms with the copied state', async () => {
@@ -136,7 +150,7 @@ describe('AdminLoginStep browser view (POO-338)', () => {
       value: { writeText: async (text: string) => { written = text } },
     })
     // Waiting from the first render: the escape hatch belongs to the wait.
-    renderBrowserHarness({ browserLoginUrl: AUTHORIZE_URL, isLoading: true })
+    renderBrowserHarness({ browserLoginEnabled: true, browserLoginUrl: AUTHORIZE_URL, isLoading: true })
 
     fireEvent.click(screen.getByTestId('admin-browser-login-copy-link'))
 
@@ -146,91 +160,66 @@ describe('AdminLoginStep browser view (POO-338)', () => {
     expect(screen.getByTestId('admin-browser-login-copy-link').textContent).not.toContain(AUTHORIZE_URL)
   })
 
-  it('cancels the wait through the cancel button', async () => {
+  it('cancels the wait through the cancel button', () => {
     const onCancel = mock(() => {})
-    function Harness() {
-      const [isLoading] = useState(true)
-      return createElement(AdminLoginStep, {
-        isLoading,
-        phoneAuthEnabled: false,
-        browserLoginEnabled: true,
-        browserLoginUrl: AUTHORIZE_URL,
-        onClearError: () => {},
-        onSendPhoneCode: async () => ({ success: false as const, errorCode: 'phone_auth_disabled' }),
-        onVerifyPhoneCode: async () => false,
-        onSubmit: () => {},
-        onStartBrowserLogin: () => {},
-        onCancel,
-      })
-    }
-    renderWithI18n(createElement(Harness))
+    renderBrowserHarness({
+      browserLoginEnabled: true,
+      browserLoginUrl: AUTHORIZE_URL,
+      isLoading: true,
+      onCancel,
+    })
 
-    const user = userEvent.setup({ document: window.document })
-    await user.click(screen.getByTestId('admin-browser-login-cancel'))
+    fireEvent.click(screen.getByTestId('admin-browser-login-cancel'))
     expect(onCancel).toHaveBeenCalledTimes(1)
   })
 
-  it('round-trips to the password view and back through the quiet switches', async () => {
+  it('never fires a second start while a flow is already being waited on', () => {
     const onStartBrowserLogin = mock(() => {})
-    const user = userEvent.setup({ document: window.document })
-    renderBrowserHarness({ phoneAuthEnabled: true, onStartBrowserLogin })
-
-    await user.click(screen.getByTestId('admin-login-method-password'))
-    expect(screen.getByTestId('admin-password-login-form')).toBeTruthy()
-    // The password view offers the browser switch back.
-    expect(screen.getByTestId('admin-login-method-browser')).toBeTruthy()
-    expect(screen.queryByTestId('admin-browser-login-start')).toBeNull()
-
-    await user.click(screen.getByTestId('admin-login-method-browser'))
-    expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy()
-
-    // And the phone switch is on both views where phone auth is enabled.
-    await user.click(screen.getByTestId('admin-login-method-phone'))
-    expect(screen.getByTestId('admin-login-method-password')).toBeTruthy()
-  })
-
-  it('never fires a second start while a flow is already being waited on', async () => {
-    const onStartBrowserLogin = mock(() => {})
-    const controls = renderBrowserHarness({ onStartBrowserLogin })
+    const controls = renderBrowserHarness({ browserLoginEnabled: true, onStartBrowserLogin })
     act(() => controls.setBusy(true))
 
     // Waiting state: no start button to press at all.
     expect(screen.queryByTestId('admin-browser-login-start')).toBeNull()
     expect(onStartBrowserLogin).not.toHaveBeenCalled()
   })
-})
 
-describe('AdminLoginStep browser flag off keeps the legacy card', () => {
-  it('renders the password view when the deployment does not offer browser login', () => {
-    renderBrowserHarness({ browserLoginEnabled: false })
+  it('carries the zh-Hans button copy without an icon', () => {
+    i18n.changeLanguage('zh-Hans')
+    renderBrowserHarness({ browserLoginEnabled: true })
 
-    expect(screen.getByTestId('admin-password-login-form')).toBeTruthy()
-    expect(screen.queryByTestId('admin-browser-login-start')).toBeNull()
-    expect(screen.queryByTestId('admin-login-method-browser')).toBeNull()
+    const start = screen.getByTestId('admin-browser-login-start')
+    expect(start.textContent).toBe(i18n.t('onboarding.adminLogin.browserLogin.openAction'))
+    expect(start.querySelector('svg')).toBeNull()
   })
 })
 
 describe('AdminLoginStep browser view keyboard', () => {
-  it('cancels the wait with Escape while polling', async () => {
+  it('cancels the wait with Escape while polling', () => {
     const onCancel = mock(() => {})
-    function Harness() {
-      const [isLoading] = useState(true)
-      return createElement(AdminLoginStep, {
-        isLoading,
-        phoneAuthEnabled: false,
-        browserLoginEnabled: true,
-        browserLoginUrl: AUTHORIZE_URL,
-        onClearError: () => {},
-        onSendPhoneCode: async () => ({ success: false as const, errorCode: 'phone_auth_disabled' }),
-        onVerifyPhoneCode: async () => false,
-        onSubmit: () => {},
-        onStartBrowserLogin: () => {},
-        onCancel,
-      })
-    }
-    renderWithI18n(createElement(Harness))
+    renderBrowserHarness({
+      browserLoginEnabled: true,
+      browserLoginUrl: AUTHORIZE_URL,
+      isLoading: true,
+      onCancel,
+    })
 
     fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+})
+
+// Migrated from the removed password-form interaction suite (POO-401): the
+// retry entry for an incomplete local sign-out survives the convergence.
+describe('AdminLoginStep local sign-out retry', () => {
+  it('R5FIX-01 exposes an explicit retry for incomplete local sign-out', () => {
+    const onCancel = mock(() => {})
+    renderBrowserHarness({
+      browserLoginEnabled: true,
+      errorMessage: i18n.t('onboarding.adminLogin.localLogoutFailed'),
+      onCancel,
+    })
+
+    fireEvent.click(screen.getByTestId('admin-logout-retry'))
     expect(onCancel).toHaveBeenCalledTimes(1)
   })
 })

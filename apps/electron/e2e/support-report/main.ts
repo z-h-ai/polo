@@ -54,6 +54,8 @@ const showWindow = process.env.POLO_AI_E2E_SHOW_WINDOW === '1'
 const requestedConfigDirectory = process.env.POLO_AI_CONFIG_DIR
 const identifier = 'support-report-e2e'
 const password = 'support-report-password'
+// POO-401: no longer typed anywhere — kept only as a redaction assertion target
+// (a report must never carry it).
 const wrongPassword = 'support-report-wrong-password'
 /** The account the admin fixture (scripts/electron-support-report-e2e.ts) issues. */
 const e2eUserId = 'support-report-e2e-user'
@@ -68,8 +70,10 @@ const locale = process.env.POLO_AI_E2E_LANG?.trim() || 'zh-CN'
 /** Fragments of the shipped zh-Hans copy the page must show. */
 const COPY = {
   headline: '让团队的每一步',
-  passwordLogin: '密码登录',
-  invalidCredentials: '用户名或密码错误',
+  /** POO-401: the login card's single action (zh-Hans pinned renderer). */
+  browserLogin: '浏览器授权登录',
+  /** A refused sign-in is a poll 401; the error copy carries the code. */
+  invalidCredentials: 'invalid_credentials',
   reportProblem: '报告问题',
   dialogTitle: '报告问题',
   preparing: '正在准备诊断信息',
@@ -265,10 +269,6 @@ async function setValue(selector: string, value: string, prototype: 'HTMLInputEl
   `)
 }
 
-async function fill(selector: string, value: string): Promise<void> {
-  await setValue(selector, value, 'HTMLInputElement')
-}
-
 async function typeTextarea(selector: string, value: string): Promise<void> {
   await setValue(selector, value, 'HTMLTextAreaElement')
 }
@@ -284,16 +284,6 @@ async function click(selector: string): Promise<void> {
   `)
 }
 
-async function submit(selector: string): Promise<void> {
-  await evaluate(`
-    (() => {
-      const element = document.querySelector(${JSON.stringify(selector)});
-      if (!(element instanceof HTMLFormElement)) throw new Error('Form not found');
-      element.requestSubmit();
-    })()
-  `)
-}
-
 /** The production navigation event (lib/navigate.ts openGlobalSettings). */
 async function openGlobalSettings(subpage: string | null): Promise<void> {
   await evaluate(`
@@ -305,7 +295,7 @@ async function openGlobalSettings(subpage: string | null): Promise<void> {
 async function scrollIntoViewByText(text: string): Promise<void> {
   const scrolled = await evaluate<boolean>(`
     (() => {
-      const nodes = [...document.querySelectorAll('[data-testid="global-settings-surface"] *')]
+      const nodes = [...document.querySelectorAll('[data-testid="settings-tab-surface"] *')]
         .filter(node => node.children.length === 0 && (node.textContent ?? '').trim() === ${JSON.stringify(text)})
       const node = nodes[0]
       if (!(node instanceof HTMLElement)) return false
@@ -368,18 +358,19 @@ interface CaptureScene {
   stateChecks: VisibleCheck[]
 }
 
-const LOGIN_PAGE = '登录页（密码登录）'
+const LOGIN_PAGE = '登录页（浏览器授权登录）'
 const SIGNED_OUT = '未登录用户'
 const SETTINGS_SURFACE = '设置（全局设置面）'
 const SIGNED_IN = '已登录用户（support-report-e2e）'
 const headlineIdentity = { headline: { selector: '[data-testid="admin-login-step"] h1', text: COPY.headline } }
-const accountIdentity = { account: { selector: '#admin-identifier', text: identifier } }
-const surfaceIdentity = { surface: { selector: '[data-testid="global-settings-surface"]', text: COPY.settings } }
+/** POO-401: the typed identifier is gone — the login panel identity is the action. */
+const accountIdentity = { account: { selector: '[data-testid="admin-browser-login-start"]', text: COPY.browserLogin } }
+const surfaceIdentity = { surface: { selector: '[data-testid="settings-tab-surface"]', text: COPY.settings } }
 const dialogNode = '[data-testid="report-problem-dialog"]'
 const dialogIdentity = { dialog: { selector: '[data-testid="report-problem-title"]', text: COPY.dialogTitle } }
 // The receipt state renames the dialog; it is the same dialog, in its done state.
 const receiptIdentity = { dialog: { selector: '[data-testid="report-problem-title"]', text: COPY.successTitle } }
-const dataLoginRefused = 'E2E fixture：/api/auth/login 返回 401 invalid_credentials（x-request-id req_login_401）；账号 support-report-e2e'
+const dataLoginRefused = 'E2E fixture：登录 flow 的 poll 返回 401 invalid_credentials（x-request-id req_login_401）；账号 support-report-e2e'
 const dataSignedIn = 'E2E fixture：以 support-report-e2e 登录，polo-admin 为回环 HTTP fixture'
 
 async function visibleText(selector: string): Promise<{ count: number; visible: boolean; text: string }> {
@@ -467,39 +458,27 @@ async function capture(name: string, scene?: CaptureScene): Promise<void> {
 
 async function waitForLoginPage(): Promise<void> {
   await waitForSelector('[data-testid="admin-login-step"]')
-  await waitForSelector('[data-testid="admin-password-login-form"]')
-  // Auth config discovery has settled (the form renders only after it).
-  await waitFor('auth config discovery', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]') !== null`,
-  ))
+  // POO-401: the browser start button renders only after config discovery.
+  await waitForSelector('[data-testid="admin-browser-login-start"]')
   await new Promise(resolve => setTimeout(resolve, 300))
 }
 
-async function fillCredentials(secret: string): Promise<void> {
-  await fill('#admin-identifier', identifier)
-  await fill('#admin-password', secret)
-  // The consent may survive a reset (it did not get unchecked); only tick it.
-  const consented = await evaluate<boolean>(`(() => {
-    const box = document.querySelector('[data-testid="login-trust-consent"]')
-    if (!box) return false
-    const input = box.matches('input') ? box : box.querySelector('input')
-    return input ? input.checked === true : box.getAttribute('aria-checked') === 'true'
-  })()`)
-  if (!consented) await click('[data-testid="login-trust-consent"]')
-  await waitFor('enabled password login button', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]')?.hasAttribute('disabled') === false`,
-  ))
-}
-
-async function submitPasswordLogin(): Promise<void> {
-  await submit('[data-testid="admin-password-login-form"]')
-}
-
-/** The refused sign-in: the error states the reason, and (after) offers the entry. */
-async function refuseSignIn(): Promise<void> {
+/** POO-401: mint a flow and hold on the waiting block (the fixture's poll
+ * decides from here — ready under accept, the pinned 401 under reject). */
+async function startBrowserSignIn(): Promise<void> {
   await waitForLoginPage()
-  await fillCredentials(wrongPassword)
-  await submitPasswordLogin()
+  await waitFor('the browser login button is clickable', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-browser-login-start"]')?.hasAttribute('disabled') === false`,
+  ))
+  await click('[data-testid="admin-browser-login-start"]')
+  await waitForSelector('[data-testid="admin-browser-login-waiting"]')
+}
+
+/** The refused sign-in: the poll 401 exhausts the retry budget, the error
+ * states the reason (the generic copy carries the code), and the report
+ * entry stays reachable. */
+async function refuseSignIn(): Promise<void> {
+  await startBrowserSignIn()
   await waitFor('sign-in error', () => evaluate<boolean>(
     `document.querySelector('[data-testid="admin-login-step"] [role="alert"]')?.textContent?.includes(${JSON.stringify(COPY.invalidCredentials)}) === true`,
   ))
@@ -512,11 +491,9 @@ const loginErrorChecks: VisibleCheck[] = [{
 const reportEntry: VisibleCheck = { selector: '[data-testid="admin-login-report-problem"]', text: COPY.reportProblem }
 
 async function signInThroughProductionUi(): Promise<void> {
-  await waitForLoginPage()
-  await fillCredentials(password)
-  await submitPasswordLogin()
-  // The submit only starts the sign-in; the wizard leaves once the server
-  // answered and the session was persisted.
+  await startBrowserSignIn()
+  // The click only starts the flow; the wizard leaves once the poll answered
+  // ready and the session was persisted.
   await waitForGone('[data-testid="onboarding-wizard"]')
   await waitForSelector('[data-testid="home-directory-title"]')
 }
@@ -788,7 +765,7 @@ async function runLoginError(): Promise<void> {
 async function openSettingsSurface(subpage: string): Promise<void> {
   await waitForSelector('[data-testid="home-directory-title"]')
   await openGlobalSettings(subpage)
-  await waitForSelector('[data-testid="global-settings-surface"]')
+  await waitForSelector('[data-testid="settings-tab-surface"]')
 }
 
 async function runSettings(): Promise<void> {
@@ -918,13 +895,13 @@ async function runBaseline(scenario: 'login-error' | 'settings'): Promise<void> 
   await capture('01-settings-about', {
     object: SETTINGS_SURFACE, state: '打开设置 → 应用（关于）', role: SIGNED_IN, data: dataSignedIn,
     identity: surfaceIdentity,
-    stateChecks: [{ selector: '[data-testid="global-settings-surface"]', text: COPY.about }],
+    stateChecks: [{ selector: '[data-testid="settings-tab-surface"]', text: COPY.about }],
   })
   // Asking for the page by name resolves to the default page: it is not there.
   await openGlobalSettings('diagnostics')
   await new Promise(resolve => setTimeout(resolve, 500))
   await assertNoEntry()
-  await waitForSelector('[data-testid="global-settings-surface"]')
+  await waitForSelector('[data-testid="settings-tab-surface"]')
 }
 
 async function diagnose(): Promise<void> {
@@ -940,7 +917,7 @@ async function diagnose(): Promise<void> {
         diagnostics: await api.supportDiagnosticsInfo?.().catch(error => ({ error: String(error) })),
         stepText: document.querySelector('[data-testid="admin-login-step"]')?.innerText?.slice(0, 1500) ?? null,
         dialogText: document.querySelector('[data-testid="report-problem-dialog"]')?.innerText?.slice(0, 1500) ?? null,
-        surfaceText: document.querySelector('[data-testid="global-settings-surface"]')?.innerText?.slice(0, 1500) ?? null,
+        surfaceText: document.querySelector('[data-testid="settings-tab-surface"]')?.innerText?.slice(0, 1500) ?? null,
       }
     })()`)
     console.error('[diagnose:renderer]', JSON.stringify(renderer))

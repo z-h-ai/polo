@@ -11,6 +11,8 @@ import { useState, useCallback, useEffect, useRef } from 'react'
 import type { AdminAuthCompletionIntent } from './useAdminAuthCompletion'
 import { i18n } from '@polo-ai/shared/i18n'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import type { AdminDesktopLoginLang } from '@polo-ai/shared/admin/types'
+import { LOCAL_ADMIN_ERROR_CODES } from '@polo-ai/shared/admin/types'
 import type {
   CredentialStoreResetOutcome,
   OnboardingState,
@@ -22,8 +24,6 @@ import type { LocalModelSubmitData } from '@/components/onboarding/LocalModelSte
 import type { ApiKeySubmitData } from '@/components/apisetup'
 import type { CustomEndpointConfig } from '@config/llm-connections'
 import type {
-  AdminPhoneAuthChallengeResult,
-  AdminSendPhoneAuthCodeResult,
   ElectronAPI,
   LlmConnectionSetup,
   SetupNeeds,
@@ -49,12 +49,6 @@ interface UseOnboardingOptions {
   editingSlug?: string | null
   /** Set of slugs already in use (for generating unique slugs when creating new) */
   existingSlugs?: Set<string>
-  /**
-   * Returns an opaque token or the configured challenge's structured failure.
-   * Electron intentionally has no fallback token: without a real issuer, phone
-   * authentication is reported as unavailable and password login remains usable.
-   */
-  phoneAuthChallengeProvider?: () => Promise<AdminPhoneAuthChallengeResult>
 }
 
 interface UseOnboardingReturn {
@@ -73,10 +67,7 @@ interface UseOnboardingReturn {
 
   // Credentials
   handleSubmitCredential: (data: ApiKeySubmitData) => void
-  handleAdminLogin: (identifier: string, password: string) => void
   handleAdminCancelLogin: () => Promise<void>
-  handleAdminSendPhoneCode: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
-  handleAdminVerifyPhoneCode: (phone: string, code: string) => Promise<boolean>
   /** POO-338: mints the browser-login flow, opens the browser, polls until ready. */
   handleAdminBrowserLogin: () => Promise<void>
   handleAdminRelogin: (loginMessage?: string) => void
@@ -222,84 +213,41 @@ function fallbackWithCode(key: 'onboarding.adminLogin.genericErrorWithCode', err
   return i18n.t(key, { code })
 }
 
-export function mapAdminPhoneAuthError(error: unknown): string {
-  const errorLike = error as {
-    errorCode?: string
-    message?: string
-    retryAfter?: number
-    status?: number
-  } | undefined
-
-  // POO-223 (OBS-ERR-01): local codes are decided before any HTTP status —
-  // a local failure is not a server answer, so the 5xx copy must not shadow it.
-  switch (errorLike?.errorCode) {
-    case 'LOCAL_CREDENTIAL_STORE_UNREADABLE':
-      return i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: errorLike.errorCode })
-    case 'LOCAL_CREDENTIAL_WRITE_FAILED':
-      return i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: errorLike.errorCode })
-    case 'account_transition_pending':
-      return i18n.t('onboarding.adminLogin.accountTransitionPending', { code: errorLike.errorCode })
-    case 'SESSION_CHANGED':
-      return i18n.t('onboarding.adminLogin.sessionChanged', { code: errorLike.errorCode })
-  }
-
-  if (typeof errorLike?.status === 'number' && errorLike.status >= 500) {
-    return i18n.t('onboarding.adminLogin.phoneAuthUnavailable')
-  }
-
-  switch (errorLike?.errorCode) {
-    case 'invalid_phone':
-      return i18n.t('onboarding.adminLogin.invalidPhone')
-    case 'verification_code_invalid':
-      return i18n.t('onboarding.adminLogin.verificationCodeInvalid')
-    case 'verification_code_expired':
-      return i18n.t('onboarding.adminLogin.verificationCodeExpired')
-    case 'verification_attempts_exceeded':
-      return i18n.t('onboarding.adminLogin.verificationAttemptsExceeded')
-    case 'sms_rate_limited':
-      return i18n.t('onboarding.adminLogin.smsRateLimited', {
-        count: Math.max(1, Math.ceil(errorLike.retryAfter ?? 60)),
-      })
-    case 'invalid_credentials':
-      return i18n.t('onboarding.adminLogin.challengeFailed')
-    case 'phone_auth_disabled':
-      return i18n.t('onboarding.adminLogin.phoneAuthDisabled')
-    case 'phone_not_registered':
-      return i18n.t('onboarding.adminLogin.phoneNotRegistered')
-    case 'sms_send_failed':
-    case 'phone_auth_configuration_error':
-      return i18n.t('onboarding.adminLogin.phoneAuthUnavailable')
-    // POO-151: an in-app challenge that failed, timed out or was closed by
-    // the user is retryable — same copy as a rejected challenge.
-    case 'phone_auth_challenge_failed':
-    case 'phone_auth_challenge_cancelled':
-      return i18n.t('onboarding.adminLogin.challengeFailed')
-    case 'NETWORK_ERROR':
-    case 'TIMEOUT':
-      return i18n.t('onboarding.adminLogin.networkError')
-  }
-
-  if (
-    error instanceof Error && /network|fetch|failed to reach|connection/i.test(error.message)
-  ) {
-    return i18n.t('onboarding.adminLogin.networkError')
-  }
-
-  // POO-223: same rule as the password path — an unrecognized code falls back
-  // to the generic text carrying the code.
-  return fallbackWithCode('onboarding.adminLogin.genericErrorWithCode', errorLike?.errorCode)
+/**
+ * POO-401 rule 04: the UI language rides the desktop-login INIT so the web
+ * authorization page matches the client. A zh-prefixed locale reads the
+ * Chinese page; every other locale reads English.
+ */
+export function resolveDesktopLoginLang(language: string | undefined): AdminDesktopLoginLang {
+  return (language ?? '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
 
-export function resolvePhoneAuthAvailability(
-  serverEnabled: boolean,
-  challengeProvider: UseOnboardingOptions['phoneAuthChallengeProvider'],
-  discoveryAvailable: boolean,
-): boolean {
-  return (
-    serverEnabled
-    && discoveryAvailable
-    && typeof challengeProvider === 'function'
-  )
+/** POO-401: the login card's discovery verdict for the browser-login flow. */
+export interface BrowserLoginDiscovery {
+  /** True → the flow is offered; false → the deployment switched it off. */
+  enabled: boolean
+  /** Set only for an explicit off; shown by the existing login error area. */
+  errorMessage?: string
+}
+
+/**
+ * POO-401 rule 05: only a SUCCESSFUL config read that says `false` turns the
+ * flow off (and explains why through the error area, keeping「报告问题」
+ * reachable). A read that failed — thrown, or an error payload — is not a
+ * verdict about the feature, so the card opens clickable and the INIT
+ * round-trip reports the real answer.
+ */
+export function resolveBrowserLoginDiscovery(result: {
+  browserLoginEnabled?: boolean
+  errorCode?: string
+}): BrowserLoginDiscovery {
+  if (result.browserLoginEnabled === true) {
+    return { enabled: true }
+  }
+  if (result.browserLoginEnabled === false && result.errorCode === undefined) {
+    return { enabled: false, errorMessage: i18n.t('onboarding.adminLogin.browserLogin.disabled') }
+  }
+  return { enabled: true }
 }
 
 /**
@@ -356,31 +304,20 @@ const BROWSER_LOGIN_EXPIRY_GRACE_MS = 5_000
 /** Poll cadence floor: never hammer the server faster than once a second. */
 const MIN_BROWSER_LOGIN_POLL_INTERVAL_MS = 1_000
 
-export async function sendPhoneAuthCodeWithChallenge(
-  phone: string,
-  challengeProvider: UseOnboardingOptions['phoneAuthChallengeProvider'],
-  send: (phone: string, challengeToken: string) => Promise<AdminSendPhoneAuthCodeResult>,
-): Promise<AdminSendPhoneAuthCodeResult> {
-  if (!challengeProvider) {
-    return { success: false, errorCode: 'phone_auth_configuration_error' }
-  }
+/**
+ * POO-401: a local-admin code is this machine's verdict (an unreadable
+ * credential file, a pending account transition, a superseded session), not a
+ * transient — the poll loop stops and runs the shared login-failure
+ * resolution, whose recovery entry (rule 06) stays reachable now that the
+ * password form is gone. The full `LOCAL_ADMIN_ERROR_CODES` set, not a
+ * `LOCAL_` prefix: `account_transition_pending` and `SESSION_CHANGED` don't
+ * carry the prefix but are equally terminal.
+ */
+const LOCAL_ADMIN_ERROR_CODE_SET: ReadonlySet<string> = new Set(Object.values(LOCAL_ADMIN_ERROR_CODES))
 
-  let challenge: AdminPhoneAuthChallengeResult
-  try {
-    challenge = await challengeProvider()
-  } catch {
-    return { success: false, errorCode: 'phone_auth_challenge_failed' }
-  }
-  if (!challenge.success) return challenge
-  if (!challenge.challengeToken.trim()) {
-    return { success: false, errorCode: 'phone_auth_challenge_failed' }
-  }
-
-  try {
-    return await send(phone, challenge.challengeToken)
-  } catch {
-    return { success: false, errorCode: 'phone_auth_configuration_error' }
-  }
+function isLocalAdminErrorCode(error: unknown): boolean {
+  const code = (error as { errorCode?: unknown } | null)?.errorCode
+  return typeof code === 'string' && LOCAL_ADMIN_ERROR_CODE_SET.has(code)
 }
 
 export function resolveAdminLoginSuccessState(state: OnboardingState): OnboardingState {
@@ -493,7 +430,6 @@ export function resolveAdminReloginState(state: OnboardingState, loginMessage?: 
     ...state,
     step: 'admin-login',
     loginStatus: 'idle',
-    phoneAuthEnabled: undefined,
     browserLoginEnabled: undefined,
     browserLoginUrl: undefined,
     // POO-314 review F1: a relogin entered with a message (the idle-expired
@@ -614,14 +550,14 @@ export function useOnboarding({
   onConfigSaved,
   editingSlug = null,
   existingSlugs = new Set(),
-  phoneAuthChallengeProvider,
 }: UseOnboardingOptions): UseOnboardingReturn {
   const resolvedInitialStep = resolveInitialStep(initialSetupNeeds, initialStep)
 
   // Login session owner fencing (P70-AUTH-03): at most one auth request in
   // flight at a time, and every request's receipt is dropped once its epoch
-  // has been cancelled (dismiss/relogin/kicked/reset). Neither the password,
-  // the code, the raw phone number nor any token is ever logged here.
+  // has been cancelled (dismiss/relogin/kicked/reset). Since POO-401 the
+  // only in-flight auth request is the browser flow's — no secret is ever
+  // logged here.
   const authGateRef = useRef<AuthRequestGate>(createAuthRequestGate())
   const authInFlightRef = useRef(false)
   const authCompletedEpochRef = useRef<number | null>(null)
@@ -675,41 +611,33 @@ export function useOnboarding({
     })
   }, [initialSetupNeeds?.needsAdminLogin])
 
+  // POO-401: the login card's only discovery question is whether the
+  // deployment offers the browser-login flow. Depends on the step and the
+  // switch alone; the verdict comes from resolveBrowserLoginDiscovery.
   useEffect(() => {
-    if (state.step !== 'admin-login' || state.phoneAuthEnabled !== undefined) return
+    if (state.step !== 'admin-login' || state.browserLoginEnabled !== undefined) return
     let cancelled = false
     window.electronAPI.adminGetAuthConfig()
-      .then(async result => {
-        if (!cancelled) {
-          const discovery = result.phoneAuthEnabled
-            ? await window.electronAPI.adminGetPhoneAuthChallengeConfig()
-                .catch(() => ({ success: false as const }))
-            : { success: false as const }
-          if (cancelled) return
-          const phoneAuthEnabled = resolvePhoneAuthAvailability(
-            result.phoneAuthEnabled,
-            phoneAuthChallengeProvider,
-            discovery.success,
-          )
-          setState(s => ({
-            ...s,
-            phoneAuthEnabled,
-            browserLoginEnabled: result.browserLoginEnabled === true,
-            ...(result.phoneAuthEnabled && !phoneAuthEnabled
-              ? { errorMessage: mapAdminPhoneAuthError({ errorCode: 'phone_auth_configuration_error' }) }
-              : {}),
-          }))
-        }
+      .then(result => {
+        if (cancelled) return
+        const discovery = resolveBrowserLoginDiscovery(result)
+        setState(s => ({
+          ...s,
+          browserLoginEnabled: discovery.enabled,
+          ...(discovery.errorMessage ? { errorMessage: discovery.errorMessage } : {}),
+        }))
       })
       .catch(() => {
+        // Rule 05: a config read that failed (network) never disables the
+        // action — the INIT round-trip reports the real answer.
         if (!cancelled) {
-          setState(s => ({ ...s, phoneAuthEnabled: false, browserLoginEnabled: false }))
+          setState(s => ({ ...s, browserLoginEnabled: true }))
         }
       })
     return () => {
       cancelled = true
     }
-  }, [phoneAuthChallengeProvider, state.step, state.phoneAuthEnabled])
+  }, [state.step, state.browserLoginEnabled])
 
   // POO-225 (OBS-REC-02): when the login step opens, ask the local server
   // (credentials.INSPECT_STORE, never a workspace server) to look at this
@@ -912,135 +840,19 @@ export function useOnboarding({
     }
   }, [state.step, state.gitBashStatus, initialStep, onDismiss, cancelInFlightAuth])
 
-  const handleAdminLogin = useCallback(async (identifier: string, password: string) => {
-    // Single-flight (P70-AUTH-03): a repeated submit while one request is
-    // already waiting must not fire a second RPC.
-    if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) return
-    authInFlightRef.current = true
-    const epoch = authGateRef.current.begin()
-    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined, credentialStoreNotice: undefined }))
-
-    try {
-      const result = await window.electronAPI.adminLogin(identifier, password)
-      // Stale receipt (cancelled/superseded intent): drop it — never
-      // overwrite newer state or a newer account with an old auth result.
-      if (!authGateRef.current.isCurrent(epoch)) return
-      if (result.success) {
-        finishAdminAuthentication(epoch, result.user.id)
-        return
-      }
-
-      setState(s => resolveAdminLoginFailureState(s, result))
-    } catch (error) {
-      if (!authGateRef.current.isCurrent(epoch)) return
-      setState(s => resolveAdminLoginFailureState(s, error))
-    } finally {
-      // Only this request may release the slot; if it was cancelled, a newer
-      // request already owns the slot.
-      if (authGateRef.current.isCurrent(epoch)) {
-        authInFlightRef.current = false
-      }
-    }
-  }, [finishAdminAuthentication])
-
-  const handleAdminSendPhoneCode = useCallback(async (
-    phone: string,
-  ): Promise<AdminSendPhoneAuthCodeResult> => {
-    // Single-flight: a repeated submit never fires a second send RPC. The
-    // existing server-safe code keeps the contract without touching the UI.
-    if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) {
-      return { success: false, errorCode: 'duplicate_request' }
-    }
-    authInFlightRef.current = true
-    const epoch = authGateRef.current.begin()
-    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined, credentialStoreNotice: undefined }))
-
-    try {
-      const result = await sendPhoneAuthCodeWithChallenge(
-        phone,
-        phoneAuthChallengeProvider,
-        (normalizedPhone, challengeToken) =>
-          window.electronAPI.adminSendPhoneAuthCode(normalizedPhone, challengeToken),
-      )
-      if (!authGateRef.current.isCurrent(epoch)) {
-        return { success: false, errorCode: 'duplicate_request' }
-      }
-      if (result.success) {
-        setState(s => ({ ...s, loginStatus: 'idle', errorMessage: undefined }))
-        return result
-      }
-      setState(s => ({
-        ...s,
-        loginStatus: 'error',
-        errorMessage: mapAdminPhoneAuthError(result),
-      }))
-      return result
-    } catch (error) {
-      if (!authGateRef.current.isCurrent(epoch)) {
-        return { success: false, errorCode: 'duplicate_request' }
-      }
-      setState(s => ({
-        ...s,
-        loginStatus: 'error',
-        errorMessage: mapAdminPhoneAuthError(error),
-      }))
-      return { success: false, errorCode: 'NETWORK_ERROR' }
-    } finally {
-      if (authGateRef.current.isCurrent(epoch)) {
-        authInFlightRef.current = false
-      }
-    }
-  }, [phoneAuthChallengeProvider])
-
-  const handleAdminVerifyPhoneCode = useCallback(async (phone: string, code: string): Promise<boolean> => {
-    // Single-flight: a repeated submit never fires a second verify RPC.
-    if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) return false
-    authInFlightRef.current = true
-    const epoch = authGateRef.current.begin()
-    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined, credentialStoreNotice: undefined }))
-
-    try {
-      const result = await window.electronAPI.adminVerifyPhoneAuthCode(phone, code)
-      // Stale receipt from a cancelled/superseded intent: drop it — it must
-      // never establish a session for (or overwrite) a newer account.
-      if (!authGateRef.current.isCurrent(epoch)) return false
-      if (result.success) {
-        finishAdminAuthentication(epoch, result.user.id)
-        return true
-      }
-      setState(s => ({
-        ...s,
-        loginStatus: 'error',
-        errorMessage: mapAdminPhoneAuthError(result),
-      }))
-      return false
-    } catch (error) {
-      if (!authGateRef.current.isCurrent(epoch)) return false
-      setState(s => ({
-        ...s,
-        loginStatus: 'error',
-        errorMessage: mapAdminPhoneAuthError(error),
-      }))
-      return false
-    } finally {
-      if (authGateRef.current.isCurrent(epoch)) {
-        authInFlightRef.current = false
-      }
-    }
-  }, [finishAdminAuthentication])
-
   /**
-   * POO-338: the browser-login flow. One INIT mints the two secrets (the
-   * public flowId and the private pollToken, both held only here — never in a
-   * URL), the authorize page opens in the user's default browser where their
-   * existing web session confirms in one click, and THIS loop is the login:
-   * it polls until the browser side approves (`ready` receipt finishes through
-   * the same completion chain as the password/code paths), refuses
-   * (`denied`), or gives up (`expired`). Every await re-checks the epoch gate,
-   * so cancel/relogin/kicked stops the loop at its next tick.
+   * POO-338: the browser-login flow — the login card's single path since
+   * POO-401. One INIT mints the two secrets (the public flowId and the private
+   * pollToken, both held only here — never in a URL) and carries the UI
+   * language (rule 04), the authorize page opens in the user's default browser
+   * where their existing web session confirms in one click, and THIS loop is
+   * the login: it polls until the browser side approves (`ready` receipt
+   * finishes through the same completion chain), refuses (`denied`), or gives
+   * up (`expired`). Every await re-checks the epoch gate, so
+   * cancel/relogin/kicked stops the loop at its next tick.
    */
   const handleAdminBrowserLogin = useCallback(async () => {
-    // Single-flight (P70-AUTH-03), the same fence as the other two paths.
+    // Single-flight (P70-AUTH-03): a repeated start never fires a second INIT.
     if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) return
     authInFlightRef.current = true
     const epoch = authGateRef.current.begin()
@@ -1055,10 +867,19 @@ export function useOnboarding({
     const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
     try {
-      const init = await window.electronAPI.adminDesktopLoginInit()
+      const init = await window.electronAPI.adminDesktopLoginInit({
+        lang: resolveDesktopLoginLang(i18n.resolvedLanguage ?? i18n.language),
+      })
       if (!authGateRef.current.isCurrent(epoch)) return
       if (!init.success) {
-        setState(s => ({ ...s, loginStatus: 'error', errorMessage: mapAdminBrowserLoginError(init) }))
+        // Rule 05: an explicit server-side switch-off also flips the card's
+        // own switch, so the disabled state and its reason agree.
+        setState(s => ({
+          ...s,
+          loginStatus: 'error',
+          errorMessage: mapAdminBrowserLoginError(init),
+          ...(init.errorCode === 'browser_login_disabled' ? { browserLoginEnabled: false } : {}),
+        }))
         return
       }
       // Open the authorize page best effort: a machine where the OS cannot
@@ -1088,6 +909,13 @@ export function useOnboarding({
         try {
           poll = await window.electronAPI.adminDesktopLoginPoll(init.flowId, init.pollToken)
         } catch (error) {
+          // POO-401: a LOCAL_ verdict is terminal — the shared login-failure
+          // resolution decides the copy and the credential self-heal entry.
+          if (isLocalAdminErrorCode(error)) {
+            if (!authGateRef.current.isCurrent(epoch)) return
+            setState(s => resolveAdminLoginFailureState(s, error))
+            return
+          }
           consecutiveFailures += 1
           if (consecutiveFailures > MAX_BROWSER_LOGIN_POLL_FAILURES) {
             if (!authGateRef.current.isCurrent(epoch)) return
@@ -1097,6 +925,13 @@ export function useOnboarding({
           continue
         }
         if (!poll.success) {
+          // POO-401: LOCAL_ first — the self-heal entry must beat any generic
+          // wait-failure copy (rule 06).
+          if (isLocalAdminErrorCode(poll)) {
+            if (!authGateRef.current.isCurrent(epoch)) return
+            setState(s => resolveAdminLoginFailureState(s, poll))
+            return
+          }
           // Terminal codes end the wait immediately; everything else counts
           // against the resilience budget.
           const code = poll.errorCode
@@ -1104,7 +939,12 @@ export function useOnboarding({
             || code === 'flow_invalid' || code === 'flow_expired' || code === 'account_disabled'
           if (terminal || consecutiveFailures + 1 > MAX_BROWSER_LOGIN_POLL_FAILURES) {
             if (!authGateRef.current.isCurrent(epoch)) return
-            setState(s => ({ ...s, loginStatus: 'error', errorMessage: mapAdminBrowserLoginError(poll) }))
+            setState(s => ({
+              ...s,
+              loginStatus: 'error',
+              errorMessage: mapAdminBrowserLoginError(poll),
+              ...(code === 'browser_login_disabled' ? { browserLoginEnabled: false } : {}),
+            }))
             return
           }
           consecutiveFailures += 1
@@ -1115,8 +955,8 @@ export function useOnboarding({
         if (poll.status === 'pending') continue
         if (!authGateRef.current.isCurrent(epoch)) return
         if (poll.status === 'ready') {
-          // The browser side approved: complete exactly like a password or
-          // code sign-in (snapshot, connection sync, App initialization).
+          // The browser side approved: complete the sign-in (snapshot,
+          // connection sync, App initialization) exactly as before.
           finishAdminAuthentication(epoch, poll.user.id)
           return
         }
@@ -1155,7 +995,9 @@ export function useOnboarding({
       const result = await window.electronAPI.adminLogout()
       if (!authGateRef.current.isCurrent(epoch)) return
       if (result.success) {
-        setState(s => ({ ...s, step: 'admin-login', loginStatus: 'idle', errorMessage: undefined }))
+        // POO-401 rule 02: a cancelled flow's authorize link is dead — clear
+        // it so the copy-link escape hatch cannot hand out a stale URL.
+        setState(s => ({ ...s, step: 'admin-login', loginStatus: 'idle', errorMessage: undefined, browserLoginUrl: undefined }))
       } else {
         setState(s => resolveAdminLoginFailureState(s, result))
       }
@@ -1679,10 +1521,7 @@ export function useOnboarding({
     handleSelectProvider,
     handleSelectApiSetupMethod,
     handleSubmitCredential,
-    handleAdminLogin,
     handleAdminCancelLogin,
-    handleAdminSendPhoneCode,
-    handleAdminVerifyPhoneCode,
     handleAdminBrowserLogin,
     handleAdminRelogin,
     showAdminKicked,

@@ -215,7 +215,6 @@ const electronApiExplicit: Record<string, unknown> = {
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
-  adminGetPhoneAuthChallengeConfig: async () => ({ success: true }),
   adminListEntries: mock(async () => ({
     success: true as const,
     enterprise: { visible: true, entry: `/enterprise/${OWNER_ENTERPRISE_ID}/members`, canCreate: false },

@@ -1,50 +1,29 @@
 import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/components/ui/client-workbench'
-import { useEffect, useReducer, useState } from "react"
-import type { FormEvent, ReactNode } from "react"
-import { AlertTriangle, Check, Eye, EyeOff } from "lucide-react"
+import { useEffect } from "react"
+import type { ReactNode } from "react"
+import { AlertTriangle, Check } from "lucide-react"
 import { AnimatePresence, motion } from "motion/react"
 import { useTranslation } from "react-i18next"
 import { Spinner } from "@polo-ai/ui"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { cn } from "@/lib/utils"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
-import { PhoneAuthStep } from "./PhoneAuthStep"
 import { BrowserLoginStep } from "./BrowserLoginStep"
-import { AdminLoginMethodSwitch } from "./AdminLoginMethodSwitch"
-import { LoginAgreementClause } from "./LoginAgreementClause"
-import { LoginTrustRow } from "./LoginTrustRow"
-import { useLoginAgreementConfirm } from "./login-agreement-confirm"
-import {
-  createPhoneAuthResendDeadline,
-  INITIAL_PHONE_AUTH_FORM_STATE,
-  reducePhoneAuthForm,
-  resolvePreferredAdminLoginMode,
-  type AdminLoginMode,
-} from "./phone-auth-utils"
-import type { AdminSendPhoneAuthCodeResult } from "../../../shared/types"
 import type { CredentialStoreRecovery, CredentialStoreResetOutcome } from "./OnboardingWizard"
 
 interface AdminLoginStepProps {
   errorMessage?: string
   isLoading?: boolean
-  phoneAuthEnabled?: boolean
-  /** POO-338: whether the deployment offers the browser-login flow at all. */
+  /**
+   * POO-338: whether the deployment offers the browser-login flow at all.
+   * `undefined` while the auth config is still being read — the right panel
+   * shows a bare loading indicator and no action.
+   */
   browserLoginEnabled?: boolean
   /** POO-338: the live flow's authorize URL, for the copy-link escape hatch. */
   browserLoginUrl?: string
-  onClearError: () => void
-  onSendPhoneCode: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
-  onVerifyPhoneCode: (phone: string, code: string) => Promise<boolean>
-  onSubmit: (identifier: string, password: string) => void
   /** POO-338: mint the flow, open the browser, start polling. */
   onStartBrowserLogin?: () => void
+  /** Cancels the wait (button or Escape); also retries a failed local sign-out. */
   onCancel?: () => void
-  /**
-   * Escape hatch for users who landed here by accident: invokes the existing
-   * app-quit channel (menu.QUIT). Presentation only — no auth state changes.
-   */
-  onQuitApp?: () => void
   /**
    * POO-225: set while this computer's credential file exists but cannot be
    * read or decrypted. Shows the reason plus the backup-and-reset entry, which
@@ -72,16 +51,10 @@ const STORY_POINTS = [
 export function AdminLoginStep({
   errorMessage,
   isLoading = false,
-  phoneAuthEnabled,
   browserLoginEnabled,
   browserLoginUrl,
-  onClearError,
-  onSendPhoneCode,
-  onVerifyPhoneCode,
-  onSubmit,
   onStartBrowserLogin,
   onCancel,
-  onQuitApp,
   credentialStoreRecovery,
   credentialStoreNotice,
   onResetCredentialStore,
@@ -90,35 +63,6 @@ export function AdminLoginStep({
   const { t } = useTranslation()
   const { requestConfirm, confirmElement } = useConfirmDialog()
   const workbenchStyle = useClientWorkbenchStyle()
-  const [identifier, setIdentifier] = useState("")
-  const [password, setPassword] = useState("")
-  const [showPassword, setShowPassword] = useState(false)
-  // Explicit consent: the agreement starts UNCHECKED but no longer disables
-  // the submit button — a filled form presses straight into the modal ask
-  // (POO-220), which checks the box on the user's behalf on confirm.
-  const [consented, setConsented] = useState(false)
-  // Shares the card's one confirm dialog with the credential-store reset ask.
-  const ensureConsentThen = useLoginAgreementConfirm(requestConfirm)
-  const [loginMode, setLoginMode] = useState<AdminLoginMode>(
-    resolvePreferredAdminLoginMode(phoneAuthEnabled, browserLoginEnabled),
-  )
-  const [phoneAuthResendDeadlines, setPhoneAuthResendDeadlines] = useState<
-    ReadonlyMap<string, number>
-  >(() => new Map())
-  // The phone form lives here (not inside PhoneAuthStep) so switching to the
-  // password view and back no longer resets the phone/scene/consent while the
-  // server-side resend deadline keeps ticking — the same persistence the
-  // password fields already have (P70-PHONE "keep the login target").
-  const [phoneForm, dispatchPhoneFormAction] = useReducer(
-    reducePhoneAuthForm,
-    INITIAL_PHONE_AUTH_FORM_STATE,
-  )
-
-  useEffect(() => {
-    if (phoneAuthEnabled !== undefined || browserLoginEnabled !== undefined) {
-      setLoginMode(resolvePreferredAdminLoginMode(phoneAuthEnabled, browserLoginEnabled))
-    }
-  }, [phoneAuthEnabled, browserLoginEnabled])
 
   useEffect(() => {
     if (!isLoading || !onCancel) return
@@ -130,30 +74,6 @@ export function AdminLoginStep({
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [isLoading, onCancel])
-
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (isLoading || !identifier.trim() || !password) return
-    // Filled fields are enough to press on: an unchecked agreement opens the
-    // modal ask instead of the button having been disabled for it (POO-220).
-    void ensureConsentThen(consented, () => setConsented(true), () =>
-      onSubmit(identifier.trim(), password)
-    )
-  }
-
-  const switchMode = (target: AdminLoginMode) => {
-    setLoginMode(target)
-    onClearError()
-  }
-
-  // POO-338: the browser view's start presses through the SAME agreement ask
-  // as the other two views — an unchecked clause opens the modal, which ticks
-  // the box and carries the start through (POO-220 discipline).
-  const handleStartBrowserLogin = () => {
-    void ensureConsentThen(consented, () => setConsented(true), () =>
-      onStartBrowserLogin?.()
-    )
-  }
 
   // POO-225 (OBS-REC-01/02): the reason plus the one recovery action. The
   // action only opens the design-system confirm dialog; cancel/outside/Escape
@@ -276,7 +196,8 @@ export function AdminLoginStep({
     </AnimatePresence>
   )
 
-  // Both login modes show the same status area above their form fields.
+  // The shared status area: recovery, reset notice and errors render inside
+  // the browser view's error node, above the primary action.
   const statusArea: ReactNode = (
     <>
       <AnimatePresence initial={false}>
@@ -300,18 +221,6 @@ export function AdminLoginStep({
       />
 
       <section className="relative grid min-h-[570px] grid-cols-[1.08fr_0.92fr] overflow-hidden rounded-[24px] border border-border bg-surface shadow-modal-small client-material-card [@media(max-width:760px)]:grid-cols-1 [@media(max-width:760px)]:min-h-0 [@media(max-width:760px)]:rounded-[18px]">
-        {/* Quiet escape hatch (first-run card has no other exit): the existing
-        app-quit channel. Hidden while a login round-trip is in flight. */}
-        {onQuitApp && !isLoading ? (
-          <button
-            type="button"
-            data-testid="admin-login-quit-app"
-            onClick={onQuitApp}
-            className="absolute right-[18px] top-[16px] z-10 rounded-[8px] px-[10px] py-[5px] text-[13px] font-medium text-foreground-50 transition-colors hover:bg-foreground-5 hover:text-foreground client-material-action"
-          >
-            {t("onboarding.adminLogin.quitApp")}
-          </button>
-        ) : null}
         {/* === LEFT: brand story (prototype `.login-story`) === */}
         <div className="flex flex-col justify-between bg-foreground-3 p-[54px] client-material-brand [@media(max-width:760px)]:hidden">
           <div>
@@ -342,176 +251,29 @@ export function AdminLoginStep({
           </div>
         </div>
 
-        {/* === RIGHT: login panel (existing auth logic, prototype `.login-panel`) === */}
+        {/* === RIGHT: login panel (POO-401: one lead line, one action) === */}
         <div className="flex flex-col justify-center p-[46px] [@media(max-width:760px)]:px-[22px] [@media(max-width:760px)]:py-[28px]">
           <p className="m-0 mb-[7px] text-[14px] font-medium tracking-[0.75px] text-foreground-50 uppercase">
             {t("onboarding.adminLogin.eyebrow")}
           </p>
 
-          {phoneAuthEnabled === undefined ? (
+          {browserLoginEnabled === undefined ? (
             <div className="flex items-center justify-center py-10 text-muted-foreground" aria-label={t("common.loading")}>
               <Spinner />
             </div>
-          ) : loginMode === "browser" && browserLoginEnabled ? (
+          ) : (
             <BrowserLoginStep
               isWaiting={isLoading}
               authorizeUrl={browserLoginUrl}
+              disabled={browserLoginEnabled === false}
               errorNode={statusArea}
-              onStart={handleStartBrowserLogin}
-              onCancel={onCancel}
-              phoneAuthEnabled={phoneAuthEnabled === true}
-              onUsePhone={() => switchMode("phone")}
-              onUsePassword={() => switchMode("password")}
-              consented={consented}
-              onConsentedChange={setConsented}
-            />
-          ) : loginMode === "phone" && phoneAuthEnabled ? (
-            <PhoneAuthStep
-              isLoading={isLoading}
-              errorNode={statusArea}
-              onClearError={onClearError}
-              resendDeadlines={phoneAuthResendDeadlines}
-              onSendCode={onSendPhoneCode}
-              onCodeSent={(phone, resendAfter) => {
-                setPhoneAuthResendDeadlines(current => {
-                  const next = new Map(current)
-                  next.set(phone, createPhoneAuthResendDeadline(resendAfter))
-                  return next
-                })
-              }}
-              onVerify={onVerifyPhoneCode}
-              onUsePassword={() => switchMode("password")}
-              formState={phoneForm}
-              onFormAction={dispatchPhoneFormAction}
+              onStart={() => onStartBrowserLogin?.()}
               onCancel={onCancel}
             />
-          ) : (
-            <>
-              {/* Prototype password scene: mode title + short lead, fields,
-              the 继续 primary, the quiet mode switch, then the trust row. */}
-              <h2 className="m-0 text-[22px] font-bold text-foreground">
-                {t("onboarding.adminLogin.passwordLogin")}
-              </h2>
-              <p className="mt-[8px] text-[14px] leading-[1.55] text-foreground-50">
-                {t("onboarding.adminLogin.subtitle")}
-              </p>
-              {statusArea}
-              <form
-                data-testid="admin-password-login-form"
-                onSubmit={handleSubmit}
-                className="mt-[20px] grid gap-[15px]"
-              >
-                <label className="grid gap-[7px] text-[14px] font-semibold text-foreground-60">
-                  {t("onboarding.adminLogin.identifier")}
-                  <Input
-                    id="admin-identifier"
-                    autoComplete="username"
-                    placeholder={t("onboarding.adminLogin.identifierPlaceholder")}
-                    value={identifier}
-                    onChange={(event) => {
-                      setIdentifier(event.target.value)
-                      onClearError()
-                    }}
-                    disabled={isLoading}
-                    className="h-[44px] rounded-[10px] border-border bg-foreground-3 px-[12px] text-[14px] md:text-[14px] shadow-none focus-visible:border-[color-mix(in_srgb,var(--accent)_45%,var(--border))] focus-visible:shadow-[0_0_0_3px_var(--accent-soft)] focus-visible:ring-0"
-                  />
-                </label>
-
-                <div className="grid gap-[7px] text-[14px] font-semibold text-foreground-60">
-                  <Label htmlFor="admin-password" className="text-[14px] font-semibold text-foreground-60">
-                    {t("onboarding.adminLogin.password")}
-                  </Label>
-                  <div className="relative">
-                    <Input
-                      id="admin-password"
-                      type={showPassword ? "text" : "password"}
-                      autoComplete="current-password"
-                      placeholder={t("onboarding.adminLogin.passwordPlaceholder")}
-                      value={password}
-                      onChange={(event) => {
-                        setPassword(event.target.value)
-                        onClearError()
-                      }}
-                      disabled={isLoading}
-                      className="h-[44px] rounded-[10px] border-border bg-foreground-3 px-[12px] text-[14px] md:text-[14px] shadow-none focus-visible:border-[color-mix(in_srgb,var(--accent)_45%,var(--border))] focus-visible:shadow-[0_0_0_3px_var(--accent-soft)] focus-visible:ring-0 pr-11"
-                    />
-                    <button
-                      type="button"
-                      aria-label={showPassword ? t("onboarding.adminLogin.passwordHide") : t("onboarding.adminLogin.passwordShow")}
-                      onClick={() => setShowPassword(value => !value)}
-                      disabled={isLoading}
-                      className={cn(
-                        "absolute right-1.5 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-[8px] text-muted-foreground transition-colors",
-                        "hover:bg-foreground/5 hover:text-foreground disabled:pointer-events-none disabled:opacity-50 client-material-action"
-                      )}
-                    >
-                      {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Prototype `.button.primary.auth-primary`: accent fill,
-                on-accent 12px label, hover darkens to accent 86% + black. */}
-                <button
-                  type="submit"
-                  disabled={isLoading || !identifier.trim() || !password}
-                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-[6px] whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[14px] font-medium text-white transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_86%,black)] disabled:pointer-events-none disabled:opacity-50 client-material-control"
-                >
-                  {isLoading ? (
-                    <>
-                      <Spinner className="mr-1.5" />
-                      {t("onboarding.adminLogin.signingIn")}
-                    </>
-                  ) : (
-                    t("onboarding.adminLogin.continue")
-                  )}
-                </button>
-
-                {isLoading && onCancel ? (
-                  <button
-                    type="button"
-                    onClick={onCancel}
-                    className="inline-flex min-h-[40px] items-center justify-center rounded-[8px] border border-border px-[12px] text-[14px] font-medium hover:bg-foreground-5"
-                  >
-                    {t('common.cancel')}
-                  </button>
-                ) : null}
-
-                <div className="grid gap-[8px]">
-                  {phoneAuthEnabled ? (
-                    <AdminLoginMethodSwitch
-                      target="phone"
-                      disabled={isLoading}
-                      onSwitch={() => switchMode("phone")}
-                    />
-                  ) : null}
-                  {browserLoginEnabled && onStartBrowserLogin ? (
-                    <AdminLoginMethodSwitch
-                      target="browser"
-                      disabled={isLoading}
-                      onSwitch={() => switchMode("browser")}
-                    />
-                  ) : null}
-                </div>
-              </form>
-
-              {/* THE agreement clause of the login card — the SAME linked
-              form the phone-auth views render (POO-70 visual review R1 F6:
-              the plain 同意协议与隐私政策 wording was the second form of a
-              dual-rendered consent row). */}
-              <LoginTrustRow
-                checked={consented}
-                onCheckedChange={setConsented}
-                disabled={isLoading}
-              >
-                <LoginAgreementClause />
-              </LoginTrustRow>
-            </>
           )}
         </div>
       </section>
-      {/* The card's single confirm dialog (POO-225 reset ask, POO-220
-      agreement ask opened from the 继续 button). */}
+      {/* The card's single confirm dialog (POO-225 reset ask). */}
       {confirmElement}
     </div>
   )

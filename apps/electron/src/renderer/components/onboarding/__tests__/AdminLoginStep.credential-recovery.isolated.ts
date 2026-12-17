@@ -35,11 +35,7 @@ function renderStep(props: {
   const element = createElement(AdminLoginStep, {
     errorMessage: undefined,
     isLoading: props.isLoading ?? false,
-    phoneAuthEnabled: false,
-    onClearError: () => {},
-    onSendPhoneCode: async () => ({ success: false as const, errorCode: 'phone_auth_disabled' }),
-    onVerifyPhoneCode: async () => false,
-    onSubmit: () => {},
+    browserLoginEnabled: true,
     credentialStoreRecovery: props.credentialStoreRecovery,
     credentialStoreNotice: props.credentialStoreNotice,
     onResetCredentialStore: props.onResetCredentialStore,
@@ -73,8 +69,9 @@ describe('AdminLoginStep credential store recovery entry (POO-225)', () => {
     expect(entry!.textContent).toContain(i18n.t('onboarding.adminLogin.credentialStoreResetHint'))
     const action = screen.getByTestId('credential-store-reset')
     expect(action.textContent).toBe(i18n.t('onboarding.adminLogin.credentialStoreResetAction'))
-    // The login form stays available behind the entry.
-    expect(screen.getByTestId('admin-password-login-form')).toBeTruthy()
+    // The login action stays available behind the entry (POO-401: the browser
+    // button replaced the password form).
+    expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy()
   })
 
   it('uses the startup-check copy when the health check found the problem before any sign-in (OBS-REC-02)', () => {

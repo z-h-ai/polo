@@ -4,7 +4,7 @@ import { loadShellEnv } from './shell-env'
 loadShellEnv()
 
 import { disconnectCliManagedClient, shutdownCliManagedBrokers } from '@polo-ai/server-core/runtime/cli-managed-broker'
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, net, powerMonitor, shell, webContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, powerMonitor, shell, webContents } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import { spawnSync } from 'child_process'
 import { hostname, homedir } from 'os'
@@ -112,7 +112,6 @@ import { BrowserAreaManager } from './browser-area-manager'
 import { createCanvasTabsPersister } from './browser-area-canvas-persistence'
 import { createBrowserControlInvoker, setLocalServerEndpoint } from './browser-overlay-control'
 import { CanvasPopupManager } from './canvas-popup-manager'
-import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
 import { registerShellBridge } from './shell-bridge'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
@@ -170,10 +169,6 @@ import { TERMINAL_INTEGRATION_ERROR_KEYS } from '../shared/terminal-integration'
 import type {
   TerminalIntegrationOperation,
   TerminalIntegrationResult,
-} from '../shared/types'
-import {
-  PHONE_AUTH_CHALLENGE_CLOSE_CHANNEL,
-  PHONE_AUTH_CHALLENGE_OPEN_CHANNEL,
 } from '../shared/types'
 
 // Initialize electron-log for renderer process support
@@ -312,10 +307,6 @@ let canvasPopupManager: CanvasPopupManager | null = null
 // main logger (electron-log) — the electron/session seams (windowManager's
 // quit flag, the resolver's session context) arrive later via injection.
 const canvasTabsPersister = createCanvasTabsPersister()
-// POO-151: hosts the SMS-login challenge issuer page in-app (never the
-// system browser). Created always; opens a real window only when the
-// renderer's phone-auth flow asks.
-const phoneAuthChallengeWindowManager = new PhoneAuthChallengeWindowManager()
 let oauthFlowStore: OAuthFlowStore | null = null
 let moduleSink: EventSink | null = null
 let moduleClientResolver: ((webContentsId: number) => string | undefined) | null = null
@@ -940,30 +931,6 @@ app.whenReady().then(async () => {
     // Shell bridge (POO-300) — Finder reveal / open-with-default must run in the
     // browser process; see src/main/shell-bridge.ts.
     registerShellBridge({ handle: ipcMain.handle.bind(ipcMain), shell })
-    // Phone-auth E2E: follow the challenge issuer redirect server-side so the
-    // loopback callback server receives the code without opening a browser.
-    ipcMain.handle('__phone-auth-e2e:open-external', async (_event, url: string) => {
-      const response = await net.fetch(url, { redirect: 'follow' })
-      await response.text()
-      if (!response.ok) {
-        throw new Error(`Phone auth challenge browser returned ${response.status}`)
-      }
-    })
-    // POO-151: host the SMS-login challenge issuer page inside an app-owned
-    // window (无感 unless the provider demands interaction). The requester's
-    // URL is re-validated here: the renderer is an untrusted boundary. open()
-    // resolves to the challenge id that scopes the CLOSED notification and
-    // close() to exactly the flow that opened it.
-    ipcMain.handle(PHONE_AUTH_CHALLENGE_OPEN_CHANNEL, (event, url: unknown) => {
-      const issuerUrl = validatePhoneAuthChallengeOpenRequest(url)
-      return phoneAuthChallengeWindowManager.open(event.sender, issuerUrl.toString())
-    })
-    ipcMain.handle(PHONE_AUTH_CHALLENGE_CLOSE_CHANNEL, (event, challengeId: unknown) => {
-      phoneAuthChallengeWindowManager.close(
-        event.sender,
-        typeof challengeId === 'number' ? challengeId : undefined,
-      )
-    })
     ipcMain.handle('terminal-integration:get-status', () =>
       terminalIntegrationIpcResult('status', () =>
         getTerminalIntegrationStatus(terminalIntegrationOptions())))
@@ -1907,9 +1874,6 @@ app.on('before-quit', (event) => {
       if (canvasPopupManager) {
         canvasPopupManager.destroyAll()
       }
-
-      // POO-151: no challenge window may outlive the app.
-      phoneAuthChallengeWindowManager.destroyAll()
 
       // Clean up OAuth flow store (stop periodic cleanup timer)
       if (oauthFlowStore) {

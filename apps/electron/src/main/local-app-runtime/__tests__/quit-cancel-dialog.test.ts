@@ -1,8 +1,7 @@
 /**
  * Review #3 — quit-cancelled dialog decision logic.
  *
- * Mocks the electron boundary (same discipline as phone-auth-challenge-window
- * tests) and covers: single-flight presentation (a repeated cancelled quit
+ * Mocks the electron boundary and covers: single-flight presentation (a repeated cancelled quit
  * never stacks a second dialog), the retry path re-entering quit, the
  * continue path staying a no-op, the slot clearing after an answer, and the
  * electron message-box response mapping (including Escape → cancelId).

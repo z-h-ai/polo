@@ -1498,10 +1498,6 @@ export default function App() {
     windowWorkspaceId,
   ])
 
-  const acquirePhoneAuthChallenge = useCallback(async () => {
-    return window.electronAPI.adminAcquirePhoneAuthChallenge()
-  }, [])
-
   const adminAuthCompletion = useAdminAuthCompletion({
     getSessionEpoch: () => accountSessionEpochRef.current,
     refreshUser: refreshAdminUser,
@@ -1534,7 +1530,6 @@ export default function App() {
     onAdminAuthenticated: adminAuthCompletion.start,
     onConfigSaved: refreshLlmConnections,
     initialSetupNeeds: setupNeeds || undefined,
-    phoneAuthChallengeProvider: acquirePhoneAuthChallenge,
   })
   const showAdminKicked = onboarding.showAdminKicked
   const handleAdminRelogin = onboarding.handleAdminRelogin
@@ -4339,13 +4334,9 @@ export default function App() {
             onSkipSetup={onboarding.handleSkipSetup}
             onSelectApiSetupMethod={onboarding.handleSelectApiSetupMethod}
             onSubmitCredential={onboarding.handleSubmitCredential}
-            onAdminLogin={onboarding.handleAdminLogin}
             onAdminCancelLogin={onboarding.handleAdminCancelLogin}
-            onAdminSendPhoneCode={onboarding.handleAdminSendPhoneCode}
-            onAdminVerifyPhoneCode={onboarding.handleAdminVerifyPhoneCode}
             onStartBrowserLogin={() => { void onboarding.handleAdminBrowserLogin() }}
             onAdminRelogin={onboarding.handleAdminRelogin}
-            onQuitApp={() => { void window.electronAPI.menuQuit() }}
             onResetCredentialStore={onboarding.handleResetCredentialStore}
             onSubmitLocalModel={onboarding.handleSubmitLocalModel}
             onStartOAuth={onboarding.handleStartOAuth}

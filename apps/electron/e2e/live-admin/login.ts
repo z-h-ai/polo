@@ -1,6 +1,8 @@
-// 密码登录：把已启动的隔离客户端从登录页推进到主页（Plan「各文件的接口」一节）。
-// 收编自（只读参考）：client-rehearsal.mjs 第 498-527（前置页）与 1127-1180 行（登录流程）。
-// 选择器集中在顶部常量；错误信息与截图文字一律先过 redactSecrets。
+// 浏览器授权登录：把已启动的隔离客户端从登录卡推进到主页（POO-401）。
+// 命令行参数与结果 JSON 形状不变；登录动作改为：等卡片 → 等开始按钮可点
+// （禁用即返回不可用）→ 点击 → 等待块出现 → 假服务实例由 browser-login-driver
+// 调决策端点批准，真实地址实例只等真人在浏览器里确认（缺省超时 5 分钟）→
+// 复用既有的登录结果等待。选择器集中在顶部常量；错误信息与截图文字先过 redactSecrets。
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -12,40 +14,33 @@ import {
   evaluate,
   fetchBrowserWsUrl,
   redactSecrets,
-  registerSecret,
   screenshot,
   sleep,
-  typeInto,
   waitFor,
   type CdpSession,
 } from './cdp.ts'
-import { assertOutsideRepo, commandLineOf, loadAccountProfile, resolveInstanceDir, LiveAdminError, stderrTail, type AccountProfile, type SessionInfo } from './launch.ts'
+import { assertOutsideRepo, commandLineOf, resolveInstanceDir, LiveAdminError, stderrTail, type SessionInfo } from './launch.ts'
+import { decide, fakeAdminOrigin, pendingFlowIds, waitForPendingFlow } from './browser-login-driver.ts'
 
 export const LOGIN_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
-  passwordForm: '[data-testid="admin-password-login-form"]',
-  identifier: '#admin-identifier',
-  password: '#admin-password',
-  methodPassword: '[data-testid="admin-login-method-password"]',
-  consent: '[data-testid="login-trust-consent"]',
-  submit: '[data-testid="admin-password-login-form"] button[type="submit"]',
+  browserStart: '[data-testid="admin-browser-login-start"]',
+  browserWaiting: '[data-testid="admin-browser-login-waiting"]',
   homeAppsTitle: '[data-testid="home-apps-title"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
   errorAlert: '[data-testid="admin-login-step"] [role="alert"]',
 } as const
 
-export interface LoginAccount {
-  identifier: string
-  password: string
-}
-
 export interface LoginOptions {
+  /** 登录等待预算；缺省 5 分钟（真实地址实例等真人在浏览器确认）。 */
   timeoutMs?: number
   evidenceDir?: string
   /** 账号档案名：结果 JSON 的 account_profile 写它，不写账号标识（标识不进证据目录与标准输出）。 */
   accountProfile?: string
   /** 实例的客户端标准错误路径：失败输出带它的脱敏末尾（读不到置空串）。 */
   clientStderrPath?: string
+  /** 假服务实例的 origin：给了就由决策端点自动批准；不给（真实地址）只等真人。 */
+  fakeAdminOrigin?: string
 }
 
 export type LoginResult =
@@ -148,14 +143,12 @@ async function whichScreen(session: CdpSession): Promise<'home' | 'space-select'
   return screen === 'home' ? 'home' : screen === 'space-select' ? 'space-select' : 'other'
 }
 
-export async function loginWithPassword(
+export async function loginWithBrowser(
   session: CdpSession,
-  account: LoginAccount,
   options: LoginOptions = {},
 ): Promise<LoginResult> {
-  const timeoutMs = options.timeoutMs ?? 120000
+  const timeoutMs = options.timeoutMs ?? 300_000
   const shots: string[] = []
-  registerSecret(account.password)
   // 失败输出统一带客户端标准错误末尾（读不到置空串）；login-result.json 与标准输出同形。
   const stderrTailNow = (): string => (options.clientStderrPath ? stderrTail(options.clientStderrPath) ?? '' : '')
 
@@ -177,42 +170,64 @@ export async function loginWithPassword(
     return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '30 秒内登录卡片没有出现', screenshots: shots, stderrTail: stderrTailNow() }
   }
 
-  // 服务端开了验证码登录时默认显示手机表单，先点「密码登录」切换。
-  const needSwitch = await evaluate<boolean>(
-    session,
-    `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.methodPassword)}))`,
-  ).catch(() => false)
-  if (needSwitch) {
-    await clickSelector(session, LOGIN_SELECTORS.methodPassword, 10000)
-  }
+  // 等开始按钮可点：部署开关关（按钮禁用）即返回不可用，不再有表单可退。
   try {
-    await waitFor(session, '密码表单 admin-password-login-form', 30000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.passwordForm)}))`, 300)
+    await waitFor(session, '浏览器开始按钮可点', 30000, `(() => {
+      const start = document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserStart)});
+      return Boolean(start) && !start.hasAttribute('disabled');
+    })()`, 300)
   } catch {
-    await shoot(session, options.evidenceDir, 'login-password-form-missing', shots)
-    return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '密码登录表单没有出现', screenshots: shots, stderrTail: stderrTailNow() }
+    await shoot(session, options.evidenceDir, 'login-browser-start-unavailable', shots)
+    const buttonPresent = await evaluate<boolean>(
+      session,
+      `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserStart)}))`,
+    ).catch(() => false)
+    if (!buttonPresent) {
+      return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '浏览器开始按钮没有出现（配置读取未完成或卡片异常）', screenshots: shots, stderrTail: stderrTailNow() }
+    }
+    return {
+      ok: false,
+      code: 'BROWSER_LOGIN_UNAVAILABLE',
+      message: '浏览器登录按钮不可用（部署开关关）：' + redactSecrets((await evaluate<string>(
+        session,
+        `(() => { const el = document.querySelector(${JSON.stringify(LOGIN_SELECTORS.errorAlert)}); return el ? (el.textContent ?? '').trim() : '' })()`,
+      ).catch(() => '')).slice(0, 200)),
+      screenshots: shots,
+      stderrTail: stderrTailNow(),
+    }
   }
 
-  // 输入账号与密码（真实输入）。
-  await typeInto(session, LOGIN_SELECTORS.identifier, account.identifier, 15000)
-  await typeInto(session, LOGIN_SELECTORS.password, account.password, 15000)
-  await shoot(session, options.evidenceDir, 'login-page-filled', shots)
+  // 真实点击开始：mint flow、打开授权页、进入等待块。
+  // 点击前的 flow 基线：等待里只认这次点击新铸造的 flow（POO-401 复查修复）。
+  const baselineFlowIds = options.fakeAdminOrigin
+    ? await pendingFlowIds(options.fakeAdminOrigin).catch(() => new Set<string>())
+    : new Set<string>()
+  await clickSelector(session, LOGIN_SELECTORS.browserStart, 10000)
+  try {
+    await waitFor(session, '浏览器等待块 admin-browser-login-waiting', 30000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserWaiting)}))`, 300)
+  } catch {
+    await shoot(session, options.evidenceDir, 'login-browser-waiting-missing', shots)
+    return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '点开始后等待块没有出现', screenshots: shots, stderrTail: stderrTailNow() }
+  }
+  await shoot(session, options.evidenceDir, 'login-browser-waiting', shots)
 
-  // 同意框没勾就真实点击，等它变成已勾选。
-  const consentChecked = `document.querySelector(${JSON.stringify(LOGIN_SELECTORS.consent)})?.checked === true`
-  if (!(await evaluate<boolean>(session, consentChecked).catch(() => false))) {
-    await clickSelector(session, LOGIN_SELECTORS.consent, 10000)
-    await waitFor(session, '同意框勾选', 5000, consentChecked, 200)
+  // 批准：假服务实例由决策端点扮演「用户确认」；真实地址实例等真人（timeoutMs 兜底）。
+  if (options.fakeAdminOrigin) {
+    try {
+      const flow = await waitForPendingFlow(options.fakeAdminOrigin, { exclude: baselineFlowIds })
+      await decide(options.fakeAdminOrigin, flow.flowId, 'approve')
+    } catch (error) {
+      await shoot(session, options.evidenceDir, 'login-browser-decide-failed', shots)
+      return { ok: false, code: 'DECIDE_FAILED', message: `决策端点批准失败：${error instanceof Error ? error.message : String(error)}`, screenshots: shots, stderrTail: stderrTailNow() }
+    }
   }
 
-  // 真实点击提交。
-  await clickSelector(session, LOGIN_SELECTORS.submit, 10000)
-
-  // 等结果。
+  // 等结果（与密码登录同一等待）。
   const outcome = await waitLoginOutcome(session, timeoutMs)
   if (outcome.state !== 'success') {
     await shoot(session, options.evidenceDir, 'login-failed', shots)
     if (outcome.text === '__timeout__') {
-      return { ok: false, code: 'LOGIN_TIMEOUT', message: `${timeoutMs}ms 内登录没有完成`, screenshots: shots, stderrTail: stderrTailNow() }
+      return { ok: false, code: 'LOGIN_TIMEOUT', message: `${timeoutMs}ms 内登录没有完成${options.fakeAdminOrigin ? '' : '（真实地址：请在打开的浏览器页面里确认登录）'}`, screenshots: shots, stderrTail: stderrTailNow() }
     }
     return { ok: false, code: 'LOGIN_REJECTED', message: `登录被拒绝：${redactSecrets(outcome.text)}`, screenshots: shots, stderrTail: stderrTailNow() }
   }
@@ -292,15 +307,19 @@ async function main(): Promise<void> {
     const wsProbe = await fetchBrowserWsUrl(session.debug_port, 3000).catch(() => null)
     if (!wsProbe) throw new LiveAdminError('SESSION_NOT_RUNNING', `调试端口 ${session.debug_port} 连不上`, 1)
 
-    // 2) 账号：--account 优先，其次会话里记的；都没有时只有假服务模式缺省 fake。
+    // 2) 档案名：--account 优先，其次会话里记的；都没有时只有假服务模式缺省
+    //    fake。名字仍进结果 JSON（account_profile）；密码登录取消后不再读账号
+    //    档案文件——假服务模式无需凭据，真实地址的确认在浏览器里完成。
     const profile = resolveLoginProfile(profileName, session)
-    const account: AccountProfile = await loadAccountProfile(profile)
 
-    // 3) 连上，附着主窗口。
+    // 3) 连上，附着主窗口。假服务实例由决策端点自动批准；真实地址实例等真人。
+    const fakeOrigin = session.fake_admin_pid != null
+      ? fakeAdminOrigin(instanceDir, session.fake_admin_pid)
+      : undefined
     const cdp = await CdpClient.connect(session.cdp_ws_url)
     try {
       const main = await attachMainWindow(cdp)
-      const result = await loginWithPassword(main, account, { evidenceDir: dir, accountProfile: profile, clientStderrPath })
+      const result = await loginWithBrowser(main, { evidenceDir: dir, accountProfile: profile, clientStderrPath, fakeAdminOrigin: fakeOrigin })
       writeFileSync(join(dir, 'login-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
       console.log(JSON.stringify(result, null, 2))
       process.exitCode = result.ok ? 0 : 1
