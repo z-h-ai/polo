@@ -7,9 +7,11 @@
  *    previously a hardcoded English string inside App.tsx.
  *  - chatInput.pasteConvertedToFile: the sonner heads-up when a >100-line
  *    paste is converted into a .txt attachment ({{name}}).
- *  - The @ capability description trio (placeholder, @ menu header, slash
- *    menu footer) must describe the SAME capability set — files, folders,
- *    skills, data sources — instead of three divergent lists.
+ *  - The composer panels' flat footer hint trio (POO-402, Q7 定案) —
+ *    chat.flatPanel.hintFiles (@ panel) / hintModes (/ panel) /
+ *    hintSkills ($ panel) — must exist consistently in every locale; each
+ *    key names its OWN panel's scope (the old "one shared capability-list
+ *    description" contract retired with the tabbed panels).
  * Project-session asset mentions have their own copy (AssetMentionPopover)
  * and are intentionally out of scope here.
  */
@@ -29,9 +31,9 @@ for (const file of localeFiles) {
 const WARNING_KEY = 'chat.attachments.storeFailedWarning'
 const PASTE_KEY = 'chatInput.pasteConvertedToFile'
 const DESCRIPTION_KEYS = [
-  'chatInput.placeholder.mention',   // composer placeholder rotation
-  'chat.mentionFilesSkillsSources',  // @ menu header
-  'commands.useAtMentionHint',       // slash menu footer
+  'chat.flatPanel.hintFiles',   // @ panel footer hint — project files
+  'chat.flatPanel.hintModes',   // / panel footer hint — modes & prompts
+  'chat.flatPanel.hintSkills',  // $ panel footer hint — skills
 ] as const
 
 beforeAll(() => { setupI18n() })
@@ -79,29 +81,27 @@ describe('paste-to-attachment heads-up copy', () => {
   })
 })
 
-describe('@ capability description trio stays unified', () => {
+describe('flat panel footer hint trio stays unified', () => {
   it('all three keys exist in every locale', () => {
     for (const [lang, translations] of Object.entries(locales)) {
       for (const key of DESCRIPTION_KEYS) {
-        expect(translations[key]).toBeDefined()
+        expect(translations[key], `[${lang}] missing ${key}`).toBeDefined()
       }
     }
   })
 
-  it('every phrasing lists the SAME capability set (files, folders, skills, data sources)', () => {
-    const enValues = DESCRIPTION_KEYS.map(k => locales['en'][k])
-    for (const value of enValues) {
-      expect(value).toContain('files')
-      expect(value).toContain('folders')
-      expect(value).toContain('skills')
-      expect(value).toContain('data sources')
-    }
-    const zhValues = DESCRIPTION_KEYS.map(k => locales['zh-Hans'][k])
-    for (const value of zhValues) {
-      expect(value).toContain('文件')
-      expect(value).toContain('文件夹')
-      expect(value).toContain('技能')
-      expect(value).toContain('数据源')
-    }
+  it('each hint names its OWN panel scope (Q7 定案 — the footer no longer describes one shared capability list)', () => {
+    // @ → project files · / → modes & prompts · $ → skills
+    const en = locales['en']
+    expect(en[DESCRIPTION_KEYS[0]].toLowerCase()).toContain('file')
+    expect(en[DESCRIPTION_KEYS[1]].toLowerCase()).toContain('prompt')
+    expect(en[DESCRIPTION_KEYS[2]].toLowerCase()).toContain('skill')
+    // The three hints describe three DIFFERENT surfaces — no duplicated copy.
+    expect(new Set(DESCRIPTION_KEYS.map(key => en[key])).size).toBe(3)
+    // zh-Hans mirrors the same three scopes.
+    const zh = locales['zh-Hans']
+    expect(zh[DESCRIPTION_KEYS[0]]).toContain('文件')
+    expect(zh[DESCRIPTION_KEYS[1]]).toContain('提示词')
+    expect(zh[DESCRIPTION_KEYS[2]]).toContain('技能')
   })
 })
