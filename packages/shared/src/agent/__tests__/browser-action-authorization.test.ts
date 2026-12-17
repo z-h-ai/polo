@@ -1144,6 +1144,46 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   f.abort.abort();expect(String(await secondDone)).toContain('denied or cancelled');expect(f.effects).toBe(0)})
  test('an external card refuses always-allow and writes no authorization',async()=>{const f=fixture();makeExternal(f);f.facts.name='继续';const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.scope).toBe('once');expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,actionDigest:req.actionDigest})).toBe(false);f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.sessionGrants.size).toBe(0)})
  test('an external card never contains the page body text',async()=>{const f=fixture();makeExternal(f);f.facts.tag='body';f.facts.role='';f.facts.name='整页正文保存提交支付删除'.repeat(20);f.facts.display={pageTitle:'控制台'};const run=f.auth.perform(['evaluate','document.title'],f.dispatch);const req=await pending(f);const card=req.browserAction.card!;expect(card.variant).toBe('external');expect(card.main).toEqual({key:'evaluate'});expect(card.facts.map(r=>r.key)).toEqual(['site','title']);expect(JSON.stringify(req.browserAction)).not.toContain('整页正文');f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')})
+ test('an external card command is never truncated (rule 9)',async()=>{
+  const f=fixture();makeExternal(f);f.facts.tag='body';f.facts.role='';f.facts.name=''
+  const script='window.cfg='+JSON.stringify('x'.repeat(200))
+  const run=f.auth.perform(['evaluate',script],f.dispatch)
+  const req=await pending(f)
+  expect(req.browserAction.card!.command).toBe('evaluate '+script)
+  expect(req.browserAction.fields.find(([label])=>label==='Command')?.[1]).toBe('evaluate '+script)
+  f.abort.abort();await expect(run).rejects.toThrow('cancelled')})
+ test('the external card site row is the TOP-LEVEL host, not a cross-origin frame host (rule 9)',async()=>{
+  const f=fixture();makeExternal(f);f.facts.name='继续'
+  f.facts.url='https://shop.example/';f.facts.frameUrl='https://frame.example/'
+  const run=f.auth.perform(['click','@e1'],f.dispatch)
+  const req=await pending(f)
+  const card=req.browserAction.card!
+  expect(card.facts.find(row=>row.key==='site')?.value).toBe('shop.example')
+  expect(card.facts.find(row=>row.key==='frame')?.value).toBe('frame.example')
+  f.abort.abort();await expect(run).rejects.toThrow('cancelled')})
+ test('a click-at resolved to the page body keeps the 500-char body text out of the external card (gate: body/html/evaluate)',async()=>{
+  // Review F6: externalElementText's body/html early return — deleting it
+  // makes the concrete click-at fall through to facts.name (the page body)
+  // and this test goes red on the main sentence AND the legacy target row.
+  const f=fixture();makeExternal(f);f.facts.tag='body';f.facts.role='';f.facts.name='页面正文'.repeat(125)
+  const run=f.auth.perform(['click-at','10','10'],f.dispatch)
+  const req=await pending(f)
+  expect(req.browserAction.card!.main).toEqual({key:'clickPosition'})
+  expect(JSON.stringify(req.browserAction)).not.toContain('页面正文')
+  expect(req.browserAction.fields.find(([label])=>label==='目标')?.[1]).toBe('body')
+  f.abort.abort();await expect(run).rejects.toThrow('cancelled')})
+ test('a key on a plain container never leaks the container text into the external card (gate: concrete/interactive fallback)',async()=>{
+  // Review F6: no @eN/click-at concrete target, no role, tag outside the
+  // interactive list — externalElementText must answer '' so the container's
+  // text reaches neither a fact row nor the legacy target row.
+  const f=fixture();makeExternal(f);f.facts.tag='div';f.facts.role='';f.facts.name='普通容器文字标记'
+  const run=f.auth.perform(['key','Escape'],f.dispatch)
+  const req=await pending(f)
+  expect(req.browserAction.card!.main).toEqual({key:'key',value:'Escape'})
+  expect(req.browserAction.card!.facts.some(row=>row.key==='target')).toBe(false)
+  expect(JSON.stringify(req.browserAction)).not.toContain('普通容器文字标记')
+  expect(req.browserAction.fields.find(([label])=>label==='目标')?.[1]).toBe('div')
+  f.abort.abort();await expect(run).rejects.toThrow('cancelled')})
  test('allowing one external card does not free the next blocked action (rule 8)',async()=>{const f=fixture();makeExternal(f);const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(approve(f,req)).toBe(true);await run;expect(f.effects).toBe(1);f.facts.name='展开设置';f.facts.display={targetLabel:'展开设置'};const run2=f.auth.perform(['key','Escape'],f.dispatch);for(let i=0;i<50&&f.request===req;i++)await new Promise(r=>setTimeout(r,1));const req2=f.request!;expect(req2.requestId).not.toBe(req.requestId);expect(f.effects).toBe(1);expect(req2.browserAction.card?.scope).toBe('once');const run2Done=run2.then(():undefined=>undefined,(e:unknown)=>e as Error);f.abort.abort();expect(String(await run2Done)).toContain('denied or cancelled');expect(f.sessionGrants.size).toBe(0)})
  test('external card main sentences for the thirteen controlled verbs (rule 9)',async()=>{
   const inline=(f:ReturnType<typeof fixture>)=>{f.facts.hasInlineMutation=true}
