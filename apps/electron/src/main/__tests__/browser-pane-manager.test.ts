@@ -983,6 +983,9 @@ describe('BrowserPaneManager', () => {
     ;(instance as any).cdp = {
       inspectAction: mock(async () => coreFacts),
       withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+      // review G1: the drag branch now re-checks like every other mapped
+      // method; the real CDP no-ops when no guard store is active, mirror that.
+      beforeActionInput: mock(async () => {}),
       drag: mock(async () => {}),
     }
     const facts = { ...coreFacts, browserId: 'auth-drag-1' }
@@ -1037,6 +1040,9 @@ describe('BrowserPaneManager', () => {
     ;(instance as any).cdp = {
       inspectAction: mock(async () => coreFacts),
       withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+      // review G1: upload re-checks after path validation; no-op without a
+      // guard store, like the real CDP.
+      beforeActionInput: mock(async () => {}),
       setFileInputFiles: mock(async () => ({
         ref: '@e3',
         box: { x: 0, y: 0, width: 10, height: 10 },
