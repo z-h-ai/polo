@@ -5,8 +5,8 @@
  * 1. (POO_AI_CLI_ARTIFACT_OUTPUT_DIR, pre-existing) the CLI artifact output
  *    override is test-only; production electron:build/electron:dist fail
  *    closed instead of writing artifacts to a redirected directory.
- * 1b. (POO-414 R6, `--require-output`) the built renderer index.html carries
- *    no Google Fonts origins and no React DevTools origin, and the
+ * 1b. (POO-414 R6, `--require-output`) every built renderer page (.html)
+ *    carries no Google Fonts origins and no React DevTools origin, and the
  *    first-screen STATIC import closure stays within its measured budget
  *    (see the POO-414 section before `main()`).
  * 2. (POO-304 D8, `--require-output`) the BUILT renderer chunks carry the two
@@ -421,11 +421,12 @@ export function assertPiAgentImageRuntimeInStagedOutput(
 /**
  * POO-414 R6 — first-screen gates over the BUILT renderer output.
  *
- * ① The renderer entry HTML must be self-contained: no Google Fonts origins
- *    (R1 self-hosts Inter / JetBrains Mono behind assets/fonts/) and no React
- *    DevTools origin (R2 restricts the injection to the Vite dev server and
- *    re-adds its CSP entry there via vite.devtools-csp-plugin.ts). Rule 04:
- *    the CSP only ever shrinks.
+ * ① Every built renderer page must be self-contained: no Google Fonts origins
+ *    (R1 self-hosts Inter / JetBrains Mono behind assets/fonts/ — main window
+ *    AND the secondary entries: playground, browser toolbar / empty state /
+ *    area, canvas popout) and no React DevTools origin (R2 restricts the
+ *    injection to the Vite dev server, which re-adds the CSP entries via
+ *    vite.devtools-csp-plugin.ts). Rule 04: the CSP only ever shrinks.
  * ② The first-screen STATIC closure stays within budget: starting from the
  *    main entry chunk in the Vite manifest, follow STATIC `imports` only
  *    (dynamicImports are async content chunks — mermaid/pdf/diffs/day-picker
@@ -434,11 +435,8 @@ export function assertPiAgentImageRuntimeInStagedOutput(
  *    constant ~407 KB; the budget below is measured WITHOUT them.
  */
 
-/** The renderer entry page the main window loads (loadFile target). */
-export const RENDERER_INDEX_HTML_FILE = 'index.html'
-
 /**
- * Strings the built index.html must not carry (POO-414 PERFR-01/R6): the two
+ * Strings no built renderer page may carry (POO-414 PERFR-01/R6): the two
  * Google Fonts origins removed by R1 and the React DevTools origin removed
  * from the artifact CSP by R2.
  */
@@ -448,30 +446,63 @@ export const FORBIDDEN_INDEX_HTML_STRINGS: readonly string[] = [
   'localhost:8097',
 ]
 
+/** Collect every built .html page under the renderer output (recursive). */
+export function collectRendererHtmlFiles(rendererDistDir: string): string[] {
+  const files: string[] = []
+  const visit = (dir: string): void => {
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) visit(path)
+      else if (entry.isFile() && entry.name.endsWith('.html')) files.push(path)
+    }
+  }
+  visit(rendererDistDir)
+  return files.sort()
+}
+
 /**
- * Fail closed unless the built renderer index.html is free of the R1/R2
- * external origins and devtools entries.
+ * Fail closed unless EVERY built renderer page (index.html, playground.html,
+ * browser-*.html, canvas-popout.html, …) is free of the R1/R2 external
+ * origins and devtools entries.
  */
-export function assertRendererIndexHtmlIsSelfContained(
+export function assertRendererHtmlFilesAreSelfContained(
   rendererDistDir: string,
   readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
-): { bytes: number } {
-  const indexHtmlPath = join(rendererDistDir, RENDERER_INDEX_HTML_FILE)
-  let content: string
-  try {
-    content = readFile(indexHtmlPath)
-  } catch {
+): { files: string[] } {
+  const htmlFiles = collectRendererHtmlFiles(rendererDistDir)
+  if (htmlFiles.length === 0) {
     throw new Error(
-      `Renderer entry HTML MISSING from the built output: ${indexHtmlPath} — run the renderer build first (POO-414 R6 gate).`,
+      `No built renderer pages (.html) found under ${rendererDistDir} — run the renderer build first (POO-414 R6 gate).`,
     )
   }
-  const found = FORBIDDEN_INDEX_HTML_STRINGS.filter((needle) => content.includes(needle))
-  if (found.length > 0) {
+  const problems: string[] = []
+  for (const htmlFile of htmlFiles) {
+    let content: string
+    try {
+      content = readFile(htmlFile)
+    } catch {
+      problems.push(`${htmlFile}: unreadable built page`)
+      continue
+    }
+    const found = FORBIDDEN_INDEX_HTML_STRINGS.filter((needle) => content.includes(needle))
+    if (found.length > 0) {
+      problems.push(
+        `${htmlFile} carries forbidden external/devtools entries (${found.join(', ')}) — POO-414 R1/R2: fonts are self-hosted (renderer/fonts.css) and the DevTools wiring is dev-server-only (vite.devtools-csp-plugin.ts); no packaged page may reference these origins.`,
+      )
+    }
+  }
+  if (problems.length > 0) {
     throw new Error(
-      `The built renderer index.html carries forbidden external/devtools entries (${found.join(', ')}): ${indexHtmlPath} — POO-414 R1/R2: fonts are self-hosted (renderer/fonts.css) and the DevTools CSP entry is dev-server-only (vite.devtools-csp-plugin.ts); the packaged page must make zero startup network requests.`,
+      `Built renderer pages are not self-contained (${htmlFiles.length} pages under ${rendererDistDir}): ${problems.join(' | ')}`,
     )
   }
-  return { bytes: Buffer.byteLength(content) }
+  return { files: htmlFiles }
 }
 
 /** The manifest the renderer build emits (vite.config.ts `manifest: true`). */
@@ -585,9 +616,9 @@ function main(): number {
   console.log(
     `[assert-production-electron-output] Office patch shapes present in ${chunks} renderer chunk(s).`,
   )
-  const indexHtml = assertRendererIndexHtmlIsSelfContained(rendererDistDir)
+  const htmlPages = assertRendererHtmlFilesAreSelfContained(rendererDistDir)
   console.log(
-    `[assert-production-electron-output] Renderer index.html is self-contained (${indexHtml.bytes} bytes): no Google Fonts origins, no localhost:8097.`,
+    `[assert-production-electron-output] ${htmlPages.files.length} built renderer page(s) self-contained: no Google Fonts origins, no localhost:8097.`,
   )
   const closure = assertFirstScreenStaticClosureWithinBudget(rendererDistDir)
   console.log(

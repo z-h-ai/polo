@@ -26,7 +26,7 @@ import {
   assertFirstScreenStaticClosureWithinBudget,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
-  assertRendererIndexHtmlIsSelfContained,
+  assertRendererHtmlFilesAreSelfContained,
   collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
@@ -549,35 +549,51 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
     return dir
   }
 
-  it('a self-contained built index.html passes the external/devtools gate', () => {
+  it('self-contained built pages pass the external/devtools gate', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
     try {
       writeRendererDist(root, CLEAN_INDEX_HTML)
-      const result = assertRendererIndexHtmlIsSelfContained(root)
-      expect(result.bytes).toBeGreaterThan(0)
+      writeFileSync(join(root, 'playground.html'), '<html><head><title>p</title></head></html>')
+      const result = assertRendererHtmlFilesAreSelfContained(root)
+      expect(result.files).toHaveLength(2)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('each forbidden external/devtools string in the built index.html fails the gate, naming the string', () => {
+  it('each forbidden external/devtools string in a built page fails the gate, naming the string', () => {
     for (const needle of FORBIDDEN_INDEX_HTML_STRINGS) {
       const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
       try {
         writeRendererDist(root, CLEAN_INDEX_HTML.replace('</head>', `${needle}</head>`))
-        expect(() => assertRendererIndexHtmlIsSelfContained(root)).toThrow(needle)
-        expect(() => assertRendererIndexHtmlIsSelfContained(root)).toThrow(/POO-414 R1\/R2/)
+        expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(needle)
+        expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/POO-414 R1\/R2/)
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
     }
   })
 
-  it('a missing built index.html fails closed', () => {
+  it('a SECONDARY entry carrying an external origin fails the gate even when index.html is clean', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      writeFileSync(
+        join(root, 'playground.html'),
+        '<html><head><link href="https://fonts.googleapis.com/css2?family=Inter&display=swap" rel="stylesheet"></head></html>',
+      )
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/fonts\.googleapis\.com/)
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/playground\.html/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a built renderer output without any .html page fails closed', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
     try {
       mkdirSync(join(root, 'assets'), { recursive: true })
-      expect(() => assertRendererIndexHtmlIsSelfContained(root)).toThrow(/entry HTML MISSING/)
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/No built renderer pages/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -668,7 +684,7 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
       console.log('[poo414] no built renderer output — run electron:build for the real-output check')
       return
     }
-    expect(() => assertRendererIndexHtmlIsSelfContained(rendererDist)).not.toThrow()
+    expect(() => assertRendererHtmlFilesAreSelfContained(rendererDist)).not.toThrow()
     const result = assertFirstScreenStaticClosureWithinBudget(rendererDist)
     expect(result.bytes).toBeGreaterThan(0)
     expect(result.bytes).toBeLessThanOrEqual(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)

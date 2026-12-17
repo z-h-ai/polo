@@ -14,10 +14,12 @@
  */
 
 import { describe, expect, it } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEVTOOLS_CSP_ENTRY,
+  DEVTOOLS_CONNECT_SRC_ENTRIES,
   DEVTOOLS_SCRIPT_URL,
   addDevToolsCspEntry,
   devtoolsCspPlugin,
@@ -55,6 +57,26 @@ describe('vite.devtools-csp-plugin', () => {
     expect(addDevToolsCspEntry(html)).toBe(html)
   })
 
+  it('restores the connect-src DevTools origins for narrow-CSP pages (playground parity)', () => {
+    const narrow = `<html><head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: ws://localhost:5173; style-src 'self';">
+</head><body></body></html>`
+    const out = addDevToolsCspEntry(narrow)
+    expect(out).toContain(DEVTOOLS_CSP_ENTRY)
+    expect(out).toContain(`connect-src 'self' https: ws://localhost:5173 ${DEVTOOLS_CONNECT_SRC_ENTRIES}`)
+    // Idempotent: a second pass adds nothing.
+    expect(addDevToolsCspEntry(out)).toBe(out)
+  })
+
+  it('does not touch connect-src when a localhost wildcard already covers the loopback', () => {
+    const wildcard = `<html><head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self' http://localhost:* ws://localhost:*; style-src 'self';">
+</head><body></body></html>`
+    const out = addDevToolsCspEntry(wildcard)
+    expect(out).toContain(`script-src 'self' ${DEVTOOLS_CSP_ENTRY}`)
+    expect(out).toBe(wildcard.replace("script-src 'self';", `script-src 'self' ${DEVTOOLS_CSP_ENTRY};`))
+  })
+
   it('the full dev transform adds BOTH the CSP entry and the script tag', () => {
     const result = transformDevToolsHtml(CSP_WITHOUT_DEVTOOLS)
     expect(result.html).toContain(DEVTOOLS_CSP_ENTRY)
@@ -81,5 +103,17 @@ describe('vite.devtools-csp-plugin', () => {
     // No injection guard at all: the dev server plugin owns the wiring, so
     // the packaged file:// page never even carries the origin string.
     expect(source).not.toContain('location.protocol')
+  })
+
+  it('every REAL renderer .html page is free of the forbidden origins (POO-414 R1/R2/R6)', () => {
+    const rendererDir = `${REPO_ROOT}/apps/electron/src/renderer`
+    const pages = readdirSync(rendererDir).filter((name) => name.endsWith('.html'))
+    expect(pages.length).toBeGreaterThanOrEqual(7)
+    for (const page of pages) {
+      const source = readFileSync(join(rendererDir, page), 'utf8')
+      expect(source).not.toContain('8097')
+      expect(source).not.toContain('fonts.googleapis.com')
+      expect(source).not.toContain('fonts.gstatic.com')
+    }
   })
 })
