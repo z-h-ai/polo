@@ -551,10 +551,12 @@ export class BrowserActionAuthorization {
     // Per-origin approvals for 'local' (loopback page) probing. Valid only while
     // the scope and the original user message stay unchanged; cancel() clears.
     private localGrants = new Map<string, { scopeKey: string; userSource: string }>();
-    // POO-400 rule 7: command digests the user explicitly DENIED this turn.
-    // Commands on this list can never ride the two-model agreement again in
-    // the same turn; a direct dispatch still shows the card and the user
-    // decides again. cancel() and a scope switch clear the list.
+    // POO-400 rule 7: digests of the actions the user explicitly DENIED this
+    // turn (review F3: keyed by verb + target text + arguments, so a re-render
+    // that changes the @eN ref cannot ride the agreement again). Actions on
+    // this list can never ride the two-model agreement again in the same
+    // turn; a direct dispatch still shows the card and the user decides
+    // again. cancel() and a scope switch clear the list.
     private deniedCommands = new Set<string>();
     constructor(private readonly deps: {
         audit?: (event: BrowserActionAudit) => void | Promise<void>;
@@ -725,12 +727,21 @@ export class BrowserActionAuthorization {
         // makes kindOf answer 'unknown' BEFORE any dangerous-word check — the
         // agreement must never fire on a half-read page; the forced card
         // decides instead (宁多弹卡).
+        // Review F3: the turn denial list is keyed by verb + target text +
+        // arguments — the SAME views as the agreement match. A re-render that
+        // moves the same button to a new @eN ref must not ride the agreement
+        // again; page-level targets and argument-less verbs fall back to the
+        // raw command digest. One expression serves both the write (denial)
+        // and this read.
+        const denialKey = agreementTargetText || agreementArgumentText
+            ? browserActionDigest({ verb, targetText: agreementTargetText, argumentText: agreementArgumentText })
+            : auditBase.commandDigest;
         const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
             && policy.policy.autoAcceptEnabled
             && !facts.incomplete
             && (kind === 'ordinary' || kind === 'unknown')
             && agreementVerdict === null
-            && !this.deniedCommands.has(auditBase.commandDigest);
+            && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
         // or it asked 'auto' but this second check refused (rule 5: no
         // execution without agreement; the user decides instead). Local pages
@@ -802,7 +813,7 @@ export class BrowserActionAuthorization {
                     // neutral. A direct dispatch of the same command still
                     // shows the card and the user decides again.
                     if (decision.reason === 'user')
-                        this.deniedCommands.add(auditBase.commandDigest);
+                        this.deniedCommands.add(denialKey);
                     // A timeout or a broker abort leaves the renderer card stuck in
                     // 'awaiting_authorization' with a live Allow button — nothing
                     // user-driven collapses it. Mark the request invalidated so the
