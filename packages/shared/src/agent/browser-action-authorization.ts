@@ -740,23 +740,28 @@ export class BrowserActionAuthorization {
         // (actionText — label + href + form text + arguments) must also be
         // checked against the admin word list, or a direct dispatch (card)
         // would be STRICTER than the agreed act path (auto-execute).
-        // A submit INPUT never rides the agreement regardless of its text.
-        // A valueless <input type=submit> has an empty target label AND an
-        // empty name, so `agreementVerdict` above is blind to it (null), and
-        // the accessible-name heuristic upstream only recognizes zh/en
-        // "Submit/提交" — the authorization core must refuse on its own: a
-        // submit input always confirms, whatever it displays
-        // （提交按钮无论文字如何都按需确认处理）. The gate REQUIRES
-        // facts.tag === 'input' on purpose: HTMLButtonElement.type DEFAULTS
-        // to 'submit', so facts.inputType alone is 'submit' for every plain
-        // <button> and would strip the agreement from nearly every agreed
-        // click; only the INPUT element is label-blind this way.
+        // A submit control the user cannot READ never rides the agreement,
+        // whatever element it is. A valueless <input type=submit> and an
+        // unlabeled (icon-only) <button type=submit> both have an empty
+        // target label AND an empty name, so `agreementVerdict` above is
+        // blind to them (null), and the accessible-name heuristic upstream
+        // only recognizes zh/en "Submit/提交" — the authorization core must
+        // refuse on its own: submit inputs always confirm; submit BUTTONS
+        // confirm only when they have no readable text, because a labeled
+        // button's text is already covered by the dangerous-word check
+        // （提交型控件：input 一律确认，button 无可读文字才确认）. The
+        // input arm is unconditional on purpose: HTMLButtonElement.type
+        // DEFAULTS to 'submit', so facts.inputType alone is 'submit' for
+        // every plain <button> — without facts.tag === 'input' the gate
+        // would strip the agreement from nearly every agreed click.
+        const labellessSubmit = facts.inputType === 'submit'
+            && (facts.tag === 'input' || !facts.name.trim());
         const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
             && policy.policy.autoAcceptEnabled
             && !facts.incomplete
             && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
             && agreementVerdict === null
-            && !(facts.tag === 'input' && facts.inputType === 'submit')
+            && !labellessSubmit
             && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
         // or it asked 'auto' but this second check refused (rule 5: no

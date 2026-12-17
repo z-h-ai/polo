@@ -997,6 +997,24 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   const req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a label-less <button type=submit> never rides the agreement',async()=>{
+  // The icon-only submit button: no readable text at all, so the dangerous
+  // -word check has nothing to see — the submit arm of the gate must catch
+  // it exactly like a valueless submit input.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a label-less non-submit <button type=button> still rides the agreement',async()=>{
+  // The gate must not widen beyond submit controls: an unlabeled plain
+  // button is not a form submission and keeps the agreed auto-execution.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='button';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
  test('a button-type input with a clean label still rides the agreement',async()=>{
   // The gate is submit-only: an ordinary <input type=button> keeps the
   // agreed auto-execution path.
