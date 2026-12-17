@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -41,7 +41,13 @@ afterAll(() => {
 
 describe('POO-400 DEFECT-01 resolveSessionCredentialValue', () => {
   it('returns the stored llm_api_key value for the connection credential Id', async () => {
+    // Sandbox closure (same pattern as admin-token-deletion.test.ts): the
+    // store env var must point at this throwaway directory under tmpdir, and
+    // credential files (.enc) must land inside it — never in ~/.polo-ai.
+    expect(process.env.POLO_AI_CONFIG_DIR).toBe(sandboxStoreDir)
+    expect(sandboxStoreDir.startsWith(tmpdir())).toBe(true)
     await getCredentialManager().setLlmApiKey('s1', 'private-managed-test-key')
+    expect(readdirSync(sandboxStoreDir).some(name => name.endsWith('.enc'))).toBeTrue()
     expect(await resolveSessionCredentialValue({ type: 'llm_api_key', connectionSlug: 's1' }))
       .toBe('private-managed-test-key')
   })
@@ -49,5 +55,32 @@ describe('POO-400 DEFECT-01 resolveSessionCredentialValue', () => {
   it('returns null for a connection with no stored credential', async () => {
     expect(await resolveSessionCredentialValue({ type: 'llm_api_key', connectionSlug: 'no-such-slug' }))
       .toBeNull()
+  })
+})
+
+/**
+ * Textual contract for the DEFECT-01 seam (same source-reading pattern as
+ * shared's pi-browser-tool-toggle.test.ts): the fast layer must be wired to
+ * the credential-Id resolver, and the resolver must be invoked with the
+ * connection's credential Id. Type checking alone cannot tell a reverted
+ * string-parsing wiring from the fixed one, so pin the source text here.
+ */
+describe('POO-400 DEFECT-01 wiring (source contract)', () => {
+  const sessionManagerSource = readFileSync(join(__dirname, '..', 'SessionManager.ts'), 'utf-8')
+  const fastDeciderSource = readFileSync(
+    join(__dirname, '../../../../..', 'packages/shared/src/agent/browser-fast-decider.ts'),
+    'utf-8')
+
+  it('wires the fast layer to resolveSessionCredentialValue (no accountToCredentialId parsing)', () => {
+    expect(sessionManagerSource).toContain('resolveApiKey: resolveSessionCredentialValue,')
+    expect(sessionManagerSource).not.toContain('accountToCredentialId')
+  })
+
+  it('invokes the resolver with the connection credential Id', () => {
+    expect(fastDeciderSource)
+      .toContain("deps.resolveApiKey({ type: 'llm_api_key', connectionSlug: connection.slug })")
+    // The resolver parameter must be a CredentialId, not a config-store key string.
+    expect(fastDeciderSource)
+      .toContain('resolveApiKey: (id: CredentialId) => Promise<string | null>')
   })
 })

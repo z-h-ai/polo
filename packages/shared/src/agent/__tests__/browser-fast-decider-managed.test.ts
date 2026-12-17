@@ -11,8 +11,6 @@ import type { ManagedBillingResult } from '../../credentials/managed-billing-obs
 
 const input = { snapshotText: '@e1 [button] "Help"\n@e2 [button] "Delete"', substep: 'Click Help' }
 const models = ['deepseek-flash', 'glm-5.3-flash']
-/** Sandbox store wired by the `viaCredentialStore` fixture mode; unwound in close(). */
-let credentialStoreSandbox: { previousEnvValue: string | undefined; dir: string } | null = null
 
 async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged?: boolean; noBilling?: boolean; revoke?: boolean; retry?: boolean; slow?: boolean; signal?: AbortSignal; admissionBarrier?: Promise<void>; transportBarrier?: Promise<void>; settlementBarrier?: Promise<void>; timeoutMs?: number; viaCredentialStore?: boolean } = {}) {
   const requests: Array<{ model: string; authorization: string | undefined; nonce: string | undefined; body: any }> = []
@@ -60,14 +58,25 @@ async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged
   // store by the credential Id object. `viaCredentialStore` mirrors that
   // end-to-end (real store write + read) instead of a fixed-string stub.
   let resolveApiKey: (id: CredentialId) => Promise<string | null>
+  /** Sandbox store wired by the `viaCredentialStore` mode; unwound in close(). */
+  let credentialStoreSandbox: { previousEnvValue: string | undefined; dir: string } | null = null
   if (options.viaCredentialStore) {
     const dir = mkdtempSync(join(tmpdir(), 'polo-fast-decider-credential-store-'))
     const previousEnvValue = process.env.POLO_AI_SHARED_CREDENTIALS_DIR
-    process.env.POLO_AI_SHARED_CREDENTIALS_DIR = dir
-    const manager = new CredentialManager()
-    await manager.setLlmApiKey(connection.slug, 'private-managed-test-key')
-    resolveApiKey = id => manager.get(id).then(c => c?.value ?? null)
-    credentialStoreSandbox = { previousEnvValue, dir }
+    try {
+      process.env.POLO_AI_SHARED_CREDENTIALS_DIR = dir
+      const manager = new CredentialManager()
+      await manager.setLlmApiKey(connection.slug, 'private-managed-test-key')
+      resolveApiKey = id => manager.get(id).then(c => c?.value ?? null)
+      credentialStoreSandbox = { previousEnvValue, dir }
+    } catch (error) {
+      // Setup failure must not leak the sandbox env var (or the temp dir)
+      // into the process: restore immediately.
+      if (previousEnvValue === undefined) delete process.env.POLO_AI_SHARED_CREDENTIALS_DIR
+      else process.env.POLO_AI_SHARED_CREDENTIALS_DIR = previousEnvValue
+      rmSync(dir, { recursive: true, force: true })
+      throw error
+    }
   } else {
     resolveApiKey = async key => {
       expect(key).toEqual({ type: 'llm_api_key', connectionSlug: connection.slug })
