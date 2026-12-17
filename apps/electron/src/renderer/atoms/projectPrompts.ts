@@ -7,7 +7,11 @@
  * composer surfaces (slash panel, 「+」 fourth row) read it without
  * prop-drilling. Refetch discipline: on mount/scope switch, on window focus,
  * through `refreshProjectPrompts()` (picker open, page mutations, draft-card
- * saves re-list through it).
+ * saves re-list through it). POO-415: the mount/scope-change/focus triggers
+ * throttle behind a 30s success window per scope key — a failed load never
+ * throttles, while `refreshProjectPrompts()` (and every save path that rides
+ * it) is a forced refresh that bypasses the throttle, matching the
+ * `projectCallableSkills.ts` M3 policy.
  */
 
 import { atom, useAtomValue, useStore } from 'jotai'
@@ -66,12 +70,14 @@ const neverWrittenAtom = atom<ProjectPromptsState>(IDLE_STATE)
  * instances (P2-4: mount + focus + view-open stacking used to fire one
  * request per mounted instance).
  */
-const activeReloaders = new Map<string, Set<() => Promise<void>>>()
+const activeReloaders = new Map<string, Set<(options?: { force?: boolean }) => Promise<void>>>()
 
 export function refreshProjectPrompts(): Promise<void> {
   const reloads: Promise<void>[] = []
   for (const reloaders of activeReloaders.values()) {
-    for (const reload of reloaders) reloads.push(Promise.resolve(reload()))
+    // POO-415: refreshProjectPrompts() is a KNOWN directory-change or
+    // picker-open path — always forced, never throttled.
+    for (const reload of reloaders) reloads.push(Promise.resolve(reload({ force: true })))
   }
   return Promise.all(reloads).then(() => undefined)
 }
@@ -81,6 +87,12 @@ type PpromptListResult = ListProjectPromptsResponse | { notModified: true; revis
 
 /** One in-flight list load per scope key — every instance shares the promise. */
 const inFlightLoads = new Map<string, Promise<void>>()
+
+/** POO-415: mount/scope-change/focus refresh throttle — a success younger
+ * than this (with no error since) skips the refetch, matching the
+ * `projectCallableSkills.ts` M3 policy. Failures and forced refreshes
+ * (`refreshProjectPrompts()`, the save paths) always fetch. */
+const REFRESH_THROTTLE_MS = 30_000
 
 export interface UseProjectPromptsReturn {
   prompts: ProjectPromptsState['prompts']
@@ -102,7 +114,7 @@ export function useProjectPrompts(
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
 
-  const load = React.useCallback((): Promise<void> => {
+  const load = React.useCallback((options?: { force?: boolean }): Promise<void> => {
     const current = scopeRef.current
     if (!current || !key) return Promise.resolve()
     if (!window.electronAPI?.ppromptList) return Promise.resolve()
@@ -111,6 +123,15 @@ export function useProjectPrompts(
     // instead of firing one IPC per hook instance.
     const shared = inFlightLoads.get(key)
     if (shared) return shared
+    // POO-415: 上次成功加载 30s 内且无错误 → 跳过（挂载/范围变化/聚焦触发
+    // 的反复进出不再每次都拉一遍目录）。失败后（loadFailed）与 force 路径
+    // （refreshProjectPrompts() 的保存/删除/选中流程）不受限。
+    if (!options?.force) {
+      const prev = store.get(projectPromptsAtomFamily(key))
+      if (!prev.loadFailed && Date.now() - prev.loadedAt < REFRESH_THROTTLE_MS) {
+        return Promise.resolve()
+      }
+    }
     const request: Promise<void> = (window.electronAPI.ppromptList({
       workspaceId: current.workspaceId,
       productSpaceId: current.productSpaceId,
@@ -186,7 +207,10 @@ export function useProjectPrompts(
     }
   }, [key, load])
 
-  const reload = React.useCallback(() => load(), [load])
+  // POO-415: an explicit component reload (the D1 retry face, the 304
+  // re-check) is a deliberate user action — forced, never throttled. The
+  // 30s window only governs the AUTOMATIC mount/scope/focus triggers.
+  const reload = React.useCallback(() => load({ force: true }), [load])
 
   return { prompts: state.prompts, canReview: state.canReview, loadFailed: state.loadFailed, reload }
 }
