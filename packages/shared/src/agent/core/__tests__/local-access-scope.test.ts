@@ -1263,6 +1263,48 @@ describe('extractDesignatedPathTokens', () => {
     ]);
   });
 
+  it('POO-412 review: an ASCII quote never leaves a bare parent folder as the clean prefix', () => {
+    // A quote with NO path continuation character after it ends the run
+    // (`~/Desktop/"报告…"`), and so does a closing bracket with nothing
+    // open. When the spelling ended right after a folder's `/`, the clean
+    // prefix is that bare folder — registering it designated exactly the
+    // PARENT folder (`~/Desktop`, `~/Library`), which the user never
+    // spelled — fail-open. The whole pasted spelling stays the only
+    // designation; the parent must not appear.
+    const cases: Array<[string, string]> = [
+      ['~/Desktop/"报告 终稿.pdf"', '~/Desktop/"报告'],
+      ['~/Desktop/"会议 纪要.docx"帮我总结一下', '~/Desktop/"会议'],
+      ['~/Desktop/"（终稿）报告.pdf"', '~/Desktop/"（终稿）报告.pdf'],
+      ['~/Desktop/"(1)报告.pdf"', '~/Desktop/"(1)报告.pdf'],
+      ["~/Desktop/'终稿'/x.pdf", "~/Desktop/'终稿'/x.pdf"],
+      ['~/Desktop/`报告`/x.pdf', '~/Desktop/`报告`/x.pdf'],
+      ["~/Library/'缓存'/x", "~/Library/'缓存'/x"],
+    ];
+    for (const [text, whole] of cases) {
+      // Exact equality: only the whole (inert) candidate — never the parent.
+      // A space inside the quoted name splits the whitespace token, so the
+      // whole candidate is the first fragment (`~/Desktop/"报告`).
+      expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(whole)]);
+    }
+    // No over-suppression: any OTHER end reason keeps naming the folder the
+    // user spelled. A clause mark after the folder's `/` still yields the
+    // clean prefix `~/Desktop`; glued prose right after `~/Desktop` (no
+    // slash — the prose cut) names it too.
+    expect(extractDesignatedPathTokens('~/Desktop/，谢谢')).toEqual([
+      normalizeAccessPath('~/Desktop/，谢谢'),
+      normalizeAccessPath('~/Desktop'),
+    ]);
+    expect(extractDesignatedPathTokens('~/Desktop的内容如下')).toEqual([
+      normalizeAccessPath('~/Desktop的内容如下'),
+      normalizeAccessPath('~/Desktop'),
+    ]);
+    // `/` + glued CJK is ONE swallowed run (`的…` continues the name), so
+    // this spelling designates only itself — before and after the fix.
+    expect(extractDesignatedPathTokens('~/Desktop/的内容如下')).toEqual([
+      normalizeAccessPath('~/Desktop/的内容如下'),
+    ]);
+  });
+
   it('POO-412 R5: CJK glue before an ASCII bracket stays part of the name — no truncated prefix', () => {
     // `备份(旧)` after a letter/digit-less segment: the ASCII bracket group
     // must not sever the name. The old cut re-designated the personal

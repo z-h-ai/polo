@@ -2228,8 +2228,16 @@ function skipProse(s: string, i: number): number {
  *   `Backup盘/` continue the name.
  *
  * Reaching the slice end means the entire slice is one run.
+ *
+ * Returns `[end, resumeAt, endsAtQuoteOrEmptyBracket]`. The third flag is
+ * true ONLY for the two cuts that can leave a clean prefix ending in `/`
+ * right after a folder whose parent the user never spelled on its own: an
+ * ASCII quote with no path continuation after it, or a closing bracket with
+ * nothing left open (`~/Desktop/"报告.pdf"` → prefix `~/Desktop/`). The
+ * main loop skips registering that bare parent (POO-412 review); every
+ * other end reason reports false.
  */
-function endOfPathRun(slice: string): [number, number] {
+function endOfPathRun(slice: string): [number, number, boolean] {
   // Stack of currently open ASCII brackets inside the run, and whether an
   // ASCII letter/digit has been seen so far (arms the prose cut).
   const openBrackets: string[] = [];
@@ -2244,7 +2252,7 @@ function endOfPathRun(slice: string): [number, number] {
     }
     // A home spelling whose previous character is not a name character is
     // the start of a NEW path — the run ends right before it.
-    if ((ch === '~' || ch === '$') && !DESIGNATION_NAME_CHARS.test(prev)) return [j, j];
+    if ((ch === '~' || ch === '$') && !DESIGNATION_NAME_CHARS.test(prev)) return [j, j, false];
     if (DESIGNATION_OPEN_BRACKETS.has(ch)) {
       openBrackets.push(ch);
       continue;
@@ -2256,30 +2264,36 @@ function endOfPathRun(slice: string): [number, number] {
         openBrackets.pop();
         continue;
       }
-      // With nothing open it closes a group opened before this path.
-      if (openBrackets.length === 0) return [j, j + 1];
+      // With nothing open it closes a group opened before this path — one
+      // of the two cuts flagged to the main loop: a folder spelling still
+      // open here (`(~/Desktop/)…`) leaves a clean prefix ending in `/`,
+      // i.e. exactly the bare parent folder.
+      if (openBrackets.length === 0) return [j, j + 1, true];
       // Mismatched but a continuation follows: a name like `a(1]/…`.
       if (isDesignationPathContinuation(slice[j + 1])) continue;
-      return [j, j + 1];
+      return [j, j + 1, false];
     }
     // An ASCII quote belongs to a quoted name when a continuation
-    // character follows; otherwise it ends the run before the quote.
+    // character follows; otherwise it ends the run before the quote — the
+    // other cut flagged to the main loop: a folder spelling still open here
+    // (`~/Desktop/"报告…`) leaves a clean prefix ending in `/`, i.e.
+    // exactly the bare parent folder.
     if (ch === '"' || ch === "'" || ch === '`') {
       if (isDesignationPathContinuation(slice[j + 1])) continue;
-      return [j, j + 1];
+      return [j, j + 1, true];
     }
     // Any other ASCII character is a name character.
     if (ch.charCodeAt(0) < 128) continue;
     if (DESIGNATION_CLAUSE_PUNCTUATION.has(ch)) {
       // A mark directly before a spelling separates the sentence.
-      if (isDesignationPathStartChar(slice[j + 1])) return [j, j + 1];
+      if (isDesignationPathStartChar(slice[j + 1])) return [j, j + 1, false];
       // No letter/digit seen yet: natural language around a slash.
-      if (!seenAlnum) return [j, j + 1];
+      if (!seenAlnum) return [j, j + 1, false];
       // The prose after the mark decides: when the text before the mark
       // already ends in an extension, or the skipped prose does not
       // continue a spelling, the mark separates the sentence.
       const m = skipProse(slice, j + 1);
-      if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j)) || !isDesignationPathContinuation(slice[m])) return [j, m];
+      if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j)) || !isDesignationPathContinuation(slice[m])) return [j, m, false];
       // `移动硬盘：备份/…` — the mark is part of the name.
       j = m - 1;
       continue;
@@ -2299,16 +2313,16 @@ function endOfPathRun(slice: string): [number, number] {
       continue;
     }
     // The cut: the file name is already complete (`a.pdf的内容`).
-    if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j))) return [j, runEnd];
+    if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j))) return [j, runEnd, false];
     // A separator follows the prose run (`报告.pdf，谢谢`).
-    if (DESIGNATION_CLAUSE_PUNCTUATION.has(slice[runEnd] ?? '')) return [j, runEnd];
+    if (DESIGNATION_CLAUSE_PUNCTUATION.has(slice[runEnd] ?? '')) return [j, runEnd, false];
     // Skip any bracket/quote groups glued to the prose run.
     const m = skipProse(slice, runEnd);
-    if (!isDesignationPathContinuation(slice[m])) return [j, m];
+    if (!isDesignationPathContinuation(slice[m])) return [j, m, false];
     // `Desktop旧/`, `备份(旧)/`, `Backup盘/` — part of the name.
     j = m - 1;
   }
-  return [slice.length, slice.length];
+  return [slice.length, slice.length, false];
 }
 
 /**
@@ -2418,7 +2432,7 @@ export function extractDesignatedPathTokens(text: string): string[] {
         const base = useWhole ? whole : rawToken;
         const sliceStart = useWhole ? 0 : i;
         const slice = base.slice(sliceStart, Math.min(base.length, sliceStart + MAX_DESIGNATION_SLICE));
-        let [end, resumeAt] = endOfPathRun(slice);
+        let [end, resumeAt, endsAtQuoteOrEmptyBracket] = endOfPathRun(slice);
         // Review R5: a run that fills the window owns the rest of the
         // token — the tail the window dropped is the inert remainder of
         // the SAME run, so scanning must not resume inside it.
@@ -2431,7 +2445,16 @@ export function extractDesignatedPathTokens(text: string): string[] {
         // stripped out of a quoted name (`~/Desktop/"a"/x.pdf`).
         register(slice, !atWholeStart);
         const clean = slice.slice(0, end).replace(/["'`]/g, '');
-        if (end < slice.length || clean !== slice.slice(0, end)) register(clean, !atWholeStart);
+        // POO-412 review: ONLY when the run ended at an ASCII quote (no
+        // continuation followed) or at an empty-stack closing bracket can
+        // `clean` be just the folder spelling with its trailing `/`
+        // (`~/Desktop/"报告.pdf"` → `~/Desktop/`). Registering it would
+        // designate exactly the PARENT folder, which the user never spelled
+        // — fail-open — so the prefix is skipped in exactly that case.
+        // Every other end reason keeps it: a clause mark after the folder's
+        // `/` (`~/Desktop/，谢谢`) still names the folder the user wrote.
+        const cleanIsBareParent = endsAtQuoteOrEmptyBracket && clean.endsWith('/');
+        if (!cleanIsBareParent && (end < slice.length || clean !== slice.slice(0, end))) register(clean, !atWholeStart);
         // `resume` stays in RAW-token coordinates: a quote-wrapped whole
         // spelling sits at an offset inside the raw token.
         resume = (useWhole ? rawToken.indexOf(whole) : i) + resumeAt;
