@@ -95,6 +95,13 @@ export const documentTextWorkerFactory = {
  * The `file:extract-document-text` RPC channel must NEVER pass this (its
  * closed status set is the interface contract — the raw converter error never
  * crosses the wire); the office attachment conversion opts in.
+ *
+ * POO-413 review (N2) — what an opted-in reason is worth downstream: a
+ * reason WITHOUT a path separator (the worker's error, the timeout wording,
+ * a path-free converter message) survives into the diagnostic
+ * `errorSummary` verbatim; markitdown's own no-converter failure carries the
+ * file path (`Cannot convert <path>. No suitable converter found.`), so the
+ * POO-255 pathless summary still scrubs that whole reason to `[omitted]`.
  */
 export interface ConvertDocumentTextOptions {
   /** Attach the raw failure message to `failed` / `timeout` results. */

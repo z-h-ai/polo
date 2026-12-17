@@ -16,10 +16,12 @@
  *                 `convert_failed`, the attachment type);
  * - `timeout` / `failed` → the same outer chain around the runner's failure
  *                 reason (POO-413 review M3: this LOCAL path opts into
- *                 `includeFailureReason` so the diag record can tell an
- *                 old-format .doc from a corrupt or encrypted file; the
- *                 POO-255 pathless summary still keeps PATHS out of the diag
- *                 log);
+ *                 `includeFailureReason`; review N2 on what reaches the diag
+ *                 record — reasons WITHOUT a path separator (worker errors,
+ *                 timeouts) arrive in `errorSummary` verbatim, while
+ *                 markitdown's own no-converter failure carries the file
+ *                 path and is scrubbed to `[omitted]` by the POO-255
+ *                 pathless summary — errorCode classification unchanged);
  * - missing worker chunk → the in-thread markitdown-js fallback (standalone
  *                 server / source hosts; the packaged app never reaches it —
  *                 gated), converting the STORED copy like the old code did.
@@ -297,13 +299,14 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
     }
   })
 
-  it('failed — the failure reason rides the error chain (M3), paths stay out of the diag record', async () => {
+  it('failed — the failure reason rides the error chain (M3); a PATH-carrying reason is scrubbed to [omitted] (N2)', async () => {
     const harness = makeHarness()
     enableTestDiagLog()
     fakeBehaviour = { kind: 'throw', message: 'raw converter text with /secret/path.docx' }
-    // M3: the raw reason reaches the thrown error (through the unchanged
-    // outer wraps) instead of the old fixed sentence — the local diagnostic
-    // record can tell failure families apart again.
+    // M3: the raw reason reaches the thrown error through the unchanged
+    // outer wraps — like markitdown's real no-converter failure
+    // ("Cannot convert <path>. No suitable converter found."), it carries a
+    // path.
     await expect(harness.storeBase64({
       type: 'office',
       path: '/user-selected/report.docx',
@@ -323,12 +326,14 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
       errorCode: 'convert_failed',
       attachmentType: 'office',
     })
-    // The POO-255 pathless summary still holds: a reason carrying a path is
-    // never written to the diagnostic log.
+    // N2, stated exactly: the POO-255 pathless summary replaces the WHOLE
+    // path-carrying reason with [omitted] — the path never enters the diag
+    // log, and the errorCode classification above is unchanged.
+    expect(events[0].errorSummary).toBe('[omitted]')
     expect(JSON.stringify(events)).not.toContain('/secret/path.docx')
   })
 
-  it('failed on a worker error event — the raw worker error rides the chain (M3)', async () => {
+  it('failed on a worker error event — the PATH-FREE reason reaches errorSummary verbatim (M3, N2)', async () => {
     const harness = makeHarness()
     enableTestDiagLog()
     fakeBehaviour = { kind: 'worker-error', message: 'Cannot read properties of undefined' }
@@ -342,11 +347,18 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
     })).rejects.toThrow(
       'Failed to store attachment: Failed to convert "report.docx" to readable format: Cannot read properties of undefined',
     )
-    expect(readDiagEvents()[0]).toMatchObject({
+    const events = readDiagEvents()
+    expect(events[0]).toMatchObject({
       event: 'attachment_store_failed',
       stage: 'office_convert',
       errorCode: 'convert_failed',
     })
+    // No path separator in the reason — the diagnostic record keeps the
+    // text verbatim (the M3 win, exactly as scoped in N2). The attachment
+    // NAME is still replaced by the store handler's own scrubbing.
+    expect(events[0].errorSummary).toBe(
+      'Failed to convert "[name]" to readable format: Cannot read properties of undefined',
+    )
   })
 
   it('timeout — the budget reason names the timeout in the same chain (M3)', async () => {

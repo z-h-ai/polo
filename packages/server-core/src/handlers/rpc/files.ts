@@ -161,13 +161,17 @@ export const officeConversionFallback = {
  *   answer) → "Conversion returned empty result", exactly the error the old
  *   code threw for a null/empty textContent;
  * - `timeout` / `failed` → an error carrying the runner's failure reason
- *   (POO-413 review M3: this conversion opts into `includeFailureReason`, so
- *   the diagnostic record can tell an old-format .doc from a corrupt or
- *   encrypted file again — the shape the pre-POO-413 in-thread conversion
- *   had; the `file:extract-document-text` channel does NOT opt in and keeps
- *   its closed status set). The outer handlers keep wrapping these into the
- *   `Failed to convert "<name>" to readable format: …` chain, and the diag
- *   record still runs the POO-255 pathless summary over it.
+ *   (POO-413 review M3: this conversion opts into `includeFailureReason`;
+ *   the `file:extract-document-text` channel does NOT opt in and keeps its
+ *   closed status set). The outer handlers keep wrapping these into the
+ *   `Failed to convert "<name>" to readable format: …` chain. POO-413
+ *   review (N2), what that buys in the DIAGNOSTIC record: reasons WITHOUT a
+ *   path separator — worker errors, timeouts, path-free converter messages —
+ *   reach `errorSummary` verbatim; markitdown's own no-converter failure
+ *   carries the file path (`Cannot convert <path>. No suitable converter
+ *   found.`), and the POO-255 pathless summary still scrubs that whole
+ *   reason to `[omitted]` — the path never enters the diag log, and the
+ *   errorCode classification is unchanged.
  *
  * Bounds inherited from the shared runner: a 20 s conversion budget (a real
  * `worker.terminate()` on expiry) and a 2 M character cap on the body. There
@@ -202,8 +206,11 @@ async function convertOfficeAttachmentText(
     }
     // M3: this LOCAL consumer opts into the failure reason — unlike the
     // `file:extract-document-text` channel, the raw message is allowed to
-    // reach the thrown error (and through the outer wraps, the diagnostic
-    // record), so a support engineer can tell WHY the conversion failed.
+    // reach the thrown error and through the outer wraps into the diagnostic
+    // record. N2 caveat: the record's pathless summary only KEEPS reasons
+    // without a path separator (worker errors, timeouts, path-free converter
+    // messages); markitdown's own no-converter failure carries the file path
+    // and is scrubbed to `[omitted]` as before.
     const result = await convertDocumentTextInWorker(workerScript, safePath, logger, { includeFailureReason: true })
     if (result.status === 'ok') {
       // POO-413 review (L9): the runner caps the body at its character limit;
