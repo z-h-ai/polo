@@ -9,6 +9,23 @@
  * and captures the NEXT model request — where the tool result text and the
  * image payload (if any) travel to the model.
  *
+ * SCENARIO ISOLATION (review P1-1): pi-ai resends the full conversation
+ * every request, so a previous scenario's image and tool texts stay in the
+ * history of the NEXT scenario's request. Judgment therefore slices each
+ * captured request by THIS turn's tool_call_id: tool text comes only from
+ * the tool message carrying that id, and image payloads only from messages
+ * at/after the assistant message that issued it (pi-ai relays tool-result
+ * images in a "Attached image(s) from tool result:" user message that
+ * follows the tool message). History from earlier scenarios is excluded.
+ *
+ * SIMULATE-LARGE FIXTURE (review P1-2): with the image library down there
+ * are no pixel dimensions, so the byte-budget fallback keys on the base64
+ * payload size alone. The simulate mode's large scenario therefore uses an
+ * incompressible noise PNG whose base64 payload is at/above the upstream
+ * inline budget (4,718,592) — otherwise the direct-send branch would keep
+ * the honest-unavailable message from ever firing. Normal mode keeps the
+ * 3000×3000 image that exercises the real resize.
+ *
  * `maskedReads > 0` is the load-bearing proof (plan 问题五): it shows the
  * frozen build-machine wasm path was exercised and rejected, so the
  * rehearsal result comes from the wasm NEXT TO THE BUNDLE (normal mode) or
@@ -25,7 +42,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { deflateSync } from 'node:zlib'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 
 export type ProbeScenarioName = 'small' | 'large'
 export type ProbeMode = 'normal' | 'simulate'
@@ -129,6 +146,35 @@ function makePng(width: number, height: number): Buffer {
   return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', new Uint8Array(0))])
 }
 
+/** Upstream `DEFAULT_MAX_BYTES` (pi-coding-agent dist/utils/image-resize.js):
+ * the base64 payload budget the byte-budget fallback compares against. */
+const INLINE_IMAGE_BYTE_BUDGET = 4_718_592
+
+/**
+ * An incompressible PNG: random noise pixels, so deflate cannot shrink it.
+ * Sized so its base64 payload is safely at/above the inline byte budget
+ * (raw 1440×960×3 + filter bytes ≈ 4.15 MB → base64 ≈ 5.5 MB). This is the
+ * simulate-large fixture: only a payload at/above the budget forces the
+ * honest "component unavailable" branch when the library is down.
+ */
+function makeNoisePng(width: number, height: number): Buffer {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  const stride = 1 + width * 3
+  const raw = Buffer.alloc(height * stride)
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * stride
+    raw[rowStart] = 0
+    randomBytes(width * 3).copy(raw, rowStart + 1)
+  }
+  const idat = deflateSync(raw, { level: 6 })
+  return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', new Uint8Array(0))])
+}
+
 // ---------------------------------------------------------------------------
 
 const IMAGE_IN_REQUEST_PATTERN = /data:image\/(?:png|jpeg);base64,([A-Za-z0-9+/=]+)/
@@ -221,11 +267,32 @@ export async function runAgentImageReadProbe(
     }
   }
 
-  // Scenario images on real disk — the read tool runs with real fs.
+  // Scenario images on real disk — the read tool runs with real fs. Normal
+  // mode's large image is 3000×3000 (decodable, exercises the real resize);
+  // simulate mode's large image is the incompressible noise fixture whose
+  // base64 payload reaches the inline budget (P1-2) so the byte-budget
+  // fallback refuses it and the honest-unavailable message fires.
   mkdirSync(options.workDir, { recursive: true })
   const imageFiles: Record<ProbeScenarioName, { path: string; bytes: Buffer }> = {
     small: { path: join(options.workDir, 'poo399-small.png'), bytes: makePng(160, 209) },
-    large: { path: join(options.workDir, 'poo399-large.png'), bytes: makePng(3000, 3000) },
+    large: {
+      path: join(options.workDir, 'poo399-large.png'),
+      bytes: mode === 'simulate' ? makeNoisePng(1440, 960) : makePng(3000, 3000),
+    },
+  }
+  if (mode === 'simulate') {
+    const payloadLength = imageFiles.large.bytes.toString('base64').length
+    if (payloadLength < INLINE_IMAGE_BYTE_BUDGET) {
+      return {
+        passed: false,
+        maskedReads: 0,
+        mode,
+        scenarios: [],
+        stderrTail: '',
+        error:
+          `simulate-large fixture base64 payload (${payloadLength}) is below the inline byte budget (${INLINE_IMAGE_BYTE_BUDGET}) — the honest-unavailable branch could never trigger; enlarge makeNoisePng`,
+      }
+    }
   }
   for (const scenario of options.scenarios) {
     const file = imageFiles[scenario]
@@ -244,6 +311,8 @@ export async function runAgentImageReadProbe(
     pendingPath: null as string | null,
     toolCallServed: false,
     scenarioStart: 0,
+    /** The tool call id the mock issued for the CURRENT scenario (P1-1 isolation). */
+    currentToolCallId: null as string | null,
   }
   const bodies: MockRequestRecord[] = []
 
@@ -259,8 +328,13 @@ export async function runAgentImageReadProbe(
       const model = String(body.model ?? 'mock-model')
 
       if (!state.toolCallServed) {
-        // Turn start: make the agent call the built-in read tool.
+        // Turn start: make the agent call the built-in read tool. The tool
+        // call id doubles as the scenario-isolation key (P1-1): the judgment
+        // only reads messages tied to it, so earlier scenarios' history
+        // cannot leak into this scenario's verdict.
         state.toolCallServed = true
+        const toolCallId = `call_read_${bodies.length}`
+        state.currentToolCallId = toolCallId
         respondSse(res, [
           {
             id,
@@ -275,7 +349,7 @@ export async function runAgentImageReadProbe(
                   tool_calls: [
                     {
                       index: 0,
-                      id: `call_read_${bodies.length}`,
+                      id: toolCallId,
                       type: 'function',
                       function: { name: 'read', arguments: JSON.stringify({ path: state.pendingPath }) },
                     },
@@ -444,25 +518,39 @@ export async function runAgentImageReadProbe(
       })
       await turnDone
 
-      // Evaluate from the requests this scenario produced.
-      const scenarioBodies = bodies.slice(state.scenarioStart)
+      // Evaluate THIS scenario's own turn only (P1-1). pi-ai resends the full
+      // conversation every request, so earlier scenarios' images and tool
+      // texts are still present in the history of every later request. Slice
+      // by the tool call id the mock issued for THIS turn: within each
+      // captured request, start at the message that references it (the
+      // assistant message carrying the tool call, or the tool message itself)
+      // and take tool text only from the tool message with that id, and image
+      // payloads only from that point onward (pi-ai relays tool-result images
+      // in a "Attached image(s) from tool result:" user message right after
+      // the tool message). History before that point is earlier turns.
+      const toolCallId = state.currentToolCallId
       let toolText = ''
       let imageBase64: string | null = null
+      const scenarioBodies = bodies.slice(state.scenarioStart)
       for (const record of scenarioBodies) {
-        for (const message of (Array.isArray(record.body.messages) ? record.body.messages : []) as Array<Record<string, unknown>>) {
-          if (message.role === 'tool') {
+        const messages = (Array.isArray(record.body.messages) ? record.body.messages : []) as Array<Record<string, unknown>>
+        const turnStart = messages.findIndex((message) => {
+          if (message.tool_call_id === toolCallId) return true
+          const calls = Array.isArray(message.tool_calls) ? (message.tool_calls as Array<Record<string, unknown>>) : []
+          return calls.some((call) => call?.id === toolCallId)
+        })
+        if (turnStart === -1) continue
+        for (const message of messages.slice(turnStart)) {
+          if (message.role === 'tool' && message.tool_call_id === toolCallId) {
             const content = message.content
             toolText += typeof content === 'string' ? `\n${content}` : `\n${JSON.stringify(content)}`
           }
-          if (imageBase64 === null && typeof message.content === 'string') {
-            const match = IMAGE_IN_REQUEST_PATTERN.exec(message.content)
+          if (imageBase64 === null) {
+            const content = message.content
+            const serialized = typeof content === 'string' ? content : JSON.stringify(content)
+            const match = IMAGE_IN_REQUEST_PATTERN.exec(serialized)
             if (match) imageBase64 = match[1]!
           }
-        }
-        // Also catch a request where the whole body (stringified) carries the image.
-        if (imageBase64 === null) {
-          const match = IMAGE_IN_REQUEST_PATTERN.exec(JSON.stringify(record.body))
-          if (match) imageBase64 = match[1]!
         }
       }
       toolText = toolText.trim()
