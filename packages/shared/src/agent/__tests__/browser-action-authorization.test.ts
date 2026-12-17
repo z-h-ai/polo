@@ -1085,6 +1085,17 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   const req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ for(const name of ['Ｓａｖｅ','Ｐａｙ Ｎｏｗ','保\u200b存','del\u200bete'])test('the agreement danger match normalizes lookalikes and invisible characters: '+JSON.stringify(name),async()=>{
+  // Review F4: fullwidth forms and zero-width insertions defeated BOTH word
+  // lists (default pattern and admin list) and the act branch auto-executed
+  // them. agreementBlock now NFKC-folds and strips \p{Cf} before matching;
+  // kindOf stays untouched, so the kind here is 'unknown' and ONLY the
+  // verdict blocks the agreement.
+  const f=fixture();makeExternal(f);f.facts.name=name;enableAutoAccept(f)
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
  test('loopback pages ignore agreement and keep the POO-378 behavior',async()=>{
   // safe mode + agreement auto: still the local card, still turn-scoped
   const f=fixture();enableAutoAccept(f);makeLocal(f)

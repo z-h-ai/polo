@@ -40,7 +40,10 @@ export const NEVER_AUTO_VERBS: readonly string[] = ['evaluate', 'drag', 'upload'
  *  - `navigation` — defensive: a navigation verb must never ride the
  *    agreement even if the whitelist ever grows;
  *  - `dangerous_word` — the default pattern OR an admin-configured word hits
- *    the match text `targetText + ' ' + argumentText`;
+ *    the match text `targetText + ' ' + argumentText` after review F4
+ *    normalization (NFKC fold + strip format characters), so fullwidth
+ *    lookalikes (Ｓａｖｅ) and zero-width insertions (保\u200b存) cannot
+ *    slip past either word list;
  *  - `null` — the agreement may auto-execute (still only when the caller's
  *    remaining conditions hold). */
 export function agreementBlock(verb: string, targetText: string, argumentText: string, configuredWords: readonly string[]): 'never_automatic' | 'navigation' | 'dangerous_word' | null {
@@ -49,7 +52,10 @@ export function agreementBlock(verb: string, targetText: string, argumentText: s
     return 'never_automatic';
   if (normalized === 'navigate')
     return 'navigation';
-  const text = targetText + ' ' + argumentText;
+  // Review F4: the page text is attacker-controlled — fold fullwidth forms
+  // with NFKC and strip Unicode format characters (\p{Cf}, e.g. U+200B)
+  // BEFORE matching. kindOf keeps its own (unchanged) classification.
+  const text = (targetText + ' ' + argumentText).normalize('NFKC').replace(/\p{Cf}/gu, '');
   if (DEFAULT_DANGEROUS_PATTERN.test(text) || configuredWords.some(word => text.toLowerCase().includes(word.toLowerCase())))
     return 'dangerous_word';
   return null;
