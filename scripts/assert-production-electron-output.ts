@@ -356,9 +356,10 @@ export function findPiAgentImageMarkerProblems(content: string): string[] {
  * POO-399 — fail closed unless BOTH staged locations carry the complete
  * image runtime: `index.js` (present, non-empty, all three patch markers)
  * and a non-empty `photon_rs_bg.wasm` beside it. A location missing the wasm
- * means every assistant image read in the packaged app reports "component
- * unavailable"; missing markers mean the dependency patch did not reach the
- * build. Errors name the directory, the file or marker, and the patch file.
+ * means assistant image reads fall back to the byte-budget path in the
+ * packaged app and oversized images are reported as unavailable; missing
+ * markers mean the dependency patch did not reach the build. Errors name the
+ * directory, the file or marker, and the patch file.
  */
 export function assertPiAgentImageRuntimeInStagedOutput(
   stagedDir: string,
@@ -387,7 +388,7 @@ export function assertPiAgentImageRuntimeInStagedOutput(
       wasmSize = statSync(wasmFile).size
     } catch {
       problems.push(
-        `${dir}: ${PI_AGENT_IMAGE_WASM_FILE} is MISSING (${wasmFile}) — every assistant image read would be omitted in the packaged app (${PI_AGENT_IMAGE_PATCH_FILE})`,
+        `${dir}: ${PI_AGENT_IMAGE_WASM_FILE} is MISSING (${wasmFile}) — assistant image reads fall back to the byte-budget path and oversized images are reported as unavailable in the packaged app (${PI_AGENT_IMAGE_PATCH_FILE})`,
       )
       continue
     }

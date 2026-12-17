@@ -830,7 +830,7 @@ export function copyPiAgentServer(config: BuildConfig): void {
   // missing, but the runtime-staging helpers must not break local builds.
   const photonWasmSource = join(rootDir, 'node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm');
   if (!existsSync(photonWasmSource)) {
-    console.warn('  Warning: photon image-library wasm not found in node_modules. Assistant image reads will report "component unavailable" in packaged apps (POO-399).');
+    console.warn('  Warning: photon image-library wasm not found in node_modules. Assistant image reads fall back to the byte-budget path in packaged apps and oversized images are reported as unavailable (POO-399).');
     return;
   }
   copyFileSync(photonWasmSource, join(piDestDir, 'photon_rs_bg.wasm'));
