@@ -1905,6 +1905,14 @@ export function FreeFormInput({
       // Plain Enter is allowed to pass through (adds newline)
     }
     if (e.key === 'Escape') {
+      // POO-414 review: a zero-row trigger query (`$fb` / `/zlbz`) arms a
+      // pinyin-landing rerun in the slash/skill hooks while their panel is
+      // CLOSED — this Esc must count as an explicit dismiss (close() disarms
+      // the rerun) or the landing would pop a ghost panel over the draft.
+      // Unconditional and idempotent: with a panel OPEN the branches above
+      // already closed it and returned, so this only clears the armed rerun.
+      inlineSlash.close()
+      inlineSkill.close()
       // Skip blur if a popover/overlay is open — let the overlay handle ESC instead.
       // This prevents the input from consuming ESC when focus gets pulled back here
       // while a popover is still visible (portal DOM isolation means the event won't

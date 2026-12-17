@@ -354,7 +354,8 @@ describe('POO-306 `$` skill panel at the composer level', () => {
     // Continue typing a different prefix — the panel tracks the filter.
     typeComposerText('$fb', 1)
     typeComposerText('$发', 2)
-    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单'))
+    // The module landed above: filtering now runs on the sync substring tiers.
+    expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单')
   })
 
   it('PLUS-08 boundary: the generic `@` data source carries NO composer skills, and the popover stub owns the `@` handoff (修正单 2 N4)', () => {
@@ -781,12 +782,15 @@ describe('P3-17 — `/` 面板按匹配层级排序', () => {
     // POO-402 U4: the skills group rides the same panel — scope the tier
     // order to the PROMPT rows (the `zb` query also matches the weekly-report
     // skill, which is correct behavior, not part of this ranking).
-    const promptRows = Array.from(document.querySelectorAll('[data-inline-menu] [data-selected]'))
+    // POO-414 lazy-matcher semantics: the verbatim `zb` name hit opens the
+    // panel on the substring tiers with ONE row; the pinyin-ranked rows join
+    // once the lazy module lands, so wait for the full tier set.
+    const promptRows = () => Array.from(document.querySelectorAll('[data-inline-menu] [data-selected]'))
       .filter(el => el.getAttribute('data-testid') === 'prompt-picker-row')
-    expect(promptRows).toHaveLength(3)
-    expect(promptRows[0]!.textContent).toContain('zb')
-    expect(promptRows[1]!.textContent).toContain('周报')
-    expect(promptRows[2]!.textContent).toContain('整理本周周报')
+    await waitFor(() => expect(promptRows()).toHaveLength(3))
+    expect(promptRows()[0]!.textContent).toContain('zb')
+    expect(promptRows()[1]!.textContent).toContain('周报')
+    expect(promptRows()[2]!.textContent).toContain('整理本周周报')
   })
 })
 

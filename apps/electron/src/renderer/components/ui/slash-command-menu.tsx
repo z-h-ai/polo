@@ -4,8 +4,9 @@ import { Command as CommandPrimitive } from 'cmdk'
 import { Check, Minimize2, NotebookPen } from 'lucide-react'
 import { Icon_Folder } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
-import { filterBySearchQuery, preloadPinyinMatcher } from '@polo-ai/shared/search'
+import { filterBySearchQuery } from '@polo-ai/shared/search'
 import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
+import { usePinyinLandingRerun } from '@/hooks/usePinyinLandingRerun'
 import {
   buildPromptTemplatesSection,
   matchSlashTrigger,
@@ -769,26 +770,17 @@ export function useInlineSlashCommand({
   // Store current input state for handleSelect
   const currentInputRef = React.useRef({ value: '', cursorPosition: 0 })
 
-  // POO-414 regression fix: while pinyin-pro is still loading, a pinyin-only
-  // filter (`/zlbz`) screens to zero rows and the no-hits branch below closes
-  // the panel with the filter reset — so the panel component's own
-  // usePinyinMatcherRefresh retry never activates for that query, and nothing
-  // re-evaluates it once the module lands. Kick the idempotent preload here
-  // (re-armed per failure, so every keystroke behind a trigger retries a
-  // failed startup prefetch) and re-run the live input through the same
-  // handler on landing — see the effect after handleInputChange.
-  const pinyinLandedRef = React.useRef(false)
-  const closedByNoHitsRef = React.useRef(false)
-  const [pinyinLandedTick, setPinyinLandedTick] = React.useState(0)
-  const kickPinyinPreload = React.useCallback(() => {
-    if (pinyinLandedRef.current) return
-    pinyinLandedRef.current = true
-    void preloadPinyinMatcher()
-      .then(() => setPinyinLandedTick((tick) => tick + 1))
-      .catch(() => {
-        pinyinLandedRef.current = false
-      })
-  }, [])
+  // POO-414: while pinyin-pro is still loading, a pinyin-only filter
+  // (`/zlbz`) screens to zero rows and the no-hits branch below closes the
+  // panel with the filter reset — the panel component's own
+  // usePinyinMatcherRefresh retry never activates for that query, so nothing
+  // re-evaluates it once the module lands. The shared hook arms on that
+  // zero-row trigger, kicks the idempotent preload, and re-runs the LIVE
+  // input through handleInputChange on landing (see usePinyinLandingRerun).
+  const { armLandingRerun, disarmLandingRerun, handleInputChangeRef } = usePinyinLandingRerun({
+    inputRef,
+    lastInputRef: currentInputRef,
+  })
 
   // Build sections from commands and folders
   const sections = React.useMemo((): SlashSection[] => {
@@ -881,14 +873,13 @@ export function useInlineSlashCommand({
 
       if (!hasFilteredItems) {
         // No results after filtering - close menu to allow normal Enter handling
-        closedByNoHitsRef.current = true
-        kickPinyinPreload()
+        armLandingRerun()
         setIsOpen(false)
         setFilter('')
         setSlashStart(-1)
         return
       }
-      closedByNoHitsRef.current = false
+      disarmLandingRerun()
 
       const matchStart = textBeforeCursor.lastIndexOf('/')
       setSlashStart(matchStart)
@@ -906,23 +897,16 @@ export function useInlineSlashCommand({
 
       setIsOpen(true)
     } else {
-      closedByNoHitsRef.current = false
+      disarmLandingRerun()
       setIsOpen(false)
       setFilter('')
       setSlashStart(-1)
     }
-  }, [inputRef, sections, kickPinyinPreload])
+  }, [inputRef, sections, armLandingRerun, disarmLandingRerun])
 
-  // The matcher landed after a zero-row query closed the panel: re-run the
-  // live input through the same handler so the open decision upgrades without
-  // another keystroke. Gated on the no-hits flag so an explicit dismiss (Esc)
-  // stays respected; a still-nonmatching query re-closes honestly.
-  React.useEffect(() => {
-    if (pinyinLandedTick === 0 || !closedByNoHitsRef.current) return
-    closedByNoHitsRef.current = false
-    const { value, cursorPosition } = currentInputRef.current
-    handleInputChange(value, cursorPosition)
-  }, [pinyinLandedTick, handleInputChange])
+  // The shared rerun fires from an effect gated on the landing tick only —
+  // keep its ref on the freshest handler closure (see usePinyinLandingRerun).
+  handleInputChangeRef.current = handleInputChange
 
   const handleSelectCommand = React.useCallback((commandId: SlashCommandId): string => {
     // Capture values BEFORE any state changes to avoid race conditions
@@ -1008,11 +992,15 @@ export function useInlineSlashCommand({
     return result
   }, [slashStart])
 
+  // POO-414 review: an explicit dismiss must also disarm the pinyin-landing
+  // rerun — Esc while a zero-row query waits for the module otherwise lets
+  // the landing pop the panel anyway.
   const close = React.useCallback(() => {
+    disarmLandingRerun()
     setIsOpen(false)
     setFilter('')
     setSlashStart(-1)
-  }, [])
+  }, [disarmLandingRerun])
 
   return {
     isOpen,

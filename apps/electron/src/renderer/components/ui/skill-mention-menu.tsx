@@ -42,7 +42,8 @@ import {
 } from '@/components/ui/viewport-portal'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
-import { filterBySearchQuery, preloadPinyinMatcher } from '@polo-ai/shared/search'
+import { usePinyinLandingRerun } from '@/hooks/usePinyinLandingRerun'
+import { filterBySearchQuery } from '@polo-ai/shared/search'
 import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 import { insertMentionText } from '@/components/ui/mention-menu'
 import { clampComposerPanelWidth } from '@/components/ui/composer-panel-geometry'
@@ -173,27 +174,17 @@ export function useInlineSkillMention({
   // Current input state for handleSelect (no stale closures).
   const currentInputRef = React.useRef({ value: '', cursorPosition: 0 })
 
-  // POO-414 regression fix: while pinyin-pro is still loading, a pinyin-only
-  // filter (`$fb`) screens to zero rows and the no-hits branch below closes
-  // the panel with the filter reset — so the activation condition of
-  // usePinyinMatcherRefresh never fires for that query and nothing
-  // re-evaluates it once the module lands. Kick the idempotent preload on a
-  // zero-row trigger (re-armed per failure, so every keystroke behind a
-  // trigger retries a failed startup prefetch) and re-run the live input
-  // through the same handler on landing — see the effect after
-  // handleInputChange.
-  const pinyinLandedRef = React.useRef(false)
-  const closedByNoHitsRef = React.useRef(false)
-  const [pinyinLandedTick, setPinyinLandedTick] = React.useState(0)
-  const kickPinyinPreload = React.useCallback(() => {
-    if (pinyinLandedRef.current) return
-    pinyinLandedRef.current = true
-    void preloadPinyinMatcher()
-      .then(() => setPinyinLandedTick((tick) => tick + 1))
-      .catch(() => {
-        pinyinLandedRef.current = false
-      })
-  }, [])
+  // POO-414: while pinyin-pro is still loading, a pinyin-only filter (`$fb`)
+  // screens to zero rows and the no-hits branch below closes the panel with
+  // the filter reset — the activation condition of usePinyinMatcherRefresh
+  // never fires for that query, so nothing re-evaluates it once the module
+  // lands. The shared hook arms on that zero-row trigger, kicks the
+  // idempotent preload, and re-runs the LIVE input through handleInputChange
+  // on landing (see usePinyinLandingRerun).
+  const { armLandingRerun, disarmLandingRerun, handleInputChangeRef } = usePinyinLandingRerun({
+    inputRef,
+    lastInputRef: currentInputRef,
+  })
 
   // POO-414 review fix: if the startup idle prefetch failed, opening the panel
   // (or typing a filter) retries the preload; the bump recomputes `filtered`
@@ -217,7 +208,7 @@ export function useInlineSkillMention({
       && filterBySearchQuery(skills, nextFilter, skill => ({ name: skill.name, description: skill.description })).length > 0
 
     if (trigger && hasHits) {
-      closedByNoHitsRef.current = false
+      disarmLandingRerun()
       setTriggerStart(trigger.triggerStart)
       setFilter(nextFilter)
       if (inputRef.current) {
@@ -229,24 +220,17 @@ export function useInlineSkillMention({
       }
       setIsOpen(true)
     } else {
-      closedByNoHitsRef.current = !!trigger && skills.length > 0
-      if (closedByNoHitsRef.current) kickPinyinPreload()
+      if (trigger && skills.length > 0) armLandingRerun()
+      else disarmLandingRerun()
       setIsOpen(false)
       setFilter('')
       setTriggerStart(-1)
     }
-  }, [inputRef, skills, kickPinyinPreload])
+  }, [inputRef, skills, armLandingRerun, disarmLandingRerun])
 
-  // The matcher landed after a zero-row query closed the panel: re-run the
-  // live input through the same handler so the open decision upgrades without
-  // another keystroke. Gated on the no-hits flag so an explicit dismiss (Esc)
-  // stays respected; a still-nonmatching query re-closes honestly.
-  React.useEffect(() => {
-    if (pinyinLandedTick === 0 || !closedByNoHitsRef.current) return
-    closedByNoHitsRef.current = false
-    const { value, cursorPosition } = currentInputRef.current
-    handleInputChange(value, cursorPosition)
-  }, [pinyinLandedTick, handleInputChange])
+  // The shared rerun fires from an effect gated on the landing tick only —
+  // keep its ref on the freshest handler closure (see usePinyinLandingRerun).
+  handleInputChangeRef.current = handleInputChange
 
   const handleSelect = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number } => {
     let result = { value: '', cursorPosition: 0 }
@@ -269,11 +253,15 @@ export function useInlineSkillMention({
     return result
   }, [triggerStart])
 
+  // POO-414 review: an explicit dismiss must also disarm the pinyin-landing
+  // rerun — Esc while a zero-row query waits for the module otherwise lets
+  // the landing pop the panel anyway.
   const close = React.useCallback(() => {
+    disarmLandingRerun()
     setIsOpen(false)
     setFilter('')
     setTriggerStart(-1)
-  }, [])
+  }, [disarmLandingRerun])
 
   return {
     isOpen,
