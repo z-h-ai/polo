@@ -144,4 +144,60 @@ describe('projectPrompts — 挂载/聚焦刷新 30s 成功节流（POO-415）',
       view.unmount()
     }
   })
+
+  it('a FORCED refresh does not join a non-forced in-flight load — it waits for it, then fires fresh', async () => {
+    // Review round 2 (finding 4d): a forced refresh answering a directory
+    // mutation must never resolve from a load issued BEFORE the mutation.
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let callCount = 0
+    ;(window as unknown as { electronAPI?: unknown }).electronAPI = {
+      ppromptList: (input: { projectId: string }) => {
+        callCount += 1
+        calls.push(input.projectId)
+        if (callCount === 1) {
+          // The mount-triggered (non-forced) load hangs in flight carrying
+          // the pre-mutation list.
+          return gate.then(() => ({
+            prompts: [{ id: `${input.projectId}-stale`, name: 'Stale 1' }],
+            canReview: true,
+            revision: 'rev-stale',
+          }))
+        }
+        return Promise.resolve({
+          prompts: [
+            { id: `${input.projectId}-fresh1`, name: 'Fresh 1' },
+            { id: `${input.projectId}-fresh2`, name: 'Fresh 2' },
+          ],
+          canReview: true,
+          revision: 'rev-fresh',
+        })
+      },
+    }
+    const scope: Scope = { workspaceId: 'ws-pp', productSpaceId: 'sp-pp', projectId: 'proj-join' }
+    const view = mount(scope)
+    try {
+      // The mount load is issued and hanging.
+      await waitFor(() => expect(calls).toEqual(['proj-join']))
+
+      let forcedSettled = false
+      act(() => {
+        void refreshProjectPrompts().then(() => { forcedSettled = true })
+      })
+      await settle()
+      // While the older load hangs, the forced refresh has fired nothing and
+      // resolved nothing — it is waiting, not joining-and-resolving.
+      expect(forcedSettled).toBe(false)
+      expect(calls).toEqual(['proj-join'])
+
+      await act(async () => { release() })
+      await waitFor(() => expect(forcedSettled).toBe(true))
+      // The forced refresh re-fired ONCE after the older load settled and
+      // resolved with the POST-mutation list — never the stale one.
+      expect(calls).toEqual(['proj-join', 'proj-join'])
+      await waitFor(() => expect(screen.getByTestId('prompts-probe').textContent).toBe('prompts=2'))
+    } finally {
+      view.unmount()
+    }
+  })
 })
