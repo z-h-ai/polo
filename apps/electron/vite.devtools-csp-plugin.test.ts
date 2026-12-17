@@ -85,12 +85,14 @@ describe('vite.devtools-csp-plugin', () => {
     ])
   })
 
-  it('exposes a serve-only plugin wired to the html transform', () => {
+  it('exposes a serve-only plugin whose transformIndexHtml handler rewrites the page', () => {
     const plugin = devtoolsCspPlugin()
     expect(plugin.name).toBe('polo-devtools-csp')
     expect(plugin.apply).toBe('serve')
-    const transform = plugin.transformIndexHtml as { order: string; handler: typeof transformDevToolsHtml }
-    expect(transform.order).toBe('html')
+    // The transform is an object form carrying the shared handler (no explicit
+    // `order` — Vite's type only allows 'pre' | 'post' | null, and the default
+    // position is what this text rewriting wants).
+    const transform = plugin.transformIndexHtml as { handler: typeof transformDevToolsHtml }
     expect(transform.handler(CSP_WITHOUT_DEVTOOLS).html).toContain(DEVTOOLS_CSP_ENTRY)
     expect(transform.handler(CSP_WITHOUT_DEVTOOLS).tags).toHaveLength(1)
   })

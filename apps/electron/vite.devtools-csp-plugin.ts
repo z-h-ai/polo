@@ -91,9 +91,10 @@ export function devtoolsCspPlugin(): Plugin {
   return {
     name: 'polo-devtools-csp',
     apply: 'serve',
+    // Default transform position (no explicit `order`): this is pure text
+    // rewriting of the served HTML, nothing needs to run before/after other
+    // plugins' transforms.
     transformIndexHtml: {
-      // Order does not matter here; `html` is the default transform position.
-      order: 'html',
       handler: transformDevToolsHtml,
     },
   }
