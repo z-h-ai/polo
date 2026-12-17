@@ -149,3 +149,137 @@ test('act does not prefilter at exactly 120 elements',async()=>{
   expect(f.effects).toBe(1)
   expect(r.output).toContain('through browser authorization')
 })
+// ---------- POO-400 review G2: prefiltered page-change comparison ----------
+type PrefilterNode={ref:string,role:string,name:string,focused?:boolean}
+const prefilterNodes=(target:PrefilterNode={ref:'@e1',role:'button',name:'收起产品面板'}):PrefilterNode[]=>[target,...Array.from({length:129},(_,i)=>({ref:`@e${i+2}`,role:'link',name:`噪音${i+2}`}))]
+test('act prefiltered comparison rejects a vanished candidate ref as a page change',async()=>{
+  const f=runtimeFixture()
+  f.setNodes(prefilterNodes())
+  const r=await executeBrowserToolCommand({command:'act 收起产品面板',sessionId:'s',fns:f.fns,getFastDecider:()=>async()=>{f.setNodes(Array.from({length:129},(_,i)=>({ref:`@e${i+2}`,role:'link',name:`噪音${i+2}`})));return f.result}})
+  expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
+  expect(f.effects).toBe(0);expect(f.authorizations).toBe(0)
+})
+test('act prefiltered comparison rejects a renamed candidate as a page change',async()=>{
+  const f=runtimeFixture()
+  f.setNodes(prefilterNodes())
+  const r=await executeBrowserToolCommand({command:'act 收起产品面板',sessionId:'s',fns:f.fns,getFastDecider:()=>async()=>{f.setName('关闭产品面板');return f.result}})
+  expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
+  expect(f.effects).toBe(0);expect(f.authorizations).toBe(0)
+})
+test('act prefiltered comparison rejects a URL change as a page change',async()=>{
+  const f=runtimeFixture()
+  const baseNodes=prefilterNodes()
+  let snapshotCalls=0
+  ;(f.fns as unknown as Record<string,unknown>).snapshot=async()=>{snapshotCalls++;return{url:snapshotCalls===1?'https://example.test':'https://example.test/after',title:'Details',nodes:structuredClone(baseNodes)}}
+  const r=await executeBrowserToolCommand({command:'act 收起产品面板',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
+  expect(f.effects).toBe(0);expect(f.authorizations).toBe(0)
+})
+test('act prefiltered comparison rejects focus drift behind a key suggestion',async()=>{
+  // A `key` suggestion targets the FOCUSED element: the original snapshot's
+  // focused node line joins the comparison, so focus moving to another node
+  // between the two snapshots must read as a page change (review G2).
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'登录按钮'},{ref:'@e2',role:'textbox',name:'搜索框',focused:true},...Array.from({length:128},(_,i)=>({ref:`@e${i+3}`,role:'link',name:`噪音${i+3}`}))])
+  f.result.suggestedCommand='key Enter'
+  f.result.paths=[{name:'A',command:'key Enter',latencyMs:1},{name:'B',command:'key Enter',latencyMs:1}]
+  let sent=0
+  ;(f.fns as unknown as Record<string,unknown>).sendKey=async()=>{sent++}
+  const r=await executeBrowserToolCommand({command:'act 登录',sessionId:'s',fns:f.fns,getFastDecider:()=>async()=>{f.setNodes([{ref:'@e1',role:'button',name:'登录按钮'},{ref:'@e2',role:'textbox',name:'搜索框'},{ref:'@e3',role:'textbox',name:'搜索框',focused:true},...Array.from({length:127},(_,i)=>({ref:`@e${i+4}`,role:'link',name:`噪音${i+4}`}))]);return f.result}})
+  expect(r.output).toBe('Page changed while locating the action; re-observe. Nothing was executed.')
+  expect(sent).toBe(0);expect(f.authorizations).toBe(0)
+})
+test('act prefiltered comparison passes when the focused line is unchanged',async()=>{
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'登录按钮'},{ref:'@e2',role:'textbox',name:'搜索框',focused:true},...Array.from({length:128},(_,i)=>({ref:`@e${i+3}`,role:'link',name:`噪音${i+3}`}))])
+  f.result.suggestedCommand='key Enter'
+  f.result.paths=[{name:'A',command:'key Enter',latencyMs:1},{name:'B',command:'key Enter',latencyMs:1}]
+  let sent=0
+  ;(f.fns as unknown as Record<string,unknown>).sendKey=async()=>{sent++}
+  const r=await executeBrowserToolCommand({command:'act 登录',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(r.output).toContain('Two-model action executed through browser authorization')
+  expect(sent).toBe(1);expect(f.authorizations).toBe(1);expect(f.authorizedParts[0]).toEqual(['key','Enter'])
+})
+test('act prefiltered comparison ignores fresh focus when the original snapshot had none',async()=>{
+  // Original snapshot without a focused node → only the candidate rows are
+  // compared; focus appearing somewhere else afterwards is not a change of
+  // what the models saw (review G2).
+  const f=runtimeFixture()
+  f.setNodes(prefilterNodes())
+  f.result.suggestedCommand='key Enter'
+  f.result.paths=[{name:'A',command:'key Enter',latencyMs:1},{name:'B',command:'key Enter',latencyMs:1}]
+  let sent=0
+  ;(f.fns as unknown as Record<string,unknown>).sendKey=async()=>{sent++}
+  const drifted:PrefilterNode[]=[{ref:'@e1',role:'button',name:'收起产品面板'},{ref:'@e2',role:'link',name:'噪音2',focused:true},...Array.from({length:128},(_,i)=>({ref:`@e${i+3}`,role:'link',name:`噪音${i+3}`}))]
+  const r=await executeBrowserToolCommand({command:'act 收起产品面板',sessionId:'s',fns:f.fns,getFastDecider:()=>async()=>{f.setNodes(drifted);return f.result}})
+  expect(r.output).toContain('Two-model action executed through browser authorization')
+  expect(sent).toBe(1)
+})
+// ---------- POO-400 review G3: prefilter guards from the locked Plan ----------
+test('act with no extractable keywords returns guidance instead of a top-120 fallback',async()=>{
+  // A single stopword Han char extracts NO keywords; the prefilter must not
+  // fall back to the first 120 lines and must not call the fast models.
+  const f=runtimeFixture()
+  f.setNodes(Array.from({length:130},(_,i)=>({ref:`@e${i+1}`,role:'link',name:`噪音${i+1}`})))
+  const r=await executeBrowserToolCommand({command:'act 的',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(r.output).toContain('No local match for this sub-step among 130 page elements; the fast models were not called. Nothing was executed.')
+  expect(f.modelCalls).toBe(0);expect(f.effects).toBe(0);expect(f.authorizations).toBe(0)
+})
+test('act caps the prefiltered candidate rows at 120 when every node matches',async()=>{
+  const f=runtimeFixture()
+  f.setNodes(Array.from({length:300},(_,i)=>({ref:`@e${i+1}`,role:'link',name:`项目行 ${i+1}`})))
+  await executeBrowserToolCommand({command:'act 项目行',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(f.modelCalls).toBe(1)
+  const seen=f.lastInput!.snapshotText
+  expect(seen).toContain('Elements (120)')
+  expect(seen.split('\n').filter((line)=>/^  @e\d+ \[/.test(line)).length).toBe(120)
+})
+test('act matches a Chinese target through Han bigrams when sub-step and name differ',async()=>{
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'收起产品面板按钮'},...Array.from({length:129},(_,i)=>({ref:`@e${i+2}`,role:'link',name:`噪音${i+2}`}))])
+  const r=await executeBrowserToolCommand({command:'act 关闭产品面板',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(f.modelCalls).toBe(1)
+  expect(f.lastInput!.snapshotText).toContain('收起产品面板按钮')
+  expect(f.lastInput!.snapshotText).not.toContain('噪音')
+  expect(f.effects).toBe(1)
+})
+test('the authorized upload wraps through executeAuthorizedAction with the upload method',async()=>{
+  // Review G3: `upload` must stay in the authorization wrap list (RT's
+  // for-loop over methods); if it is removed the raw upload callback would
+  // run outside executeAuthorizedAction and the case turns red.
+  const f=runtimeFixture()
+  const calls:string[][]=[]
+  ;(f.fns as unknown as Record<string,unknown>).executeAuthorizedAction=async(_parts:string[],_facts:unknown,method:string,values:unknown[])=>{calls.push([method,...values.map(String)]);return {}}
+  ;(f.fns as unknown as Record<string,unknown>).upload=async()=>{throw Error('raw upload callback must not run')}
+  await executeBrowserToolCommand({command:'upload @e1 /tmp/owned-fixture',sessionId:'s',fns:f.fns})
+  expect(calls[0]?.[0]).toBe('upload')
+  expect(calls[0]?.slice(1)).toEqual(['@e1','/tmp/owned-fixture'])
+})
+// ---------- POO-400 review G4: unicode keyword extraction ----------
+test('act prefilters a katakana sub-step through unicode keyword extraction',async()=>{
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'ログインボタン'},...Array.from({length:129},(_,i)=>({ref:`@e${i+2}`,role:'link',name:`ノイズ${i+2}`}))])
+  const r=await executeBrowserToolCommand({command:'act ログイン',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(f.modelCalls).toBe(1)
+  expect(f.lastInput!.snapshotText).toContain('ログインボタン')
+  expect(f.lastInput!.snapshotText).not.toContain('ノイズ')
+  expect(f.effects).toBe(1)
+})
+test('act prefilters a hangul sub-step through unicode keyword extraction',async()=>{
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'로그인 버튼'},...Array.from({length:129},(_,i)=>({ref:`@e${i+2}`,role:'link',name:`노이즈${i+2}`}))])
+  const r=await executeBrowserToolCommand({command:'act 로그인',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(f.modelCalls).toBe(1)
+  expect(f.lastInput!.snapshotText).toContain('로그인 버튼')
+  expect(f.lastInput!.snapshotText).not.toContain('노이즈')
+  expect(f.effects).toBe(1)
+})
+test('act prefilters a cyrillic sub-step by whole words',async()=>{
+  const f=runtimeFixture()
+  f.setNodes([{ref:'@e1',role:'button',name:'нажмите кнопку входа'},...Array.from({length:129},(_,i)=>({ref:`@e${i+2}`,role:'link',name:`тест ${i+2}`}))])
+  const r=await executeBrowserToolCommand({command:'act нажмите кнопку',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
+  expect(f.modelCalls).toBe(1)
+  expect(f.lastInput!.snapshotText).toContain('нажмите кнопку входа')
+  expect(f.lastInput!.snapshotText).not.toContain('тест ')
+  expect(f.effects).toBe(1)
+})

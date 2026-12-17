@@ -200,22 +200,32 @@ function scoreNodeForKeyword(
 }
 
 /** POO-400 rule 11: sub-step keywords for the local prefilter. NFKC-normalize
- *  and lowercase, split on non-alphanumeric characters; a consecutive Han run
- *  of length >= 2 contributes ALL adjacent bigrams (a Chinese sub-step is one
- *  run without spaces — bigrams survive word-boundary drift); a single Han
- *  char is dropped only when it is a stopword; latin words and digit runs
+ *  and lowercase, split on non letter/number characters (Unicode \p{L}\p{N},
+ *  review G4: this keeps kana, hangul and cyrillic sub-steps usable). Han,
+ *  kana and hangul runs are not space-separated in those writing systems, so
+ *  each consecutive CJK segment of length >= 2 contributes ALL adjacent
+ *  bigrams (bigrams survive word-boundary drift); a single Han char is
+ *  dropped only when it is a stopword; other alphabetic words and digit runs
  *  must be at least two characters to survive. */
 const PREFILTER_CJK_STOPWORDS = new Set(['的', '了', '在', '是', '把', '被', '和', '与', '或', '请', '帮', '点', '这', '那', '个', '一', '去', '到', '上', '下', '里', '中']);
 
 function extractSubstepKeywords(substep: string): string[] {
   const normalized = substep.normalize('NFKC').toLowerCase();
   const keywords: string[] = [];
-  for (const run of normalized.split(/[^0-9a-z\u4e00-\u9fff]+/).filter(Boolean)) {
-    for (const seg of (run.match(/[0-9a-z]+|[\u4e00-\u9fff]+/g) ?? [])) {
-      if (/^[\u4e00-\u9fff]+$/.test(seg)) {
+  for (const run of normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean)) {
+    // CJK scripts keep their own segments inside a mixed run; the fallback
+    // class explicitly excludes them so latin/digit parts still split off.
+    for (const seg of (run.match(/\p{Script=Han}+|\p{Script=Hiragana}+|\p{Script=Katakana}+|\p{Script=Hangul}+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? [])) {
+      if (/^\p{Script=Han}+$/u.test(seg)) {
         if (seg.length >= 2) {
           for (let i = 0; i + 1 < seg.length; i++) keywords.push(seg.slice(i, i + 2));
         } else if (!PREFILTER_CJK_STOPWORDS.has(seg)) {
+          keywords.push(seg);
+        }
+      } else if (/^\p{Script=Hiragana}+$|^\p{Script=Katakana}+$|^\p{Script=Hangul}+$/u.test(seg)) {
+        if (seg.length >= 2) {
+          for (let i = 0; i + 1 < seg.length; i++) keywords.push(seg.slice(i, i + 2));
+        } else {
           keywords.push(seg);
         }
       } else if (seg.length >= 2) {
@@ -1238,10 +1248,20 @@ async function executeSingleCommand(args: {
       // Rule 11: the prefiltered comparison covers exactly what the models
       // saw — the SAME refs re-rendered from the fresh snapshot plus the URL
       // line, compared line by line with the original candidate lines.
+      // Review G2: a `key` suggestion targets the FOCUSED element, so the
+      // original snapshot's focused node line joins the comparison (its
+      // "(focused)" marker is part of the rendered line). When the original
+      // snapshot has no focused node only the candidate lines are compared.
       const candidateLines = [
         `URL: ${original.url}`,
         ...prefiltered.map((node) => formatNodeLine(node)),
       ];
+      const originalFocused = original.nodes.find((node) => node.focused) ?? null;
+      const focusedLine = originalFocused ? formatNodeLine(originalFocused) : null;
+      const currentFocused = originalFocused
+        ? current.nodes.find((candidate) => candidate.ref === originalFocused.ref)
+        : undefined;
+      const currentFocusedLine = currentFocused ? formatNodeLine(currentFocused) : null;
       const currentLines = [
         `URL: ${current.url}`,
         ...prefiltered.map((node) => {
@@ -1249,7 +1269,8 @@ async function executeSingleCommand(args: {
           return fresh ? formatNodeLine(fresh) : null;
         }),
       ];
-      if (currentLines.some((line) => line === null) || currentLines.join('\n') !== candidateLines.join('\n')) {
+      const focusedChanged = focusedLine !== null && currentFocusedLine !== focusedLine;
+      if (currentLines.some((line) => line === null) || focusedChanged || currentLines.join('\n') !== candidateLines.join('\n')) {
         return { output: 'Page changed while locating the action; re-observe. Nothing was executed.', appendReleaseHint: true };
       }
     } else if (JSON.stringify(current) !== JSON.stringify(original)) {
