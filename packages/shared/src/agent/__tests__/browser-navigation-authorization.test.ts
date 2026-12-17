@@ -1,5 +1,6 @@
 import { describe, expect, it, mock } from 'bun:test'
-import { BrowserActionAuthorization, browserActionDigest, type BrowserActionFacts, type BrowserActionScope } from '../browser-action-authorization'
+import { BrowserActionAuthorization, browserActionDigest, type BrowserActionConfirmation, type BrowserActionFacts, type BrowserActionScope } from '../browser-action-authorization'
+import type { BrowserActionMain } from '@polo-ai/core/types'
 import { defaultBrowserPolicy } from '../../admin/browser-policy-contract'
 
 function setup(name: string, formText = '', href = '') {
@@ -9,8 +10,21 @@ function setup(name: string, formText = '', href = '') {
   const confirm = mock(() => {})
   const dispatch = mock(async () => 'navigated')
   const authorization = new BrowserActionAuthorization({ scope: () => scope, assertCurrent: () => {}, facts: async () => facts, policy: async () => { policy.policyDigest = browserActionDigest(policy.policy); return policy }, userMessages: () => [{ id: 'human', text: '打开帮助页面' }], confirm })
-  return { authorization, policy, dispatch, confirm }
+  return { authorization, policy, dispatch, confirm, scope }
 }
+
+  /** POO-400: a blocked EXTERNAL action presents the confirmation card. Waits
+   *  for the card, asserts its variant and main sentence, then denies. */
+  async function expectExternalCard(f: ReturnType<typeof setup>, command: string[], main: BrowserActionMain) {
+    const run = f.authorization.perform(command, f.dispatch)
+    for (let i = 0; i < 50 && f.confirm.mock.calls.length === 0; i++) await new Promise(r => setTimeout(r, 1))
+    expect(f.dispatch).not.toHaveBeenCalled()
+    const request = (f.confirm.mock.calls as unknown as BrowserActionConfirmation[][])[0]![0]!
+    expect(request.browserAction.card?.variant).toBe('external')
+    expect(request.browserAction.card?.main).toEqual(main)
+    expect(f.authorization.resolve(request.requestId, f.scope, { allowed: false, actionDigest: request.actionDigest })).toBe(true)
+    await expect(run).rejects.toThrow('denied')
+  }
 
 describe('navigate uses its destination, not unrelated current-page text', () => {
   for (const [name, form, href] of [
@@ -25,20 +39,19 @@ describe('navigate uses its destination, not unrelated current-page text', () =>
     expect(f.dispatch).toHaveBeenCalledTimes(1)
     expect(f.confirm).not.toHaveBeenCalled()
   })
-  for (const target of ['https://example.test/checkout', 'https://example.test/pay', 'https://example.test/?action=pay']) it('still rejects a consequential destination: ' + target, async () => {
+  for (const target of ['https://example.test/checkout', 'https://example.test/pay', 'https://example.test/?action=pay']) it('presents a confirmation card for a consequential destination: ' + target, async () => {
+    // POO-400 rule 2: the consequential destination is still blocked, but on
+    // an external page it now asks the user instead of hard-failing (rule 4).
     const f = setup('打开帮助')
-    await expect(f.authorization.perform(['navigate', target], f.dispatch)).rejects.toThrow('consequence unclear')
-    expect(f.dispatch).not.toHaveBeenCalled()
+    await expectExternalCard(f, ['navigate', target], { key: 'navigate', url: target })
   })
-  it('still rejects a destination matching configured dangerousWords', async () => {
+  it('presents a confirmation card for a destination matching configured dangerousWords', async () => {
     const f = setup('普通介绍')
     f.policy.policy.dangerousWords.push('publish')
-    await expect(f.authorization.perform(['navigate', 'https://example.test/publish'], f.dispatch)).rejects.toThrow('consequence unclear')
-    expect(f.dispatch).not.toHaveBeenCalled()
+    await expectExternalCard(f, ['navigate', 'https://example.test/publish'], { key: 'navigate', url: 'https://example.test/publish' })
   })
-  for (const command of [['back'], ['forward'], ['evaluate', 'window.writes++']]) it('does not relax opaque history or evaluation: ' + command[0], async () => {
+  for (const command of [['back'], ['forward'], ['evaluate', 'window.writes++']] as const) it('presents a confirmation card for opaque history or evaluation: ' + command[0], async () => {
     const f = setup('未提交输入', '支付表单')
-    await expect(f.authorization.perform(command, f.dispatch)).rejects.toThrow('consequence unclear')
-    expect(f.dispatch).not.toHaveBeenCalled()
+    await expectExternalCard(f, [...command], { key: command[0] })
   })
 })

@@ -162,9 +162,13 @@ async function runScenarios(): Promise<void> {
     )
   } else {
     // No keys in env: still verify the production degradation surface end-to-end.
+    // POO-400 review: with no fast-decider callback registered, the runtime's
+    // suggest branch returns the explicit guidance below (it never reaches the
+    // decider, so "Suggested command" / "No reliable suggestion" — which only
+    // appear when a decider IS registered — cannot occur here).
     const out = await runSuggest('点击「保存更改」按钮')
     assert(
-      out.includes('No reliable suggestion') || out.includes('Suggested command'),
+      out.includes('Fast decider is not available in this runtime (no session callback registered). Use "find" + manual commands instead.'),
       'E3-skip: suggest degrades honestly without fast-model keys',
       out,
     )

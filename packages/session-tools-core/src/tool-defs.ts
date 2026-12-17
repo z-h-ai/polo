@@ -1091,6 +1091,7 @@ Examples:
 - \`--help\`
 - \`open\`
 - \`navigate https://example.com\`
+- \`act 收起产品面板\` — run one planned sub-step; auto-executes only when both fast models agree, the target has no dangerous word and Admin enabled it; otherwise it asks the user with a confirmation card or returns guidance
 - \`suggest 点击「登录」\` — ask the fast decider to locate a planned sub-step (read-only suggestion; verify then run the command yourself)
 - \`snapshot\`
 - \`find login button\` — search elements by keyword
@@ -1104,10 +1105,10 @@ Examples:
 - \`get-clipboard\` — read clipboard text content
 - \`paste Name\\tAge\\nAlice\\t30\` — set clipboard and trigger Ctrl/Cmd+V
 - \`scroll down 800\`
-- \`evaluate document.title\`
+- \`evaluate location.href\`
 - \`console 50 error\`
 - \`screenshot\` — raw screenshot
-- \`screenshot --annotated\` — screenshot with @eN labels overlaid on interactive elements
+- \`screenshot --annotated\` — only when your current model can view images: @eN labels overlaid on interactive elements; otherwise rely on snapshot and find
 - \`screenshot --save shots/page.png\` — save a PNG screenshot into the session working directory (relative paths resolve against it; a missing extension defaults to .png) and get the saved path plus the viewport; cannot be combined with --annotated; sessions without a working directory write into the session's own folder
 - \`screenshot-region 100 200 640 480\`
 - \`screenshot-region --ref @e12 --padding 8\`

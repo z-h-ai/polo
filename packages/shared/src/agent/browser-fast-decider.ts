@@ -21,6 +21,9 @@
  */
 
 import { BROWSER_TOOL_ACTION_MENU } from './browser-tool-runtime.ts';
+// POO-400: the dangerous pattern moved to the zero-dependency agreement policy
+// module (shared with the authorization core's second gate); re-exported below.
+import { DEFAULT_DANGEROUS_PATTERN } from './browser-agreement-policy.ts';
 import { withTimeout } from './llm-tool.ts';
 import { getBrowserFastDeciderConfig } from '../config/storage.ts';
 import { getLlmCredentialKey, type LlmConnection } from '../config/llm-connections.ts';
@@ -147,13 +150,13 @@ export function isExecutableCommand(command: string, snapshotText: string): bool
  * via the managed config (P2). Matches the CLICK TARGET's element name,
  * or any navigate URL.
  */
-export const DEFAULT_DANGEROUS_PATTERN = new RegExp(
-  [
-    '\\b(save|saved|delete|remove|submit|confirm|pay|payment|checkout|purchase|buy\\s+now|place\\s+order|book\\s+now|sign\\s+out|log\\s+out|send|transfer)\\b',
-    '(保存|删除|移除|提交|确认|支付|付款|结算|购买|下单|预订|退出登录|发送|转账|注销)',
-  ].join('|'),
-  'i',
-);
+/** Dangerous-action detection (P2 policy input, informational in P1).
+ *  Default categories from the v2 retest blacklist; configurable upstream
+ *  via the managed config (P2). Matches the CLICK TARGET's element name,
+ *  or any navigate URL.
+ *  POO-400: the pattern itself lives in browser-agreement-policy.ts (zero
+ *  dependencies, shared with the authorization core); re-exported verbatim. */
+export { DEFAULT_DANGEROUS_PATTERN };
 
 export function isDangerousCommand(command: string, snapshotText: string): boolean {
   const parsed = parseFastCommand(command);

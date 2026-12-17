@@ -19,13 +19,14 @@
  *  E6  agreement/dangerous flags present in output when suggestion exists
  *
  * Usage: bun run scripts/electron-browser-suggest-e2e.ts
+ *        (the process exits on its own once the electron child does)
  * Env:   POO113_DS_API_KEY / POO113_GLM_API_KEY (optional — real fast models)
  */
 import { mkdtempSync, writeFileSync, symlinkSync, copyFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { build } from 'esbuild'
-import { createServer } from 'node:http'
+import { createServer, type Server } from 'node:http'
 
 const rootDirectory = join(import.meta.dir, '..')
 const temporaryDirectory = mkdtempSync(join(tmpdir(), 'polo-suggest-e2e-'))
@@ -43,7 +44,7 @@ const FIXTURE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf
   <a href="/help">帮助中心</a>
 </body></html>`
 
-async function startFixtureServer(): Promise<number> {
+async function startFixtureServer(): Promise<{ port: number; server: Server }> {
   const server = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(FIXTURE_HTML)
@@ -52,11 +53,11 @@ async function startFixtureServer(): Promise<number> {
   const port = (server.address() as { port: number }).port
   // keep the server alive for the lifetime of the electron child; write the port
   writeFileSync(join(temporaryDirectory, 'fixture-port'), String(port))
-  return port
+  return { port, server }
 }
 
 async function main(): Promise<void> {
-  const port = await startFixtureServer()
+  const { port, server } = await startFixtureServer()
   const dsKey = process.env.POO113_DS_API_KEY ?? ''
   const glmKey = process.env.POO113_GLM_API_KEY ?? ''
 
@@ -96,6 +97,9 @@ async function main(): Promise<void> {
     stdout: 'inherit',
   })
   const exitCode = await electron.exited
+  // Close the fixture server so bun's event loop drains and this process exits
+  // on its own, whatever the electron child's exit code was.
+  await new Promise<void>((resolve) => server.close(() => resolve()))
   if (exitCode !== 0) {
     throw new Error(`browser suggest E2E exited with code ${exitCode}`)
   }

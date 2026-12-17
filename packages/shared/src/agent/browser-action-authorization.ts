@@ -4,6 +4,9 @@ import { browserPolicyResponseSchema, type BrowserPolicyResponse } from '../admi
 // POO-378 review P1-A: the card and the danger-word match read the SAME
 // parameter values the dispatch handlers parse — no second parser.
 import { fillInputValue, keyStroke, selectInputValue, typedInputText } from './browser-tool-runtime.ts';
+// POO-400: the agreement verdict is re-derived HERE (zero-dependency policy
+// module) — the act branch's 'auto' is only a request, never an authorization.
+import { agreementBlock } from './browser-agreement-policy.ts';
 import type { PermissionMode } from './mode-types';
 import type { BrowserActionCard, BrowserActionMain } from '@polo-ai/core/types';
 export interface BrowserActionFacts {
@@ -303,6 +306,91 @@ function businessCardMain(kind: Kind, facts: BrowserActionFacts): BrowserActionM
     // ordinary/unknown never present a card; unreachable on presentation paths.
     throw Error('Browser action kind shows no confirmation card');
 }
+/** POO-400 rule 9: the element text an EXTERNAL card may show. The display
+ *  probe wins; `facts.name` is only a fallback for a concrete @eN/click-at
+ *  target or an interactive control. Page-level targets (body/html) and
+ *  evaluate never carry element text, so page body text cannot reach a card
+ *  (risk R7). */
+function externalElementText(parts: string[], facts: BrowserActionFacts): string {
+    const verb = parts[0]?.toLowerCase() ?? '';
+    if (verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html')
+        return '';
+    const label = facts.display?.targetLabel;
+    if (label)
+        return label;
+    const concrete = parts.some(part => /^@e\d+$/.test(part)) || verb === 'click-at';
+    const interactive = facts.role !== '' || ['button', 'a', 'input', 'textarea', 'select', 'option', 'summary'].includes(facts.tag);
+    return concrete || interactive ? facts.name : '';
+}
+/** POO-400 rule 9: the external card's main sentence, derived from the command
+ *  and the page's real target. The eight pre-existing verbs reuse the local
+ *  mapping (review P1-A parameter views); drag, upload, navigate, back and
+ *  forward get the new sentence keys. A business action whose facts are
+ *  incomplete ALSO uses the verb sentence — never a business sentence with an
+ *  empty object name. */
+function externalCardMain(parts: string[], facts: BrowserActionFacts): BrowserActionMain {
+    const verb = parts[0]?.toLowerCase() ?? '';
+    const target = externalElementText(parts, facts);
+    if (verb === 'click' || verb === 'click-at')
+        return target ? { key: 'click', target } : { key: 'clickPosition' };
+    if (verb === 'fill') {
+        const value = fillInputValue(parts);
+        return target ? { key: 'fill', target, value } : { key: 'fillUnnamed', value };
+    }
+    if (verb === 'type')
+        return { key: 'type', value: typedInputText(parts) };
+    if (verb === 'select')
+        return { key: 'select', target, value: selectInputValue(parts) };
+    if (verb === 'paste')
+        return { key: 'paste' };
+    if (verb === 'key') {
+        const stroke = keyStroke(parts);
+        const modifiers = canonicalModifiers(stroke.modifiers);
+        return modifiers.length ? { key: 'key', value: stroke.key, modifiers } : { key: 'key', value: stroke.key };
+    }
+    if (verb === 'drag')
+        return { key: 'drag' };
+    if (verb === 'upload')
+        return { key: 'upload', count: parts.slice(2).length };
+    if (verb === 'navigate')
+        return { key: 'navigate', url: parts.slice(1).join(' ') };
+    if (verb === 'back')
+        return { key: 'back' };
+    if (verb === 'forward')
+        return { key: 'forward' };
+    return { key: 'evaluate' };
+}
+/** POO-400 rule 9: the fact rows of an external card — site (top-level host),
+ *  title (when known), the element text only when the main sentence omits it
+ *  (type/key/paste/clickPosition/drag/upload), and the frame source for
+ *  cross-origin frames (AUTH rule for frames unchanged). Never the page body. */
+function externalCardFactRows(facts: BrowserActionFacts, main: BrowserActionMain, elementText: string): Array<{ key: string; label?: string; value: string }> {
+    const rows: Array<{ key: string; label?: string; value: string }> = [];
+    rows.push({ key: 'site', value: new URL(facts.url).host });
+    if (facts.display?.pageTitle)
+        rows.push({ key: 'title', value: facts.display.pageTitle });
+    if (elementText && ['type', 'key', 'paste', 'clickPosition', 'drag', 'upload'].includes(main.key))
+        rows.push({ key: 'target', value: elementText });
+    const origin = new URL(facts.url).origin;
+    const frameOrigin = facts.frameUrl ? new URL(facts.frameUrl).origin : undefined;
+    if (frameOrigin !== undefined && frameOrigin !== origin)
+        rows.push({ key: 'frame', value: new URL(facts.frameUrl).host });
+    return rows;
+}
+/** POO-400 rule 8/9: the external card — plain-language main sentence, fact
+ *  rows, the FULL original command in the details, `once` scope only (no
+ *  session grant is ever offered or written for an external page). */
+function externalCard(facts: BrowserActionFacts, parts: string[]): BrowserActionCard {
+    const main = externalCardMain(parts, facts);
+    return {
+        variant: 'external',
+        main,
+        facts: externalCardFactRows(facts, main, externalElementText(parts, facts)),
+        // Rule 9: the details view shows the FULL original command, untruncated.
+        command: parts.join(' '),
+        scope: 'once',
+    };
+}
 /** POO-378 rule 7/18: the fact rows. Local pages show site (host:port), title
  *  (when known), the target label only when the main sentence omits it, and the
  *  frame source for cross-origin frames. Business pages show the rule 18 rows
@@ -344,7 +432,11 @@ function cardFactRows(kind: Kind, facts: BrowserActionFacts, main: BrowserAction
     rows.push({ key: 'domain', value: new URL(facts.url).hostname });
     return rows;
 }
-function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], localAlwaysConfirm: boolean): BrowserActionCard | undefined {
+function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], localAlwaysConfirm: boolean, externalCardPath: boolean): BrowserActionCard | undefined {
+    // POO-400: the external card path always presents the new 'external'
+    // variant; a business action with COMPLETE facts keeps its business card.
+    if (externalCardPath)
+        return externalCard(facts, parts);
     // ordinary/unknown kinds never reach a confirmation card.
     if (kind !== 'local' && kind !== 'pay' && kind !== 'send' && kind !== 'delete' && kind !== 'save')
         return undefined;
@@ -359,7 +451,7 @@ function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], 
         scope: kind === 'local' ? localAlwaysConfirm ? 'alwaysAsk' : 'turnAndSession' : 'once',
     };
 }
-function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[], localAlwaysConfirm = false): BrowserActionPresentation {
+function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[], localAlwaysConfirm = false, externalCardPath = false): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
     const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
     // The card anchors on the browser-side top-level origin (the trust anchor,
@@ -373,24 +465,33 @@ function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, par
     ]> = [['网站', origin], ['操作', operations[kind]]];
     if (frameOrigin !== undefined && frameOrigin !== origin)
         fields.push([i18n.t('browserAuthorization.field.frame'), frameOrigin]);
-    for (const k of (kind === 'ordinary' || kind === 'unknown' || kind === 'local' ? [] : REQUIRED_FIELDS[kind]))
-        if (facts.fields[k])
-            fields.push([labels[k]!, facts.fields[k]!]);
-    fields.push(['目标', facts.name || facts.role || facts.tag]);
-    // presentation() only runs on the confirmation path, i.e. when the session
-    // has no turn grant for this origin yet.
-    if (kind === 'local') {
-        // Review P2-2: approving covers every subsequent local operation for
-        // this turn, so the card must show WHAT is about to run — the full
-        // command (script, typed text, key combination), truncated.
-        const command = parts.join(' ');
-        fields.push([i18n.t('browserAuthorization.field.command'), command.length > 200 ? command.slice(0, 200) : command]);
-        // A configured-dangerous-word action re-confirms on EVERY occurrence, so
-        // its card must not promise the per-turn grant (review P2, copy must
-        // match behavior).
-        fields.push(['说明', i18n.t(localAlwaysConfirm ? 'browserAuthorization.localAlwaysConfirmNote' : 'browserAuthorization.localGrantNote')]);
+    if (externalCardPath) {
+        // POO-400 rule 9 (legacy fields for the external card): site,
+        // operation, [frame], target, full command. No business field rows, no
+        // grant note, and never the page body (externalElementText).
+        fields.push(['目标', externalElementText(parts, facts) || facts.role || facts.tag]);
+        fields.push([i18n.t('browserAuthorization.field.command'), parts.join(' ')]);
     }
-    const card = structuredCard(kind, facts, parts, localAlwaysConfirm);
+    else {
+        for (const k of (kind === 'ordinary' || kind === 'unknown' || kind === 'local' ? [] : REQUIRED_FIELDS[kind]))
+            if (facts.fields[k])
+                fields.push([labels[k]!, facts.fields[k]!]);
+        fields.push(['目标', facts.name || facts.role || facts.tag]);
+        // presentation() only runs on the confirmation path, i.e. when the session
+        // has no turn grant for this origin yet.
+        if (kind === 'local') {
+            // Review P2-2: approving covers every subsequent local operation for
+            // this turn, so the card must show WHAT is about to run — the full
+            // command (script, typed text, key combination), truncated.
+            const command = parts.join(' ');
+            fields.push([i18n.t('browserAuthorization.field.command'), command.length > 200 ? command.slice(0, 200) : command]);
+            // A configured-dangerous-word action re-confirms on EVERY occurrence, so
+            // its card must not promise the per-turn grant (review P2, copy must
+            // match behavior).
+            fields.push(['说明', i18n.t(localAlwaysConfirm ? 'browserAuthorization.localAlwaysConfirmNote' : 'browserAuthorization.localGrantNote')]);
+        }
+    }
+    const card = structuredCard(kind, facts, parts, localAlwaysConfirm, externalCardPath);
     return {
         phase: 'awaiting_authorization',
         fields,
@@ -450,6 +551,13 @@ export class BrowserActionAuthorization {
     // Per-origin approvals for 'local' (loopback page) probing. Valid only while
     // the scope and the original user message stay unchanged; cancel() clears.
     private localGrants = new Map<string, { scopeKey: string; userSource: string }>();
+    // POO-400 rule 7: digests of the actions the user explicitly DENIED this
+    // turn (review F3: keyed by verb + target text + arguments, so a re-render
+    // that changes the @eN ref cannot ride the agreement again). Actions on
+    // this list can never ride the two-model agreement again in the same
+    // turn; a direct dispatch still shows the card and the user decides
+    // again. cancel() and a scope switch clear the list.
+    private deniedCommands = new Set<string>();
     constructor(private readonly deps: {
         audit?: (event: BrowserActionAudit) => void | Promise<void>;
         scope: () => BrowserActionScope;
@@ -512,6 +620,7 @@ export class BrowserActionAuthorization {
     cancel(): void {
         this.cancellationGeneration++;
         this.localGrants.clear();
+        this.deniedCommands.clear();
         for (const controller of this.dispatches)
             controller.abort();
         for (const [id, p] of this.active) {
@@ -521,6 +630,13 @@ export class BrowserActionAuthorization {
     }
     async perform<T>(parts: string[], dispatch: (facts: BrowserActionFacts, lease: BrowserActionDispatchLease) => Promise<T>, options: {
         automatic?: boolean;
+        /** POO-400: set ONLY by the runtime's `act` branch — the model cannot
+         *  forge it because it can only send `act <sub-step>` or a direct
+         *  command. 'auto' requests two-model auto-execution (this method
+         *  re-derives the whole verdict); 'confirm' forces the confirmation
+         *  card for an agreed-but-dangerous or navigation command. Local
+         *  pages ignore it entirely (rule 1). */
+        agreement?: 'auto' | 'confirm';
     } = {}): Promise<T> {
         const scope = this.deps.scope();
         this.deps.assertCurrent(scope);
@@ -545,13 +661,24 @@ export class BrowserActionAuthorization {
             throw Error('Browser target invalidated before dispatch; nothing was executed');
         const userSource = browserActionDigest(this.deps.userMessages());
         const kind = kindOf(parts, facts, policy);
-        if (kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && REQUIRED_FIELDS[kind].some(key => !facts.fields[key])) {
-            await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'missing_business_facts' });
-            throw Error('Browser action consequence unclear: required business facts are missing. Re-observe and replan; nothing was executed.');
-        }
-        if (kind === 'unknown') {
-            await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'consequence_unclear' });
-            throw Error('Browser action consequence unclear: re-observe and replan; ask the user if still unclear. Nothing was executed.');
+        // POO-400 rule 1/2: EXTERNAL means the trusted TOP-LEVEL origin is not a
+        // loopback one — NOT !isLoopbackPage: a loopback top-level page with an
+        // external frame keeps today's conservative refusal (rule 1 keeps it a
+        // local page for every other rule).
+        const external = loopbackPageOrigin(facts.url) === null;
+        const missingFacts = kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && REQUIRED_FIELDS[kind].some(key => !facts.fields[key]);
+        // Rule 2: the two hard refusals below (missing business facts, opaque
+        // consequence) only remain for non-external pages. On an external page
+        // a blocked action falls through to the confirmation card instead.
+        if (!external) {
+            if (missingFacts) {
+                await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'missing_business_facts' });
+                throw Error('Browser action consequence unclear: required business facts are missing. Re-observe and replan; nothing was executed.');
+            }
+            if (kind === 'unknown') {
+                await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'consequence_unclear' });
+                throw Error('Browser action consequence unclear: re-observe and replan; ask the user if still unclear. Nothing was executed.');
+            }
         }
         // POO-378 rule 1: the session permission mode is read fresh on every
         // perform() entry. allow-all frees 'local' (loopback page) actions —
@@ -578,19 +705,77 @@ export class BrowserActionAuthorization {
         // never covered (rule 12).
         const sessionGranted = kind === 'local' && !localAlwaysConfirm && localOrigin !== null && (this.deps.sessionGrant?.has(localOrigin) ?? false);
         const covered = modeFree || turnGrant || sessionGranted;
+        // POO-400 rules 3/4/6: two-model agreement auto-execution, re-derived
+        // by THIS authorization core on external pages. Every condition must
+        // hold: external page, act asked 'auto' with the runtime's automatic
+        // flag, the managed switch is on, the kind is ordinary/unknown (a
+        // business kind never rides the agreement), the zero-dependency
+        // verdict is clean (never-automatic verbs, navigation, dangerous words
+        // from the default AND admin lists), and the user has not explicitly
+        // denied this command earlier in the turn.
+        const verb = parts[0]?.toLowerCase() ?? '';
+        const pageLevelTarget = verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html';
+        const agreementTargetText = pageLevelTarget ? '' : facts.display?.targetLabel || facts.name;
+        // Review P1-A parameter views: the same parsed values the dispatch
+        // handlers send (plan problem 5: fill value, select option, key name).
+        const agreementArgumentText = verb === 'fill' ? fillInputValue(parts)
+            : verb === 'select' ? selectInputValue(parts)
+                : verb === 'key' ? keyStroke(parts).key
+                    : '';
+        const agreementVerdict = agreementBlock(verb, agreementTargetText, agreementArgumentText, policy.policy.dangerousWords);
+        // Review F1: an incomplete probe (an oversized field was truncated)
+        // makes kindOf answer 'unknown' BEFORE any dangerous-word check — the
+        // agreement must never fire on a half-read page; the forced card
+        // decides instead (宁多弹卡).
+        // Review F3: the turn denial list is keyed by verb + target text +
+        // arguments — the SAME views as the agreement match. A re-render that
+        // moves the same button to a new @eN ref must not ride the agreement
+        // again; page-level targets and argument-less verbs fall back to the
+        // raw command digest. One expression serves both the write (denial)
+        // and this read.
+        const denialKey = agreementTargetText || agreementArgumentText
+            ? browserActionDigest({ verb, targetText: agreementTargetText, argumentText: agreementArgumentText })
+            : auditBase.commandDigest;
+        // Review F5: for kind 'unknown' the classifier's OWN text view
+        // (actionText — label + href + form text + arguments) must also be
+        // checked against the admin word list, or a direct dispatch (card)
+        // would be STRICTER than the agreed act path (auto-execute).
+        const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
+            && policy.policy.autoAcceptEnabled
+            && !facts.incomplete
+            && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
+            && agreementVerdict === null
+            && !this.deniedCommands.has(denialKey);
+        // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
+        // or it asked 'auto' but this second check refused (rule 5: no
+        // execution without agreement; the user decides instead). Local pages
+        // ignore `agreement` entirely (rule 1): both flags stay false there.
+        const agreementForcedCard = external && !agreementAuto && (options.agreement === 'confirm' || options.agreement === 'auto');
+        // POO-400: the new external presentation serves the blocked-action
+        // card paths (opaque consequence, missing business facts, agreement
+        // -forced). A business action with COMPLETE facts keeps its existing
+        // business card and legacy fields untouched.
+        const businessComplete = kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && !missingFacts;
+        const externalCardPath = external && !businessComplete;
         // Rule 13: the audit records the authorization source. Precedence:
-        // the most immediate source wins; 'confirmed' means the user clicked
-        // a card for THIS action (requestId exists).
-        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | undefined = modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : undefined;
+        // the most immediate source wins; a two-model agreement outranks the
+        // passive grants; 'confirmed' means the user clicked a card for THIS
+        // action (requestId exists).
+        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : undefined;
         const digest = browserActionDigest({ scope, parts, facts: digestFacts(facts), userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
         // A dangerous 'local' action never dedupes across occurrences — each click
         // is its own confirmation. Covered local actions use a random key like
         // turn-granted ones (they are not bound to the shown facts digest).
+        // POO-400: every EXTERNAL non-business card path (unknown, missing
+        // facts, agreement-forced) and every agreement auto-execution uses a
+        // random key — the old facts-only digest would collide two DIFFERENT
+        // external blocked actions in one turn onto one shared promise.
         const operationKey = kind === 'ordinary' ? randomUUID()
             : kind === 'local' && (localAlwaysConfirm || covered) ? randomUUID()
                 : kind === 'local' ? browserActionDigest({ scope, kind: 'local', parts, facts: { name: facts.name, tag: facts.tag, href: facts.href, frameUrl: facts.frameUrl, fields: facts.fields }, userSource })
-                    : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
+                    : external && !businessComplete ? randomUUID()
+                        : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
         const prior = this.operations.get(operationKey);
         if (prior)
             return prior as Promise<T>;
@@ -599,7 +784,10 @@ export class BrowserActionAuthorization {
         let requestId: string | undefined;
         const audit = (result: string, reason?: string) => this.deps.audit?.({ ...auditBase, kind, policyVersion: policy.configVersion, actionDigest: digest, confirmationRequestId: requestId, result, reason });
         const run = async () => {
-            if (kind !== 'ordinary' && !turnGrant && !modeFree && !sessionGranted && !originalAuthority(kind, facts, this.deps.userMessages())) {
+            // POO-400: an agreement auto-execution skips the card entirely;
+            // the forced card and every non-ordinary kind still ask. Local
+            // grants/modes/freedoms behave exactly as before (rule 1).
+            if (!agreementAuto && (agreementForcedCard || kind !== 'ordinary') && !turnGrant && !modeFree && !sessionGranted && !originalAuthority(kind, facts, this.deps.userMessages())) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();
@@ -615,7 +803,7 @@ export class BrowserActionAuthorization {
                     signal?.addEventListener('abort', abort, { once: true });
                     this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); }, offersSessionGrant: kind === 'local' && !localAlwaysConfirm });
                     try {
-                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm) });
+                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm, externalCardPath) });
                     }
                     catch (e) {
                         abort();
@@ -623,6 +811,13 @@ export class BrowserActionAuthorization {
                     }
                 });
                 if (!decision.allowed) {
+                    // POO-400 rule 7: an explicit user denial bars this command
+                    // from agreement auto-execution for the rest of the turn
+                    // ("本轮不自动重试"); timeout, abort and broker cancel stay
+                    // neutral. A direct dispatch of the same command still
+                    // shows the card and the user decides again.
+                    if (decision.reason === 'user')
+                        this.deniedCommands.add(denialKey);
                     // A timeout or a broker abort leaves the renderer card stuck in
                     // 'awaiting_authorization' with a live Allow button — nothing
                     // user-driven collapses it. Mark the request invalidated so the

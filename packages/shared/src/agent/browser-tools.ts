@@ -149,7 +149,7 @@ export type AgentBrowserControlCommand = Exclude<AgentBrowserControlMode, 'none'
 export type AgentBrowserControlErrorCode = 'BROWSER_AGENT_TAKEN_OVER' | 'BROWSER_AGENT_STOPPED'
 
 export interface BrowserPaneFns {
-  authorizeCommand?: <T>(parts: string[], dispatch: (facts: import('./browser-action-authorization').BrowserActionFacts, lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<T>, context?: {automatic?: boolean}) => Promise<T>;
+  authorizeCommand?: <T>(parts: string[], dispatch: (facts: import('./browser-action-authorization').BrowserActionFacts, lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<T>, context?: {automatic?: boolean; agreement?: 'auto' | 'confirm'}) => Promise<T>;
   executeAuthorizedAction?: (parts: string[], facts: import('./browser-action-authorization').BrowserActionFacts, method: string, args: unknown[], lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<unknown>;
   readBrowserPolicy?: () => Promise<import('../admin/browser-policy-contract').BrowserPolicyResponse>;
 
@@ -219,14 +219,14 @@ export interface BrowserToolsOptions {
 // Tool Descriptions
 // ============================================================================
 
-const BROWSER_TOOL_DESCRIPTION = `Run browser actions using a CLI-like command (string or array input).
+export const BROWSER_TOOL_DESCRIPTION = `Run browser actions using a CLI-like command (string or array input).
 
 All browser interactions use this single tool with strict validation and actionable feedback.
 String mode supports batching with semicolons: \`fill @e1 value; fill @e2 value; click @e3\`
 Batch stops after navigation commands (click, navigate, back, forward) since page state may change.
 
 String-mode evaluate passes the remainder verbatim to the page as the script (no quote parsing):
-- \`evaluate document.title + ";" + location.href\` — semicolons and quotes stay intact.
+- \`evaluate location.href + ";" + document.title\` — semicolons and quotes stay intact.
 Scripts containing quotes are easier to write in array mode.
 
 Array mode bypasses string parsing and preserves raw arguments exactly (recommended for semicolons, tabs, and newlines):
@@ -239,7 +239,7 @@ Examples:
 - \`navigate https://example.com\`
 - \`snapshot\`
 - \`find login button\` — search elements by keyword
-- \`act 打开项目详情\` — execute one planned sub-step only when both fast models agree and Host authorization succeeds (managed policy must enable it)
+- \`act 打开项目详情\` — run one planned sub-step; auto-executes only when both fast models agree, the target has no dangerous word and Admin enabled it; otherwise it asks the user with a confirmation card or returns guidance
 - \`suggest 点击「登录」\` — ask the fast decider to locate a planned sub-step (read-only suggestion; verify then run the command yourself)
 - \`click @e12\`
 - \`click-at 350 200\` — click at pixel coordinates (for canvas elements)
@@ -253,7 +253,7 @@ Examples:
 - \`paste Name\\tAge\\nAlice\\t30\` — set clipboard and trigger Ctrl/Cmd+V
 - \`upload @e3 /path/to/file.pdf\` — attach local file(s) to a file input
 - \`scroll down 800\`
-- \`evaluate document.title\`
+- \`evaluate location.href\`
 - \`console 50 error\`
 - \`screenshot\` — raw screenshot
 - \`screenshot --annotated\` — screenshot with @eN labels overlaid on interactive elements

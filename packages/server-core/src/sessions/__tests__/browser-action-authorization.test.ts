@@ -36,7 +36,7 @@ test('a loopback confirmation card answered through the exact RPC plumbing reach
 // SessionManager browser block — confirm records the unattended guard and
 // whether the card OFFERED the session grant (scope 'turnAndSession'), the
 // grant store is the SessionManager member, and respondToPermission forwards.
-function wiredFixture(targetName: string, turnSource: string | undefined = 'desktop', hidden = false) {
+function wiredFixture(targetName: string, turnSource: string | undefined = 'desktop', hidden = false, url = 'http://127.0.0.1:5173/') {
 	const manager = new SessionManager() as any
 	const localScope: BrowserActionScope = { accountId: 'a', productSpaceId: '11111111-1111-4111-8111-111111111111', sessionId: 's', generation: 1 }
 	const policy = { productSpaceId: localScope.productSpaceId, configVersion: '1', policy: defaultBrowserPolicy(), policyDigest: '' }; policy.policyDigest = browserActionDigest(policy.policy)
@@ -44,7 +44,7 @@ function wiredFixture(targetName: string, turnSource: string | undefined = 'desk
 	const auth = new BrowserActionAuthorization({
 		scope: () => ({ ...localScope }),
 		assertCurrent: () => {},
-		facts: async () => ({ browserId: 'b', documentId: 'd', url: 'http://127.0.0.1:5173/', frameUrl: 'http://127.0.0.1:5173/', connected: true, tag: 'button', role: 'button', name: targetName, href: '', inputType: '', formText: '', fields: {}, hasInlineMutation: false }),
+		facts: async () => ({ browserId: 'b', documentId: 'd', url, frameUrl: url, connected: true, tag: 'button', role: 'button', name: targetName, href: '', inputType: '', formText: '', fields: {}, hasInlineMutation: false }),
 		policy: async () => structuredClone(policy),
 		userMessages: () => [{ id: 'user', text: '点测一下本机页面' }],
 		confirm: r => {
@@ -105,4 +105,36 @@ test('an unattended session is refused without a pending card', async () => {
 	// The refusal happened BEFORE anything was enqueued or granted.
 	expect(f.manager.pendingPermissionRequests.size).toBe(0)
 	expect(f.manager.browserLocalSessionGrants.has('s', 'http://127.0.0.1:5173')).toBe(false)
+})
+// POO-400 rules 7/8 (EXT-08/EXT-12 server half): an EXTERNAL page card —
+// scope 'once', it never offers (and never earns) any session grant; the
+// production respondToPermission wiring must refuse alwaysAllow without
+// consuming it, dispatch on a plain allow, and an unattended session must be
+// refused without any pending card.
+const EXTERNAL_ORIGIN = 'https://bailian.example.com'
+function externalFixture(targetName = '收起产品面板', turnSource: string | undefined = 'desktop') {
+	return wiredFixture(targetName, turnSource, false, EXTERNAL_ORIGIN + '/')
+}
+test('an external card refuses alwaysAllow and dispatches on a plain allow', async () => {
+	const f = externalFixture()
+	const run = f.auth.perform(['click', '@e1'], async () => 1)
+	const card = await waitForCard(f)
+	// The external presentation: variant 'external', once-only scope.
+	expect(card.browserAction.card?.variant).toBe('external')
+	expect(card.browserAction.card?.scope).toBe('once')
+	// alwaysAllow is refused WITHOUT consuming the card and without a grant.
+	expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest })).toBe(false)
+	expect(f.manager.pendingPermissionRequests.has(card.requestId)).toBe(true)
+	expect(f.manager.browserLocalSessionGrants.has('s', EXTERNAL_ORIGIN)).toBe(false)
+	// The plain allow consumes it and dispatches.
+	expect(f.manager.respondToPermission('s', card.requestId, true, false, { browserActionDigest: card.actionDigest })).toBe(true)
+	expect(await run).toBe(1)
+	expect(f.manager.browserLocalSessionGrants.has('s', EXTERNAL_ORIGIN)).toBe(false)
+})
+test('an unattended session refuses an external blocked action without a pending card', async () => {
+	const f = externalFixture('收起产品面板', 'messaging')
+	const run = f.auth.perform(['click', '@e1'], async () => 1)
+	await expect(run).rejects.toThrow('Browser action denied or cancelled before dispatch')
+	expect(f.manager.pendingPermissionRequests.size).toBe(0)
+	expect(f.manager.browserLocalSessionGrants.has('s', EXTERNAL_ORIGIN)).toBe(false)
 })
