@@ -343,13 +343,14 @@ async function buildDocumentTextWorker(): Promise<void> {
   console.log("📄 Building document-text worker...");
 
   // markitdown-js is bundled IN (it is the only dependency of the worker
-  // entry). The worker chunk is built separately to isolate the conversion
-  // THREAD from the main process, NOT to keep markitdown-js off the main
-  // bundle: the module is still imported by value in the main process
-  // (packages/server-core/src/handlers/rpc/files.ts:33, used by the
-  // STORE_ATTACHMENT legacy office-convert path), so the packaged app
-  // intentionally carries TWO copies. No electron/koffi externals needed —
-  // the worker touches neither.
+  // entry), and the worker chunk is the ONLY place it lives: since POO-413
+  // the STORE_ATTACHMENT office conversion runs through this worker too, and
+  // the main bundle deliberately carries none of the ~17 MB library chain
+  // (the in-thread fallback in files.ts requires the module through a
+  // runtime VARIABLE, so esbuild cannot resolve it back into main.cjs; the
+  // production gates in scripts/assert-production-electron-output.ts pin
+  // both directions). No electron/koffi externals needed — the worker
+  // touches neither.
   const proc = spawn({
     cmd: [
       "bun", "run", "esbuild",

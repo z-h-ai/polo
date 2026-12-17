@@ -129,6 +129,22 @@ function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknow
 }
 
 /**
+ * POO-413 (PERF-M2): the in-thread fallback's markitdown-js loader. The module
+ * name is held in a VARIABLE on purpose: a literal would let esbuild resolve
+ * (and bundle) markitdown-js back INTO the electron main bundle — the ~17 MB
+ * this card removes. A mutable bundle property like the runner's
+ * documentTextWorkerFactory: unit tests substitute the loader, production
+ * always requires the real module (only hosts WITHOUT the worker chunk reach
+ * this — standalone server / source runs; the packaged app is gated).
+ */
+export const officeConversionFallback = {
+  loadMarkItDown: (): typeof import('markitdown-js') => {
+    const moduleName = ['markitdown', '-js'].join('')
+    return require(moduleName) as typeof import('markitdown-js')
+  },
+}
+
+/**
  * POO-413 (PERF-M2): the ONE Office→markdown conversion BOTH attachment store
  * handlers run, through the POO-318 worker pipeline — the conversion now
  * happens on a `worker_threads` worker (the same chunk, runner and
@@ -159,22 +175,6 @@ function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknow
  * images alone), so a legal > 100 MB office attachment keeps working — it
  * just gets the executor's budget and truncation.
  */
-/**
- * POO-413 (PERF-M2): the in-thread fallback's markitdown-js loader. The module
- * name is held in a VARIABLE on purpose: a literal would let esbuild resolve
- * (and bundle) markitdown-js back INTO the electron main bundle — the ~17 MB
- * this card removes. A mutable bundle property like the runner's
- * documentTextWorkerFactory: unit tests substitute the loader, production
- * always requires the real module (only hosts WITHOUT the worker chunk reach
- * this — standalone server / source runs; the packaged app is gated).
- */
-export const officeConversionFallback = {
-  loadMarkItDown: (): typeof import('markitdown-js') => {
-    const moduleName = ['markitdown', '-js'].join('')
-    return require(moduleName) as typeof import('markitdown-js')
-  },
-}
-
 async function convertOfficeAttachmentText(
   safePath: string,
   logger: HandlerDeps['platform']['logger'],
