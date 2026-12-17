@@ -283,3 +283,31 @@ test('act prefilters a cyrillic sub-step by whole words',async()=>{
   expect(f.lastInput!.snapshotText).not.toContain('тест ')
   expect(f.effects).toBe(1)
 })
+// ---------- POO-400 review G9: post-dispatch reads decide the navigate verdict ----------
+function navigateFixture(audits:Array<{result:string,reason?:string}>):BrowserPaneFns{
+  const policy={productSpaceId:'11111111-1111-4111-8111-111111111111',configVersion:'1',policy:{...defaultBrowserPolicy(),autoAcceptEnabled:true},policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
+  const authorization=new BrowserActionAuthorization({scope:()=>({accountId:'a',productSpaceId:'11111111-1111-4111-8111-111111111111',sessionId:'s',generation:1}),assertCurrent:()=>{},audit:async(event)=>{audits.push({result:event.result,reason:event.reason})},policy:async()=>policy,facts:async()=>({browserId:'b',documentId:'d',url:'https://shop.example/',frameUrl:'https://shop.example/',connected:true,tag:'body',role:'',name:'',href:'',inputType:'',formText:'',fields:{},hasInlineMutation:false}),userMessages:()=>[{id:'user',text:'打开订单页'}],confirm:()=>{throw Error('unexpected confirmation card for a plain navigate')},permissionMode:()=>'allow-all',retryDelay:async()=>{}})
+  return {authorizeCommand:(parts:string[],dispatch:()=>Promise<unknown>,context?:{automatic?:boolean})=>authorization.perform(parts,dispatch,context),navigate:async()=>({url:'https://shop.example/case/9',title:'Orders'}),evaluate:async()=>({url:'https://shop.example/case/9',title:'Orders',scrollX:0,scrollY:0,width:800,height:600}),detectChallenge:async()=>({detected:false,provider:'',signals:[]})} as unknown as BrowserPaneFns
+}
+test('a dispatched navigate audits outcome_unverified when the runtime lacks getNetworkLogs',async()=>{
+  // G9 root cause (u6b evidence, trajectory 26 step 6, generation 32): the
+  // navigate command branch calls fns.getNetworkLogs AFTER the page input was
+  // sent. Production SessionManager wiring provides it; a fixture without it
+  // throws a TypeError there, which perform's external fence reports as
+  // "dispatched; outcome is unverified" even though the navigation happened
+  // (audit outcome_unverified / dispatch_result_unknown). A DIRECT dispatch
+  // without any confirmation card is affected identically — this test drives
+  // a plain navigate command, proving the verdict is card-independent.
+  const audits:Array<{result:string,reason?:string}>=[]
+  await expect(executeBrowserToolCommand({command:'navigate https://shop.example/case/9',sessionId:'s',fns:navigateFixture(audits)})).rejects.toThrow('Browser action dispatched; outcome is unverified')
+  expect(audits.at(-1)).toMatchObject({result:'outcome_unverified',reason:'dispatch_result_unknown'})
+})
+test('a dispatched navigate verifies once the runtime provides getNetworkLogs',async()=>{
+  const audits:Array<{result:string,reason?:string}>=[]
+  const fns=navigateFixture(audits)
+  ;(fns as unknown as Record<string,unknown>).getNetworkLogs=async()=>[]
+  const r=await executeBrowserToolCommand({command:'navigate https://shop.example/case/9',sessionId:'s',fns})
+  expect(r.output).toContain('Navigated to: https://shop.example/case/9')
+  expect(r.isError).toBeFalsy()
+  expect(audits.at(-1)?.result).toBe('dispatched')
+})
