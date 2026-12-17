@@ -260,6 +260,169 @@ export const DOCUMENT_TEXT_WORKER_ENTRY_MARKER =
 /** The main-process bundle sits in the same output directory as the chunk. */
 const MAIN_BUNDLE_FILE = 'main.cjs'
 
+/**
+ * POO-413 (PERF-M4) — the MAIN bundle budget. The pre-POO-413 bundle was
+ * 51,479,698 bytes ("51.5 MB", decimal — the wording the card measures in);
+ * the office-conversion libraries now live in the worker chunk, and the budget
+ * pins the result so the weight cannot creep back. Decimal MB (36,000,000
+ * bytes): a 40 MB fake file fails with room to spare (PERFM-07).
+ */
+export const MAIN_BUNDLE_MAX_BYTES = 36_000_000
+
+/**
+ * POO-413 (PERF-M4) — the PDF parsing library's package-name literal. The
+ * office conversion path must keep markitdown-js (and its pdf-parse chain,
+ * ~17 MB) OUT of the main bundle: the literal appears 20× in a bundle of the
+ * library chain and 0× in the real POO-413 main.cjs (verified against the
+ * electron:build:main output). It survives bundling untouched (a string
+ * literal no minifier drops), and the WORKER chunk legitimately carries it —
+ * this assertion reads main.cjs ONLY.
+ */
+export const PDF_LIBRARY_MARKER = 'pdf-parse-tt-message-gone'
+
+/**
+ * POO-413 (PERF-M4) — the bootstrap entry (the Electron `main` module) and
+ * its budget: the entry enables the V8 compile cache and requires main.cjs
+ * from its own directory, so it must bundle NONE of the main bundle — 8 KB
+ * catches an accidental inlining long before it becomes a regression.
+ */
+export const BOOTSTRAP_ENTRY_FILE = 'entry.cjs'
+export const BOOTSTRAP_ENTRY_MAX_BYTES = 8 * 1024
+
+/** The two entry points that must name the bootstrap entry (PERFM-12). */
+export const ELECTRON_PACKAGE_JSON = 'apps/electron/package.json'
+export const ELECTRON_BUILDER_YML = 'apps/electron/electron-builder.yml'
+export const BOOTSTRAP_ENTRY_POINT = 'dist/entry.cjs'
+
+/**
+ * POO-413 (PERF-M4) ① + ② — the main bundle fits its size budget and carries
+ * NO PDF-library marker. Fail closed on a missing/empty main.cjs (an
+ * unreadable bundle cannot prove the negative), on any byte over budget, and
+ * on any marker occurrence.
+ */
+export function assertMainBundleBudgetAndMarkers(
+  mainDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { bytes: number } {
+  const mainBundlePath = join(mainDistDir, MAIN_BUNDLE_FILE)
+  let content: string
+  try {
+    content = readFile(mainBundlePath)
+  } catch {
+    throw new Error(
+      `Main bundle MISSING from the main output: ${mainBundlePath} — the size-budget and PDF-marker assertions cannot run, so the output cannot be accepted; build the electron main bundle first (POO-413).`,
+    )
+  }
+  const bytes = statSync(mainBundlePath).size
+  if (bytes === 0) {
+    throw new Error(`Main bundle is EMPTY: ${mainBundlePath} — rebuild the electron main bundle (POO-413).`)
+  }
+  if (bytes > MAIN_BUNDLE_MAX_BYTES) {
+    throw new Error(
+      `Main bundle is over the size budget: ${mainBundlePath} is ${bytes} bytes, budget ${MAIN_BUNDLE_MAX_BYTES} (${Math.round(bytes / 1_000_000)} MB > 36 MB). The office-conversion libraries belong in the worker chunk — check for a reintroduced markitdown-js import and rebuild (POO-413).`,
+    )
+  }
+  if (content.includes(PDF_LIBRARY_MARKER)) {
+    throw new Error(
+      `Main bundle carries the PDF parsing library (marker "${PDF_LIBRARY_MARKER}" found in ${mainBundlePath}) — markitdown-js and its pdf-parse chain belong ONLY in the document-text worker chunk; remove the static import and rebuild (POO-413).`,
+    )
+  }
+  return { bytes }
+}
+
+/**
+ * POO-413 (PERF-M4) ③ — the bootstrap entry exists in the main output and
+ * stays within its 8 KB budget (it must never inline the main bundle).
+ */
+export function assertBootstrapEntryArtifact(
+  mainDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { path: string; bytes: number } {
+  const entryPath = join(mainDistDir, BOOTSTRAP_ENTRY_FILE)
+  let content: string
+  try {
+    content = readFile(entryPath)
+  } catch {
+    throw new Error(
+      `Bootstrap entry MISSING from the main output: ${entryPath} — Electron's main module IS this entry (both package.json and electron-builder.yml point at it), so a packaged app without it cannot start; build the electron main bundle first (POO-413).`,
+    )
+  }
+  const bytes = statSync(entryPath).size
+  if (bytes === 0) {
+    throw new Error(`Bootstrap entry is EMPTY: ${entryPath} — rebuild the electron main bundle (POO-413).`)
+  }
+  if (bytes > BOOTSTRAP_ENTRY_MAX_BYTES) {
+    throw new Error(
+      `Bootstrap entry is over its budget: ${entryPath} is ${bytes} bytes, budget ${BOOTSTRAP_ENTRY_MAX_BYTES} (8 KB) — the entry bundles part of the main bundle, which defeats the compile-cache bootstrap; fix the entry's imports and rebuild (POO-413).`,
+    )
+  }
+  if (!content.includes('main.cjs')) {
+    throw new Error(
+      `Bootstrap entry does not reference the main bundle: ${entryPath} carries no "main.cjs" — the entry's whole job is requiring the main bundle beside it; the chunk is stale or wrong (POO-413).`,
+    )
+  }
+  return { path: entryPath, bytes }
+}
+
+/**
+ * The `main:` value inside the electron-builder.yml `extraMetadata:` block
+ * (the packaged app's entry point — electron-builder overlays it onto the
+ * packaged package.json). Comment lines and blank lines inside the block are
+ * skipped; the block ends at the first non-indented line. `null` when the
+ * block or the key is absent.
+ */
+export function extraMetadataMainOf(builderYml: string): string | null {
+  const lines = builderYml.split('\n')
+  const start = lines.findIndex(line => line.trim() === 'extraMetadata:')
+  if (start < 0) return null
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index]!
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (!/^\s/.test(line)) break
+    const match = line.match(/^\s+main:\s*(\S+)\s*$/)
+    if (match) return match[1]!
+  }
+  return null
+}
+
+/**
+ * POO-413 (PERF-M4) ③ — BOTH entry points name the bootstrap entry:
+ * `apps/electron/package.json` `main` (dev + `electron .`) and
+ * `electron-builder.yml` `extraMetadata.main` (the packaged app — the second
+ * one is what an installed copy actually runs, PERFM-12).
+ */
+export function assertBootstrapEntryPoints(
+  repoRoot: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): void {
+  const packageJsonPath = join(repoRoot, ELECTRON_PACKAGE_JSON)
+  let packageMain: string | undefined
+  try {
+    packageMain = (JSON.parse(readFile(packageJsonPath)) as { main?: string }).main
+  } catch {
+    throw new Error(`Electron package.json is MISSING or unreadable: ${packageJsonPath} — the entry-point assertion cannot run (POO-413).`)
+  }
+  if (packageMain !== BOOTSTRAP_ENTRY_POINT) {
+    throw new Error(
+      `Electron package.json main is "${String(packageMain)}", expected "${BOOTSTRAP_ENTRY_POINT}" (${packageJsonPath}) — the dev/runtime entry must be the bootstrap, not the 51 MB main bundle (POO-413).`,
+    )
+  }
+
+  const builderYmlPath = join(repoRoot, ELECTRON_BUILDER_YML)
+  let ymlMain: string | null
+  try {
+    ymlMain = extraMetadataMainOf(readFile(builderYmlPath))
+  } catch {
+    throw new Error(`electron-builder.yml is MISSING or unreadable: ${builderYmlPath} — the entry-point assertion cannot run (POO-413).`)
+  }
+  if (ymlMain !== BOOTSTRAP_ENTRY_POINT) {
+    throw new Error(
+      `electron-builder.yml extraMetadata.main is ${ymlMain === null ? 'ABSENT' : `"${ymlMain}"`}, expected "${BOOTSTRAP_ENTRY_POINT}" (${builderYmlPath}) — the PACKAGED entry must be the bootstrap: electron-builder overlays it onto the packaged package.json (POO-413, PERFM-12).`,
+    )
+  }
+}
+
 export function assertDocumentTextWorkerChunkInMainOutput(
   mainDistDir: string,
   readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
@@ -430,6 +593,20 @@ function main(): number {
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
   console.log(
     `[assert-production-electron-output] Document-text worker chunk present: ${workerChunk.path} (${workerChunk.bytes} bytes).`,
+  )
+  // POO-413 (PERF-M4): the main bundle budget + PDF-marker absence, the
+  // bootstrap entry artifact, and both entry points.
+  const mainBundle = assertMainBundleBudgetAndMarkers(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Main bundle ${mainBundle.bytes} bytes (budget ${MAIN_BUNDLE_MAX_BYTES}); PDF-library markers absent.`,
+  )
+  const bootstrapEntry = assertBootstrapEntryArtifact(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Bootstrap entry ${bootstrapEntry.path} ${bootstrapEntry.bytes} bytes (budget ${BOOTSTRAP_ENTRY_MAX_BYTES}).`,
+  )
+  assertBootstrapEntryPoints(join(import.meta.dir, '..'))
+  console.log(
+    `[assert-production-electron-output] Bootstrap entry points (package.json main + electron-builder.yml extraMetadata.main) → ${BOOTSTRAP_ENTRY_POINT}.`,
   )
   const imageRuntime = assertPiAgentImageRuntimeInStagedOutput(
     join(import.meta.dir, '..', PI_AGENT_STAGED_RESOURCE_DIR),
