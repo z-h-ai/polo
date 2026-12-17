@@ -10,7 +10,9 @@
  * focus, whenever the project-skills view reports a save, and when one of
  * the composer's pickers opens (复查 P2 — the overlay skills view keeps the
  * conversation mounted, so its 导入/启停/编辑/删除 changes ride the next
- * picker open; see refreshProjectCallableSkills).
+ * picker open; see refreshProjectCallableSkills). M3: picker-open/focus
+ * refetches throttle behind a 30s success window (failures and the save
+ * event always fetch).
  */
 
 import { atom, useAtomValue, useStore } from 'jotai'
@@ -63,11 +65,25 @@ const neverWrittenAtom = atom<ProjectCallableSkillsState>(IDLE_STATE)
  * deduped inside the hook (复查 P3, keyed per scope — 修正单 2 N1), so
  * stacked opens cost nothing extra.
  *
+ * M3 (POO-402 R5): picker-open refreshes are additionally THROTTLED — a
+ * success within the last 30s (and no error since) skips the refetch, since
+ * every `/` slash command opens the panel and each fetch costs 1 list call
+ * plus 3 grant requests per space skill. A FAILED load never throttles
+ * (`loadFailed` gates the skip), so the retry row and window focus refetch
+ * immediately. Paths that know the directory CHANGED (the skills view's
+ * save event) pass `{ force: true }` and bypass the throttle.
+ *
  * 修正单 2 N7: the registry holds a SET of reloaders per scope — two hook
  * instances can hold the same scope at once (ChatDisplay's conversation and
  * ProjectConversationEmptyState both mount for a project session), and the
  * previous single-slot map dropped all but the last registrant's reload.
  */
+
+/** M3: picker-open refresh throttle — a success younger than this (with no
+ * error since) skips the refetch. 30s ≈ one composer interaction burst; the
+ * skills view's save event still forces through. */
+const REFRESH_THROTTLE_MS = 30_000
+
 const activeReloaders = new Map<string, Set<() => void>>()
 
 export function refreshProjectCallableSkills(): void {
@@ -104,11 +120,18 @@ export function useProjectCallableSkills(
   // NEW project's first load behind the OLD project's still-pending request.
   const inFlightRef = React.useRef<{ key: string; promise: Promise<void> } | null>(null)
 
-  const load = React.useCallback(() => {
+  const load = React.useCallback((options?: { force?: boolean }) => {
     const current = scopeRef.current
     if (!current || !key) return
     if (!window.electronAPI?.pskillListCallable) return
     if (inFlightRef.current?.key === key) return
+    // M3: 上次成功加载 30s 内且无错误 → 跳过（picker-open 的每次刷新成本
+    // 是 1 次 list RPC + 每空间技能 3 次 grant 请求，而空「/」必然开门）。
+    // 失败后（loadFailed）与 force 路径（技能保存事件）不受限。
+    if (!options?.force) {
+      const prev = store.get(projectCallableSkillsAtomFamily(key))
+      if (!prev.loadFailed && Date.now() - prev.loadedAt < REFRESH_THROTTLE_MS) return
+    }
     const request: Promise<void> = window.electronAPI.pskillListCallable({
       workspaceId: current.workspaceId,
       productSpaceId: current.productSpaceId,
@@ -152,13 +175,14 @@ export function useProjectCallableSkills(
     return () => window.removeEventListener('focus', handleFocus)
   }, [key, load])
 
-  // Refetch when the project-skills view saved/changed a skill.
+  // Refetch when the project-skills view saved/changed a skill. The save is
+  // a KNOWN directory change — it bypasses the M3 throttle ({ force: true }).
   React.useEffect(() => {
     if (!key || !scope) return
     const projectId = scope.projectId
     return subscribeProjectSkillSaved((event) => {
       if (event.projectId !== projectId) return
-      load()
+      load({ force: true })
     })
   }, [key, scope, load])
 

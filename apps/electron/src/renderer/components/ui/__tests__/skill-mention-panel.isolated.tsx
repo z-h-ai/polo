@@ -1,10 +1,10 @@
-/** POO-397 U4 — the `$` panel as the tabbed big panel (InlineSkillMention
- * rendered directly): the tab header rides on a live prompts directory, the
- * `$filter` line is a READONLY display (no input inside the panel), ⌘1/⌘2
- * switch tabs, ↑↓/Enter walk the CURRENT tab's filtered list, a prompt
- * Enter goes through `onPickPromptName`, and the 规则 01 width clamp holds
- * (safe default 480 when composerWidth is unknown). No directory → no tabs
- * (规则 06 fallback). Real i18n (zh-Hans), real matcher. */
+/** POO-402 U3 — the `$` panel as the shared flat panel (InlineSkillMention
+ * rendered directly): ONE skills group (single section → no header), skill
+ * rows + the 「添加技能到项目…」 tail row and the footer hint line ONLY while
+ * there is no filter word, no tabs / search box / readonly `$filter` line
+ * (the tabbed panel is gone), the 规则 12 composer-card geometry with the
+ * caret anchor as fallback, and the flat ↑↓/Enter/Esc keyboard. Real i18n
+ * (zh-Hans), real matcher. Behavior only — no class-string assertions. */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
@@ -43,19 +43,15 @@ const SKILLS: ProjectCallableSkill[] = [
   { slug: 'weekly-report', name: '整理本周周报', description: '把本周会话整理成周报', icon: null, source: 'project', skillId: 'id-2', spaceName: null },
 ]
 
-const PROMPTS = [
-  { name: '整理本周周报', description: '把本周会话与文件整理成周报' },
-  { name: '发布检查清单', description: '上线前的检查项核对' },
-]
-
 interface PanelHandlers {
   pickedSkills: string[]
-  pickedPromptNames: string[]
   openChanges: boolean[]
 }
 
 function renderPanel(overrides: Record<string, unknown> = {}): PanelHandlers {
-  const handlers: PanelHandlers = { pickedSkills: [], pickedPromptNames: [], openChanges: [] }
+  const handlers: PanelHandlers = { pickedSkills: [], openChanges: [] }
+  const composer = document.createElement('div')
+  document.body.appendChild(composer)
   const props = {
     open: true,
     onOpenChange: (open: boolean) => { handlers.openChanges.push(open) },
@@ -64,8 +60,8 @@ function renderPanel(overrides: Record<string, unknown> = {}): PanelHandlers {
     position: { x: 40, y: 620 },
     onSelect: (skill: ProjectCallableSkill) => { handlers.pickedSkills.push(skill.slug) },
     onOpenProjectSkills: () => {},
-    promptTemplates: PROMPTS,
-    onPickPromptName: (name: string) => { handlers.pickedPromptNames.push(name) },
+    composerRef: { current: composer },
+    composerWidth: 600,
     ...overrides,
   }
   render(
@@ -84,153 +80,152 @@ afterEach(() => {
   cleanup()
 })
 
-function keyDown(key: string, modifiers: { metaKey?: boolean; ctrlKey?: boolean; isComposing?: boolean } = {}) {
+function keyDown(key: string, modifiers: Record<string, unknown> = {}) {
   fireEvent.keyDown(document, { key, ...modifiers })
 }
 
-describe('$ 面板 — POO-397 U4 页签', () => {
-  it('with a prompts directory the panel opens WITH the tab header; `$` lands on the skills tab', () => {
-    renderPanel({ filter: 'fb' })
-    expect(screen.getByTestId('inline-skill-mention')).toBeTruthy()
-    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
-    // Skills tab active → skill rows visible, prompt rows not.
-    expect(screen.getAllByTestId('skill-picker-row').length).toBeGreaterThan(0)
-    expect(screen.queryByTestId('prompt-picker-row')).toBeNull()
+function selectedRow(): HTMLElement {
+  return document.querySelector('[data-testid="inline-skill-mention"] [data-selected="true"]') as HTMLElement
+}
+
+describe('$ 面板 — POO-402 扁平单组', () => {
+  it('ONE skills group with NO section header (single-section rule)', () => {
+    renderPanel()
+    const panel = screen.getByTestId('inline-skill-mention')
+    // The flat building block renders INSIDE the panel wrapper.
+    expect(panel.querySelector('[data-flat-panel="true"]')).toBeTruthy()
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
+    expect(document.querySelector('[data-flat-section]')).toBeNull()
   })
 
-  it('the `$filter` line is a READONLY display — no input inside the $ panel', () => {
-    renderPanel({ filter: 'fb' })
-    const display = screen.getByTestId('picker-search-display')
-    expect(display.textContent).toBe('$fb')
-    expect(screen.queryByTestId('skill-picker-search')).toBeNull()
-    expect(screen.queryByTestId('prompt-picker-search')).toBeNull()
+  it('no filter word → the add tail row AND the footer hint render', () => {
+    renderPanel()
+    expect(screen.getByTestId('skill-picker-add').textContent).toContain('添加技能到项目')
+    expect(screen.getByTestId('flat-footer').textContent).toContain('技能')
   })
 
-  it('no promptTemplates (undefined) → NO tabs, single-column fallback (规则 06)', () => {
-    renderPanel({ promptTemplates: undefined })
+  it('with a filter word the tail row AND the footer collapse (规则 13)', () => {
+    renderPanel({ filter: 'fb' })
+    // fb → 发布检查清单 only (pinyin initials).
+    const rows = screen.getAllByTestId('skill-picker-row')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.getAttribute('title')).toBe('发布检查清单 — 上线前的检查项核对')
+    expect(screen.queryByTestId('skill-picker-add')).toBeNull()
+    expect(screen.queryByTestId('flat-footer')).toBeNull()
+  })
+
+  it('the tabbed surface is GONE: no tabs, no search boxes, no readonly $filter line', () => {
+    renderPanel({ filter: 'fb' })
     expect(screen.queryByTestId('picker-tab-skills')).toBeNull()
     expect(screen.queryByTestId('picker-tab-prompts')).toBeNull()
-    expect(screen.getAllByTestId('skill-picker-row').length).toBeGreaterThan(0)
+    expect(screen.queryByTestId('skill-picker-search')).toBeNull()
+    expect(screen.queryByTestId('prompt-picker-search')).toBeNull()
+    expect(screen.queryByTestId('picker-search-display')).toBeNull()
   })
 
-  it('an EMPTY prompts array also renders no tabs', () => {
-    renderPanel({ promptTemplates: [] })
-    expect(screen.queryByTestId('picker-tab-prompts')).toBeNull()
+  it('a space skill carries the 空间 inline tag (skillSourceTagKey)', () => {
+    renderPanel({ skills: [{ slug: 'space-one', name: '空间技能', description: '', icon: null, source: 'space', skillId: null, spaceName: '设计空间' }] })
+    expect(screen.getByTestId('skill-picker-space-tag').textContent).toBe('空间')
   })
 
-  it('⌘2 switches to the prompts tab, ⌘1 switches back', () => {
-    renderPanel()
-    keyDown('2', { metaKey: true })
-    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
-    expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
-    expect(screen.queryByTestId('skill-picker-row')).toBeNull()
-    keyDown('1', { metaKey: true })
-    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
-    expect(screen.queryByTestId('prompt-picker-row')).toBeNull()
+  it('without a host onOpenProjectSkills the tail row is aria-disabled', () => {
+    renderPanel({ onOpenProjectSkills: undefined })
+    expect(screen.getByTestId('skill-picker-add').getAttribute('aria-disabled')).toBe('true')
   })
 
-  it('ctrl+2 switches too; ⌘2 without a prompts directory is a no-op', () => {
-    renderPanel({ promptTemplates: undefined })
-    keyDown('2', { ctrlKey: true })
-    expect(screen.queryByTestId('picker-tab-prompts')).toBeNull()
-    expect(screen.getAllByTestId('skill-picker-row').length).toBeGreaterThan(0)
-  })
-
-  // 复查 F6 — the ctrl+2 switch WITH a directory, asserted on the REAL
-  // render (tab aria-selected + the prompt list actually swaps).
-  it('ctrl+2 with a prompts directory switches to the prompts tab (real render)', () => {
-    renderPanel()
-    keyDown('2', { ctrlKey: true })
-    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
-    expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
-    expect(screen.queryByTestId('skill-picker-row')).toBeNull()
-  })
-
-  // 复查 F6 — IME-composing ⌘2 belongs to the input method: never routed,
-  // the `$` panel stays on the skills tab.
-  it('a composing ⌘2 does NOT switch tabs (isComposing guard)', () => {
-    renderPanel()
-    keyDown('2', { metaKey: true, isComposing: true })
-    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
-    expect(screen.queryAllByTestId('prompt-picker-row')).toHaveLength(0)
-  })
-
-  // 复查 F6 边界 — the filter hits ONLY the skills side, so the prompts tab
-  // walks a 0-length list: ↑↓ move nothing, Enter neither picks nor closes.
-  it('prompts tab with an activeLen of 0 (filter misses that side): ↑↓ dead, Enter inert', () => {
-    const handlers = renderPanel({ filter: 'fb', promptTemplates: [{ name: '周报模板', description: '' }] })
-    // Skills side: fb hits 发布检查清单 (the panel stays open — its router
-    // is attached). Prompts side: 周报模板 misses fb → 0 rows.
-    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(1)
-    keyDown('2', { metaKey: true })
-    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
-    expect(screen.queryAllByTestId('prompt-picker-row')).toHaveLength(0)
-    keyDown('ArrowDown')
-    keyDown('ArrowUp')
-    expect(document.querySelector('[data-testid="inline-skill-mention"] [data-selected="true"]')).toBeNull()
-    keyDown('Enter')
-    expect(handlers.pickedPromptNames).toEqual([])
-    expect(handlers.openChanges).toEqual([])
-  })
-
-  it('on the prompts tab ↑↓ walk the prompt rows (highlight only, no pick) and Enter fires onPickPromptName', () => {
+  it('clicking a skill row picks it and closes the panel', () => {
     const handlers = renderPanel()
-    keyDown('2', { metaKey: true })
-    const rows = () => screen.getAllByTestId('prompt-picker-row')
-    keyDown('ArrowDown')
-    expect(rows()[1]!.getAttribute('data-selected')).toBe('true')
-    expect(rows()[0]!.getAttribute('data-selected')).toBe('false')
-    expect(handlers.pickedPromptNames).toEqual([])
-    keyDown('Enter')
-    expect(handlers.pickedPromptNames).toEqual(['发布检查清单'])
-    expect(handlers.openChanges).toEqual([false])
-    expect(handlers.pickedSkills).toEqual([])
-  })
-
-  it('the filter screens the CURRENT tab through the pinyin matcher (fb → 发布检查清单)', () => {
-    renderPanel({ filter: 'fb' })
-    keyDown('2', { metaKey: true })
-    const rows = screen.getAllByTestId('prompt-picker-row')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]!.getAttribute('data-name')).toBe('发布检查清单')
-  })
-
-  it('clicking a prompt row fires onPickPromptName too', () => {
-    const handlers = renderPanel()
-    keyDown('2', { metaKey: true })
-    fireEvent.click(screen.getAllByTestId('prompt-picker-row').find(r => r.getAttribute('data-name') === '整理本周周报')!)
-    expect(handlers.pickedPromptNames).toEqual(['整理本周周报'])
-    expect(handlers.openChanges).toEqual([false])
-  })
-
-  it('skills-tab keys unchanged: ↑↓/Enter walk the skills list and pick the highlighted skill', () => {
-    const handlers = renderPanel()
-    keyDown('ArrowDown')
-    keyDown('ArrowDown')
-    // Wraps back to the first row of TWO.
-    expect(screen.getAllByTestId('skill-picker-row')[0]!.getAttribute('data-selected')).toBe('true')
-    keyDown('Enter')
+    fireEvent.click(screen.getAllByTestId('skill-picker-row')[0]!)
     expect(handlers.pickedSkills).toEqual(['release-checklist'])
-  })
-
-  it('Esc closes the panel (unchanged)', () => {
-    const handlers = renderPanel()
-    keyDown('Escape')
     expect(handlers.openChanges).toEqual([false])
   })
 
-  it('规则 01: composerWidth 840 → panel width 840; unknown → safe default 480', () => {
-    const { unmount } = render(renderPanel0(840))
-    expect((document.querySelector('[data-testid="inline-skill-mention"]') as HTMLElement).style.width).toBe('840px')
-    unmount()
-    document.body.innerHTML = ''
-    render(renderPanel0(undefined))
-    expect((document.querySelector('[data-testid="inline-skill-mention"]') as HTMLElement).style.width).toBe('480px')
+  it('clicking the tail row calls onOpenProjectSkills and closes (host closes before acting)', () => {
+    const handlers = renderPanel()
+    fireEvent.click(screen.getByTestId('skill-picker-add'))
+    expect(handlers.pickedSkills).toEqual([])
+    expect(handlers.openChanges).toEqual([false])
   })
 })
 
-/** Minimal open panel with no callbacks — used by the width assertions. */
-function renderPanel0(composerWidth: number | undefined) {
+describe('$ 面板 — 扁平键盘（↑↓ / Enter / Esc）', () => {
+  it('↑↓ walk the flat list (skills then tail) and wrap at both ends', () => {
+    renderPanel()
+    // Selectable flat order: skill, skill, skills-add.
+    keyDown('ArrowDown')
+    expect(selectedRow().getAttribute('data-testid')).toBe('skill-picker-row')
+    keyDown('ArrowDown')
+    expect(selectedRow().getAttribute('data-testid')).toBe('skill-picker-add')
+    keyDown('ArrowDown')
+    expect(selectedRow().getAttribute('data-testid')).toBe('skill-picker-row')
+    keyDown('ArrowUp')
+    keyDown('ArrowUp')
+    expect(selectedRow().getAttribute('data-testid')).toBe('skill-picker-row')
+  })
+
+  it('Enter picks the HIGHLIGHTED skill; Esc closes without picking', () => {
+    const handlers = renderPanel()
+    keyDown('ArrowDown')
+    keyDown('Enter')
+    expect(handlers.pickedSkills).toEqual(['weekly-report'])
+    expect(handlers.openChanges).toEqual([false])
+    cleanup()
+
+    const handlers2 = renderPanel()
+    keyDown('Escape')
+    expect(handlers2.pickedSkills).toEqual([])
+    expect(handlers2.openChanges).toEqual([false])
+  })
+
+  it('an IME-composing Enter does NOT pick (isComposing guard)', () => {
+    const handlers = renderPanel()
+    keyDown('Enter', { isComposing: true })
+    expect(handlers.pickedSkills).toEqual([])
+    expect(handlers.openChanges).toEqual([])
+  })
+
+  it('Space does NOT pick — it belongs to the draft being typed (输入中的浮层)', () => {
+    const handlers = renderPanel()
+    keyDown(' ')
+    expect(handlers.pickedSkills).toEqual([])
+    expect(handlers.openChanges).toEqual([])
+  })
+})
+
+describe('$ 面板 — 位置（规则 12）', () => {
+  it('with a composer card ref the panel pins to the card: width = card width clamped (规则 01)', () => {
+    const { unmount } = render(renderPanelElement(840))
+    expect((document.querySelector('[data-testid="inline-skill-mention"]') as HTMLElement).style.width).toBe('840px')
+    unmount()
+    document.body.innerHTML = ''
+    // Unknown width → safe default 480, never NaN.
+    render(renderPanelElement(undefined))
+    expect((document.querySelector('[data-testid="inline-skill-mention"]') as HTMLElement).style.width).toBe('480px')
+  })
+
+  it('without a composer card ref the panel keeps the caret anchor (现状 fallback)', () => {
+    render(
+      createElement(I18nextProvider, { i18n },
+        createElement(InlineSkillMention, {
+          open: true,
+          onOpenChange: () => {},
+          skills: SKILLS,
+          filter: '',
+          position: { x: 40, y: 620 },
+          onSelect: () => {},
+          composerRef: { current: null },
+          composerWidth: 600,
+        } as never),
+      ),
+    )
+    expect((document.querySelector('[data-testid="inline-skill-mention"]') as HTMLElement).style.width).toBe('600px')
+  })
+})
+
+/** Minimal open panel with a card ref — used by the width assertions. */
+function renderPanelElement(composerWidth: number | undefined) {
+  const composer = document.createElement('div')
+  document.body.appendChild(composer)
   return createElement(I18nextProvider, { i18n },
     createElement(InlineSkillMention, {
       open: true,
@@ -239,7 +234,54 @@ function renderPanel0(composerWidth: number | undefined) {
       filter: '',
       position: { x: 40, y: 620 },
       onSelect: () => {},
+      onOpenProjectSkills: () => {},
+      composerRef: { current: composer },
       composerWidth,
     } as never),
   )
 }
+
+// ============================================================================
+// H1 (POO-402 R2) — the `$` panel's wrapper carries no data-inline-menu, so
+// its overlay registration rides the FlatPanel root's role="dialog": with
+// the REAL ActionRegistryProvider mounted (AppShell's Esc-interrupt gate =
+// !hasOpenOverlay() + processing), Esc during a processing session must
+// close the panel FIRST instead of arming the interrupt double-press. Focus
+// stays in the composer while `$` is open, so Tab is not in play here.
+// ============================================================================
+
+const { ActionRegistryProvider, useAction } = await import('@/actions')
+const { hasOpenOverlay } = await import('@/lib/overlay-detection')
+
+describe('$ 面板 × ActionRegistry — Esc 先关面板', () => {
+  it('Esc during a processing session closes the panel FIRST — the interrupt is not armed', () => {
+    const handlers: PanelHandlers & { stopProcessingCalls: number } = { pickedSkills: [], openChanges: [], stopProcessingCalls: 0 }
+    const composer = document.createElement('div')
+    document.body.appendChild(composer)
+
+    function Shell() {
+      useAction('chat.stopProcessing', () => { handlers.stopProcessingCalls += 1 }, {
+        enabled: () => !hasOpenOverlay(),
+      })
+      return createElement(I18nextProvider, { i18n },
+        createElement(InlineSkillMention, {
+          open: true,
+          onOpenChange: (open: boolean) => { handlers.openChanges.push(open) },
+          skills: SKILLS,
+          filter: '',
+          position: { x: 40, y: 620 },
+          onSelect: () => {},
+          composerRef: { current: composer },
+          composerWidth: 600,
+        } as never),
+      )
+    }
+    render(createElement(ActionRegistryProvider, { children: createElement(Shell) }))
+    // The FlatPanel root's role="dialog" is what registers the panel.
+    expect(screen.getByTestId('inline-skill-mention').querySelector('[role="dialog"]')).toBeTruthy()
+    expect(hasOpenOverlay()).toBe(true)
+    fireEvent.keyDown(screen.getByTestId('inline-skill-mention'), { key: 'Escape', code: 'Escape' })
+    expect(handlers.openChanges).toEqual([false])
+    expect(handlers.stopProcessingCalls).toBe(0)
+  })
+})
