@@ -7,14 +7,16 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 import type { UnifiedDiffViewerProps } from './UnifiedDiffViewer'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyUnifiedDiffViewer = () =>
   React.lazy(() =>
-    import('./UnifiedDiffViewer').then((module) => ({ default: module.UnifiedDiffViewer })),
+    loadChunkWithFreshUrl(() => import('./UnifiedDiffViewer'))().then((module) => ({
+      default: module.UnifiedDiffViewer,
+    })),
   )
 
 export type { UnifiedDiffViewerProps } from './UnifiedDiffViewer'

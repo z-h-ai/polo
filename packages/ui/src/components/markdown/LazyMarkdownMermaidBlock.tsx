@@ -11,13 +11,15 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
 import { CodeBlock } from './CodeBlock'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyMarkdownMermaidBlock = () =>
   React.lazy(() =>
-    import('./MarkdownMermaidBlock').then((module) => ({ default: module.MarkdownMermaidBlock })),
+    loadChunkWithFreshUrl(() => import('./MarkdownMermaidBlock'))().then((module) => ({
+      default: module.MarkdownMermaidBlock,
+    })),
   )
 
 export interface MarkdownMermaidBlockProps {

@@ -11,14 +11,16 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { FileText, Loader2 } from 'lucide-react'
-import { LazyBoundary } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
 import { PreviewOverlay } from './PreviewOverlay'
 import type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyPDFPreviewOverlay = () =>
   React.lazy(() =>
-    import('./PDFPreviewOverlay').then((module) => ({ default: module.PDFPreviewOverlay })),
+    loadChunkWithFreshUrl(() => import('./PDFPreviewOverlay'))().then((module) => ({
+      default: module.PDFPreviewOverlay,
+    })),
   )
 
 export type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'

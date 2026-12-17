@@ -16,8 +16,19 @@
  *   parent) reuses the same instance, so it cannot recover. The old code kept
  *   its single lazy instance at module level, which is why every retry shared
  *   one terminal payload. Building a fresh lazy instance per attempt hands the
- *   retry a clean payload and genuinely re-runs the dynamic import; modern
- *   Chromium does not cache failed module fetches.
+ *   retry a clean payload and genuinely re-runs the dynamic import.
+ *
+ * But re-running `import()` alone is NOT enough: Chromium caches a FAILED
+ * module fetch in its module map for the document lifetime (verified on
+ * Electron 39 / Chromium 142 — after a chunk file disappears and is restored,
+ * `import('<same url>')` still rejects instantly while a query-string variant
+ * of the same file imports fine). So every loader goes through
+ * `loadChunkWithFreshUrl`: on a failed-fetch error it re-imports the SAME
+ * chunk path under a fresh `?retry=<ts>` url, which the module map has never
+ * seen and therefore actually fetches. `failedChunkUrl` parses that url out
+ * of Chromium's "Failed to fetch dynamically imported module: <url>" message;
+ * non-fetch errors (renderer errors, other browsers' shapes) carry no url and
+ * propagate untouched.
  */
 
 import * as React from 'react'
@@ -25,6 +36,48 @@ import { useTranslation } from 'react-i18next'
 import { cn } from '../../lib/utils'
 
 type LazyComponent<TProps> = React.LazyExoticComponent<React.ComponentType<TProps>>
+
+/** Prefix of Chromium's dynamic-import failure message, before the module url. */
+const FAILED_FETCH_PREFIX = 'Failed to fetch dynamically imported module:'
+
+/**
+ * Extracts the failed module url from a dynamic-import rejection, e.g.
+ * `Failed to fetch dynamically imported module: file:///…/assets/X-abc123.js`
+ * (trailing whitespace/quotes stripped). Returns `null` when the error carries
+ * no parsable url — non-fetch errors are not retryable this way.
+ */
+export function failedChunkUrl(error: unknown): string | null {
+  if (!(error instanceof Error)) return null
+  const prefixIndex = error.message.indexOf(FAILED_FETCH_PREFIX)
+  if (prefixIndex === -1) return null
+  const url = error.message
+    .slice(prefixIndex + FAILED_FETCH_PREFIX.length)
+    .trimStart()
+    .replace(/[\s'"]+$/, '')
+  return url.length > 0 ? url : null
+}
+
+/**
+ * Wraps a chunk loader so a failed-fetch retry can actually succeed: the
+ * failed url is re-imported with a `?retry=<ts>` query (Chromium caches failed
+ * module fetches by url for the document lifetime — see the header comment —
+ * so only an unseen url triggers a real fetch). Non-fetch errors rethrow as-is.
+ * `importByUrl` exists for test injection only.
+ */
+export function loadChunkWithFreshUrl<TModule>(
+  load: () => Promise<TModule>,
+  importByUrl: (url: string) => Promise<TModule> = (url) => import(/* @vite-ignore */ url),
+): () => Promise<TModule> {
+  return async () => {
+    try {
+      return await load()
+    } catch (error) {
+      const url = failedChunkUrl(error)
+      if (!url) throw error
+      return importByUrl(url + (url.includes('?') ? '&' : '?') + 'retry=' + Date.now())
+    }
+  }
+}
 
 export interface LazyBoundaryProps<TProps> {
   /** Same-size placeholder shown while loading and behind the failure state. */

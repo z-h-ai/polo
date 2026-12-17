@@ -8,13 +8,15 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyMarkdownPdfBlock = () =>
   React.lazy(() =>
-    import('./MarkdownPdfBlock').then((module) => ({ default: module.MarkdownPdfBlock })),
+    loadChunkWithFreshUrl(() => import('./MarkdownPdfBlock'))().then((module) => ({
+      default: module.MarkdownPdfBlock,
+    })),
   )
 
 export interface MarkdownPdfBlockProps {

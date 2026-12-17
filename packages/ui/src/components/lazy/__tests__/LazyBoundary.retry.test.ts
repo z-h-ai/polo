@@ -21,7 +21,7 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 
 const React = await import('react')
 const { render, fireEvent, cleanup, waitFor } = await import('@testing-library/react')
-const { LazyBoundary } = await import('../LazyBoundary')
+const { LazyBoundary, failedChunkUrl, loadChunkWithFreshUrl } = await import('../LazyBoundary')
 
 afterEach(cleanup)
 
@@ -101,5 +101,128 @@ describe('LazyBoundary retry (review item 1)', () => {
     expect(loaderBox.calls).toBe(3)
     expect((await findByTestId('lazy-content')).textContent).toBe('loaded')
     expect(queryByTestId('lazy-block-failed')).toBeNull()
+  })
+})
+
+describe('failedChunkUrl', () => {
+  it('extracts the chunk url from a Chromium failed-fetch message', () => {
+    const url = 'file:///app.asar/assets/MarkdownMermaidBlock-abc123.js'
+    expect(failedChunkUrl(new Error(`Failed to fetch dynamically imported module: ${url}`))).toBe(url)
+  })
+
+  it('strips trailing whitespace and quotes from the parsed url', () => {
+    expect(failedChunkUrl(new Error('Failed to fetch dynamically imported module: file:///a.js '))).toBe('file:///a.js')
+    expect(failedChunkUrl(new Error("Failed to fetch dynamically imported module: file:///a.js '"))).toBe('file:///a.js')
+    expect(failedChunkUrl(new Error('Failed to fetch dynamically imported module: '))).toBeNull()
+  })
+
+  it('returns null for errors without a url and for non-Error values', () => {
+    expect(failedChunkUrl(new Error('boom'))).toBeNull()
+    expect(failedChunkUrl('boom')).toBeNull()
+    expect(failedChunkUrl(undefined)).toBeNull()
+  })
+})
+
+describe('loadChunkWithFreshUrl', () => {
+  it('passes a successful load straight through; importByUrl is untouched', async () => {
+    const result = { default: 'chunk' }
+    const importUrls: string[] = []
+    const loader = loadChunkWithFreshUrl(
+      () => Promise.resolve(result),
+      (url) => {
+        importUrls.push(url)
+        return Promise.reject(new Error('importByUrl must not be called'))
+      },
+    )
+    expect(await loader()).toBe(result)
+    expect(importUrls).toHaveLength(0)
+  })
+
+  it('re-imports the failed url once with a ?retry=<timestamp> suffix', async () => {
+    const chunkUrl = 'file:///app.asar/assets/MarkdownMermaidBlock-abc123.js'
+    const failure = new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`)
+    const recovered = { default: 'chunk' }
+    const importUrls: string[] = []
+    const loader = loadChunkWithFreshUrl(
+      () => Promise.reject(failure),
+      (url) => {
+        importUrls.push(url)
+        return Promise.resolve(recovered)
+      },
+    )
+    expect(await loader()).toBe(recovered)
+    expect(importUrls).toHaveLength(1)
+    expect(importUrls[0].startsWith(`${chunkUrl}?retry=`)).toBe(true)
+    expect(/\?retry=\d+$/.test(importUrls[0])).toBe(true)
+  })
+
+  it('joins the retry marker with & when the failed url already has a query string', async () => {
+    const chunkUrl = 'http://localhost:5173/src/components/X.tsx?foo=bar'
+    const failure = new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`)
+    const importUrls: string[] = []
+    const loader = loadChunkWithFreshUrl(() => Promise.reject(failure), (url) => {
+      importUrls.push(url)
+      return Promise.reject(failure)
+    })
+    await expect(loader()).rejects.toBe(failure)
+    expect(importUrls).toHaveLength(1)
+    expect(importUrls[0].startsWith(`${chunkUrl}&retry=`)).toBe(true)
+    expect(/\?retry=\d+$/.test(importUrls[0])).toBe(false)
+  })
+
+  it('rethrows the original error when no url can be parsed', async () => {
+    const failure = new Error('boom')
+    const loader = loadChunkWithFreshUrl(() => Promise.reject(failure), () => {
+      throw new Error('importByUrl must not be called')
+    })
+    await expect(loader()).rejects.toBe(failure)
+  })
+})
+
+describe('LazyBoundary retry through loadChunkWithFreshUrl (Chromium failed-fetch cache)', () => {
+  it('failure → retry re-imports the chunk under a fresh url → content renders', async () => {
+    const chunkUrl = 'file:///app.asar/assets/LazyChunk-abc123.js'
+    let attempts = 0
+    const importUrls: string[] = []
+    const Content = (props: { label: string }) =>
+      React.createElement('div', { 'data-testid': 'lazy-content' }, props.label)
+    // Chromium caches a failed module fetch by url for the document lifetime:
+    // re-running import() with the same url rejects again with the same
+    // message, so every attempt must go through the fresh-url fallback. The
+    // first fresh-url fetch fails too (chunk truly unreachable), which is what
+    // surfaces the failure state; the boundary's retry gets a NEW retry= url
+    // and recovers.
+    const loader = loadChunkWithFreshUrl(() => {
+      attempts += 1
+      return Promise.reject(new Error(`Failed to fetch dynamically imported module: ${chunkUrl}`))
+    }, (url) => {
+      importUrls.push(url)
+      if (importUrls.length === 1) {
+        return Promise.reject(new Error(`Failed to fetch dynamically imported module: ${url}`))
+      }
+      return Promise.resolve({ default: Content })
+    })
+    const loaderBox = {
+      createLazyComponent: () => React.lazy(loader),
+      get calls() {
+        return attempts + importUrls.length
+      },
+    }
+    const { getByTestId, findByTestId, queryByTestId } = renderBoundary(loaderBox)
+    await waitFor(() => {
+      if (queryByTestId('lazy-block-failed') === null) throw new Error('failure state not shown yet')
+    })
+    expect(attempts).toBe(1)
+    expect(importUrls).toHaveLength(1)
+    expect(importUrls[0]?.startsWith(`${chunkUrl}?retry=`)).toBe(true)
+    // retry builds a fresh lazy instance; the cached-url import fails again,
+    // and this time the fresh-url fallback fetch recovers the chunk
+    fireEvent.click(getByTestId('lazy-block-retry'))
+    expect(attempts).toBe(2)
+    expect((await findByTestId('lazy-content')).textContent).toBe('loaded')
+    expect(importUrls).toHaveLength(2)
+    expect(importUrls[1]?.startsWith(`${chunkUrl}?retry=`)).toBe(true)
+    expect(queryByTestId('lazy-block-failed')).toBeNull()
+    expect(queryByTestId('lazy-placeholder')).toBeNull()
   })
 })

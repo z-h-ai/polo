@@ -8,14 +8,16 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary } from '@polo-ai/ui'
+import { LazyBoundary, loadChunkWithFreshUrl } from '@polo-ai/ui'
 import type { DayPicker } from 'react-day-picker'
 import { cn } from '@/lib/utils'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyCalendar = () =>
   React.lazy(() =>
-    import('./calendar').then((module) => ({ default: module.Calendar })),
+    loadChunkWithFreshUrl(() => import('./calendar'))().then((module) => ({
+      default: module.Calendar,
+    })),
   )
 
 /** Same props as the real calendar; type-only import, erased at runtime. */

@@ -7,14 +7,16 @@
  */
 
 import * as React from 'react'
-import { LazyBoundary } from '../lazy/LazyBoundary'
+import { LazyBoundary, loadChunkWithFreshUrl } from '../lazy/LazyBoundary'
 import { cn } from '../../lib/utils'
 import type { ShikiDiffViewerProps } from './ShikiDiffViewer'
 
 /** Factory, not a shared instance: LazyBoundary re-runs it to build a fresh lazy on retry. */
 const createLazyShikiDiffViewer = () =>
   React.lazy(() =>
-    import('./ShikiDiffViewer').then((module) => ({ default: module.ShikiDiffViewer })),
+    loadChunkWithFreshUrl(() => import('./ShikiDiffViewer'))().then((module) => ({
+      default: module.ShikiDiffViewer,
+    })),
   )
 
 export type { ShikiDiffViewerProps } from './ShikiDiffViewer'
