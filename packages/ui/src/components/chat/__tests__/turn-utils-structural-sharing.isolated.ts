@@ -215,3 +215,152 @@ describe('POO-416 C3 turn structural sharing', () => {
     expect(turns[1]?.type === 'assistant' ? turns[1].response?.text : null).toBe('final answer')
   })
 })
+
+// ============================================================================
+// POO-416 review fix 1 — the closing flush SITE is part of a turn's output.
+//
+// While streaming, an open turn is snapshot by the array-end fallback
+// (isComplete=false, no promoted answer). A message appended afterwards — a
+// mid-stream follow-up question, a transient info line, an auth request, an
+// error — closes that turn through a DIFFERENT site, and the site changes
+// the result: the user / auth-request / error / warning sites complete the
+// turn (the intermediate-promotion branch may fire), the info site flushes
+// it interrupted. The turn's source slice is unchanged by all of this, so
+// the site message itself is part of the provenance: appending such a
+// message with isProcessing UNCHANGED must rebuild the open turn, never
+// reuse the previous object (a reused one would keep the card on
+// "Thinking…" and hide the promoted answer until isProcessing flips).
+// ============================================================================
+
+const intermediateText = (id: string, text: string): Message => message({
+  id, role: 'assistant', content: text, isIntermediate: true, isStreaming: false,
+})
+const runningTool = (id: string, name = 'Bash'): Message => message({
+  id, role: 'tool', content: 'working…', toolName: name, toolStatus: 'running',
+})
+
+describe('POO-416 review fix 1 — flush site is part of the provenance', () => {
+  const streaming = { isSessionProcessing: true } as const
+
+  it('append a user follow-up (tool done + intermediate text): the open turn rebuilds and its answer is promoted', () => {
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      completedTool('t1'),
+      intermediateText('m1', 'partial thought'),
+    ]
+    const turns0 = groupMessagesByTurn(base, streaming)
+    expect(turns0.length).toBe(2)
+    // Array-end snapshot while streaming: incomplete, nothing promoted yet.
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].isComplete : null).toBe(false)
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].response : undefined).toBeUndefined()
+
+    // Follow-up question mid-stream — isProcessing UNCHANGED.
+    const appended = [...base, message({ id: 'u2', role: 'user' })]
+    const turns1 = groupMessagesByTurn(appended, streaming, turns0)
+
+    // The untouched user turn keeps identity; the closed turn must be fresh.
+    expect(turns1[0]).toBe(turns0[0])
+    expect(turns1[1]).not.toBe(turns0[1])
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].isComplete : null).toBe(true)
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].response?.text : null).toBe('partial thought')
+    expect(turns1).toStrictEqual(groupMessagesByTurn(appended, streaming))
+  })
+
+  it('append a user follow-up (final answer streaming): the open turn rebuilds with isComplete', () => {
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      message({ id: 'a1', role: 'assistant', content: 'typing…', isIntermediate: false, isStreaming: true }),
+    ]
+    const turns0 = groupMessagesByTurn(base, streaming)
+    expect(turns0.length).toBe(2)
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].isComplete : null).toBe(false)
+
+    const appended = [...base, message({ id: 'u2', role: 'user' })]
+    const turns1 = groupMessagesByTurn(appended, streaming, turns0)
+
+    expect(turns1[0]).toBe(turns0[0])
+    expect(turns1[1]).not.toBe(turns0[1])
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].isComplete : null).toBe(true)
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].response?.text : null).toBe('typing…')
+    expect(turns1).toStrictEqual(groupMessagesByTurn(appended, streaming))
+  })
+
+  it('append an info interruption: the open turn rebuilds interrupted (running tool → error)', () => {
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      runningTool('t1'),
+    ]
+    const turns0 = groupMessagesByTurn(base, streaming)
+    expect(turns0.length).toBe(2)
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].isComplete : null).toBe(false)
+
+    const appended = [...base, message({ id: 'i1', role: 'info', content: 'interrupted by the user' })]
+    const turns1 = groupMessagesByTurn(appended, streaming, turns0)
+
+    // [user u1] [assistant (interrupted)] [system i1]
+    expect(turns1.length).toBe(3)
+    expect(turns1[0]).toBe(turns0[0])
+    expect(turns1[1]).not.toBe(turns0[1])
+    const rebuilt = turns1[1]
+    expect(rebuilt?.type === 'assistant' ? rebuilt.isComplete : null).toBe(true)
+    expect(rebuilt?.type === 'assistant' ? rebuilt.activities[0]?.status : null).toBe('error')
+    expect(turns1).toStrictEqual(groupMessagesByTurn(appended, streaming))
+  })
+
+  it('append an auth request: the open turn rebuilds completed', () => {
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      runningTool('t1'),
+    ]
+    const turns0 = groupMessagesByTurn(base, streaming)
+    expect(turns0.length).toBe(2)
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].isComplete : null).toBe(false)
+
+    const appended = [...base, message({ id: 'auth1', role: 'auth-request', content: 'credentials needed' })]
+    const turns1 = groupMessagesByTurn(appended, streaming, turns0)
+
+    // [user u1] [assistant (completed)] [auth-request]
+    expect(turns1.length).toBe(3)
+    expect(turns1[0]).toBe(turns0[0])
+    expect(turns1[1]).not.toBe(turns0[1])
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].isComplete : null).toBe(true)
+    expect(turns1).toStrictEqual(groupMessagesByTurn(appended, streaming))
+  })
+
+  it('append an error: the open turn rebuilds completed and its answer is promoted', () => {
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      completedTool('t1'),
+      intermediateText('m1', 'partial thought'),
+    ]
+    const turns0 = groupMessagesByTurn(base, streaming)
+    expect(turns0.length).toBe(2)
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].isComplete : null).toBe(false)
+
+    const appended = [...base, message({ id: 'e1', role: 'error', content: 'stream failed' })]
+    const turns1 = groupMessagesByTurn(appended, streaming, turns0)
+
+    // [user u1] [assistant (completed, promoted)] [system e1]
+    expect(turns1.length).toBe(3)
+    expect(turns1[0]).toBe(turns0[0])
+    expect(turns1[1]).not.toBe(turns0[1])
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].isComplete : null).toBe(true)
+    expect(turns1[1]?.type === 'assistant' ? turns1[1].response?.text : null).toBe('partial thought')
+    expect(turns1).toStrictEqual(groupMessagesByTurn(appended, streaming))
+  })
+
+  it('a turn closed by the array-end fallback keeps sharing with another array-end flush', () => {
+    // The fix must not overcorrect: the SAME site (array-end, undefined)
+    // with the same sources still reuses — streaming snapshot → snapshot.
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      message({ id: 'a1', role: 'assistant', content: 'typing…', isIntermediate: false, isStreaming: true }),
+    ]
+    const turns0 = groupMessagesByTurn(base, streaming)
+    const grown = base.map((m, index) => index === 1 ? { ...m, content: 'typing… more' } : m)
+    const turns1 = groupMessagesByTurn(grown, streaming, turns0)
+    expect(turns1[0]).toBe(turns0[0])
+    expect(turns1[1]).not.toBe(turns0[1]) // the grown message changed the slice
+    expect(turns1).toStrictEqual(groupMessagesByTurn(grown, streaming))
+  })
+})

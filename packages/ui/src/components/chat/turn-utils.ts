@@ -109,6 +109,15 @@ export type Turn = AssistantTurn | UserTurn | SystemTurn | AuthRequestTurn
  *   data the flush read (the unanswered-queue head's `skillMentions` and any
  *   steered rows drained into this turn). Same references ⇒ same reads ⇒
  *   same output, so reuse is sound;
+ * - `flushSiteMessage` — POO-416 review fix 1: WHICH message triggered the
+ *   closing flush. The site is an input to the turn's output: the user /
+ *   auth-request / error / warning sites complete the open turn before
+ *   flushing, the info site flushes it `interrupted` (running activities →
+ *   error, open todos → interrupted, and the intermediate-promotion branch
+ *   suppressed), the plan and final-response sites flush a finished turn,
+ *   and the array-end fallback completes it only when processing has
+ *   stopped. `undefined` = the array-end fallback (no site message). Same
+ *   site message reference ⇒ same site behavior ⇒ same output;
  * - `isSessionProcessing` — the option value that shaped the turn.
  *
  * Recorded in a module-level WeakMap keyed by the turn object: the `Turn`
@@ -118,6 +127,7 @@ export type Turn = AssistantTurn | UserTurn | SystemTurn | AuthRequestTurn
 interface TurnProvenance {
   sourceMessages: Message[]
   consumedExternalMessages: Message[]
+  flushSiteMessage: Message | undefined
   isSessionProcessing: boolean | undefined
 }
 
@@ -127,9 +137,10 @@ function recordTurnProvenance(
   turn: Turn,
   sourceMessages: Message[],
   consumedExternalMessages: Message[],
+  flushSiteMessage: Message | undefined,
   isSessionProcessing: boolean | undefined,
 ): void {
-  turnProvenanceByTurn.set(turn, { sourceMessages, consumedExternalMessages, isSessionProcessing })
+  turnProvenanceByTurn.set(turn, { sourceMessages, consumedExternalMessages, flushSiteMessage, isSessionProcessing })
 }
 
 /** Reuse identity key: assistant turns by turnId, standalone turns by their
@@ -144,10 +155,11 @@ function turnReuseKey(turn: Turn): string {
 }
 
 /** Element-wise reference equality of the full provenance. Any difference —
- * one swapped message, one extra/missing key, another option value — means
- * NO reuse (fresh object), never a guessed reuse. */
+ * one swapped message, one extra/missing key, another flush site, another
+ * option value — means NO reuse (fresh object), never a guessed reuse. */
 function provenanceMatches(a: TurnProvenance, b: TurnProvenance): boolean {
   if (a.isSessionProcessing !== b.isSessionProcessing) return false
+  if (a.flushSiteMessage !== b.flushSiteMessage) return false
   if (a.sourceMessages.length !== b.sourceMessages.length) return false
   for (let i = 0; i < a.sourceMessages.length; i++) {
     if (a.sourceMessages[i] !== b.sourceMessages[i]) return false
@@ -526,10 +538,11 @@ export interface GroupTurnsOptions {
  * optional third argument) to let unchanged turns be reused as the SAME
  * objects. For every fresh turn the function records what it was built from
  * (sorted message references + the external messages the flush consumed +
- * the option value, in a module-level WeakMap); a previous turn with the same
- * key (turnId, or the standalone message id) whose recorded provenance
- * matches element-wise is returned in place of the fresh one. The returned
- * value is field-for-field identical to a call without `previous`.
+ * the message that triggered the closing flush + the option value, in a
+ * module-level WeakMap); a previous turn with the same key (turnId, or the
+ * standalone message id) whose recorded provenance matches element-wise is
+ * returned in place of the fresh one. The returned value is field-for-field
+ * identical to a call without `previous`.
  */
 export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOptions = {}, previous?: Turn[]): Turn[] {
   // Sort by timestamp for correct chronological order
@@ -619,7 +632,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
 
   const flushCurrentTurn = (
     interrupted = false,
-    dequeueAnsweredUserMessage: FlushDequeueDecision = false
+    dequeueAnsweredUserMessage: FlushDequeueDecision = false,
+    // POO-416 review fix 1: the message whose arrival triggered this flush
+    // (every in-loop site passes `message`; the array-end fallback passes
+    // `undefined`). Recorded into the provenance — the site shapes the
+    // flushed turn's output (isComplete / interrupted / promotion), so two
+    // flushes of the same source slice at DIFFERENT sites must never share.
+    flushSiteMessage?: Message
   ) => {
     const flushedTurn = currentTurn
     // POO-293 B7: captured before the dequeue below — the dequeued head
@@ -737,11 +756,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       turns.push(currentTurn)
       // POO-416 C3: record what built this flushed turn — its own sorted
       // message references plus the external messages the flush consumed
-      // (queue head read for usedSkills, and any steered rows drained in).
+      // (queue head read for usedSkills, and any steered rows drained in),
+      // plus the message that triggered the flush (review fix 1).
       recordTurnProvenance(
         currentTurn,
         currentTurnSourceMessages,
         queueHeadAtFlush ? [queueHeadAtFlush, ...drainedSteeredMessages] : drainedSteeredMessages,
+        flushSiteMessage,
         options.isSessionProcessing,
       )
       currentTurn = null
@@ -764,13 +785,15 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // keep the queue head's attribution. turnId cannot disambiguate this
       // (see FlushDequeueDecision), so the head is simply kept; the next
       // turn-ending flush releases it.
-      flushCurrentTurn(false)
+      flushCurrentTurn(false, false, message)
       const authRequestTurn: Turn = {
         type: 'auth-request',
         message,
         timestamp: message.timestamp,
       }
-      recordTurnProvenance(authRequestTurn, [message], [], options.isSessionProcessing)
+      // A standalone turn's output does not depend on any flush — its own
+      // message reference is its whole source — so no flush site is recorded.
+      recordTurnProvenance(authRequestTurn, [message], [], undefined, options.isSessionProcessing)
       turns.push(authRequestTurn)
       continue
     }
@@ -787,13 +810,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // turn's reply was attributed to the NEXT message's skill and the
       // next message lost its own). The head stays queued until a real
       // turn-ending flush below releases it.
-      flushCurrentTurn(false)
+      flushCurrentTurn(false, false, message)
       const userTurn: Turn = {
         type: 'user',
         message,
         timestamp: message.timestamp,
       }
-      recordTurnProvenance(userTurn, [message], [], options.isSessionProcessing)
+      recordTurnProvenance(userTurn, [message], [], undefined, options.isSessionProcessing)
       turns.push(userTurn)
       // POO-293: flushed turns read the queue head BEFORE this message is
       // enqueued — the enqueue must stay after flushCurrentTurn().
@@ -862,13 +885,13 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // unchanged — dequeue requires an open turn). Error/warning (rule 5)
       // release the head 'always' — with or without an open turn the error
       // ended whatever the queued message awaited.
-      flushCurrentTurn(isInterruption, isInterruption ? true : 'always')
+      flushCurrentTurn(isInterruption, isInterruption ? true : 'always', message)
       const systemTurn: Turn = {
         type: 'system',
         message,
         timestamp: message.timestamp,
       }
-      recordTurnProvenance(systemTurn, [message], [], options.isSessionProcessing)
+      recordTurnProvenance(systemTurn, [message], [], undefined, options.isSessionProcessing)
       turns.push(systemTurn)
       continue
     }
@@ -906,7 +929,7 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       currentTurn.isComplete = true
       // POO-293 B5 (rule 3): the plan is this turn's final output — release
       // the queue head.
-      flushCurrentTurn(false, true)
+      flushCurrentTurn(false, true, message)
       continue
     }
 
@@ -1022,7 +1045,7 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // this site included — merge the drained rows' resolved mentions into
       // the turn's named list.
       if (!message.isStreaming) {
-        flushCurrentTurn(false, true)
+        flushCurrentTurn(false, true, message)
       }
       continue
     }
@@ -1044,8 +1067,10 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
   // Flush any remaining turn. POO-293 B5 (rule 2): only when the session has
   // stopped processing does this final flush truly end the turn (release the
   // queue head); while the session is live this is a snapshot of the turn
-  // still in progress, so the queued user message stays queued.
-  flushCurrentTurn(false, options.isSessionProcessing === false)
+  // still in progress, so the queued user message stays queued. POO-416
+  // review fix 1: no site message — `undefined` IS this site's provenance
+  // entry, so a turn closed here never shares with one closed by a message.
+  flushCurrentTurn(false, options.isSessionProcessing === false, undefined)
 
   // POO-416 C3: swap fresh turns for previous turns whose recorded provenance
   // matches exactly. Anything that cannot prove identity — a turn the caller
