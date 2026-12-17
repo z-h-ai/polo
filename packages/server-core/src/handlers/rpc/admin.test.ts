@@ -3298,12 +3298,16 @@ describe('POO-415 product-space compute selection cache', () => {
     await resolveProductSpaceConnection(SCOPE)
     expect(connectionPulls()).toHaveLength(1)
     expect(await logout({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ success: true })
-    // A next login re-commits the fence before its first send. The session
-    // end cleared the cache: resolving must NOT serve the stale selection —
-    // it re-enters the sync path, which now has no credentials and fails
-    // closed instead of answering from the cache.
+    // A next login re-commits the fence before its first send, and its own
+    // sync would reinstall the local connections the logout wiped — put one
+    // back so the ONLY thing standing between this resolve and the stale
+    // cache is the session-end clear. With the cache intact this resolve
+    // would answer FROM IT (the local existence check passes) instead of
+    // re-syncing.
     setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
     setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    configState.connections = [{ ...adminConnection(), slug: 'polo-space-space-1', defaultModel: 'space-model' }]
+    configState.defaultConnection = 'polo-space-space-1'
     await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow(/not logged in/i)
   })
 
