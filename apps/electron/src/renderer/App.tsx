@@ -1001,6 +1001,9 @@ export default function App() {
   // the entry first) always starts a fresh one, and a load for a NEW context
   // version never joins an older one.
   const sessionsLoadInFlightRef = useRef<{ contextVersion: number; promise: Promise<void> } | null>(null)
+  // The rollback retries live inside runSessionListLoad but must start a
+  // FRESH wrapped load; the ref breaks the wrapper↔body reference cycle.
+  const loadSessionsFromServerRef = useRef<() => Promise<void>>(() => Promise.resolve())
 
   const runSessionListLoad = useCallback(async () => {
     // P70-BOOT-03 epoch fence: a session-list receipt computed for an account
@@ -1117,7 +1120,7 @@ export default function App() {
           // POO-415: drop this (failed) load's single-flight entry first so
           // the retry starts a fresh load instead of joining itself.
           sessionsLoadInFlightRef.current = null
-          void loadSessionsFromServer()
+          void loadSessionsFromServerRef.current()
           return
         }
       }
@@ -1141,6 +1144,7 @@ export default function App() {
     })
     return promise
   }, [runSessionListLoad])
+  loadSessionsFromServerRef.current = loadSessionsFromServer
 
   // Any OTHER failing target projection (skills, sources, …) triggers the
   // same automatic reverse transaction — never a half-loaded ready shell.
@@ -1158,7 +1162,7 @@ export default function App() {
           setSessionsLoaded(false)
           // POO-415: the failed load's entry must not absorb its own retry.
           sessionsLoadInFlightRef.current = null
-          void loadSessionsFromServer()
+          void loadSessionsFromServerRef.current()
         })
         .catch(() => {
           // The automatic rollback failed: restore the window so the safe
