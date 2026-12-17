@@ -180,7 +180,7 @@ describe('computeShellEnvCacheKey (content hashes, never mtimes)', () => {
 
 describe('shellStartupFilePaths (zsh / bash lists, ZDOTDIR swap)', () => {
   it('zsh: the /etc group plus the HOME group', () => {
-    const paths = shellStartupFilePaths('/bin/zsh', {})
+    const paths = shellStartupFilePaths('/bin/zsh', undefined)
     expect(paths).toEqual([
       '/etc/zshenv', '/etc/zprofile', '/etc/zshrc',
       join(homedir(), '.zshenv'), join(homedir(), '.zprofile'), join(homedir(), '.zshrc'), join(homedir(), '.zlogin'),
@@ -188,7 +188,7 @@ describe('shellStartupFilePaths (zsh / bash lists, ZDOTDIR swap)', () => {
   })
 
   it('bash: /etc/profile plus the bash HOME group', () => {
-    const paths = shellStartupFilePaths('/bin/bash', {})
+    const paths = shellStartupFilePaths('/bin/bash', undefined)
     expect(paths).toEqual([
       '/etc/profile',
       join(homedir(), '.bash_profile'), join(homedir(), '.bashrc'), join(homedir(), '.profile'),
@@ -196,7 +196,7 @@ describe('shellStartupFilePaths (zsh / bash lists, ZDOTDIR swap)', () => {
   })
 
   it('a parent ZDOTDIR replaces the zsh HOME group, not the /etc group', () => {
-    const paths = shellStartupFilePaths('/bin/zsh', { ZDOTDIR: '/custom/zdot' })
+    const paths = shellStartupFilePaths('/bin/zsh', '/custom/zdot')
     expect(paths).toEqual([
       '/etc/zshenv', '/etc/zprofile', '/etc/zshrc',
       '/custom/zdot/.zshenv', '/custom/zdot/.zprofile', '/custom/zdot/.zshrc', '/custom/zdot/.zlogin',
@@ -205,7 +205,7 @@ describe('shellStartupFilePaths (zsh / bash lists, ZDOTDIR swap)', () => {
 
   it('the real $ZDOTDIR of this process is honored', () => {
     process.env.ZDOTDIR = '/from-process-env'
-    expect(shellStartupFilePaths('/bin/zsh', process.env).some(path => path.startsWith('/from-process-env'))).toBe(true)
+    expect(shellStartupFilePaths('/bin/zsh', process.env.ZDOTDIR).some(path => path.startsWith('/from-process-env'))).toBe(true)
   })
 })
 
@@ -365,7 +365,7 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     }
     loadShellEnv()
     expect(process.env.PATH).toContain('/opt/homebrew/bin')
-    expect(process.env.PATH.startsWith('/opt/homebrew/bin:/opt/homebrew/sbin')).toBe(true)
+    expect(process.env.PATH!.startsWith('/opt/homebrew/bin:/opt/homebrew/sbin')).toBe(true)
     expect(existsSync(cachePath())).toBe(false)
     expect(logLines.join('\n')).toContain('[shell-env] Adding common paths as fallback')
   })
@@ -407,21 +407,21 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     mkdirSync(zdot, { recursive: true })
     writeFileSync(join(zdot, '.zshrc'), 'export POLO_SV_FROM_ZDOTDIR=1')
     process.env.ZDOTDIR = zdot
-    const paths = shellStartupFilePaths('/bin/zsh', process.env)
+    const paths = shellStartupFilePaths('/bin/zsh', process.env.ZDOTDIR)
     expect(paths).toContain(join(zdot, '.zshrc'))
     // And the real file hashes into the key inputs without throwing.
+    const hashed: Array<{ path: string; hash: string }> = []
+    for (const path of paths) {
+      try {
+        hashed.push({ path, hash: createHash('sha256').update(readFileSync(path)).digest('hex') })
+      } catch {
+        // unreadable == absent
+      }
+    }
     const key = computeShellEnvCacheKey({
       shellPath: '/bin/zsh',
       shellEnv: {},
-      startupFiles: paths
-        .map(path => {
-          try {
-            return { path, hash: createHash('sha256').update(readFileSync(path)).digest('hex') }
-          } catch {
-            return null
-          }
-        })
-        .filter(Boolean),
+      startupFiles: hashed,
     })
     expect(key).toMatch(/^[0-9a-f]{64}$/)
   })

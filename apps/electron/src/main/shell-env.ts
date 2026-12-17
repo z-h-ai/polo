@@ -147,10 +147,10 @@ const BASH_STARTUP_FILES = ['/etc/profile', '.bash_profile', '.bashrc', '.profil
  * /etc group is untouched). Missing files simply don't exist — the caller
  * hashes what it can read.
  */
-export function shellStartupFilePaths(shellPath: string, parentEnv: { ZDOTDIR?: string }): string[] {
+export function shellStartupFilePaths(shellPath: string, zdotdir: string | undefined): string[] {
   const base = shellPath.split('/').pop() ?? ''
   const isBash = base.startsWith('bash')
-  const homeGroupBase = !isBash && parentEnv.ZDOTDIR ? parentEnv.ZDOTDIR : homedir()
+  const homeGroupBase = !isBash && zdotdir ? zdotdir : homedir()
   const homeGroup = isBash
     ? BASH_STARTUP_FILES.slice(1)
     : ZSH_HOME_STARTUP_FILES
@@ -294,7 +294,7 @@ export function loadShellEnv(): void {
   const cacheKey = computeShellEnvCacheKey({
     shellPath: shell,
     shellEnv: shellChildEnv(shell),
-    startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env)),
+    startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env.ZDOTDIR)),
   })
 
   const cached = cachePath !== null ? readShellEnvCache(cachePath) : null
@@ -404,7 +404,7 @@ function scheduleShellEnvRefresh(
           const currentKey = computeShellEnvCacheKey({
             shellPath: shell,
             shellEnv: shellChildEnv(shell),
-            startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env)),
+            startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env.ZDOTDIR)),
           })
           const changes = diffShellEnv(cachedVars, fresh)
           if (changes.length === 0 && currentKey === cacheKey) return
