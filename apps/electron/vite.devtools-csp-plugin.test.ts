@@ -1,13 +1,14 @@
 /**
- * POO-414 (R2) — the devtools CSP Vite plugin:
+ * POO-414 (R2) — the devtools Vite plugin:
  *
- * - adds `http://localhost:8097` to `script-src` of a served page's CSP meta;
+ * - adds `http://localhost:8097` to `script-src` of a served page's CSP meta
+ *   AND injects the DevTools script tag (dev server only, `apply: 'serve'`);
  * - is idempotent (a page whose source already carries the entry — like
  *   playground.html — must not end up with a duplicated directive);
  * - leaves pages without a CSP meta and every other directive untouched;
- * - the REAL renderer index.html keeps NO localhost:8097 in its CSP and NO
- *   `file:` branch in the DevTools guard (that branch used to inject the
- *   script on every packaged launch — the R6 gate pins the built artifact).
+ * - the REAL renderer index.html carries NO devtools origin in any form and
+ *   NO injection guard (the old `file:`-conditioned guard injected the script
+ *   on every packaged launch — the R6 gate pins the built artifact).
  *
  * Run per-file: `bun test apps/electron/vite.devtools-csp-plugin.test.ts`
  */
@@ -15,7 +16,13 @@
 import { describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { DEVTOOLS_CSP_ENTRY, addDevToolsCspEntry, devtoolsCspPlugin } from './vite.devtools-csp-plugin'
+import {
+  DEVTOOLS_CSP_ENTRY,
+  DEVTOOLS_SCRIPT_URL,
+  addDevToolsCspEntry,
+  devtoolsCspPlugin,
+  transformDevToolsHtml,
+} from './vite.devtools-csp-plugin'
 
 /** The repo root — this test lives at apps/electron/, two levels down. */
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
@@ -48,25 +55,31 @@ describe('vite.devtools-csp-plugin', () => {
     expect(addDevToolsCspEntry(html)).toBe(html)
   })
 
+  it('the full dev transform adds BOTH the CSP entry and the script tag', () => {
+    const result = transformDevToolsHtml(CSP_WITHOUT_DEVTOOLS)
+    expect(result.html).toContain(DEVTOOLS_CSP_ENTRY)
+    expect(result.tags).toEqual([
+      { tag: 'script', attrs: { src: DEVTOOLS_SCRIPT_URL }, injectTo: 'body-prepend' },
+    ])
+  })
+
   it('exposes a serve-only plugin wired to the html transform', () => {
     const plugin = devtoolsCspPlugin()
     expect(plugin.name).toBe('polo-devtools-csp')
     expect(plugin.apply).toBe('serve')
-    const transform = plugin.transformIndexHtml as { order: string; handler: (html: string) => string }
+    const transform = plugin.transformIndexHtml as { order: string; handler: typeof transformDevToolsHtml }
     expect(transform.order).toBe('html')
-    expect(transform.handler(CSP_WITHOUT_DEVTOOLS)).toContain(DEVTOOLS_CSP_ENTRY)
+    expect(transform.handler(CSP_WITHOUT_DEVTOOLS).html).toContain(DEVTOOLS_CSP_ENTRY)
+    expect(transform.handler(CSP_WITHOUT_DEVTOOLS).tags).toHaveLength(1)
   })
 
-  it('the REAL renderer index.html has no localhost:8097 in its CSP and no file: injection', () => {
+  it('the REAL renderer index.html has no devtools origin in any form and no injection guard', () => {
     const source = readFileSync(`${REPO_ROOT}/apps/electron/src/renderer/index.html`, 'utf8')
-    const csp = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)">/.exec(source)?.[1] ?? ''
-    expect(csp).not.toContain('localhost:8097')
-    expect(csp).not.toContain('fonts.googleapis.com')
-    expect(csp).not.toContain('fonts.gstatic.com')
-    // The guard must not treat file: (the packaged protocol) as a dev page.
-    expect(source).not.toContain("location.protocol === 'file:'")
-    // The guard keys on the Vite dev server: http(s) + loopback hostname.
-    expect(source).toContain("location.hostname === 'localhost'")
-    expect(source).toContain("location.hostname === '127.0.0.1'")
+    expect(source).not.toContain('8097')
+    expect(source).not.toContain('fonts.googleapis.com')
+    expect(source).not.toContain('fonts.gstatic.com')
+    // No injection guard at all: the dev server plugin owns the wiring, so
+    // the packaged file:// page never even carries the origin string.
+    expect(source).not.toContain('location.protocol')
   })
 })

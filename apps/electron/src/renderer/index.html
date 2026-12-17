@@ -8,24 +8,12 @@
   <!-- Fonts (Inter v21 / JetBrains Mono v24) are self-hosted: the 40 @font-face
        rules Google used to serve live in ./fonts.css, imported before the app
        styles in main.tsx. Files and OFL license texts: assets/fonts/. -->
-  <!-- http://localhost:8097 (React DevTools) is NOT in script-src: the built
-       artifact must not reference it (POO-414 R2/R6). When the page is served
-       by the Vite dev server, vite.devtools-csp-plugin.ts re-adds it on the
-       fly, and the guard below then injects the DevTools script. -->
+  <!-- React DevTools wiring is NOT in this file at all: the built artifact
+       must not reference the devtools origin in any form (POO-414 R2/R6).
+       The serve-only vite.devtools-csp-plugin.ts adds the CSP entry AND the
+       script tag when the page is served by the Vite dev server. -->
 </head>
 <body>
-  <script>
-    // React DevTools - only when the Vite dev server serves this page.
-    // Packaged builds load via file:, where this must never run (POO-414 R2:
-    // the old `protocol === 'file:' ||` branch injected on EVERY launch).
-    const isViteDevServerPage = (location.protocol === 'http:' || location.protocol === 'https:')
-      && (location.hostname === 'localhost' || location.hostname === '127.0.0.1');
-    if (isViteDevServerPage) {
-      const s = document.createElement('script');
-      s.src = 'http://localhost:8097';
-      document.head.appendChild(s);
-    }
-  </script>
   <div id="root">
     <!-- Initial loading state: visible until React mounts and replaces #root contents.
          Prevents blank screen on cold start / post-update launch when code cache is stale. -->
