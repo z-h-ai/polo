@@ -1096,6 +1096,18 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   const req=await pending(f);expect(f.effects).toBe(0)
   expect(req.browserAction.card?.variant).toBe('external')
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('configured danger in the form text keeps an agreed unknown action on the card path',async()=>{
+  // Review F5: the classifier (kindOf) already reads the form text via
+  // actionText() — for kind 'unknown' the agreement must apply the SAME text
+  // and the SAME admin word list, or a direct dispatch (card) would be
+  // stricter than the agreed act path (auto-execute).
+  const f=fixture();makeExternal(f);f.facts.name='备注';f.facts.formText='publish'
+  f.facts.tag='input';f.facts.role='';f.facts.inputType='text'
+  f.policy.policy.dangerousWords.push('publish');enableAutoAccept(f)
+  const run=f.auth.perform(['fill','@e1','hello'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
  test('loopback pages ignore agreement and keep the POO-378 behavior',async()=>{
   // safe mode + agreement auto: still the local card, still turn-scoped
   const f=fixture();enableAutoAccept(f);makeLocal(f)

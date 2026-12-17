@@ -736,10 +736,14 @@ export class BrowserActionAuthorization {
         const denialKey = agreementTargetText || agreementArgumentText
             ? browserActionDigest({ verb, targetText: agreementTargetText, argumentText: agreementArgumentText })
             : auditBase.commandDigest;
+        // Review F5: for kind 'unknown' the classifier's OWN text view
+        // (actionText — label + href + form text + arguments) must also be
+        // checked against the admin word list, or a direct dispatch (card)
+        // would be STRICTER than the agreed act path (auto-execute).
         const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
             && policy.policy.autoAcceptEnabled
             && !facts.incomplete
-            && (kind === 'ordinary' || kind === 'unknown')
+            && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
             && agreementVerdict === null
             && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
