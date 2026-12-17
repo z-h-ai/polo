@@ -1,6 +1,6 @@
 /** POO-402 U3 — the `$` panel as the shared flat panel (InlineSkillMention
  * rendered directly): ONE skills group (single section → no header), skill
- * rows + the 「添加技能到项目…」 tail row and the footer hint line ONLY while
+ * rows + the 「创建技能…」 tail row and the footer hint line ONLY while
  * there is no filter word, no tabs / search box / readonly `$filter` line
  * (the tabbed panel is gone), the 规则 12 composer-card geometry with the
  * caret anchor as fallback, and the flat ↑↓/Enter/Esc keyboard. Real i18n
@@ -59,7 +59,7 @@ function renderPanel(overrides: Record<string, unknown> = {}): PanelHandlers {
     filter: '',
     position: { x: 40, y: 620 },
     onSelect: (skill: ProjectCallableSkill) => { handlers.pickedSkills.push(skill.slug) },
-    onOpenProjectSkills: () => {},
+    onCreateSkill: () => {},
     composerRef: { current: composer },
     composerWidth: 600,
     ...overrides,
@@ -100,7 +100,8 @@ describe('$ 面板 — POO-402 扁平单组', () => {
 
   it('no filter word → the add tail row AND the footer hint render', () => {
     renderPanel()
-    expect(screen.getByTestId('skill-picker-add').textContent).toContain('添加技能到项目')
+    // POO-403 U4: the tail row is the guided create entry (「创建技能…」).
+    expect(screen.getByTestId('skill-picker-add').textContent).toContain('创建技能')
     expect(screen.getByTestId('flat-footer').textContent).toContain('技能')
   })
 
@@ -128,8 +129,8 @@ describe('$ 面板 — POO-402 扁平单组', () => {
     expect(screen.getByTestId('skill-picker-space-tag').textContent).toBe('空间')
   })
 
-  it('without a host onOpenProjectSkills the tail row is aria-disabled', () => {
-    renderPanel({ onOpenProjectSkills: undefined })
+  it('without a host onCreateSkill the tail row is aria-disabled', () => {
+    renderPanel({ onCreateSkill: undefined })
     expect(screen.getByTestId('skill-picker-add').getAttribute('aria-disabled')).toBe('true')
   })
 
@@ -140,7 +141,7 @@ describe('$ 面板 — POO-402 扁平单组', () => {
     expect(handlers.openChanges).toEqual([false])
   })
 
-  it('clicking the tail row calls onOpenProjectSkills and closes (host closes before acting)', () => {
+  it('clicking the tail row calls onCreateSkill and closes (host closes before acting)', () => {
     const handlers = renderPanel()
     fireEvent.click(screen.getByTestId('skill-picker-add'))
     expect(handlers.pickedSkills).toEqual([])
@@ -234,7 +235,7 @@ function renderPanelElement(composerWidth: number | undefined) {
       filter: '',
       position: { x: 40, y: 620 },
       onSelect: () => {},
-      onOpenProjectSkills: () => {},
+      onCreateSkill: () => {},
       composerRef: { current: composer },
       composerWidth,
     } as never),

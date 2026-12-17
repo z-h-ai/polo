@@ -84,8 +84,9 @@ export interface ProjectSkillsListPanelProps {
   onSelectSpaceSkill?: (spaceSkill: SpaceSkillRow) => void
   /** POO-403 U3: open the read-only detail page for the system skill. */
   onSelectSystemSkill?: (systemSkill: SystemSkillRow) => void
-  /** Create a new session prefilled with the skill creation prompt. */
-  onCreateInChat: (prefillPrompt: string) => void
+  /** POO-403 U4: hop to the guided create-in-chat flow (the shell owns the
+   * prefilled new session; the opening copy moved there). */
+  onCreateInChat: () => void
   /** Notify parent when the enabled count changes (for sidebar badge). */
   onEnabledCountChange?: (count: number) => void
   /** Notify parent when enablements change so AppShell and detail page stay in sync. */
@@ -448,7 +449,7 @@ export function ProjectSkillsListPanel({
             <StyledDropdownMenuContent align="end" minWidth="min-w-[180px]">
               <StyledDropdownMenuItem
                 data-testid="project-skills-add-chat"
-                onClick={() => onCreateInChat(t('projectSkills.createInChatPrompt'))}
+                onClick={onCreateInChat}
               >
                 <MessageSquarePlus className="size-3.5 mr-2" aria-hidden="true" />
                 {t('projectSkills.createInChat')}

@@ -5,7 +5,7 @@
  * Proven here: the flat panel opens on 「+」 with the three groups, upload →
  * the hidden file input, 引用项目文件 → the `@` handed to the project-file
  * popover, a picked skill (and a second one) landing in the composer body as
- * `[skill:slug] ` mentions, the 添加技能到项目… tail callback, the empty-group
+ * `[skill:slug] ` mentions, the 「创建技能…」 tail callback, the empty-group
  * tail-only shape, the prompts group (pick / create / failure / loading /
  * disabled), Esc closing with focus back to the composer, the 规则 01 width
  * clamp, the compact drawer's single grouped view, and the `$` trigger rule
@@ -133,14 +133,14 @@ const SKILLS: ProjectCallableSkill[] = [
 
 interface Handlers {
   submissions: Array<{ message: string; skills?: string[] }>
-  openProjectSkillsCalls: number
+  createSkillCalls: number
   inputChanges: string[]
 }
 
 function harness(extra: Record<string, unknown> = {}) : { handlers: Handlers; unmount: () => void } {
   const handlers: Handlers = {
     submissions: [],
-    openProjectSkillsCalls: 0,
+    createSkillCalls: 0,
     inputChanges: [],
   }
   const props = {
@@ -150,7 +150,7 @@ function harness(extra: Record<string, unknown> = {}) : { handlers: Handlers; un
     onSubmit: (message: string, _a?: unknown, skills?: string[]) => { handlers.submissions.push({ message, skills }) },
     onInputChange: (value: string) => { handlers.inputChanges.push(value) },
     composerSkills: SKILLS,
-    onOpenProjectSkills: () => { handlers.openProjectSkillsCalls++ },
+    onCreateSkill: () => { handlers.createSkillCalls++ },
     ...extra,
   }
   stubState.value = (props.inputValue as string) ?? ''
@@ -277,11 +277,13 @@ describe('POO-402 「+」 扁平面板', () => {
     expect(handlers.submissions[0]?.skills).toEqual(['release-checklist', 'weekly-report'])
   })
 
-  it('「添加技能到项目…」 calls the D4 callback and closes the panel', () => {
+  // POO-403 U4: the tail row is the guided create entry — the host
+  // publishes the bus event, the shell navigates.
+  it('「创建技能…」 calls the guided-create callback and closes the panel', () => {
     const { handlers } = harness()
     fireEvent.click(screen.getByTestId('composer-plus-button'))
     fireEvent.click(screen.getByTestId('skill-picker-add'))
-    expect(handlers.openProjectSkillsCalls).toBe(1)
+    expect(handlers.createSkillCalls).toBe(1)
     expect(screen.queryByTestId('composer-plus-panel')).toBeNull()
   })
 

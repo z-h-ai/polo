@@ -78,8 +78,9 @@ export interface ComposerPlusEntriesProps {
   skills: ProjectCallableSkill[]
   skillsLoadFailed?: boolean
   onSkillsRetry?: () => void
-  /** 「添加技能到项目…」 — into the existing project skills page. */
-  onOpenProjectSkills?: () => void
+  /** POO-403 U4: 「创建技能…」 — the shell opens a new session prefilled
+   * with the system skill-creator mention (no panel of its own). */
+  onCreateSkill?: () => void
   onPickSkill: (skill: ProjectCallableSkill) => void
   // --- POO-305 extension points (all optional; absent = row not rendered) ---
   promptTemplates?: ComposerPlusPromptTemplate[]
@@ -107,7 +108,7 @@ interface PlusSectionsParams {
   skills: ProjectCallableSkill[]
   skillsLoadFailed?: boolean
   onSkillsRetry?: () => void
-  onOpenProjectSkills?: () => void
+  onCreateSkill?: () => void
   onPickSkill: (skill: ProjectCallableSkill) => void
   promptTemplates?: ComposerPlusPromptTemplate[]
   onPickPrompt?: (template: ComposerPlusPromptTemplate) => void
@@ -129,7 +130,7 @@ function buildPlusSections({
   skills,
   skillsLoadFailed,
   onSkillsRetry,
-  onOpenProjectSkills,
+  onCreateSkill,
   onPickSkill,
   promptTemplates,
   onPickPrompt,
@@ -219,12 +220,14 @@ function buildPlusSections({
     id: 'skills-add',
     testid: 'skill-picker-add',
     icon: <Plus className="h-4 w-4" aria-hidden="true" />,
-    name: t('chat.skillPicker.addSkill'),
+    // POO-403 U4: the tail row is the guided create entry — the shell opens
+    // a new session prefilled with the system skill-creator mention.
+    name: t('chat.skillPicker.createSkill'),
     // 宿主没传回调 → 该行置灰、不可选（规则 06）。
-    run: onOpenProjectSkills
+    run: onCreateSkill
       ? () => {
           close()
-          onOpenProjectSkills()
+          onCreateSkill()
         }
       : undefined,
   })
@@ -318,7 +321,7 @@ export function ComposerPlusMenu({
   skills,
   skillsLoadFailed,
   onSkillsRetry,
-  onOpenProjectSkills,
+  onCreateSkill,
   onPickSkill,
   promptTemplates,
   onPickPrompt,
@@ -344,7 +347,7 @@ export function ComposerPlusMenu({
       skills,
       skillsLoadFailed,
       onSkillsRetry,
-      onOpenProjectSkills,
+      onCreateSkill,
       onPickSkill,
       promptTemplates,
       onPickPrompt,
@@ -360,7 +363,7 @@ export function ComposerPlusMenu({
       skills,
       skillsLoadFailed,
       onSkillsRetry,
-      onOpenProjectSkills,
+      onCreateSkill,
       onPickSkill,
       promptTemplates,
       onPickPrompt,
@@ -473,7 +476,7 @@ export function ComposerPlusDrawer({
   skills,
   skillsLoadFailed,
   onSkillsRetry,
-  onOpenProjectSkills,
+  onCreateSkill,
   onPickSkill,
   promptTemplates,
   onPickPrompt,
@@ -496,7 +499,7 @@ export function ComposerPlusDrawer({
       skills,
       skillsLoadFailed,
       onSkillsRetry,
-      onOpenProjectSkills,
+      onCreateSkill,
       onPickSkill,
       promptTemplates,
       onPickPrompt,
@@ -512,7 +515,7 @@ export function ComposerPlusDrawer({
       skills,
       skillsLoadFailed,
       onSkillsRetry,
-      onOpenProjectSkills,
+      onCreateSkill,
       onPickSkill,
       promptTemplates,
       onPickPrompt,

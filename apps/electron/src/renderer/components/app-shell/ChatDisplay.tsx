@@ -77,10 +77,9 @@ import {
 import { MemoizedAuthRequestCard } from "@/components/chat/AuthRequestCard"
 import { ElementReferenceChips } from "@/components/chat/ElementReferenceChips"
 import { ProjectAssetChip } from "@/components/project-context/ProjectAssetChip"
-import { publishOpenProjectSkillsView, publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
+import { publishGuidedCreateInChat, publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
 import { useProjectCallableSkills } from "@/atoms/projectCallableSkills"
 import { useProjectPrompts } from "@/atoms/projectPrompts"
-import { publishOpenProjectPromptsView } from "@/components/project-prompts/project-prompts-utils"
 import { expandPromptInvocation } from "@/lib/project-prompts"
 import type { ProjectAssetMentionDraft } from "@/atoms/project-context"
 import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
@@ -776,11 +775,22 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       : null,
   )
 
-  // POO-306 D4: 「添加技能到项目…」 — the shell owns the skills view.
-  const handleOpenProjectSkills = useCallback(() => {
+  // POO-403 U4: the composer's 「创建技能…」 tail row asks the shell (via
+  // the guided-create bus) to open a new session prefilled with the system
+  // skill-creator mention — it no longer opens the skills view.
+  const handleCreateSkillInChat = useCallback(() => {
     const projectId = (session as { projectId?: string } | null)?.projectId
     if (!projectId) return
-    publishOpenProjectSkillsView({ projectId })
+    publishGuidedCreateInChat({ projectId, kind: 'skill' })
+  }, [session])
+
+  // POO-403 U4: 「新建常用提示词…」 joins the same guided-create flow —
+  // kind 'prompt' (the system skill-creator opens with the prompt opening
+  // line); the prompts view's create dialog is no longer the entry.
+  const handleCreatePromptInChat = useCallback(() => {
+    const projectId = (session as { projectId?: string } | null)?.projectId
+    if (!projectId) return
+    publishGuidedCreateInChat({ projectId, kind: 'prompt' })
   }, [session])
 
   // POO-293: a「已使用技能」name opens the skill's detail in the project
@@ -2539,7 +2549,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
               // POO-306 D4: the callable-skill directory rides the NEW props —
               // it never enters the `skills`/`sources` mention surfaces above.
               composerSkills: isProjectSession ? projectCallableSkills.skills : undefined,
-              onOpenProjectSkills: isProjectSession ? handleOpenProjectSkills : undefined,
+              // POO-306 D4 prop slot, POO-403 U4 semantics: the tail row now
+              // GUIDES a skill creation in chat (guided-create bus), it does
+              // not open the skills view.
+              onCreateSkill: isProjectSession ? handleCreateSkillInChat : undefined,
               composerSkillsStatus: isProjectSession && projectCallableSkills.loadFailed
                 ? { loadFailed: true, retry: projectCallableSkills.reload }
                 : undefined,
@@ -2552,10 +2565,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
               composerPromptsStatus: isProjectSession && projectPrompts.loadFailed
                 ? { loadFailed: true, retry: projectPrompts.reload }
                 : undefined,
-              // POO-305 D4/CMD-12: 「新建常用提示词…」 opens the prompts view
-              // straight into create mode (the shell owns the view).
+              // POO-403 U4: 「新建常用提示词…」 joins the guided-create flow
+              // (kind 'prompt') instead of the prompts view's create dialog.
               onCreatePrompt: isProjectSession && session.projectId
-                ? () => publishOpenProjectPromptsView({ projectId: session.projectId!, create: true })
+                ? handleCreatePromptInChat
                 : undefined,
               workspaceId,
               workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,

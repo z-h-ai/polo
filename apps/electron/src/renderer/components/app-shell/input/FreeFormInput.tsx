@@ -331,8 +331,9 @@ export interface FreeFormInputProps {
    * project-file popover (PLUS-08), so the generic mention list is unchanged.
    */
   composerSkills?: ProjectCallableSkill[]
-  /** POO-306 D4: 「添加技能到项目…」 — into the project skills page. */
-  onOpenProjectSkills?: () => void
+  /** POO-403 U4: 「创建技能…」 — the host opens a new session prefilled
+   * with the system skill-creator mention (guided create, no panel). */
+  onCreateSkill?: () => void
   /**
    * POO-306 D4: load-failure face of the callable-skill directory — the
    * picker keeps the previous list and offers this retry.
@@ -424,7 +425,7 @@ export function FreeFormInput({
   toolbarLeadingSlot,
   toolbarTrailingSlot,
   composerSkills = EMPTY_COMPOSER_SKILLS,
-  onOpenProjectSkills,
+  onCreateSkill,
   composerSkillsStatus,
   composerPromptsStatus,
   promptTemplates,
@@ -1431,7 +1432,7 @@ export function FreeFormInput({
   }, [onHeightChange])
 
   // POO-397 规则 01: the composer container's live width feeds the 等宽
-  // panels (the 「+」 second layer and the `$` panel). ResizeObserver on the
+  // panels (the 「+」 and `$` panels). ResizeObserver on the
   // container root; the state starts UNDEFINED and the panels clamp with a
   // safe default (480) when unknown — markup/happy-dom environments without
   // layout never produce a width (and a 0-width observation is ignored).
@@ -2234,7 +2235,7 @@ export function FreeFormInput({
           // closes the `$` panel BEFORE acting, the same beat the 「+」 host
           // uses (otherwise the project-skills page opens under a
           // still-floating panel).
-          onOpenProjectSkills={() => { inlineSkill.close(); onOpenProjectSkills?.() }}
+          onCreateSkill={() => { inlineSkill.close(); onCreateSkill?.() }}
           composerWidth={composerWidth}
           // POO-402 规则 12: the panel pins to the composer card's top edge.
           composerRef={containerRef}
@@ -2255,7 +2256,7 @@ export function FreeFormInput({
           skills={composerSkills}
           skillsLoadFailed={composerSkillsStatus?.loadFailed}
           onSkillsRetry={() => composerSkillsStatus?.retry()}
-          onOpenProjectSkills={() => { setPlusMenuOpen(false); onOpenProjectSkills?.() }}
+          onCreateSkill={() => { setPlusMenuOpen(false); onCreateSkill?.() }}
           onPickSkill={(skill) => insertComposerSkillAtCaret(skill)}
           // POO-305 D4: picking a prompt goes through the SAME insertion as
           // the `/` panel (D3); passing `promptTemplates` (non-project:
@@ -2289,7 +2290,7 @@ export function FreeFormInput({
           skills={composerSkills}
           skillsLoadFailed={composerSkillsStatus?.loadFailed}
           onSkillsRetry={() => composerSkillsStatus?.retry()}
-          onOpenProjectSkills={() => { setPlusDrawerOpen(false); onOpenProjectSkills?.() }}
+          onCreateSkill={() => { setPlusDrawerOpen(false); onCreateSkill?.() }}
           onPickSkill={(skill) => insertComposerSkillAtCaret(skill)}
           // POO-305 D4: same prompts surface in the compact drawer (P2-1:
           // degradation faces included).

@@ -826,3 +826,33 @@ export function subscribeOpenProjectSkillsView(
   openProjectSkillsViewListeners.add(listener)
   return () => { openProjectSkillsViewListeners.delete(listener) }
 }
+
+/** POO-403 U4: what the guided-create entries ask for — a skill (the bundled
+ * polo-skill-creator walkthrough) or a prompt (the same walkthrough, starting
+ * from the prompt opening). */
+export type GuidedCreateKind = 'skill' | 'prompt'
+
+/**
+ * POO-403 U4: one of the composer/empty-state 「创建技能…」/「新建常用提示词…」
+ * entries asks the shell to open a NEW-SESSION route prefilled with the
+ * `[skill:polo-skill-creator]` mention + the kind's opening line. Same
+ * renderer-local bus discipline as the events above: the views know only the
+ * project id, the shell owns the navigation and the prefill.
+ */
+export interface GuidedCreateInChatBusEvent {
+  projectId: string
+  kind: GuidedCreateKind
+}
+
+const guidedCreateListeners = new Set<(event: GuidedCreateInChatBusEvent) => void>()
+
+export function publishGuidedCreateInChat(event: GuidedCreateInChatBusEvent): void {
+  for (const listener of guidedCreateListeners) listener(event)
+}
+
+export function subscribeGuidedCreateInChat(
+  listener: (event: GuidedCreateInChatBusEvent) => void,
+): () => void {
+  guidedCreateListeners.add(listener)
+  return () => { guidedCreateListeners.delete(listener) }
+}

@@ -121,6 +121,7 @@ import {
   selectSystemSkillRow,
   subscribeOpenProjectSkillDetail,
   subscribeOpenProjectSkillsView,
+  subscribeGuidedCreateInChat,
   subscribeOpenUsedSkill,
   subscribeProjectSkillSaved,
   upsertProjectSkill,
@@ -140,6 +141,11 @@ import {
 } from "@/components/project-prompts/project-prompts-utils"
 import type { CreateProjectPromptInput, ProjectPrompt } from "@polo-ai/shared/protocol"
 import { PROJECT_PROMPT_COUNT_SOFT_LIMIT } from "@polo-ai/shared/protocol"
+// POO-403 U4: the guided-create prefill mentions the bundled system skill by
+// slug. Renderer imports of skills state go through the LEAF subpath — the
+// barrel reaches the koffi native plugin and breaks the Vite build (see
+// project-skills-utils.ts + the eslint no-restricted-imports guard).
+import { SYSTEM_SKILL_CREATOR_SLUG } from "@polo-ai/shared/skills/types"
 import type { ProjectSkill, ProjectSkillEnablement, ProjectSkillLocalState } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
@@ -2849,12 +2855,43 @@ function AppShellContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectSkillsViewOpen])
 
-  const handleProjectSkillsCreateInChat = useCallback((prefillPrompt: string) => {
+  /**
+   * POO-403 U4: the guided-create entry points (composer 「创建技能…」 /
+   * 「新建常用提示词…」, the empty state's twin rows) all land on ONE
+   * new-session route prefilled with the bundled system skill's mention plus
+   * the kind's opening line. No send — the composer carries the draft (edge ①
+   * below pins that a second click on the SAME route still refreshes the
+   * prefill via the atom's nonce).
+   */
+  const handleGuidedCreateInChat = useCallback((kind: 'skill' | 'prompt') => {
+    const opening = kind === 'skill'
+      ? t('projectSkills.createGuidedSkillPrompt')
+      : t('projectSkills.createGuidedPromptPrompt')
+    const input = `[skill:${SYSTEM_SKILL_CREATOR_SLUG}] ${opening}`
+    navigate(routes.action.newSession({ input }))
+    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
+    // `navigate` is the module-scope hop (@/lib/navigate) — outer-scope, not
+    // a dep.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [t, focusZone])
+
+  // POO-403 U4: the skills page's 「在对话中创建」 entry — the prefill copy
+  // moved into handleGuidedCreateInChat, so this is now a plain no-arg hop
+  // that also closes the skills view (the guided entries fired from the
+  // composer have no view to close).
+  const handleProjectSkillsCreateInChat = useCallback(() => {
     setProjectSkillsViewOpen(false)
     clearProjectSkillsSelection()
-    navigate(routes.action.newSession({ input: prefillPrompt }))
-    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
-  }, [focusZone, navigate, clearProjectSkillsSelection])
+    handleGuidedCreateInChat('skill')
+  }, [handleGuidedCreateInChat, clearProjectSkillsSelection])
+
+  // POO-403 U4: the composer/empty-state guided-create entries ask the shell
+  // to open a prefilled new session — the guided-create bus. Only the ACTIVE
+  // project's events act (same scope discipline as the view bus above).
+  useEffect(() => subscribeGuidedCreateInChat((event) => {
+    if (event.projectId !== projectSkillsScope?.projectId) return
+    handleGuidedCreateInChat(event.kind)
+  }), [projectSkillsScope, handleGuidedCreateInChat])
 
   // --- POO-253 v2 mutation handlers (each refreshes list + local state) ---
 
@@ -3089,7 +3126,7 @@ function AppShellContent({
         // same 返回对话 top-bar exit — the sidebar rows navigate AWAY, this one
         // just closes the skills view.
         onBack={handleProjectSkillsCloseView}
-        onCreateInChat={() => handleProjectSkillsCreateInChat(t('projectSkills.createInChatPrompt'))}
+        onCreateInChat={handleProjectSkillsCreateInChat}
         onImport={() => { void handleProjectSkillsImportFromEmpty() }}
       />
     )
