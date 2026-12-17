@@ -1018,6 +1018,145 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
 })
 
 // ---------------------------------------------------------------------------
+// POO-400 rules 7/8 — external-page cards through the session wiring: a
+// blocked action pops a card every time (逐次确认, no grant is ever written),
+// a deny is final for the turn, and a takeover cancels the pending card like
+// any other.
+// ---------------------------------------------------------------------------
+describe('external page cards through the session wiring (POO-400 rules 7/8)', () => {
+  const EXTERNAL_SCOPE: BrowserActionScope = {
+    accountId: 'account-1',
+    productSpaceId: '11111111-2222-4333-8333-555555555555',
+    sessionId: 'sess-1',
+    generation: 1,
+  }
+  const EXTERNAL_ORIGIN = 'https://bailian.example.com'
+
+  const EXTERNAL_FACTS: BrowserActionFacts = {
+    browserId: 'browser-1',
+    documentId: 'doc-1',
+    url: EXTERNAL_ORIGIN + '/',
+    frameUrl: EXTERNAL_ORIGIN + '/',
+    connected: true,
+    tag: 'button',
+    role: 'button',
+    name: '收起产品面板',
+    href: '',
+    inputType: '',
+    formText: '',
+    fields: {},
+    hasInlineMutation: false,
+  }
+
+  /** Structural view of the SessionManager grant store — the class member is
+   *  private and this file's other helpers already treat the manager as `any`. */
+  function makeExternalAuthorization(manager: { browserLocalSessionGrants: { has(sessionId: string, origin: string): boolean; add(sessionId: string, origin: string): void } }) {
+    const confirmations: BrowserActionConfirmation[] = []
+    const policy = { version: 1 as const, autoAcceptEnabled: false, dangerousWords: ['支付'] }
+    const authorization = new BrowserActionAuthorization({
+      scope: () => EXTERNAL_SCOPE,
+      assertCurrent: () => {},
+      audit: async () => {},
+      policy: async () => ({
+        productSpaceId: EXTERNAL_SCOPE.productSpaceId,
+        configVersion: 'v1',
+        policyDigest: browserActionDigest(policy),
+        policy,
+      }),
+      facts: async () => EXTERNAL_FACTS,
+      userMessages: () => [],
+      confirm: request => { confirmations.push(request) },
+      // Wired exactly like the SessionManager browser block so the test can
+      // prove an external allow NEVER earns a session grant (rule 8).
+      sessionGrant: {
+        has: (origin: string) => manager.browserLocalSessionGrants.has(EXTERNAL_SCOPE.sessionId, origin),
+        add: (origin: string) => manager.browserLocalSessionGrants.add(EXTERNAL_SCOPE.sessionId, origin),
+      },
+    })
+    return { authorization, confirmations }
+  }
+
+  it('a blocked external action pops a card, a plain allow dispatches, and the next action re-asks — never any grant', async () => {
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    const { authorization, confirmations } = makeExternalAuthorization(manager)
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+
+    const first = authorization.perform(['click', '@e1'], async () => 'ok-1')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(1)
+    const card = confirmations[0]!
+    expect(card.browserAction.card?.variant).toBe('external')
+    expect(card.browserAction.card?.scope).toBe('once')
+    expect(card.browserAction.card?.main.key).toBe('click')
+    // alwaysAllow is meaningless on an external card: resolve refuses it.
+    expect(authorization.resolve(card.requestId, EXTERNAL_SCOPE, { allowed: true, alwaysAllow: true, actionDigest: card.actionDigest })).toBe(false)
+    // The plain allow dispatches; the external page earns NO session grant.
+    expect(authorization.resolve(card.requestId, EXTERNAL_SCOPE, { allowed: true, actionDigest: card.actionDigest })).toBe(true)
+    expect(await first).toBe('ok-1')
+    expect(manager.browserLocalSessionGrants.has(EXTERNAL_SCOPE.sessionId, EXTERNAL_ORIGIN)).toBe(false)
+
+    // 逐次确认 (rule 8): the same command on the same page asks AGAIN.
+    const second = authorization.perform(['click', '@e1'], async () => 'ok-2')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(2)
+    const card2 = confirmations[1]!
+    expect(authorization.resolve(card2.requestId, EXTERNAL_SCOPE, { allowed: true, actionDigest: card2.actionDigest })).toBe(true)
+    expect(await second).toBe('ok-2')
+    expect(manager.browserLocalSessionGrants.has(EXTERNAL_SCOPE.sessionId, EXTERNAL_ORIGIN)).toBe(false)
+  })
+
+  it('an external deny reports the user denial and a repeat still re-asks for the user decision', async () => {
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    const { authorization, confirmations } = makeExternalAuthorization(manager)
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+
+    const first = authorization.perform(['key', 'Escape'], async () => 'never')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(1)
+    const card = confirmations[0]!
+    expect(authorization.resolve(card.requestId, EXTERNAL_SCOPE, { allowed: false, actionDigest: card.actionDigest })).toBe(true)
+    await expect(first).rejects.toThrow('The user denied this browser action')
+
+    // Rule 7 (本轮不自动重试) and the host fence: the SAME command may be
+    // re-dispatched directly, but it can only ever reach the user's card —
+    // never an automatic pass.
+    const retry = authorization.perform(['key', 'Escape'], async () => 'ok-retry')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(2)
+    const retryCard = confirmations[1]!
+    expect(authorization.resolve(retryCard.requestId, EXTERNAL_SCOPE, { allowed: true, actionDigest: retryCard.actionDigest })).toBe(true)
+    expect(await retry).toBe('ok-retry')
+  })
+
+  it('takeover cancels a pending external card as a denial; after hand-back the same authorization performs', async () => {
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    const { authorization, confirmations } = makeExternalAuthorization(manager)
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+
+    const first = authorization.perform(['click', '@e1'], async () => 'ok')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(1)
+
+    manager.setBrowserControl(managed.id, 'taken_over')
+    await expect(first).rejects.toThrow('denied or cancelled before dispatch')
+
+    manager.setBrowserControl(managed.id, 'none')
+    const second = authorization.perform(['click', '@e1'], async () => 'dispatched-ok')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(2)
+    const card = confirmations[1]!
+    expect(authorization.resolve(card.requestId, EXTERNAL_SCOPE, { allowed: true, actionDigest: card.actionDigest })).toBe(true)
+    expect(await second).toBe('dispatched-ok')
+  })
+})
+
+// ---------------------------------------------------------------------------
 // 7. RPC sessions.browserControl — SAME boundary as sessions.CANCEL
 // ---------------------------------------------------------------------------
 

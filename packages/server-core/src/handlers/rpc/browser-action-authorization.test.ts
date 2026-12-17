@@ -4,6 +4,7 @@ import {SessionManager,createManagedSession} from '../../sessions/SessionManager
 import {registerSessionsHandlers} from './sessions'
 import {setRuntimeActiveProductSpace,setRuntimeActiveProductSpaceAccount} from '../../runtime/product-space-executions'
 import {setSyncTrustedProductSpaceAccountId,setTrustedProductSpaceAccountProvider} from './trusted-product-space-account'
+import {BrowserActionAuthorization,browserActionDigest,type BrowserActionConfirmation} from '@polo-ai/shared/agent/browser-action-authorization'
 let manager:any,handlers:Map<string,Function>,effects:number
 const accountId='browser-account',productSpaceId='browser-space',sessionId='browser-session',workspaceId='browser-workspace'
 const requestId='browser-action-exact-rpc',digest='original-digest'
@@ -27,4 +28,49 @@ test('always-allow travels through the production RPC only when the card offered
   expect(await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!(ctx,sessionId,requestId,true,true,{browserActionDigest:digest})).toBe(false)
   expect(effects).toBe(1)
   expect(manager.pendingPermissionRequests.has(requestId)).toBe(true)
+})
+// POO-400 rules 7/8 (EXT-07/EXT-08): a REAL external-page authorization driven
+// through the production RPC channel — allow dispatches once, deny is final,
+// and the external card never carries an always-allow grant.
+test('an external page card denies and allows through the production RPC',async()=>{
+  // The policy response schema pins productSpaceId to a UUID — this fixture's
+  // authorization uses its own consistent pair, independent of the module ids.
+  const fixtureSpaceId='11111111-2222-4333-8333-555555555555'
+  const externalScope={accountId,productSpaceId:fixtureSpaceId,sessionId,generation:1}
+  const policy={version:1 as const,autoAcceptEnabled:false,dangerousWords:['支付']}
+  const makeAuth=()=>{
+    const confirmations:BrowserActionConfirmation[]=[]
+    const auth=new BrowserActionAuthorization({
+      scope:()=>({...externalScope}),
+      assertCurrent:()=>{},
+      audit:async()=>{},
+      policy:async()=>({productSpaceId:fixtureSpaceId,configVersion:'v1',policyDigest:browserActionDigest(policy),policy}),
+      facts:async()=>({browserId:'b',documentId:'d',url:'https://bailian.example.com/',frameUrl:'https://bailian.example.com/',connected:true,tag:'button',role:'button',name:'收起产品面板',href:'',inputType:'',formText:'',fields:{},hasInlineMutation:false}),
+      userMessages:()=>[],
+      confirm:r=>{confirmations.push(r);manager.pendingPermissionRequests.set(r.requestId,{sessionId,type:'browser_action',browserScope:r.scope,actionDigest:r.actionDigest,offersSessionGrant:false})}
+    })
+    return{auth,confirmations}
+  }
+  // Deny leg: the production RPC consumes the card; perform reports the denial.
+  const deny=makeAuth()
+  manager.browserActionAuthorizations.set(sessionId,deny.auth)
+  const denyRun=deny.auth.perform(['click','@e1'],async()=>({} as unknown))
+  for(let i=0;i<50&&deny.confirmations.length===0;i++)await new Promise(r=>setTimeout(r,1))
+  const denyCard=deny.confirmations[0]!
+  expect(denyCard.browserAction.card?.variant).toBe('external')
+  expect(denyCard.browserAction.card?.scope).toBe('once')
+  expect(await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!(ctx,sessionId,denyCard.requestId,false,false,{browserActionDigest:denyCard.actionDigest})).toBe(true)
+  await expect(denyRun).rejects.toThrow('The user denied this browser action')
+  expect(manager.pendingPermissionRequests.has(denyCard.requestId)).toBe(false)
+  // Allow leg: a fresh card, plain allow dispatches; alwaysAllow stays refused.
+  const allow=makeAuth()
+  manager.browserActionAuthorizations.set(sessionId,allow.auth)
+  const allowRun=allow.auth.perform(['click','@e1'],async()=>'dispatched-ok')
+  for(let i=0;i<50&&allow.confirmations.length===0;i++)await new Promise(r=>setTimeout(r,1))
+  const allowCard=allow.confirmations[0]!
+  expect(await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!(ctx,sessionId,allowCard.requestId,true,true,{browserActionDigest:allowCard.actionDigest})).toBe(false)
+  expect(manager.pendingPermissionRequests.has(allowCard.requestId)).toBe(true)
+  expect(await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!(ctx,sessionId,allowCard.requestId,true,false,{browserActionDigest:allowCard.actionDigest})).toBe(true)
+  expect(await allowRun).toBe('dispatched-ok')
+  expect(manager.pendingPermissionRequests.has(allowCard.requestId)).toBe(false)
 })
