@@ -986,6 +986,136 @@ const enableAutoAccept=(f:ReturnType<typeof fixture>)=>{f.policy.policy.autoAcce
 describe('POO-400: two-model agreement and the external confirmation card',()=>{
  test('an agreed clean click auto-executes without a card and audits two_model_agreement',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1);expect(f.request).toBeUndefined();expect(f.effects).toBe(1);expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}]);expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(0)})
  test('agreement never auto-executes evaluate, drag or upload even when both models agree',async()=>{for(const parts of [['evaluate','document.title'],['drag','@e1','@e2'],['upload','@e2','/tmp/owned']]){const f=fixture();enableAutoAccept(f);makeExternal(f);const run=f.auth.perform([...parts],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.variant).toBe('external');f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)}})
+ test('a submit-type input never rides the agreement even with a blank label and every other check clean',async()=>{
+  // The valueless <input type=submit>: target label and name are both empty
+  // so the agreement verdict is null — the inputType gate is the only thing
+  // between this click and auto-execution. A submit button confirms every
+  // time, whatever it displays.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.inputType='submit';f.facts.name='';f.facts.role='';f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a label-less <button type=submit> never rides the agreement',async()=>{
+  // The icon-only submit button: no readable text at all, so the dangerous
+  // -word check has nothing to see — the submit arm of the gate must catch
+  // it exactly like a valueless submit input.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a label-less non-submit <button type=button> still rides the agreement',async()=>{
+  // The gate must not widen beyond submit controls: an unlabeled plain
+  // button is not a form submission and keeps the agreed auto-execution.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='button';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
+ for(const [label,nameText] of [['pure emoji','💾'],['icon-font private use','\uF0C7'],['zero-width space','\u200B']] as const)
+  test('a <button type=submit> whose name has no letter or number still asks: '+label,async()=>{
+   // Readable text requires an actual letter or number: these names are
+   // non-empty yet render nothing readable (trim alone lets them through).
+   // In-form context is explicit, not relying on the missing-facts default.
+   const f=fixture();enableAutoAccept(f);makeExternal(f)
+   f.facts.tag='button';f.facts.inputType='submit';f.facts.name=nameText;f.facts.inForm=true;f.facts.display={pageTitle:'',targetLabel:''}
+   const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+   const req=await pending(f);expect(f.effects).toBe(0)
+   expect(req.browserAction.card?.variant).toBe('external')
+   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a <button type=submit> whose name mixes emoji with letters still rides the agreement',async()=>{
+  // The gate must not widen: an emoji + 「搜索」 name HAS readable text and
+  // stays covered by the agreement dangerous-word check, not forced to a card.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='💾 搜索';f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
+ test('a label-less <input type=image> never rides the agreement',async()=>{
+  // type=image submits the form exactly like type=submit, so the input arm
+  // confirms unconditionally — even though the alt text could have carried
+  // a dangerous word, an image input never auto-executes.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.inputType='image';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a clean-labeled <input type=image> still asks before the agreement',async()=>{
+  // Same pin with a clean alt label: input image inputs are unconditional
+  // confirms on the agreement path.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.inputType='image';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:'登录'}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('an unreadable icon button OUTSIDE a form rides the agreement (inForm:false)',async()=>{
+  // The close ×/carousel ›/menu ☰ class: a default-typed button outside a
+  // form cannot submit anything, so an agreed click on an unreadable one
+  // keeps the agreed path — this is the behavior the inForm fact restores.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='×';f.facts.inForm=false;f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
+ test('the same unreadable button INSIDE a form still asks (inForm:true)',async()=>{
+  // Symmetric pin: inForm:true must NOT restore the agreement — an in-form
+  // unreadable submit button is a blind form submission and confirms.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='×';f.facts.inForm=true;f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a missing inForm fact reads as inside a form and still asks',async()=>{
+  // Conservative default: a host that predates the inForm fact cannot
+  // vouch for the button being outside a form, so the card wins.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='×';delete (f.facts as any).inForm;f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a half-width modifier letter name has no readable text: \\uFF9E asks in a form',async()=>{
+  // U+FF9E (halfwidth katakana voiced sound mark) is a MODIFIER letter —
+  // the readable-text classes exclude \\p{Lm}, so it renders as a bare
+  // diacritic dot and counts as unreadable.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='\uFF9E';f.facts.inForm=true;f.facts.display={pageTitle:'',targetLabel:''}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('a digit-only name is readable text: 123 rides the agreement',async()=>{
+  // Digits count as readable text (\\p{N}) — a 123-named submit button in
+  // a form keeps the agreed path.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='123';f.facts.inForm=true;f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
+ test('a button-type input with a clean label still rides the agreement',async()=>{
+  // The gate is submit-only: an ordinary <input type=button> keeps the
+  // agreed auto-execution path.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.inputType='button';f.facts.name='计算';f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
+ test('a plain <button> whose default .type reads submit still rides the agreement',async()=>{
+  // HTMLButtonElement.type DEFAULTS to 'submit', and the runtime core reads
+  // facts.inputType from target.type — so a default <button> reports
+  // inputType 'submit'. The gate must require tag 'input', or every agreed
+  // click on a plain button loses auto-execution (caught by e2e case 7).
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='button';f.facts.inputType='submit';f.facts.name='计算';f.facts.display={pageTitle:'',targetLabel:''}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}])})
  test('agreement refuses dangerous words (default list, admin list, typed value)',async()=>{
   // default word list on the target
   let f=fixture();enableAutoAccept(f);makeExternal(f);f.facts.name='保存'
@@ -1246,4 +1376,24 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(req2.browserAction.card?.variant).toBe('external')
   h.abort.abort();await expect(run2).rejects.toThrow('denied or cancelled')
  })
+ test('DEFECT-02: a save-labelled input forces the external card under full agreement (danger word rides display.targetLabel)',async()=>{
+  // <input type=submit value=保存> carries its label ONLY in display.targetLabel
+  // (no innerText, facts.name stays empty by design). The agreement view reads
+  // targetLabel, so the dangerous word must block the auto-execution here —
+  // before the label probe learned input values this auto-dispatched cardless.
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.role='';f.facts.name='';f.facts.inputType='button'
+  f.facts.display={targetLabel:'保存'}
+  const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})
+  const req=await pending(f);expect(f.effects).toBe(0)
+  expect(req.browserAction.card?.variant).toBe('external')
+  expect(req.browserAction.card?.main).toEqual({key:'click',target:'保存'})
+  f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
+ test('DEFECT-02: a clean-text input still auto-executes under full agreement',async()=>{
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  f.facts.tag='input';f.facts.role='';f.facts.name='';f.facts.inputType='button'
+  f.facts.display={targetLabel:'查看记录'}
+  expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect((f.audits.filter(e=>(e as any).result==='dispatched').at(-1) as any)?.reason).toBe('two_model_agreement')})
 })

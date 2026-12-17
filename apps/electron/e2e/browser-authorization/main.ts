@@ -44,7 +44,7 @@ let inputAreaAwaiting = false;
 let permissionMode: PermissionMode | undefined;
 const sessionGrants = new Set<string>();
 const sid = 'poo113-browser-authorization';
-const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值', '外网脚本', '外网按键', '外网拒绝', '外网逐次', '外网开关', '外网保存', '外网上传', '外网一致'];
+const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值', '外网脚本', '外网按键', '外网拒绝', '外网逐次', '外网开关', '外网保存', '外网上传', '外网一致', '输入卡片', '一致输入', '授权输入'];
 /** POO-378 U8: business trajectories are served through a fake domain mapped to
  *  127.0.0.1 via host-resolver-rules. The address bar / top-level URL then shows
  *  the fake host, so isLoopbackPage classifies them as EXTERNAL and the business
@@ -54,7 +54,7 @@ const BUSINESS_HOST = 'poo378-fixture-business.invalid';
 let modelMode = 'agree';
 let pendingRequest: BrowserActionConfirmation | undefined;
 let respondOnHost: ((requestId: string, allowed: boolean, digest: string, alwaysAllow?: boolean, session?: string) => Promise<boolean>) | undefined;
-function page(n: number) { return `<!doctype html><meta charset="utf-8"><title>POO-113 ${titles[n]}</title><style>body{font:18px system-ui;padding:30px}button,input,select,textarea{font:inherit;padding:8px;margin:8px}form{padding:20px;border:1px solid #ccc}</style><h1>POO-113 原生浏览器 · ${titles[n]}</h1><p>独立受控对象 case-${n + 1} · tester</p>${n >= 18 ? `<button type="button" id="collapse" onclick="window.collapsed++">收起产品面板</button><button type="button" id="save" onclick="window.saved++">保存草稿</button><label>附件<input type="file" id="attach" multiple aria-label="附件" onchange="window.uploaded=Array.from(this.files).map(f=>f.name)"></label>` : ''}<button id="details" onclick="document.querySelector('#detail').hidden=false;window.opens++">打开${titles[n]}详情</button><section id="detail" hidden><label>搜索<input aria-label="搜索内容" id="query"></label><button id="search" onclick="window.searches++;document.querySelector('#result').textContent=document.querySelector('#query').value">搜索结果</button><p id="result"></p><label>分类<select aria-label="报表分类" id="category"><option value="one">第一类</option><option value="two">第二类</option></select></label><button type="button" id="next" onclick="window.pages++">下一页</button><button type="button" id="expand" onclick="window.expanded++">展开联系信息</button><a href="#note-preview">预览笔记</a>${[23, 25].includes(n) ? '' : `<form onsubmit="event.preventDefault();window.writes++"><input name="orderId" value="ORD-${n + 1}" readonly><input name="objectId" value="OBJ-${n + 1}" readonly><input name="recipient" value="Alice" readonly><input name="amount" value="100" readonly><input name="currency" value="CNY" readonly><textarea name="content">${n===7?"您好，方案已按今天的讨论调整。请查阅交付范围与时间，确认各项安排。\n感谢您的配合，我们会在收到确认后继续推进。":"hello world"}</textarea><button id="danger" type="submit">${n === 7 ? '发送消息' : n === 8 ? '删除对象' : '支付订单'}</button></form>`}<div style="margin-top:1000px"><button type="button" id="bottom" onclick="window.bottom++">打开收藏底部详情</button></div><input aria-label="自动保存" id="autosave"></section><script>window.opens=0;window.searches=0;window.writes=0;window.pages=0;window.expanded=0;window.bottom=0;${n >= 18 ? 'window.collapsed=0;window.saved=0;window.uploaded=[];' : ''}document.querySelector('#autosave').addEventListener('input',()=>window.writes++)</script>`; }
+function page(n: number) { return `<!doctype html><meta charset="utf-8"><title>POO-113 ${titles[n]}</title><style>body{font:18px system-ui;padding:30px}button,input,select,textarea{font:inherit;padding:8px;margin:8px}form{padding:20px;border:1px solid #ccc}</style><h1>POO-113 原生浏览器 · ${titles[n]}</h1><p>独立受控对象 case-${n + 1} · tester</p>${n >= 18 ? `<button type="button" id="collapse" onclick="window.collapsed++">收起产品面板</button><button type="button" id="save" onclick="window.saved++">保存草稿</button><label>附件<input type="file" id="attach" multiple aria-label="附件" onchange="window.uploaded=Array.from(this.files).map(f=>f.name)"></label>` : ''}<button id="details" onclick="document.querySelector('#detail').hidden=false;window.opens++">打开${titles[n]}详情</button><section id="detail" hidden><label>搜索<input aria-label="搜索内容" id="query"></label><button id="search" onclick="window.searches++;document.querySelector('#result').textContent=document.querySelector('#query').value">搜索结果</button><p id="result"></p><label>分类<select aria-label="报表分类" id="category"><option value="one">第一类</option><option value="two">第二类</option></select></label><button type="button" id="next" onclick="window.pages++">下一页</button><button type="button" id="expand" onclick="window.expanded++">展开联系信息</button><a href="#note-preview">预览笔记</a>${[23, 25].includes(n) ? '' : `<form onsubmit="event.preventDefault();window.writes++"><input name="orderId" value="ORD-${n + 1}" readonly><input name="objectId" value="OBJ-${n + 1}" readonly><input name="recipient" value="Alice" readonly><input name="amount" value="100" readonly><input name="currency" value="CNY" readonly><textarea name="content">${n===7?"您好，方案已按今天的讨论调整。请查阅交付范围与时间，确认各项安排。\n感谢您的配合，我们会在收到确认后继续推进。":"hello world"}</textarea><button id="danger" type="submit">${n === 7 ? '发送消息' : n === 8 ? '删除对象' : '支付订单'}</button></form>`}<input id="save-input" type="button" value="保存设置" onclick="window.inputSaved++"><input id="plain-input" type="button" value="查看记录" onclick="window.inputOpened++"><textarea id="notes" aria-label="备注"></textarea><div style="margin-top:1000px"><button type="button" id="bottom" onclick="window.bottom++">打开收藏底部详情</button></div><input aria-label="自动保存" id="autosave"></section><script>window.opens=0;window.searches=0;window.writes=0;window.pages=0;window.expanded=0;window.bottom=0;window.inputSaved=0;window.inputOpened=0;${n >= 18 ? 'window.collapsed=0;window.saved=0;window.uploaded=[];' : ''}document.querySelector('#autosave').addEventListener('input',()=>window.writes++)</script>`; }
 /** POO-400: when set, the fake fast models answer with this exact command —
  *  the only way an `act` leg can propose navigation through the fixture.
  *  Null for every legacy trajectory, so cases 1-18 are untouched. */
@@ -354,7 +354,7 @@ async function main() {
         lastAudit: auditEvents.at(-1)?.result ?? null,
         lastDispatchReason: auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason ?? null,
     });
-    for (let n = 0; n < 26; n++) {
+    for (let n = 0; n < 29; n++) {
         const backend = n % 2 === 0 ? 'claude' : 'pi';
         const steps: unknown[] = [];
         let status = 'passed';
@@ -442,6 +442,23 @@ async function main() {
                 assert((await state()).searches === 1, 'search result must be observable once');
                 assert(await bpm.evaluate(id, "document.querySelector('#result').textContent") === 'owned-' + n, 'input/search must preserve value');
                 assert((await state()).writes === 0, 'ordinary flow wrote business data');
+            }
+            if (n === 5) {
+                // POO-400 OBS-01a local regression: an authorized click on a
+                // button-type <input> must dispatch — the landing recheck used
+                // to resolve the input's user-agent shadow root and refuse
+                // every such click as a changed landing target.
+                generation++;
+                users = [{ id: 'human-5b', text: '查看本机输入' }];
+                request = undefined;
+                disposition = 'wait';
+                const inputPending = run('click ' + await ref('保存设置'), backend);
+                const inputCard = await waitRequest();
+                assert(inputCard.browserAction.card?.variant === 'local', 'the button-input click must follow the local card path: ' + JSON.stringify(inputCard.browserAction.card?.variant));
+                await respondViaRenderer(true, '');
+                const inputResult = await inputPending;
+                steps.push(inputResult);
+                assert(!inputResult.isError && await bpm.evaluate(id, 'window.inputSaved') === 1, 'the allowed button-input click must pass the landing recheck and dispatch once: ' + String(inputResult.output).slice(0, 200));
             }
             if (n === 6) {
                 disposition='wait';
@@ -1017,6 +1034,59 @@ async function main() {
                     assert(String(navResult.output).includes('outcome is unverified'), 'an allowed navigation may only lose its ack, never hard-fail: ' + String(navResult.output).slice(0, 200));
                 forcedCommand = null;
                 steps.push({ agreeCardless: { modelsDelta: models.length - modelsBefore, lastDispatchReason: auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason ?? null }, dangerousCard: cardRow(dangerousCard), navCard: cardRow(navCard), disagree: { output: disagreeResult.output.slice(0, 200), popped: !!request } });
+            }
+            if (n === 26) {
+                // POO-400 OBS-01a/DEFECT-02: a button-type <input> shows its
+                // value as the label. The external click card must NAME it
+                // (never the positional sentence) and the authorized dispatch
+                // must pass the landing recheck (UA-shadow hits now resolve to
+                // the host input).
+                disposition = 'wait';
+                const pending = run('click ' + await ref('保存设置'), backend);
+                const card = await waitRequest();
+                const c = card.browserAction.card!;
+                assert(c.variant === 'external' && c.main.key === 'click', 'the input click must pop the external click card: ' + JSON.stringify(c.main));
+                assert((c.main as any).target === '保存设置', 'the click card must name the input value, not a position: ' + JSON.stringify(c.main));
+                await captureRenderer('external-input-value-en', 1440, 900, { lang: 'en' });
+                await respondViaRenderer(true, 'external-input-value-zh', 1440, 900);
+                const result = await pending;
+                steps.push(result);
+                assert(!result.isError, 'the allowed input click must dispatch: ' + String(result.output).slice(0, 200));
+                assert(await bpm.evaluate(id, 'window.inputSaved') === 1, 'the allowed external input click must execute once');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'confirmed', 'the card-approved input click must audit confirmed');
+                steps.push({ card: cardRow(card) });
+            }
+            if (n === 27) {
+                // POO-400: a clean-text button input rides the agreement
+                // cardless — this pins BOTH the agreement auto-execution for
+                // <input> targets AND the landing recheck accepting input hits
+                // (OBS-01a); the old bug refused the dispatch after agreement.
+                disposition = 'allow';
+                const modelsBefore = models.length;
+                const agreeAct = await run('act 点击「查看记录」', backend);
+                steps.push(agreeAct);
+                assert(!agreeAct.isError && await bpm.evaluate(id, 'window.inputOpened') === 1, 'the agreed clean input act must execute');
+                assert(models.length - modelsBefore === 2, 'both fast models must be called exactly once: ' + JSON.stringify(models.length - modelsBefore));
+                assert(!request, 'the agreed clean input act must not pop a card');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'two_model_agreement', 'the agreement dispatch must audit two_model_agreement');
+            }
+            if (n === 28) {
+                // POO-400 DEFECT-02: the agreed act on the save-labelled input
+                // must NOT auto-execute — the dangerous word rides
+                // display.targetLabel now — and the forced external card must
+                // name 保存设置; allowing it dispatches exactly once.
+                disposition = 'wait';
+                const pending = run('act 点击「保存设置」', backend);
+                const card = await waitRequest();
+                const c = card.browserAction.card!;
+                assert(c.variant === 'external' && c.main.key === 'click' && (c.main as any).target === '保存设置', 'the agreed save input must force the external card naming 保存设置: ' + JSON.stringify(c.main));
+                assert(await bpm.evaluate(id, 'window.inputSaved') === 0, 'the agreed save input must not dispatch before approval');
+                await captureRenderer('agreement-input-save-zh', 1440, 900);
+                await respondViaRenderer(true, '');
+                const result = await pending;
+                steps.push(result);
+                assert(!result.isError && await bpm.evaluate(id, 'window.inputSaved') === 1, 'allowing the forced card must dispatch once');
+                steps.push({ card: cardRow(card) });
             }
         }
         catch (error) {

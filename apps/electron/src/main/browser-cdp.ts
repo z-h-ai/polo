@@ -941,6 +941,11 @@ export class BrowserCDP {
         return {connected: target.isConnected, frameUrl: document.URL, tag: target.tagName.toLowerCase(), role: target.getAttribute('role') || '',
           name: String(target.getAttribute('aria-label') || target.innerText || target.getAttribute('placeholder') || '').trim().slice(0,500),
           href: target.href || '', inputType: target.type || '', formText: String(form?.innerText || '').slice(0,2000), fields,
+          // POO-400 review follow-up: whether the target belongs to or lives
+          // inside a <form> (target.form covers the form="id" association,
+          // closest('form') the nesting). Structural and stable — unlike the
+          // display probes it is part of the action digest.
+          inForm: !!form,
           incomplete, hasInlineMutation: ['oninput','onchange','onbeforeinput','onpaste','onfocus','onblur'].some(k => target.hasAttribute(k))};
       }` });
     if (!read.result.value || read.exceptionDetails) throw new Error('Cannot verify browser target before dispatch');
@@ -993,6 +998,29 @@ export class BrowserCDP {
             }
           }
           if (labelText) return labelText;
+          // POO-400 DEFECT-02: <input> has no innerText, so button-type
+          // inputs show their value as the only visible label and image
+          // inputs show their alt — value/alt outrank placeholder and title
+          // here, as they do in the accessibility name of these elements: a
+          // submit button that also carries placeholder/title attributes
+          // must be named 「保存」, not 「搜索」/「查看」. Without these
+          // branches the card falls back to the positional sentence and the
+          // dangerous-word check cannot see e.g. 「保存」 on
+          // <input type=submit value=保存>.
+          // The DOM value property is read on purpose: a dirty value IS
+          // the currently displayed label for button/reset/submit inputs.
+          // Gated on localName — tagName keeps document case (lowercase in
+          // XHTML, uppercase in HTML) while localName is always lowercase —
+          // of the INPUT element itself: a plain <button> keeps its existing
+          // probe result — its label already reaches facts.name through
+          // innerText and its value attribute is the invisible FORM
+          // SUBMISSION value (the visible label is the innerText), so it
+          // must not leak into the card.
+          const type = trim(target.getAttribute('type')).toLowerCase();
+          if (target.localName === 'input') {
+            if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }
+            if (type === 'submit' || type === 'button' || type === 'reset') { const value = trim(target.value); if (value) return value; }
+          }
           const placeholder = trim(target.getAttribute('placeholder'));
           if (placeholder) return placeholder;
           const title = trim(target.getAttribute('title'));
@@ -1006,20 +1034,55 @@ export class BrowserCDP {
     return { ...read.result.value, hasInlineMutation:hasInputListeners,targetId,zoomFactor:this.webContents.getZoomFactor(),url: frame.url, documentId: frame.id + ':' + frame.loaderId, display };
   }
 
-  private async nodeAtViewportPoint(x:number,y:number):Promise<{backendNodeId:number}>{
+  private async nodeAtViewportPoint(x:number,y:number,includeUserAgentShadowDOM=false):Promise<{backendNodeId:number}>{
     // DOM.getNodeForLocation takes document coordinates, while native input
     // and getBoxModel use the visible viewport. Keep hit tests correct after scroll.
     const metrics=await this.send('Page.getLayoutMetrics')
     const viewport=metrics.cssVisualViewport??metrics.visualViewport
-    return this.send('DOM.getNodeForLocation',{x:Math.round(x+(viewport.pageX??0)),y:Math.round(y+(viewport.pageY??0)),includeUserAgentShadowDOM:true})
+    // POO-400 OBS-01a: the default lookup keeps includeUserAgentShadowDOM
+    // FALSE. With it enabled Chromium reports hits inside a form control's
+    // user-agent shadow root (e.g. <input type=submit> resolves to the
+    // input's #document-fragment), and Node.contains() below does not cross
+    // the shadow boundary — so every authorized click on an
+    // input/textarea/select was refused as a changed landing target. The UA
+    // shadow is browser-internal structure the page cannot place foreign
+    // elements into, so resolving the hit back to the host element is safe:
+    // a click actually covered by a DIFFERENT element still resolves to that
+    // other element and keeps failing the match.
+    // POO-400 review follow-up: the flag is a parameter so the landing
+    // recheck (actionPointMatches) can retry with TRUE — a target that
+    // itself lives inside a UA shadow tree (a <video controls> play button,
+    // a date field's internals) resolves to its HOST under the default and
+    // was refused, which passed before OBS-01a. The default stays false so
+    // click-at inspect and the strict landing lookup stay consistent.
+    return this.send('DOM.getNodeForLocation',{x:Math.round(x+(viewport.pageX??0)),y:Math.round(y+(viewport.pageY??0)),includeUserAgentShadowDOM})
   }
 
   async actionPointMatches(targetId:string,x:number,y:number):Promise<boolean>{
-    const hit=await this.nodeAtViewportPoint(x,y)
+    // POO-400 review follow-up: two-stage landing hit.
+    // Stage 1 keeps the strict OBS-01a resolution (no UA shadow tree): a hit
+    // inside a form control's shadow root resolves back to the HOST element,
+    // which restores authorized clicks on the control itself.
+    // Stage 2 runs only when stage 1 missed, and retries the lookup with the
+    // UA shadow tree INCLUDED so a target inside such a tree (video play
+    // button, date-field internals) can match the hit Chromium reports
+    // there — the one class OBS-01a's host-resolution regressed. Both stages
+    // run the IDENTICAL comparison string; nothing else is loosened.
+    // COVERAGE HONESTY: stage 2 is NOT exercised by the e2e fixtures (they
+    // contain no UA-shadow-internal targets) — it is a fallback kept to
+    // preserve the pre-OBS-01a behavior for that class. If Chromium were to
+    // report a ShadowRoot itself for such a hit, the comparison simply
+    // misses again and the action is refused — safe either way.
     const target=await this.send('DOM.resolveNode',{backendNodeId:Number(targetId)})
-    const actual=await this.send('DOM.resolveNode',{backendNodeId:hit.backendNodeId})
-    const match=await this.send('Runtime.callFunctionOn',{objectId:target.object.objectId,arguments:[{objectId:actual.object.objectId}],returnByValue:true,functionDeclaration:'function(hit){return this===hit||this.contains(hit)}'})
-    return match.result.value===true
+    const matchDeclaration='function(hit){return this===hit||this.contains(hit)}'
+    const hitMatches=async (includeUserAgentShadowDOM:boolean):Promise<boolean>=>{
+      const hit=await this.nodeAtViewportPoint(x,y,includeUserAgentShadowDOM)
+      const actual=await this.send('DOM.resolveNode',{backendNodeId:hit.backendNodeId})
+      const match=await this.send('Runtime.callFunctionOn',{objectId:target.object.objectId,arguments:[{objectId:actual.object.objectId}],returnByValue:true,functionDeclaration:matchDeclaration})
+      return match.result.value===true
+    }
+    if (await hitMatches(false)) return true
+    return hitMatches(true)
   }
 
   async fillElement(ref: string, value: string): Promise<ElementGeometry> {

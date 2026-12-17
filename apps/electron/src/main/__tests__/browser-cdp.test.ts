@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { Window } from 'happy-dom'
 
 // Mock logger before import
 mock.module('../logger', () => {
@@ -733,6 +734,310 @@ describe('BrowserCDP', () => {
       expect(facts.display?.pageTitle).toHaveLength(500)
       expect(facts.display?.targetLabel).toBe(longLabel.slice(0, 500))
       expect(facts.display?.targetLabel).toHaveLength(500)
+    })
+  })
+
+  describe('POO-400 landing check and button-input labels (OBS-01a / DEFECT-02)', () => {
+    /** The probes live as functionDeclaration STRINGS sent through
+     *  Runtime.callFunctionOn. These helpers capture the REAL shipped strings
+     *  from the CDP mock and execute them against happy-dom elements, so the
+     *  tests exercise the actual probe source, not a copy. */
+    const evalProbe = (declaration: string, win: any) =>
+      new Function('document', 'return (' + declaration + ')')(win.document) as (...args: unknown[]) => unknown
+
+    function captureInspectProbes() {
+      let labelDeclaration = ''
+      let factsDeclaration = ''
+      const coreFacts = {
+        connected: true, frameUrl: '', tag: 'input', role: '', name: '', href: '',
+        inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false,
+      }
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') return { result: { type: 'object', objectId: 'obj-target' } }
+          if (params?.expression === 'document.title') return { result: { type: 'string', value: 'T' } }
+          return {}
+        }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 7 } }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('aria-labelledby')) {
+            labelDeclaration = params.functionDeclaration
+            return { result: { type: 'string', value: '' } }
+          }
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes("closest('form')")) {
+            factsDeclaration = params.functionDeclaration
+          }
+          return { result: { value: coreFacts } }
+        }
+        return {}
+      })
+      return { wc, labelDeclaration: () => labelDeclaration, factsDeclaration: () => factsDeclaration }
+    }
+
+    it('the label probe reads the value of button-type inputs and the alt of image inputs (DEFECT-02)', async () => {
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<input id="save" type="submit" value="保存">',
+        '<input id="order" type="button" value="Submit order">',
+        '<input id="logo" type="image" alt="登录">',
+        '<input id="named" type="submit" value="保存" aria-label="自定义名称">',
+        '<button id="plain" type="button">保存</button>',
+      ].join('')
+      const probe = evalProbe(labelDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('save'))).toBe('保存')
+      expect(probe.call(q('order'))).toBe('Submit order')
+      expect(probe.call(q('logo'))).toBe('登录')
+      // aria-label still wins over the new value branch.
+      expect(probe.call(q('named'))).toBe('自定义名称')
+      // A real <button> keeps its existing probe result — the value branch is
+      // INPUT-only (its label already reaches facts.name through innerText).
+      expect(probe.call(q('plain'))).toBe('')
+    })
+
+    it('the button-input label probe reports the dirty value — the currently shown label', async () => {
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="reset" value="保存">'
+      const probe = evalProbe(labelDeclaration(), win)
+      const dirty: any = win.document.querySelector('#save')
+      dirty.value = '脏值'
+      expect(probe.call(dirty)).toBe('脏值')
+    })
+
+    it('actionPointMatches resolves the hit without the user-agent shadow tree (OBS-01a)', async () => {
+      let nodeForLocation: any
+      let matchDeclaration = ''
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 3, pageY: 0 } }
+        if (method === 'DOM.getNodeForLocation') { nodeForLocation = params; return { backendNodeId: 42 } }
+        if (method === 'DOM.resolveNode') return { object: { objectId: params?.backendNodeId === 42 ? 'obj-hit' : 'obj-target' } }
+        if (method === 'Runtime.callFunctionOn') {
+          matchDeclaration = params.functionDeclaration
+          return { result: { value: true } }
+        }
+        return {}
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      await expect(cdp.actionPointMatches('7', 10, 20)).resolves.toBe(true)
+
+      expect(nodeForLocation.includeUserAgentShadowDOM).toBe(false)
+      expect(nodeForLocation.x).toBe(13)
+      expect(nodeForLocation.y).toBe(20)
+      // The comparison itself stays `this===hit||this.contains(hit)` — the fix
+      // is the resolution, not a looser match.
+      expect(matchDeclaration).toContain('this===hit||this.contains(hit)')
+    })
+
+    it('the landing match counts a shadow-root hit as NOT contained — why the flag must stay false', async () => {
+      let matchDeclaration = ''
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: 0 } }
+        if (method === 'DOM.getNodeForLocation') return { backendNodeId: 42 }
+        if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-' + params?.backendNodeId } }
+        if (method === 'Runtime.callFunctionOn') {
+          matchDeclaration = params.functionDeclaration
+          return { result: { value: true } }
+        }
+        return {}
+      })
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.actionPointMatches('7', 1, 2)
+
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="submit"><button id="other">x</button>'
+      const match = evalProbe(matchDeclaration, win) as (this: any, hit: any) => boolean
+      const save = win.document.querySelector('#save')!
+      const other = win.document.querySelector('#other')!
+      // Hit resolves to the target itself → authorized click proceeds.
+      expect(match.call(save, save)).toBe(true)
+      // Hit resolves to a different element → still refused.
+      expect(match.call(save, other)).toBe(false)
+      // A hit INSIDE the target's shadow root is not contained — the exact
+      // refusal mode Chromium produced for form controls before the flag
+      // change (Node.contains does not cross the shadow boundary).
+      const shadow = (save as any).attachShadow({ mode: 'open' })
+      const inner = win.document.createElement('span')
+      shadow.appendChild(inner)
+      expect(match.call(save, inner)).toBe(false)
+    })
+
+    it('inspectAction reports the inForm fact: nested, outside and form="id" associated', async () => {
+      // The real facts probe runs against happy-dom elements: a button
+      // nested in a form and one associated via form="id" are IN a form;
+      // a plain button outside any form is not.
+      const { wc, factsDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<form id="f1"><button id="inside" type="submit">提交</button></form>',
+        '<button id="outside" type="submit">×</button>',
+        '<button id="associated" type="submit" form="f1">×</button>',
+      ].join('')
+      const facts = evalProbe(factsDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(facts.call(q('inside'))).toMatchObject({ inForm: true })
+      expect(facts.call(q('outside'))).toMatchObject({ inForm: false })
+      expect(facts.call(q('associated'))).toMatchObject({ inForm: true })
+    })
+
+    it('button-input value/alt precede placeholder and title, and the gate is localName', async () => {
+      // Accessibility-name order: a button-type input DISPLAYS its value, so
+      // placeholder/title attributes must not outrank it on the card.
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<input id="mixed" type="submit" value="保存" placeholder="搜索" title="查看">',
+        '<input id="img" type="image" alt="登录" title="查看">',
+        '<input id="upper" type="SUBMIT" value="保存">',
+        '<button id="plain" value="表单值">可见文字</button>',
+        '<button id="typed" type="submit" value="表单值">可见文字</button>',
+      ].join('')
+      const probe = evalProbe(labelDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('mixed'))).toBe('保存')
+      expect(probe.call(q('img'))).toBe('登录')
+      // The type attribute is read case-insensitively ( XHTML too).
+      expect(probe.call(q('upper'))).toBe('保存')
+      // A <button> keeps its probe result — its label reaches facts.name
+      // through innerText and its value attribute is invisible fallback
+      // text; this pins the input-only gate.
+      expect(probe.call(q('plain'))).toBe('')
+      expect(probe.call(q('typed'))).toBe('')
+      // Pin the localName gate itself with stub `this` objects: happy-dom
+      // uppercases tagName even in XML documents, so DOM elements alone
+      // cannot separate a tagName gate from a localName gate. The XML stub
+      // (tagName lowercase 'input') must still pass; the button stub must
+      // never leak its value attribute.
+      const stub = (overrides: Record<string, unknown>) => ({
+        nodeType: 1,
+        getAttribute: (attr: string) => (attr === 'type' ? 'submit' : null),
+        value: '保存',
+        alt: '',
+        ...overrides,
+      }) as any
+      // HTML input: tagName uppercase, localName lowercase → value branch.
+      expect(probe.call(stub({ localName: 'input', tagName: 'INPUT' }))).toBe('保存')
+      // XML input: tagName keeps document case (lowercase) — the gate must
+      // still match via localName.
+      expect(probe.call(stub({ localName: 'input', tagName: 'input' }))).toBe('保存')
+      // A button never leaks its value attribute, whatever tagName claims.
+      expect(probe.call(stub({ localName: 'button', tagName: 'input', value: '表单值' }))).toBe('')
+    })
+
+    /** Shared mock for the two-stage landing hit: DOM.getNodeForLocation
+     *  answers from a queue of backendNodeIds, DOM.resolveNode maps
+     *  backendNodeId→objectId, and Runtime.callFunctionOn runs the REAL
+     *  shipped comparison against happy-dom elements via objectId→element. */
+    function createTwoStageHitMock(byObjectId: Record<string, any>, nodeToObject: Record<number, string>, backends: number[]) {
+      const hitLookups: any[] = []
+      const declarations: string[] = []
+      const win = new Window()
+      const queue = [...backends]
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: 0 } }
+        if (method === 'DOM.getNodeForLocation') { hitLookups.push(params); return { backendNodeId: queue.shift() } }
+        if (method === 'DOM.resolveNode') return { object: { objectId: nodeToObject[params?.backendNodeId] } }
+        if (method === 'Runtime.callFunctionOn') {
+          declarations.push(params.functionDeclaration)
+          const match = evalProbe(params.functionDeclaration, win) as (this: any, hit: any) => boolean
+          return { result: { value: match.call(byObjectId[params.objectId], byObjectId[params.arguments[0].objectId]) } }
+        }
+        return {}
+      })
+      return { wc, hitLookups: () => hitLookups, declarations: () => declarations }
+    }
+
+    it('a hit resolved back to the UA-shadow host matches after ONE shadow-free lookup', async () => {
+      // Target = the form control. Backend node 42 is a node inside the
+      // control's UA shadow that resolves back to the host — the SAME
+      // element — so the first (shadow-free) stage matches and no second
+      // lookup happens.
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="submit"><button id="other">x</button>'
+      const save: any = win.document.querySelector('#save')
+      const other = win.document.querySelector('#other')
+      const { wc, hitLookups, declarations } = createTwoStageHitMock(
+        { 'obj-target': save, 'obj-hit': save, 'obj-other': other },
+        { 7: 'obj-target', 42: 'obj-hit' },
+        [42],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 10, 20)).resolves.toBe(true)
+      expect(hitLookups()).toHaveLength(1)
+      expect(hitLookups()[0].includeUserAgentShadowDOM).toBe(false)
+      expect(declarations()).toHaveLength(1)
+    })
+
+    it('a target inside a UA shadow tree matches on the second, shadow-inclusive lookup', async () => {
+      // Stage 1 (flag false): the hit resolves to the <video> HOST — not the
+      // target play button inside the UA shadow → refused. Stage 2 (flag
+      // true): the hit resolves to the target itself → allowed. Both stages
+      // must run the IDENTICAL comparison function.
+      const win = new Window()
+      win.document.body.innerHTML = '<video id="player" controls></video><button id="other">x</button>'
+      const player: any = win.document.querySelector('#player')
+      const other = win.document.querySelector('#other')
+      const shadow = player.attachShadow({ mode: 'open' })
+      const playButton = win.document.createElement('button')
+      shadow.appendChild(playButton)
+      const { wc, hitLookups, declarations } = createTwoStageHitMock(
+        { 'obj-target': playButton, 'obj-host': player, 'obj-play': playButton, 'obj-other': other },
+        { 7: 'obj-target', 99: 'obj-host', 42: 'obj-play' },
+        [99, 42],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 1, 2)).resolves.toBe(true)
+      expect(hitLookups()).toHaveLength(2)
+      expect(hitLookups().map((p: any) => p.includeUserAgentShadowDOM)).toEqual([false, true])
+      expect(declarations()).toHaveLength(2)
+      expect(declarations()[0]).toBe(declarations()[1])
+      expect(declarations()[0]).toContain('this===hit||this.contains(hit)')
+    })
+
+    it('an unrelated element in both stages stays refused', async () => {
+      const win = new Window()
+      win.document.body.innerHTML = '<input id="save" type="submit"><button id="other">x</button>'
+      const save: any = win.document.querySelector('#save')
+      const other = win.document.querySelector('#other')
+      const { wc, hitLookups } = createTwoStageHitMock(
+        { 'obj-target': save, 'obj-other': other },
+        { 7: 'obj-target', 99: 'obj-other', 98: 'obj-other' },
+        [99, 98],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 1, 2)).resolves.toBe(false)
+      expect(hitLookups()).toHaveLength(2)
+      expect(hitLookups().map((p: any) => p.includeUserAgentShadowDOM)).toEqual([false, true])
+    })
+
+    it('a hit on a descendant of the target matches in the first shadow-free stage', async () => {
+      const win = new Window()
+      win.document.body.innerHTML = '<div id="card"><span id="inner">x</span><button id="elsewhere">y</button></div>'
+      const card: any = win.document.querySelector('#card')
+      const inner = win.document.querySelector('#inner')
+      const elsewhere = win.document.querySelector('#elsewhere')
+      const { wc, hitLookups } = createTwoStageHitMock(
+        { 'obj-target': card, 'obj-inner': inner, 'obj-elsewhere': elsewhere },
+        { 7: 'obj-target', 55: 'obj-inner' },
+        [55],
+      )
+      const cdp = new BrowserCDP(wc as any)
+      await expect(cdp.actionPointMatches('7', 5, 5)).resolves.toBe(true)
+      expect(hitLookups()).toHaveLength(1)
+      expect(hitLookups()[0].includeUserAgentShadowDOM).toBe(false)
     })
   })
 })
