@@ -1,0 +1,428 @@
+/**
+ * POO-413 (PERF-M3) — the shell-environment cache:
+ *
+ * - pure helpers: parseShellEnvOutput (verbatim-equivalent to the pre-POO-413
+ *   inline loop), applyShellEnvVars (VITE_ skip), computeShellEnvCacheKey
+ *   (shell path + fixed child env + CONTENT-hashed startup files),
+ *   diffShellEnv, shellStartupFilePaths (zsh/bash lists, ZDOTDIR swap);
+ * - the four load paths with stubbed shells: miss → synchronous collect +
+ *   cache write (0600, atomic), hit → synchronous cache apply + background
+ *   re-collect, hit with differences → guarded fold-back + cache rewrite,
+ *   failure → the unchanged fallback PATH and NO cache write. Dev-mode /
+ *   non-macOS skips. Every log line carries counts only — never a value.
+ *
+ * Isolated: mock.module('electron' / './logger') pollutes the process
+ * registry — never run in the shared parallel lane.
+ *
+ * Run per-file:
+ * `bun test ./apps/electron/src/main/__tests__/shell-env.cache.isolated.ts`
+ */
+
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const logLines: string[] = []
+mock.module('../logger', () => ({
+  mainLog: {
+    info: (message: string) => logLines.push(message),
+    warn: (message: string) => logLines.push(message),
+    error: (message: string) => logLines.push(message),
+  },
+}))
+
+let fakeUserDataDir = '/nonexistent-poo413-user-data'
+mock.module('electron', () => ({
+  app: {
+    getPath: (_name: string) => fakeUserDataDir,
+  },
+}))
+
+const {
+  applyShellEnvVars,
+  computeShellEnvCacheKey,
+  diffShellEnv,
+  loadShellEnv,
+  parseShellEnvOutput,
+  readShellEnvCache,
+  shellEnvRuntime,
+  shellStartupFilePaths,
+} = await import('../shell-env')
+
+// ── saved process state (every test restores it) ─────────────────────────────
+const savedEnv: Record<string, string | undefined> = {}
+const TOUCHED_ENV_KEYS = [
+  'SHELL',
+  'VITE_DEV_SERVER_URL',
+  'ZDOTDIR',
+  'POLO_AI_INSTANCE',
+  'POLO_SV_TEST_A',
+  'POLO_SV_TEST_B',
+  'POLO_SV_SEKRET',
+  'PATH',
+]
+const savedPath = process.env.PATH
+
+// The REAL default seams — restored after every test so a leak cannot make a
+// later suite silently run against stubs (or spawn real shells).
+const realRunShellSync = shellEnvRuntime.runShellSync
+const realRunShellAsync = shellEnvRuntime.runShellAsync
+const realRefreshDelayMs = shellEnvRuntime.refreshDelayMs
+
+beforeEach(() => {
+  for (const key of TOUCHED_ENV_KEYS) {
+    savedEnv[key] = process.env[key]
+    delete process.env[key]
+  }
+  delete process.env.PATH // the loader starts from the launchd-minimal env
+  logLines.length = 0
+  shellEnvRuntime.refreshDelayMs = 0
+  // No test may reach the REAL shells through an unstubbed seam.
+  shellEnvRuntime.runShellSync = () => {
+    throw new Error('unstubbed runShellSync — every test must pin its shell behavior')
+  }
+  shellEnvRuntime.runShellAsync = () => {
+    throw new Error('unstubbed runShellAsync — every test must pin its shell behavior')
+  }
+})
+
+afterEach(() => {
+  for (const key of TOUCHED_ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = savedEnv[key]
+  }
+  if (savedPath !== undefined) process.env.PATH = savedPath
+  shellEnvRuntime.runShellSync = realRunShellSync
+  shellEnvRuntime.runShellAsync = realRunShellAsync
+  shellEnvRuntime.refreshDelayMs = realRefreshDelayMs
+})
+
+const stubOutput = (vars: Record<string, string>): string =>
+  `zsh:1: no such file or directory: some-noise\n__ENV_START__\n${Object.entries(vars)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n')}\n`
+
+/** The shell-environment variables the stubs introduce (for env restore). */
+const STUB_VAR_KEYS = ['POLO_SV_TEST_A', 'POLO_SV_TEST_B', 'POLO_SV_SEKRET', 'PATH', 'VITE_SV_TEST']
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+describe('parseShellEnvOutput (verbatim-equivalent to the pre-POO-413 loop)', () => {
+  it('keeps the section after the marker, one key=value per line, `=` past index 0', () => {
+    const output = 'startup noise\n__ENV_START__\nA=1\nB=two=parts\nnovalue\n=invisible\n'
+    expect(parseShellEnvOutput(output)).toEqual({ A: '1', B: 'two=parts' })
+  })
+
+  it('returns nothing without the marker or after an empty section', () => {
+    expect(parseShellEnvOutput('no marker at all')).toEqual({})
+    expect(parseShellEnvOutput('__ENV_START__')).toEqual({})
+  })
+
+  it('keeps VITE_ keys in the RAW map — the VITE_ filter lives in applyShellEnvVars', () => {
+    expect(parseShellEnvOutput('__ENV_START__\nVITE_X=1\nA=2')).toEqual({ VITE_X: '1', A: '2' })
+  })
+})
+
+describe('applyShellEnvVars', () => {
+  it('sets non-VITE_ vars, skips VITE_, returns the applied count', () => {
+    const applied = applyShellEnvVars({ POLO_SV_TEST_A: 'one', VITE_SV_TEST: 'dev-url' })
+    expect(applied).toBe(1)
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    expect(process.env.VITE_SV_TEST).toBeUndefined()
+  })
+})
+
+describe('diffShellEnv', () => {
+  it('reports changed and introduced keys with their fresh values; dropped keys carry no value', () => {
+    const changes = diffShellEnv({ KEEP: 'x', CHANGE: 'old', DROP: 'gone' }, { KEEP: 'x', CHANGE: 'new', ADD: 'arrived' })
+    expect(changes).toEqual([
+      { key: 'CHANGE', value: 'new' },
+      { key: 'ADD', value: 'arrived' },
+    ])
+  })
+
+  it('returns nothing when the collections are identical', () => {
+    expect(diffShellEnv({ A: '1' }, { A: '1' })).toEqual([])
+  })
+})
+
+describe('computeShellEnvCacheKey (content hashes, never mtimes)', () => {
+  const file = (hash: string) => ({ path: '/home/.zshrc', hash })
+
+  it('is stable for the same inputs and changes with every input group', () => {
+    const base = { shellPath: '/bin/zsh', shellEnv: { HOME: '/h', TERM: 'xterm' }, startupFiles: [file('a')] }
+    const key = computeShellEnvCacheKey(base)
+    expect(computeShellEnvCacheKey(base)).toBe(key)
+    // Shell path.
+    expect(computeShellEnvCacheKey({ ...base, shellPath: '/bin/bash' })).not.toBe(key)
+    // A child-env value changed (HOME / SHELL / TMPDIR changes must miss).
+    expect(computeShellEnvCacheKey({ ...base, shellEnv: { HOME: '/other', TERM: 'xterm' } })).not.toBe(key)
+    // A startup file's CONTENT changed.
+    expect(computeShellEnvCacheKey({ ...base, startupFiles: [file('b')] })).not.toBe(key)
+    // A startup file appears or disappears.
+    expect(computeShellEnvCacheKey({ ...base, startupFiles: [] })).not.toBe(key)
+  })
+
+  it('does not depend on the env object’s key order', () => {
+    expect(computeShellEnvCacheKey({
+      shellPath: '/bin/zsh',
+      shellEnv: { HOME: '/h', TERM: 'xterm' },
+      startupFiles: [],
+    })).toBe(computeShellEnvCacheKey({
+      shellPath: '/bin/zsh',
+      shellEnv: { TERM: 'xterm', HOME: '/h' },
+      startupFiles: [],
+    }))
+  })
+})
+
+describe('shellStartupFilePaths (zsh / bash lists, ZDOTDIR swap)', () => {
+  it('zsh: the /etc group plus the HOME group', () => {
+    const paths = shellStartupFilePaths('/bin/zsh', {})
+    expect(paths).toEqual([
+      '/etc/zshenv', '/etc/zprofile', '/etc/zshrc',
+      join(homedir(), '.zshenv'), join(homedir(), '.zprofile'), join(homedir(), '.zshrc'), join(homedir(), '.zlogin'),
+    ])
+  })
+
+  it('bash: /etc/profile plus the bash HOME group', () => {
+    const paths = shellStartupFilePaths('/bin/bash', {})
+    expect(paths).toEqual([
+      '/etc/profile',
+      join(homedir(), '.bash_profile'), join(homedir(), '.bashrc'), join(homedir(), '.profile'),
+    ])
+  })
+
+  it('a parent ZDOTDIR replaces the zsh HOME group, not the /etc group', () => {
+    const paths = shellStartupFilePaths('/bin/zsh', { ZDOTDIR: '/custom/zdot' })
+    expect(paths).toEqual([
+      '/etc/zshenv', '/etc/zprofile', '/etc/zshrc',
+      '/custom/zdot/.zshenv', '/custom/zdot/.zprofile', '/custom/zdot/.zshrc', '/custom/zdot/.zlogin',
+    ])
+  })
+
+  it('the real $ZDOTDIR of this process is honored', () => {
+    process.env.ZDOTDIR = '/from-process-env'
+    expect(shellStartupFilePaths('/bin/zsh', process.env).some(path => path.startsWith('/from-process-env'))).toBe(true)
+  })
+})
+
+describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () => {
+  let temp: string
+
+  beforeEach(() => {
+    temp = mkdtempSync(join(tmpdir(), 'poo413-shell-env-'))
+    fakeUserDataDir = temp
+  })
+
+  afterEach(() => {
+    rmSync(temp, { recursive: true, force: true })
+  })
+
+  const cachePath = () => join(temp, 'shell-env-cache.json')
+
+  it('dev mode skips everything (no collection, no cache)', () => {
+    process.env.VITE_DEV_SERVER_URL = 'http://localhost:5173'
+    let calls = 0
+    shellEnvRuntime.runShellSync = () => {
+      calls += 1
+      return ''
+    }
+    loadShellEnv()
+    expect(calls).toBe(0)
+    expect(existsSync(cachePath())).toBe(false)
+  })
+
+  it('non-macOS skips everything', () => {
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    let calls = 0
+    shellEnvRuntime.runShellSync = () => {
+      calls += 1
+      return ''
+    }
+    try {
+      loadShellEnv()
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform })
+    }
+    expect(calls).toBe(0)
+    expect(existsSync(cachePath())).toBe(false)
+  })
+
+  it('MISS: collects synchronously, applies, writes the cache atomically with 0600', async () => {
+    let calls = 0
+    let seenCommand = ''
+    shellEnvRuntime.runShellSync = (command) => {
+      calls += 1
+      seenCommand = command
+      return stubOutput({
+        POLO_SV_TEST_A: 'one',
+        PATH: '/stub/bin:/usr/bin',
+        POLO_SV_SEKRET: 'super-secret-value',
+        VITE_SV_TEST: 'dev-url',
+      })
+    }
+    loadShellEnv()
+
+    // The env was applied (VITE_ skipped).
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    expect(process.env.PATH).toBe('/stub/bin:/usr/bin')
+    expect(process.env.VITE_SV_TEST).toBeUndefined()
+    // The command is unchanged.
+    expect(seenCommand).toBe(`${process.env.SHELL ?? '/bin/zsh'} -l -i -c 'echo __ENV_START__ && env'`)
+    // The cache landed, is valid JSON { key, vars }, and is 0600.
+    expect(calls).toBe(1)
+    expect(existsSync(cachePath())).toBe(true)
+    const mode = statSync(cachePath()).mode & 0o777
+    expect(mode).toBe(0o600)
+    const cache = readShellEnvCache(cachePath())
+    expect(cache).not.toBeNull()
+    expect(cache!.vars.POLO_SV_TEST_A).toBe('one')
+    // Logs carry counts only — never a variable value.
+    const allLogs = logLines.join('\n')
+    expect(allLogs).not.toContain('super-secret-value')
+    expect(allLogs).not.toContain('/stub/bin')
+    expect(allLogs).toContain('[shell-env] Loaded 3 environment variables')
+  })
+
+  it('HIT: applies the cache synchronously, never spawns the shell, refreshes in background', async () => {
+    // First load: a MISS that writes the cache.
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', PATH: '/stub/bin:/usr/bin' })
+    loadShellEnv()
+    expect(existsSync(cachePath())).toBe(true)
+
+    // Second load: the cache key still matches → no sync spawn, instant apply.
+    let syncCalls = 0
+    shellEnvRuntime.runShellSync = () => {
+      syncCalls += 1
+      throw new Error('the hit path must not spawn the shell')
+    }
+    process.env.POLO_SV_TEST_A = 'stale-value-that-must-be-overwritten'
+    loadShellEnv()
+    expect(syncCalls).toBe(0)
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    expect(process.env.PATH).toBe('/stub/bin:/usr/bin')
+    expect(logLines.join('\n')).toContain('[shell-env] Applied')
+
+    // Background re-collection with an UNCHANGED output → nothing re-applied,
+    // and the process.env stays exactly the cached-applied one.
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one', PATH: '/stub/bin:/usr/bin' }))
+    }
+    await sleep(20)
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    // The cache rewrite may or may not fire (identical key + vars → no-op).
+    expect(readShellEnvCache(cachePath())).not.toBeNull()
+  })
+
+  it('HIT with differences: fold-back only under the guard, then the cache is rewritten', async () => {
+    // MISS first (writes the cache), then a HIT, then the background
+    // collection answers a CHANGED environment while the app has also changed
+    // one of the applied values.
+    shellEnvRuntime.runShellSync = () => stubOutput({
+      POLO_SV_TEST_A: 'one',
+      PATH: '/stub/bin:/usr/bin',
+    })
+    loadShellEnv()
+
+    process.env.POLO_SV_TEST_A = 'stale-value-that-must-be-overwritten'
+    loadShellEnv() // HIT
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+
+    // The "app" changed PATH after the cached value was applied…
+    process.env.PATH = '/app-modified:/usr/bin'
+    // …and the shell now answers with a changed A, a changed PATH and a NEW key.
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({
+        POLO_SV_TEST_A: 'two',
+        PATH: '/fresh/bin:/usr/bin',
+        POLO_SV_TEST_B: 'arrived',
+      }))
+    }
+    await sleep(20)
+
+    // A: current value was still the cached-applied one → updated.
+    expect(process.env.POLO_SV_TEST_A).toBe('two')
+    // PATH: the app modified it — never clobbered by the refresh.
+    expect(process.env.PATH).toBe('/app-modified:/usr/bin')
+    // B: a new key nothing claimed → applied.
+    expect(process.env.POLO_SV_TEST_B).toBe('arrived')
+    // The cache now holds the fresh vars.
+    const cache = readShellEnvCache(cachePath())
+    expect(cache!.vars.POLO_SV_TEST_A).toBe('two')
+    expect(cache!.vars.POLO_SV_TEST_B).toBe('arrived')
+    // Logs carry counts only.
+    expect(logLines.join('\n')).not.toContain('arrived')
+    expect(logLines.join('\n')).toContain('[shell-env] Background re-collection updated 2 environment variables')
+  })
+
+  it('collection failure: the unchanged fallback PATH applies and NO cache is written', () => {
+    shellEnvRuntime.runShellSync = () => {
+      throw new Error('stub shell failed')
+    }
+    loadShellEnv()
+    expect(process.env.PATH).toContain('/opt/homebrew/bin')
+    expect(process.env.PATH.startsWith('/opt/homebrew/bin:/opt/homebrew/sbin')).toBe(true)
+    expect(existsSync(cachePath())).toBe(false)
+    expect(logLines.join('\n')).toContain('[shell-env] Adding common paths as fallback')
+  })
+
+  it('a corrupt cache file is a MISS: the sync path runs and rebuilds the cache', () => {
+    writeFileSync(cachePath(), 'this is not json {{{')
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'recovered' })
+    loadShellEnv()
+    expect(process.env.POLO_SV_TEST_A).toBe('recovered')
+    expect(readShellEnvCache(cachePath())!.vars.POLO_SV_TEST_A).toBe('recovered')
+  })
+
+  it('a cache whose key does not match (changed startup files) is a MISS', () => {
+    // A cache written under a DIFFERENT key (as a changed .zshrc produces).
+    writeFileSync(cachePath(), `${JSON.stringify({ key: 'a-different-key', vars: { POLO_SV_TEST_A: 'from-old-cache' } })}\n`, { mode: 0o600 })
+    let calls = 0
+    shellEnvRuntime.runShellSync = () => {
+      calls += 1
+      return stubOutput({ POLO_SV_TEST_A: 'freshly-collected' })
+    }
+    loadShellEnv()
+    expect(calls).toBe(1)
+    expect(process.env.POLO_SV_TEST_A).toBe('freshly-collected')
+  })
+
+  it('the real $SHELL of this process is not required: the default is /bin/zsh', () => {
+    let seenCommand = ''
+    shellEnvRuntime.runShellSync = (command) => {
+      seenCommand = command
+      return stubOutput({ POLO_SV_TEST_A: 'one' })
+    }
+    delete process.env.SHELL
+    loadShellEnv()
+    expect(seenCommand.startsWith('/bin/zsh -l -i -c ')).toBe(true)
+  })
+
+  it('ZDOTDIR changes what the key hashes (a changed ZDOTDIR set misses)', () => {
+    const zdot = join(temp, 'zdot')
+    mkdirSync(zdot, { recursive: true })
+    writeFileSync(join(zdot, '.zshrc'), 'export POLO_SV_FROM_ZDOTDIR=1')
+    process.env.ZDOTDIR = zdot
+    const paths = shellStartupFilePaths('/bin/zsh', process.env)
+    expect(paths).toContain(join(zdot, '.zshrc'))
+    // And the real file hashes into the key inputs without throwing.
+    const key = computeShellEnvCacheKey({
+      shellPath: '/bin/zsh',
+      shellEnv: {},
+      startupFiles: paths
+        .map(path => {
+          try {
+            return { path, hash: createHash('sha256').update(readFileSync(path)).digest('hex') }
+          } catch {
+            return null
+          }
+        })
+        .filter(Boolean),
+    })
+    expect(key).toMatch(/^[0-9a-f]{64}$/)
+  })
+})

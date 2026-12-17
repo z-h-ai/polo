@@ -7,9 +7,30 @@
  * This module loads the user's full shell environment by spawning their
  * login shell and extracting environment variables. This ensures tools
  * like Homebrew (gh, brew), nvm, pyenv, etc. are available to the agent.
+ *
+ * POO-413 (PERF-M3): the collection used to run SYNCHRONOUSLY on every
+ * startup (~570 ms of main-process block). Now the startup path applies a
+ * cache (`<userData>/shell-env-cache.json`) when the cache key still matches
+ * — shell path + the fixed child env + the CONTENT hashes of the shell's
+ * startup files — and re-collects in the background: differences are folded
+ * back into `process.env` only where the current value is still exactly the
+ * cached-applied one, and the cache is rewritten. A cache miss takes the
+ * unchanged synchronous path and writes the cache; a collection failure
+ * takes the unchanged fallback PATH and writes nothing. The synchronous
+ * signature, the call site, the skip rules (non-macOS, dev mode) and every
+ * user-visible behavior are unchanged. Logs carry counts only — never a
+ * variable value.
  */
 
-import { execSync } from 'child_process'
+import { exec, execSync } from 'child_process'
+import type { ExecOptionsWithStringEncoding, ExecSyncOptionsWithStringEncoding } from 'child_process'
+import { createHash } from 'crypto'
+import { readFileSync } from 'fs'
+import { homedir } from 'os'
+import { join } from 'path'
+import { app } from 'electron'
+import { atomicWriteFileSync } from '@polo-ai/shared/utils'
+import { withDevInstanceDir } from './compile-cache'
 import { mainLog } from './logger'
 
 // Environment variables that should NOT be imported from the shell
@@ -18,12 +39,240 @@ const shouldSkipEnvVar = (key: string): boolean => {
   return key.startsWith('VITE_')
 }
 
+/** The marker separating shell startup noise from the env output. */
+const ENV_START_MARKER = '__ENV_START__'
+
+/** The spawned command — byte-identical to the pre-POO-413 one. */
+const shellEnvCommandOf = (shell: string): string =>
+  `${shell} -l -i -c 'echo ${ENV_START_MARKER} && env'`
+
+/**
+ * The FIXED environment handed to the spawned shell — a whole replacement
+ * (no PATH), exactly the pre-POO-413 seven items. Its values are part of the
+ * cache key, so a changed HOME/SHELL/TMPDIR misses the cache (PERFM-10).
+ */
+function shellChildEnv(shell: string): Record<string, string | undefined> {
+  return {
+    HOME: process.env.HOME,
+    USER: process.env.USER,
+    SHELL: shell,
+    TERM: 'xterm-256color',
+    TMPDIR: process.env.TMPDIR,
+    // Prevent macOS from showing "Install Command Line Developer Tools" dialog
+    // when the shell hits the /usr/bin/git shim on systems without Xcode CLT
+    APPLE_SUPPRESS_DEVELOPER_TOOL_POPUP: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  }
+}
+
+const SHELL_SYNC_TIMEOUT_MS = 5000
+
+// ── pure helpers (unit-tested directly) ─────────────────────────────────────
+
+/**
+ * Parse the env output AFTER the marker — verbatim-equivalent to the
+ * pre-POO-413 inline loop (`split(__ENV_START__)[1]`, trim, one var per
+ * `key=value` line, `=` must sit past index 0). Returns the RAW map; the
+ * VITE_ filter lives in {@link applyShellEnvVars} exactly where the old code
+ * skipped them while setting.
+ */
+export function parseShellEnvOutput(output: string): Record<string, string> {
+  const vars: Record<string, string> = {}
+  const envSection = output.split(ENV_START_MARKER)[1] || ''
+  for (const line of envSection.trim().split('\n')) {
+    const eq = line.indexOf('=')
+    if (eq > 0) {
+      vars[line.substring(0, eq)] = line.substring(eq + 1)
+    }
+  }
+  return vars
+}
+
+/**
+ * Merge vars into `process.env`, skipping VITE_ (the rule the old loop
+ * applied). Returns the number of variables applied — the count the old code
+ * logged.
+ */
+export function applyShellEnvVars(vars: Record<string, string>): number {
+  let count = 0
+  for (const key of Object.keys(vars)) {
+    if (shouldSkipEnvVar(key)) continue
+    process.env[key] = vars[key]
+    count++
+  }
+  return count
+}
+
+/** One content-hashed startup file: path + SHA-256 of its bytes. */
+export interface ShellStartupFileHash {
+  path: string
+  hash: string
+}
+
+export interface ShellEnvCacheKeyInputs {
+  shellPath: string
+  /** The exact env handed to the spawned shell (the fixed seven items). */
+  shellEnv: Record<string, string | undefined>
+  /** Content-hashed startup files (hash, never mtime). */
+  startupFiles: ShellStartupFileHash[]
+}
+
+/**
+ * SHA-256 over the cache-key inputs. Serialization is built with a fixed
+ * field order (env keys sorted) so the same inputs always hash the same.
+ */
+export function computeShellEnvCacheKey(inputs: ShellEnvCacheKeyInputs): string {
+  const envPart = Object.keys(inputs.shellEnv)
+    .sort()
+    .map(key => `${key}=${inputs.shellEnv[key] ?? ''}`)
+    .join('\u0000')
+  const filesPart = inputs.startupFiles
+    .map(file => `${file.path}\u0000${file.hash}`)
+    .join('\u0000')
+  return createHash('sha256')
+    .update(`${inputs.shellPath}\u0001${envPart}\u0001${filesPart}`)
+    .digest('hex')
+}
+
+/** zsh's home group — a parent ZDOTDIR replaces it (the /etc group stays). */
+const ZSH_HOME_STARTUP_FILES = ['.zshenv', '.zprofile', '.zshrc', '.zlogin']
+/** bash: `/etc/profile` plus the home group. */
+const BASH_STARTUP_FILES = ['/etc/profile', '.bash_profile', '.bashrc', '.profile']
+
+/**
+ * The startup files whose content the cache key hashes — the files a
+ * login+interactive shell sources: the zsh list by default (the macOS
+ * default shell and this module's fallback), the bash list when the shell is
+ * bash. A parent `ZDOTDIR` replaces the HOME group with `$ZDOTDIR/...` (the
+ * /etc group is untouched). Missing files simply don't exist — the caller
+ * hashes what it can read.
+ */
+export function shellStartupFilePaths(shellPath: string, parentEnv: { ZDOTDIR?: string }): string[] {
+  const base = shellPath.split('/').pop() ?? ''
+  const isBash = base.startsWith('bash')
+  const homeGroupBase = !isBash && parentEnv.ZDOTDIR ? parentEnv.ZDOTDIR : homedir()
+  const homeGroup = isBash
+    ? BASH_STARTUP_FILES.slice(1)
+    : ZSH_HOME_STARTUP_FILES
+  const systemFiles = isBash ? [BASH_STARTUP_FILES[0]!] : ['/etc/zshenv', '/etc/zprofile', '/etc/zshrc']
+  return [
+    ...systemFiles,
+    ...homeGroup.map(file => join(homeGroupBase, file)),
+  ]
+}
+
+/** SHA-256 of each readable startup file; unreadable == absent (deterministic). */
+function hashStartupFiles(paths: string[]): ShellStartupFileHash[] {
+  const files: ShellStartupFileHash[] = []
+  for (const path of paths) {
+    try {
+      const content = readFileSync(path)
+      files.push({ path, hash: createHash('sha256').update(content).digest('hex') })
+    } catch {
+      // Missing or unreadable file: not part of the key. Deterministic per
+      // host — a file appearing or changing content changes the key.
+    }
+  }
+  return files
+}
+
+/**
+ * The entries where `fresh` differs from `cached`: changed values and keys
+ * fresh introduces. Keys fresh DROPPED are differences too, but they carry no
+ * writable value — the refresh never deletes from `process.env`; a dropped
+ * key simply leaves the rewritten cache (so the NEXT launch stops applying
+ * it).
+ */
+export function diffShellEnv(
+  cached: Record<string, string>,
+  fresh: Record<string, string>,
+): Array<{ key: string; value: string }> {
+  const changes: Array<{ key: string; value: string }> = []
+  for (const key of Object.keys(fresh)) {
+    if (fresh[key] !== cached[key]) changes.push({ key, value: fresh[key] })
+  }
+  return changes
+}
+
+// ── the cache file ───────────────────────────────────────────────────────────
+
+export interface ShellEnvCacheFile {
+  key: string
+  vars: Record<string, string>
+}
+
+const SHELL_ENV_CACHE_FILE_NAME = 'shell-env-cache.json'
+
+/** The cache sits in the FINAL user data dir — the same instance-suffix rule
+ * the bootstrap entry applies (the main bundle's later `setPath` would not
+ * cover a cache written at index.ts:3). */
+function shellEnvCacheFilePath(userDataPath: string): string {
+  return join(withDevInstanceDir(userDataPath, process.env.POLO_AI_INSTANCE), SHELL_ENV_CACHE_FILE_NAME)
+}
+
+/**
+ * Read the cache. ANY problem — missing file, unreadable, invalid JSON, wrong
+ * shape, non-string values — is a miss (rule 04).
+ */
+export function readShellEnvCache(path: string): ShellEnvCacheFile | null {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf-8')) as unknown
+    if (typeof parsed !== 'object' || parsed === null) return null
+    const { key, vars } = parsed as Record<string, unknown>
+    if (typeof key !== 'string' || typeof vars !== 'object' || vars === null) return null
+    const cleanVars: Record<string, string> = {}
+    for (const [name, value] of Object.entries(vars)) {
+      if (typeof value !== 'string') return null
+      cleanVars[name] = value
+    }
+    return { key, vars: cleanVars }
+  } catch {
+    return null
+  }
+}
+
+/** Atomic write (shared util writes + chmods 0600 in one step). Throws on failure. */
+function writeShellEnvCache(path: string, cache: ShellEnvCacheFile): void {
+  atomicWriteFileSync(path, `${JSON.stringify({ key: cache.key, vars: cache.vars })}\n`, 0o600)
+}
+
+// ── runtime seams (the EXTRACT_DOCUMENT_TEXT_LIMITS pattern: mutable bundle
+// properties so bun tests stub Electron and the shells without spawning any) ─
+
+export const shellEnvRuntime = {
+  /** The user data dir; `null` when Electron cannot provide one (no cache). */
+  getUserDataPath: (): string | null => {
+    try {
+      return app.getPath('userData')
+    } catch {
+      return null
+    }
+  },
+  /** The synchronous collection — the cache-miss path (unchanged behavior). */
+  runShellSync: (command: string, options: ExecSyncOptionsWithStringEncoding): string =>
+    execSync(command, options),
+  /** The asynchronous re-collection — the cache-hit refresh (never blocks the loop). */
+  runShellAsync: (
+    command: string,
+    options: ExecOptionsWithStringEncoding,
+    onResult: (error: Error | null, stdout: string | undefined) => void,
+  ): void => {
+    exec(command, options, (error, stdout) => onResult(error ?? null, stdout))
+  },
+  /** Delay before the background refresh (tests set 0). */
+  refreshDelayMs: 2_000,
+}
+
+// ── startup flow ─────────────────────────────────────────────────────────────
+
 /**
  * Load the user's shell environment and merge it into process.env
  *
  * This should be called early in app startup, before creating any agents.
  * It spawns the user's login shell to get the full environment including
- * PATH modifications from .zshrc, .bashrc, .zprofile, etc.
+ * PATH modifications from .zprofile, .bashrc, etc. — synchronously ONLY on a
+ * cache miss; on a hit the cached environment applies instantly and the same
+ * command re-collects in the background (PERF-M3).
  */
 export function loadShellEnv(): void {
   // Only needed on macOS where GUI apps have minimal environment
@@ -40,41 +289,40 @@ export function loadShellEnv(): void {
   const shell = process.env.SHELL || '/bin/zsh'
   mainLog.info(`[shell-env] Loading environment from ${shell}`)
 
+  const userDataPath = shellEnvRuntime.getUserDataPath()
+  const cachePath = userDataPath !== null ? shellEnvCacheFilePath(userDataPath) : null
+  const cacheKey = computeShellEnvCacheKey({
+    shellPath: shell,
+    shellEnv: shellChildEnv(shell),
+    startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env)),
+  })
+
+  const cached = cachePath !== null ? readShellEnvCache(cachePath) : null
+  if (cached !== null && cached.key === cacheKey) {
+    // HIT: apply the cached environment synchronously — no shell spawn on the
+    // startup path — then re-collect in the background with the SAME command,
+    // the same fixed env and the same 5 s budget.
+    const applied = applyShellEnvVars(cached.vars)
+    mainLog.info(`[shell-env] Applied ${applied} cached environment variables`)
+    if (process.env.PATH) {
+      const pathCount = process.env.PATH.split(':').length
+      mainLog.info(`[shell-env] PATH has ${pathCount} entries`)
+    }
+    if (cachePath !== null) scheduleShellEnvRefresh(shell, cacheKey, cached.vars, cachePath)
+    return
+  }
+
   try {
-    // Run login shell to get full environment
-    // -l = login shell (sources profile files like .zprofile)
-    // -i = interactive shell (sources rc files like .zshrc)
-    // We use a marker to separate shell startup output from env output
-    const output = execSync(`${shell} -l -i -c 'echo __ENV_START__ && env'`, {
+    // Run login shell to get full environment (unchanged miss path)
+    const output = shellEnvRuntime.runShellSync(shellEnvCommandOf(shell), {
       encoding: 'utf-8',
-      timeout: 5000,
-      env: {
-        HOME: process.env.HOME,
-        USER: process.env.USER,
-        SHELL: shell,
-        TERM: 'xterm-256color',
-        TMPDIR: process.env.TMPDIR,
-        // Prevent macOS from showing "Install Command Line Developer Tools" dialog
-        // when the shell hits the /usr/bin/git shim on systems without Xcode CLT
-        APPLE_SUPPRESS_DEVELOPER_TOOL_POPUP: '1',
-        GIT_TERMINAL_PROMPT: '0',
-      },
+      timeout: SHELL_SYNC_TIMEOUT_MS,
+      env: shellChildEnv(shell),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
-    // Parse environment after marker and set variables (excluding blocked ones)
-    const envSection = output.split('__ENV_START__')[1] || ''
-    let count = 0
-    for (const line of envSection.trim().split('\n')) {
-      const eq = line.indexOf('=')
-      if (eq > 0) {
-        const key = line.substring(0, eq)
-        if (shouldSkipEnvVar(key)) continue
-        const value = line.substring(eq + 1)
-        process.env[key] = value
-        count++
-      }
-    }
+    const vars = parseShellEnvOutput(output)
+    const count = applyShellEnvVars(vars)
 
     mainLog.info(`[shell-env] Loaded ${count} environment variables`)
 
@@ -83,8 +331,18 @@ export function loadShellEnv(): void {
       const pathCount = process.env.PATH.split(':').length
       mainLog.info(`[shell-env] PATH has ${pathCount} entries`)
     }
+
+    if (cachePath !== null) {
+      try {
+        writeShellEnvCache(cachePath, { key: cacheKey, vars })
+      } catch (writeError) {
+        // A failed cache write never affects startup (rule 04).
+        mainLog.warn('[shell-env] Could not write the environment cache')
+      }
+    }
   } catch (error) {
-    // Don't fail app startup if shell env loading fails
+    // Don't fail app startup if shell env loading fails — the fallback below
+    // is the pre-POO-413 one, byte-identical, and NO cache is written.
     mainLog.warn(`[shell-env] Failed to load shell environment: ${error}`)
     mainLog.warn('[shell-env] Adding common paths as fallback')
 
@@ -106,4 +364,74 @@ export function loadShellEnv(): void {
 
     process.env.PATH = newPath
   }
+}
+
+/**
+ * The cache-hit refresh: re-run the SAME command asynchronously (async exec —
+ * the wait never blocks the main loop), then fold differences back in. For
+ * every differing key the new value is written ONLY while `process.env[key]`
+ * is still exactly the value the cached environment applied at startup — a
+ * value anything else changed since is never clobbered. The cache is
+ * rewritten when the fresh collection differs OR the key drifted (startup
+ * files changed after launch); a failed re-collection only logs a warning
+ * and keeps everything as-is (rule 04).
+ */
+function scheduleShellEnvRefresh(
+  shell: string,
+  cacheKey: string,
+  cachedVars: Record<string, string>,
+  cachePath: string,
+): void {
+  setTimeout(() => {
+    shellEnvRuntime.runShellAsync(
+      shellEnvCommandOf(shell),
+      {
+        encoding: 'utf-8',
+        timeout: SHELL_SYNC_TIMEOUT_MS,
+        env: shellChildEnv(shell),
+      },
+      (error, stdout) => {
+        if (error !== null || typeof stdout !== 'string') {
+          mainLog.warn('[shell-env] Background re-collection failed; keeping the cached environment')
+          return
+        }
+        try {
+          const fresh = parseShellEnvOutput(stdout)
+          // Recompute the key against the CURRENT startup files: if they
+          // changed since launch, the fresh collection reflects them and the
+          // rewritten cache must carry the matching key (the next launch then
+          // hits instead of re-collecting).
+          const currentKey = computeShellEnvCacheKey({
+            shellPath: shell,
+            shellEnv: shellChildEnv(shell),
+            startupFiles: hashStartupFiles(shellStartupFilePaths(shell, process.env)),
+          })
+          const changes = diffShellEnv(cachedVars, fresh)
+          if (changes.length === 0 && currentKey === cacheKey) return
+
+          let applied = 0
+          for (const change of changes) {
+            if (cachedVars[change.key] !== undefined) {
+              // Changed value: write over the cached-applied value ONLY.
+              if (process.env[change.key] === cachedVars[change.key]) {
+                process.env[change.key] = change.value
+                applied++
+              }
+            } else if (process.env[change.key] === undefined) {
+              // Fresh introduces a key the cache never had: apply only when
+              // nothing else claimed it meanwhile.
+              process.env[change.key] = change.value
+              applied++
+            }
+          }
+          if (applied > 0) {
+            mainLog.info(`[shell-env] Background re-collection updated ${applied} environment variables`)
+          }
+          writeShellEnvCache(cachePath, { key: currentKey, vars: fresh })
+        } catch {
+          mainLog.warn('[shell-env] Background re-collection could not update the cache')
+        }
+      },
+    )
+  }, shellEnvRuntime.refreshDelayMs)
 }
