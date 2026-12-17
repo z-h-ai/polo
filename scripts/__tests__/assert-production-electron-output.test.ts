@@ -26,6 +26,7 @@ import {
   assertFirstScreenStaticClosureWithinBudget,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
+  assertRendererFontLicensesAreStaged,
   assertRendererHtmlFilesAreSelfContained,
   collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
@@ -34,6 +35,8 @@ import {
   findPiAgentImageMarkerProblems,
   FORBIDDEN_INDEX_HTML_STRINGS,
   PI_AGENT_IMAGE_PATCH_FILE,
+  RENDERER_FONT_LICENSE_FILES,
+  RENDERER_FONT_LICENSES_RELATIVE_DIR,
 } from '../assert-production-electron-output'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
@@ -685,8 +688,50 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
       return
     }
     expect(() => assertRendererHtmlFilesAreSelfContained(rendererDist)).not.toThrow()
+    expect(() => assertRendererFontLicensesAreStaged(rendererDist)).not.toThrow()
     const result = assertFirstScreenStaticClosureWithinBudget(rendererDist)
     expect(result.bytes).toBeGreaterThan(0)
     expect(result.bytes).toBeLessThanOrEqual(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)
+  })
+
+  it('staged OFL font license texts pass the license gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      const licenseDir = join(root, RENDERER_FONT_LICENSES_RELATIVE_DIR)
+      mkdirSync(licenseDir, { recursive: true })
+      for (const licenseFile of RENDERER_FONT_LICENSE_FILES) {
+        writeFileSync(
+          join(licenseDir, licenseFile),
+          'Copyright 2026 The Inter/JetBrains Mono Project Authors\nSIL OPEN FONT LICENSE Version 1.1\n',
+        )
+      }
+      const result = assertRendererFontLicensesAreStaged(root)
+      expect(result.files).toHaveLength(RENDERER_FONT_LICENSE_FILES.length)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing OFL font license text in the built output fails the gate closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/Font license text missing/)
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/POO-414 R1/)
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/copy-assets/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a staged file that is not the OFL text fails the gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      const licenseDir = join(root, RENDERER_FONT_LICENSES_RELATIVE_DIR)
+      mkdirSync(licenseDir, { recursive: true })
+      writeFileSync(join(licenseDir, RENDERER_FONT_LICENSE_FILES[0]!), 'placeholder')
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/SIL OPEN FONT LICENSE/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

@@ -509,6 +509,48 @@ export function assertRendererHtmlFilesAreSelfContained(
 export const VITE_MANIFEST_RELATIVE_PATH = '.vite/manifest.json'
 
 /**
+ * The renderer output subdirectory the OFL font license texts are staged into
+ * by apps/electron/scripts/copy-assets.ts (POO-414 R1). Vite never emits them
+ * (no code references the .txt files), so without that staging step the
+ * packaged fonts would ship without their required license text.
+ */
+export const RENDERER_FONT_LICENSES_RELATIVE_DIR = 'assets/fonts'
+
+/** The license texts that must accompany the self-hosted Inter / JetBrains Mono woff2 files. */
+export const RENDERER_FONT_LICENSE_FILES: readonly string[] = ['Inter-OFL.txt', 'JetBrainsMono-OFL.txt']
+
+/**
+ * Fail closed unless BOTH OFL font license texts are staged into the built
+ * renderer output. OFL 1.1 requires the license text to accompany any font
+ * distribution; the woff2 files reach dist via fonts.css, the .txt files only
+ * via the explicit copy step.
+ */
+export function assertRendererFontLicensesAreStaged(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { files: string[] } {
+  const files: string[] = []
+  for (const licenseFile of RENDERER_FONT_LICENSE_FILES) {
+    const licensePath = join(rendererDistDir, RENDERER_FONT_LICENSES_RELATIVE_DIR, licenseFile)
+    let content: string
+    try {
+      content = readFile(licensePath)
+    } catch {
+      throw new Error(
+        `Font license text missing from the built renderer output: ${licensePath} — the self-hosted fonts are OFL-licensed and the license text must ship with them (POO-414 R1); keep the copy step in apps/electron/scripts/copy-assets.ts.`,
+      )
+    }
+    if (!content.includes('SIL OPEN FONT LICENSE')) {
+      throw new Error(
+        `${licensePath} does not look like an OFL license text (no "SIL OPEN FONT LICENSE" header) — the staged file must be the verbatim OFL text (POO-414 R1).`,
+      )
+    }
+    files.push(licensePath)
+  }
+  return { files }
+}
+
+/**
  * The manifest key of the FIRST-SCREEN entry — the main window's page. Other
  * entries (playground, browser toolbar, …) are separate windows, not part of
  * the cold-start closure.
@@ -619,6 +661,10 @@ function main(): number {
   const htmlPages = assertRendererHtmlFilesAreSelfContained(rendererDistDir)
   console.log(
     `[assert-production-electron-output] ${htmlPages.files.length} built renderer page(s) self-contained: no Google Fonts origins, no localhost:8097.`,
+  )
+  const fontLicenses = assertRendererFontLicensesAreStaged(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] OFL font license texts staged: ${fontLicenses.files.map((f) => f.split('/').pop()).join(', ')}.`,
   )
   const closure = assertFirstScreenStaticClosureWithinBudget(rendererDistDir)
   console.log(
