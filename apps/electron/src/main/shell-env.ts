@@ -217,7 +217,8 @@ function shellEnvCacheFilePath(userDataPath: string): string {
 
 /**
  * Read the cache. ANY problem — missing file, unreadable, invalid JSON, wrong
- * shape, non-string values — is a miss (rule 04).
+ * shape, non-string values, an EMPTY vars map (L8: "hitting" an empty
+ * environment would never re-collect) — is a miss (rule 04).
  */
 export function readShellEnvCache(path: string): ShellEnvCacheFile | null {
   try {
@@ -230,6 +231,7 @@ export function readShellEnvCache(path: string): ShellEnvCacheFile | null {
       if (typeof value !== 'string') return null
       cleanVars[name] = value
     }
+    if (Object.keys(cleanVars).length === 0) return null
     return { key, vars: cleanVars }
   } catch {
     return null
@@ -372,11 +374,17 @@ export function loadShellEnv(): void {
     }
 
     if (cachePath !== null) {
-      try {
-        writeShellEnvCache(cachePath, { key: cacheKey, vars })
-      } catch (writeError) {
-        // A failed cache write never affects startup (rule 04).
-        mainLog.warn('[shell-env] Could not write the environment cache')
+      // L8: an EMPTY collection must not become a cache — the next launch
+      // would "hit" an empty environment and never re-collect.
+      if (Object.keys(vars).length === 0) {
+        mainLog.warn('[shell-env] The shell reported no variables; nothing was cached')
+      } else {
+        try {
+          writeShellEnvCache(cachePath, { key: cacheKey, vars })
+        } catch (writeError) {
+          // A failed cache write never affects startup (rule 04).
+          mainLog.warn('[shell-env] Could not write the environment cache')
+        }
       }
     }
   } catch (error) {
@@ -494,6 +502,12 @@ function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
         }
         try {
           const fresh = parseShellEnvOutput(stdout)
+          // L8: an EMPTY re-collection is treated like a failed one — caching
+          // it would blind every later launch into "hitting" nothing.
+          if (Object.keys(fresh).length === 0) {
+            mainLog.warn('[shell-env] Background re-collection produced no variables; keeping the cached environment')
+            return
+          }
           // Recompute the key against the FROZEN startup inputs (M1): the
           // same shell path, the same fixed child env and the same startup-
           // file PATHS — only the file hashes are re-taken. If a file changed

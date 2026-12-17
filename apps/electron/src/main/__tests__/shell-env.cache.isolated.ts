@@ -556,6 +556,46 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(readShellEnvCache(cachePath())!.vars.POLO_SV_TEST_A).toBe('recovered')
   })
 
+  it('an EMPTY synchronous collection is NOT cached (L8)', () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({})
+    loadShellEnv()
+    // Caching an empty environment would make the next launch "hit" nothing
+    // and never re-collect.
+    expect(existsSync(cachePath())).toBe(false)
+    expect(logLines.join('\n')).toContain('[shell-env] The shell reported no variables; nothing was cached')
+  })
+
+  it('a cache with EMPTY vars is a MISS (L8)', () => {
+    writeFileSync(cachePath(), `${JSON.stringify({ key: 'any-key', vars: {} })}\n`, { mode: 0o600 })
+    // The reader itself rejects an empty vars map…
+    expect(readShellEnvCache(cachePath())).toBeNull()
+    // …so the loader takes the sync path instead of "hitting" nothing.
+    let calls = 0
+    shellEnvRuntime.runShellSync = () => {
+      calls += 1
+      return stubOutput({ POLO_SV_TEST_A: 'freshly-collected' })
+    }
+    loadShellEnv()
+    expect(calls).toBe(1)
+    expect(process.env.POLO_SV_TEST_A).toBe('freshly-collected')
+  })
+
+  it('an EMPTY background re-collection keeps the cached environment and cache (L8)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one' })
+    loadShellEnv() // MISS
+    const cacheBefore = readShellEnvCache(cachePath())
+
+    loadShellEnv() // HIT
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({}))
+    }
+    await sleep(20)
+
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    expect(logLines.join('\n')).toContain('[shell-env] Background re-collection produced no variables; keeping the cached environment')
+    expect(readShellEnvCache(cachePath())).toEqual(cacheBefore)
+  })
+
   it('a cache whose key does not match (changed startup files) is a MISS', () => {
     // A cache written under a DIFFERENT key (as a changed .zshrc produces).
     writeFileSync(cachePath(), `${JSON.stringify({ key: 'a-different-key', vars: { POLO_SV_TEST_A: 'from-old-cache' } })}\n`, { mode: 0o600 })
