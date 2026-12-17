@@ -1,6 +1,7 @@
 /**
- * POO-304 (D8) — the first leak-guard for the two vendored Office preview
- * patches (Plan: 「标记单测进 CI」):
+ * POO-304 (D8) — the first leak-guard for the three vendored dependency
+ * patches (the two Office preview libraries, plus the POO-399 pi-coding-agent
+ * image-library patch; Plan: 「标记单测进 CI」):
  *
  * - the pinned packages are installed AND carry the patch markers in
  *   `node_modules` — a fresh install that skipped the `postinstall` applier

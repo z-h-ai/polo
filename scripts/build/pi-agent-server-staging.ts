@@ -21,9 +21,10 @@ import { piAgentServerBuildArgs } from './pi-build-args.ts'
  * bundle: the dependency patch (patches/@mariozechner__pi-coding-agent@0.73.1.patch)
  * prepends "the directory of this module itself" to the library's wasm
  * fallback list, and in the packaged bundle that directory is exactly the
- * staged resource dir. Without this file every assistant image read in a
- * packaged app reports the honest "component unavailable" message instead
- * of showing the image.
+ * staged resource dir. Without this file the image library is unavailable in
+ * a packaged app: image reads skip decode/resize — images within the inline
+ * byte budget are still sent as-is, and only images over that budget are
+ * omitted with the honest "component unavailable" message.
  */
 export const PI_AGENT_IMAGE_WASM_FILE = 'photon_rs_bg.wasm'
 

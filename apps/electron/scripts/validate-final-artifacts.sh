@@ -326,9 +326,10 @@ validate_app_bundle() {
       fi
     done
     # POO-399: the photon image-library wasm must ship next to the pi agent
-    # bundle — without it every assistant image read in the packaged app
-    # reports "component unavailable" (existence and non-empty only; the
-    # build-tail assertion verifies the bundle markers). Previous-release
+    # bundle — without it image reads skip decode/resize: images within the
+    # inline byte budget are still sent as-is, and only images over that
+    # budget report "component unavailable" (existence and non-empty only;
+    # the build-tail assertion verifies the bundle markers). Previous-release
     # upgrade preflights pass false for this gate, so published predecessors
     # without the artifact still validate.
     local photon_wasm="$app_root/resources/pi-agent-server/photon_rs_bg.wasm"

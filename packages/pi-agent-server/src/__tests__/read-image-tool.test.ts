@@ -24,11 +24,10 @@
  */
 
 import { describe, expect, it } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { createReadToolDefinition } from '@mariozechner/pi-coding-agent'
-
-/** The byte-limit of the inline image budget (dist/utils/image-resize.js:3-4). */
-const INLINE_IMAGE_MAX_BYTES = 4.5 * 1024 * 1024
 
 interface MemoryFile {
   bytes: Buffer
@@ -253,9 +252,40 @@ describe('read tool image path with the image library available (POO-399)', () =
     expect(result.content.join('')).not.toContain('Current model does not support images')
   })
 
-  it('the byte limit constant matches the upstream inline image budget', () => {
+  it('the byte budget the boundary tests rely on equals the upstream DEFAULT_MAX_BYTES', () => {
     // Guards the boundary tests in read-image-unavailable.isolated.ts against
-    // a silent upstream change of DEFAULT_MAX_BYTES.
-    expect(INLINE_IMAGE_MAX_BYTES).toBe(4_718_592)
+    // a silent upstream change of DEFAULT_MAX_BYTES. The package does NOT
+    // export the constant, so read it out of the installed dist source
+    // (dist/utils/image-resize.js:3-4) — the value the runtime actually uses.
+    const source = readFileSync(
+      join(
+        import.meta.dir,
+        '..',
+        '..',
+        '..',
+        '..',
+        'node_modules',
+        '@mariozechner',
+        'pi-coding-agent',
+        'dist',
+        'utils',
+        'image-resize.js',
+      ),
+      'utf-8',
+    )
+    const match = /const DEFAULT_MAX_BYTES\s*=\s*([\d.\s*()+-]+);/.exec(source)
+    if (!match) {
+      throw new Error(
+        'DEFAULT_MAX_BYTES not found in the installed pi-coding-agent dist/utils/image-resize.js — re-derive the byte-budget guard in the tests',
+      )
+    }
+    // The upstream initializer is a numeric expression (e.g. `4.5 * 1024 * 1024`);
+    // multiply its factors. Any factor that stops being a plain number yields
+    // NaN and fails the comparison loudly.
+    const upstreamMaxBytes = match[1]!
+      .split('*')
+      .map((factor) => Number(factor.trim()))
+      .reduce((product, factor) => product * factor)
+    expect(upstreamMaxBytes).toBe(4_718_592)
   })
 })
