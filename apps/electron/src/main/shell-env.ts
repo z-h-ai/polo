@@ -310,11 +310,15 @@ export function loadShellEnv(): void {
     // H1: snapshot the PRE-application values of every applied key first —
     // when the re-collection reports a key the shell DROPPED, the cached
     // injection is undone by restoring this snapshot (guarded, below).
-    // VITE_ keys are never applied, so they are not restore targets.
+    // VITE_ keys are never applied, so they are not restore targets. The
+    // guard starts as the applied values themselves (H2: the app can
+    // re-anchor it via registerShellEnvBaseline).
     const baseline: Record<string, string | undefined> = {}
+    const guard: Record<string, string> = {}
     for (const key of Object.keys(cached.vars)) {
       if (shouldSkipEnvVar(key)) continue
       baseline[key] = process.env[key]
+      guard[key] = cached.vars[key]!
     }
     const applied = applyShellEnvVars(cached.vars)
     mainLog.info(`[shell-env] Applied ${applied} cached environment variables`)
@@ -322,9 +326,12 @@ export function loadShellEnv(): void {
       const pathCount = process.env.PATH.split(':').length
       mainLog.info(`[shell-env] PATH has ${pathCount} entries`)
     }
-    scheduleShellEnvRefresh({ shell, cacheKey, cachedVars: cached.vars, cachePath, baseline })
+    activeShellEnvRefresh = { shell, cacheKey, cachedVars: cached.vars, cachePath, baseline, guard, layerPrefix: {} }
+    scheduleShellEnvRefresh(activeShellEnvRefresh)
     return
   }
+  // Every non-hit path (miss, failure) leaves nothing to re-anchor.
+  activeShellEnvRefresh = null
 
   try {
     // Run login shell to get full environment (unchanged miss path)
@@ -381,7 +388,8 @@ export function loadShellEnv(): void {
 }
 
 /** Everything ONE cache-hit launch's background refresh needs (H1: the
- * pre-application snapshot rides along for the deletion restore). */
+ * pre-application snapshot rides along for the deletion restore; H2: the
+ * re-anchorable guard and the app's layered prefixes). */
 interface ShellEnvRefreshInputs {
   shell: string
   cacheKey: string
@@ -390,24 +398,63 @@ interface ShellEnvRefreshInputs {
   /** Pre-application `process.env` values of the applied keys — the restore
    * targets when the re-collection reports a key the shell dropped. */
   baseline: Record<string, string | undefined>
+  /** The values the fold-back guard compares against: the applied values,
+   * re-anchored by {@link registerShellEnvBaseline} when the app layers onto
+   * them after startup. */
+  guard: Record<string, string>
+  /** Prefixes the app layered ON TOP of an anchored value (its bin dirs in
+   * front of the shell PATH) — re-applied when a fresh value folds in. */
+  layerPrefix: Record<string, string>
+}
+
+/** The refresh state of the CURRENT launch's cache hit; `null` everywhere
+ * else (miss, failure, skips). {@link registerShellEnvBaseline} re-anchors
+ * it from the app side. */
+let activeShellEnvRefresh: ShellEnvRefreshInputs | null = null
+
+/**
+ * H2: re-anchor the fold-back guard for keys the app legitimately layers
+ * onto right after {@link loadShellEnv} (main/index.ts prepends its bundled
+ * bin dirs to PATH). Without this the guard — which insists on the exact
+ * cached-applied value — would refuse every future fold-back and a PATH
+ * changed outside the hashed startup files would stay stale for the whole
+ * process lifetime. A PURE layer on top of the anchored value (a prefix) is
+ * separated and remembered: folding a drifted value in keeps the layer in
+ * front, matching what a fresh (miss-path) launch would produce. An OPAQUE
+ * modification cannot be separated — the old anchor stays and the guard
+ * keeps refusing to clobber the app-owned value. No-op when the launch took
+ * a non-hit path (nothing to re-anchor).
+ */
+export function registerShellEnvBaseline(keys: string[]): void {
+  const refresh = activeShellEnvRefresh
+  if (refresh === null) return
+  for (const key of keys) {
+    const current = process.env[key]
+    if (typeof current !== 'string') continue
+    const anchor = refresh.guard[key]
+    if (anchor !== undefined && current.endsWith(anchor)) {
+      refresh.layerPrefix[key] = current.slice(0, current.length - anchor.length)
+      refresh.guard[key] = current
+    }
+  }
 }
 
 /**
  * The cache-hit refresh: re-run the SAME command asynchronously (async exec —
  * the wait never blocks the main loop), then fold differences back in. For
  * every differing key the new value is written ONLY while `process.env[key]`
- * is still exactly the value the cached environment applied at startup — a
- * value anything else changed since is never clobbered. A key the fresh
- * collection DROPPED is a difference too: while the process still carries
- * exactly the cached-applied value, the injection is undone by restoring the
- * pre-application snapshot (H1). The cache is rewritten whenever the fresh
- * collection differs OR the key drifted (startup files changed after launch)
- * — deletions included, so a removed variable cannot be re-applied on the
- * next launch; a failed re-collection only logs a warning and keeps
- * everything as-is (rule 04).
+ * is still exactly the anchored (applied, or re-anchored by
+ * {@link registerShellEnvBaseline}) value — a value anything else changed
+ * since is never clobbered. A key the fresh collection DROPPED is a
+ * difference too: while the process still carries exactly the anchored
+ * value, the injection is undone by restoring the pre-application snapshot
+ * (H1). The cache is rewritten whenever the fresh collection differs OR the
+ * key drifted (startup files changed after launch) — deletions included, so
+ * a removed variable cannot be re-applied on the next launch; a failed
+ * re-collection only logs a warning and keeps everything as-is (rule 04).
  */
 function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
-  const { shell, cacheKey, cachedVars, cachePath, baseline } = inputs
+  const { shell, cacheKey, cachedVars, cachePath, baseline, guard, layerPrefix } = inputs
   setTimeout(() => {
     shellEnvRuntime.runShellAsync(
       shellEnvCommandOf(shell),
@@ -439,11 +486,11 @@ function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
           for (const change of changes) {
             if (change.value === null) {
               // Fresh DROPPED a key the cache had (H1): undo the injection
-              // only while the process still carries exactly the cached-
-              // applied value — restore the pre-application snapshot.
+              // only while the process still carries exactly the anchored
+              // value — restore the pre-application snapshot.
               if (
                 cachedVars[change.key] !== undefined &&
-                process.env[change.key] === cachedVars[change.key]
+                process.env[change.key] === guard[change.key]
               ) {
                 const original = baseline[change.key]
                 if (original === undefined) delete process.env[change.key]
@@ -451,9 +498,12 @@ function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
                 applied++
               }
             } else if (cachedVars[change.key] !== undefined) {
-              // Changed value: write over the cached-applied value ONLY.
-              if (process.env[change.key] === cachedVars[change.key]) {
-                process.env[change.key] = change.value
+              // Changed value: write over the anchored value ONLY, keeping
+              // any prefix the app layered on top of it (H2).
+              const anchor = guard[change.key]
+              if (anchor !== undefined && process.env[change.key] === anchor) {
+                const prefix = layerPrefix[change.key]
+                process.env[change.key] = prefix !== undefined ? prefix + change.value : change.value
                 applied++
               }
             } else if (process.env[change.key] === undefined) {

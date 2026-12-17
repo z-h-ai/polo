@@ -47,6 +47,7 @@ const {
   loadShellEnv,
   parseShellEnvOutput,
   readShellEnvCache,
+  registerShellEnvBaseline,
   shellEnvRuntime,
   shellStartupFilePaths,
 } = await import('../shell-env')
@@ -321,8 +322,8 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
 
   it('HIT with differences: fold-back only under the guard, then the cache is rewritten', async () => {
     // MISS first (writes the cache), then a HIT, then the background
-    // collection answers a CHANGED environment while the app has also changed
-    // one of the applied values.
+    // collection answers a CHANGED environment while the app has also LAYERED
+    // onto the applied PATH (re-anchoring the guard, like main/index.ts).
     shellEnvRuntime.runShellSync = () => stubOutput({
       POLO_SV_TEST_A: 'one',
       PATH: '/stub/bin:/usr/bin',
@@ -333,8 +334,10 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     loadShellEnv() // HIT
     expect(process.env.POLO_SV_TEST_A).toBe('one')
 
-    // The "app" changed PATH after the cached value was applied…
-    process.env.PATH = '/app-modified:/usr/bin'
+    // The "app" prepended its own dir onto the applied PATH and re-anchored
+    // the refresh guard — exactly what main/index.ts does for its bin dirs.
+    process.env.PATH = `/app-layered:${process.env.PATH}`
+    registerShellEnvBaseline(['PATH'])
     // …and the shell now answers with a changed A, a changed PATH and a NEW key.
     shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
       onResult(null, stubOutput({
@@ -347,8 +350,9 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
 
     // A: current value was still the cached-applied one → updated.
     expect(process.env.POLO_SV_TEST_A).toBe('two')
-    // PATH: the app modified it — never clobbered by the refresh.
-    expect(process.env.PATH).toBe('/app-modified:/usr/bin')
+    // PATH: the drift folded in AND the app's layer stays in front (H2) —
+    // a PATH changed outside the hashed startup files reaches this process.
+    expect(process.env.PATH).toBe('/app-layered:/fresh/bin:/usr/bin')
     // B: a new key nothing claimed → applied.
     expect(process.env.POLO_SV_TEST_B).toBe('arrived')
     // The cache now holds the fresh vars.
@@ -357,7 +361,26 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(cache!.vars.POLO_SV_TEST_B).toBe('arrived')
     // Logs carry counts only.
     expect(logLines.join('\n')).not.toContain('arrived')
-    expect(logLines.join('\n')).toContain('[shell-env] Background re-collection updated 2 environment variables')
+    expect(logLines.join('\n')).toContain('[shell-env] Background re-collection updated 3 environment variables')
+  })
+
+  it('HIT with an OPAQUE app modification of PATH (no re-anchor): the refresh never clobbers it', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ PATH: '/stub/bin:/usr/bin' })
+    loadShellEnv()
+    loadShellEnv() // HIT
+
+    // The app replaced the applied PATH wholesale WITHOUT registering a
+    // baseline: the guard cannot separate an app-owned value from drift, so
+    // it keeps refusing to overwrite it.
+    process.env.PATH = '/app-modified:/usr/bin'
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ PATH: '/fresh/bin:/usr/bin' }))
+    }
+    await sleep(20)
+
+    expect(process.env.PATH).toBe('/app-modified:/usr/bin')
+    // The drift IS a difference — the cache still moves forward.
+    expect(readShellEnvCache(cachePath())!.vars.PATH).toBe('/fresh/bin:/usr/bin')
   })
 
   it('HIT and the shell DROPPED a key: the injection is undone and the rewritten cache loses the key (H1)', async () => {
