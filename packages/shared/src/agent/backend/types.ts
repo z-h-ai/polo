@@ -895,6 +895,13 @@ export interface AgentBackend {
   attachSessionFolderMemory(memory: import('../core/local-access-scope.ts').FolderMemory): void;
 
   /**
+   * POO-425 (rule 05): bind the scope the persistent 「以后都不再问」 grants
+   * belong to (project = space+project, else workspace). Called by the
+   * SessionManager after agent creation; `null` disables persistent memory.
+   */
+  setRememberedGrantScope(scope: import('../core/remembered-grants.ts').RememberedGrantScope | null): void;
+
+  /**
    * POO-358 (POL-379): per-turn capability flag — whether this turn may WRITE
    * the project's files & facts. Gates ONLY `upload_project_files` and
    * `project_context_suggest` visibility; search/read/inspect stay. The

@@ -85,44 +85,12 @@ const PERSONAL_FOLDER_LABELS: Record<string, string> = {
 const COMPUTER_SEARCH_LABEL = '整台电脑';
 
 /**
- * Guidance text for the model. POO-425: the legacy `blanketScan` / `appData` /
- * `otherProject` / `denied` / `unattended` fields are kept temporarily with
- * their signatures unchanged (the Pi / Claude backends still reference them;
- * a later unit migrates those call sites) — but their wording no longer tells
- * the model to ask the user to attach files or paste full paths. The new
- * `requestDenied` / `unattendedRequest` fields are worded for the target-based
- * confirm model and are what new call sites should use.
+ * Guidance text for the model. POO-425: every model-facing refusal is
+ * target-aware. The legacy `blanketScan` / `appData` / `otherProject` /
+ * `denied` / `unattended` fields are gone — U6 migrated the Pi / Claude call
+ * sites (and their tests) to these two fields.
  */
 export const LOCAL_ACCESS_GUIDANCE = {
-  blanketScan:
-    'Blocked by Polo: this command would search the whole home directory ' +
-    '(or a whole-disk or app-data location). Do not retry with another broad path. ' +
-    "Look inside the session folder, the attached files, the working directory and the project's own files first. " +
-    'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads. ' +
-    'Otherwise ask the user where the file is.',
-  appData: (path: string, operand?: string) =>
-    `Blocked by Polo: "${path}" belongs to another app or a cloud drive container. ` +
-    'Polo only reads it when the user explicitly provides it. Do not work around this. ' +
-    'If you need it, ask the user where the file is.' +
-    // POO-375: the RAW operand that triggered the block — a relative bare
-    // word resolves against the session bases into a path the model never
-    // wrote; showing the original token keeps the guidance debuggable.
-    (operand ? ` (triggered by operand: '${operand}')` : ''),
-  otherProject: (path: string, operand?: string) =>
-    `Blocked by Polo: "${path}" belongs to another space or project. ` +
-    "Use that project's own tools instead. Do not work around this." +
-    // POO-375: the RAW operand that triggered the block (see appData).
-    (operand ? ` (triggered by operand: '${operand}')` : ''),
-  // Deny outcomes of a confirm request: agent-side decisions (the user chose
-  // 不允许, or the session is unattended) — the classifier never produces them
-  // itself, so they ride on the same guidance object to keep every
-  // model-facing string in one place.
-  denied: (folder: string) =>
-    `User denied access to ${folder}. Do not access it again in this conversation. ` +
-    'Continue with what you have, or ask the user where the file is.',
-  unattended: (folders: string) =>
-    `Unattended session: access to ${folders} needs the user's approval and nobody can answer. ` +
-    'Do not retry and do not work around it. Continue without it and say what was skipped.',
   /** POO-425: target-aware refusal after the user chose 不允许 (one conversation long). */
   requestDenied: (target: string) =>
     `User did not allow this. Do not access ${target} again in this conversation. ` +
