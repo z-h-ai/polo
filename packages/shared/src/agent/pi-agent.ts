@@ -187,7 +187,7 @@ import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool
 import {
   applyPermissionDecision,
   isUnattendedGatedPromptType,
-  rememberedGrantScopeOf,
+  permissionDenialReason,
   requestDeniedReason,
   unattendedRequestReason,
   type ApplyPermissionDecisionInput,
@@ -2389,7 +2389,16 @@ export class PiAgent extends BaseAgent {
     this.pendingPermissions.delete(permRequestId);
 
     if (!allowed) {
-      await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: denyReason });
+      // POO-425 review L9: when the SM's second line of defense resolves
+      // this card as denied because the session turned unattended
+      // mid-flight, the model must get the rule-12 unattended guidance —
+      // not 「User did not allow this」 for a card nobody ever saw.
+      await respond({
+        type: 'pre_tool_use_response',
+        requestId,
+        action: 'block',
+        reason: permissionDenialReason(checkResult, this.allowLocalFolderAsking, denyReason),
+      });
       return;
     }
 
@@ -4263,7 +4272,7 @@ export class PiAgent extends BaseAgent {
         grant: pending.grant,
         rememberKey: pending.rememberKey,
         permissionManager: this.permissionManager,
-        scope: rememberedGrantScopeOf(this),
+        scope: this.getRememberedGrantScope() ?? null,
         onDebug: (message) => this.debug(message),
       };
       applyPermissionDecision(decisionInput);

@@ -485,6 +485,15 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
+   * POO-425 (U6 cleanup): the bound persistent-grant scope for subclass use
+   * (`respondToPermission` → `applyPermissionDecision`), replacing the
+   * structural private-field read. `undefined` = no scope bound.
+   */
+  protected getRememberedGrantScope(): RememberedGrantScope | undefined {
+    return this.rememberedGrantScope ?? undefined;
+  }
+
+  /**
    * POO-365 (rule 01): whether the CURRENT turn is human-authored
    * (desktop / messaging / automation — automation prompts are human-written).
    * Internal and spawn_session-originated turns are not.

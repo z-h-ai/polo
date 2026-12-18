@@ -555,8 +555,10 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(requests[0]!.requestId).toMatch(/^perm-/);
         expect(requests[0]!.command).toBe('npm run build');
         // npm is a multi-subcommand tool: the project button would remember
-        // the two-word class `npm run`.
-        expect(requests[0]!.grant).toEqual({ session: true, project: true, projectTarget: { kind: 'command_prefix', command: 'npm run' } });
+        // the two-word class `npm run` — but ONLY when a remembered-grant
+        // scope is bound (POO-425 review L10). This agent binds none, so the
+        // card offers the session level only.
+        expect(requests[0]!.grant).toEqual({ session: true, project: false });
         expect(requests[1]!.command).toBe('cargo build');
         expect(requests[1]!.canRememberForSession).toBe(true);
 
@@ -891,7 +893,9 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(requests).toHaveLength(1);
         expect(requests[0]!.canRememberForSession).toBe(true);
         expect(requests[0]!.type).toBe('bash');
-        expect(requests[0]!.grant).toEqual({ session: true, project: true, projectTarget: { kind: 'command_prefix', command: 'npm run' } });
+        // POO-425 review L10: no remembered-grant scope is bound on this
+        // agent, so the card offers the session level only.
+        expect(requests[0]!.grant).toEqual({ session: true, project: false });
         expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo179-1', action: 'allow' });
 
         const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;

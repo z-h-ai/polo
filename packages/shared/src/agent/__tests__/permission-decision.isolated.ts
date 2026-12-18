@@ -24,7 +24,7 @@ const TEMP_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'poo425-decision-config-'));
 process.env.POLO_AI_CONFIG_DIR = TEMP_CONFIG_DIR;
 
 const { PermissionManager } = await import('../core/permission-manager.ts');
-const { applyPermissionDecision, rememberedGrantScopeOf } = await import('../core/permission-decision.ts');
+const { applyPermissionDecision } = await import('../core/permission-decision.ts');
 const { rememberedGrantsStore } = await import('../core/remembered-grants-store.ts');
 const { scopeKeyOf } = await import('../core/remembered-grants.ts');
 const { createMockBackendConfig, createMockWorkspace, createMockSession } = await import('./test-utils.ts');
@@ -346,12 +346,10 @@ describe('POO-425 applyPermissionDecision (decision matrix)', () => {
     expect(rememberedGrantsStore.list().find((g) => g.scopeKey === scopeKeyOf(scope))).toBeUndefined();
   });
 
-  it('rememberedGrantScopeOf reads the BaseAgent field structurally (null-safe)', () => {
-    expect(rememberedGrantScopeOf(null)).toBeNull();
-    expect(rememberedGrantScopeOf(undefined)).toBeNull();
-    expect(rememberedGrantScopeOf({})).toBeNull();
-    expect(rememberedGrantScopeOf({ rememberedGrantScope: WORKSPACE_SCOPE })).toEqual(WORKSPACE_SCOPE);
-  });
+  // POO-425 review (U6 cleanup): the structural `rememberedGrantScopeOf`
+  // reader is GONE — subclasses read the bound scope through
+  // `BaseAgent.getRememberedGrantScope()`; the rule-14 parity tests below
+  // exercise that path via both backends' `respondToPermission`.
 });
 
 // ============================================================
@@ -511,7 +509,7 @@ describe('POO-425 rule 14: Pi and Claude write the SAME memory for the SAME answ
   it('scope-less project answers fall back to the SESSION write on BOTH backends (no store entry)', () => {
     const scope = { kind: 'workspace' as const, workspaceId: 'ws-parity-null', label: 'Parity Null WS' };
     const { claude, pi } = makeAgents('nullscope');
-    // NO scope bound on either agent (rememberedGrantScopeOf → null).
+    // NO scope bound on either agent (getRememberedGrantScope → undefined).
 
     const grant = { session: true, project: true };
     const rememberKey = { kind: 'app_folder' as const, pattern: APP_FOLDER_ROOT, label: '微信' };
