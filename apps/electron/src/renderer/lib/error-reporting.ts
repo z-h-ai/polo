@@ -150,6 +150,37 @@ let queueReplayed = false
 let suppressNextConsoleErrorPrint = false
 
 /**
+ * POO-420 item B — the capture hints remembered PER ERROR OBJECT.
+ *
+ * React logs a boundary-caught error through `console.error` BEFORE it calls
+ * the boundary's `componentDidCatch` (react-dom production,
+ * `initializeClassErrorUpdate`: `logCaughtError(...)` runs first). With
+ * `captureConsoleIntegration({ levels: ['error'] })` active, that
+ * `console.error` is captured by the SDK first and marks the error object
+ * "already caught", so the boundary's own tagged capture right afterwards is
+ * dropped as a duplicate. `./sentry-lazy`'s `beforeSend` rescues the hints:
+ * its merge branch waits one macrotask (by then `componentDidCatch` has run
+ * synchronously) and reads the hints recorded here off the error object. Both
+ * capture paths funnel through {@link captureException}'s top — the live path
+ * directly, the replay path because the hints were recorded when the record
+ * was queued — so the merge sees them either way.
+ */
+let hintsByError = new WeakMap<object, ErrorReportingHints>()
+
+/** Whether {@link captureException} should remember `hints` for this error. */
+function isRememberableError(error: unknown): error is object {
+  return error !== null && typeof error === 'object'
+}
+
+/**
+ * The hints {@link captureException} remembered for `error`, if any. Read by
+ * `./sentry-lazy`'s `beforeSend` merge branch (POO-420 item B).
+ */
+export function errorReportingHintsFor(error: unknown): ErrorReportingHints | undefined {
+  return isRememberableError(error) ? hintsByError.get(error) : undefined
+}
+
+/**
  * Round 2 A4 — the persisted "发送错误报告" toggle, as the facade sees it.
  * Unknown until the first read resolves; while unknown, captures queue (fail
  * open — the main process's transport gate still applies). Once known OFF,
@@ -248,11 +279,16 @@ function toSdkHints(hints: ErrorReportingHints | undefined, timestamp: number | 
 /**
  * Report an exception. Before the SDK is loaded the call queues (with its
  * capture time) and triggers the load; afterwards it goes straight to the
- * SDK. With the persisted toggle off nothing is queued or sent (round 2 A4).
- * Never throws.
+ * SDK. The toggle only gates the QUEUE (round 2 A4): while it is off nothing
+ * queues here — a capture made while the SDK is up goes to it regardless, and
+ * the main process's transport gate is what keeps it from being sent. The
+ * hints are remembered per error object FIRST, whatever happens after
+ * (POO-420 item B — `./sentry-lazy`'s `beforeSend` merge reads them even when
+ * this capture itself is deduped). Never throws.
  */
 export function captureException(error: unknown, hints?: ErrorReportingHints): void {
   try {
+    if (isRememberableError(error)) hintsByError.set(error, hints ?? {})
     if (sdkCapture) {
       sdkCapture(error, toSdkHints(hints, undefined))
       return
@@ -472,6 +508,7 @@ export function __resetErrorReportingForTests(): void {
   queue.length = 0
   droppedExceptionCount = 0
   droppedConsoleCount = 0
+  hintsByError = new WeakMap()
   sdkCapture = null
   loadPromise = null
   loadFailures = 0

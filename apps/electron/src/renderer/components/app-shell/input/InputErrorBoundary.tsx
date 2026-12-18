@@ -32,10 +32,14 @@ export class InputErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
-    // POO-420 review item 4: capture FIRST. Sentry's console integration
-    // promotes every `console.error` into its own exception event — a capture
-    // made after this line would be dropped as "already captured", so the
-    // tagged event (`errorSource: chat-input`) would never reach reporting.
+    // POO-420 item B: React itself logged this error through `console.error`
+    // just before this method ran (`logCaughtError` precedes
+    // `componentDidCatch` in react-dom), so the SDK's console integration
+    // captured it first and THIS capture is dropped as "already captured".
+    // It is still what carries the tag through: the facade remembers these
+    // hints per error object, and `./lib/sentry-lazy`'s `beforeSend` merge
+    // puts them (the `errorSource: chat-input` tag, the extra, the component
+    // stack) onto the console-mechanism event that actually ships.
     captureException(error, {
       tags: { errorSource: 'chat-input' },
       extra: {

@@ -20,14 +20,20 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 
 const captureCalls: Array<{ error: unknown; hints: unknown }> = []
 
+// The REAL mechanism helper: POO-420 item B (vi) — a hand-written mock of
+// `reactErrorBoundaryMechanism` would make the boundary test's mechanism
+// assertion prove nothing, so the real implementation is wired through and
+// only `captureException` is a test double. (The REAL value itself is pinned
+// independently in lib/__tests__/sentry-boundary-merge-real-sdk.isolated.ts.)
+const realErrorReporting = await import('../../lib/error-reporting')
+
 // The specifier resolves from THIS file: '../../lib/error-reporting' here is
 // the same module the boundary imports as '../lib/error-reporting'.
 mock.module('../../lib/error-reporting', () => ({
   captureException: (error: unknown, hints: unknown) => {
     captureCalls.push({ error, hints })
   },
-  // Round 2 A1: the boundary builds its mechanism through this helper.
-  reactErrorBoundaryMechanism: () => ({ handled: true, type: 'auto.function.react.error_boundary' }),
+  reactErrorBoundaryMechanism: realErrorReporting.reactErrorBoundaryMechanism,
 }))
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),

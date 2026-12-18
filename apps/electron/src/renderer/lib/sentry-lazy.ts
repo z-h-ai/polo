@@ -18,7 +18,7 @@
  */
 import { loadChunkWithFreshUrl, pickChunkExport } from '@polo-ai/ui'
 import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
-import { REACT_ERROR_BOUNDARY_MECHANISM_TYPE, registerErrorReportingSdk, type SdkCaptureHints } from './error-reporting'
+import { REACT_ERROR_BOUNDARY_MECHANISM_TYPE, errorReportingHintsFor, registerErrorReportingSdk, type SdkCaptureHints } from './error-reporting'
 
 type SentryRendererModule = typeof import('@sentry/electron/renderer')
 type SentryReactModule = typeof import('@sentry/react')
@@ -108,11 +108,64 @@ export async function initErrorReportingSdk(): Promise<void> {
         return breadcrumb
       },
 
-      beforeSend(event) {
+      async beforeSend(event, hint) {
         // Drop events matching known-harmless console patterns to avoid Sentry quota waste
         const message = event.message || event.exception?.values?.[0]?.value || ''
         if (IGNORED_CONSOLE_PATTERNS.some((pattern) => message.includes(pattern))) {
           return null
+        }
+
+        // POO-420 item B — the React boundary rescue. React logs a
+        // boundary-caught error through `console.error` BEFORE it calls the
+        // boundary's `componentDidCatch` (react-dom production 18.3.1,
+        // `initializeClassErrorUpdate`: `logCaughtError(root, fiber, error)`
+        // — literally `console.error(b.value)` — precedes the
+        // `componentDidCatch` call). With `captureConsoleIntegration` active
+        // that call is captured by the SDK first: the delivered event's
+        // mechanism is `auto.core.capture_console` and the error object is
+        // marked "already caught", so the boundary's own tagged capture
+        // (issued right after, synchronously) is dropped as a duplicate and
+        // its `errorSource` tag / extra / component stack would never reach
+        // reporting. The facade remembers the hints per error object
+        // (`errorReportingHintsFor`), so THIS event can carry them: React's
+        // `console.error` and the boundary's `componentDidCatch` run in the
+        // same synchronous job, so waiting ONE macrotask here is enough for
+        // the hints to have been recorded. An event with no later explicit
+        // capture finds no hints and goes out unchanged below.
+        const firstException = event.exception?.values?.[0]
+        const mechanismType = firstException?.mechanism?.type
+        const original = (hint as { originalException?: unknown } | undefined)?.originalException
+        if ((mechanismType === 'auto.core.capture_console' || mechanismType === 'console') && original !== null && typeof original === 'object') {
+          await new Promise((resolve) => setTimeout(resolve, 0))
+          const remembered = errorReportingHintsFor(original)
+          if (remembered) {
+            if (remembered.tags) {
+              // Tags otherwise leave beforeSend untouched; the merged ones
+              // pass the same redaction rules the event's other fields get.
+              event.tags = redactDeep({ ...event.tags, ...remembered.tags })
+            }
+            if (remembered.extra) {
+              // Merged extra is redacted by the `redactDeep` pass below, the
+              // same one the console event's own `extra.arguments` goes through.
+              event.extra = { ...event.extra, ...remembered.extra }
+            }
+            if (remembered.componentStack) {
+              // The same place `@sentry/react`'s ErrorBoundary puts it.
+              event.contexts = { ...event.contexts, react: { ...event.contexts?.react, componentStack: remembered.componentStack } }
+            }
+            if (firstException) {
+              // The capture's own mechanism replaces the console one —
+              // generic/handled when the hints carry none, so the event no
+              // longer reads as a bare console line.
+              firstException.mechanism = remembered.mechanism
+                ? {
+                    type: remembered.mechanism.type ?? 'generic',
+                    handled: remembered.mechanism.handled ?? true,
+                    ...(remembered.mechanism.data ? { data: remembered.mechanism.data } : {}),
+                  }
+                : { type: 'generic', handled: true }
+            }
+          }
         }
 
         // POO-222 K4 (OBS-RPT-03): scrub free text with the diagnostic log's
