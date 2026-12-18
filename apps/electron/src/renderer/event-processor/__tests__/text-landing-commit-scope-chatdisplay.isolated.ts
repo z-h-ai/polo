@@ -8,10 +8,21 @@
  * default lanes are visible.
  *
  * The card POO-423 rule 03 assertion lives here: ONE simulated text landing →
- * exactly ONE root commit; the App-level components never re-render.
+ * exactly ONE root commit; App-level components are not in the PerformedWork
+ * set of the landing's commits.
+ *
+ * Review r1 rework: the rule-03 "did NOT re-render" assertion is now measured
+ * with fiber.flags & PerformedWork read off the COMMITTED trees (cleared after
+ * each read) instead of the confounded «fresh fiber set» method — and the
+ * harness documents its scope: streamed text deltas create isPending messages,
+ * which the turn builder classifies as ACTIVITIES (the header preview), so
+ * this pipeline never mounts a ResponseCard. The ResponseCard behaviour cases
+ * of review r1 (commit window, StrictMode, pause-resume cadence, overlay
+ * commit) live on the direct real-TurnCard recipe in
+ * packages/ui/src/components/chat/__tests__/TurnCard.stream-markdown-preview.isolated.ts.
  *
  * Run per-file:
- * `bun test ./apps/electron/src/renderer/event-processor/__tests__/text-landing-commit-scope-chatdisplay.isolated.tsx`
+ * `bun test ./apps/electron/src/renderer/event-processor/__tests__/text-landing-commit-scope-chatdisplay.isolated.ts`
  */
 import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
@@ -19,11 +30,18 @@ import React, { createElement as h } from 'react'
 
 if (typeof window === 'undefined') GlobalRegistrator.register()
 
+/** PerformedWork flag — react-reconciler ReactTypeOfSideEffect, React 18. */
+const PERFORMED_WORK = 1
+
 // ---------------------------------------------------------------------------
 // DevTools hook — MUST be installed before react-dom initialises. react-dom
 // captures the hook object at its FIRST inject, so the install is a
-// COOPERATIVE registry: every POO-423 test file in the same process attaches
-// a listener to the SAME hook instead of replacing it.
+// COOPERATIVE registry: same-process POO-423 test files attach listeners to
+// the SAME hook instead of replacing it. NOTE: the PerformedWork walk below
+// CLEARS the flag bits it reads, so two flag-reading files must not run in
+// ONE process (the first listener's clear would empty the second's set) —
+// run each file per bun process, as `bun test --isolate` and the documented
+// per-file commands already do.
 // ---------------------------------------------------------------------------
 type CommitListener = (t: number, priority: number | undefined, root: { current: unknown }) => void
 interface Poo423HookShape {
@@ -64,34 +82,49 @@ interface CommitRecord {
   t: number
   /** 1 = sync-lane flush (ImmediateSchedulerPriority), 3 = default lane. */
   priority: number | undefined
-  /** Fiber set size (whole tree) and fresh-fiber count (same probe math). */
-  size: number
-  fresh: number
+  /** Names of components that ACTUALLY re-rendered in this commit: fibers
+   * with `flags & PerformedWork`, read while walking the committed tree and
+   * then CLEARED. The bit persists on a fiber after its commit (and the
+   * committed tree double-buffers), so clearing after the read — what React
+   * DevTools does — is what makes the set mean "re-rendered since the
+   * previous commit". This replaces the earlier «fresh fiber set» method,
+   * which was confounded by exactly that double buffering. */
+  performed: Set<string>
   /** Harness render-body counts since the previous commit. */
   renders?: Record<string, number>
 }
 
 const commits: CommitRecord[] = []
-let prevSet: Set<unknown> | null = null
 // Snapshot of the render counters, taken synchronously inside each commit
 // callback — tells which harness components' render bodies ran in the window
 // ending at this commit.
 let renderCountsSnapshot: Record<string, number> = {}
 commitListeners.add((t, priority, root) => {
-  const set = new Set<unknown>()
+  const performed = new Set<string>()
+  const seen = new Set<unknown>()
   const stack: unknown[] = [root.current]
   let n = 0
   while (stack.length && n < 80000) {
     const f = stack.pop() as Record<string, unknown>
     n++
-    if (set.has(f)) continue
-    set.add(f)
+    if (!f || seen.has(f)) continue
+    seen.add(f)
     if (f.child) stack.push(f.child)
     if (f.sibling) stack.push(f.sibling)
+    if (typeof f.flags === 'number' && (f.flags & PERFORMED_WORK) !== 0) {
+      const type = f.type
+      if (typeof type === 'function') {
+        const fnType = type as { displayName?: string; name?: string }
+        performed.add(fnType.displayName || fnType.name || 'anonymous')
+      } else if (typeof type === 'string') {
+        performed.add(type)
+      }
+      // Clear the bit after reading: it survives the commit on the fiber, so
+      // an uncleared bit would keep reporting stale work on later walks.
+      ;(f as { flags: number }).flags = f.flags & ~PERFORMED_WORK
+    }
   }
-  const fresh = prevSet ? [...set].filter((f) => !prevSet!.has(f)).length : 0
-  prevSet = set
-  commits.push({ t, priority, size: set.size, fresh, renders: { ...renderCountsSnapshot } })
+  commits.push({ t, priority, performed, renders: { ...renderCountsSnapshot } })
   renderCountsSnapshot = {}
 })
 
@@ -367,6 +400,16 @@ describe('POO-423 one text landing = one root commit (real ChatDisplay)', () => 
     expect(renderCounts.ChatPageReplica).toBe(1)
     expect(renderCounts.RootReplica).toBe(0)
     expect(renderCounts.DriverHarness).toBe(0)
+    // Rule 03 on the PerformedWork signal (cleared after every walk, so the
+    // set means "actually re-rendered since the previous commit"): the leaf
+    // updated, nothing above it did.
+    const performedInLanding = new Set<string>()
+    for (const commit of landingWindowCommits) {
+      for (const name of commit.performed) performedInLanding.add(name)
+    }
+    expect(performedInLanding.has('ChatPageReplica')).toBe(true)
+    expect(performedInLanding.has('RootReplica')).toBe(false)
+    expect(performedInLanding.has('DriverHarness')).toBe(false)
 
     root.unmount()
   })

@@ -14,7 +14,7 @@
  * nested commits are visible if they ever come back.
  *
  * Run per-file:
- * `bun test ./apps/electron/src/renderer/event-processor/__tests__/text-landing-commit-scope.isolated.tsx`
+ * `bun test ./apps/electron/src/renderer/event-processor/__tests__/text-landing-commit-scope.isolated.ts`
  */
 import { describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
@@ -25,13 +25,24 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 // The DevTools hook MUST exist before react-dom initialises — install it
 // first, then dynamic-import react-dom and the real modules. react-dom
 // captures the hook object at its FIRST inject, so the install is a
-// COOPERATIVE registry: every POO-423 test file in the same process attaches
-// a listener to the SAME hook instead of replacing it (react-dom would keep
-// delivering to the first object it captured).
+// COOPERATIVE registry: same-process POO-423 test files attach listeners to
+// the SAME hook instead of replacing it (react-dom would keep delivering to
+// the first object it captured). NOTE: the PerformedWork walk below CLEARS
+// the flag bits it reads, so two flag-reading files must not run in ONE
+// process — run each file per bun process, as `bun test --isolate` and the
+// documented per-file commands already do.
 interface CommitRecord {
   t: number
   /** 1 = sync-lane flush (ImmediateSchedulerPriority), 3 = default lane. */
   priority: number | undefined
+  /** Names of components that ACTUALLY re-rendered in this commit: fibers
+   * with `flags & PerformedWork`, read while walking the committed tree and
+   * then CLEARED. The bit persists on a fiber after its commit (and the
+   * committed tree double-buffers), so clearing after the read — what React
+   * DevTools does — is what makes the set mean "re-rendered since the
+   * previous commit". The earlier «fresh fiber set» method was confounded by
+   * exactly that double buffering and is replaced by this one. */
+  performed: Set<string>
 }
 
 type CommitListener = (t: number, priority: number | undefined, root: { current: unknown }) => void
@@ -69,8 +80,35 @@ const commitListeners: Set<CommitListener> = (() => {
   return hook.__poo423Listeners
 })()
 
+/** PerformedWork flag — react-reconciler ReactTypeOfSideEffect, React 18. */
+const PERFORMED_WORK = 1
+
 const commits: CommitRecord[] = []
-commitListeners.add((t, priority) => commits.push({ t, priority }))
+commitListeners.add((t, priority, root) => {
+  const performed = new Set<string>()
+  const seen = new Set<unknown>()
+  const stack: unknown[] = [root.current]
+  while (stack.length && seen.size < 80000) {
+    const f = stack.pop() as Record<string, unknown>
+    if (!f || seen.has(f)) continue
+    seen.add(f)
+    if (f.child) stack.push(f.child)
+    if (f.sibling) stack.push(f.sibling)
+    if (typeof f.flags === 'number' && (f.flags & PERFORMED_WORK) !== 0) {
+      const type = f.type
+      if (typeof type === 'function') {
+        const fnType = type as { displayName?: string; name?: string }
+        performed.add(fnType.displayName || fnType.name || 'anonymous')
+      } else if (typeof type === 'string') {
+        performed.add(type)
+      }
+      // Clear the bit after reading: it survives the commit on the fiber, so
+      // an uncleared bit would keep reporting stale work on later walks.
+      ;(f as { flags: number }).flags = f.flags & ~PERFORMED_WORK
+    }
+  }
+  commits.push({ t, priority, performed })
+})
 
 const { createRoot } = await import('react-dom/client')
 const { Provider, useAtomValue, useSetAtom, useStore, useAtom } = await import('jotai')
@@ -226,6 +264,18 @@ describe('POO-423 rule 03 — one text landing, one root commit, scoped re-rende
     expect(renderCounts.ProvidersReplica).toBe(0) // provider band untouched
     expect(container.querySelector('[data-testid="last-content"]')?.textContent).toBe('Hello ')
 
+    // Card rule 03, measured correctly: PerformedWork flags read off the
+    // committed trees (and cleared after each read) — NOT the render-body
+    // counters, which a discarded StrictMode/concurrent render can inflate.
+    const performedInLanding = new Set<string>()
+    for (const commit of landingCommits) {
+      for (const name of commit.performed) performedInLanding.add(name)
+    }
+    expect(performedInLanding.has('ChatLeaf')).toBe(true) // the leaf updated
+    expect(performedInLanding.has('ShellReplica')).toBe(false) // AppShell level untouched
+    expect(performedInLanding.has('RootReplica')).toBe(false) // root level untouched
+    expect(performedInLanding.has('ProvidersReplica')).toBe(false) // provider band untouched
+
     root.unmount()
     container.remove()
   })
@@ -270,6 +320,16 @@ describe('POO-423 rule 03 — one text landing, one root commit, scoped re-rende
     expect(renderCounts.ProvidersReplica).toBe(0)
     // Byte-identical: both deltas landed, in order, exactly once.
     expect(container.querySelector('[data-testid="last-content"]')?.textContent).toBe('Hello world!')
+
+    // Rule 03 on the PerformedWork signal (see the leading-edge case above).
+    const performedInLanding = new Set<string>()
+    for (const commit of landingCommits) {
+      for (const name of commit.performed) performedInLanding.add(name)
+    }
+    expect(performedInLanding.has('ChatLeaf')).toBe(true)
+    expect(performedInLanding.has('ShellReplica')).toBe(false)
+    expect(performedInLanding.has('RootReplica')).toBe(false)
+    expect(performedInLanding.has('ProvidersReplica')).toBe(false)
 
     root.unmount()
     container.remove()
