@@ -23,16 +23,22 @@ const result = { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWrit
 
 interface PrepareHarness {
   events: unknown[][]
+  /** POO-409 W8: the journal state observed inside the prepare call, kept out
+   * of `events` so the protocol assertions above stay byte-exact. */
+  journalAtPrepare: unknown[]
   outbox: BillingOutbox<AssistantBillingJournalScope>
+  admitted: BillingOutbox<AssistantBillingJournalScope> | undefined
+  transport: AssistantBillingTransport
   coordinator: AssistantBillingCoordinator
   setCapabilities(next: AssistantBillingCapabilities | 'throw'): void
   /** Either a fixed error, or a factory receiving the attempt's own identity. */
   setPrepareFailure(error: unknown | ((runId: string, requestId: string) => unknown)): void
 }
 
-function setup(): PrepareHarness {
+function setup(admitted?: BillingOutbox<AssistantBillingJournalScope>): PrepareHarness {
   const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-prepare-')); dirs.push(dir)
   const events: unknown[][] = []
+  const journalAtPrepare: unknown[] = []
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
   let capabilities: AssistantBillingCapabilities | 'throw' = { preparation: true, recovery: false, settlement: false }
   let prepareFailure: unknown = undefined
@@ -45,6 +51,8 @@ function setup(): PrepareHarness {
     },
     async prepare(s, runId, input) {
       expect(s).toEqual(scope)
+      // POO-409 W8: what is already on disk when the combined prepare answers.
+      journalAtPrepare.push([outbox.entries(scope.accountId, scope.adminOrigin).length, admitted?.entries(scope.accountId, scope.adminOrigin).length ?? 0])
       events.push(['prepare', runId, input])
       if (prepareFailure !== undefined) {
         throw typeof prepareFailure === 'function' ? prepareFailure(runId, input.requestId) : prepareFailure
@@ -54,13 +62,17 @@ function setup(): PrepareHarness {
     async start(s, input) { expect(s).toEqual(scope); events.push(['start', input]) },
     async admit(s, runId, input) { expect(s).toEqual(scope); events.push(['admit', runId, input]); return { request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false } },
     async report(s, input) { events.push(['report', s, input]); return { settlement: 'confirmed' } },
+    async settle(s, runId, input) { events.push(['settle', s, runId, input]); return { settlement: 'confirmed' } },
     async inspect() { return { settlement: 'pending' } },
     async finish(s, runId, input) { events.push(['finish', s, runId, input]) },
   }
   return {
     events,
+    journalAtPrepare,
     outbox,
-    coordinator: new AssistantBillingCoordinator(outbox, () => transport),
+    admitted,
+    transport,
+    coordinator: new AssistantBillingCoordinator(outbox, () => transport, Date.now, Math.random, admitted),
     setCapabilities(next) { capabilities = next },
     setPrepareFailure(error) { prepareFailure = error },
   }
@@ -182,5 +194,82 @@ describe('assistant billing capability cache', () => {
     const shared = createAssistantBillingCapabilityCache(capabilitiesProbeLog([]), { now: () => 1_000 })
     await Promise.all([shared(scope), shared(scope)])
     expect(await shared(scope)).toEqual({ preparation: true, recovery: false, settlement: false })
+  })
+})
+
+// POO-409 W8 (POO-194 route A): the deferred admission journal. Only a
+// deployment that also owns the offline recovery of an unknown prepare outcome
+// may wait for the combined prepare to answer before anything is journaled, and
+// that protocol writes its own `admitted/` directory — legacy entries in the
+// root are never migrated or guessed at, and a disk failure never returns a
+// send ticket.
+describe('deferred admission journal', () => {
+  function admittedOutbox(): BillingOutbox<AssistantBillingJournalScope> {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-admitted-'))
+    dirs.push(dir)
+    return new BillingOutbox<AssistantBillingJournalScope>(join(dir, 'admitted'))
+  }
+  const bothCapabilities: AssistantBillingCapabilities = { preparation: true, recovery: true, settlement: false }
+
+  test('a confirmed admission is journaled into admitted/ before the send ticket returns', async () => {
+    const f = setup(admittedOutbox())
+    f.setCapabilities(bothCapabilities)
+    const hook = f.coordinator.hooks(scope, () => true)
+    const leasePromise = hook.beforeSend(facts)
+    const lease = await leasePromise
+    // Nothing was on disk while the network was out: the intent only exists
+    // once the admission is confirmed, and only in the deferred directory.
+    expect(f.journalAtPrepare).toEqual([[0, 0]])
+    const journal = f.admitted!.entries(scope.accountId, scope.adminOrigin)
+    expect(journal).toHaveLength(1)
+    expect(journal[0]!.runId).toBe(lease.runId)
+    expect(journal[0]!.admission.requestId).toBe(lease.requestId)
+    expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    await lease.stage(result); await lease.settle()
+    expect(f.admitted!.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  })
+
+  test('a journal write failure after a confirmed admission returns no send ticket', async () => {
+    const admitted = admittedOutbox()
+    const broken = {
+      stageAdmission: () => { throw new Error('admission journal disk failure') },
+      entries: () => [],
+    } as unknown as BillingOutbox<AssistantBillingJournalScope>
+    const f = setup(broken)
+    f.setCapabilities(bothCapabilities)
+    await expect(f.coordinator.hooks(scope, () => true).beforeSend(facts)).rejects.toThrow('admission journal disk failure')
+    // The provider request was never sent against an admission this process
+    // could not record: the run is retired authoritatively and nothing lingers.
+    expect(f.events.filter(e => e[0] === 'finish')).toHaveLength(1)
+    expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(admitted.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  })
+
+  test('a deployment advertising only preparation keeps the legacy timing and root directory', async () => {
+    const admitted = admittedOutbox()
+    const f = setup(admitted)
+    const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
+    // The intent is already on disk when the prepare goes out, and it lives in
+    // the root journal exactly as the legacy protocol always did.
+    expect(f.journalAtPrepare).toEqual([[1, 0]])
+    expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    expect(f.outbox.entries(scope.accountId, scope.adminOrigin)[0]!.runId).toBe(lease.runId)
+    expect(admitted.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  })
+
+  test('a restarted sweep retires entries the deferred protocol journaled', async () => {
+    const admitted = admittedOutbox()
+    const f = setup(admitted)
+    f.setCapabilities({ preparation: true, recovery: true, settlement: true })
+    const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
+    await lease.stage(result)
+    // A restart loses the live lease but not the journal: the sweep reads the
+    // deferred directory under the same ring and settles the receipt once.
+    const restarted = new AssistantBillingCoordinator(f.outbox, () => f.transport, Date.now, Math.random, admitted)
+    await restarted.recover(scope.accountId, scope.adminOrigin)
+    expect(f.events.filter(e => e[0] === 'settle')).toHaveLength(1)
+    expect(f.events.filter(e => e[0] === 'report')).toHaveLength(0)
+    expect(f.events.filter(e => e[0] === 'finish')).toHaveLength(0)
+    expect(admitted.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   })
 })

@@ -98,7 +98,7 @@ export class AssistantBillingCoordinator {
   private live = new Set<string>()
   private recovering = false
   private offset = 0
-  private pendingWrites = new Map<string, { scope: AssistantBillingJournalScope; receipt: BillingRuntimeUsageInput }>()
+  private pendingWrites = new Map<string, { journal: BillingOutbox<AssistantBillingJournalScope>; scope: AssistantBillingJournalScope; receipt: BillingRuntimeUsageInput }>()
   /** POO-256: the recovery channel (account × origin) and each journal entry
    * fail on independent clocks — a dead channel stops the whole sweep, one
    * broken entry only slows itself so the ring slice cannot starve others.
@@ -111,6 +111,9 @@ export class AssistantBillingCoordinator {
     private readonly transport: () => AssistantBillingTransport | null,
     private readonly now: () => number = Date.now,
     random: () => number = Math.random,
+    /** POO-409 W8: the `admitted/` journal of the deferred protocol. Absent
+     * means every attempt keeps the legacy timing and directory. */
+    private readonly admitted?: BillingOutbox<AssistantBillingJournalScope>,
   ) {
     this.entryBackoff = new BillingEntryBackoff(random)
   }
@@ -137,11 +140,28 @@ export class AssistantBillingCoordinator {
       // POO-409 W7: negotiated once per attempt while the capability cache is
       // warm, so the post-end settle never pays an extra discovery round trip.
       const oneSettle = Boolean(transport.settle) && capabilities.settlement
+      // POO-409 W8: only a deployment that also owns the offline recovery of an
+      // unknown prepare outcome may defer the journal — until then the intent
+      // is already on disk when the network goes out, which is what makes the
+      // legacy timing safe. The deferred protocol journals its own `admitted/`
+      // directory; every other shape keeps the legacy timing and root directory
+      // untouched (old entries are never migrated or guessed at).
+      const deferred = combined && capabilities.recovery && this.admitted !== undefined
+      const journal = deferred ? this.admitted! : this.outbox
       assertActive()
       const runId = randomUUID(), requestId = randomUUID()
       const admission = { ...facts, productSpaceId: scope.productSpaceId, requestId }
-      const key = this.outbox.stageAdmission(scope, runId, admission)
-      this.live.add(key)
+      let key: string | undefined
+      // One admission intent, journaled exactly once. The legacy timing stages
+      // it before the network goes out; the deferred timing stages it once the
+      // admission is confirmed, still before any send ticket may leave.
+      const stageIntent = () => {
+        if (key !== undefined) return key
+        key = journal.stageAdmission(scope, runId, admission)
+        this.live.add(key)
+        return key
+      }
+      if (!deferred) stageIntent()
       let started = false
       // POO-286 D6: `unknown` until the receipt is durably staged; host tools
       // read this through lease.settlement() to report metering honestly.
@@ -163,6 +183,13 @@ export class AssistantBillingCoordinator {
         }
         if (admitted.request.requestId !== requestId) throw new Error('Assistant admission changed its original identity')
         assertActive()
+        if (deferred) {
+          // POO-409 W8: the admission is now confirmed server-side, so journal
+          // it before the send ticket may leave. A disk failure here returns no
+          // ticket at all — a provider request is never sent against an
+          // admission this process could not durably record.
+          stageIntent()
+        }
         // POO-409 W6: the durable stage and the network settle are separate
         // steps. `stagedReceipt` is set only once the fsync succeeded, so a
         // settle after a failed stage can never report an unjournaled receipt.
@@ -177,21 +204,22 @@ export class AssistantBillingCoordinator {
             // Bounded by the existing admission journal capacity. A temporary
             // disk error retains these exact final facts in memory for retry;
             // recovery never replaces them with an unknown/zero observation.
-            this.pendingWrites.set(key, { scope, receipt })
+            const entryKey = key!
+            this.pendingWrites.set(entryKey, { journal, scope, receipt })
             try {
-              this.outbox.stageReceipt(scope, receipt)
+              journal.stageReceipt(scope, receipt)
             } catch (error) {
-              this.live.delete(key)
+              this.live.delete(entryKey)
               throw error
             }
             settlement = 'pending'
-            this.pendingWrites.delete(key)
+            this.pendingWrites.delete(entryKey)
             stagedReceipt = receipt
           },
           settle: async () => {
             if (!stagedReceipt) return
-            try { await this.settle(key, scope, stagedReceipt, terminal => { settlement = terminal }, oneSettle).catch(() => {}) }
-            finally { this.live.delete(key) }
+            try { await this.settle(key!, scope, stagedReceipt, journal, terminal => { settlement = terminal }, oneSettle).catch(() => {}) }
+            finally { this.live.delete(key!) }
           } }
       } catch (error) {
         try {
@@ -208,7 +236,7 @@ export class AssistantBillingCoordinator {
           const freshStartRejected = combined && definitivelyDenied
             && rejection?.phase === 'start_rejected'
             && rejection.runId === runId && rejection.requestId === requestId
-          if (freshStartRejected || !started && definitivelyDenied) this.outbox.discardRejectedAdmission(key)
+          if ((freshStartRejected || !started && definitivelyDenied) && key !== undefined) journal.discardRejectedAdmission(key)
           else {
             // This catch precedes the return of the send ticket: no provider
             // request can have been sent. A transient admission failure can still
@@ -218,12 +246,12 @@ export class AssistantBillingCoordinator {
               .then(value => assistantFinishResponseSchema.safeParse(value))
               .catch(() => null)
             if (started && finished?.success && finished.data.runId === runId
-              && finished.data.settlement === 'no_charge') this.outbox.discardRejectedAdmission(key)
+              && finished.data.settlement === 'no_charge' && key !== undefined) journal.discardRejectedAdmission(key)
           }
         } finally {
           // Keep the original key live through its terminal HTTP acknowledgement:
           // recovery must not concurrently finish this same run.
-          this.live.delete(key)
+          if (key !== undefined) this.live.delete(key)
         }
         throw error
       }
@@ -256,7 +284,8 @@ export class AssistantBillingCoordinator {
     try { return Boolean((await transport.capabilities(scope)).settlement) } catch { return false }
   }
   private async settle(key: string, scope: AssistantBillingJournalScope, receipt: BillingRuntimeUsageInput,
-    onSettled?: (settlement: 'confirmed' | 'no_charge') => void, negotiated?: boolean): Promise<void> {
+    journal: BillingOutbox<AssistantBillingJournalScope>, onSettled?: (settlement: 'confirmed' | 'no_charge') => void,
+    negotiated?: boolean): Promise<void> {
     const transport = this.transport()
     if (!transport) return
     // POO-409 W7: when the deployment advertises the settlement contract, one
@@ -274,7 +303,7 @@ export class AssistantBillingCoordinator {
       // network, gateway all work) but not a settlement. Persist the durable
       // ≥60s GET poll so NO path — live retry, recovery sweep or a restart —
       // ever re-posts this receipt.
-      this.outbox.markPendingPoll(key, decision.nextPollAt)
+      journal.markPendingPoll(key, decision.nextPollAt)
       this.recordRequestSuccess(key, scope)
       return
     }
@@ -282,7 +311,7 @@ export class AssistantBillingCoordinator {
     if (ack?.resolution === 'platform_absorbed' && settlement === 'no_charge') {
       // The audited resolution already finalized the original execution.
       // A late usable observation must not turn unknown/cancelled into completed.
-      this.outbox.applySettlement(key, 'no_charge')
+      journal.applySettlement(key, 'no_charge')
       this.recordRequestSuccess(key, scope)
       onSettled?.('no_charge')
       return
@@ -292,7 +321,7 @@ export class AssistantBillingCoordinator {
     // combined settle already attempted the closure inside its own round trip:
     // re-finishing here would only overwrite a run another fact finalized.
     if (!combinedSettle) await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', settlement)
-    this.outbox.applySettlement(key, settlement)
+    journal.applySettlement(key, settlement)
     this.recordRequestSuccess(key, scope)
     onSettled?.(settlement)
   }
@@ -312,7 +341,7 @@ export class AssistantBillingCoordinator {
       // over the channel, so it must not wait for a channel cooldown.
       for (const [key, pending] of this.pendingWrites) {
         if (pending.scope.accountId !== accountId || pending.scope.adminOrigin !== adminOrigin) continue
-        try { this.outbox.stageReceipt(pending.scope, pending.receipt); this.pendingWrites.delete(key) } catch { /* Keep the original bounded in-memory receipt until storage recovers. */ }
+        try { pending.journal.stageReceipt(pending.scope, pending.receipt); this.pendingWrites.delete(key) } catch { /* Keep the original bounded in-memory receipt until storage recovers. */ }
       }
       // POO-256: a closed channel sends no requests at all — fail fast.
       const channelKey = billingChannelKey(accountId, adminOrigin)
@@ -321,20 +350,27 @@ export class AssistantBillingCoordinator {
       // occupy the whole batch and starve a fresh one (POO-256). POO-247
       // BRC-02: a durably pending entry additionally waits on its own ≥60s
       // GET clock while cooling down, so it never occupies a batch slot.
-      const entries = this.outbox.entries(accountId, adminOrigin)
-        .filter(entry => !this.live.has(entry.key) && !this.pendingWrites.has(entry.key)
+      // POO-409 W8: both journals sweep under one ring, so a deferred-protocol
+      // entry survives a restart exactly like a legacy one and neither
+      // directory can starve the other.
+      const sweep = [
+        ...this.outbox.entries(accountId, adminOrigin).map(entry => ({ entry, journal: this.outbox })),
+        ...(this.admitted ? this.admitted.entries(accountId, adminOrigin).map(entry => ({ entry, journal: this.admitted! })) : []),
+      ]
+      const entries = sweep
+        .filter(({ entry }) => !this.live.has(entry.key) && !this.pendingWrites.has(entry.key)
           && this.entryBackoff.isDue(entry.key, this.now())
           && isPendingPollDue(entry.recovery, this.now()))
       const start = entries.length ? this.offset % entries.length : 0
       this.offset = start + BILLING_RECOVERY_BATCH
       let channelClosed = false
       for (let i = 0; i < Math.min(BILLING_RECOVERY_BATCH, entries.length); i++) {
-        const entry = entries[(start + i) % entries.length]!
+        const { entry, journal } = entries[(start + i) % entries.length]!
         const hasReceipt = entry.phase === 'receipt' && entry.receipt !== undefined
         const selection = selectBillingRecoveryOperation({ hasReceipt, recovery: entry.recovery }, this.now())
         if (selection.action !== 'run') continue
         try {
-          if (selection.operation === 'report') await this.settle(entry.key, entry.scope, entry.receipt!, undefined, await this.negotiateSettlement(entry.scope))
+          if (selection.operation === 'report') await this.settle(entry.key, entry.scope, entry.receipt!, journal, undefined, await this.negotiateSettlement(entry.scope))
           else {
             const ack = await this.transport()!.inspect(entry.scope, entry.runId, entry.admission.requestId)
             const decision = decideBillingRecoverySuccess(ack, this.now())
@@ -343,14 +379,14 @@ export class AssistantBillingCoordinator {
               // (auth, network, gateway all work) — clear the channel cooldown
               // and the entry's backoff, persist the ≥60s GET poll, and keep
               // the entry queued.
-              this.outbox.markPendingPoll(entry.key, decision.nextPollAt)
+              journal.markPendingPoll(entry.key, decision.nextPollAt)
               this.entryBackoff.clear(entry.key)
               this.channelBackoff.recordSuccess(channelKey)
             } else if (decision.action === 'settle') {
               // Aligned with settle(): a receipt whose outputDisposition is
               // `usable` finishes `completed`, not `unknown`.
               await this.finishAfterSettlement(this.transport()!, entry.scope, entry.runId, entry.receipt?.outputDisposition === 'usable' ? 'completed' : 'unknown', decision.settlement)
-              this.outbox.applySettlement(entry.key, decision.settlement)
+              journal.applySettlement(entry.key, decision.settlement)
               this.entryBackoff.clear(entry.key)
               this.channelBackoff.recordSuccess(channelKey)
             }
@@ -369,21 +405,21 @@ export class AssistantBillingCoordinator {
           })
           switch (decision.action) {
             case 'quarantine_conflict':
-              this.outbox.markConflict(entry.key)
+              journal.markConflict(entry.key)
               // Quarantined entries never replay; drop any stale backoff too.
               this.entryBackoff.clear(entry.key)
               noteQuarantined('conflict', hasReceipt ? 'receipt' : 'admission', 'conflict', undefined, entry.key, error)
               break
             case 'quarantine_rejected':
-              this.outbox.markRejected(entry.key)
+              journal.markRejected(entry.key)
               this.entryBackoff.clear(entry.key)
               noteQuarantined('rejected', hasReceipt ? 'receipt' : 'admission', 'rejected', undefined, entry.key, error)
               break
             case 'quarantine_not_found':
               // Persist the final attempt count before quarantining, so the
               // audit file and the diag event tell the same story.
-              this.outbox.recordNotFoundAttempt(entry.key)
-              this.outbox.markRejected(entry.key)
+              journal.recordNotFoundAttempt(entry.key)
+              journal.markRejected(entry.key)
               this.entryBackoff.clear(entry.key)
               noteQuarantined('rejected', hasReceipt ? 'receipt' : 'admission', decision.reason, decision.attempts, entry.key, error)
               break
@@ -405,23 +441,23 @@ export class AssistantBillingCoordinator {
               else verdict = 'finish_transient'
               const probe = decideBillingNotFoundProbe(verdict, entry.recovery?.notFoundAttempts ?? 0)
               if (probe.action === 'discard') {
-                this.outbox.discardRejectedAdmission(entry.key)
+                journal.discardRejectedAdmission(entry.key)
                 // BRC-01 fix: the entry left the journal — handle nothing
                 // further for it (the old code fell through into the original
                 // error's classification and re-recorded a discarded key).
                 this.entryBackoff.clear(entry.key)
                 break
               }
-              this.applyNotFoundOutcome(probe, hasReceipt, entry.key, error)
+              this.applyNotFoundOutcome(probe, hasReceipt, entry.key, error, journal)
               break
             }
             case 'not_found_count':
-              this.outbox.recordNotFoundAttempt(entry.key)
+              journal.recordNotFoundAttempt(entry.key)
               this.entryBackoff.recordEntryFailure(entry.key, this.now())
               break
             case 'quarantine_not_found_exhausted':
-              this.outbox.recordNotFoundAttempt(entry.key)
-              this.outbox.markRejected(entry.key)
+              journal.recordNotFoundAttempt(entry.key)
+              journal.markRejected(entry.key)
               this.entryBackoff.clear(entry.key)
               noteQuarantined('rejected', hasReceipt ? 'receipt' : 'admission', 'not_found_exhausted', decision.attempts, entry.key, error)
               break
@@ -453,18 +489,19 @@ export class AssistantBillingCoordinator {
     hasReceipt: boolean,
     key: string,
     error: unknown,
+    journal: BillingOutbox<AssistantBillingJournalScope>,
   ): void {
     const phase = hasReceipt ? 'receipt' as const : 'admission' as const
     if (outcome.action === 'discard') return
     if (outcome.action === 'not_found_count') {
-      this.outbox.recordNotFoundAttempt(key)
+      journal.recordNotFoundAttempt(key)
       this.entryBackoff.recordEntryFailure(key, this.now())
       return
     }
     // Persist the final attempt count before quarantining, so the audit file
     // and the diag event tell the same story.
-    this.outbox.recordNotFoundAttempt(key)
-    this.outbox.markRejected(key)
+    journal.recordNotFoundAttempt(key)
+    journal.markRejected(key)
     this.entryBackoff.clear(key)
     noteQuarantined('rejected', phase, outcome.action === 'quarantine_not_found' ? outcome.reason : 'not_found_exhausted', outcome.attempts, key, error)
   }
@@ -475,7 +512,16 @@ let coordinator: AssistantBillingCoordinator | undefined
 let retryTimer: ReturnType<typeof setInterval> | undefined
 let billingSession: (() => Promise<{ accountId: string; adminOrigin: string } | null>) | undefined
 function getCoordinator(): AssistantBillingCoordinator {
-  return coordinator ??= new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(join(CONFIG_DIR, 'assistant-billing')), () => transport)
+  // POO-409 W8: the deferred protocol journals into the `admitted/` subdirectory
+  // of the same root — one class, one capacity and one cursor per directory, so
+  // the two protocols never share a file and legacy entries are never migrated
+  // or guessed at.
+  return coordinator ??= new AssistantBillingCoordinator(
+    new BillingOutbox<AssistantBillingJournalScope>(join(CONFIG_DIR, 'assistant-billing')),
+    () => transport,
+    Date.now, Math.random,
+    new BillingOutbox<AssistantBillingJournalScope>(join(CONFIG_DIR, 'assistant-billing', 'admitted')),
+  )
 }
 export function setAssistantBillingTransport(next: AssistantBillingTransport, session: () => Promise<{ accountId: string; adminOrigin: string } | null>): void {
   transport = next; billingSession = session

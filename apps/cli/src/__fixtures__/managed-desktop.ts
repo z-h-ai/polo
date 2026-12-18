@@ -52,7 +52,10 @@ const admin = Bun.serve({ port: 0, async fetch(req) {
     const walk = async (path: string) => { for (const e of await readdir(path, { withFileTypes: true }).catch(() => [])) { const file = join(path, e.name); if (e.isDirectory()) await walk(file); else if (e.isFile()) { const text = await readFile(file, 'utf8').catch(() => ''); if (text.includes('polo-cap-') || caps.some(cap => text.includes(cap))) secretsOnDisk.push(file.replace(root, 'ROOT')) } } }
     await walk(root)
     const outbox = []
+    // POO-409 W8: the deferred admission protocol journals into the `admitted/`
+    // subdirectory, so a state probe reads both journals.
     for (const name of await readdir(join(root, 'assistant-billing')).catch(() => [])) if (name.endsWith('.json')) outbox.push(JSON.parse(await readFile(join(root, 'assistant-billing', name), 'utf8')))
+    for (const name of await readdir(join(root, 'assistant-billing', 'admitted')).catch(() => [])) if (name.endsWith('.json')) outbox.push(JSON.parse(await readFile(join(root, 'assistant-billing', 'admitted', name), 'utf8')))
     return Response.json({ providerCalls, billing, bodies: providerBodies, secretsOnDisk, space, accountId, personal, enterprise, outbox, missingRoutes, executions: executionState() })
   }
   // POO-409 W1: the client probes the assistant billing capability versions on
