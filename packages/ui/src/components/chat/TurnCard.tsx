@@ -25,7 +25,8 @@ import {
   GitBranch,
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
+import { PREVIEW_TEXT_THROTTLE_INTERVAL_MS, useThrottledValue } from '../../lib/useThrottledValue'
+import { Markdown, ShallowMemoMarkdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 import { Spinner } from '../ui/LoadingIndicator'
 import { type IslandTransitionConfig } from '../ui'
 import { AnnotationIslandMenu } from '../annotations/AnnotationIslandMenu'
@@ -2698,7 +2699,13 @@ export function ResponseCard({
           className="pl-[22px] pr-4 py-3 text-sm"
         >
           <div ref={contentLayerRef} className="relative">
-            <Markdown
+            {/* POO-421 B3: the streaming body re-parses only when the throttled
+                displayedText actually changed — `displayedText` updates at most
+                every CONTENT_THROTTLE_MS, so the shallow memo skips the whole
+                markdown re-parse for the renders in between. The memo uses the
+                DEFAULT shallow comparison (never stale): unstable callbacks
+                here would just fall back to the previous per-render parse. */}
+            <ShallowMemoMarkdown
               mode="minimal"
               onUrlClick={onOpenSourceUrl ?? onOpenUrl}
               onFileClick={onOpenFile}
@@ -2706,7 +2713,7 @@ export function ResponseCard({
               onFactEntryClick={onFactEntryClick}
             >
               {displayedText}
-            </Markdown>
+            </ShallowMemoMarkdown>
             {annotationOverlayLayer}
           </div>
         </div>
@@ -2947,10 +2954,18 @@ export const TurnCard = React.memo(function TurnCard({
 
 
   // Compute preview text with cross-fade animation
-  const previewText = useMemo(
+  const rawPreviewText = useMemo(
     () => getPreviewText(activities, intent, isStreaming, !!response, isComplete),
     [activities, intent, isStreaming, response, isComplete]
   )
+  // POO-421 B4 (rule 09): while the turn streams the preview follows the
+  // streamed thinking content and used to change on EVERY chunk — each change
+  // remounted the crossfade `motion.span` (key={previewText}) and animated it
+  // frame by frame. Throttle to at most one change per 500 ms (leading edge,
+  // single trailing update with the latest value); the moment streaming ends
+  // the final text shows immediately. The crossfade animation itself is
+  // untouched.
+  const previewText = useThrottledValue(rawPreviewText, isStreaming, PREVIEW_TEXT_THROTTLE_INTERVAL_MS)
 
   // Sort activities by timestamp for correct chronological order
   // This handles the live streaming case (turn-utils sorts on flush for completed turns)
