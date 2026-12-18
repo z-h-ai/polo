@@ -680,6 +680,13 @@ export async function updateSessionMetadata(
   if ('goalHistory' in updates) session.goalHistory = updates.goalHistory;
   if ('goalProjectionRevision' in updates) session.goalProjectionRevision = updates.goalProjectionRevision;
 
+  // POO-417 (U2 review M1 residue): the save must land in the SAME store the
+  // record was loaded from. The persistence queue materializes at the record's
+  // OWN `workspaceRootPath`; a record whose header still carries a stale root
+  // (e.g. a personal-history migration copy — the migrated header deliberately
+  // keeps the legacy root, see the header-minimality contract) would be
+  // re-materialized at the OLD root instead of the store this call addressed.
+  session.workspaceRootPath = workspaceRootPath;
   await saveSessionWithStorage(session, storage);
 }
 
