@@ -2448,7 +2448,7 @@ export class SessionManager implements ISessionManager {
       persistGoalMetadataCold: async (sessionId, goal, history, revision) => {
         const managed = managedOf(sessionId)
         if (!managed) return
-        await updateSessionMetadata(managed.workspace.rootPath, sessionId, {
+        await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, {
           goal,
           goalHistory: history.slice(-GOAL_HISTORY_LIMIT),
           goalProjectionRevision: revision,
@@ -9540,8 +9540,7 @@ export class SessionManager implements ISessionManager {
       delete managed.sharedUrl
       delete managed.sharedId
       delete managed.sharedWriteToken
-      const workspaceRootPath = managed.workspace.rootPath
-      await updateSessionMetadata(workspaceRootPath, sessionId, {
+      await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, {
         sharedUrl: undefined,
         sharedId: undefined,
         sharedWriteToken: undefined,
@@ -9743,8 +9742,7 @@ export class SessionManager implements ISessionManager {
 
     // Persist changes
     if (needsPersist) {
-      const workspaceRootPath = managed.workspace.rootPath
-      await updateSessionMetadata(workspaceRootPath, sessionId, updates, this.sessionStorage)
+      await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, updates, this.sessionStorage)
       this.emitUnreadSummaryChanged()
     }
   }
@@ -9759,9 +9757,8 @@ export class SessionManager implements ISessionManager {
       managed.hasUnread = true
       managed.lastReadMessageId = undefined
       // Persist to disk
-      const workspaceRootPath = managed.workspace.rootPath
       await updateSessionMetadata(
-        workspaceRootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         { hasUnread: true, lastReadMessageId: undefined },
         this.sessionStorage,
@@ -9807,7 +9804,7 @@ export class SessionManager implements ISessionManager {
       managed.hasUnread = false
       updates.push(
         updateSessionMetadata(
-          managed.workspace.rootPath,
+          this.storeRootForManaged(managed),
           managed.id,
           { hasUnread: false },
           this.sessionStorage,
@@ -10041,7 +10038,7 @@ export class SessionManager implements ISessionManager {
         updates.llmConnection = connection
       }
       await updateSessionMetadata(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         updates,
         this.sessionStorage,
@@ -12861,7 +12858,7 @@ export class SessionManager implements ISessionManager {
         if (!managed.hasUnread) {
           managed.hasUnread = true
           await updateSessionMetadata(
-            managed.workspace.rootPath,
+            this.storeRootForManaged(managed),
             sessionId,
             { hasUnread: true },
             this.sessionStorage,
