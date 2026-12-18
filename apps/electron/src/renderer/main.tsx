@@ -10,20 +10,23 @@ import { ThemeProvider } from './context/ThemeContext'
 import { windowWorkspaceIdAtom } from './atoms/sessions'
 import { Toaster } from '@/components/ui/sonner'
 import { loadChunkWithFreshUrl } from '@polo-ai/ui'
-import { setupI18nLazy } from '@polo-ai/shared/i18n'
+import { setupI18nLazy, DEFAULT_UI_LANGUAGE } from '@polo-ai/shared/i18n'
 import { preloadPinyinMatcher } from '@polo-ai/shared/search'
 import { initReactI18next } from 'react-i18next'
+import { scheduleIdleWork } from './lib/schedule-idle'
 // Self-hosted @font-face declarations (POO-414 R1) — before app styles so the
 // Inter / JetBrains Mono families are defined before any surface resolves them.
 import './fonts.css'
 import './index.css'
 
 // POO-420 A2: the Sentry SDK no longer initializes at module scope (its chunk
-// sat in the first-screen static closure — ~28% of it — and its evaluation was
-// part of the startup long task). It loads lazily once the app is fully ready;
-// the facade below captures and queues everything reported before then and
-// replays it after the load, so no error is ever dropped. The SDK options and
-// the policies around them live in `./lib/sentry-lazy` now.
+// sat in the first-screen static closure — ~125 KB, about 1.9% of it — and its
+// evaluation was part of the startup long task). It loads lazily once the app
+// is fully ready; the facade below captures and queues what is reported
+// before then (within per-kind caps, exceptions never evicted by console
+// records — round 2 A2 — and only while the reporting toggle allows it,
+// round 2 A4) and replays it after the load. The SDK options and the policies
+// around them live in `./lib/sentry-lazy` now.
 installEarlyErrorHooks()
 
 // POO-420 A3: no LanguageDetector and no synchronous setup here — the main
@@ -37,7 +40,7 @@ const STORED_LANGUAGE_KEY = 'i18nextLng'
 const storedLanguage = window.localStorage.getItem(STORED_LANGUAGE_KEY)
 if (!storedLanguage) {
   // eslint-disable-next-line polo-ai/no-localstorage -- persist the resolved default so restarts stay stable
-  window.localStorage.setItem(STORED_LANGUAGE_KEY, 'zh-Hans')
+  window.localStorage.setItem(STORED_LANGUAGE_KEY, DEFAULT_UI_LANGUAGE)
 }
 
 // POO-420 review item 6: the boot-time copy for the lazy-pack failure paths
@@ -50,7 +53,7 @@ const FATAL_PACK_FAILURE_EN = 'The application UI files failed to load and may b
 /** True when the initial language's pack failed and this session fell back to English. */
 let bootFellBackToEnglish = false
 
-const i18nReady = setupI18nLazy([initReactI18next], storedLanguage ?? 'zh-Hans', {
+const i18nReady = setupI18nLazy([initReactI18next], storedLanguage ?? DEFAULT_UI_LANGUAGE, {
   // Review item 6: every language read goes through the repo's chunk-recovery
   // loader — a failed fetch only really re-fetches under a fresh url
   // (Chromium caches failed module fetches by url for the page lifetime).
@@ -140,11 +143,15 @@ void i18nReady.then(() => {
   // window. Failure keeps substring mode; the search entries retry the preload
   // via usePinyinMatcherRefresh (panel open / query typed), so a failed warm-up
   // is no longer permanent.
-  const scheduleIdle = window.requestIdleCallback?.bind(window)
-    ?? ((callback: () => void) => window.setTimeout(callback, 2000))
-  scheduleIdle(() => {
+  scheduleIdleWork(() => {
     void preloadPinyinMatcher().catch(() => {})
   })
 }, (error: unknown) => {
   renderFatalI18nBootError(error)
+}).catch((error: unknown) => {
+  // Round 2 C4: the chain above had no further handler — a throw from the
+  // mount path (or from the fatal-error page itself) used to vanish. This one
+  // must stay loud, locally and in reporting.
+  console.error('[main] the renderer boot failed after the i18n setup settled', error)
+  captureException(error, { tags: { errorSource: 'i18n-boot' } })
 })

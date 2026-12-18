@@ -85,6 +85,13 @@ mock.module('../sentry-lazy', () => ({
     }
     facade.registerErrorReportingSdk((error, hints) => {
       sentryLazy.sdkCaptures.push({ error, hints })
+      // Round 2 B4: mimic a capture path that console.errors while it works
+      // (e.g. an integration's deprecation notice) — the replay's print
+      // suppression must not swallow it. Goes through the CURRENT console
+      // chain (the stub wrapper → the facade wrapper).
+      if (error instanceof Error && error.message.includes('prints during capture')) {
+        console.error('printed from the capture path')
+      }
     })
   },
 }))
@@ -232,13 +239,19 @@ describe('error-reporting facade (POO-420 A2)', () => {
   it('the component stack rides as the SDK react context with the boundary mechanism', async () => {
     facade.installEarlyErrorHooks()
     facade.captureException(new Error('boundary crash'), {
-      mechanism: { handled: false, type: 'react.error_boundary' },
+      mechanism: { handled: true, type: 'auto.function.react.error_boundary' },
       componentStack: '\n    at Thrower',
     })
     await facade.loadErrorReporting()
 
     expect(sentryLazy.sdkCaptures).toHaveLength(1)
-    expect(sentryLazy.sdkCaptures[0]!.hints.mechanism).toEqual({ handled: false, type: 'react.error_boundary' })
+    // Round 2 A1: the values @sentry/react's ErrorBoundary produces with only
+    // a fallback (handled:true, its own mechanism type) — ./sentry-lazy routes
+    // this shape through the SDK's captureReactException.
+    expect(sentryLazy.sdkCaptures[0]!.hints.mechanism).toEqual({
+      handled: true,
+      type: 'auto.function.react.error_boundary',
+    })
     expect(sentryLazy.sdkCaptures[0]!.hints.captureContext?.contexts).toEqual({
       react: { componentStack: '\n    at Thrower' },
     })
@@ -294,23 +307,79 @@ describe('error-reporting facade (POO-420 A2)', () => {
     }
     await facade.loadErrorReporting()
 
-    expect(sentryLazy.sdkCaptures).toHaveLength(20)
+    // 20 replayed + the one eviction-count diagnostic capture (round 2 A2).
+    expect(sentryLazy.sdkCaptures).toHaveLength(21)
     expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('queued 5')
     expect((sentryLazy.sdkCaptures[19]!.error as Error).message).toBe('queued 24')
+    expect((sentryLazy.sdkCaptures[20]!.error as Error).message).toContain('queue overflowed')
+    expect(sentryLazy.sdkCaptures[20]!.hints.captureContext?.extra).toEqual({ droppedExceptions: 5, droppedConsoleRecords: 0 })
   })
 
-  it('a failed load keeps the queue, resolves without throwing, and retries on the next trigger', async () => {
+  // Round 2 A2: exception records and console records have SEPARATE caps — a
+  // console burst can never evict the uncaught exception (usually the root
+  // cause), and vice versa. The evictions are counted and surface as one
+  // diagnostic capture at the next successful load.
+  it('a console burst cannot evict queued exceptions, and the eviction counts surface at the load', async () => {
+    facade.installEarlyErrorHooks()
+    const earlyException = new Error('the root cause must survive the console burst')
+    facade.captureException(earlyException)
+    for (let index = 0; index < 25; index += 1) {
+      console.error(`console flood ${index}`)
+    }
+    // The replayed console lines go through the SDK-wrapped console.error.
+    sentryLazy.wrapsConsoleLikeSentry = true
+    await facade.loadErrorReporting()
+
+    // The exception is STILL first in capture order — it was never evicted by
+    // the console flood.
+    const replayed = sentryLazy.sdkCaptures
+    expect((replayed[0]!.error as Error).message).toBe('the root cause must survive the console burst')
+    expect((replayed[replayed.length - 1]!.error as Error).message).toContain('queue overflowed')
+    // The console records replayed through the console integration: the
+    // newest 20 of the 25 lines, the 5 oldest evicted by the console cap.
+    expect(sentryLazy.consoleCaptures).toHaveLength(20)
+    expect(sentryLazy.consoleCaptures[0]![0]).toBe('console flood 5')
+    expect(sentryLazy.consoleCaptures[19]![0]).toBe('console flood 24')
+    expect((replayed[replayed.length - 1]!.hints.captureContext?.extra)).toEqual({
+      droppedExceptions: 0,
+      droppedConsoleRecords: 5,
+    })
+  })
+
+  it('evicted exceptions are counted and reported once at the load', async () => {
+    facade.installEarlyErrorHooks()
+    for (let index = 0; index < 25; index += 1) {
+      facade.captureException(new Error(`evictor ${index}`))
+    }
+    await facade.loadErrorReporting()
+
+    expect(sentryLazy.sdkCaptures).toHaveLength(21) // 20 replayed + 1 diagnostic
+    expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('evictor 5')
+    const diagnostic = sentryLazy.sdkCaptures[20]!
+    expect((diagnostic.error as Error).message).toContain('queue overflowed')
+    expect(diagnostic.hints.captureContext?.extra).toEqual({ droppedExceptions: 5, droppedConsoleRecords: 0 })
+  })
+
+  it('a failed load keeps the queue, resolves without throwing, and retries after the backoff', async () => {
     facade.installEarlyErrorHooks()
     sentryLazy.shouldFail = true
     facade.captureException(new Error('kept while the load fails'))
     await facade.loadErrorReporting() // must not reject
     expect(sentryLazy.sdkCaptures).toHaveLength(0)
 
-    // The failed attempt must not have cached itself: the next trigger loads again.
+    // Round 2 B4: an IMMEDIATE retry is suppressed by the backoff — a capture
+    // arriving right after a failure does not re-fire the chunk fetch.
     sentryLazy.shouldFail = false
+    facade.captureException(new Error('while backoff is open'))
+    await facade.loadErrorReporting()
+    expect(sentryLazy.initCalls).toBe(1)
+
+    // Once the backoff window is over (pinned by the test hook), the next
+    // trigger really retries — the failed attempt never cached itself.
+    facade.__setNextLoadAllowedAtForTests(0)
     await facade.loadErrorReporting()
     expect(sentryLazy.initCalls).toBe(2)
-    expect(sentryLazy.sdkCaptures).toHaveLength(1)
+    expect(sentryLazy.sdkCaptures).toHaveLength(2)
     expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('kept while the load fails')
   })
 
@@ -332,8 +401,10 @@ describe('error-reporting facade (POO-420 A2)', () => {
     expect(sentryLazy.initCalls).toBe(0)
     expect(sentryLazy.sdkCaptures).toHaveLength(0) // the queue kept the capture
 
-    // Attempt 2 (the next trigger): the helper imports the chunk again and
-    // the SDK initializes; the queue replays.
+    // Attempt 2 (the next trigger, backoff elapsed — pinned by the test hook,
+    // round 2 B4): the helper imports the chunk again and the SDK initializes;
+    // the queue replays.
+    facade.__setNextLoadAllowedAtForTests(0)
     await facade.loadErrorReporting()
     expect(freshUrlChunk.loaderCalls).toBe(2)
     expect(sentryLazy.initCalls).toBe(1)
@@ -345,5 +416,113 @@ describe('error-reporting facade (POO-420 A2)', () => {
     await facade.loadErrorReporting()
     expect(freshUrlChunk.loaderCalls).toBe(2)
     expect(sentryLazy.initCalls).toBe(1)
+  })
+
+  // Round 2 A4: the persisted "发送错误报告" toggle gates the pre-SDK queue.
+  // A known-OFF toggle means nothing queues, nothing starts the load, and a
+  // toggle-off drops what had already queued — matching the OBS-RPT-02
+  // promise that off-window captures are never sent.
+  it('with the persisted toggle off, captures do not queue and do not start the load', async () => {
+    window.electronAPI = { getErrorReportingEnabled: async () => false } as unknown as typeof window.electronAPI
+    try {
+      facade.installEarlyErrorHooks()
+      await new Promise((resolve) => setTimeout(resolve, 5)) // the boot-time toggle read resolves
+      facade.captureException(new Error('captured while reporting is off'))
+      dispatchWindowError('off-window script error', new Error('off-window script error'))
+      console.error('off-window console line')
+      await new Promise((resolve) => setTimeout(resolve, 5))
+
+      expect(sentryLazy.sdkCaptures).toHaveLength(0)
+      expect(sentryLazy.consoleCaptures).toHaveLength(0)
+      expect(sentryLazy.initCalls).toBe(0) // no pointless chunk fetch while off
+    } finally {
+      delete (window as unknown as { electronAPI?: unknown }).electronAPI
+    }
+  })
+
+  it('syncErrorReportingToggle(false) drops the queued reports; on re-enables queueing again', async () => {
+    facade.installEarlyErrorHooks()
+    facade.captureException(new Error('queued while on'))
+    console.error('queued console line while on')
+
+    facade.syncErrorReportingToggle(false)
+    await facade.loadErrorReporting() // the SDK loads (e.g. the idle trigger)
+    expect(sentryLazy.sdkCaptures).toHaveLength(0) // the queued reports never replayed
+    expect(sentryLazy.consoleCaptures).toHaveLength(0)
+
+    // While off, nothing new queues; the live SDK path still captures — that
+    // event goes out over IPC only to hit the main process's transport gate
+    // (reportingToggledOn is off there), which is exactly the OBS-RPT-02
+    // contract the facade's queue is now aligned with.
+    facade.captureException(new Error('captured while off'))
+    expect(sentryLazy.sdkCaptures).toHaveLength(1)
+    expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('captured while off')
+
+    // Re-enabling re-opens the queue.
+    facade.syncErrorReportingToggle(true)
+    await facade.loadErrorReporting()
+    expect(sentryLazy.sdkCaptures).toHaveLength(1) // registerErrorReportingSdk replays only once
+    facade.captureException(new Error('queued again while on'))
+    expect(sentryLazy.sdkCaptures).toHaveLength(2)
+    expect((sentryLazy.sdkCaptures[1]!.error as Error).message).toBe('queued again while on')
+  })
+
+  it('an unknown toggle state (no electronAPI) keeps the old queueing behavior', async () => {
+    delete (window as unknown as { electronAPI?: unknown }).electronAPI
+    facade.installEarlyErrorHooks()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    facade.captureException(new Error('queueing while the toggle is unknown'))
+    await facade.loadErrorReporting()
+    expect(sentryLazy.sdkCaptures).toHaveLength(1)
+  })
+
+  // Round 2 B4: without `event.error` the synthesized Error keeps the script
+  // location in `Mechanism.data`.
+  it('a script error event without an error object keeps filename:lineno:colno in the mechanism', async () => {
+    facade.installEarlyErrorHooks()
+    const event = new ErrorEvent('error', { message: 'synthetic failure', filename: 'app.js', lineno: 7, colno: 42 })
+    window.dispatchEvent(event)
+    await facade.loadErrorReporting()
+
+    expect(sentryLazy.sdkCaptures).toHaveLength(1)
+    const { error, hints } = sentryLazy.sdkCaptures[0]!
+    expect((error as Error).message).toBe('synthetic failure')
+    expect(hints.mechanism).toEqual({
+      handled: false,
+      type: 'onerror',
+      data: { filename: 'app.js', lineno: '7', colno: '42' },
+    })
+  })
+
+  // Round 2 B4: the replay silences EXACTLY the replayed console calls — a
+  // console.error fired by another replayed capture (here: the stub SDK
+  // capture's side effect) still prints.
+  it('replay suppresses only the replayed console calls, not console.error from other replays', async () => {
+    const printSpy = mock((..._args: unknown[]) => {})
+    console.error = printSpy as unknown as typeof console.error
+    facade.installEarlyErrorHooks()
+
+    console.error('replayed line one')
+    facade.captureException(new Error('a capture that prints during capture'))
+    console.error('replayed line two')
+    // The two early calls printed at queue time (the console keeps working).
+    expect(printSpy).toHaveBeenCalledTimes(2)
+
+    sentryLazy.wrapsConsoleLikeSentry = true
+    await facade.loadErrorReporting()
+
+    // Both replayed console lines reached the (stub) console integration…
+    expect(sentryLazy.consoleCaptures).toHaveLength(3) // two replayed + the capture path's own line
+    expect(sentryLazy.consoleCaptures[0]![0]).toBe('replayed line one')
+    expect(sentryLazy.consoleCaptures[1]![0]).toBe('printed from the capture path')
+    expect(sentryLazy.consoleCaptures[2]![0]).toBe('replayed line two')
+    // …but the replay did NOT print a second time: the only new print is the
+    // capture path's own line (the two replayed lines stayed silent).
+    expect(printSpy).toHaveBeenCalledTimes(3)
+    expect((printSpy.mock.calls[2] as unknown[])[0]).toBe('printed from the capture path')
+
+    // Post-load calls print normally again.
+    console.error('post-replay line')
+    expect(printSpy).toHaveBeenCalledTimes(4)
   })
 })

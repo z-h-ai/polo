@@ -1,8 +1,9 @@
 /**
  * POO-420 A2 — the root error boundary: the CrashFallback renders after a
  * crash, and the capture goes through the error-reporting facade exactly once
- * with the boundary mechanism and the component stack (the fields
- * `@sentry/react`'s ErrorBoundary produced when only a `fallback` was passed).
+ * with the boundary mechanism and the component stack (the values
+ * `@sentry/react`'s ErrorBoundary produces when only a `fallback` was passed:
+ * `handled: true`, type `auto.function.react.error_boundary` — round 2 A1).
  *
  * The facade is mocked at the module boundary; the REAL CrashFallback renders
  * (its i18n boundary is mocked like the other component harnesses, e.g.
@@ -25,6 +26,8 @@ mock.module('../../lib/error-reporting', () => ({
   captureException: (error: unknown, hints: unknown) => {
     captureCalls.push({ error, hints })
   },
+  // Round 2 A1: the boundary builds its mechanism through this helper.
+  reactErrorBoundaryMechanism: () => ({ handled: true, type: 'auto.function.react.error_boundary' }),
 }))
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
@@ -65,8 +68,12 @@ describe('RootErrorBoundary (POO-420 A2)', () => {
     expect(captureCalls).toHaveLength(1)
     const { error, hints } = captureCalls[0]!
     expect((error as Error).message).toBe('workbench crash marker')
+    // Round 2 A1: the values @sentry/react's ErrorBoundary produces with only
+    // a fallback — handled:true (the fallback IS the handling) and the SDK's
+    // own mechanism type, so root crashes keep their handled classification
+    // and the sentry-lazy routing through captureReactException.
     expect(hints).toEqual({
-      mechanism: { handled: false, type: 'react.error_boundary' },
+      mechanism: { handled: true, type: 'auto.function.react.error_boundary' },
       componentStack: expect.stringContaining('Thrower'),
     })
   })

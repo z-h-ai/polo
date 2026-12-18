@@ -17,9 +17,9 @@ interface InputErrorBoundaryState {
 
 /**
  * Keeps chat input failures local to the composer area so the rest of the chat
- * page remains usable. This is intentionally narrower than the root Sentry
- * boundary because malformed drafts or future composer bugs should not blank the
- * entire app.
+ * page remains usable. This is intentionally narrower than the root error
+ * boundary (`RootErrorBoundary`, POO-420 A2) because malformed drafts or
+ * future composer bugs should not blank the entire app.
  */
 export class InputErrorBoundary extends React.Component<
   InputErrorBoundaryProps,

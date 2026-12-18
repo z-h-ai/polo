@@ -2,9 +2,10 @@
  * POO-420 A2 — the renderer Sentry SDK initialization, loaded OFF the first
  * screen. Everything here moved verbatim from `main.tsx` (same options, same
  * comments): only the import style changed — the two `@sentry/*` packages are
- * dynamic imports inside {@link initErrorReportingSdk}, so the SDK's ~1.8 MB
- * no longer sit in the first-screen static closure and its evaluation is no
- * longer part of the startup long task (card PERF2-A, rule 08).
+ * dynamic imports inside {@link initErrorReportingSdk}, so the SDK's ~125 KB
+ * (about 1.9% of the closure it used to sit in) no longer are part of the
+ * first-screen static closure and its evaluation is no longer part of the
+ * startup long task (card PERF2-A, rule 08).
  *
  * `initErrorReportingSdk` is called by the facade (`./error-reporting`) when
  * the shell is fully ready and idle, or as soon as anything wants to report.
@@ -17,7 +18,7 @@
  */
 import { loadChunkWithFreshUrl, pickChunkExport } from '@polo-ai/ui'
 import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
-import { registerErrorReportingSdk } from './error-reporting'
+import { REACT_ERROR_BOUNDARY_MECHANISM_TYPE, registerErrorReportingSdk, type SdkCaptureHints } from './error-reporting'
 
 type SentryRendererModule = typeof import('@sentry/electron/renderer')
 type SentryReactModule = typeof import('@sentry/react')
@@ -45,6 +46,21 @@ const IGNORED_CONSOLE_PATTERNS = [
 const CONSOLE_BREADCRUMB_LEVELS: ReadonlyArray<string> = ['warn', 'error']
 
 /**
+ * The EventHint-shaped view of the facade's capture hints: `mechanism` and
+ * `captureContext` pass through as they are, `timestamp` is handled by the
+ * replay path below (an EventHint has no timestamp field — the event itself
+ * carries the time).
+ */
+type SentryEventHint = NonNullable<Parameters<SentryRendererModule['captureException']>[1]>
+
+function toEventHint(hints: SdkCaptureHints): SentryEventHint {
+  const hint: SentryEventHint = {}
+  if (hints.mechanism) hint.mechanism = hints.mechanism
+  if (hints.captureContext) hint.captureContext = hints.captureContext
+  return hint
+}
+
+/**
  * Dynamically import both SDK packages (each with the fresh-url retry),
  * initialize with the dual-init pattern, and hand the SDK's capture back to
  * the facade. Resolves only when the client is actually up — the facade
@@ -61,6 +77,13 @@ export async function initErrorReportingSdk(): Promise<void> {
   const captureConsoleIntegration = pickChunkExport(reactModule, 'captureConsoleIntegration') as SentryReactModule['captureConsoleIntegration']
   const reactInit = pickChunkExport(reactModule, 'init') as SentryReactModule['init']
   const captureException = pickChunkExport(rendererModule, 'captureException') as SentryRendererModule['captureException']
+  const captureReactException = pickChunkExport(reactModule, 'captureReactException') as SentryReactModule['captureReactException']
+  // Round 2 A3: the replay path pre-builds the event through the SDK's own
+  // builder so the queued capture's ORIGINAL time can land on the event
+  // (`prepareEvent` reads `event.timestamp`; it never reads a hint timestamp).
+  const eventFromException = pickChunkExport(rendererModule, 'eventFromException') as SentryRendererModule['eventFromException']
+  const captureEvent = pickChunkExport(rendererModule, 'captureEvent') as SentryRendererModule['captureEvent']
+  const defaultStackParser = pickChunkExport(rendererModule, 'defaultStackParser') as SentryRendererModule['defaultStackParser']
 
   // Initialize Sentry in the renderer process using the dual-init pattern.
   // Combines Electron IPC transport (sentryInit) with React error boundary support (sentryReactInit).
@@ -126,5 +149,36 @@ export async function initErrorReportingSdk(): Promise<void> {
 
   // The client is up: the facade may hand captures straight to the SDK and
   // replay whatever it queued while this chunk was loading.
-  registerErrorReportingSdk((error, hints) => captureException(error, hints))
+  registerErrorReportingSdk((error, hints) => {
+    // Round 2 A1: a React root-boundary capture goes through the SDK's OWN
+    // `captureReactException`, which synthesizes the `React ErrorBoundary
+    // <name>` cause error from the component stack, links it as `error.cause`
+    // and sets the `react` context — the exact behavior of the
+    // `<Sentry.ErrorBoundary fallback={…}>` this replaces. (The component
+    // stack rides in the capture context's `react` context; here it moves to
+    // the parameter the SDK function reads, so it is not applied twice.)
+    if (hints.mechanism?.type === REACT_ERROR_BOUNDARY_MECHANISM_TYPE) {
+      const reactContext = hints.captureContext?.contexts?.react
+      const componentStack = typeof reactContext?.componentStack === 'string' ? reactContext.componentStack : undefined
+      return captureReactException(error, { componentStack: componentStack ?? null }, toEventHint(hints))
+    }
+    if (hints.timestamp === undefined) {
+      // A live capture — the SDK stamps its own time.
+      return captureException(error, toEventHint(hints))
+    }
+    // Round 2 A3: a replayed queued capture. The event is pre-built through
+    // the SDK's own `eventFromException` (same exception → event shape a
+    // post-load capture produces), stamped with the ORIGINAL capture time and
+    // then sent through `captureEvent` — the same pipeline (scope, console
+    // integration event processors, `beforeSend`) a live capture runs.
+    // Known limit: captures routed through `captureReactException` above, and
+    // the console replays (the console integration builds its own event),
+    // carry the replay time — their paths cannot take a pre-built event.
+    const capturedAt: number = hints.timestamp
+    void eventFromException(defaultStackParser, error, toEventHint(hints)).then((event) => {
+      if (!event) return
+      event.timestamp = capturedAt
+      void captureEvent(event, toEventHint(hints))
+    })
+  })
 }

@@ -19,6 +19,7 @@ import { useAdminEntries } from './hooks/useAdminEntries'
 import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
 import { clearAdminConsoleRejectionsForAccount, markAdminConsoleClickOrigin } from './lib/admin-console-session'
 import { loadErrorReporting } from './lib/error-reporting'
+import { scheduleIdleWork } from './lib/schedule-idle'
 import type { AdminConsoleTabKind } from '../shared/types'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
@@ -739,15 +740,14 @@ export default function App() {
   }, [isFullyReady, splashExiting])
 
   // POO-420 A2: once the shell is fully ready (sessions included), load the
-  // renderer Sentry SDK on the first idle callback — the same scheduler as
-  // the pinyin preload at the bottom of main.tsx. Fire-and-forget: the facade
+  // renderer Sentry SDK on the first idle callback — the shared scheduler
+  // (lib/schedule-idle) the pinyin preload at the bottom of main.tsx uses too
+  // (round 2 B4 merged the two copies). Fire-and-forget: the facade
   // idempotently memoizes the load and everything reported earlier replays
   // once the SDK is up.
   useEffect(() => {
     if (!isFullyReady) return
-    const scheduleIdle = window.requestIdleCallback?.bind(window)
-      ?? ((callback: () => void) => window.setTimeout(callback, 2000))
-    scheduleIdle(() => {
+    scheduleIdleWork(() => {
       void loadErrorReporting()
     })
   }, [isFullyReady])

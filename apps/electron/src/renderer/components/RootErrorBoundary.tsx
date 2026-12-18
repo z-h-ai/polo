@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { captureException, type ErrorReportingMechanism } from '../lib/error-reporting'
+import { captureException, reactErrorBoundaryMechanism } from '../lib/error-reporting'
 import { CrashFallback } from './CrashFallback'
 
 interface RootErrorBoundaryProps {
@@ -15,14 +15,20 @@ interface RootErrorBoundaryState {
  *
  * Replaces `<Sentry.ErrorBoundary fallback={...}>` at the React root so the
  * SDK no longer has to be in the first-screen module graph. With only a
- * `fallback` passed, `@sentry/react`'s boundary did two things: render the
- * fallback and capture the error unhandled — this class keeps both, reporting
- * through the facade with the same fields (`componentDidCatch` with
- * `handled: false` and the component stack, which rides as the SDK's `react`
- * context exactly where `captureReactException` puts it). The boundary is
- * permanent — like the Sentry one it replaces it offers no reset, and it
- * stays in place after the SDK loads (the facade replays/forwards, the tree
- * does not change).
+ * `fallback` passed, `@sentry/react`'s boundary renders the fallback and
+ * captures the error through `captureReactException` — a HANDLED capture
+ * (`handled = !!props.fallback`, mechanism type
+ * `auto.function.react.error_boundary`; `errorboundary.js`) whose event
+ * carries a synthesized `React ErrorBoundary <name>` cause error with the
+ * component stack as its own stack. This class reports the same fields
+ * through the facade: the boundary mechanism plus the component stack, which
+ * `./sentry-lazy` hands to the SDK's own `captureReactException` on (or
+ * after) the load, reproducing the cause error and the `react` context
+ * exactly (POO-420 round 2 A1 — the first round reported `handled: false`
+ * with a bespoke mechanism type, which moved root crashes into Sentry's
+ * unhandled-alert filter). The boundary is permanent — like the Sentry one it
+ * replaces it offers no reset, and it stays in place after the SDK loads (the
+ * facade replays/forwards, the tree does not change).
  */
 export class RootErrorBoundary extends React.Component<RootErrorBoundaryProps, RootErrorBoundaryState> {
   state: RootErrorBoundaryState = { hasError: false }
@@ -32,8 +38,10 @@ export class RootErrorBoundary extends React.Component<RootErrorBoundaryProps, R
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    const mechanism: ErrorReportingMechanism = { handled: false, type: 'react.error_boundary' }
-    captureException(error, { mechanism, componentStack: info.componentStack })
+    captureException(error, {
+      mechanism: reactErrorBoundaryMechanism(),
+      componentStack: info.componentStack,
+    })
   }
 
   render(): React.ReactNode {

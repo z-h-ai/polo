@@ -2,14 +2,13 @@
  * POO-420 A2 — the renderer's error-reporting facade, independent of the
  * Sentry SDK.
  *
- * The SDK used to initialize at `main.tsx` module scope, which put ~1.8 MB of
- * `@sentry/*` into the first-screen static closure (28% of it) and made its
- * evaluation part of the startup long task. It now loads LAZILY
+ * The SDK used to initialize at `main.tsx` module scope, which put ~125 KB of
+ * `@sentry/*` into the first-screen static closure (about 1.9% of it) and made
+ * its evaluation part of the startup long task. It now loads LAZILY
  * (`./sentry-lazy`, dynamic import) on the first idle callback after the app
  * is fully ready — or immediately, if anything wants to report before that.
  *
- * Until the SDK is there, this module owns capturing — the guarantee being
- * that nothing captured before the load is ever dropped (rule 06/07):
+ * Until the SDK is there, this module owns capturing:
  * - explicit `captureException` calls queue;
  * - `window` `error` events (script errors only — resource-load failures do
  *   not bubble to a window listener and are skipped by their event type) and
@@ -21,17 +20,34 @@
  * - the first queued capture of ANY kind triggers the load at once;
  * - once the SDK reports itself ready (rule 08: `./sentry-lazy` registers its
  *   capture back here), the queue replays ONCE, in capture order: exceptions
- *   through the SDK's `captureException` with their original capture time,
- *   console calls through the SDK-wrapped `console.error` so the console
- *   integration and the whole `beforeSend` pipeline (including the ignored
- *   patterns) treat them exactly like a call made after the load — the
- *   suppression flag below keeps the replay from printing a second time.
+ *   through the SDK's capture pipeline with their original capture time
+ *   (replayed exceptions are pre-built with `eventFromException` so
+ *   `event.timestamp` can carry the queued capture moment — POO-420 round 2
+ *   A3), React boundary captures through the SDK's own `captureReactException`
+ *   (round 2 A1), console calls through the SDK-wrapped `console.error` so the
+ *   console integration and the whole `beforeSend` pipeline (including the
+ *   ignored patterns) treat them exactly like a call made after the load —
+ *   only the replayed console call itself is kept from printing a second time
+ *   (a one-shot flag, so a `console.error` firing inside some other replayed
+ *   capture still prints).
  *
- * The cap keeps a permanently-failing SDK load from growing the queue without
- * bound (rule 10: on failure the queue stays, one diagnostic line is logged,
- * the failure is never rethrown — the app must not notice). A failed load
- * resets the cached promise, so a later trigger really retries, the same
- * precedent as `preloadPinyinMatcher` (POO-414 R5).
+ * The queue is bounded with SEPARATE caps for exception records and console
+ * records (round 2 A2): a burst of console lines can no longer evict the
+ * uncaught exceptions — usually the root cause. Records a cap evicts are
+ * counted, and the counts ride on one diagnostic event at the next successful
+ * load, so "dropped" is observable instead of silent. A permanently-failing
+ * SDK load retries under a growing backoff (round 2 B4): the queue stays, one
+ * diagnostic line is logged per attempt (never rethrown — the app must not
+ * notice), and a failed attempt resets the cached promise, so a later trigger
+ * really retries once the backoff has passed (rule 10; the same precedent as
+ * `preloadPinyinMatcher`, POO-414 R5).
+ *
+ * The "发送错误报告" toggle gates this queue too (round 2 A4), before the
+ * main process's transport gate ever sees an event: while the persisted
+ * toggle is OFF nothing queues and nothing starts the SDK load; turning the
+ * toggle off clears whatever was already queued (the settings page syncs the
+ * change). Captures made while the toggle is off are discarded at the source,
+ * matching the OBS-RPT-02 promise that off-window captures are never sent.
  *
  * Known trade-off (card A2, 已知取舍): captures replayed after the load carry
  * no breadcrumbs from before it — clicks, navigation, earlier console lines.
@@ -55,8 +71,25 @@ export interface ErrorReportingHints {
 export interface ErrorReportingMechanism {
   handled?: boolean
   type?: string
-  /** The SDK's `Mechanism.data` shape (string/boolean values only). */
+  /** The SDK's `Mechanism.data` shape (string/boolean values only) — used by
+   * the `onerror` path to keep a synthetic error's `filename:lineno:colno`
+   * (round 2 B4). */
   data?: Record<string, string | boolean>
+}
+
+/**
+ * Round 2 A1 — the mechanism `@sentry/react`'s ErrorBoundary reports with
+ * when a fallback is shown (`errorboundary.js`: `handled = !!props.fallback`,
+ * type `auto.function.react.error_boundary`). The root boundary reports the
+ * same values, and `./sentry-lazy` routes captures carrying this type through
+ * the SDK's own `captureReactException`, which synthesizes the
+ * `React ErrorBoundary <name>` cause error the real boundary produces.
+ */
+export const REACT_ERROR_BOUNDARY_MECHANISM_TYPE = 'auto.function.react.error_boundary'
+
+/** The ready-made mechanism the boundaries hand to {@link captureException}. */
+export function reactErrorBoundaryMechanism(): ErrorReportingMechanism {
+  return { handled: true, type: REACT_ERROR_BOUNDARY_MECHANISM_TYPE }
 }
 
 /**
@@ -68,9 +101,9 @@ export interface ErrorReportingMechanism {
  */
 export interface SdkCaptureHints {
   mechanism?: ErrorReportingMechanism
-  /** Original capture time in seconds (queued replays); the SDK version in
-   * use stamps its own time when it does not honor this — passing it keeps
-   * the intent on the record. */
+  /** Original capture time in seconds (queued replays); the replay path in
+   * `./sentry-lazy` pre-builds the event with `eventFromException` so this
+   * lands in `event.timestamp` — the field `prepareEvent` actually reads. */
   timestamp?: number
   captureContext?: {
     tags?: Record<string, string>
@@ -88,27 +121,107 @@ type QueuedCapture =
   | { kind: 'exception'; error: unknown; hints: ErrorReportingHints | undefined; timestamp: number }
   | { kind: 'console-error'; args: unknown[] }
 
-/** Rule 06: the pre-load queue is bounded — the oldest captures give way. */
-const QUEUE_CAP = 20
+/**
+ * Rule 06 / round 2 A2: the pre-load queue is bounded with SEPARATE caps per
+ * record kind — exception records can only give way to newer exception
+ * records, console records to newer console records, so a console burst can
+ * never evict an uncaught exception (usually the root cause).
+ */
+const EXCEPTION_QUEUE_CAP = 20
+const CONSOLE_QUEUE_CAP = 20
 
 const queue: QueuedCapture[] = []
+/** How many records each cap has evicted so far (reported once, at the first
+ * successful load — round 2 A2). */
+let droppedExceptionCount = 0
+let droppedConsoleCount = 0
+
 let sdkCapture: SdkCapture | null = null
 let loadPromise: Promise<void> | null = null
 let hooksInstalled = false
 let queueReplayed = false
-/** True only inside the replay, so the replayed `console.error` calls do not
- * print a second time (the SDK wrapper prints through this module's wrapper —
- * see `instrumentConsole`'s `originalConsoleMethods` chain). */
-let suppressConsolePrinting = false
+/**
+ * Round 2 B4: a ONE-SHOT print suppression for the replayed console calls.
+ * The old module-wide flag also swallowed unrelated `console.error` calls
+ * that happened to run while the replay loop was on the stack; this one is
+ * consumed by the very next wrapper invocation, so only the replayed call
+ * itself stays silent.
+ */
+let suppressNextConsoleErrorPrint = false
 
-/** Capture time in seconds — the unit the SDK's event timestamps use. */
+/**
+ * Round 2 A4 — the persisted "发送错误报告" toggle, as the facade sees it.
+ * Unknown until the first read resolves; while unknown, captures queue (fail
+ * open — the main process's transport gate still applies). Once known OFF,
+ * nothing queues and nothing starts the SDK load; a transition to OFF clears
+ * whatever had already queued.
+ */
+let reportingToggleKnown = false
+let reportingToggleEnabled = true
+
+/**
+ * Capture time in seconds — the unit the SDK's event timestamps use.
+ */
 function nowSeconds(): number {
   return Date.now() / 1000
 }
 
+/** Whether a pre-SDK capture may queue right now (round 2 A4). */
+function queueingAllowed(): boolean {
+  return !(reportingToggleKnown && !reportingToggleEnabled)
+}
+
+/** Count one record the caps evicted (kind-aware, round 2 A2). */
+function countDropped(record: QueuedCapture): void {
+  if (record.kind === 'exception') droppedExceptionCount += 1
+  else droppedConsoleCount += 1
+}
+
 function enqueue(record: QueuedCapture): void {
   queue.push(record)
-  if (queue.length > QUEUE_CAP) queue.shift()
+  const cap = record.kind === 'exception' ? EXCEPTION_QUEUE_CAP : CONSOLE_QUEUE_CAP
+  const sameKind = queue.filter((queued) => queued.kind === record.kind)
+  if (sameKind.length > cap) {
+    // The OLDEST record of the SAME kind gives way; the other kind's records
+    // are untouched (round 2 A2).
+    const at = queue.indexOf(sameKind[0]!)
+    queue.splice(at, 1)
+    countDropped(record)
+  }
+}
+
+/**
+ * Round 2 A4 — discard everything queued before the SDK loaded. The settings
+ * page's toggle-off path calls this (through {@link syncErrorReportingToggle})
+ * so reports captured while reporting was on can never leave after the user
+ * turned reporting off.
+ */
+export function clearQueuedEarlyErrorReports(): void {
+  queue.length = 0
+}
+
+/**
+ * Round 2 A4 — sync the persisted toggle state into the facade. Called with
+ * the boot-time persisted value (from `installEarlyErrorHooks`) and on every
+ * settings-page change. Turning reporting OFF also drops the queued reports:
+ * after the toggle nothing queued here may ever be sent.
+ */
+export function syncErrorReportingToggle(enabled: boolean): void {
+  reportingToggleKnown = true
+  reportingToggleEnabled = enabled
+  if (!enabled) clearQueuedEarlyErrorReports()
+}
+
+/** Read the persisted toggle once at hook time; best-effort, fail open. */
+async function readPersistedErrorReportingToggle(): Promise<void> {
+  try {
+    const api = (window as unknown as { electronAPI?: { getErrorReportingEnabled?: () => Promise<boolean> } }).electronAPI
+    const enabled = await api?.getErrorReportingEnabled?.()
+    if (typeof enabled === 'boolean') syncErrorReportingToggle(enabled)
+  } catch {
+    // Unknown state — keep queueing; the main process's transport gate still
+    // applies to everything this renderer sends.
+  }
 }
 
 /** Any queued capture starts the load immediately (rule 05). */
@@ -135,7 +248,8 @@ function toSdkHints(hints: ErrorReportingHints | undefined, timestamp: number | 
 /**
  * Report an exception. Before the SDK is loaded the call queues (with its
  * capture time) and triggers the load; afterwards it goes straight to the
- * SDK. Never throws.
+ * SDK. With the persisted toggle off nothing is queued or sent (round 2 A4).
+ * Never throws.
  */
 export function captureException(error: unknown, hints?: ErrorReportingHints): void {
   try {
@@ -143,6 +257,7 @@ export function captureException(error: unknown, hints?: ErrorReportingHints): v
       sdkCapture(error, toSdkHints(hints, undefined))
       return
     }
+    if (!queueingAllowed()) return
     enqueue({ kind: 'exception', error, hints, timestamp: nowSeconds() })
     triggerLoad()
   } catch {
@@ -155,10 +270,20 @@ function onErrorEvent(event: Event): void {
   // do not bubble, and the SDK's own global handlers own them after the load.
   if (!(event instanceof ErrorEvent)) return
   if (sdkCapture) return
-  captureException(
-    event.error ?? new Error(event.message || 'Uncaught script error'),
-    { mechanism: { handled: false, type: 'onerror' } },
-  )
+  // Round 2 B4: without `event.error`, the synthesized Error must not lose
+  // the script location — it rides in `Mechanism.data`, where the SDK keeps
+  // such mechanism facts.
+  if (event.error) {
+    captureException(event.error, { mechanism: { handled: false, type: 'onerror' } })
+    return
+  }
+  const location: Record<string, string | boolean> = {}
+  if (event.filename) location.filename = event.filename
+  if (typeof event.lineno === 'number') location.lineno = String(event.lineno)
+  if (typeof event.colno === 'number') location.colno = String(event.colno)
+  captureException(new Error(event.message || 'Uncaught script error'), {
+    mechanism: { handled: false, type: 'onerror', data: location },
+  })
 }
 
 function onUnhandledRejection(event: PromiseRejectionEvent): void {
@@ -175,21 +300,39 @@ let originalConsoleError: ((...args: unknown[]) => void) | null = null
 
 function patchConsoleError(): void {
   if (originalConsoleError) return
-  originalConsoleError = console.error.bind(console)
-  console.error = (...args: unknown[]) => {
-    if (!sdkCapture) recordConsoleError(args)
-    if (!suppressConsolePrinting) originalConsoleError?.apply(console, args)
+  const original = console.error.bind(console)
+  try {
+    console.error = (...args: unknown[]) => {
+      if (!sdkCapture) recordConsoleError(args)
+      if (suppressNextConsoleErrorPrint) {
+        suppressNextConsoleErrorPrint = false
+      } else {
+        original.apply(console, args)
+      }
+    }
+  } catch {
+    // Round 2 B4: a read-only `console.error` (hardened environment) must not
+    // break startup — the console simply keeps its original behavior and the
+    // facade stays out of the print chain.
+    return
   }
+  originalConsoleError = original
 }
 
 function recordConsoleError(args: unknown[]): void {
+  if (!queueingAllowed()) return
+  // The args ARRAY is fresh per call (rest parameter); its ELEMENTS stay by
+  // reference on purpose — the SDK's own console integration records
+  // `hint.input` by reference too, so a pre-load replay reports the same
+  // mutated objects a post-load capture would (round 2 B4 evaluation).
   enqueue({ kind: 'console-error', args })
   triggerLoad()
 }
 
 /**
  * Install the pre-load capture paths: the `window` `error` /
- * `unhandledrejection` listeners and the temporary `console.error` wrapper.
+ * `unhandledrejection` listeners and the temporary `console.error` wrapper,
+ * plus the one-time read of the persisted reporting toggle (round 2 A4).
  * Called once from `main.tsx` before the first render; idempotent. The
  * listeners stay installed for the process lifetime — once the SDK is
  * capturing they deliberately yield to it (its global handlers and console
@@ -208,12 +351,31 @@ export function installEarlyErrorHooks(): void {
   window.addEventListener('error', onErrorEvent)
   window.addEventListener('unhandledrejection', onUnhandledRejection)
   patchConsoleError()
+  void readPersistedErrorReportingToggle()
+}
+
+/**
+ * Round 2 B4 — the backoff between load attempts after a failure. Each failed
+ * attempt fires up to two failed requests and one diagnostic line; without a
+ * backoff, every queued capture during a permanent chunk failure re-fires
+ * them. 5 s doubling to 60 s.
+ */
+const LOAD_RETRY_BACKOFF_BASE_MS = 5_000
+const LOAD_RETRY_BACKOFF_MAX_MS = 60_000
+let loadFailures = 0
+let nextLoadAllowedAt = 0
+
+function loadRetryBackoffMs(): number {
+  const delay = LOAD_RETRY_BACKOFF_BASE_MS * 2 ** Math.min(Math.max(loadFailures - 1, 0), 4)
+  return Math.min(delay, LOAD_RETRY_BACKOFF_MAX_MS)
 }
 
 /**
  * Load and initialize the SDK (`./sentry-lazy`). Idempotent: concurrent
  * callers share one promise. Resolves (never rejects) even when the load
- * failed — the queue stays and the next trigger retries (rule 10).
+ * failed — the queue stays and the next trigger after the backoff retries
+ * (rule 10). While the backoff window is open this resolves without starting
+ * a new attempt (round 2 B4).
  *
  * The OUTER chunk (`sentry-lazy-*.js`) is loaded through
  * `loadChunkWithFreshUrl` too — POO-420 review item 1: a bare
@@ -227,13 +389,17 @@ export function installEarlyErrorHooks(): void {
  * `@polo-ai/ui` the entry already carries), so the budget is unchanged.
  */
 export function loadErrorReporting(): Promise<void> {
-  loadPromise ??= loadChunkWithFreshUrl(() => import('./sentry-lazy'))()
+  if (loadPromise) return loadPromise
+  if (Date.now() < nextLoadAllowedAt) return Promise.resolve()
+  loadPromise = loadChunkWithFreshUrl(() => import('./sentry-lazy'))()
     .then((module) => (pickChunkExport(module, 'initErrorReportingSdk') as () => Promise<void>)())
     .catch((error: unknown) => {
       // One diagnostic line per failed attempt; the queue stays in memory.
       console.warn('[error-reporting] the Sentry chunk failed to load; captures stay queued:', error)
       // A failed attempt must not cache itself — a later trigger (or idle
-      // load) retries, exactly like `preloadPinyinMatcher`.
+      // load) retries after the backoff, exactly like `preloadPinyinMatcher`.
+      loadFailures += 1
+      nextLoadAllowedAt = Date.now() + loadRetryBackoffMs()
       loadPromise = null
     })
   return loadPromise
@@ -244,15 +410,24 @@ export function loadErrorReporting(): Promise<void> {
  * initialized, handing over its `captureException`. Replays the queue once,
  * in capture order (rule 07). The console entries go through the CURRENT
  * `console.error` — the SDK's wrapper, which sits on top of the facade's —
- * with printing suppressed, so the console integration and the whole
- * `beforeSend` pipeline treat them exactly like post-load calls.
+ * with only that call's printing suppressed, so the console integration and
+ * the whole `beforeSend` pipeline treat them exactly like post-load calls.
+ *
+ * With the persisted toggle OFF at this moment the queue is discarded instead
+ * of replayed (round 2 A4): nothing captured while reporting was on may leave
+ * after the user turned reporting off. Capacity-evicted records are reported
+ * once, as one diagnostic event after the replay (round 2 A2).
  */
 export function registerErrorReportingSdk(capture: SdkCapture): void {
   if (queueReplayed) return
   queueReplayed = true
   sdkCapture = capture
   const pending = queue.splice(0, queue.length)
-  suppressConsolePrinting = true
+  const droppedExceptions = droppedExceptionCount
+  const droppedConsoleRecords = droppedConsoleCount
+  droppedExceptionCount = 0
+  droppedConsoleCount = 0
+  if (!queueingAllowed()) return // the queue was discarded with the toggle
   try {
     for (const record of pending) {
       try {
@@ -260,30 +435,51 @@ export function registerErrorReportingSdk(capture: SdkCapture): void {
           sdkCapture(record.error, toSdkHints(record.hints, record.timestamp))
         } else {
           // The SDK-wrapped console.error — it captures through the console
-          // integration and prints through the facade's wrapper, which
-          // suppresses while the replay runs.
+          // integration and prints through the facade's wrapper, whose
+          // one-shot suppression keeps exactly this call silent.
+          suppressNextConsoleErrorPrint = true
           console.error(...record.args)
         }
       } catch {
         // One bad record must not stop the rest of the replay.
+        suppressNextConsoleErrorPrint = false
       }
     }
+    if (droppedExceptions > 0 || droppedConsoleRecords > 0) {
+      // Round 2 A2: the eviction counts surface as one diagnostic event
+      // after the replay, so a queue that overflowed before the load is
+      // observable in reporting instead of silently lossy.
+      captureException(
+        new Error('[error-reporting] the pre-SDK capture queue overflowed; oldest records were dropped'),
+        {
+          extra: { droppedExceptions, droppedConsoleRecords },
+          tags: { errorSource: 'error-reporting-queue' },
+        },
+      )
+    }
   } finally {
-    suppressConsolePrinting = false
+    suppressNextConsoleErrorPrint = false
   }
 }
 
 /**
  * Test isolation only: clears the queue, the registered SDK, the load memo,
- * the replay-once flag and the early hooks between test cases (the same
- * precedent as `__resetChunkRetryMemoForTests`).
+ * the backoff state, the replay-once flag, the toggle gate and the early
+ * hooks between test cases (the same precedent as
+ * `__resetChunkRetryMemoForTests`).
  */
 export function __resetErrorReportingForTests(): void {
   queue.length = 0
+  droppedExceptionCount = 0
+  droppedConsoleCount = 0
   sdkCapture = null
   loadPromise = null
+  loadFailures = 0
+  nextLoadAllowedAt = 0
   queueReplayed = false
-  suppressConsolePrinting = false
+  suppressNextConsoleErrorPrint = false
+  reportingToggleKnown = false
+  reportingToggleEnabled = true
   if (hooksInstalled) {
     hooksInstalled = false
     window.removeEventListener('error', onErrorEvent)
@@ -293,4 +489,13 @@ export function __resetErrorReportingForTests(): void {
     console.error = originalConsoleError
     originalConsoleError = null
   }
+}
+
+/**
+ * Test hook only (round 2 B4): pins when the next load attempt may start, so
+ * the backoff window is testable without real 5 s waits. Passing a past
+ * timestamp allows an immediate retry.
+ */
+export function __setNextLoadAllowedAtForTests(timestamp: number): void {
+  nextLoadAllowedAt = timestamp
 }
