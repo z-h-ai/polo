@@ -1,0 +1,287 @@
+/**
+ * POO-425 review round 1 (H2 / Q1 / L1 / L8): whole-computer-search coverage
+ * and the literal-designation floor, exercised at the classifier level.
+ *
+ * H2① file SEARCH tools classify their `path` parameter recursively (a `path`
+ * of `~` sweeps whole trees); H2② a heredoc feeding a POSIX shell's stdin is
+ * scanned as a script; H2③ the recursive-tool profile table covers rclone,
+ * 7z, hdiutil, restic, borg, ag/ack (fd/fdfind/tree were already covered).
+ * Every profile addition is pinned against the 15 everyday benign commands
+ * to prove the table does not over-ask. The designation cases pin the Q1
+ * ruling (ancestor chain truncated at the location root) and the L1 fix
+ * (isDesignated receives the same opts the context was prepared with).
+ */
+import { describe, it, expect } from 'bun:test';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import {
+  classifyBashCommand,
+  classifyLocalToolCall,
+  normalizeAccessPath,
+  type LocalAccessScopeContext,
+} from '../local-access-scope.ts';
+import { prepareContext, isDesignated } from '../literal-designation.ts';
+
+const HOME = homedir();
+const SESSION_DIR = join(HOME, '.polo-ai', 'sessions', 'sess-las-wm');
+const WORKSPACE_DIR = join(HOME, '.polo-ai', 'workspaces', 'ws-las-wm');
+
+function baseContext(overrides: Partial<LocalAccessScopeContext> = {}): LocalAccessScopeContext {
+  return { sessionDir: SESSION_DIR, workspaceDir: WORKSPACE_DIR, ...overrides };
+}
+
+function expectComputerSearch(result: { action: string; target?: { kind: string } }): void {
+  expect(result.action).toBe('confirm');
+  expect(result.target?.kind).toBe('computer_search');
+}
+
+// ============================================================
+// H2① — file search tools classify `path` recursively
+// ============================================================
+
+describe('H2①: search tools classify their path parameter recursively', () => {
+  const cases: Array<{ name: string; toolName: string; input: Record<string, unknown>; want: 'computer_search' | 'app_folder' | 'personal_folder' | 'allow'; label?: string }> = [
+    { name: 'Grep over the whole home is a whole-machine search', toolName: 'Grep', input: { pattern: 'x', path: '~' }, want: 'computer_search' },
+    { name: 'Find over the whole home is a whole-machine search', toolName: 'Find', input: { pattern: '*.pdf', path: '~' }, want: 'computer_search' },
+    { name: 'Glob over the whole home is a whole-machine search', toolName: 'Glob', input: { pattern: '**/*.pdf', path: '~' }, want: 'computer_search' },
+    { name: 'Glob over ~/Library is a whole-machine search', toolName: 'Glob', input: { pattern: '**/*.pdf', path: '~/Library' }, want: 'computer_search' },
+    { name: 'Grep over a catalog parent is a whole-machine search', toolName: 'Grep', input: { pattern: 'x', path: '~/Library/Containers' }, want: 'computer_search' },
+    {
+      name: 'Grep inside ONE app container asks for that app (not the whole machine)',
+      toolName: 'Grep',
+      input: { pattern: 'x', path: '~/Library/Containers/com.apple.mail' },
+      want: 'app_folder',
+      label: '邮件',
+    },
+    {
+      name: 'Glob over Documents stays a personal folder (accepted limitation)',
+      toolName: 'Glob',
+      input: { pattern: '*', path: '~/Documents' },
+      want: 'personal_folder',
+      label: '文稿',
+    },
+    { name: 'search tool without path stays untouched', toolName: 'Grep', input: { pattern: 'x' }, want: 'allow' },
+    { name: 'search tool file_path stays non-recursive', toolName: 'Grep', input: { file_path: '~/x.txt' }, want: 'allow' },
+    { name: 'ls stays non-recursive', toolName: 'Ls', input: { path: '~' }, want: 'allow' },
+    { name: 'Read stays non-recursive', toolName: 'Read', input: { file_path: '~' }, want: 'allow' },
+  ];
+  for (const c of cases) {
+    it(c.name, () => {
+      const result = classifyLocalToolCall(c.toolName, c.input, baseContext());
+      if (c.want === 'allow') {
+        expect(result.action).toBe('allow');
+        return;
+      }
+      expect(result.action).toBe('confirm');
+      expect(result.target?.kind).toBe(c.want);
+      if (c.label) expect(result.target?.label).toBe(c.label);
+    });
+  }
+});
+
+// ============================================================
+// H2② — heredoc bodies fed to a POSIX shell are scanned as scripts
+// ============================================================
+
+describe('H2②: heredoc-fed shells scan their body as a script', () => {
+  it('a quoted heredoc feeding bash is scanned — find over home asks', () => {
+    expectComputerSearch(classifyBashCommand("bash <<'EOF'\nfind ~ -name '*.pdf'\nEOF", baseContext()));
+  });
+
+  it('an unquoted heredoc feeding bash -s is scanned too', () => {
+    expectComputerSearch(classifyBashCommand("bash -s <<EOF\nfind ~ -name '*.pdf'\nEOF", baseContext()));
+  });
+
+  it('a heredoc feeding sh is scanned', () => {
+    expectComputerSearch(classifyBashCommand("sh <<EOF\nfind ~ -delete\nEOF", baseContext()));
+  });
+
+  it('a heredoc feeding a NON-shell command is not scanned', () => {
+    expect(classifyBashCommand("cat <<'EOF'\nfind ~ -delete\nEOF", baseContext()).action).toBe('allow');
+  });
+
+  it('a heredoc body without whole-machine spellings stays allowed', () => {
+    expect(classifyBashCommand("bash <<'EOF'\necho hello\nEOF", baseContext()).action).toBe('allow');
+  });
+
+  it('bash -c quoted scripts were already scanned (regression pin)', () => {
+    expectComputerSearch(classifyBashCommand(`bash -c "find ~ -name '*.pdf'"`, baseContext()));
+  });
+});
+
+// ============================================================
+// H2③ — recursive-tool profiles (rclone / 7z / hdiutil / restic / borg / ag / ack / fd / tree)
+// ============================================================
+
+describe('H2③: common recursive tools ask when they sweep the home territory', () => {
+  it.each([
+    ['rclone copy ~ remote:bk', 'rclone copy ~ remote:bk'],
+    ['rclone sync home', 'rclone sync ~ remote:bk'],
+    ['rclone lsd over home', 'rclone lsd ~'],
+    ['7z a into a home-rooted archive sweep', '7z a ~/b.7z ~'],
+    ['hdiutil create -srcfolder ~', 'hdiutil create -srcfolder ~ out.dmg'],
+    ['restic backup ~', 'restic backup ~'],
+    ['borg create over home', 'borg create repo::archive ~'],
+    ['ag -l secret ~', 'ag -l secret ~'],
+    ['ack secret ~', 'ack secret ~'],
+    ['fd pattern ~', 'fd pattern ~'],
+    ['tree ~', 'tree ~'],
+  ])('%s asks as a whole-machine search', (_name, command) => {
+    expectComputerSearch(classifyBashCommand(command, baseContext()));
+  });
+
+  it.each([
+    ['ls -la ~', 'ls -la ~'],
+    ['cd ~', 'cd ~'],
+    ['echo ~', 'echo ~'],
+    ['grep -r todo src/', 'grep -r todo src/'],
+    ['find . -name', "find . -name '*.ts'"],
+    ['tar -czf dist.tgz ./dist', 'tar -czf dist.tgz ./dist'],
+    ['cp -r ./a ./b', 'cp -r ./a ./b'],
+    ['rsync -a ./src/ host:/x', 'rsync -a ./src/ host:/x'],
+    ['ag TODO packages/', 'ag TODO packages/'],
+    ['tree -L 2 ./', 'tree -L 2 ./'],
+    ['npm test', 'npm test'],
+    ['git status', 'git status'],
+    ['7z a out.7z ./build', '7z a out.7z ./build'],
+    ['rclone copy ./backup remote:bk', 'rclone copy ./backup remote:bk'],
+    ['fd -e ts .', 'fd -e ts .'],
+  ])('benign command stays allowed: %s', (_name, command) => {
+    expect(classifyBashCommand(command, baseContext()).action).toBe('allow');
+  });
+});
+
+// ============================================================
+// Q1 ruling — the designation ancestor chain stops at the location root
+// (classifier level; the PTU unattended exclusion is pinned in the
+// pre-tool-use-checks isolated suite)
+// ============================================================
+
+describe('Q1: literal designation truncates at the location root', () => {
+  it('naming ~/Documents does NOT exempt the WeCom folder under it', () => {
+    // ~/Documents hosts the WXWork catalog entry — per the Q1 ruling the
+    // mention of the hosting personal folder must not free ONE app.
+    const ctx = baseContext({ recentUserMessages: ['~/Documents里面的企业微信文件'] });
+    const result = classifyBashCommand(`cat "${HOME}/Documents/WXWork/x"`, ctx);
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.target?.label).toBe('企业微信');
+  });
+
+  it('naming ~/Library/Containers does NOT exempt one container', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看 ~/Library/Containers 里哪个最占空间'] });
+    const result = classifyBashCommand(`cat "${HOME}/Library/Containers/com.apple.mail/Data/x"`, ctx);
+    expect(result.action).toBe('confirm');
+    expect(result.target?.label).toBe('邮件');
+  });
+
+  it('naming the project-files root does NOT exempt one project', () => {
+    const ctx = baseContext({ recentUserMessages: [`看下 ${HOME}/Polo/项目文件 里的项目`] });
+    const result = classifyBashCommand(`cat "${HOME}/Polo/项目文件/其他空间/预算项目/notes.md"`, ctx);
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('other_project');
+  });
+
+  it('naming the app root itself still exempts everything under it', () => {
+    const ctx = baseContext({ recentUserMessages: [`看下 ${HOME}/Library/Containers/com.apple.mail 里的东西`] });
+    expect(classifyBashCommand(`cat "${HOME}/Library/Containers/com.apple.mail/Data/y"`, ctx).action).toBe('allow');
+  });
+
+  it('naming a project directory still exempts its files', () => {
+    const projectDir = `${HOME}/Polo/项目文件/其他空间/预算项目`;
+    const ctx = baseContext({ recentUserMessages: [`看下 ${projectDir} 的报告`] });
+    expect(classifyBashCommand(`cat "${projectDir}/notes.md"`, ctx).action).toBe('allow');
+  });
+});
+
+// ============================================================
+// L1 — isDesignated honors the opts the context was prepared with
+// (the floor rides the same opts object; loose ancestors keep working)
+// ============================================================
+
+describe('L1: prepareContext/isDesignated share one opts object', () => {
+  it('floor inside opts truncates the ancestor chain', () => {
+    const opts = { floor: `${HOME}/Library/Containers/com.apple.mail` };
+    const prepared = prepareContext(
+      { platform: 'darwin', home: HOME, texts: [`看看 ${HOME}/Library/Containers 里哪个最占空间`], structuralRoots: [] },
+      opts,
+    );
+    // The catalog parent is strictly ABOVE the floor → no longer a matchable ancestor.
+    expect(isDesignated(`${HOME}/Library/Containers/com.apple.mail/Data/x`, prepared, opts).designated).toBe(false);
+    // The floor itself is still a matchable ancestor.
+    const withRoot = prepareContext(
+      { platform: 'darwin', home: HOME, texts: [`看下 ${HOME}/Library/Containers/com.apple.mail 里的东西`], structuralRoots: [] },
+      opts,
+    );
+    expect(isDesignated(`${HOME}/Library/Containers/com.apple.mail/Data/x`, withRoot, opts).designated).toBe(true);
+  });
+
+  it('loose ancestors survive the shared-opts path (glued prose after a personal folder)', () => {
+    const opts = { looseAncestors: [`${HOME}/Documents`] };
+    const prepared = prepareContext(
+      { platform: 'darwin', home: HOME, texts: ['检查一下~/Documents有没有多余文件'], structuralRoots: [] },
+      opts,
+    );
+    expect(isDesignated(`${HOME}/Documents/笔记.md`, prepared, opts).designated).toBe(true);
+  });
+
+  it('a floor above the target is ignored (behavior matches no floor)', () => {
+    const opts = { floor: `${HOME}/Polo/项目文件/其他空间` };
+    const texts = ['读一下 ~/Library/Containers/com.apple.mail/Data/y'];
+    const prepared = prepareContext({ platform: 'darwin', home: HOME, texts, structuralRoots: [] }, opts);
+    const plain = prepareContext({ platform: 'darwin', home: HOME, texts, structuralRoots: [] });
+    const target = `${HOME}/Library/Containers/com.apple.mail/Data/y`;
+    expect(isDesignated(target, prepared, opts).designated).toBe(isDesignated(target, plain).designated);
+  });
+});
+
+// ============================================================
+// L8 — same-kind aggregation carries every target
+// ============================================================
+
+describe('L8: one card can involve several same-kind targets', () => {
+  it('cp between Mail and Messages reports BOTH apps in sameKindTargets', () => {
+    const result = classifyBashCommand(`cp -r "${HOME}/Library/Mail/V9" "${HOME}/Library/Messages/backup"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.label).toBe('邮件');
+    expect(result.sameKindTargets?.map((t) => t.label)).toEqual(['邮件', '信息']);
+    expect(result.sameKindTargets?.map((t) => t.appId)).toEqual(['mail', 'messages']);
+  });
+});
+
+// ============================================================
+// H1 — parent-directory targets carry parentDir + generic names
+// ============================================================
+
+describe('H1: parent-directory targets are marked and generically named', () => {
+  it('the catalog parent card is marked parentDir with its category id', () => {
+    const result = classifyBashCommand(`ls "${HOME}/Library/Containers"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.parentDir).toBe(true);
+    expect(result.target?.label).toBe('应用容器资料');
+    expect(result.target?.appId).toBe('containers');
+  });
+
+  it('the project-files root card is a generically named other_project', () => {
+    const result = classifyBashCommand(`ls "${HOME}/Polo/项目文件"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.parentDir).toBe(true);
+    expect(result.target?.label).toBe('项目文件');
+    expect(result.target?.root).toBe(normalizeAccessPath('~/Polo/项目文件'));
+  });
+
+  it('a space directory grants at the SPACE dir (session key), not the files root', () => {
+    const result = classifyBashCommand(`rm -rf "${HOME}/Polo/项目文件/空间甲"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.parentDir).toBe(true);
+    expect(result.target?.label).toBe('空间 空间甲 的项目文件');
+    expect(result.target?.root).toBe(normalizeAccessPath('~/Polo/项目文件/空间甲'));
+  });
+
+  it('a real project hit is not marked parentDir', () => {
+    const result = classifyBashCommand(`cat "${HOME}/Polo/项目文件/其他空间/预算项目/notes.md"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.parentDir).toBeUndefined();
+    expect(result.target?.label).toBe('项目「预算项目」');
+  });
+});

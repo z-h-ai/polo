@@ -802,9 +802,12 @@ describe('runPreToolUseChecks', () => {
     it('does not prompt in allow-all mode', () => {
       mockEffectivePermissionMode = 'allow-all';
 
+      // POO-425 (L3): the catastrophic check moved ahead of the localAccess
+      // guard, so `rm -rf /` would now card here — this step-6 case uses a
+      // non-catastrophic command to pin "no ask card in allow-all".
       const result = runPreToolUseChecks(createInput({
         toolName: 'Bash',
-        input: { command: 'rm -rf /' },
+        input: { command: 'npm run build' },
         permissionMode: 'allow-all',
       }));
 
@@ -1095,7 +1098,22 @@ describe('POO-425 local access guard (step 1.5)', () => {
     expect(safe.type).toBe('allow');
   });
 
-  it('no localAccess input: legacy behavior — the guard does not run', () => {
+  it('no localAccess input: the catastrophic check still runs (L3), the scope guard does not', () => {
+    // POO-425 (L3): the catastrophic check needs no scope context — legacy
+    // callers without `localAccess` still get the rule-09 card.
+    const catastrophic = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Documents' },
+      permissionMode: 'allow-all',
+    }));
+    expect(catastrophic.type).toBe('prompt');
+    if (catastrophic.type === 'prompt') {
+      expect(catastrophic.promptType).toBe('catastrophic_command');
+      expect(catastrophic.grant).toEqual({ session: false, project: false });
+    }
+
+    // Non-catastrophic commands flow through exactly as before (no scope
+    // guard → no location classification, no location card).
     const result = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: 'find ~ -iname "*x*"' },
@@ -1121,8 +1139,12 @@ describe('POO-425 local access guard (step 1.5)', () => {
   // `recentUserMessages` — the pipeline passes them through verbatim.
   // ----------------------------------------------------------
 
-  it('a path spelled in a recent user message is designated — no card, even unattended', () => {
-    const result = runPreToolUseChecks(createInput({
+  it('a path spelled in a recent user message designates for ATTENDED sessions only (Q2)', () => {
+    // POO-425 (Q2 ruling): unattended sessions never get the literal
+    // designation — rule 12 refuses ask-tier positions even when the user
+    // spelled the path earlier. The pipeline hands the classifier an empty
+    // recentUserMessages buffer while the structured sources keep applying.
+    const unattended = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
       permissionMode: 'allow-all',
@@ -1132,12 +1154,25 @@ describe('POO-425 local access guard (step 1.5)', () => {
       }),
     }));
 
-    // Designated (rule 10: 用户亲手给的) → guard allow → pipeline continues
-    // with the ~ expansion. Designation is not a memory grant: it applies to
-    // unattended sessions too.
-    expect(result.type).toBe('modify');
-    if (result.type === 'modify') {
-      expect(result.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/file.txt');
+    expect(unattended.type).toBe('prompt');
+    if (unattended.type === 'prompt') {
+      expect(unattended.promptType).toBe('local_folder_access');
+    }
+
+    // The same literal path in an attended session is 「用户亲手给的」 — no card.
+    const attended = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        allowAskingUser: true,
+        recentUserMessages: ['请看这个文件 ~/Library/Containers/com.example.app/Data/file.txt'],
+      }),
+    }));
+
+    expect(attended.type).toBe('modify');
+    if (attended.type === 'modify') {
+      expect(attended.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/file.txt');
     }
   });
 
@@ -1156,8 +1191,25 @@ describe('POO-425 local access guard (step 1.5)', () => {
     }
   });
 
-  it('prose glued after the file name keeps the whole spelling designated — no card', () => {
-    const result = runPreToolUseChecks(createInput({
+  it('prose glued after the file name keeps the whole spelling designated — attended (Q2 excludes unattended)', () => {
+    // Attended: the glued-prose spelling is still a literal appearance → no card.
+    const attended = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/报告.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        allowAskingUser: true,
+        recentUserMessages: ['读一下~/Library/Containers/com.example.app/Data/报告.pdf的内容，重点看第1章'],
+      }),
+    }));
+
+    expect(attended.type).toBe('modify');
+    if (attended.type === 'modify') {
+      expect(attended.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/报告.pdf');
+    }
+
+    // POO-425 (Q2): unattended sessions keep asking even for the exact path.
+    const unattended = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Library/Containers/com.example.app/Data/报告.pdf' },
       permissionMode: 'allow-all',
@@ -1167,9 +1219,9 @@ describe('POO-425 local access guard (step 1.5)', () => {
       }),
     }));
 
-    expect(result.type).toBe('modify');
-    if (result.type === 'modify') {
-      expect(result.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/报告.pdf');
+    expect(unattended.type).toBe('prompt');
+    if (unattended.type === 'prompt') {
+      expect(unattended.promptType).toBe('local_folder_access');
     }
   });
 
@@ -1183,11 +1235,12 @@ describe('POO-425 local access guard (step 1.5)', () => {
     }));
 
     // `~/Library缓存` must not release `~/Library`: the Mail container read
-    // still gets the app-data card.
+    // still gets the app-data card. POO-425 (M5): the known container rides
+    // its stable display-name ID.
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
       expect(result.promptType).toBe('local_folder_access');
-      expect(result.subject).toEqual({ kind: 'app_folder', app: '邮件' });
+      expect(result.subject).toEqual({ kind: 'app_folder', app: '邮件', appId: 'mail' });
     }
   });
 
@@ -1250,7 +1303,12 @@ describe('POO-425 local access guard (step 1.5)', () => {
 
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
-      expect(result.grant).toEqual({ session: true, project: true });
+      // POO-425 (M4): the card states what 「以后都不再问」 would remember.
+      expect(result.grant).toEqual({
+        session: true,
+        project: true,
+        projectTarget: { kind: 'app_folder', app: 'com.example.app' },
+      });
       expect(result.rememberKey).toBeDefined();
     }
   });
