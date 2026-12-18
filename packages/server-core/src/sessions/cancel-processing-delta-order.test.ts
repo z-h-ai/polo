@@ -74,7 +74,7 @@ describe('cancelProcessing flushes pending deltas before the interrupted event (
     } as never
   }
 
-  function seedProcessingSession(sessionId: string) {
+  function seedProcessingSession(sessionId: string, isProcessing = true) {
     const filePath = getSessionFilePath(tmpRoot, sessionId)
     mkdirSync(dirname(filePath), { recursive: true })
     const stored = {
@@ -93,7 +93,7 @@ describe('cancelProcessing flushes pending deltas before the interrupted event (
       buildWorkspace(),
       { productSpaceId: TEST_SPACE_ID, accountId: TEST_ACCOUNT_ID },
     )
-    ;(managed as unknown as { isProcessing: boolean }).isProcessing = true
+    ;(managed as unknown as { isProcessing: boolean }).isProcessing = isProcessing
     // Minimal live-turn shape (same stub as goal-lifecycle-races.test.ts):
     // cancelProcessing only calls forceAbort on the agent.
     ;(managed as unknown as { agent: unknown }).agent = {
@@ -122,11 +122,76 @@ describe('cancelProcessing flushes pending deltas before the interrupted event (
       queueDelta: (sessionId: string, workspaceId: string, delta: string, turnId?: string) => void
     }).queueDelta(sessionId, 'ws_order', 'late fragment', 'turn-1')
 
+    try {
+      await sm.cancelProcessing(sessionId, false)
+
+      // Wait past the batch interval: with the fix, flushDelta already fired
+      // synchronously inside cancelProcessing (clearing the timer); without it
+      // the timer flushes the delta AFTER interrupted and this test goes red.
+      await new Promise(r => setTimeout(r, 80))
+
+      const types = events.map(e => e.type)
+      const deltaAt = types.indexOf('text_delta')
+      const interruptedAt = types.indexOf('interrupted')
+      expect(deltaAt).toBeGreaterThanOrEqual(0)
+      expect(interruptedAt).toBeGreaterThan(deltaAt)
+      // Exactly ONE flush: the cleared timer must not re-send the batch.
+      expect(types.filter(t => t === 'text_delta')).toHaveLength(1)
+      expect(events[deltaAt]).toMatchObject({ sessionId, delta: 'late fragment', turnId: 'turn-1' })
+      // User stop: the interrupted carries the marker message
+      expect(events[interruptedAt]).toHaveProperty('message')
+    } finally {
+      // Defuse cancelProcessing's 5s force-cleanup safety timer: the turn
+      // never drains in this test (no event loop), and a timeout cleanup at
+      // t+5s would write into the already-removed tmpRoot. In a `finally` so
+      // a FAILING assertion above cannot leave the timer armed across the
+      // tmp dir deletion.
+      ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    }
+  })
+
+  it('a silent stop (redirect) while processing sends the pending text_delta batch BEFORE the bare interrupted event', async () => {
+    const sessionId = 'cancel-order-silent'
+    const managed = seedProcessingSession(sessionId)
+
+    ;(sm as unknown as {
+      queueDelta: (sessionId: string, workspaceId: string, delta: string, turnId?: string) => void
+    }).queueDelta(sessionId, 'ws_order', 'late fragment', 'turn-1')
+
+    try {
+      await sm.cancelProcessing(sessionId, true)
+
+      await new Promise(r => setTimeout(r, 80))
+
+      const types = events.map(e => e.type)
+      const deltaAt = types.indexOf('text_delta')
+      const interruptedAt = types.indexOf('interrupted')
+      expect(deltaAt).toBeGreaterThanOrEqual(0)
+      expect(interruptedAt).toBeGreaterThan(deltaAt)
+      // Exactly ONE flush: the cleared timer must not re-send the batch.
+      expect(types.filter(t => t === 'text_delta')).toHaveLength(1)
+      expect(events[deltaAt]).toMatchObject({ sessionId, delta: 'late fragment', turnId: 'turn-1' })
+      // Silent stop (redirect): bare interrupted, no marker message
+      expect(events[interruptedAt]).not.toHaveProperty('message')
+    } finally {
+      // Same defusal as above, in a `finally` (see the user-stop case).
+      ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    }
+  })
+
+  it('a stop on a session the server already considers idle (POO-362) still flushes the pending batch BEFORE the bare interrupted event', async () => {
+    const sessionId = 'cancel-order-idle'
+    // The POO-362 idle early return: isProcessing is already false, the stop
+    // is not silent, and no question is pending — the handler still answers
+    // with flushDelta + a bare `interrupted`.
+    seedProcessingSession(sessionId, false)
+
+    ;(sm as unknown as {
+      queueDelta: (sessionId: string, workspaceId: string, delta: string, turnId?: string) => void
+    }).queueDelta(sessionId, 'ws_order', 'late fragment', 'turn-1')
+
     await sm.cancelProcessing(sessionId, false)
 
-    // Wait past the batch interval: with the fix, flushDelta already fired
-    // synchronously inside cancelProcessing (clearing the timer); without it
-    // the timer flushes the delta AFTER interrupted and this test goes red.
     await new Promise(r => setTimeout(r, 80))
 
     const types = events.map(e => e.type)
@@ -137,10 +202,7 @@ describe('cancelProcessing flushes pending deltas before the interrupted event (
     // Exactly ONE flush: the cleared timer must not re-send the batch.
     expect(types.filter(t => t === 'text_delta')).toHaveLength(1)
     expect(events[deltaAt]).toMatchObject({ sessionId, delta: 'late fragment', turnId: 'turn-1' })
-
-    // Defuse cancelProcessing's 5s force-cleanup safety timer: the turn
-    // never drains in this test (no event loop), and a timeout cleanup at
-    // t+5s would write into the already-removed tmpRoot.
-    ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    // Idle early return: bare interrupted, no marker message
+    expect(events[interruptedAt]).not.toHaveProperty('message')
   })
 })

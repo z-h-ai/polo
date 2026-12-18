@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'bun:test'
-import { handleTextDelta, handleTextComplete } from '../text'
-import { handleInterrupted } from '../session'
-import type { SessionState, TextDeltaEvent, TextCompleteEvent, InterruptedEvent } from '../../types'
+import { handleTextDelta, handleTextComplete, LATE_DELTA_WINDOW_MS } from '../text'
+import { handleInterrupted, handleComplete, handleUserMessage } from '../session'
+import type { SessionState, TextDeltaEvent, TextCompleteEvent, InterruptedEvent, CompleteEvent, UserMessageEvent } from '../../types'
+
+// POO-421: a user Stop finalizes the turn (`interrupted` + `complete`), then
+// the main process's pending delta batch (≤50 ms timer) flushes one last
+// text_delta for the SAME turn. The straggler must append to the message the
+// Stop JUST settled — identified by message id within LATE_DELTA_WINDOW_MS —
+// instead of spawning a stray fragment card. Matching an arbitrary settled
+// message by turnId alone is NOT allowed: Pi turn ids restart per agent
+// instance (`pi-turn-${turnIndex}__m${subTurnCounter}`), so an old answer can
+// carry the identical turnId as a new turn after a restart/rebuild.
+
+const TURN_ID = 'pi-turn-1__m0'
 
 function makeState(messages: any[]): SessionState {
   return {
@@ -23,32 +34,43 @@ function delta(text: string, turnId?: string): TextDeltaEvent {
   }
 }
 
-describe('handleTextDelta late delta after a settled turn', () => {
-  it('appends the late delta to the settled turn message instead of creating a fragment card', () => {
-    // Real Stop-button sequence: deltas stream, the turn is finalized by
-    // interrupted + complete, then the main process's pending delta batch
-    // (50 ms timer) flushes one last text_delta for the same turn.
-    let state = makeState([])
-    state = handleTextDelta(state, delta('Hello ', 'turn-1'))
-    state = handleTextDelta(state, delta('world', 'turn-1'))
+function userStop(): InterruptedEvent {
+  return {
+    type: 'interrupted',
+    sessionId: 'session-1',
+    // User-initiated stop: the real handler appends this marker message
+    message: { id: 'info-1', role: 'info', content: 'Response interrupted', timestamp: 0 } as any,
+  }
+}
 
-    const interrupted: InterruptedEvent = {
-      type: 'interrupted',
-      sessionId: 'session-1',
-      message: { id: 'info-1', role: 'info', content: 'Response interrupted', timestamp: 0 } as any,
-    }
-    state = handleInterrupted(state, interrupted).state
+function completeEvent(): CompleteEvent {
+  return { type: 'complete', sessionId: 'session-1' }
+}
 
-    const complete: TextCompleteEvent = {
-      type: 'text_complete',
-      sessionId: 'session-1',
-      text: 'Hello world',
-      turnId: 'turn-1',
-    }
-    state = handleTextComplete(state, complete)
+/** The real Stop sequence up to (and including) the terminal events. */
+function runRealStopSequence(turnId: string | undefined, initialMessages: any[] = []): SessionState {
+  let state = makeState(initialMessages)
+  state = handleTextDelta(state, delta('Hello ', turnId))
+  state = handleTextDelta(state, delta('world', turnId))
+  state = handleInterrupted(state, userStop()).state
+  state = handleComplete(state, completeEvent()).state
+  return state
+}
 
-    // The late delta lands after the turn's terminal events
-    state = handleTextDelta(state, delta('!', 'turn-1'))
+describe('handleTextDelta late delta after a settled turn (POO-421)', () => {
+  it('real Stop sequence: the straggler appends to the settled message instead of creating a fragment card', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+    const lastMessageAtBefore = stateAfterStop.session.lastMessageAt
+    const settledMessage = stateAfterStop.session.messages.find(m => m.role === 'assistant') as any
+    // Precondition: the Stop really pinned the target to the settled message
+    expect(stateAfterStop.lateDeltaTarget).toEqual({
+      messageId: settledMessage.id,
+      turnId: TURN_ID,
+      at: expect.any(Number),
+    })
+
+    // The ≤50 ms batch straggler lands after the terminal events
+    const state = handleTextDelta(stateAfterStop, delta('!', TURN_ID))
 
     const assistants = state.session.messages.filter(m => m.role === 'assistant')
     expect(assistants).toHaveLength(1)
@@ -56,29 +78,131 @@ describe('handleTextDelta late delta after a settled turn', () => {
     expect((assistants[0] as any).isStreaming).toBe(false)
     // The settled turn must not re-open streaming state
     expect(state.streaming).toBeNull()
+    // Appending a straggler is not a "new message": lastMessageAt must not move
+    expect(state.session.lastMessageAt).toBe(lastMessageAtBefore)
+    // The target is kept: several stragglers may follow within the window
+    expect(state.lateDeltaTarget).toEqual(stateAfterStop.lateDeltaTarget)
   })
 
-  it('still creates a new message when the late delta belongs to a different turn', () => {
+  it('keeps the target so several straggler batches all append to the same message', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+
+    let state = handleTextDelta(stateAfterStop, delta('!', TURN_ID))
+    state = handleTextDelta(state, delta('?', TURN_ID))
+
+    const assistants = state.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect((assistants[0] as any).content).toBe('Hello world!?')
+    expect(state.lateDeltaTarget).toBeDefined()
+  })
+
+  it('regression (review High): a same-turnId delta with NO late-delta target still creates a NEW streaming message', () => {
+    // Loaded session whose previous agent instance answered once: after an
+    // app restart / runtime rebuild the NEW adapter's first turn re-uses
+    // `pi-turn-1__m0`. Nothing was interrupted in this renderer state, so
+    // there is no lateDeltaTarget — the delta must open a NEW message and
+    // leave the old answer untouched.
     const state = makeState([
-      { id: 'msg-1', role: 'assistant', content: 'done', timestamp: 100, isStreaming: false, isPending: false, turnId: 'turn-1' },
+      { id: 'msg-old', role: 'assistant', content: 'old answer', timestamp: 100, isStreaming: false, isPending: false, turnId: TURN_ID },
     ])
 
-    const next = handleTextDelta(state, delta('late', 'turn-2'))
+    const next = handleTextDelta(state, delta('new', TURN_ID))
 
     const assistants = next.session.messages.filter(m => m.role === 'assistant')
     expect(assistants).toHaveLength(2)
-    expect((assistants[1] as any).content).toBe('late')
-    expect((assistants[1] as any).turnId).toBe('turn-2')
+    // Old answer untouched
+    expect((assistants[0] as any).id).toBe('msg-old')
+    expect((assistants[0] as any).content).toBe('old answer')
+    expect((assistants[0] as any).isStreaming).toBe(false)
+    // New streaming message carries the reused turnId
+    expect((assistants[1] as any).content).toBe('new')
+    expect((assistants[1] as any).turnId).toBe(TURN_ID)
+    expect((assistants[1] as any).isStreaming).toBe(true)
+    expect(next.streaming).toEqual({ content: 'new', turnId: TURN_ID })
   })
 
-  it('still creates a new message when the late delta has no turnId', () => {
-    const state = makeState([
-      { id: 'msg-1', role: 'assistant', content: 'done', timestamp: 100, isStreaming: false, isPending: false, turnId: 'turn-1' },
-    ])
+  it('window expiry: a straggler outside LATE_DELTA_WINDOW_MS creates a new message and clears the target', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+    // Age the target past the window (as if the same turnId reappeared later)
+    const stateWithStaleTarget: SessionState = {
+      ...stateAfterStop,
+      lateDeltaTarget: {
+        ...stateAfterStop.lateDeltaTarget!,
+        at: Date.now() - LATE_DELTA_WINDOW_MS - 1000,
+      },
+    }
 
-    const next = handleTextDelta(state, delta('late'))
+    const state = handleTextDelta(stateWithStaleTarget, delta('!', TURN_ID))
 
-    const assistants = next.session.messages.filter(m => m.role === 'assistant')
+    const assistants = state.session.messages.filter(m => m.role === 'assistant')
     expect(assistants).toHaveLength(2)
+    expect((assistants[0] as any).content).toBe('Hello world')
+    expect((assistants[1] as any).content).toBe('!')
+    expect((assistants[1] as any).isStreaming).toBe(true)
+    // A genuinely new turn began — the stale target must be dropped
+    expect(state.lateDeltaTarget).toBeUndefined()
+  })
+
+  it('control: a delta with a different turnId inside the window still creates a new message', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+
+    const state = handleTextDelta(stateAfterStop, delta('other turn', 'pi-turn-2__m0'))
+
+    const assistants = state.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(2)
+    expect((assistants[0] as any).content).toBe('Hello world')
+    expect((assistants[1] as any).content).toBe('other turn')
+    expect(state.lateDeltaTarget).toBeUndefined()
+  })
+
+  it('control: a delta with no turnId still creates a new message', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+
+    const state = handleTextDelta(stateAfterStop, delta('late'))
+
+    const assistants = state.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(2)
+    expect(state.lateDeltaTarget).toBeUndefined()
+  })
+
+  it('straggler still appends when a queued user_message is processed between interrupted and the delta', () => {
+    let state = runRealStopSequence(TURN_ID)
+
+    // Queued-messages order: the replayed user message is confirmed BEFORE
+    // the pending delta batch flushes. The user_message must not clear the
+    // target — the window + turnId/messageId match are the guard.
+    const userMessage: UserMessageEvent = {
+      type: 'user_message',
+      sessionId: 'session-1',
+      message: { id: 'user-2', role: 'user', content: 'queued prompt', timestamp: 1 } as any,
+      status: 'accepted',
+    }
+    state = handleUserMessage(state, userMessage).state
+
+    const state2 = handleTextDelta(state, delta('!', TURN_ID))
+
+    const assistants = state2.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect((assistants[0] as any).content).toBe('Hello world!')
+    // The replayed user bubble is present next to it
+    expect(state2.session.messages.some(m => m.id === 'user-2')).toBe(true)
+  })
+
+  it('a text_complete after the Stop does not discard the target (final text then straggler)', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+    const textComplete: TextCompleteEvent = {
+      type: 'text_complete',
+      sessionId: 'session-1',
+      text: 'Hello world',
+      turnId: TURN_ID,
+    }
+    const state = handleTextComplete(stateAfterStop, textComplete)
+    expect(state.lateDeltaTarget).toEqual(stateAfterStop.lateDeltaTarget)
+
+    const next = handleTextDelta(state, delta('!', TURN_ID))
+    const assistants = next.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect((assistants[0] as any).content).toBe('Hello world!')
+    expect(next.streaming).toBeNull()
   })
 })
