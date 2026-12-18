@@ -25,6 +25,8 @@ import {
   assertBootstrapEntryArtifact,
   assertBootstrapEntryPoints,
   assertDocumentTextWorkerChunkInMainOutput,
+  assertFirstFramePlaceholderInBuiltIndexHtml,
+  assertFirstScreenClosureSourceMapsContainNoSentry,
   assertFirstScreenStaticClosureWithinBudget,
   assertMainBundleBudgetAndMarkers,
   assertOfficePatchShapesInRendererOutput,
@@ -45,6 +47,7 @@ import {
   PI_AGENT_IMAGE_PATCH_FILE,
   RENDERER_FONT_LICENSE_FILES,
   RENDERER_FONT_LICENSES_RELATIVE_DIR,
+  SENTRY_SOURCE_MARKER,
 } from '../assert-production-electron-output'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
@@ -951,5 +954,172 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+})
+
+/**
+ * POO-420 — the two new first-screen gates: ① every closure chunk's source
+ * map carries no `@sentry/` source (the SDK moved behind the lazy
+ * sentry-lazy chunk — a static import would put it back), ② the built
+ * index.html carries the immediate first-frame placeholder (no opacity:0,
+ * no animation-delay). Fixtures are synthetic renderer dist dirs, in the
+ * shape of the POO-414 closure fixture above.
+ */
+describe('assert-production-electron-output (POO-420 closure source maps + first-frame placeholder)', () => {
+  /** Same minimal page shape as the POO-414 describe's CLEAN_INDEX_HTML. */
+  const CLEAN_PAGE = `<!doctype html><html><head>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; font-src 'self' data:;">
+    <link rel="stylesheet" href="./assets/index-entry.css"></head>
+    <body><div id="root"></div><script type="module" src="./assets/index-entry.js"></script></body></html>`
+
+  function writeDistSkeleton(dir: string, indexHtml: string): void {
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    mkdirSync(join(dir, '.vite'), { recursive: true })
+    writeFileSync(join(dir, 'index.html'), indexHtml)
+  }
+
+  const PLACEHOLDER_STYLE = `<style>
+      #_boot_splash { position:fixed; inset:0; z-index:var(--z-splash); display:flex; align-items:center; justify-content:center; background:var(--background); }
+      #_boot_splash_symbol { transform:scale(1.5); }
+      #_boot_splash_symbol svg { height:2rem; width:2rem; color:var(--accent); }
+    </style>`
+  const PLACEHOLDER_MARKUP = `<div id="_boot_splash" aria-hidden="true"><div id="_boot_splash_symbol"><svg viewBox="0 0 100 100" fill="none"><path d="M 22 85 V 10 H 44 A 19 19 0 0 1 44 48 H 34" stroke="currentColor"/></svg></div></div>`
+
+  function writeBuiltIndex(dir: string, indexHtml: string): void {
+    writeDistSkeleton(dir, indexHtml)
+    writeFileSync(join(dir, '.vite', 'manifest.json'), JSON.stringify({
+      'index.html': { file: 'assets/index-entry.js', imports: [] },
+    }))
+    writeFileSync(join(dir, 'assets', 'index-entry.js'), 'entry')
+  }
+
+  /** Closure fixture like the POO-414 one, plus a source map per static chunk. */
+  function writeClosureWithMaps(dir: string, vendorMapContent: string): void {
+    writeDistSkeleton(dir, CLEAN_PAGE)
+    writeFileSync(join(dir, '.vite', 'manifest.json'), JSON.stringify({
+      'index.html': { file: 'assets/index-entry.js', imports: ['_vendor.js'] },
+      '_vendor.js': { file: 'assets/vendor-abc.js', imports: [] },
+    }))
+    writeFileSync(join(dir, 'assets', 'index-entry.js'), 'entry')
+    writeFileSync(join(dir, 'assets', 'index-entry.js.map'), '{"sources":["../src/renderer/main.tsx"]}')
+    writeFileSync(join(dir, 'assets', 'vendor-abc.js'), 'vendor')
+    writeFileSync(join(dir, 'assets', 'vendor-abc.js.map'), vendorMapContent)
+  }
+
+  describe('closure source maps carry no @sentry sources (A2)', () => {
+    it('positive: closure maps of Polo sources only pass, and every chunk map was checked', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-ok-'))
+      try {
+        writeClosureWithMaps(root, '{"sources":["../../packages/shared/src/index.ts"]}')
+        const result = assertFirstScreenClosureSourceMapsContainNoSentry(root)
+        expect(result.checked).toHaveLength(2) // index-entry + vendor, both .map files
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a closure chunk map carrying a node_modules/@sentry source fails, naming the map', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-sentry-'))
+      try {
+        writeClosureWithMaps(root, '{"sources":["../../../node_modules/@sentry/react/build/esm/index.js"]}')
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(
+          new RegExp(SENTRY_SOURCE_MARKER.replaceAll('/', '\\/')),
+        )
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/POO-420 A2/)
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/vendor-abc\.js\.map/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a closure chunk without a source map fails closed', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-missing-'))
+      try {
+        writeClosureWithMaps(root, '{"sources":[]}')
+        rmSync(join(root, 'assets', 'vendor-abc.js.map'))
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/sourcemap MISSING/)
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/vendor-abc\.js\.map/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: an inlined @sentry sourcesContent trips the gate too (raw-map scan)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-inline-'))
+      try {
+        writeClosureWithMaps(
+          root,
+          `{"sources":["app.ts"],"sourcesContent":["import x from 'file:node_modules/@sentry/react'"]}`,
+        )
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/POO-420 A2/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
+  describe('built index.html carries the immediate placeholder (A1)', () => {
+    const IMMEDIATE_INDEX_HTML = `<!doctype html><html><head><title>Polo AI</title></head>
+      <body><div id="root">${PLACEHOLDER_STYLE}${PLACEHOLDER_MARKUP}</div>
+      <script type="module" src="./assets/index-entry.js"></script></body></html>`
+
+    it('positive: the immediate placeholder passes', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-splash-ok-'))
+      try {
+        writeBuiltIndex(root, IMMEDIATE_INDEX_HTML)
+        expect(assertFirstFramePlaceholderInBuiltIndexHtml(root)).toEqual({ placeholderId: '_boot_splash' })
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a built page without the placeholder fails closed', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-splash-absent-'))
+      try {
+        writeBuiltIndex(root, '<!doctype html><html><body><div id="root"></div></body></html>')
+        expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/no first-frame placeholder/)
+        expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/POO-420 A1/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: delayed placeholder styles fail — opacity:0, animation-delay, and a delay smuggled through the animation shorthand', () => {
+      const delayedStyles = [
+        'opacity:0;',
+        'animation-delay:0.3s;',
+        'animation: _fade 0.4s 0.3s forwards;',
+      ]
+      for (const styleRule of delayedStyles) {
+        const root = mkdtempSync(join(tmpdir(), 'poo420-splash-delayed-'))
+        try {
+          const html = IMMEDIATE_INDEX_HTML.replace(PLACEHOLDER_STYLE, `<style>#_boot_splash { position:fixed; inset:0; ${styleRule} }</style>`)
+          writeBuiltIndex(root, html)
+          expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/paint with the document/)
+          expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/POO-420 A1/)
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      }
+    })
+
+    it('negative: placeholder markup without its style block fails (it could not paint)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-splash-styleless-'))
+      try {
+        writeBuiltIndex(root, IMMEDIATE_INDEX_HTML.replace(PLACEHOLDER_STYLE, ''))
+        expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/no inline <style>/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a missing built index.html fails closed', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-splash-nodist-'))
+      try {
+        expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/index\.html is MISSING/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
   })
 })

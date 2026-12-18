@@ -741,24 +741,32 @@ export function assertRendererFontLicensesAreStaged(
 export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
 
 /**
- * The first-screen static closure budget (POO-414 R6 / PERFR-05).
+ * The first-screen static closure budget (POO-414 R6 / PERFR-05, tightened by
+ * POO-420).
  *
- * Measured AFTER R1–R5 landed (electron:build renderer output, POO-414 branch,
- * 2026-12-17): 7,612,171 bytes of JS+CSS from the main entry's manifest import
- * closure. Re-measured after the review fix replaced the last lucide-react
+ * POO-420 A2 re-measured after moving the renderer Sentry SDK behind the lazy
+ * `sentry-lazy` chunk (electron:build renderer output, POO-420 branch, base
+ * dev@1fcbd5dd3 = v0.77.0, 2026-12-17): 6,717,322 bytes of JS+CSS (15 files).
+ * The baseline closure measured on the same tree WITHOUT the move is
+ * 6,842,283 bytes, with 108 `@sentry/*` sources across its chunk maps; the
+ * moved build has zero, and the two chunks that carried them shrank
+ * (main-*: 1,250,610 → 1,159,165, sonner-*: 940,074 → 906,591) while every
+ * other closure file stayed byte-identical — the SDK left, nothing else moved
+ * in or out. ×1.05, rounded up to whole KB → 7,053,312.
+ *
+ * Earlier history: measured AFTER R1–R5 landed (POO-414 branch, 2026-12-17):
+ * 7,612,171 bytes; after the review fix replaced the last lucide-react
  * namespace import (WorkbenchAccountMenu explicit icon map): 6,804,839 bytes
- * (15 files). ×1.05, rounded up to whole KB → 7,145,472; the card's target
- * line 7,864,320 is the upper bound, the smaller value wins → 7,145,472.
- * Baseline before the
- * card (v0.75.0, same build+measurement on 63431bc77, 2026-12-17):
- * 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is the same
- * baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
- * Inter/JetBrains Mono/KaTeX fonts) sit outside the import graph and are NOT
- * counted. The budget catches a REGRESSION (a new static import dragging a
- * heavy module back into the startup path), not intentional changes: raising
- * it requires a re-measurement and a note in the perf card.
+ * (15 files) → ×1.05 rounded → 7,145,472 (the gate value until POO-420).
+ * Baseline before that card (v0.75.0, same build+measurement on 63431bc77,
+ * 2026-12-17): 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure
+ * is the same baseline measured 2026-12-14. URL-referenced assets (the
+ * ~800 KB of Inter/JetBrains Mono/KaTeX fonts) sit outside the import graph
+ * and are NOT counted. The budget catches a REGRESSION (a new static import
+ * dragging a heavy module back into the startup path), not intentional
+ * changes: raising it requires a re-measurement and a note in the perf card.
  */
-export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_145_472
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_053_312
 
 interface ViteManifestNode {
   file?: string
@@ -833,6 +841,114 @@ export function assertFirstScreenStaticClosureWithinBudget(
   return { bytes, budget, files: files.length }
 }
 
+/**
+ * POO-420 A2 — the marker that must appear in NO first-screen closure source
+ * map: the `@sentry/*` packages moved behind the lazy `sentry-lazy` chunk, so
+ * any `node_modules/@sentry/` source in a closure chunk's map means a static
+ * import dragged the SDK back into the startup path. Checked on the raw map
+ * text, so both the `sources` paths and any inlined `sourcesContent` match.
+ */
+export const SENTRY_SOURCE_MARKER = 'node_modules/@sentry/'
+
+/**
+ * POO-420 A2 (rule 11) — every JS chunk of the first-screen STATIC closure
+ * must have a source map, and none of them may carry `@sentry/*` sources.
+ * Fail closed on a missing map (an unreadable map cannot prove the negative).
+ */
+export function assertFirstScreenClosureSourceMapsContainNoSentry(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { checked: string[] } {
+  const closureFiles = collectFirstScreenStaticClosureFiles(rendererDistDir)
+  const jsFiles = closureFiles.filter((file) => file.endsWith('.js'))
+  if (jsFiles.length === 0) {
+    throw new Error(
+      `First-screen closure carries no JS chunks under ${rendererDistDir} — the source-map assertion cannot run (POO-420 A2 gate).`,
+    )
+  }
+  const checked: string[] = []
+  const problems: string[] = []
+  for (const jsFile of jsFiles) {
+    const mapPath = `${jsFile}.map`
+    let map: string
+    try {
+      map = readFile(mapPath)
+    } catch {
+      problems.push(
+        `${mapPath}: sourcemap MISSING for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the SDK stayed out of the closure (POO-420 A2).`,
+      )
+      continue
+    }
+    checked.push(mapPath)
+    if (map.includes(SENTRY_SOURCE_MARKER)) {
+      problems.push(
+        `${mapPath}: the first-screen closure's source map carries "@sentry/" sources ("${SENTRY_SOURCE_MARKER}" found) — a static import dragged the renderer Sentry SDK back into the startup path (POO-420 A2): it belongs behind lib/sentry-lazy.ts (dynamic import); find the static import and rebuild.`,
+      )
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `First-screen closure source maps FAILED (${jsFiles.length} JS chunk(s) under ${rendererDistDir}): ${problems.join(' | ')}`,
+    )
+  }
+  return { checked }
+}
+
+/** POO-420 A1 — the id of the immediate first-frame placeholder in index.html. */
+export const FIRST_FRAME_PLACEHOLDER_ID = '_boot_splash'
+
+/**
+ * POO-420 A1 (rule 11) — the BUILT index.html must carry the first-frame
+ * placeholder (the old `#_loader` spinner started at opacity:0 and faded in
+ * 0.3s late, so the real first frame waited for React), and the placeholder's
+ * own style must paint immediately: no `opacity:0`, no `animation-delay`, and
+ * no `animation` shorthand (which can smuggle a delay: `animation: fade 0.4s
+ * 0.3s forwards`).
+ */
+export function assertFirstFramePlaceholderInBuiltIndexHtml(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { placeholderId: string } {
+  const htmlPath = join(rendererDistDir, 'index.html')
+  let html: string
+  try {
+    html = readFile(htmlPath)
+  } catch {
+    throw new Error(
+      `Built index.html is MISSING under ${rendererDistDir} — the placeholder assertion cannot run; build the renderer first (POO-420 A1 gate).`,
+    )
+  }
+  const placeholderId = FIRST_FRAME_PLACEHOLDER_ID
+  if (!html.includes(`id="${placeholderId}"`)) {
+    throw new Error(
+      `Built index.html carries no first-frame placeholder (no id="${placeholderId}" in ${htmlPath}) — the cold-start first frame would wait for the React splash again; keep the placeholder markup in apps/electron/src/renderer/index.html (POO-420 A1).`,
+    )
+  }
+  const styleBlocks = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!)
+  const placeholderStyle = styleBlocks.find((block) => block.includes(`#${placeholderId}`))
+  if (placeholderStyle === undefined) {
+    throw new Error(
+      `Built index.html has the placeholder markup but no inline <style> mentioning "#${placeholderId}" — the placeholder cannot paint immediately (POO-420 A1).`,
+    )
+  }
+  const problems: string[] = []
+  if (/opacity:\s*0/.test(placeholderStyle)) {
+    problems.push('opacity:0 (the placeholder must be visible on first paint)')
+  }
+  if (/animation-delay/i.test(placeholderStyle)) {
+    problems.push('animation-delay (no delayed appearance)')
+  }
+  if (/animation\s*:/i.test(placeholderStyle)) {
+    problems.push('animation shorthand (a shorthand can smuggle a delay, e.g. "animation: fade 0.4s 0.3s forwards")')
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `First-frame placeholder style is delayed instead of immediate: ${problems.join('; ')} — in ${htmlPath} (POO-420 A1): the placeholder must paint with the document, like SplashScreen's rest state.`,
+    )
+  }
+  return { placeholderId }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -849,6 +965,12 @@ function main(): number {
   console.log(
     `[assert-production-electron-output] ${htmlPages.files.length} built renderer page(s) self-contained: no Google Fonts origins, no localhost:8097.`,
   )
+  // POO-420 A1: the built index.html carries the immediate first-frame
+  // placeholder (no opacity:0, no animation-delay).
+  const placeholder = assertFirstFramePlaceholderInBuiltIndexHtml(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] First-frame placeholder "#${placeholder.placeholderId}" present in the built index.html and paints immediately: no opacity:0, no animation-delay (POO-420 A1).`,
+  )
   const fontLicenses = assertRendererFontLicensesAreStaged(rendererDistDir)
   console.log(
     `[assert-production-electron-output] OFL font license texts staged: ${fontLicenses.files.map((f) => f.split('/').pop()).join(', ')}.`,
@@ -856,6 +978,12 @@ function main(): number {
   const closure = assertFirstScreenStaticClosureWithinBudget(rendererDistDir)
   console.log(
     `[assert-production-electron-output] First-screen static closure ${closure.bytes} bytes ≤ budget ${closure.budget} bytes (${closure.files} files).`,
+  )
+  // POO-420 A2: no @sentry/* source in the closure's source maps — the SDK
+  // stayed behind the lazy sentry-lazy chunk.
+  const closureMaps = assertFirstScreenClosureSourceMapsContainNoSentry(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] ${closureMaps.checked.length} first-screen closure source map(s) carry no @sentry sources (POO-420 A2).`,
   )
   const mainDistDir = join(import.meta.dir, '..', MAIN_DIST_DIR)
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
