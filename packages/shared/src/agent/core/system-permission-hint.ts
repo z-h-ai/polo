@@ -21,6 +21,13 @@
  * Anything uncertain — relative paths, unrecognizable literals, unknown
  * locations — is a NON-hit (no hint), matching the repo's「认不准就不命中」
  * posture; this hint is explanatory only and misses are harmless.
+ *
+ * Review r2 中-2: the trigger surface is narrowed to FAILED outcomes judged
+ * against STRUCTURED permission-error shapes (same-line path + phrase, Node/
+ * Python errno style, shell `<cmd>: <operand>: <phrase>`), with the path
+ * taken from the error text and the command line / tool input only as a
+ * fallback. Success output that merely mentions "permission denied", SSH
+ * auth failures, and denials on unprotected paths never hint.
  */
 
 import { readdirSync, realpathSync, statSync } from 'node:fs';
@@ -71,6 +78,7 @@ const FILE_TOOL_KEYS: ReadonlySet<string> = new Set([
   'notebookedit',
   'glob',
   'grep',
+  'find',
   'ls',
 ]);
 
@@ -84,19 +92,192 @@ function isCandidateTool(toolName: string): boolean {
 }
 
 // ============================================================
-// ERROR TEXT
+// STRUCTURED PERMISSION-ERROR MATCHING (review r2 中-2)
 // ============================================================
 
-const PERMISSION_ERROR_MARKERS: readonly string[] = [
-  'eacces',
-  'eperm',
-  'permission denied',
-  'operation not permitted',
+/**
+ * Cheap prefilter: every accepted shape below contains one of these tokens,
+ * so output that has nothing to do with permissions bails out before the
+ * per-line scan. A bare token inside a word (`steperm`) passes this gate but
+ * never matches a shape — the gate is only a fast reject.
+ */
+const PERMISSION_ERROR_GATE = /permission denied|operation not permitted|eacces|eperm/i;
+
+/**
+ * Lines naming a NON-filesystem refusal never match even when they carry the
+ * phrase: SSH auth, sudo prompts, host-key failures. Cloud-service wording
+ * (`HTTP 403`, `Forbidden`, `Access Denied`) carries neither the phrase nor a
+ * path, so it cannot match any shape below to begin with.
+ */
+const EXCLUDED_ERROR_LINE_FRAGMENTS: readonly string[] = [
+  'permission denied (publickey)',
+  'permission denied (password)',
+  'authentication failed',
+  'host key verification failed',
+  'sudo: a password is required',
+  'sudo: not in the sudoers file',
+  'user is not in the sudoers file',
 ];
 
-function looksLikeSystemPermissionError(errorText: string): boolean {
-  const folded = errorText.toLowerCase();
-  return PERMISSION_ERROR_MARKERS.some((marker) => folded.includes(marker));
+/** The two phrases, never followed by an SSH parenthetical. */
+const PHRASE_NO_SSH_SRC =
+  '(?:permission denied|operation not permitted)\\b(?!\\s*\\((?:publickey|password))';
+
+/** Absolute-ish spellings: `/…`, `~/…`, `$HOME…`, `${HOME}…`. */
+const ABSOLUTEISH_PREFIX_SRC = '(?:~|\\$HOME|\\$\\{HOME\\}|/)';
+/** Bare path token: absolute-ish start; stops at whitespace, colons, quotes, shell metachars. */
+const BARE_PATH_SRC = ABSOLUTEISH_PREFIX_SRC + '[^\\s:,;\'"`&|;<>(){}\\[\\]]*';
+/** Quoted path content starting with an absolute-ish spelling. */
+const QUOTED_PATH_SRC =
+  '(?:"((?:~|\\$HOME|\\$\\{HOME\\}|/)[^"]*)"|\'((?:~|\\$HOME|\\$\\{HOME\\}|/)[^\']*)\')';
+/** Glue allowed between a path and the phrase on one line（少量字符）. */
+const GLUE_SRC = '(?:\\s*[\\s:,.]\\s*){1,3}';
+
+// Node errno: `EACCES: permission denied, open '/path'` — with and without
+// the `, syscall 'operand'` tail. The quoted operand names the path even when
+// it is relative (`open 'x'`), so both spellings block the command fallback.
+const NODE_ERRNO_ERROR = /\b(?:EACCES\s*:\s*permission denied|EPERM\s*:\s*operation not permitted)\b/i;
+const NODE_ERRNO_PATH =
+  /\b(?:EACCES\s*:\s*permission denied|EPERM\s*:\s*operation not permitted)\s*,\s*\w+\s+(["'])([^"']+)\1/i;
+
+// Python errno: `PermissionError: [Errno 1] Operation not permitted: '/path'`.
+const PYTHON_ERRNO_ERROR = /\[Errno\s*(?:1|13)\]\s*(?:operation not permitted|permission denied)/i;
+const PYTHON_ERRNO_PATH =
+  /\[Errno\s*(?:1|13)\]\s*(?:operation not permitted|permission denied)\s*:\s*(["'])([^"']+)\1/i;
+
+/**
+ * Shell error line: `<cmd>: <operand>: <phrase>` (rm/cat/ls/mkdir/cp/touch/cd/
+ * open …). The operand is matched loosely so unquoted paths with spaces
+ * survive (`ls: /Users/u/Documents/项目 资料: Operation not permitted`);
+ * whether it names a usable path literal is decided per operand below.
+ */
+const SHELL_ERROR_COMMANDS: readonly string[] = [
+  'cat', 'ls', 'rm', 'cp', 'mv', 'mkdir', 'rmdir', 'touch', 'cd', 'open',
+  'head', 'tail', 'stat', 'file', 'chmod', 'chown', 'dd', 'tee',
+  'grep', 'find', 'node', 'npm', 'npx', 'python', 'python3', 'pip', 'pip3',
+  'sh', 'bash', 'zsh',
+];
+const SHELL_ERROR_LINE = new RegExp(
+  '^\\s*(?:' + SHELL_ERROR_COMMANDS.join('|') + ')\\s*:\\s*("[^"]*"|\'[^\']*\'|[^:\\s][^:]*?)\\s*:\\s*'
+    + PHRASE_NO_SSH_SRC + '\\s*\\.?\\s*$',
+  'i',
+);
+
+// Generic same-line pairing (either order): a path literal and the phrase with
+// a little glue between them (`: `, `, open `, `. `, `: `).
+const PATH_BEFORE_PHRASE = new RegExp(
+  '(?:' + QUOTED_PATH_SRC + '|(' + BARE_PATH_SRC + '))' + GLUE_SRC + PHRASE_NO_SSH_SRC,
+  'gi',
+);
+const PHRASE_BEFORE_PATH = new RegExp(
+  PHRASE_NO_SSH_SRC + GLUE_SRC + '(?:\\w+\\s+)?(?:' + QUOTED_PATH_SRC + '|(' + BARE_PATH_SRC + '))',
+  'gi',
+);
+
+/** Result of scanning one error text for the structured shapes. */
+interface StructuredPermissionScan {
+  /** At least one line matched an accepted shape. */
+  matched: boolean;
+  /**
+   * The matched lines NAME a path: an absolute-ish literal, or a quoted
+   * operand (quoted even when relative — the error is pointing at it). When
+   * false, the command line / tool input is the path fallback.
+   */
+  errorNamesPath: boolean;
+  /** Absolute-ish path literals captured from the matched lines, in order. */
+  pathLiterals: string[];
+}
+
+function isAbsoluteishPathLiteral(raw: string): boolean {
+  return /^(?:~|\/|\$HOME|\$\{HOME\})/.test(raw);
+}
+
+/** Push a literal only when it is absolute-ish; reports whether it was. */
+function pushPathLiteral(literals: string[], raw: string | undefined | null): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed === '' || !isAbsoluteishPathLiteral(trimmed)) return false;
+  literals.push(trimmed);
+  return true;
+}
+
+/** Scan one accepted line for the generic path+phrase pairing (both orders). */
+function collectSameLinePairMatches(line: string, scan: StructuredPermissionScan): void {
+  for (const pattern of [PATH_BEFORE_PHRASE, PHRASE_BEFORE_PATH]) {
+    pattern.lastIndex = 0;
+    for (const match of line.matchAll(pattern)) {
+      scan.matched = true;
+      if (pushPathLiteral(scan.pathLiterals, match[1] ?? match[2] ?? match[3])) {
+        scan.errorNamesPath = true;
+      }
+    }
+  }
+}
+
+/**
+ * Review r2 中-2: permission-class errors are recognized by SHAPE, never by
+ * substring — same-line path + phrase, Node errno style, Python errno style,
+ * or a shell `<cmd>: <operand>: <phrase>` line. A matched scan always says
+ * whether the matched lines name a usable path (`errorNamesPath`).
+ */
+function matchStructuredPermissionError(errorText: string): StructuredPermissionScan {
+  const scan: StructuredPermissionScan = { matched: false, errorNamesPath: false, pathLiterals: [] };
+  if (typeof errorText !== 'string' || !PERMISSION_ERROR_GATE.test(errorText)) return scan;
+
+  for (const line of errorText.split('\n')) {
+    if (!PERMISSION_ERROR_GATE.test(line)) continue;
+    const folded = line.toLowerCase();
+    if (EXCLUDED_ERROR_LINE_FRAGMENTS.some((fragment) => folded.includes(fragment))) continue;
+
+    const nodePath = NODE_ERRNO_PATH.exec(line);
+    if (nodePath !== null) {
+      scan.matched = true;
+      scan.errorNamesPath = true;
+      pushPathLiteral(scan.pathLiterals, nodePath[2]);
+      continue;
+    }
+    if (NODE_ERRNO_ERROR.test(line)) {
+      scan.matched = true;
+      continue;
+    }
+
+    const pythonPath = PYTHON_ERRNO_PATH.exec(line);
+    if (pythonPath !== null) {
+      scan.matched = true;
+      scan.errorNamesPath = true;
+      pushPathLiteral(scan.pathLiterals, pythonPath[2]);
+      continue;
+    }
+    if (PYTHON_ERRNO_ERROR.test(line)) {
+      scan.matched = true;
+      continue;
+    }
+
+    const shell = SHELL_ERROR_LINE.exec(line);
+    if (shell !== null) {
+      scan.matched = true;
+      const operandRaw = shell[1] ?? '';
+      const operand = stripSurroundingQuotes(operandRaw);
+      if (/^["']/.test(operandRaw)) {
+        // A quoted operand names a path even when it is relative (`cat: 'x': …`).
+        scan.errorNamesPath = true;
+        pushPathLiteral(scan.pathLiterals, operand);
+      } else if (pushPathLiteral(scan.pathLiterals, operand)) {
+        scan.errorNamesPath = true;
+      } else {
+        // A non-path operand sentence may still quote absolute literals
+        // (`mv: rename /Users/u/Desktop/a.txt to /System/x: …`).
+        const inner = extractPathLiterals(operand);
+        for (const literal of [...inner.quoted, ...inner.bare]) {
+          if (pushPathLiteral(scan.pathLiterals, literal)) scan.errorNamesPath = true;
+        }
+      }
+      continue;
+    }
+
+    collectSameLinePairMatches(line, scan);
+  }
+  return scan;
 }
 
 // ============================================================
@@ -135,20 +316,20 @@ function extractPathLiterals(text: string): { quoted: string[]; bare: string[] }
 }
 
 /**
- * Candidate paths for a bash outcome, best-first: quoted literals (spaces
- * survive) from the error text then the command line, then bare tokens. A
- * bare token that is a strict prefix of a quoted candidate is just the
- * space-truncated spelling of that same path (`/Volumes/Macintosh` next to
- * `"/Volumes/Macintosh HD/tmp"`) — 认不准 → drop it.
+ * Candidate paths from the bash command line alone, quoted first (spaces
+ * survive), then bare tokens. A bare token that is a strict prefix of a
+ * quoted candidate is just the space-truncated spelling of that same path
+ * (`/Volumes/Macintosh` next to `"/Volumes/Macintosh HD/tmp"`) — 认不准 →
+ * drop it. Only a FALLBACK: used when the structured error matched without
+ * naming a usable path (review r2 中-2, 报错路径优先).
  */
-function bashPathCandidates(errorText: string, command: string | null): string[] {
-  const fromError = extractPathLiterals(errorText);
-  const fromCommand = command !== null ? extractPathLiterals(command) : { quoted: [], bare: [] };
-  const allQuoted = [...fromError.quoted, ...fromCommand.quoted];
-  const bare = [...fromError.bare, ...fromCommand.bare].filter(
-    (token) => !allQuoted.some((q) => q.length > token.length && q.startsWith(token)),
+function commandPathCandidates(command: string | null): string[] {
+  if (command === null) return [];
+  const fromCommand = extractPathLiterals(command);
+  const bare = fromCommand.bare.filter(
+    (token) => !fromCommand.quoted.some((q) => q.length > token.length && q.startsWith(token)),
   );
-  return [...allQuoted, ...bare];
+  return [...fromCommand.quoted, ...bare];
 }
 
 /** Strip symmetric surrounding quotes (up to two layers) and whitespace. */
@@ -287,42 +468,54 @@ function formatHint(path: string): string {
 
 /**
  * Build the rule-11 hint for one tool outcome, or `null` when it must not be
- * appended. ALL of these must hold: darwin; bash/file tool; permission-class
- * error text; and a path that lands in Desktop/Documents/Downloads, an
- * external /Volumes mount, or an app-data catalog location. Internal errors
- * return `null` (the pipeline must never break over a hint).
+ * appended. ALL of these must hold: darwin; a known context; bash/file tool;
+ * a STRUCTURED permission-class error (review r2 中-2 — same-line path +
+ * phrase, Node/Python errno style, or a shell `<cmd>: <operand>: <phrase>`
+ * line); and a path that lands in Desktop/Documents/Downloads, an external
+ * /Volumes mount, or an app-data catalog location. The path comes from the
+ * matched error lines whenever they name one; the command line / tool input
+ * is only the fallback for matched errors that name no usable path
+ * (`ls: .: …`). A `null` context (homedir unavailable) never hints. Internal
+ * errors return `null` (the pipeline must never break over a hint).
  */
 export function buildSystemPermissionHint(
   toolName: string,
   input: unknown,
   errorText: string,
-  ctx: SystemPermissionHintContext,
+  ctx: SystemPermissionHintContext | null,
 ): string | null {
   try {
-    if (ctx.platform !== 'darwin') return null;
+    if (ctx === null || ctx.platform !== 'darwin') return null;
     if (!isCandidateTool(toolName)) return null;
     if (typeof errorText !== 'string' || errorText === '') return null;
-    if (!looksLikeSystemPermissionError(errorText)) return null;
+
+    const scan = matchStructuredPermissionError(errorText);
+    if (!scan.matched) return null;
 
     const toolKey = normalizeToolKey(toolName);
     const isFileTool = FILE_TOOL_KEYS.has(toolKey);
 
-    const candidates: string[] = [];
-    if (isFileTool) {
-      // Structured input only: a file tool whose input carries no path is a
-      // non-hit (认不准), even if the error text quotes one.
+    // 路径取自报错文本：when the matched error lines name a path, ONLY those
+    // literals decide — the command line / tool input is not consulted, so a
+    // denial elsewhere (`cp … /usr/local/...`, npm on /usr/local, ssh auth)
+    // can't be blamed on a protected path that merely appears in the command.
+    let candidates: string[];
+    if (scan.errorNamesPath) {
+      candidates = scan.pathLiterals;
+    } else if (isFileTool) {
+      // Fallback only: a matched error that names NO path relies on the file
+      // tool's structured input; with no input path it is a non-hit (认不准).
       const rawPath = fileToolInputPath(input);
-      if (rawPath !== null) candidates.push(rawPath);
+      candidates = rawPath !== null ? [rawPath] : [];
     } else {
-      // bash: the error text quotes what actually failed; the command line is
-      // the fallback. Quoted literals win over bare tokens (they survive
-      // spaces); both sources are scanned.
+      // bash: the error matched but named no usable path (`ls: .: …`) — the
+      // command line's literals decide.
       let command: string | null = null;
       if (input && typeof input === 'object' && !Array.isArray(input)) {
         const rawCommand = (input as Record<string, unknown>).command;
         if (typeof rawCommand === 'string') command = rawCommand;
       }
-      candidates.push(...bashPathCandidates(errorText, command));
+      candidates = commandPathCandidates(command);
     }
 
     for (const raw of candidates) {
@@ -342,25 +535,33 @@ export function buildSystemPermissionHint(
 // ============================================================
 
 let defaultHintContext: SystemPermissionHintContext | null = null;
+let defaultHintContextResolved = false;
 
 /**
  * The real-process context (platform, home, home realpath), computed once.
- * Backends use this when they have no injected context.
+ * Backends use this when they have no injected context. Review r2 低-10:
+ * `homedir()` etc. throwing (broken env, permissions) yields `null` — no
+ * hint, and the hook never throws. The `null` result is cached too.
  */
-export function defaultSystemPermissionHintContext(): SystemPermissionHintContext {
-  if (defaultHintContext === null) {
-    const home = homedir();
-    let homeReal: string | undefined;
+export function defaultSystemPermissionHintContext(): SystemPermissionHintContext | null {
+  if (!defaultHintContextResolved) {
+    defaultHintContextResolved = true;
     try {
-      homeReal = realpathSync(home);
+      const home = homedir();
+      let homeReal: string | undefined;
+      try {
+        homeReal = realpathSync(home);
+      } catch {
+        homeReal = undefined;
+      }
+      defaultHintContext = {
+        platform: process.platform as SystemPermissionHintPlatform,
+        home,
+        homeReal,
+      };
     } catch {
-      homeReal = undefined;
+      defaultHintContext = null;
     }
-    defaultHintContext = {
-      platform: process.platform as SystemPermissionHintPlatform,
-      home,
-      homeReal,
-    };
   }
   return defaultHintContext;
 }
@@ -376,11 +577,49 @@ function toolOutcomeAsText(outcome: unknown): string {
 }
 
 /**
+ * Output that OPENS with an error marker — an errno code (`EACCES: …`), an
+ * `…Error:` class, a Python traceback header, or a shell `cmd: … ` prefix.
+ * Review r2 中-2: a bare-string PostToolUse response is the whole output with
+ * no stdout/stderr split, so it is judged only when it opens like a failure
+ * (宁可漏触发); anything else is not judged at all.
+ */
+const ERROR_OUTPUT_START =
+  /^(?:E[A-Z0-9]+\s*:|(?:[A-Za-z]+\.)?[A-Za-z]+Error\s*:|[A-Za-z]+Exception\s*:|Traceback\s*\(|[A-Za-z0-9_.+-]{1,40}\s*:\s)/;
+
+/**
+ * Review r2 中-2: Claude's PostToolUse `tool_response` carries BOTH output
+ * streams (Bash: `{ stdout, stderr, … }`) — only a failure signal is judged,
+ * and only its stderr part; stdout is never scanned. Objects without a
+ * stderr field (file-tool/Grep results, MCP payloads) carry no trustworthy
+ * failure signal → no judgment. A string response is judged only when it
+ * opens with an error marker. Returns `null` when the response must not be
+ * judged.
+ */
+function claudePostToolUseErrorText(toolResponse: unknown): string | null {
+  if (typeof toolResponse === 'string') {
+    const trimmed = toolResponse.trim();
+    if (trimmed === '' || !ERROR_OUTPUT_START.test(trimmed)) return null;
+    return toolResponse;
+  }
+  if (toolResponse !== null && typeof toolResponse === 'object' && !Array.isArray(toolResponse)) {
+    const stderr = (toolResponse as Record<string, unknown>).stderr;
+    if (typeof stderr !== 'string' || stderr.trim() === '') return null;
+    return stderr;
+  }
+  return null;
+}
+
+/**
  * Rule-11 hook output for the Claude backend, extracted so it can be unit
  * tested without the SDK. Hit → `{ continue: true, hookSpecificOutput:
  * { hookEventName, additionalContext } }` (SDK 0.2.123 legal fields —
  * context append only; `updatedToolOutput`/`updatedMCPToolOutput` are never
  * set). Miss → `null` (caller lets the hook pass through untouched).
+ *
+ * Review r2 中-2: PostToolUse judges only a FAILURE signal (the stderr half
+ * of a Bash-shaped response, or a string that opens with an error marker);
+ * PostToolUseFailure judges the error string as-is. A null default context
+ * (homedir unavailable) yields null — the hook never throws.
  */
 export function buildSystemPermissionHookOutput(
   toolName: string,
@@ -389,10 +628,14 @@ export function buildSystemPermissionHookOutput(
   hookEventName: 'PostToolUse' | 'PostToolUseFailure' = 'PostToolUse',
   ctx?: SystemPermissionHintContext,
 ): SystemPermissionHookOutput | null {
+  const errorText = hookEventName === 'PostToolUseFailure'
+    ? toolOutcomeAsText(toolResponseOrError)
+    : claudePostToolUseErrorText(toolResponseOrError);
+  if (errorText === null || errorText === '') return null;
   const hint = buildSystemPermissionHint(
     toolName,
     toolInput,
-    toolOutcomeAsText(toolResponseOrError),
+    errorText,
     ctx ?? defaultSystemPermissionHintContext(),
   );
   if (!hint) return null;
