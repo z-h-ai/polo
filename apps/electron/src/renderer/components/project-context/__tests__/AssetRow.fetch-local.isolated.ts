@@ -152,6 +152,11 @@ function makeFetchHarness(): FetchHarness {
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
     value: {
+      // POO-385 F10: ProjectFileLibrary's batch-upload machinery subscribes
+      // the throttled progress stream on mount; these flows never drive
+      // batch uploads, so an unsubscribe-only stub keeps the mount alive
+      // with the real (callback) => unsubscribe signature.
+      onPcUploadProgress: () => () => {},
       pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100, downloadUrlTtlSeconds: 60 } }),
       pcListAssets: async () => ({ assets: [asset({ id: 'a-1' })], canManage: false }),
       pcFetchProjectFile: async (input: Record<string, unknown>) => {

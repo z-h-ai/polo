@@ -605,6 +605,180 @@ export function assertPiAgentImageRuntimeInStagedOutput(
 }
 
 /**
+ * POO-422 (rule 01) — the preload bundles must be ZOD-FREE.
+ *
+ * Root cause (POO-422 card, 2026-12-17 measurements): the preload's static
+ * import graph pulled in 76 zod files (536 KB, 25.6% of the bundle) through
+ * two barrels — `apps/electron/src/shared/types.ts` and the
+ * `@polo-ai/server-core/transport` index — and preload top-level schema
+ * construction cost ~40 ms of every cold start / window reload. The import
+ * graph is now de-barreled (leaf imports only); this gate pins the result on
+ * the REAL built artifacts: every `*-preload.cjs` the preload build emits
+ * must carry no zod. Fixtures: `scripts/__tests__/assert-production-
+ * electron-output.test.ts` feeds a synthetic zod-containing bundle and
+ * expects the failure.
+ *
+ * MARKERS (OR-combined — any ONE occurrence trips the gate; both are
+ * zod-specific, so a legitimate zod-free bundle cannot false-fail):
+ *
+ * - `'node_modules/zod/'` — esbuild's module banner comments
+ *   (`// node_modules/zod/v4/core/…`), present in the unminified output the
+ *   preload build writes (electron-build-preload.ts runs esbuild without
+ *   --minify). Stripped by a minifier, hence the second marker.
+ * - `'invalid_type'` — zod v4's issue-type string literal, emitted by zod
+ *   core as `code: "invalid_type"` (75× in the pre-POO-422
+ *   bootstrap-preload.cjs, 0× after). A string literal no minifier can drop,
+ *   so the gate stays live even if the build turns on minification.
+ *   Discrimination: 0× in the app's own sources (apps/electron/src,
+ *   packages/shared/src, packages/server-core/src) and 0× in every other
+ *   node_modules package that reaches a preload bundle (ws, electron-log,
+ *   open and its tree) — verified against the real pre-change bundle.
+ */
+/**
+ * The REQUIRED preload bundles the preload build must emit — MUST-EXIST
+ * assertions in {@link assertPreloadBundlesContainNoZod}. The zod scan is NOT
+ * limited to this list: every other `*-preload.cjs` found in the dist
+ * directory is enumerated and scanned too, so a newly added preload entry
+ * (e.g. `extra-new-preload.cjs`) cannot ship unscanned just because this
+ * list was not extended.
+ */
+export const PRELOAD_BUNDLE_FILES: readonly string[] = [
+  'app-sdk-preload.cjs',
+  'bootstrap-preload.cjs',
+  'browser-file-tab-preload.cjs',
+  'browser-overlay-preload.cjs',
+  'browser-toolbar-preload.cjs',
+]
+
+/** The cold-start preload bundle (the main window's preload — PLD-01's subject). */
+export const BOOTSTRAP_PRELOAD_BUNDLE_FILE = 'bootstrap-preload.cjs'
+
+export const ZOD_PRELOAD_MARKERS: readonly string[] = ['node_modules/zod/', 'invalid_type']
+
+/** Zod-marker occurrences in one bundle content — shared by the assert
+ * function and the unit-test fixtures. */
+export function findZodMarkersInPreloadBundle(content: string): string[] {
+  return ZOD_PRELOAD_MARKERS.filter((marker) => content.includes(marker))
+}
+
+/**
+ * Every `*-preload.cjs` bundle file emitted in the preload output dir (flat
+ * readdir with file types, same discovery style as the renderer page gate's
+ * {@link collectRendererHtmlFiles}). Required bundles are
+ * {@link PRELOAD_BUNDLE_FILES}; anything else this returns is a newly added
+ * preload entry that must be scanned as well.
+ */
+export function collectPreloadBundleFiles(preloadDistDir: string): string[] {
+  let entries
+  try {
+    entries = readdirSync(preloadDistDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('-preload.cjs'))
+    .map((entry) => entry.name)
+    .sort()
+}
+
+/**
+ * POO-422 (rule 01) — fail closed unless EVERY built preload bundle carries
+ * no zod marker. The five required entry bundles
+ * ({@link PRELOAD_BUNDLE_FILES}) are MUST-EXIST assertions — a missing or
+ * empty one fails closed (a stale or skipped preload build cannot prove the
+ * negative). Beyond them, every other `*-preload.cjs` enumerated in the dist
+ * directory ({@link collectPreloadBundleFiles}) is scanned too, so a newly
+ * added preload entry cannot ship unscanned.
+ */
+export function assertPreloadBundlesContainNoZod(
+  preloadDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { checked: string[]; bytes: number } {
+  const problems: string[] = []
+  const checked: string[] = []
+  let bytes = 0
+  const scanBundle = (file: string): void => {
+    const bundlePath = join(preloadDistDir, file)
+    let content: string
+    try {
+      content = readFile(bundlePath)
+      if (content.length === 0) throw new Error('empty')
+    } catch {
+      problems.push(
+        `${file} is MISSING or EMPTY (${bundlePath}) — the preload build (electron:build:preload) must emit every entry; an unreadable bundle cannot prove zod is out (POO-422 rule 01)`,
+      )
+      return
+    }
+    checked.push(bundlePath)
+    bytes += Buffer.byteLength(content)
+    const markers = findZodMarkersInPreloadBundle(content)
+    for (const marker of markers) {
+      problems.push(
+        `${file} carries a zod marker ("${marker}", ${content.split(marker).length - 1}×) — a static import pulled zod back into the preload startup path (POO-422 rule 01): the preload graph must import leaf modules (@polo-ai/shared/protocol/{channels,routing,types}, server-core transport/client|capabilities) instead of the @polo-ai/shared/protocol / @polo-ai/server-core/transport barrels; find the import edge and rebuild`,
+      )
+    }
+  }
+  for (const file of PRELOAD_BUNDLE_FILES) {
+    scanBundle(file)
+  }
+  const discoveredExtraBundles = collectPreloadBundleFiles(preloadDistDir).filter(
+    (file) => !PRELOAD_BUNDLE_FILES.includes(file),
+  )
+  for (const file of discoveredExtraBundles) {
+    scanBundle(file)
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `Preload bundle zod assertion FAILED (${checked.length} bundles scanned under ${preloadDistDir} — ${PRELOAD_BUNDLE_FILES.length} required + ${discoveredExtraBundles.length} discovered extra): ${problems.join(' | ')}`,
+    )
+  }
+  return { checked, bytes }
+}
+
+/**
+ * POO-422 — the cold-start preload budget. The pre-POO-422 bundle was
+ * 1,354,680 bytes (unminified esbuild, dev@837ecec2c base — 25.6% zod); with
+ * the contract schemas out it measures 338,731 bytes on the POO-422 branch
+ * (`electron:build:preload`, 2026-12-18). ×1.05, rounded up to whole KB, so
+ * the budget pins the slimming and catches a heavy module creeping back even
+ * if the zod markers above ever drift. The budget catches a REGRESSION, not
+ * intentional changes: raising it requires a re-measurement and a note in the
+ * perf card.
+ *
+ * Correction to the POO-422 commit-note wording ("drops the server.ts ws/http
+ * chain from preload"): the server.ts STATIC chain left the bundle, but ws
+ * itself is still in it lazily (~126 KB in a `__commonJS` wrapper, no
+ * top-level call) — this budget covers lazy ws too.
+ */
+export const BOOTSTRAP_PRELOAD_MAX_BYTES = 356_352
+
+/**
+ * Fail closed unless the bootstrap (main-window) preload bundle stays within
+ * {@link BOOTSTRAP_PRELOAD_MAX_BYTES}.
+ */
+export function assertBootstrapPreloadWithinBudget(
+  preloadDistDir: string,
+  statSize: (path: string) => number = (path) => statSync(path).size,
+  budget: number = BOOTSTRAP_PRELOAD_MAX_BYTES,
+): { bytes: number; budget: number } {
+  const bundlePath = join(preloadDistDir, BOOTSTRAP_PRELOAD_BUNDLE_FILE)
+  let bytes: number
+  try {
+    bytes = statSize(bundlePath)
+  } catch {
+    throw new Error(
+      `Bootstrap preload bundle MISSING: ${bundlePath} — the size budget cannot run; build the preload bundles first (electron:build:preload, POO-422).`,
+    )
+  }
+  if (bytes > budget) {
+    throw new Error(
+      `Bootstrap preload bundle is over the size budget: ${bundlePath} is ${bytes} bytes, budget ${budget} (${Math.round(bytes / 1_000)} KB > ${Math.round(budget / 1_000)} KB) — a heavy module (e.g. zod, yaml, or the server-core barrel) is back on the preload startup path (POO-422); find the import edge and rebuild.`,
+    )
+  }
+  return { bytes, budget }
+}
+
+/**
  * POO-414 R6 — first-screen gates over the BUILT renderer output.
  *
  * ① Every built renderer page must be self-contained: no Google Fonts origins
@@ -1206,6 +1380,16 @@ function main(): number {
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
   console.log(
     `[assert-production-electron-output] Document-text worker chunk present: ${workerChunk.path} (${workerChunk.bytes} bytes).`,
+  )
+  // POO-422 (rule 01): every built preload bundle is zod-free, and the
+  // cold-start bootstrap preload stays within its measured budget.
+  const preloadZod = assertPreloadBundlesContainNoZod(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] ${preloadZod.checked.length} preload bundle(s) zod-free, ${preloadZod.bytes} bytes total (POO-422 rule 01).`,
+  )
+  const preloadBudget = assertBootstrapPreloadWithinBudget(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Bootstrap preload ${preloadBudget.bytes} bytes ≤ budget ${preloadBudget.budget} (POO-422).`,
   )
   // POO-413 (PERF-M4): the main bundle budget + PDF-marker absence, the
   // bootstrap entry artifact, and both entry points.

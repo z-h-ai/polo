@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { AdminError } from '@polo-ai/shared/admin'
 import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
-import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../../../../../../packages/server-core/src/runtime/assistant-billing'
+import { AssistantBillingCoordinator, type AssistantBillingFinishStatus, type AssistantBillingTransport } from '../../../../../../packages/server-core/src/runtime/assistant-billing'
 import { AppBillingOutbox, type AppBillingJournalScope } from '../app-billing-outbox'
 import { LocalAppRuntimeCoordinator, type CoordinatorAdminAdapter } from '../runtime-coordinator'
 
@@ -36,7 +36,7 @@ type Answer = SettlementAnswer | { error: unknown }
 interface Recorder {
   posts: string[]
   gets: string[]
-  finishes: Array<{ runId: string; input: { status: 'completed' | 'unknown' | 'failed' } }>
+  finishes: Array<{ runId: string; input: { status: AssistantBillingFinishStatus } }>
 }
 
 interface PathOutcome {

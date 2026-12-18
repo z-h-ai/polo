@@ -39,16 +39,17 @@ if [ -f "$HEAVY_MANIFEST" ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     case "$f" in \#*) continue ;; esac
-    HEAVY_BASENAMES+=("$(basename "$f" .test.ts)*")
+    HEAVY_BASENAMES+=("$(basename "$f")*")
     [ -f "$f" ] || echo "  note: heavy file not on disk: $f"
   done < "$HEAVY_MANIFEST"
 fi
 
 # Lane 3 的排除不依赖 bun 的 ignore 通配（全文件名 glob 不可靠、多模式组合行为
 # 不一致，均经 POO-344 实测）：改用 git ls-files 显式文件清单——从跟踪的 *.test.ts
-# 里剔除 journeys 目录、重集成清单与 sdk（示例测试另有前置构建），显式列表没有
-# 通配语义问题。ignore 通配保留作 belt-and-braces（生成物目录）。
-LANE3_FILES="$(git ls-files '*.test.ts' \
+# 与 *.test.tsx（POO-417：渲染层用例收编进标准门禁）里剔除 journeys 目录、
+# 重集成清单与 sdk（示例测试另有前置构建），显式列表没有通配语义问题。
+# ignore 通配保留作 belt-and-braces（生成物目录）。
+LANE3_FILES="$(git ls-files '*.test.ts' '*.test.tsx' \
   | grep -v -F -f <(printf '%s\n' \
       'apps/electron/e2e/live-admin/journeys/' \
       $(grep -v '^#' "$HEAVY_MANIFEST") \

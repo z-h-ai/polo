@@ -838,7 +838,7 @@ describe('BrowserCDP', () => {
       expect(matchDeclaration).toContain('this===hit||this.contains(hit)')
     })
 
-    it('the landing match counts a shadow-root hit as NOT contained — why the flag must stay false', async () => {
+    it('the landing match counts a shadow DOM root hit as NOT contained — why the flag must stay false', async () => {
       let matchDeclaration = ''
       const wc = createMockWebContents(async (method, params) => {
         if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: 0 } }
@@ -960,7 +960,7 @@ describe('BrowserCDP', () => {
       return { wc, hitLookups: () => hitLookups, declarations: () => declarations }
     }
 
-    it('a hit resolved back to the UA-shadow host matches after ONE shadow-free lookup', async () => {
+    it('a hit resolved back to the UA-shadow host matches after ONE non-shadow lookup', async () => {
       // Target = the form control. Backend node 42 is a node inside the
       // control's UA shadow that resolves back to the host — the SAME
       // element — so the first (shadow-free) stage matches and no second
@@ -981,7 +981,7 @@ describe('BrowserCDP', () => {
       expect(declarations()).toHaveLength(1)
     })
 
-    it('a target inside a UA shadow tree matches on the second, shadow-inclusive lookup', async () => {
+    it('a target inside a UA shadow tree matches on the second lookup, into the shadow tree', async () => {
       // Stage 1 (flag false): the hit resolves to the <video> HOST — not the
       // target play button inside the UA shadow → refused. Stage 2 (flag
       // true): the hit resolves to the target itself → allowed. Both stages
@@ -1023,7 +1023,7 @@ describe('BrowserCDP', () => {
       expect(hitLookups().map((p: any) => p.includeUserAgentShadowDOM)).toEqual([false, true])
     })
 
-    it('a hit on a descendant of the target matches in the first shadow-free stage', async () => {
+    it('a hit on a descendant of the target matches in the first non-shadow stage', async () => {
       const win = new Window()
       win.document.body.innerHTML = '<div id="card"><span id="inner">x</span><button id="elsewhere">y</button></div>'
       const card: any = win.document.querySelector('#card')

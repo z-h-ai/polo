@@ -224,6 +224,50 @@ export default [
     },
   },
 
+  // POO-422 review: the preload import graph must stay on zod-free leaf
+  // modules. The three barrels below re-export the whole protocol schema
+  // chain (zod) or the server.ts ws/http chain onto the preload startup
+  // path, so RUNTIME imports of them are banned in preload/ and transport/;
+  // type imports are erased by esbuild and stay allowed (POO-403 R1
+  // precedent). The built-artifact side of this rule is the zod gate in
+  // scripts/assert-production-electron-output.ts; the three src/transport
+  // facade files (index/server/codec) exist to re-export the server-core
+  // barrel for the MAIN process and are not on the preload graph, so they
+  // are exempt.
+  {
+    files: ['src/preload/**/*.{ts,tsx}', 'src/transport/**/*.{ts,tsx}'],
+    ignores: [
+      '**/__tests__/**',
+      '**/*.test.ts',
+      '**/*.isolated.ts',
+      '**/*.isolated.tsx',
+      'src/transport/index.ts',
+      'src/transport/server.ts',
+      'src/transport/codec.ts',
+    ],
+    rules: {
+      'no-restricted-imports': ['error', {
+        paths: [
+          {
+            name: '../shared/types',
+            allowTypeImports: true,
+            message: 'The electron shared/types barrel re-exports the whole protocol schema chain (zod) onto the preload startup path. Import values from the zod-free leaf (e.g. ../shared/shell-channels, @polo-ai/shared/protocol/channels|types); type-only imports are fine.',
+          },
+          {
+            name: '@polo-ai/shared/protocol',
+            allowTypeImports: true,
+            message: 'The protocol barrel re-exports the whole zod schema chain onto the preload startup path. Import from the leaves (@polo-ai/shared/protocol/channels|routing|types); type-only imports are fine.',
+          },
+          {
+            name: '@polo-ai/server-core/transport',
+            allowTypeImports: true,
+            message: 'The server-core transport barrel re-exports server.ts (ws + node:http/https) onto the preload startup path. Import from the leaves (@polo-ai/server-core/transport/client|capabilities|browser-capability|types); type-only imports are fine.',
+          },
+        ],
+      }],
+    },
+  },
+
   // Keep main model fetchers provider-agnostic (delegate to shared backend APIs only).
   {
     files: ['src/main/model-fetchers/**/*.{ts,tsx}'],

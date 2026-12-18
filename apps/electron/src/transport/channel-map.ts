@@ -5,7 +5,10 @@
  * the method→channel mapping used by buildClientApi().
  */
 
-import { RPC_CHANNELS } from '../shared/types'
+// POO-422 (rule 02): import RPC_CHANNELS from its zod-free leaf — importing
+// it through `../shared/types` re-exports the whole protocol schema chain
+// (zod) onto the preload startup path.
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
 import type { ChannelMap } from './build-api'
 
 function invoke(channel: string, transform?: (result: any) => any) {

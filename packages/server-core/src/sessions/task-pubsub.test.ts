@@ -316,6 +316,9 @@ test('completed wake-up clears its marker even if the next generation has alread
   const main = session('main')
   internal.getOrCreateAgent = async () => ({
     setSessionTurnGeneration() {}, setAllSources() {}, getModel() { return 'test-model' },
+    // POO-417: the send path applies the POO-365 turn-source binding before
+    // the rest of the turn — a stub without it dies with TypeError.
+    setCurrentTurnInvocationSource() {},
     getSessionId() { return undefined },
     async *chat() { yield { type: 'complete' } },
   })

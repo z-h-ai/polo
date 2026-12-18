@@ -29,20 +29,12 @@ import {
 
 export * from '../admin/project-contract'
 
-/**
- * myapps_* codes this client raises at its OWN boundary (never returned by
- * the admin wire):
- * - `myapps_unavailable_in_personal_publish` — reserved for renderer-side
- *   entry hiding; the wire already carries `myapps_publish_unavailable_in_personal`.
- * - `myapps_service_unavailable` / `myapps_signin_required` /
- *   `myapps_scope_changed` — same semantics as the pc_/pm_ families.
- */
-export const MYAPPS_LOCAL_ERROR_CODES = [
-  'myapps_service_unavailable',
-  'myapps_signin_required',
-  'myapps_scope_changed',
-] as const
-export type MyAppsLocalErrorCode = (typeof MYAPPS_LOCAL_ERROR_CODES)[number]
+// POO-422 (rule 03): the myapps_* LOCAL wire codes live in the zod-free leaf
+// `./my-apps-codes.ts` so the transport whitelist and the Electron preload
+// graph can import them without evaluating this module's schema chain.
+// Re-exported here — the public surface and the module instance of each
+// constant are unchanged.
+export { MYAPPS_LOCAL_ERROR_CODES, type MyAppsLocalErrorCode } from './my-apps-codes'
 
 const nonBlank = (maxLength: number) => z.string()
   .max(maxLength)

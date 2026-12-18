@@ -718,6 +718,14 @@ html[data-font="inter"] {
     box-shadow: inset 0 -1px 0 var(--color-border);
   }
 
+  /* POO-417 U3: named utility for the selected-row inset accent marker
+     (skills panel R3 constant) — the arbitrary-value inset-shadow class the
+     shadow rule flags, spelled once here. Same var(--accent) the packaged
+     CSS defines for the AssetRow activation stroke (FIX10). */
+  .inset-marker-accent {
+    box-shadow: inset 3px 0 0 0 var(--accent);
+  }
+
   .shadow-minimal {
     box-shadow: var(--shadow-minimal);
   }

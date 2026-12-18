@@ -545,6 +545,17 @@ export function deleteSessionWithStorage(
 }
 
 /**
+ * POO-417 review note (comment only — no behavior change): unlike
+ * updateSessionMetadata above, the other header-writing paths in this file —
+ * clearSessionMessages below, updateSessionSdkId, and the pending-plan
+ * execution family further down — still persist through the record's OWN
+ * embedded `workspaceRootPath` (the persistence queue materializes there), so
+ * a record with a stale legacy header root re-materializes at the old root
+ * when written through them. updateSessionMetadata's addressed-root re-pin is
+ * the pattern to copy if any of these ever needs to honor a cross-root store
+ * address.
+ */
+/**
  * Clear messages from a session while preserving metadata.
  * Used for /clear command to reset conversation without creating a new session.
  * Also clears the SDK session ID to start a fresh Claude conversation.
@@ -680,6 +691,13 @@ export async function updateSessionMetadata(
   if ('goalHistory' in updates) session.goalHistory = updates.goalHistory;
   if ('goalProjectionRevision' in updates) session.goalProjectionRevision = updates.goalProjectionRevision;
 
+  // POO-417 (U2 review M1 residue): the save must land in the SAME store the
+  // record was loaded from. The persistence queue materializes at the record's
+  // OWN `workspaceRootPath`; a record whose header still carries a stale root
+  // (e.g. a personal-history migration copy — the migrated header deliberately
+  // keeps the legacy root, see the header-minimality contract) would be
+  // re-materialized at the OLD root instead of the store this call addressed.
+  session.workspaceRootPath = workspaceRootPath;
   await saveSessionWithStorage(session, storage);
 }
 

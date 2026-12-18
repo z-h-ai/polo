@@ -851,7 +851,7 @@ export function ProjectMembersPanel({
           onClick={onClose}
         />
         <div
-          className="relative flex min-h-0 flex-col border-l border-border bg-background shadow-lg"
+          className="relative flex min-h-0 flex-col border-l border-border bg-background shadow-modal-small"
           style={{ width: drawerWidthFor(viewportWidth) }}
         >
           {panelBody}

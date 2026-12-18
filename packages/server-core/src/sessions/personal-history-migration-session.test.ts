@@ -675,6 +675,10 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     let disposeShouldThrow = true
     ;(managed as unknown as { agent: unknown }).agent = {
       supportsBranching: true,
+      // POO-417: the send path applies the POO-365 turn-source binding
+      // (setCurrentTurnInvocationSource) BEFORE the SESSION_MIGRATING gate —
+      // a stub without it rejects with TypeError instead of the code under test.
+      setCurrentTurnInvocationSource: () => {},
       dispose: () => {
         if (disposeShouldThrow) throw new Error('dispose boom')
       },

@@ -9,7 +9,7 @@ import { AdminError } from '@polo-ai/shared/admin'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import type { BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
-import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../assistant-billing'
+import { AssistantBillingCoordinator, type AssistantBillingFinishStatus, type AssistantBillingTransport } from '../assistant-billing'
 import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
 const dirs: string[] = []
@@ -26,7 +26,7 @@ function harness(
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
   const reports: BillingRuntimeUsageInput[] = []
   const inspects: Array<{ runId: string; requestId: string }> = []
-  const finishes: Array<{ runId: string; input: { status: 'completed' | 'unknown' | 'failed' } }> = []
+  const finishes: Array<{ runId: string; input: { status: AssistantBillingFinishStatus } }> = []
   let now = 1_000_000
   const transport: AssistantBillingTransport = {
     start: async () => {},
@@ -384,7 +384,7 @@ test('BRC-02-ASST: a pending receipt never re-posts after a restart and settles 
   let reportAnswer: 'pending' | 'confirmed' = 'pending'
   const reports: BillingRuntimeUsageInput[] = []
   const inspects: Array<{ runId: string; requestId: string }> = []
-  const finishes: Array<{ status: 'completed' | 'unknown' | 'failed' }> = []
+  const finishes: Array<{ status: AssistantBillingFinishStatus }> = []
   const makeCoordinator = () => new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(dir), () => ({
     start: async () => {}, admit: async () => { throw new Error('never') },
     report: async (_s, input) => { reports.push(input); if (reportAnswer === 'pending') return { settlement: 'pending' as const }; return { settlement: 'confirmed' as const } },
