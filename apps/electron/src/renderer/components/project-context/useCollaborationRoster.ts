@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ProjectMember } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { membersErrorKey } from './useProjectMembers'
@@ -94,6 +94,15 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
     : null
   const storeKey = projectMembersScopeKey(scope)
 
+  // POO-421 B2: callers build the scope object INLINE per render (ChatPage's
+  // re-renders per streamed text delta), so keying the memos below on the
+  // object identity re-created the whole projection — and the object returned
+  // to the caller — on every render. The scope key string contains ALL scope
+  // fields, so it fully determines the scope-dependent behavior; the latest
+  // object rides a ref for the request callbacks and the projection read.
+  const latestScopeRef = useRef(scope)
+  latestScopeRef.current = scope
+
   const [query, setQuery] = useState('')
 
   const subscribe = useCallback(
@@ -110,11 +119,12 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
   // reads the empty snapshot of the new key until ITS own write lands — the
   // previous scope's late writes are invisible here by construction.
   const projected = useMemo<CollaborationRosterState>(() => {
-    if (!scope) return emptyRoster()
+    const currentScope = latestScopeRef.current
+    if (!currentScope || !scopeKey) return emptyRoster()
     const errorKey = snapshot.error != null
       ? membersErrorKey(readRpcErrorCode(snapshot.error))
       : null
-    const members = toRosterMembers(snapshot.members, scope.accountId)
+    const members = toRosterMembers(snapshot.members, currentScope.accountId)
     const mine = members.find(member => member.isSelf)
     return {
       members,
@@ -127,7 +137,7 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
       loadingMore: false,
       errorKey,
     }
-  }, [scope, snapshot])
+  }, [scopeKey, snapshot])
 
   // Scope change (account / space / project) clears the query and lets the
   // store's single-flight serve the new key.
@@ -157,12 +167,13 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
   }, [projected.members, query])
 
   const retry = useCallback(() => {
-    if (!scope) return
+    const currentScope = latestScopeRef.current
+    if (!currentScope) return
     if (!projected.errorKey) return
     // A failure was never cached as the answer, but force makes the intent
     // explicit: a fresh wire read that rides the single-flight.
-    void requestProjectMembers(scope, 'force').catch(() => {})
-  }, [projected.errorKey, scope])
+    void requestProjectMembers(currentScope, 'force').catch(() => {})
+  }, [projected.errorKey])
 
   return useMemo(() => ({
     scopeKey,
@@ -183,8 +194,12 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
      * panel mutation the write-through IS the fresh answer, so this costs
      * ZERO wire reads — PFR-48) or starts the single-flight re-read. */
     reload: () => {
-      if (!scope) return
-      void requestProjectMembers(scope, 'adopt-or-fetch').catch(() => {})
+      const currentScope = latestScopeRef.current
+      if (!currentScope) return
+      void requestProjectMembers(currentScope, 'adopt-or-fetch').catch(() => {})
     },
-  }), [projected.loading, projected.errorKey, projected.totalActiveMembers, projected.viewerRole, projected.members, retry, scope, scopeKey, search, visibleMembers])
+    // POO-421 B2: keyed per scope KEY (not the per-render scope object), so
+    // the returned roster keeps ONE identity between real state changes —
+    // the panel element in ChatPage can memo on it.
+  }), [projected.loading, projected.errorKey, projected.totalActiveMembers, projected.viewerRole, projected.members, retry, scopeKey, search, visibleMembers])
 }
