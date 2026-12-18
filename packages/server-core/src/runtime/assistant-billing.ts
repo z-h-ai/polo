@@ -23,7 +23,7 @@ import {
 import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol'
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
-import { billingAssistantPreparationResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
+import { billingAssistantPreparationResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingAssistantSettlementInput, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
@@ -50,6 +50,11 @@ function noteQuarantined(
   writeDiagEvent(buildBillingQuarantineDiagEvent({ source: 'assistant', kind, phase, reason, ...(attempts !== undefined ? { attempts } : {}), entryKey, error }))
 }
 
+/** POO-409 W7: the trusted settlement acknowledgement one report or one
+ * combined settle answers with. `pending` is a successful request that is
+ * still not a settlement; `platform_absorbed` rides a `no_charge` only. */
+export type AssistantBillingSettlementAck = { settlement?: 'pending' | 'confirmed' | 'no_charge'; resolution?: 'platform_absorbed' }
+
 export interface AssistantBillingTransport {
   /** POO-409 W1: interface discovery for the assistant admission protocol.
    * Optional — a transport without it negotiates the legacy two-step. */
@@ -60,7 +65,13 @@ export interface AssistantBillingTransport {
   prepare?(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
   start(scope: AssistantBillingJournalScope, input: { subjectKind: 'polo_assistant'; productSpaceId: string; runId: string }, context?: ManagedBillingContext): Promise<unknown>
   admit(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
-  report(scope: AssistantBillingJournalScope, input: BillingRuntimeUsageInput): Promise<{ settlement?: 'pending' | 'confirmed' | 'no_charge'; resolution?: 'platform_absorbed' }>
+  report(scope: AssistantBillingJournalScope, input: BillingRuntimeUsageInput): Promise<AssistantBillingSettlementAck>
+  /** POO-409 W7: one settlement round trip — the idempotent usage report plus
+   * the caller's terminal decision, so no separate finish is paid. Optional —
+   * only consulted when the discovered settlement contract is advertised. A
+   * refused closure answers with the settled acknowledgement itself (the
+   * client banks a validated annex), never a re-send. */
+  settle?(scope: AssistantBillingJournalScope, runId: string, input: BillingAssistantSettlementInput): Promise<AssistantBillingSettlementAck>
   inspect(scope: AssistantBillingJournalScope, runId: string, requestId: string): Promise<{ settlement?: 'pending' | 'confirmed' | 'no_charge' }>
   finish(scope: AssistantBillingJournalScope, runId: string, input: { status: 'completed' | 'unknown' | 'failed' }): Promise<unknown>
 }
@@ -123,6 +134,9 @@ export class AssistantBillingCoordinator {
         ? await transport.capabilities(scope, context)
         : { preparation: false, recovery: false, settlement: false }
       const combined = Boolean(transport.prepare) && capabilities.preparation
+      // POO-409 W7: negotiated once per attempt while the capability cache is
+      // warm, so the post-end settle never pays an extra discovery round trip.
+      const oneSettle = Boolean(transport.settle) && capabilities.settlement
       assertActive()
       const runId = randomUUID(), requestId = randomUUID()
       const admission = { ...facts, productSpaceId: scope.productSpaceId, requestId }
@@ -176,7 +190,7 @@ export class AssistantBillingCoordinator {
           },
           settle: async () => {
             if (!stagedReceipt) return
-            try { await this.settle(key, scope, stagedReceipt, terminal => { settlement = terminal }).catch(() => {}) }
+            try { await this.settle(key, scope, stagedReceipt, terminal => { settlement = terminal }, oneSettle).catch(() => {}) }
             finally { this.live.delete(key) }
           } }
       } catch (error) {
@@ -230,11 +244,29 @@ export class AssistantBillingCoordinator {
       throw error
     }
   }
+  /** POO-409 W7: whether THIS identity may settle in one round trip. The live
+   * lease negotiates once at admission time (the capability cache is warm
+   * there); the recovery sweep re-reads the bounded cache instead of trusting
+   * a restart-lost decision, and any probe failure keeps the legacy two-step —
+   * never a blind POST to a contract the deployment never advertised. */
+  private async negotiateSettlement(scope: AssistantBillingJournalScope, negotiated?: boolean): Promise<boolean> {
+    if (negotiated !== undefined) return negotiated
+    const transport = this.transport()
+    if (!transport?.settle || !transport.capabilities) return false
+    try { return Boolean((await transport.capabilities(scope)).settlement) } catch { return false }
+  }
   private async settle(key: string, scope: AssistantBillingJournalScope, receipt: BillingRuntimeUsageInput,
-    onSettled?: (settlement: 'confirmed' | 'no_charge') => void): Promise<void> {
+    onSettled?: (settlement: 'confirmed' | 'no_charge') => void, negotiated?: boolean): Promise<void> {
     const transport = this.transport()
     if (!transport) return
-    const ack = await transport.report(scope, receipt)
+    // POO-409 W7: when the deployment advertises the settlement contract, one
+    // round trip reports the usage AND carries the terminal decision, so the
+    // separate finish is no longer paid. The client banks a validated settled
+    // acknowledgement when the run's closure was refused after the fact.
+    const combinedSettle = negotiated === true ? transport.settle : undefined
+    const ack = combinedSettle
+      ? await combinedSettle(scope, receipt.runId, { usage: receipt, status: receipt.outputDisposition === 'usable' ? 'completed' : 'unknown' })
+      : await transport.report(scope, receipt)
     const decision = decideBillingRecoverySuccess(ack, this.now())
     if (decision.action === 'keep_queued') return
     if (decision.action === 'pending_poll') {
@@ -256,8 +288,10 @@ export class AssistantBillingCoordinator {
       return
     }
     // Finish before retirement, so a lost terminal acknowledgement is also
-    // recoverable. Retries keep the exact original receipt and run status.
-    await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', settlement)
+    // recoverable. Retries keep the exact original receipt and run status. The
+    // combined settle already attempted the closure inside its own round trip:
+    // re-finishing here would only overwrite a run another fact finalized.
+    if (!combinedSettle) await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', settlement)
     this.outbox.applySettlement(key, settlement)
     this.recordRequestSuccess(key, scope)
     onSettled?.(settlement)
@@ -300,7 +334,7 @@ export class AssistantBillingCoordinator {
         const selection = selectBillingRecoveryOperation({ hasReceipt, recovery: entry.recovery }, this.now())
         if (selection.action !== 'run') continue
         try {
-          if (selection.operation === 'report') await this.settle(entry.key, entry.scope, entry.receipt!)
+          if (selection.operation === 'report') await this.settle(entry.key, entry.scope, entry.receipt!, undefined, await this.negotiateSettlement(entry.scope))
           else {
             const ack = await this.transport()!.inspect(entry.scope, entry.runId, entry.admission.requestId)
             const decision = decideBillingRecoverySuccess(ack, this.now())

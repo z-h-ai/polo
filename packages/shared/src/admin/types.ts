@@ -1,5 +1,5 @@
 import type { z } from 'zod';
-import type { AppRuntimeStartInput, BillingRuntimeUsageInput, BillingRuntimeFinishInput, BillingRuntimeAdmissionInput, billingRuntimeAdmissionResponseSchema, billingRuntimeRequestResponseSchema } from './billing-runtime-contract';
+import type { AppRuntimeStartInput, BillingRuntimeUsageInput, BillingRuntimeFinishInput, BillingRuntimeAdmissionInput, billingAssistantSettlementResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeRequestResponseSchema } from './billing-runtime-contract';
 // POO-196: the project-context surface puts stable `pc_*` codes on the wire.
 // They join the AdminErrorCode union by type so AdminError can carry them
 // verbatim — the generated contract (project-context-contract.ts) stays the
@@ -963,13 +963,9 @@ export interface AdminSettleAssistantRunResponse {
   run?: { runId: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'timed_out' };
 }
 
-/** The settled usage acknowledgement that rides `details.assistantSettlement`
- * when a settle's closure was refused after the fact. */
-export interface AssistantSettlementAcknowledgement {
-  runId: string;
-  requestId: string;
-  recorded?: boolean;
-  settlement?: 'pending' | 'confirmed' | 'no_charge';
-  resolution?: 'platform_absorbed';
-  run?: { runId: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'timed_out' };
-}
+/** POO-409 W7: the settled usage acknowledgement that rides
+ * `details.assistantSettlement` when a settle's closure was refused after the
+ * fact. It is the exact wire projection the settlement route answers with
+ * (validated, never a loose body), so the client derives the flat
+ * acknowledgement from it instead of trusting an unproven shape. */
+export type AssistantSettlementAcknowledgement = z.infer<typeof billingAssistantSettlementResponseSchema>;

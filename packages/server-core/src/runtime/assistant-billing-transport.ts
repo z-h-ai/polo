@@ -30,7 +30,7 @@ function note(phase: AssistantBillingTransportPhase, startedAt: number, error: u
     ...(status !== undefined ? { status } : {}),
   })
 }
-type AssistantBillingTransportPhase = 'capabilities' | 'prepare' | 'start' | 'admit' | 'report' | 'inspect' | 'finish'
+type AssistantBillingTransportPhase = 'capabilities' | 'prepare' | 'start' | 'admit' | 'report' | 'settle' | 'inspect' | 'finish'
 
 /** Session resolution remains owned by the trusted Admin session coordinator. */
 export function createAssistantBillingTransport(
@@ -69,6 +69,9 @@ export function createAssistantBillingTransport(
       return s.client.admitAppRequest(s.accessToken, runId, input, context)
     }),
     report: async (scope, input) => observe('report', async () => { const s = await session(scope); return s.client.recordAppUsage(s.accessToken, input) }),
+    // POO-409 W7: one settlement round trip; the client banks a validated
+    // settled acknowledgement when the run's closure was refused after the fact.
+    settle: async (scope, runId, input) => observe('settle', async () => { const s = await session(scope); return s.client.settleAssistantRequest(s.accessToken, input) }),
     inspect: async (scope, runId, requestId) => observe('inspect', async () => { const s = await session(scope); return s.client.getAppRequest(s.accessToken, runId, requestId) }),
     finish: async (scope, runId, input) => observe('finish', async () => { const s = await session(scope); return s.client.finishAppRun(s.accessToken, runId, input) }),
   }

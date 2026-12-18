@@ -998,6 +998,17 @@ function readAssistantPreparationRejection(value: unknown): AssistantPreparation
   return result.success ? result.data : undefined;
 }
 
+/**
+ * POO-409 W7 (POO-194 route A): validate the settled usage acknowledgement a
+ * settlement answers with when the run's closure was refused after the fact.
+ * Anything off-contract is dropped — an unprovable annex must never retire a
+ * receipt, and the caller keeps failing instead of banking a guess.
+ */
+function readAssistantSettlementAcknowledgement(value: unknown): z.infer<typeof AdminAssistantSettlementResponseSchema> | undefined {
+  const result = AdminAssistantSettlementResponseSchema.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
 interface AdminRequestOptions {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   accessToken?: string;
@@ -2467,6 +2478,64 @@ export class AdminClient {
     const result = this.readSuccessResponse(response, AdminFinishAppRunResponseSchema);
     if (result.run.runId !== runId || result.run.status !== input.status) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
     return { runId: result.run.runId, status: result.run.status, ...(result.settlement ? { settlement: result.settlement } : {}) };
+  }
+
+  /**
+   * POO-409 W7 (POO-194 route A): one single-round-trip assistant settlement —
+   * the idempotent usage report plus the caller's terminal decision, so a
+   * deployment advertising the settlement contract no longer pays the separate
+   * finish round trip. The path owns the run identity and the body's usage
+   * names the same one, so no second identity can be smuggled past the schema.
+   *
+   * A deterministic refusal of the run's closure after the usage was banked
+   * arrives as 409 `run_finalized` carrying the settled acknowledgement in
+   * `details.assistantSettlement`: the report itself succeeded and replays
+   * idempotently, so the validated acknowledgement IS the answer and is
+   * returned instead of being lost. The request is never replayed to discover
+   * what happened — only a validated annex may bank the fact, anything else
+   * keeps failing and leaves the decision to the recovery path.
+   */
+  async settleAssistantRequest(
+    accessToken: string,
+    input: BillingAssistantSettlementInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<AdminSettleAssistantRunResponse> {
+    const body: BillingAssistantSettlementInput = { usage: input.usage, ...(input.status !== undefined ? { status: input.status } : {}) };
+    let result: z.infer<typeof AdminAssistantSettlementResponseSchema>;
+    try {
+      const response = await this.request<unknown>(
+        `/api/billing/assistant-requests/${encodeURIComponent(input.usage.runId)}/settlement`,
+        { method: 'POST', accessToken, body, signal: options?.signal },
+      );
+      result = this.readSuccessResponse(response, AdminAssistantSettlementResponseSchema);
+    } catch (error) {
+      const settled = error instanceof AdminError
+        && error.errorCode === 'run_finalized' && error.status === 409
+        ? readAssistantSettlementAcknowledgement(error.details?.assistantSettlement)
+        : undefined;
+      if (!settled) throw error;
+      result = settled;
+    }
+    if (result.settlement === 'pending') {
+      if (result.request?.requestId !== input.usage.requestId || result.receipt !== null) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
+      return { runId: input.usage.runId, requestId: input.usage.requestId, recorded: result.recorded, settlement: 'pending' };
+    }
+    if (result.resolution === 'platform_absorbed') {
+      if (result.request?.requestId !== input.usage.requestId || result.settlement !== 'no_charge' || result.receipt !== null) throw new AdminError('Admin resolution identity is invalid', 'SERVER_ERROR');
+      return {
+        runId: input.usage.runId, requestId: input.usage.requestId, recorded: result.recorded, settlement: 'no_charge', resolution: result.resolution,
+        ...(result.run ? { run: result.run } : {}),
+      };
+    }
+    if (result.receipt === null) throw new AdminError('requestId belongs to legacy usage', 'idempotency_conflict');
+    if (result.receipt.requestId !== input.usage.requestId) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
+    return {
+      runId: input.usage.runId,
+      requestId: result.receipt.requestId,
+      recorded: result.recorded,
+      ...(result.settlement ? { settlement: result.settlement } : {}),
+      ...(result.run ? { run: result.run } : {}),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -4531,6 +4600,7 @@ export class AdminClient {
     retryAfter?: number;
     window?: SupportReportRateLimitWindow;
     assistantPreparation?: AssistantPreparationRejection;
+    assistantSettlement?: AssistantSettlementAcknowledgement;
   } | undefined {
     if (!data || typeof data !== 'object') return undefined;
     const record = data as Record<string, unknown>;
@@ -4559,11 +4629,20 @@ export class AdminClient {
     const assistantPreparation = preparation === undefined
       ? undefined
       : readAssistantPreparationRejection(preparation);
-    if (retryAfter === undefined && window === undefined && assistantPreparation === undefined) return undefined;
+    // POO-409 W7 (POO-194 route A): a settlement whose closure was refused
+    // after the fact still answers with the settled usage acknowledgement.
+    // Only an acknowledgement the contract defines is kept — the fact it just
+    // banked survives, and an off-shape body is never trusted as a receipt.
+    const settlement = nested?.assistantSettlement;
+    const assistantSettlement = settlement === undefined
+      ? undefined
+      : readAssistantSettlementAcknowledgement(settlement);
+    if (retryAfter === undefined && window === undefined && assistantPreparation === undefined && assistantSettlement === undefined) return undefined;
     return {
       ...(retryAfter !== undefined ? { retryAfter } : {}),
       ...(window !== undefined ? { window } : {}),
       ...(assistantPreparation !== undefined ? { assistantPreparation } : {}),
+      ...(assistantSettlement !== undefined ? { assistantSettlement } : {}),
     };
   }
 

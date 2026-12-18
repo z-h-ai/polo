@@ -132,3 +132,75 @@ describe('prepareAssistantRequest', () => {
     expect(await client.startAssistantRun('access-token', { runId: RUN_ID, productSpaceId: admission.productSpaceId, subjectKind: 'polo_assistant' })).toEqual({ run: { runId: RUN_ID, status: 'running' } });
   });
 });
+
+// POO-409 W7 (POO-194 route A): the single-round-trip settlement. One POST
+// carries the usage and the terminal decision; a refused closure after the
+// usage was banked still hands back the settled acknowledgement, so the fact
+// is never lost and never re-sent blindly.
+describe('settleAssistantRequest', () => {
+  const usage = { ...admission, runId: RUN_ID, inputTokens: 10, outputTokens: 2, outputDisposition: 'usable' as const, provenance: 'provider_final' as const };
+  const settlementAnswer = {
+    receipt: { requestId: REQUEST_ID },
+    recorded: true,
+    idempotent: false,
+    settlement: 'confirmed',
+    request: { requestId: REQUEST_ID },
+    run: { runId: RUN_ID, status: 'completed' },
+  };
+
+  it('posts the settlement contract to the run-scoped route and maps the flat answer', async () => {
+    mockJsonFetch(settlementAnswer, 200);
+    const client = new AdminClient('https://admin.example.com');
+    const result = await client.settleAssistantRequest('access-token', { usage, status: 'completed' });
+    expect(result).toEqual({ runId: RUN_ID, requestId: REQUEST_ID, recorded: true, settlement: 'confirmed', run: { runId: RUN_ID, status: 'completed' } });
+    expect(fetchCalls[0]!.init.method).toBe('POST');
+    expect(fetchCalls[0]!.url).toBe(`https://admin.example.com/api/billing/assistant-requests/${RUN_ID}/settlement`);
+    expect(JSON.parse(String(fetchCalls[0]!.init.body))).toEqual({ usage, status: 'completed' });
+    const headers = fetchCalls[0]!.init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe('Bearer access-token');
+  });
+
+  it('omits a withheld terminal decision from the body', async () => {
+    mockJsonFetch({ ...settlementAnswer, run: undefined }, 200);
+    const client = new AdminClient('https://admin.example.com');
+    await client.settleAssistantRequest('access-token', { usage });
+    expect(JSON.parse(String(fetchCalls[0]!.init.body))).toEqual({ usage });
+  });
+
+  it('banks a validated settled acknowledgement instead of failing a refused closure', async () => {
+    let calls = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      calls += 1;
+      return new Response(JSON.stringify({
+        error: 'run_finalized',
+        message: 'This run is already finalized',
+        details: { assistantSettlement: { receipt: { requestId: REQUEST_ID }, recorded: true, idempotent: false, settlement: 'confirmed', request: { requestId: REQUEST_ID } } },
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = new AdminClient('https://admin.example.com');
+    const result = await client.settleAssistantRequest('access-token', { usage, status: 'completed' });
+    // The report succeeded and replays idempotently: the acknowledgement IS
+    // the answer, and the request was never replayed to discover it.
+    expect(result).toEqual({ runId: RUN_ID, requestId: REQUEST_ID, recorded: true, settlement: 'confirmed' });
+    expect(calls).toBe(1);
+  });
+
+  it('keeps failing when the refusal annex is missing or off-contract', async () => {
+    for (const details of [undefined, { assistantSettlement: { recorded: true } }]) {
+      mockJsonFetch({ error: 'run_finalized', message: 'This run is already finalized', ...(details ? { details } : {}) }, 409);
+      const client = new AdminClient('https://admin.example.com');
+      const error = await captureAdminError(client.settleAssistantRequest('access-token', { usage, status: 'completed' }));
+      expect(error.errorCode).toBe('run_finalized');
+      expect(error.details?.assistantSettlement).toBeUndefined();
+    }
+  });
+
+  it('propagates an unrelated settlement failure unchanged', async () => {
+    mockJsonFetch({ error: 'idempotency_conflict', message: 'Original usage observation is immutable' }, 409);
+    const client = new AdminClient('https://admin.example.com');
+    const error = await captureAdminError(client.settleAssistantRequest('access-token', { usage, status: 'completed' }));
+    expect(error.errorCode).toBe('idempotency_conflict');
+  });
+});
