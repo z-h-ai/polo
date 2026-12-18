@@ -784,8 +784,13 @@ describe('assert-production-electron-output (POO-422 preload zod-free + budget)'
     const root = mkdtempSync(join(tmpdir(), 'poo422-zod-ok-'))
     try {
       writeCleanPreloadDist(root)
+      // A newly added (unlisted) clean preload entry is discovered by the
+      // readdir scan and checked too; a non-preload .cjs (main.cjs) is not.
+      writeFileSync(join(root, 'extra-new-preload.cjs'), '/* clean extra entry */\nmodule.exports = {}')
+      writeFileSync(join(root, 'main.cjs'), '/* not a preload bundle */')
       const result = assertPreloadBundlesContainNoZod(root)
-      expect(result.checked).toHaveLength(PRELOAD_BUNDLE_FILES.length)
+      expect(result.checked).toHaveLength(PRELOAD_BUNDLE_FILES.length + 1)
+      expect(result.checked.some((path) => path.endsWith('extra-new-preload.cjs'))).toBe(true)
       expect(result.bytes).toBeGreaterThan(0)
       expect(() => assertBootstrapPreloadWithinBudget(root, () => 338_731)).not.toThrow()
     } finally {
@@ -832,6 +837,25 @@ describe('assert-production-electron-output (POO-422 preload zod-free + budget)'
       writeCleanPreloadDist(root)
       writeFileSync(join(root, 'browser-toolbar-preload.cjs'), 'var x="invalid_type"')
       expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/browser-toolbar-preload\.cjs/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('negative: a newly added (unlisted) preload bundle carrying zod fails the gate too', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-zod-extra-'))
+    try {
+      writeCleanPreloadDist(root)
+      // The review case: `extra-new-preload.cjs` appears in dist without
+      // PRELOAD_BUNDLE_FILES being extended — the readdir discovery must
+      // scan it, not just the hardcoded required list.
+      writeFileSync(
+        join(root, 'extra-new-preload.cjs'),
+        '// node_modules/zod/v4/core/schema.js\nvar issue={code:"invalid_type"}',
+      )
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/extra-new-preload\.cjs/)
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/node_modules\/zod\//)
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/invalid_type/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

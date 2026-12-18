@@ -499,6 +499,7 @@ export function assertDocumentTextWorkerChunkInMainOutput(
  */
 export const PI_AGENT_STAGED_RESOURCE_DIR = 'apps/electron/resources/pi-agent-server'
 export const PI_AGENT_DIST_COPY_RESOURCE_DIR = 'apps/electron/dist/resources/pi-agent-server'
+
 /** The dependency patch the runtime markers come from (named in every failure). */
 export const PI_AGENT_IMAGE_PATCH_FILE = 'patches/@mariozechner__pi-coding-agent@0.73.1.patch'
 
@@ -633,6 +634,14 @@ export function assertPiAgentImageRuntimeInStagedOutput(
  *   node_modules package that reaches a preload bundle (ws, electron-log,
  *   open and its tree) — verified against the real pre-change bundle.
  */
+/**
+ * The REQUIRED preload bundles the preload build must emit — MUST-EXIST
+ * assertions in {@link assertPreloadBundlesContainNoZod}. The zod scan is NOT
+ * limited to this list: every other `*-preload.cjs` found in the dist
+ * directory is enumerated and scanned too, so a newly added preload entry
+ * (e.g. `extra-new-preload.cjs`) cannot ship unscanned just because this
+ * list was not extended.
+ */
 export const PRELOAD_BUNDLE_FILES: readonly string[] = [
   'app-sdk-preload.cjs',
   'bootstrap-preload.cjs',
@@ -653,9 +662,33 @@ export function findZodMarkersInPreloadBundle(content: string): string[] {
 }
 
 /**
+ * Every `*-preload.cjs` bundle file emitted in the preload output dir (flat
+ * readdir with file types, same discovery style as the renderer page gate's
+ * {@link collectRendererHtmlFiles}). Required bundles are
+ * {@link PRELOAD_BUNDLE_FILES}; anything else this returns is a newly added
+ * preload entry that must be scanned as well.
+ */
+export function collectPreloadBundleFiles(preloadDistDir: string): string[] {
+  let entries
+  try {
+    entries = readdirSync(preloadDistDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('-preload.cjs'))
+    .map((entry) => entry.name)
+    .sort()
+}
+
+/**
  * POO-422 (rule 01) — fail closed unless EVERY built preload bundle carries
- * no zod marker. A missing or empty bundle fails closed too (a stale or
- * skipped preload build cannot prove the negative).
+ * no zod marker. The five required entry bundles
+ * ({@link PRELOAD_BUNDLE_FILES}) are MUST-EXIST assertions — a missing or
+ * empty one fails closed (a stale or skipped preload build cannot prove the
+ * negative). Beyond them, every other `*-preload.cjs` enumerated in the dist
+ * directory ({@link collectPreloadBundleFiles}) is scanned too, so a newly
+ * added preload entry cannot ship unscanned.
  */
 export function assertPreloadBundlesContainNoZod(
   preloadDistDir: string,
@@ -664,7 +697,7 @@ export function assertPreloadBundlesContainNoZod(
   const problems: string[] = []
   const checked: string[] = []
   let bytes = 0
-  for (const file of PRELOAD_BUNDLE_FILES) {
+  const scanBundle = (file: string): void => {
     const bundlePath = join(preloadDistDir, file)
     let content: string
     try {
@@ -674,7 +707,7 @@ export function assertPreloadBundlesContainNoZod(
       problems.push(
         `${file} is MISSING or EMPTY (${bundlePath}) — the preload build (electron:build:preload) must emit every entry; an unreadable bundle cannot prove zod is out (POO-422 rule 01)`,
       )
-      continue
+      return
     }
     checked.push(bundlePath)
     bytes += Buffer.byteLength(content)
@@ -685,9 +718,18 @@ export function assertPreloadBundlesContainNoZod(
       )
     }
   }
+  for (const file of PRELOAD_BUNDLE_FILES) {
+    scanBundle(file)
+  }
+  const discoveredExtraBundles = collectPreloadBundleFiles(preloadDistDir).filter(
+    (file) => !PRELOAD_BUNDLE_FILES.includes(file),
+  )
+  for (const file of discoveredExtraBundles) {
+    scanBundle(file)
+  }
   if (problems.length > 0) {
     throw new Error(
-      `Preload bundle zod assertion FAILED (${checked.length}/${PRELOAD_BUNDLE_FILES.length} bundles under ${preloadDistDir}): ${problems.join(' | ')}`,
+      `Preload bundle zod assertion FAILED (${checked.length} bundles scanned under ${preloadDistDir} — ${PRELOAD_BUNDLE_FILES.length} required + ${discoveredExtraBundles.length} discovered extra): ${problems.join(' | ')}`,
     )
   }
   return { checked, bytes }
@@ -702,6 +744,11 @@ export function assertPreloadBundlesContainNoZod(
  * if the zod markers above ever drift. The budget catches a REGRESSION, not
  * intentional changes: raising it requires a re-measurement and a note in the
  * perf card.
+ *
+ * Correction to the POO-422 commit-note wording ("drops the server.ts ws/http
+ * chain from preload"): the server.ts STATIC chain left the bundle, but ws
+ * itself is still in it lazily (~126 KB in a `__commonJS` wrapper, no
+ * top-level call) — this budget covers lazy ws too.
  */
 export const BOOTSTRAP_PRELOAD_MAX_BYTES = 356_352
 
