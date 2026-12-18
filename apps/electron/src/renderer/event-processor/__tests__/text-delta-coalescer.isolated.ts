@@ -277,8 +277,15 @@ describe('POO-421 B1 coalescer — timing rules', () => {
     coalescer.dropAll()
     expect(coalescer.hasPending('s1')).toBe(false)
     expect(coalescer.hasPending('s2')).toBe(false)
+    // dropAll cleared lastAppliedAt too (the drop/dropAll N4 contract, for
+    // every session at once): s1 applied 'one ' barely one interval ago, yet
+    // its very next delta is a leading edge again — schedule reports false
+    // (applied immediately), not true (deferred behind the old window).
+    // Asserted BEFORE the advance below: after it the old window would be
+    // stale anyway and the assertion would prove nothing.
+    expect(coalescer.schedule('s1', delta('s1', 'reborn'))).toBe(false)
     clock.advance(10 * INTERVAL)
-    expect(applied.map(event => event.delta)).toEqual(['one ', 'two '])
+    expect(applied.map(event => event.delta)).toEqual(['one ', 'two ', 'reborn'])
     expect(clock.pendingTimerCount()).toBe(0)
   })
 

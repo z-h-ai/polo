@@ -3,7 +3,9 @@
  * rules App.tsx's `onSessionEvent` applies, as a pure unit.
  *
  * Covered here (the B1 coalescer tests only hand-wrote this routing before):
- * - a non-delta event flushes the pending buffer BEFORE it commits (rule 01);
+ * - a non-delta event flushes the pending buffer BEFORE it commits (rule 01)
+ *   — coalescer calls and commits share ONE log array, so the order itself
+ *   is pinned, not just both outcomes having happened;
  * - `text_delta` always schedules and never commits directly (rule 02);
  * - `session_deleted` discards the buffer and never commits (rule 03);
  * - after text_complete / error / interrupted the buffer holds no text (a
@@ -26,18 +28,21 @@ import type { AgentEvent, TextDeltaEvent } from '../types'
 
 const INTERVAL = STREAM_TEXT_COMMIT_MIN_INTERVAL_MS
 
-/** Recording stub: what the router did to the coalescer, in order. */
+/** Recording stub: what the router did to the coalescer AND the commit sink,
+ * in ONE shared log, so the relative order (flush BEFORE commit) is pinned —
+ * two separate arrays would let a commit-before-flush implementation pass. */
 function recordingCoalescer() {
-  const calls: string[] = []
+  const log: string[] = []
   const coalescer: RouteCoalescer = {
     schedule: (_sessionId, event) => {
-      calls.push(`schedule:${event.delta}`)
+      log.push(`schedule:${event.delta}`)
       return true
     },
-    flush: (sessionId) => { calls.push(`flush:${sessionId}`) },
-    drop: (sessionId) => { calls.push(`drop:${sessionId}`) },
+    flush: (sessionId) => { log.push(`flush:${sessionId}`) },
+    drop: (sessionId) => { log.push(`drop:${sessionId}`) },
   }
-  return { coalescer, calls }
+  const commit = (event: AgentEvent) => { log.push(`commit:${event.type}`) }
+  return { coalescer, log, commit }
 }
 
 /** Deterministic fake clock + timer queue (same recipe as the coalescer
@@ -88,28 +93,26 @@ const asAgentEvent = (event: Record<string, unknown>): AgentEvent => event as un
 
 describe('POO-421 B1 routing (review M1) — routeAgentEvent', () => {
   it('rule 01: a non-delta event flushes the pending buffer BEFORE it commits', () => {
-    const { coalescer, calls } = recordingCoalescer()
-    const committed: string[] = []
+    const { coalescer, log, commit } = recordingCoalescer()
 
     routeAgentEvent(
       asAgentEvent({ type: 'tool_start', sessionId: 's1', toolUseId: 't1' }),
       's1',
       coalescer,
-      (event) => committed.push(event.type),
+      commit,
     )
 
-    expect(calls).toEqual(['flush:s1'])
-    expect(committed).toEqual(['tool_start'])
+    // One shared log: the flush must appear BEFORE the commit, not merely
+    // have happened at some point during the call.
+    expect(log).toEqual(['flush:s1', 'commit:tool_start'])
   })
 
   it('rule 02: text_delta always schedules and never commits directly', () => {
-    const { coalescer, calls } = recordingCoalescer()
-    const committed: AgentEvent[] = []
+    const { coalescer, log, commit } = recordingCoalescer()
 
-    routeAgentEvent(delta('deferred'), 's1', coalescer, (event) => committed.push(event))
+    routeAgentEvent(delta('deferred'), 's1', coalescer, commit)
 
-    expect(calls).toEqual(['schedule:deferred'])
-    expect(committed).toEqual([])
+    expect(log).toEqual(['schedule:deferred'])
   })
 
   it('rule 02 through the REAL coalescer: the leading edge lands via the applier, not via commit', () => {
@@ -126,46 +129,48 @@ describe('POO-421 B1 routing (review M1) — routeAgentEvent', () => {
   })
 
   it('rule 03: session_deleted drops the buffer and never commits', () => {
-    const { coalescer, calls } = recordingCoalescer()
-    const committed: AgentEvent[] = []
+    const { coalescer, log, commit } = recordingCoalescer()
 
     routeAgentEvent(
       asAgentEvent({ type: 'session_deleted', sessionId: 's1' }),
       's1',
       coalescer,
-      (event) => committed.push(event),
+      commit,
     )
 
-    expect(calls).toEqual(['drop:s1'])
-    expect(committed).toEqual([])
+    expect(log).toEqual(['drop:s1'])
   })
 
-  it('after text_complete / error / interrupted the buffer holds no text (each terminal event flushes first)', () => {
+  it('after text_complete / error / interrupted the buffer holds no text (buffered text applies BEFORE the event commits)', () => {
     for (const terminalType of ['text_complete', 'error', 'interrupted'] as const) {
       const clock = createFakeClock()
-      const applied: TextDeltaEvent[] = []
+      const log: string[] = []
       const committed: AgentEvent[] = []
-      const real = createTextDeltaCoalescer(clock.deps, (event) => applied.push(event))
+      const real = createTextDeltaCoalescer(clock.deps, (event) => log.push(`apply:${event.delta}`))
+      const commit = (event: AgentEvent) => {
+        log.push(`commit:${event.type}`)
+        committed.push(event)
+      }
 
       // First delta is a leading edge; the second defers into the buffer.
-      routeAgentEvent(delta('one '), 's1', real, (event) => committed.push(event))
-      routeAgentEvent(delta('two deferred'), 's1', real, (event) => committed.push(event))
-      expect(applied).toHaveLength(1)
+      routeAgentEvent(delta('one '), 's1', real, commit)
+      routeAgentEvent(delta('two deferred'), 's1', real, commit)
+      expect(log).toEqual(['apply:one '])
 
       routeAgentEvent(
         asAgentEvent({ type: terminalType, sessionId: 's1' }),
         's1',
         real,
-        (event) => committed.push(event),
+        commit,
       )
 
-      // The pending text landed BEFORE the terminal event, and nothing is
-      // left: advancing the clock produces no further applies (no phantom
-      // streaming message after the turn ended).
-      expect(applied.map(event => event.delta)).toEqual(['one ', 'two deferred'])
+      // One shared log: the buffered text lands BEFORE the terminal event
+      // commits, and nothing is left — advancing the clock produces no
+      // further applies (no phantom streaming message after the turn ended).
+      expect(log).toEqual(['apply:one ', 'apply:two deferred', `commit:${terminalType}`])
       expect(committed.map(event => event.type)).toEqual([terminalType])
       clock.advance(10 * INTERVAL)
-      expect(applied).toHaveLength(2)
+      expect(log.filter(entry => entry.startsWith('apply:'))).toHaveLength(2)
       expect(clock.pendingTimerCount()).toBe(0)
     }
   })
@@ -175,22 +180,23 @@ describe('POO-421 B1 routing (review M1) — routeAgentEvent', () => {
     const realConsoleError = console.error
     console.error = (...args: unknown[]) => { consoleErrors.push(args) }
     try {
-      const calls: string[] = []
+      const log: string[] = []
       const coalescer: RouteCoalescer = {
         schedule: () => true,
-        flush: () => { calls.push('flush'); throw new Error('applier exploded') },
-        drop: () => { calls.push('drop') },
+        flush: () => { log.push('flush'); throw new Error('applier exploded') },
+        drop: () => { log.push('drop') },
       }
+      const commit = (event: AgentEvent) => { log.push(`commit:${event.type}`) }
       const committed: string[] = []
 
       routeAgentEvent(
         asAgentEvent({ type: 'complete', sessionId: 's1' }),
         's1',
         coalescer,
-        (event) => committed.push(event.type),
+        (event) => { commit(event); committed.push(event.type) },
       )
 
-      expect(calls).toEqual(['flush'])
+      expect(log).toEqual(['flush', 'commit:complete'])
       expect(committed).toEqual(['complete'])
       expect(consoleErrors.length).toBe(1)
       expect(String(consoleErrors[0]?.[0])).toContain('complete')
