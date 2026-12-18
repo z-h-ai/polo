@@ -37,7 +37,12 @@ const outbox = new BillingOutbox<AssistantBillingJournalScope>(join(CONFIG_DIR, 
 const orphanOne = randomUUID(), orphanTwo = randomUUID()
 outbox.stageAdmission(scope, orphanOne, admissionOf(randomUUID()))
 outbox.stageAdmission(scope, orphanTwo, admissionOf(randomUUID()))
+// Review F5: orphanTwo's receipt is one the server already answered `pending`
+// (recovery.pendingPoll) — an acknowledged sweep candidate. A receipt whose
+// report never landed would have to stay for its own report; finishing it
+// first is exactly what F5 removed.
 outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId: orphanTwo, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(entry => entry.runId === orphanTwo)!.admission.requestId, inputTokens: 2, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
+outbox.markPendingPoll(outbox.entries(scope.accountId, scope.adminOrigin).find(entry => entry.runId === orphanTwo)!.key, Date.now() + 60_000)
 
 const finishCalls: Array<{ runId: string; status: string }> = []
 const makeTransport = (): AssistantBillingTransport => ({

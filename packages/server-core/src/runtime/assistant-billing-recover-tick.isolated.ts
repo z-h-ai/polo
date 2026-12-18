@@ -1,0 +1,151 @@
+// POO-424 review F3/F4 — the module-level 30 s recover tick: the startup
+// orphan sweep must latch ONLY on a reachable outcome (session available,
+// transport wired, no unswept orphans left) and retry while orphans remain,
+// and an un-acked stop finish must be re-attempted by the tick without any
+// new stop. Runs against the real module singleton and the real journal
+// directory, so it lives in its own file and imports everything DYNAMICALLY
+// after POLO_AI_CONFIG_DIR is set (the singleton's CONFIG_DIR resolves at
+// first import; a static import would freeze it to the home directory).
+import { afterAll, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+// Type-only imports are erased at runtime; every value import stays dynamic.
+import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
+import type { AssistantBillingFinishStatus, AssistantBillingTransport } from './assistant-billing'
+
+const root = mkdtempSync(join(tmpdir(), 'polo-assistant-recover-tick-'))
+const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-recover-tick-diag-'))
+const originalConfig = process.env.POLO_AI_CONFIG_DIR
+process.env.POLO_AI_CONFIG_DIR = root
+
+const { CONFIG_DIR } = await import('@polo-ai/shared/config')
+const { AdminError } = await import('@polo-ai/shared/admin')
+const { disableDiagLog, enableDiagLog, readDiagTail } = await import('@polo-ai/shared/diagnostics')
+const { BillingOutbox } = await import('@polo-ai/shared/admin/billing-outbox')
+const { AssistantBillingSessionRunRegistry, assistantBillingRecoverTick, createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, setAssistantBillingTransport } = await import('./assistant-billing')
+
+disableDiagLog()
+// Fail fast instead of pointing the singleton at the developer's real journal.
+expect(CONFIG_DIR).toBe(root)
+
+const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', accountId: 'account-owned', productSpaceId: randomUUID(), adminOrigin: 'https://admin.owned.invalid' }
+const facts = { model: 'owned-model', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.owned.invalid/v1', credentialFingerprint: 'c'.repeat(64) }
+const admissionOf = (requestId: string) => ({ productSpaceId: scope.productSpaceId, requestId, model: 'owned-model', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.owned.invalid/v1', credentialFingerprint: 'c'.repeat(64) })
+const interruptedResult = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputDisposition: 'unknown' as const, terminalReason: 'transport_interrupted' as const, providerObservation: { version: 1 as const, state: 'observed' as const, providerRequestId: 'provider-request', responseStatus: 200 } }
+const outbox = new BillingOutbox<AssistantBillingJournalScope>(join(CONFIG_DIR, 'assistant-billing'))
+const stageOrphan = (runId: string) => outbox.stageAdmission(scope, runId, admissionOf(randomUUID()))
+
+const finishCalls: Array<{ runId: string; status: AssistantBillingFinishStatus }> = []
+/** Working transport: finishes are recorded; reports answer pending so a
+ * completed lease parks on the durable poll (run stays tracked). */
+const makeTransport = (): AssistantBillingTransport => ({
+  start: async () => {},
+  admit: async (_s, _runId, input) => ({ request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false }),
+  report: async () => ({ settlement: 'pending' as const }),
+  inspect: async () => ({ settlement: 'pending' as const }),
+  finish: async (_scope, runId, input) => { finishCalls.push({ runId, status: input.status }) },
+})
+const makeFailingTransport = (): AssistantBillingTransport => ({
+  ...makeTransport(),
+  finish: async () => { throw new AdminError('channel offline', 'NETWORK_ERROR') },
+})
+let sessionAvailable = false
+let sessionCalls = 0
+const sessionProvider = async () => { sessionCalls++; return sessionAvailable ? { accountId: scope.accountId, adminOrigin: scope.adminOrigin } : null }
+/** Bounded wait for the fire-and-forget startup flow. */
+const waitFor = async (condition: () => boolean, timeoutMs = 2_000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+  expect(condition()).toBe(true)
+}
+const sweepOutcomeEvents = () => readDiagTail()
+  .map(line => JSON.parse(line) as Record<string, unknown>)
+  .filter(record => record.event === 'billing_sweep_outcome')
+
+test('review F3: a sweep with no session is NOT latched — it retries on a later tick and sweeps', async () => {
+  const orphanOne = randomUUID(), orphanTwo = randomUUID()
+  stageOrphan(orphanOne); stageOrphan(orphanTwo)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    // First wiring while signed out: the fire-and-forget startup tick observes
+    // NO session and must leave the sweep pending.
+    setAssistantBillingTransport(makeTransport(), sessionProvider)
+    await waitFor(() => sessionCalls >= 1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(finishCalls).toHaveLength(0)
+    // Sign-in happens; the NEXT tick (the 30 s interval, run here directly)
+    // reaches the sweep and clears the orphans.
+    sessionAvailable = true
+    await assistantBillingRecoverTick()
+    expect(finishCalls.map(call => call.runId).sort()).toEqual([orphanOne, orphanTwo].sort())
+    expect(finishCalls.map(call => call.status)).toEqual(['unknown', 'unknown'])
+    // ONE counts-only line per sweep attempt outcome…
+    const events = sweepOutcomeEvents()
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ swept: 2, failed: 0, remaining: 0 })
+    // …and a clean sweep latches: the next tick sweeps nothing again.
+    await assistantBillingRecoverTick()
+    expect(finishCalls).toHaveLength(2)
+    expect(sweepOutcomeEvents()).toHaveLength(1)
+  } finally { disableDiagLog() }
+})
+
+test('review F3: a sweep that loses every finish to a dead transport stays pending and is retried', async () => {
+  finishCalls.length = 0
+  const orphanThree = randomUUID(), orphanFour = randomUUID()
+  stageOrphan(orphanThree); stageOrphan(orphanFour)
+  // Re-wire with an offline transport and explicitly re-request the sweep:
+  // every finish fails, so the outcome must NOT latch.
+  enableDiagLog({ filePath: join(diagDir, 'diag-f3-retry.log') })
+  try {
+    setAssistantBillingTransport(makeFailingTransport(), sessionProvider)
+    await assistantBillingRecoverTick(true)
+    expect(finishCalls).toHaveLength(0)
+    await assistantBillingRecoverTick(true)
+    expect(finishCalls).toHaveLength(0)
+    expect(sweepOutcomeEvents().slice(-2)).toEqual([
+      expect.objectContaining({ swept: 0, failed: 2, remaining: 2 }),
+      expect.objectContaining({ swept: 0, failed: 2, remaining: 2 }),
+    ])
+    // Transport recovers: the very next tick retries the sweep and latches.
+    setAssistantBillingTransport(makeTransport(), sessionProvider)
+    await assistantBillingRecoverTick()
+    expect(finishCalls.map(call => call.runId).sort()).toEqual([orphanThree, orphanFour].sort())
+    expect(sweepOutcomeEvents().slice(-1)[0]).toMatchObject({ swept: 2, failed: 0, remaining: 0 })
+    await assistantBillingRecoverTick()
+    expect(finishCalls).toHaveLength(2) // latched once more
+  } finally { disableDiagLog() }
+})
+
+test('review F4: the tick re-attempts an un-acked stop finish once the transport recovers — no new stop', async () => {
+  finishCalls.length = 0
+  // The sweep latched cleanly above, so nothing here can close the run via the
+  // sweep; the subscriber below (what SessionManager registers) is the only actor.
+  const runs = new AssistantBillingSessionRunRegistry()
+  setAssistantBillingRecoverTickSubscriber(() => runs.retryPendingFinishes())
+  // Offline transport at stop time: the turn completes with a pending
+  // settlement, the user stop's finish PATCH fails transiently.
+  setAssistantBillingTransport(makeFailingTransport(), sessionProvider)
+  const lease = await createAssistantBillingHooks(scope, () => true, runs).beforeSend(facts)
+  // The module factory returns the structurally-wider ManagedBillingLease; the
+  // runtime object is the assistant lease and carries the runId.
+  const runId = (lease as unknown as { runId: string }).runId
+  await lease.complete(interruptedResult)
+  expect(await runs.finishRun(runId, 'cancelled')).toBe(false)
+  expect(runs.activeRunIds()).toEqual([runId])
+  // Transport recovers; the recover tick re-attempts the remembered finish.
+  setAssistantBillingTransport(makeTransport(), sessionProvider)
+  await assistantBillingRecoverTick()
+  expect(finishCalls).toEqual([{ runId, status: 'cancelled' }])
+  expect(runs.activeRunIds()).toHaveLength(0)
+})
+
+afterAll(() => {
+  setAssistantBillingRecoverTickSubscriber(undefined)
+  rmSync(root, { recursive: true, force: true })
+  rmSync(diagDir, { recursive: true, force: true })
+  if (originalConfig === undefined) delete process.env.POLO_AI_CONFIG_DIR
+  else process.env.POLO_AI_CONFIG_DIR = originalConfig
+})
