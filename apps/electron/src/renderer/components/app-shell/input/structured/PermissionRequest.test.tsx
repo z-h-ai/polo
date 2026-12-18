@@ -251,27 +251,94 @@ describe('PermissionRequest — grant-driven four-button cards (POO-425)', () =>
 describe('PermissionRequest — subject location cards (rule 03 plain language)', () => {
   const rawPath = '/Users/test/Library/Containers/com.tencent.xinWeChat'
 
+  // POO-425 review M4: the pipeline only ever pairs a location subject with
+  // these projectTarget shapes — app_folder → { kind:'app_folder', app },
+  // other_project → { kind:'project', name } — and only when grant.project
+  // is strictly true.
   it('app_folder speaks the plain-language sentence and never shows the raw path', () => {
     const { container } = renderCard(makeRequest({
       type: 'local_folder_access',
       description: 'Access folder: …',
       command: `ls '${rawPath}'`,
       folderPaths: [rawPath],
-      subject: { kind: 'app_folder', app: '微信' },
-      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '微信' } },
+      subject: { kind: 'app_folder', app: '邮件' },
+      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '邮件' } },
     }))
 
-    expect(screen.getByText('Polo 想读取「微信」的资料')).toBeDefined()
-    expect(container.textContent).not.toContain(rawPath)
+    const sentence = screen.getByText('Polo 想读取「邮件」的资料')
+    expect(sentence).toBeDefined()
+    // Rule 03: the plain-language MAIN SENTENCE carries no raw path. The
+    // command preview below it legitimately does — review M3 shows the
+    // command on purpose (its own test above asserts that).
+    expect((sentence as HTMLElement).textContent).not.toContain(rawPath)
     // Four buttons on a grant card.
     expect(screen.getByText('允许一次')).toBeDefined()
     expect(screen.getByText('这次对话都允许')).toBeDefined()
     expect(screen.getByText('以后都不再问')).toBeDefined()
     expect(screen.getByText('不允许')).toBeDefined()
+    // The remember line with the real pipeline projectTarget shape (review M4).
+    expect(screen.getByText('以后不再问的是：「邮件」的资料（可以在 设置 → 权限 里撤销）')).toBeDefined()
   })
 
-  it('other_project names the other project', () => {
+  // POO-425 review M3: a location card shows the command preview whenever the
+  // pipeline carries one — a deleting call must be visible on the card, not
+  // paraphrased away as 「读取」.
+  it('app_folder card shows the command preview when the pipeline carries a command', () => {
+    const command = 'rm -rf ~/Library/Containers/com.a/Data/Library/Caches'
+    const { container } = renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      command,
+      subject: { kind: 'app_folder', app: '应用容器资料' },
+      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '应用容器资料' } },
+    }))
+
+    expect(container.textContent).toContain(command)
+  })
+
+  // POO-425 review M3 + pipeline convention: file-tool triggers send NO
+  // command on location cards — no preview element at all.
+  it('app_folder card without a command shows no command preview', () => {
+    const { container } = renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      command: undefined,
+      subject: { kind: 'app_folder', app: '应用容器资料' },
+      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '应用容器资料' } },
+    }))
+
+    // .font-mono is unique to the command preview element on this card.
+    expect(container.querySelector('.font-mono')).toBeNull()
+  })
+
+  it('other_project names the other project and the remember line uses the project shape', () => {
     renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'other_project', project: '年报' },
+      grant: { session: true, project: true, projectTarget: { kind: 'project', name: '年报' } },
+    }))
+
+    expect(screen.getByText('Polo 想读取另一个项目「年报」的文件')).toBeDefined()
+    expect(screen.getByText('以后不再问的是：项目「年报」的文件（可以在 设置 → 权限 里撤销）')).toBeDefined()
+  })
+
+  // POO-425 review M4: grant.project true but no projectTarget (old pipeline
+  // shape) — the remember line stays hidden.
+  it('location card with grant.project but no projectTarget shows no remember line', () => {
+    const { container } = renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '邮件' },
+      grant: { session: true, project: true },
+    }))
+
+    expect(screen.getByText('以后都不再问')).toBeDefined()
+    expect(container.textContent).not.toContain('以后不再问的是：')
+  })
+
+  it('location card with grant.project false shows no remember button and no remember line', () => {
+    const { container } = renderCard(makeRequest({
       type: 'local_folder_access',
       description: 'Access folder: …',
       subject: { kind: 'other_project', project: '年报' },
@@ -279,6 +346,72 @@ describe('PermissionRequest — subject location cards (rule 03 plain language)'
     }))
 
     expect(screen.getByText('Polo 想读取另一个项目「年报」的文件')).toBeDefined()
+    expect(screen.queryByText('以后都不再问')).toBeNull()
+    expect(container.textContent).not.toContain('以后不再问的是：')
+  })
+})
+
+describe('PermissionRequest — app name resolved in the UI language (review M5)', () => {
+  // The pipeline pins subject.app to one display language; the card must
+  // resolve the name from subject.appId via chat.permission.appName.*.
+  it('de UI resolves appId mail to Mail, not the pinned 邮件', () => {
+    i18n.changeLanguage?.('de')
+    const { container } = renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '邮件', appId: 'mail' },
+      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '邮件' } },
+    }))
+
+    expect(screen.getByText('Polo möchte Daten von Mail lesen')).toBeDefined()
+    expect(container.textContent).not.toContain('邮件')
+  })
+
+  it('en UI resolves appId mail to Mail as well', () => {
+    i18n.changeLanguage?.('en')
+    const { container } = renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '邮件', appId: 'mail' },
+      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '邮件' } },
+    }))
+
+    expect(screen.getByText('Polo wants to read data from Mail')).toBeDefined()
+    expect(container.textContent).not.toContain('邮件')
+  })
+
+  it('the remember line uses the resolved app name too (de)', () => {
+    i18n.changeLanguage?.('de')
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '邮件', appId: 'mail' },
+      grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '邮件' } },
+    }))
+
+    expect(screen.getByText('Nicht mehr fragen für: Daten von Mail (kann unter Einstellungen → Berechtigungen widerrufen werden)')).toBeDefined()
+  })
+
+  it('without appId the card falls back to subject.app', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '邮件' },
+      grant: { session: false, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想读取「邮件」的资料')).toBeDefined()
+  })
+
+  it('unknown appId falls back to the pipeline-provided subject.app', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '某未知应用', appId: 'totally.unknown' },
+      grant: { session: false, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想读取「某未知应用」的资料')).toBeDefined()
   })
 })
 
