@@ -23,6 +23,8 @@
  * @testing-library/react's renderHook). Run per-file:
  * `bun test ./apps/electron/src/renderer/pages/settings/__tests__/useUiLanguageSwitch.isolated.ts`
  */
+/* eslint-disable polo-ai/no-localstorage -- the i18next language cache key IS the unit under test here */
+
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createInstance, type i18n as I18nInstance } from 'i18next'
