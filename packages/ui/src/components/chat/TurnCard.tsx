@@ -1824,6 +1824,19 @@ export function ResponseCard({
   // by the first pass — with a ref anchor the second pass skipped the
   // setState and the leading edge was lost.
   const [lastAppliedAt, setLastAppliedAt] = useState(() => performance.now())
+  // POO-423 review r2 (H2): the pending trailing timer must land the LATEST
+  // landing, not the one it was armed for — a time-sliced commit can defer the
+  // effect cleanup past the timer's expiry, so the PREVIOUS landing's timer
+  // can fire after the next landing has already rendered; its closure value
+  // would flash the text back one landing for ~CONTENT_THROTTLE_MS. Mirror the
+  // prop and the anchor into refs the callback reads at fire time — same
+  // pattern as useThrottledValue's latestValueRef (mirroring a prop into a ref
+  // is idempotent, so StrictMode's double render cannot desync it). The anchor
+  // STATE itself stays the render derivation's comparison source (r1).
+  const latestTextRef = useRef(text)
+  latestTextRef.current = text
+  const lastAppliedAtRef = useRef(lastAppliedAt)
+  lastAppliedAtRef.current = lastAppliedAt
   // Copy to clipboard state
   const [copied, setCopied] = useState(false)
   // Fullscreen state
@@ -2557,15 +2570,34 @@ export function ResponseCard({
   // setDisplayedText but still re-anchors the clock, delaying the next
   // landing by up to CONTENT_THROTTLE_MS (probe: a landing 300–600 ms after a
   // leading edge showed up to 300 ms late).
+  // POO-423 review r2 (H1): do NOT bare-return when the flush-time elapsed has
+  // already crossed the window either. The render-phase clock read above can
+  // straddle anchor+CONTENT_THROTTLE_MS: the landing renders just inside the
+  // window while its commit's passive flush lands just after it (time-sliced
+  // commit, busy main thread). Base displayed the landing in that flush;
+  // bare-returning dropped it until the NEXT landing or stream end. Arm the
+  // timer with the delay CLAMPED at 0 — it fires on the next macrotask.
   useEffect(() => {
     if (!isStreaming) return
     if (displayedText === text) return
-    const elapsed = performance.now() - lastAppliedAt
-    if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) return
+    const armedAt = lastAppliedAt
+    const elapsed = performance.now() - armedAt
     const timeout = setTimeout(() => {
-      setDisplayedText(text)
+      // r2 (H2): a newer landing may have rendered since this timer was
+      // armed (its cleanup deferred by time-slicing). If that landing's
+      // leading edge already re-anchored the clock, this stale timer owns
+      // nothing — no-op, same semantics as the F2 gate above.
+      if (lastAppliedAtRef.current !== armedAt) return
+      // Otherwise land the LATEST text via the prop mirror — never the
+      // arming-time closure value (that is what reverts new→old for one
+      // window when the stale timer survives into the next landing).
+      setDisplayedText((current) => {
+        // F2 gate, fire-time form: skip when the latest text is on screen.
+        if (current === latestTextRef.current) return current
+        return latestTextRef.current
+      })
       setLastAppliedAt(performance.now())
-    }, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed)
+    }, Math.max(0, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed))
     return () => clearTimeout(timeout)
   }, [text, isStreaming, displayedText, lastAppliedAt])
 
