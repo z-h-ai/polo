@@ -586,6 +586,45 @@ function isResponseBuffering(response: ResponseContent | undefined): boolean {
   return !decision.shouldShow
 }
 
+/** POO-423 review r1: shallow structural equality for the annotation overlay
+ * geometry. Rects and chips are flat primitive records (annotation-core.ts /
+ * annotation-overlay-geometry.ts) with stable order, so per-field comparison
+ * is exact; a NaN coordinate would compare unequal (→ the safe direction:
+ * re-apply, never wrongly skip). Used to skip an unchanged overlay setState. */
+function isSameAnnotationOverlayRect(a: AnnotationOverlayRect, b: AnnotationOverlayRect): boolean {
+  return a.id === b.id
+    && a.left === b.left
+    && a.top === b.top
+    && a.width === b.width
+    && a.height === b.height
+    && a.color === b.color
+    && a.pendingFollowUp === b.pendingFollowUp
+    && a.sentFollowUp === b.sentFollowUp
+}
+
+function isSameAnnotationOverlayChip(a: AnnotationOverlayChip, b: AnnotationOverlayChip): boolean {
+  return a.id === b.id
+    && a.index === b.index
+    && a.left === b.left
+    && a.top === b.top
+    && a.pendingFollowUp === b.pendingFollowUp
+    && a.sentFollowUp === b.sentFollowUp
+}
+
+function isSameAnnotationOverlay(
+  a: { rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] },
+  b: { rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] },
+): boolean {
+  if (a.rects.length !== b.rects.length || a.chips.length !== b.chips.length) return false
+  return a.rects.every((rect, index) => {
+    const other = b.rects[index]
+    return other !== undefined && isSameAnnotationOverlayRect(rect, other)
+  }) && a.chips.every((chip, index) => {
+    const other = b.chips[index]
+    return other !== undefined && isSameAnnotationOverlayChip(chip, other)
+  })
+}
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -1778,8 +1817,13 @@ export function ResponseCard({
   const [displayedText, setDisplayedText] = useState(text)
   // performance.now (review L4, same as useThrottledValue): a monotonic clock
   // — Date.now() jumping backward/forward would stretch/shorten the throttle
-  // window. The ref and every read below MUST stay on the same clock.
-  const lastUpdateRef = useRef(performance.now())
+  // window. Every read below MUST stay on the same clock. The anchor is STATE,
+  // not a ref (POO-423 review r1, same fix as useThrottledValue): the
+  // render-phase derivation is compared against committed state, and
+  // StrictMode's second render pass re-clones state but keeps a ref mutated
+  // by the first pass — with a ref anchor the second pass skipped the
+  // setState and the leading edge was lost.
+  const [lastAppliedAt, setLastAppliedAt] = useState(() => performance.now())
   // Copy to clipboard state
   const [copied, setCopied] = useState(false)
   // Fullscreen state
@@ -1898,10 +1942,25 @@ export function ResponseCard({
     }
   }, [activeAnnotationDetail, activeAnnotation, closeSelectionMenu])
 
+  // POO-423 review r1: skip the setState when the recomputed geometry is
+  // structurally unchanged. The effect's deps include text/displayedText, so
+  // it recomputes on EVERY text landing; an unconditional setState of a fresh
+  // object forced one extra root commit per landing (measured in the POO-423
+  // isolated harness: with the value-compare the landing window holds 1 root
+  // commit instead of 2). This removes ONE extra per-landing commit; the
+  // real-machine per-landing commit PAIR has its source at the ChatPage layer
+  // and is still being hunted separately — this does not fix that pair.
+  const lastOverlayRef = useRef<{ rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] }>({ rects: [], chips: [] })
+  const applyAnnotationOverlay = (next: { rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] }) => {
+    if (isSameAnnotationOverlay(lastOverlayRef.current, next)) return
+    lastOverlayRef.current = next
+    setAnnotationOverlay(next)
+  }
+
   useEffect(() => {
     const root = contentLayerRef.current
     if (!root) {
-      setAnnotationOverlay({ rects: [], chips: [] })
+      applyAnnotationOverlay({ rects: [], chips: [] })
       return
     }
 
@@ -1910,7 +1969,7 @@ export function ResponseCard({
       clearBlockAnnotationMarkers(root)
 
       if (!renderedAnnotations.length) {
-        setAnnotationOverlay({ rects: [], chips: [] })
+        applyAnnotationOverlay({ rects: [], chips: [] })
         return
       }
 
@@ -1924,7 +1983,7 @@ export function ResponseCard({
         applyBlockAnnotationMarker(root, annotation)
       }
 
-      setAnnotationOverlay({ rects: geometry.rects, chips: geometry.chips })
+      applyAnnotationOverlay({ rects: geometry.rects, chips: geometry.chips })
 
       if (process.env.NODE_ENV !== 'production' && geometry.unresolved.length > 0) {
         console.debug('[annotations] unresolved annotations', {
@@ -2467,40 +2526,48 @@ export function ResponseCard({
   )
 
   // Throttle content updates during streaming for performance.
-  // POO-423: the landing no longer applies state from inside an effect. A
-  // setState scheduled while React is committing a landing's tree adds a
-  // second root commit right after the landing's own (the stream-end final
-  // flush did it every landing; the leading edge every ≥300 ms). Both the
-  // stream-end final content and the leading edge now derive DURING RENDER
-  // (the React-sanctioned state-adjustment pattern): the text lands in the
-  // same commit as the landing that carried it, and only the ≤300 ms trailing
-  // timer below still updates on its own cadence.
+  // POO-423: the landing applies its text in the render derivation (the
+  // React-sanctioned state-adjustment pattern), not from an effect. Objective
+  // facts, measured in the POO-423 isolated harness (happy-dom, react-dom dev
+  // build, DevTools-hook commit counter): an effect-applied landing produced
+  // a follow-up root commit right after the landing's own, and the
+  // layout-effect path produced the nested `priority=1 via flushSyncCallbacks`
+  // signature. The stream-end final content and every landing at least
+  // CONTENT_THROTTLE_MS apart therefore land in the SAME commit that carried
+  // them. (The real-client per-landing commit pair has its source at the
+  // ChatPage layer and is tracked separately.)
   if (!isStreaming) {
     // Streaming ended - show final content immediately
     if (displayedText !== text) setDisplayedText(text)
   } else if (displayedText !== text) {
     const now = performance.now()
-    const elapsed = now - lastUpdateRef.current
+    const elapsed = now - lastAppliedAt
     if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) {
-      // Enough time passed - update immediately
-      lastUpdateRef.current = now
+      // Enough time passed - update immediately (leading edge, same commit)
       setDisplayedText(text)
+      setLastAppliedAt(now)
     }
   }
-  // Schedule the ≤300 ms trailing update for the remaining time. The effect
-  // re-runs per landing ([text, isStreaming]) and re-schedules — the previous
-  // cleanup + reschedule semantics are unchanged — but it only ever arms the
-  // timer; it never applies state directly.
+  // The ≤300 ms trailing update is the only self-paced update and is arranged
+  // ONLY here, in an effect (a discarded render must not schedule timers).
+  // The effect re-runs per landing and re-schedules — the cleanup + reschedule
+  // semantics are unchanged. POO-423 review r1: when the derivation above
+  // already displayed the incoming landing (`displayedText === text`) there
+  // is nothing pending — do NOT arm a timer. A phantom timer no-ops on
+  // setDisplayedText but still re-anchors the clock, delaying the next
+  // landing by up to CONTENT_THROTTLE_MS (probe: a landing 300–600 ms after a
+  // leading edge showed up to 300 ms late).
   useEffect(() => {
     if (!isStreaming) return
-    const elapsed = performance.now() - lastUpdateRef.current
+    if (displayedText === text) return
+    const elapsed = performance.now() - lastAppliedAt
     if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) return
     const timeout = setTimeout(() => {
       setDisplayedText(text)
-      lastUpdateRef.current = performance.now()
+      setLastAppliedAt(performance.now())
     }, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed)
     return () => clearTimeout(timeout)
-  }, [text, isStreaming])
+  }, [text, isStreaming, displayedText, lastAppliedAt])
 
   // Calculate buffering decision based on current text (not displayed text)
   const bufferDecision = useMemo(() => {
