@@ -25,6 +25,7 @@ import {
   classifyLocalToolCall,
   classifySinglePath,
   classifyScriptText,
+  commandLeavesForLocationMemory,
   normalizeAccessPath,
   deriveLastCdTarget,
   collectToolPathValues,
@@ -1407,5 +1408,186 @@ describe('POO-375: own-territory precedence', () => {
 describe('LOCAL_PROJECT_FILES_ROOT export stays stable', () => {
   it('keeps the canonical root', () => {
     expect(LOCAL_PROJECT_FILES_ROOT).toBe('~/Polo/项目文件');
+  });
+});
+
+// ============================================================
+// POO-425 review r3 高: locationTargets — EVERY restricted
+// app_folder / other_project target of the call, not only the
+// strictest kind's group (the mixed-kind command leak).
+// ============================================================
+
+describe('locationTargets: all restricted locations of one call (review r3 高)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const MESSAGES_ROOT = normalizeAccessPath('~/Library/Messages');
+  const OTHER_A = `${HOME}/Polo/项目文件/空间甲/预算项目`;
+  const OTHER_B = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it('app-folder-only input lists every app, deduped by folded root, primary kind first', () => {
+    const result = classifyBashCommand(`ls "${MAIL_ROOT}/V9" "${MAIL_ROOT}" "${MESSAGES_ROOT}"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    // `~/Library/Mail/V9` and `~/Library/Mail` fold onto ONE grant root.
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, MESSAGES_ROOT]);
+    // The same-kind group keeps its EXISTING semantics — the raw per-operand
+    // list, NOT deduped (its consumers rely on that shape).
+    expect(result.sameKindTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, MAIL_ROOT, MESSAGES_ROOT]);
+  });
+
+  it('other-project-only input lists every project', () => {
+    const result = classifyBashCommand(`cat "${OTHER_A}/notes.md" "${OTHER_B}/readme.md"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('other_project');
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([OTHER_A, OTHER_B]);
+    expect(result.sameKindTargets?.map((t) => t.root)).toEqual([OTHER_A, OTHER_B]);
+  });
+
+  it('mixed kinds: sameKindTargets keeps ONLY the strictest kind, locationTargets carries both — primary first', () => {
+    const result = classifyBashCommand(`diff -rq "${MAIL_ROOT}" "${OTHER_B}"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    // 现有语义不变：同组只剩最严一类（app_folder），other_project 被丢弃。
+    expect(result.sameKindTargets?.map((t) => t.kind)).toEqual(['app_folder']);
+    // 新字段：主类别在前、另一类在后 — the pipeline decides memory per root.
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, OTHER_B]);
+  });
+
+  it('mixed kinds with the other project written first keep primary-kind-first order', () => {
+    const result = classifyBashCommand(`diff -rq "${OTHER_B}" "${MAIL_ROOT}"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+  });
+
+  it('computer_search results carry no locationTargets (搜盘卡优先、不吃任何记忆)', () => {
+    const result = classifyBashCommand('mdfind -name report.pdf', baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('computer_search');
+    expect(result.locationTargets).toBeUndefined();
+  });
+
+  it('allow results carry no locationTargets', () => {
+    const result = classifyBashCommand(`cat ${SESSION_DIR}/x.txt`, baseContext());
+    expect(result.action).toBe('allow');
+    expect(result.locationTargets).toBeUndefined();
+  });
+});
+
+// ============================================================
+// POO-425 review r3 中: commandLeavesForLocationMemory — the deep
+// parse behind the delete/move-class decision (bash -c strings,
+// heredoc bodies, $(…)/backticks, xargs payloads, find -exec/-delete).
+// ============================================================
+
+describe('commandLeavesForLocationMemory: deep parse surfaces hidden delete heads (review r3 中)', () => {
+  const leafHeads = (command: string): string[] =>
+    commandLeavesForLocationMemory(command).leaves.map((leaf) => {
+      const segs = leaf.name.replace(/\\/g, '/').split('/');
+      return (segs[segs.length - 1] ?? leaf.name).toLowerCase();
+    });
+
+  it('bash -c "rm -rf …" surfaces the inner rm leaf', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory('bash -c "rm -rf ~/Library/Mail/x"');
+    expect(unparseable).toBe(false);
+    expect(leafHeads('bash -c "rm -rf ~/Library/Mail/x"')).toContain('rm');
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it("sh -c 'rm -rf …' surfaces the inner rm leaf", () => {
+    expect(leafHeads("sh -c 'rm -rf ~/Library/Mail/x'")).toContain('rm');
+  });
+
+  it('heredoc-fed shell bodies are parsed: bash <<EOF with rm surfaces rm', () => {
+    const command = "bash <<'EOF'\nrm -rf ~/Library/Mail/x\nEOF";
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leafHeads(command)).toContain('rm');
+    expect(leaves.length).toBeGreaterThan(0);
+  });
+
+  it('command substitution: echo $(rm -rf …) surfaces the inner rm leaf', () => {
+    expect(leafHeads('echo $(rm -rf ~/Library/Mail/x)')).toContain('rm');
+  });
+
+  it('backtick substitution surfaces the inner rm leaf', () => {
+    expect(leafHeads('echo `rm -rf ~/Library/Mail/x`')).toContain('rm');
+  });
+
+  it('xargs payload surfaces the rm leaf', () => {
+    expect(leafHeads('find ~/Library/Mail -name "*.log" | xargs rm -rf')).toContain('rm');
+  });
+
+  it('find -delete keeps the find leaf (the delete predicate rides its args)', () => {
+    const command = "find ~/Library/Mail -name '*.eml' -delete";
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leafHeads(command)).toContain('find');
+    const findLeaf = leaves.find((l) => l.name.toLowerCase() === 'find');
+    expect(findLeaf?.args).toContain('-delete');
+  });
+
+  it('find -exec rm surfaces both the find leaf and the rm payload in its args', () => {
+    const { leaves } = commandLeavesForLocationMemory('find ~/Library/Mail -name "*.tmp" -exec rm {} \\;');
+    const findLeaf = leaves.find((l) => l.name.toLowerCase() === 'find');
+    expect(findLeaf).toBeDefined();
+    const execIdx = findLeaf?.args.indexOf('-exec') ?? -1;
+    expect(execIdx).toBeGreaterThanOrEqual(0);
+    expect((findLeaf?.args[execIdx + 1] ?? '').toLowerCase()).toBe('rm');
+  });
+
+  it('busybox rm stays a busybox leaf (head-level decision upstream)', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory('busybox rm -rf ~/Library/Mail/x');
+    expect(unparseable).toBe(false);
+    expect(leafHeads('busybox rm -rf ~/Library/Mail/x')).toContain('busybox');
+    expect(leaves.some((l) => l.name.toLowerCase() === 'busybox')).toBe(true);
+  });
+
+  it('write redirects ride the leaf: cat /dev/null > x carries the > redirect', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory('cat /dev/null > ~/Library/Mail/x.txt');
+    expect(unparseable).toBe(false);
+    const catLeaf = leaves.find((l) => l.name.toLowerCase() === 'cat');
+    expect(catLeaf?.redirects).toEqual([{ op: '>', file: '~/Library/Mail/x.txt' }]);
+  });
+
+  it('tee / sed -i stay their own leaves', () => {
+    expect(leafHeads('tee ~/Library/Mail/x.txt')).toContain('tee');
+    expect(leafHeads("sed -i '' -e 's/a/b/' ~/Library/Mail/x.txt")).toContain('sed');
+  });
+
+  it('keyword segments (if/for/while) report unparseable — 多问方向', () => {
+    const { unparseable } = commandLeavesForLocationMemory('if [ -f ~/x ]; then rm -rf ~/x; fi');
+    expect(unparseable).toBe(true);
+  });
+
+  it('plain reads parse cleanly with no unparseable flag', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(`diff -rq ~/Library/Mail ~/Polo/项目文件/空间乙/别的项目`);
+    expect(unparseable).toBe(false);
+    expect(leafHeads('diff -rq ~/Library/Mail ~/Polo/项目文件/空间乙/别的项目')).toContain('diff');
+    expect(leaves.length).toBe(1);
+  });
+});
+
+// ============================================================
+// POO-425 review r3 中: find with MULTIPLE starting points scans
+// every root (`find A B -name y` used to see only A).
+// ============================================================
+
+describe('find multi-root traversal (review r3 高 复现面)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const OTHER_B = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it('find A B -name y classifies BOTH roots', () => {
+    const result = classifyBashCommand(`find "${MAIL_ROOT}" "${OTHER_B}" -name y`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+  });
+
+  it('single-root find keeps its shape', () => {
+    const result = classifyBashCommand(`find "${MAIL_ROOT}" -name y`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT]);
   });
 });

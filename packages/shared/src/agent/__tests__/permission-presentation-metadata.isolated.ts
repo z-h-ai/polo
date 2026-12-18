@@ -1307,6 +1307,11 @@ describe('POO-425 real-client follow-up: 「允许一次」 covers the rest of t
     });
     try {
       (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+      // POO-425 (review r3 裁决): the harness simulates a HUMAN desktop turn —
+      // SessionManager always binds the invocation source before a turn, and
+      // 「允许一次」 turn memory is human-turn-scoped now. Without the binding
+      // this bare construction is an internal turn and would re-ask.
+      agent.setCurrentTurnInvocationSource('desktop');
       const requests: PermissionRequestPayload[] = [];
       agent.onPermissionRequest = (request: PermissionRequestPayload) => {
         requests.push(request);
@@ -1362,6 +1367,11 @@ describe('POO-425 real-client follow-up: 「允许一次」 covers the rest of t
     try {
       initializeModeState(`${TEST_SESSION_ID}-pi-once`, 'ask');
       (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+      // POO-425 (review r3 裁决): the harness simulates a HUMAN desktop turn —
+      // SessionManager always binds the invocation source before a turn, and
+      // 「允许一次」 turn memory is human-turn-scoped now. Without the binding
+      // this bare construction is an internal turn and would re-ask.
+      agent.setCurrentTurnInvocationSource('desktop');
       const requests: PermissionRequestPayload[] = [];
       agent.onPermissionRequest = (request: PermissionRequestPayload) => {
         requests.push(request);
