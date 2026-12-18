@@ -609,13 +609,31 @@ export class AssistantBillingCoordinator {
               // admission and a lost finish response. A 404 from the finish
               // itself proves the run never existed (immediate quarantine);
               // anything else counts one persisted attempt towards the
-              // bounded quarantine. This probe NEVER records self-finalization
-              // (round-2 review M3): a run_finalized 409 here is another
+              // bounded quarantine. This probe never RECORDS self-finalization
+              // (round-2 review M3): absent this process's own recorded
+              // terminal finish, a run_finalized 409 here is another
               // finalizer's — the run was merely probed, not finished by this
               // process — so the entry keeps the quarantine semantics.
               const attempted = await this.transport()!.finish(entry.scope, entry.runId, { status: 'failed' })
                 .then((value): { kind: 'parsed'; result: ReturnType<typeof assistantFinishResponseSchema.safeParse> } => ({ kind: 'parsed', result: assistantFinishResponseSchema.safeParse(value) }))
                 .catch((finishError: unknown): { kind: 'error'; error: unknown } => ({ kind: 'error', error: finishError }))
+              // Round-3 review (response-reordering residue of M1): the admit
+              // catch's discard check is a point-in-time test — the window
+              // stop and the compensation finish are two concurrent in-flight
+              // PATCHes that can take different connections, and if the
+              // compensation 409 was processed before the stop's own response,
+              // hasSelfFinalized found no marker yet and the entry survived
+              // into recovery. A 409 HERE while the marker IS queryable is
+              // that recorded stop finish closing the run — the same QUERY of
+              // the marker as in the recover catch above (never recording, so
+              // round-2 M3 and the sweep's non-recording 409 branch stay
+              // intact): treat it as terminal and release the dead entry.
+              if (attempted.kind === 'error' && isTerminalFinishOutcome(attempted.error) && this.hasSelfFinalized(entry.scope, entry.runId)) {
+                this.outbox.discardRejectedAdmission(entry.key)
+                this.entryBackoff.clear(entry.key)
+                this.forgetFinishedRun(entry.scope, entry.runId, entry.key)
+                break
+              }
               let verdict: BillingNotFoundProbeVerdict
               if (attempted.kind === 'parsed' && attempted.result.success
                 && attempted.result.data.runId === entry.runId && attempted.result.data.settlement === 'no_charge') verdict = 'discarded_no_charge'

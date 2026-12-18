@@ -592,6 +592,65 @@ test('round-2 M1: the same window WITHOUT self-finalization (another instance fi
   } finally { disableDiagLog() }
 })
 
+test('round-3 M1 residue: a stop response processed AFTER the compensation 409 is closed by the not-found probe (no rejected, no quarantine event)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m1-reorder-')); dirs.push(dir)
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m1-reorder-diag-')); dirs.push(diagDir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const finishes: FinishEvent[] = []
+  // The same start→admit window as the M1 test above, but the stop's
+  // 'cancelled' PATCH response is parked on a gate: it is processed only
+  // AFTER the compensation finish has already been answered run_finalized
+  // 409 — two concurrent in-flight PATCHes can take different connections
+  // and their responses can arrive reordered.
+  let startedRunId = ''
+  let releaseAdmit: () => void = () => {}
+  const admitGate = new Promise<void>(resolve => { releaseAdmit = resolve })
+  let releaseStop: () => void = () => {}
+  const stopResponse = new Promise<void>(resolve => { releaseStop = resolve })
+  const transport: AssistantBillingTransport = {
+    start: async (_s, input) => { startedRunId = input.runId },
+    admit: async () => { await admitGate; throw new Error('admit interrupted inside the start→admit window') },
+    report: async () => { throw new Error('never') },
+    inspect: async () => { throw new AdminError('no such admission', 'NOT_FOUND', { status: 404 }) },
+    finish: async (s, runId, input) => {
+      finishes.push([s, runId, input])
+      if (input.status === 'cancelled') await stopResponse // deliberately deferred response
+      else throw finalized409() // the run is already terminal server-side
+    },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
+  const runs = new AssistantBillingSessionRunRegistry()
+  const sending = coordinator.hooks(scope, () => true, runs).beforeSend(facts)
+  while (runs.activeRunIds().length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+  const runId = startedRunId
+  // The stop PATCH goes on the wire, but while its response is still in
+  // flight the admit fails and the compensation 'failed' finish is answered
+  // 409 FIRST: the admit catch's hasSelfFinalized test is point-in-time,
+  // finds no marker yet, and the entry survives — the reviewer's residue.
+  const stop = runs.finishRun(runId, 'cancelled')
+  releaseAdmit()
+  await expect(sending).rejects.toThrow('admit interrupted')
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  // Only now is the stop response processed and the marker recorded — after
+  // the compensation check already ran.
+  releaseStop()
+  expect(await stop).toBe(true)
+  // Recovery's not-found probe (inspect 404 → probe finish 409) now sees this
+  // process's own recorded stop finish: the entry is released terminal on the
+  // FIRST probe round instead of counting to not_found_exhausted.
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(readdirSync(dir)).toHaveLength(0)
+    expect(readQuarantineEvents()).toHaveLength(0)
+    // Wire sequence: the stop, the compensation 409, ONE probe 409 — no
+    // probe-retry loop, no false rejected quarantine.
+    expect(finishes.map(([, , input]) => input.status)).toEqual(['cancelled', 'failed', 'failed'])
+  } finally { disableDiagLog() }
+})
+
 test('round-2 M3: a sweep whose finish attempt is answered 409 (another instance finalized) does not claim self-finalization — the entry still quarantines', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m3-sweep409-')); dirs.push(dir)
   const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m3-sweep409-diag-')); dirs.push(diagDir)
@@ -671,5 +730,54 @@ test('round-2 M5: consecutive failed finish attempts are capped at 10 — the re
     expect(attempts).toBe(10)
     const events = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>).filter(record => record.event === 'billing_finish_retry_capped')
     expect(events).toEqual([expect.objectContaining({ attempts: 10 })])
+  } finally { disableDiagLog() }
+})
+
+test('round-2 M5 dual-run independence: run A exhausts the cap (one diag event) while run B closes on its own attempt count', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m5-cap-pair-')); dirs.push(dir)
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m5-cap-pair-diag-')); dirs.push(diagDir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const finishes: Array<[runId: string, status: AssistantBillingFinishStatus]> = []
+  const capRuns = new Set<string>()
+  let bFailuresLeft = 2
+  const transport: AssistantBillingTransport = {
+    start: async () => {},
+    admit: async (_s, _runId, input) => ({ request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false }),
+    report: async () => ({ settlement: 'pending' }), inspect: async () => ({ settlement: 'pending' }),
+    finish: async (_s, runId, input) => {
+      finishes.push([runId, input.status])
+      // Run A (capped below) fails every attempt; run B fails twice, then its
+      // third attempt is acknowledged.
+      if (capRuns.has(runId)) throw new AdminError('channel offline', 'NETWORK_ERROR')
+      if (bFailuresLeft-- > 0) throw new AdminError('channel offline', 'NETWORK_ERROR')
+    },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
+  const runs = new AssistantBillingSessionRunRegistry()
+  const leaseA = await coordinator.hooks(scope, () => true, runs).beforeSend(facts)
+  const leaseB = await coordinator.hooks(scope, () => true, runs).beforeSend(facts)
+  await leaseA.complete(interruptedResult)
+  await leaseB.complete(interruptedResult)
+  capRuns.add(leaseA.runId)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    const cappedEvents = () => readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>).filter(record => record.event === 'billing_finish_retry_capped')
+    // Run A exhausts its cap (ASSISTANT_BILLING_FINISH_RETRY_CAP = 10)…
+    for (let i = 0; i < 10; i++) expect(await runs.finishRun(leaseA.runId, 'cancelled')).toBe(false)
+    expect(runs.activeRunIds()).toEqual([leaseB.runId]) // A dropped, B untouched
+    // …with exactly one counts-only diag event (B has not attempted yet).
+    expect(cappedEvents()).toEqual([expect.objectContaining({ attempts: 10 })])
+    // Run B's wire calls are independent of A's cap: it fails twice, then the
+    // third attempt closes it — not A's 10 attempts, not A's cap shape.
+    expect(await runs.finishRun(leaseB.runId, 'cancelled')).toBe(false)
+    expect(await runs.finishRun(leaseB.runId, 'cancelled')).toBe(false)
+    expect(await runs.finishRun(leaseB.runId, 'cancelled')).toBe(true)
+    expect(runs.activeRunIds()).toHaveLength(0)
+    expect(finishes.filter(([runId]) => runId === leaseA.runId)).toHaveLength(10) // A: exactly its cap, never retried past it
+    expect(finishes.filter(([runId]) => runId === leaseB.runId))
+      .toEqual(Array.from({ length: 3 }, () => [leaseB.runId, 'cancelled'])) // B: its OWN attempt count, all cancelled
+    expect(finishes).toHaveLength(13)
+    // B's success added no second capped event — the diag line stays A's.
+    expect(cappedEvents()).toEqual([expect.objectContaining({ attempts: 10 })])
   } finally { disableDiagLog() }
 })
