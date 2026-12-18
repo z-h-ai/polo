@@ -8,6 +8,7 @@ import { describe, it, expect } from 'bun:test';
 import {
   buildSystemPermissionHookOutput,
   buildSystemPermissionHint,
+  defaultSystemPermissionHintContext,
   type SystemPermissionHintContext,
 } from '../system-permission-hint.ts';
 
@@ -176,12 +177,14 @@ describe('buildSystemPermissionHint — normalization details', () => {
     expect(hint).toContain(`"${HOME}/Desktop/a.png"`);
   });
 
-  it('expands $HOME and ${HOME} spellings', () => {
+  it('expands $HOME and ${HOME} spellings from the command-line fallback', () => {
+    // Review r2 中-2: the error (`ls: .: …`) names no usable path literal, so
+    // the command line decides — and its $HOME spellings must expand.
     expect(
-      buildSystemPermissionHint('Bash', { command: 'cat $HOME/Downloads/a.txt' }, 'Permission denied', DARWIN),
+      buildSystemPermissionHint('Bash', { command: 'cat $HOME/Downloads/a.txt' }, 'ls: .: Permission denied', DARWIN),
     ).toContain(`"${HOME}/Downloads/a.txt"`);
     expect(
-      buildSystemPermissionHint('Bash', { command: 'cat "${HOME}/Downloads/a.txt"' }, 'Permission denied', DARWIN),
+      buildSystemPermissionHint('Bash', { command: 'cat "${HOME}/Downloads/a.txt"' }, 'ls: .: Permission denied', DARWIN),
     ).toContain(`"${HOME}/Downloads/a.txt"`);
   });
 
@@ -202,16 +205,31 @@ describe('buildSystemPermissionHint — normalization details', () => {
       buildSystemPermissionHint('Read', { file_path: `${HOME}/Downloads/x.txt` }, 'EACCES: PERMISSION DENIED', DARWIN),
     ).not.toBeNull();
     expect(
-      buildSystemPermissionHint('Read', { file_path: `${HOME}/Downloads/x.txt` }, 'Operation Not Permitted', DARWIN),
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'ls ~/Downloads' },
+        'ls: /Users/alice/Downloads: Operation Not Permitted',
+        DARWIN,
+      ),
     ).not.toBeNull();
   });
 
   it('excludes the startup volume but hits other /Volumes mounts', () => {
     expect(
-      buildSystemPermissionHint('Bash', { command: 'ls "/Volumes/Macintosh HD/tmp"' }, 'Permission denied', DARWIN),
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'ls "/Volumes/Macintosh HD/tmp"' },
+        'ls: "/Volumes/Macintosh HD/tmp": Permission denied',
+        DARWIN,
+      ),
     ).toBeNull();
     expect(
-      buildSystemPermissionHint('Bash', { command: 'ls /Volumes/backup/photos' }, 'Permission denied', DARWIN),
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'ls /Volumes/backup/photos' },
+        'ls: /Volumes/backup/photos: Permission denied',
+        DARWIN,
+      ),
     ).not.toBeNull();
   });
 
@@ -254,15 +272,60 @@ describe('buildSystemPermissionHookOutput — Claude hook shape', () => {
     expect(out?.hookSpecificOutput.additionalContext).toContain('"/Volumes/USB"');
   });
 
-  it('object tool responses are stringified before the error scan', () => {
+  it('Bash-shaped tool responses are judged on their STDERR half only', () => {
+    // Review r2 中-2: stdout (even quoting permission errors verbatim) is
+    // never scanned; a non-empty stderr is the failure signal that is judged.
     const out = buildSystemPermissionHookOutput(
-      'Read',
-      { file_path: `${HOME}/Documents/x.txt` },
-      { isError: true, message: 'EACCES: permission denied' },
+      'Bash',
+      { command: 'ls ~/Downloads' },
+      { stdout: 'ok', stderr: `ls: ${HOME}/Downloads: Operation not permitted`, interrupted: false, isImage: false },
       'PostToolUse',
       DARWIN,
     );
-    expect(out?.hookSpecificOutput.additionalContext).toContain(`${HOME}/Documents/x.txt`);
+    expect(out?.hookSpecificOutput.additionalContext).toContain(`${HOME}/Downloads`);
+  });
+
+  it('stdout-only permission text in a Bash-shaped response never hints', () => {
+    expect(
+      buildSystemPermissionHookOutput(
+        'Bash',
+        { command: 'cat ~/Desktop/notes.md' },
+        {
+          stdout: `EACCES: permission denied, open '${HOME}/Desktop/x'`,
+          stderr: '',
+          interrupted: false,
+          isImage: false,
+        },
+        'PostToolUse',
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+
+  it('object responses without a stderr field carry no failure signal and never hint', () => {
+    expect(
+      buildSystemPermissionHookOutput(
+        'Read',
+        { file_path: `${HOME}/Documents/x.txt` },
+        { isError: true, message: `EACCES: permission denied, open '${HOME}/Documents/x.txt'` },
+        'PostToolUse',
+        DARWIN,
+      ),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHookOutput(
+        'Grep',
+        { pattern: 'EACCES', path: `${HOME}/Documents/proj/test` },
+        {
+          mode: 'content',
+          filenames: [`${HOME}/Documents/proj/test/errors.test.ts`],
+          numFiles: 1,
+          output: `${HOME}/Documents/proj/test/fixtures.log:3: Error: EACCES: permission denied`,
+        },
+        'PostToolUse',
+        DARWIN,
+      ),
+    ).toBeNull();
   });
 
   it('miss returns null so the hook stays hands-off', () => {
@@ -275,5 +338,240 @@ describe('buildSystemPermissionHookOutput — Claude hook shape', () => {
     expect(
       buildSystemPermissionHookOutput('mcp__x__y', { path: `${HOME}/Downloads/x.txt` }, 'EACCES: permission denied', 'PostToolUse', DARWIN),
     ).toBeNull();
+  });
+
+  it('a string response is judged only when it OPENS with an error marker', () => {
+    // Review r2 中-2: a bare-string tool_response is the whole output — no
+    // stdout/stderr split — so it is judged only when it opens like a
+    // failure (宁可漏触发).
+    expect(
+      buildSystemPermissionHookOutput(
+        'Read',
+        { file_path: `${HOME}/Documents/x.txt` },
+        `EACCES: permission denied, open '${HOME}/Documents/x.txt'`,
+        'PostToolUse',
+        DARWIN,
+      ),
+    ).not.toBeNull();
+    expect(
+      buildSystemPermissionHookOutput(
+        'Bash',
+        { command: 'cat ~/Desktop/notes.md' },
+        `# Common Node errors\nEACCES: permission denied, open '${HOME}/Desktop/x'`,
+        'PostToolUse',
+        DARWIN,
+      ),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHookOutput(
+        'Bash',
+        { command: 'ssh host' },
+        'Permission denied (publickey)',
+        'PostToolUse',
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('review r2 中-2 — structured error matching, no substring hits', () => {
+  // Probe fixtures from the r2 review (probe-hint.ts), as pure-function cases.
+
+  it('bash output that merely MENTIONS EACCES (cat of a Desktop note) never hints', () => {
+    expect(
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'cat ~/Desktop/notes.md' },
+        "# Common Node errors\nEACCES: permission denied, open '/usr/local/lib/node_modules'\nfix: use a prefix",
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+
+  it('grep result lines quoting permission errors never hint', () => {
+    expect(
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'grep -rn "permission denied" ~/Documents/logs' },
+        '~/Documents/logs/app-01.log:12: ssh: Permission denied (publickey)\n~/Documents/logs/app-02.log:40: open failed: Permission denied',
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+
+  it('git SSH auth failure inside a Documents project never hints (no misattribution)', () => {
+    expect(
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'cd ~/Documents/proj && git pull' },
+        'git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.',
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+
+  it('npm -g EACCES on /usr/local never blames the Documents cwd', () => {
+    expect(
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'cd ~/Documents/proj && npm install -g foo' },
+        "npm ERR! Error: EACCES: permission denied, mkdir '/usr/local/lib/node_modules/foo'",
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+
+  it('cp whose DESTINATION is denied never blames the Desktop source', () => {
+    expect(
+      buildSystemPermissionHint(
+        'Bash',
+        { command: 'cp ~/Desktop/a.txt /usr/local/bin/a' },
+        'cp: /usr/local/bin/a: Permission denied',
+        DARWIN,
+      ),
+    ).toBeNull();
+  });
+
+  it('echo printing a permission-token line never hints', () => {
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'echo "Error: EACCES ~/Desktop/x"' }, 'Error: EACCES ~/Desktop/x\n', DARWIN),
+    ).toBeNull();
+  });
+
+  it('a bare errno fragment inside a word (steperm) never hints', () => {
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'cat ~/Desktop/dict.txt' }, 'steperm\nneperm\n', DARWIN),
+    ).toBeNull();
+  });
+
+  it('curl 403 / Forbidden and S3-style Access Denied never hint', () => {
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'curl -fsSL https://x' }, 'HTTP 403 Forbidden', DARWIN),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'curl -s https://x.com > ~/Downloads/page.html' }, '    <p>Permission denied</p>', DARWIN),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'aws s3 cp s3://bucket/x ~/Downloads/x' }, 'Access Denied', DARWIN),
+    ).toBeNull();
+  });
+
+  it('ssh password / sudo prompts never hint', () => {
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'ssh host' }, 'host: Permission denied (password)', DARWIN),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'sudo rm ~/Desktop/x' }, 'sudo: a password is required', DARWIN),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'sudo rm ~/Desktop/x' }, 'user is not in the sudoers file', DARWIN),
+    ).toBeNull();
+  });
+
+  // The r2 probe fixtures spell the user `/Users/me`; a dedicated context
+  // keeps those literals consistent (error paths must live under `home`).
+  const ME: SystemPermissionHintContext = { ...DARWIN, home: '/Users/me' };
+  const M = '/Users/me';
+
+  it('trigger: shell-style cat on a Desktop file', () => {
+    const hint = buildSystemPermissionHint(
+      'Bash',
+      { command: 'cat ~/Desktop/AUF.md' },
+      `cat: ${M}/Desktop/AUF.md: Operation not permitted`,
+      ME,
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain(`"${M}/Desktop/AUF.md"`);
+  });
+
+  it('trigger: shell-style ls on Downloads', () => {
+    const hint = buildSystemPermissionHint(
+      'Bash',
+      { command: 'ls ~/Downloads' },
+      `ls: ${M}/Downloads: Operation not permitted`,
+      ME,
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain(`"${M}/Downloads"`);
+  });
+
+  it('trigger: Read tool with a Node errno and quoted path', () => {
+    const hint = buildSystemPermissionHint(
+      'Read',
+      { file_path: '~/Documents/x.txt' },
+      `EACCES: permission denied, open '${M}/Documents/x.txt'`,
+      ME,
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain(`"${M}/Documents/x.txt"`);
+  });
+
+  it('trigger: Python PermissionError errno names the Desktop path', () => {
+    const hint = buildSystemPermissionHint(
+      'Bash',
+      { command: 'python3 t.py' },
+      `PermissionError: [Errno 1] Operation not permitted: '${M}/Desktop/x'`,
+      ME,
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain(`"${M}/Desktop/x"`);
+  });
+
+  it('trigger: shell error with a non-path operand falls back to the command line', () => {
+    const hint = buildSystemPermissionHint(
+      'Bash',
+      { command: 'cd ~/Documents/proj && ls' },
+      'ls: .: Operation not permitted',
+      DARWIN,
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain(`"${HOME}/Documents/proj"`);
+  });
+
+  it('trigger: quoted shell operand with spaces (Claude Bash stderr spelling)', () => {
+    const hint = buildSystemPermissionHint(
+      'Bash',
+      { command: 'ls "/Users/u/Desktop/My Folder"' },
+      'ls: "/Users/u/Desktop/My Folder": Operation not permitted',
+      { ...DARWIN, home: '/Users/u' },
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain('"/Users/u/Desktop/My Folder"');
+  });
+
+  it('Pi find tool is a candidate file tool (review r2 低-10)', () => {
+    const hint = buildSystemPermissionHint(
+      'find',
+      { pattern: '*', path: `${HOME}/Library/Mail` },
+      `EACCES: permission denied, scandir '${HOME}/Library/Mail'`,
+      DARWIN,
+    );
+    expect(hint).not.toBeNull();
+    expect(hint).toContain(`${HOME}/Library/Mail`);
+  });
+});
+
+describe('defaultSystemPermissionHintContext — never throws (review r2 低-10)', () => {
+  it('returns null or a well-formed context and never throws', () => {
+    let ctx: SystemPermissionHintContext | null | undefined;
+    expect(() => {
+      ctx = defaultSystemPermissionHintContext();
+    }).not.toThrow();
+    if (ctx) {
+      expect(['darwin', 'win32', 'linux']).toContain(ctx.platform);
+      expect(ctx.home.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('a null context (homedir unavailable) never hints and never throws', () => {
+    expect(
+      buildSystemPermissionHint('Read', { file_path: `${HOME}/Downloads/x.txt` }, 'EACCES: permission denied', null),
+    ).toBeNull();
+    expect(
+      buildSystemPermissionHint('Bash', { command: 'ls ~/Downloads' }, 'ls: /Users/alice/Downloads: Operation not permitted', null),
+    ).toBeNull();
+    expect(() =>
+      buildSystemPermissionHookOutput('Read', { file_path: `${HOME}/Downloads/x.txt` }, 'EACCES: permission denied', 'PostToolUse'),
+    ).not.toThrow();
   });
 });
