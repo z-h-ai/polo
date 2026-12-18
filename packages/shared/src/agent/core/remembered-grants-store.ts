@@ -160,6 +160,28 @@ export interface RememberedGrantInput {
   match?: 'prefix' | 'exact';
 }
 
+/**
+ * POO-425 review L5: validate a grant BEFORE the write transaction. An
+ * entry that the reader would silently DROP (unknown kind, empty/oversized
+ * pattern, non-string label, unknown `match`) must never reach the file —
+ * the caller would show 「已记住」 while the grant never takes effect.
+ * Throws with the store's plain-Error style so the caller can fall back.
+ */
+function assertValidGrantInput(grant: RememberedGrantInput): void {
+  if (!(REMEMBERED_GRANT_KINDS as readonly string[]).includes(grant.kind)) {
+    throw new Error(`Invalid remembered grant kind: ${String(grant.kind)}`);
+  }
+  if (typeof grant.pattern !== 'string' || grant.pattern === '' || grant.pattern.length > PATTERN_MAX_LENGTH) {
+    throw new Error(`Invalid remembered grant pattern: empty or longer than ${PATTERN_MAX_LENGTH} characters`);
+  }
+  if (typeof grant.label !== 'string') {
+    throw new Error(`Invalid remembered grant label: expected a string, got ${typeof grant.label}`);
+  }
+  if (grant.match !== undefined && grant.match !== 'prefix' && grant.match !== 'exact') {
+    throw new Error(`Invalid remembered grant match: ${String(grant.match)}`);
+  }
+}
+
 export interface RemoveGrantKey {
   kind: RememberedGrantKind;
   pattern: string;
@@ -309,6 +331,7 @@ export function createRememberedGrantsStore(options: CreateRememberedGrantsStore
     },
 
     add(scope, grant) {
+      assertValidGrantInput(grant);
       const scopeKey = scopeKeyOf(scope);
       return transact(scopes => {
         let entry = scopes.get(scopeKey);
