@@ -362,7 +362,7 @@ describe('H1: parent-directory targets are marked and generically named', () => 
     const result = classifyBashCommand(`ls "${HOME}/Library/Containers"`, baseContext());
     expect(result.action).toBe('confirm');
     expect(result.target?.parentDir).toBe(true);
-    expect(result.target?.label).toBe('应用容器资料');
+    expect(result.target?.label).toBe('应用容器');
     expect(result.target?.appId).toBe('containers');
   });
 

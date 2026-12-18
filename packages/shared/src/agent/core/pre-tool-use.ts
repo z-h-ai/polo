@@ -1189,10 +1189,14 @@ function evaluateLocalAccessScope(
     // target in the group shares one — unknown containers carry none.
     const appIds = new Set(group.map((t) => t.appId).filter((id): id is string => Boolean(id)));
     const appId = group.every((t) => t.appId) && appIds.size === 1 ? [...appIds][0] : undefined;
+    // POO-425 (real-client copy pass): a card about a shared PARENT directory
+    // (catalog parent / project-files root / space directory) reads
+    // differently — it is not "another app" / "another project".
+    const parentDir = group.some((t) => t.parentDir === true);
     const subject: PermissionSubject =
       target.kind === 'app_folder'
-        ? { kind: 'app_folder', app: names.join('、'), ...(appId ? { appId } : {}) }
-        : { kind: 'other_project', project: names.join('、') };
+        ? { kind: 'app_folder', app: names.join('、'), ...(appId ? { appId } : {}), ...(parentDir ? { parentDir: true } : {}) }
+        : { kind: 'other_project', project: names.join('、'), ...(parentDir ? { parentDir: true } : {}) };
     // POO-425 (H1): a shared parent directory (catalog parent / project-files
     // root / space directory) never offers the persistent level — one click
     // would exempt every app or every project at once — and carries no

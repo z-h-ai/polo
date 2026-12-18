@@ -334,7 +334,7 @@ describe('app data and cloud containers confirm with an app_folder target', () =
       command: 'ls "~/Library/Group Containers"',
       expected: 'confirm',
       targetKind: 'app_folder',
-      label: '应用组容器资料',
+      label: '应用组容器',
     },
     { name: 'grep -r inside Mail asks for Mail', command: 'grep -r x ~/Library/Mail', expected: 'confirm', targetKind: 'app_folder', label: '邮件' },
     {

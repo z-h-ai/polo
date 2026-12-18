@@ -169,7 +169,7 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
       expect(result.promptType).toBe('local_folder_access');
-      expect(result.subject).toEqual({ kind: 'app_folder', app: '应用容器资料', appId: 'containers' });
+      expect(result.subject).toEqual({ kind: 'app_folder', app: '应用容器', appId: 'containers', parentDir: true });
       // Even with a bound scope: no persistent level for a shared parent.
       expect(result.grant).toEqual({ session: true, project: false });
       expect(result.rememberKey).toBeUndefined();
@@ -187,7 +187,7 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
 
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
-      expect(result.subject).toEqual({ kind: 'other_project', project: '项目文件' });
+      expect(result.subject).toEqual({ kind: 'other_project', project: '项目文件', parentDir: true });
       expect(result.grant).toEqual({ session: true, project: false });
       expect(result.rememberKey).toBeUndefined();
       expect(result.folderKeys).toEqual([FILES_ROOT]);
@@ -204,7 +204,7 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
 
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
-      expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件' });
+      expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件', parentDir: true });
       expect(result.grant).toEqual({ session: true, project: false });
       expect(result.rememberKey).toBeUndefined();
       expect(result.folderKeys).toEqual([SPACE_DIR]);
@@ -222,7 +222,7 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
       expect(result.promptType).toBe('local_folder_access');
-      expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件' });
+      expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件', parentDir: true });
       // Q-C 定案：删除/移动类的位置卡每次都问 — no session level, no project level.
       expect(result.grant).toEqual({ session: false, project: false });
       expect(result.rememberKey).toBeUndefined();
@@ -340,18 +340,29 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     }
   });
 
-  it('a multi-root card passes without a card once EVERY root is remembered for the session', () => {
-    const result = runPreToolUseChecks(createInput({
+  it('a multi-root READ passes without a card once EVERY root is remembered for the session; a copy still asks', () => {
+    const bothRemembered = scopeContext({
+      rememberedFolders: [normalizeAccessPath('~/Library/Mail'), normalizeAccessPath('~/Library/Messages')],
+    });
+    const read = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: `ls "${HOME}/Library/Mail" "${HOME}/Library/Messages"` },
+      permissionMode: 'allow-all',
+      localAccess: bothRemembered,
+    }));
+    // Bash carries no path expansion, so the no-card path is a plain allow.
+    expect(read.type).toBe('allow');
+
+    // Real-client follow-up (review r2 Q-C): a copy into the same remembered
+    // roots consults no location memory — it asks every time.
+    const copy = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: `cp -r "${HOME}/Library/Mail/V9" "${HOME}/Library/Messages/backup"` },
       permissionMode: 'allow-all',
-      localAccess: scopeContext({
-        rememberedFolders: [normalizeAccessPath('~/Library/Mail'), normalizeAccessPath('~/Library/Messages')],
-      }),
+      localAccess: bothRemembered,
     }));
-
-    // Bash carries no path expansion, so the no-card path is a plain allow.
-    expect(result.type).toBe('allow');
+    expect(copy.type).toBe('prompt');
+    if (copy.type === 'prompt') expect(copy.grant).toEqual({ session: false, project: false });
   });
 
   // ----------------------------------------------------------

@@ -68,21 +68,21 @@ export const APP_DATA_LOCATIONS: readonly AppDataLocationEntry[] = [
     root: '~/Library/Containers',
     perChild: true,
     id: 'containers',
-    label: { 'zh-Hans': '应用容器资料', en: 'App container data' },
+    label: { 'zh-Hans': '应用容器', en: 'App containers' },
   },
   {
     platform: 'darwin',
     root: '~/Library/Group Containers',
     perChild: true,
     id: 'groupContainers',
-    label: { 'zh-Hans': '应用组容器资料', en: 'App group container data' },
+    label: { 'zh-Hans': '应用组容器', en: 'App group containers' },
   },
   {
     platform: 'darwin',
     root: '~/Library/CloudStorage',
     perChild: true,
     id: 'cloudStorage',
-    label: { 'zh-Hans': '云盘资料', en: 'Cloud storage' },
+    label: { 'zh-Hans': '云盘', en: 'Cloud storage' },
   },
   {
     platform: 'darwin',
@@ -104,7 +104,7 @@ export const APP_DATA_LOCATIONS: readonly AppDataLocationEntry[] = [
     perChild: true,
     exclude: ['Polo AI'],
     id: 'appSupport',
-    label: { 'zh-Hans': '应用资料', en: 'App data' },
+    label: { 'zh-Hans': '应用支持', en: 'Application Support' },
   },
   // --- macOS: chat/office app folders under Documents ---
   { platform: 'darwin', root: '~/Documents/WXWork', id: 'wecom', label: { 'zh-Hans': '企业微信', en: 'WeCom' } },

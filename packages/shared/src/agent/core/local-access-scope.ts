@@ -897,7 +897,7 @@ function classifyBaseLocation(p: string, ctx?: LocalAccessScopeContext): { targe
   // A per-child catalog parent hit directly (~/Library/Containers itself)
   // has no single owner app, but listing it still sweeps every app's names.
   // POO-425 (H1): this is a shared parent directory — the card names the
-  // CATEGORY (「应用容器资料」) and stays session-scoped (`parentDir`).
+  // CATEGORY (「应用容器」) and stays session-scoped (`parentDir`).
   const home = homeDirPath();
   if (home) {
     for (const parent of catalogParentRoots(ctx)) {
