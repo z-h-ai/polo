@@ -351,6 +351,91 @@ describe('PermissionRequest — subject location cards (rule 03 plain language)'
   })
 })
 
+describe('PermissionRequest — bash main sentence localized (fix-polish)', () => {
+  it('bash card with a grant speaks the localized sentence and drops description', () => {
+    const { container } = renderCard(makeRequest({
+      grant: { session: true, project: true, projectTarget: { kind: 'command_exact', command: 'ls' } },
+    }))
+
+    expect(screen.getByText('Polo 想执行这条命令')).toBeDefined()
+    // The backend-assembled English line never leaks onto the new card.
+    expect(container.textContent).not.toContain('Execute:')
+    // The command preview below stays intact (`.font-mono` is unique to it).
+    expect(container.querySelector('.font-mono')?.textContent).toBe('ls')
+  })
+
+  it('legacy bash card without a grant keeps the backend description (AUF-17)', () => {
+    const { container } = renderCard(makeRequest({ canRememberForSession: false }))
+
+    expect(container.textContent).toContain('Execute: ls')
+    expect(screen.queryByText('Polo 想执行这条命令')).toBeNull()
+  })
+})
+
+describe('PermissionRequest — parent-directory subjects (fix-polish)', () => {
+  it('app_folder parentDir speaks the parent sentence with the appId-resolved name', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '应用容器、应用支持、应用组容器', appId: 'containers', parentDir: true },
+      grant: { session: true, project: false },
+    }))
+
+    // appId containers resolves to the NEW appName value 应用容器, not the
+    // pipeline-pinned three-directory string.
+    expect(screen.getByText('Polo 想查看「应用容器」这几个目录（里面是各个应用的资料）')).toBeDefined()
+  })
+
+  it('other_project parentDir speaks the parent sentence (zh-Hans)', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'other_project', project: '项目文件', parentDir: true },
+      grant: { session: false, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想查看「项目文件」（里面是其它项目的文件）')).toBeDefined()
+    // The old "another project" phrasing never appears on a parent card.
+    expect(screen.queryByText('Polo 想读取另一个项目「项目文件」的文件')).toBeNull()
+  })
+
+  it('subject without parentDir keeps the regular sentence', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'other_project', project: '项目文件' },
+      grant: { session: false, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想读取另一个项目「项目文件」的文件')).toBeDefined()
+    expect(screen.queryByText('Polo 想查看「项目文件」（里面是其它项目的文件）')).toBeNull()
+  })
+
+  it('en UI speaks the English parent sentence', () => {
+    i18n.changeLanguage?.('en')
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: 'App containers', appId: 'containers', parentDir: true },
+      grant: { session: false, project: false },
+    }))
+
+    expect(screen.getByText("Polo wants to look inside App containers (other apps' data lives there)")).toBeDefined()
+  })
+
+  it('de UI resolves appId containers to App-Container in the parent sentence', () => {
+    i18n.changeLanguage?.('de')
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: 'Anwendungscontainer', appId: 'containers', parentDir: true },
+      grant: { session: false, project: false },
+    }))
+
+    expect(screen.getByText('Polo möchte in App-Container nachsehen (dort liegen die Daten anderer Apps)')).toBeDefined()
+  })
+})
+
 describe('PermissionRequest — app name resolved in the UI language (review M5)', () => {
   // The pipeline pins subject.app to one display language; the card must
   // resolve the name from subject.appId via chat.permission.appName.*.
