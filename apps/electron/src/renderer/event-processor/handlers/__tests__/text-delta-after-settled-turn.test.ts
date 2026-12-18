@@ -123,12 +123,14 @@ describe('handleTextDelta late delta after a settled turn (POO-421)', () => {
 
   it('window expiry: a straggler outside LATE_DELTA_WINDOW_MS creates a new message and clears the target', () => {
     const stateAfterStop = runRealStopSequence(TURN_ID)
-    // Age the target past the window (as if the same turnId reappeared later)
+    // Age the target past the window (as if the same turnId reappeared later).
+    // The window is measured on the monotonic clock, so the aged stamp uses it
+    // too (same clock the handlers compare against).
     const stateWithStaleTarget: SessionState = {
       ...stateAfterStop,
       lateDeltaTarget: {
         ...stateAfterStop.lateDeltaTarget!,
-        at: Date.now() - LATE_DELTA_WINDOW_MS - 1000,
+        at: performance.now() - LATE_DELTA_WINDOW_MS - 1000,
       },
     }
 
@@ -204,5 +206,75 @@ describe('handleTextDelta late delta after a settled turn (POO-421)', () => {
     expect(assistants).toHaveLength(1)
     expect((assistants[0] as any).content).toBe('Hello world!')
     expect(next.streaming).toBeNull()
+  })
+
+  it('review: text_complete replacing the target message id rewrites the target — the straggler still appends', () => {
+    // Stop settles the message the renderer created under its local id
+    let state = makeState([
+      { id: 'local-1', role: 'assistant', content: 'Hello world', timestamp: 100, isStreaming: false, isPending: true, turnId: TURN_ID },
+    ])
+    state = handleInterrupted(state, userStop()).state
+    expect(state.lateDeltaTarget).toEqual({ messageId: 'local-1', turnId: TURN_ID, at: expect.any(Number) })
+
+    // text_complete carries the authoritative server id for that turn — the
+    // renderer id 'local-1' is replaced, so the target must follow it
+    const textComplete: TextCompleteEvent = {
+      type: 'text_complete',
+      sessionId: 'session-1',
+      text: 'Hello world',
+      turnId: TURN_ID,
+      messageId: 'server-1',
+    }
+    state = handleTextComplete(state, textComplete)
+    expect(state.session.messages.some(m => m.id === 'server-1')).toBe(true)
+    expect(state.lateDeltaTarget).toEqual({ messageId: 'server-1', turnId: TURN_ID, at: expect.any(Number) })
+
+    const next = handleTextDelta(state, delta('!', TURN_ID))
+    const assistants = next.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect((assistants[0] as any).id).toBe('server-1')
+    expect((assistants[0] as any).content).toBe('Hello world!')
+  })
+
+  it('review: the target message gone — a same-turnId delta never appends to ANOTHER settled message carrying that turnId', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+    const targetId = stateAfterStop.lateDeltaTarget!.messageId
+    // Another settled assistant message with the SAME turnId but a different
+    // id (Pi turnId reuse): appending to it would corrupt the wrong bubble.
+    const other = { id: 'msg-other', role: 'assistant' as const, content: 'old answer', timestamp: 100, isStreaming: false, isPending: false, turnId: TURN_ID }
+    const stateWithOther: SessionState = {
+      ...stateAfterStop,
+      session: { ...stateAfterStop.session, messages: [other] },
+    }
+    expect(targetId).not.toBe('msg-other')
+
+    const state = handleTextDelta(stateWithOther, delta('!', TURN_ID))
+
+    const assistants = state.session.messages.filter(m => m.role === 'assistant')
+    // The straggler opens a NEW streaming message — it never lands on the
+    // turnId-sharing message (the target match is by message id, not turnId)
+    expect(assistants).toHaveLength(2)
+    expect((assistants[0] as any).id).toBe('msg-other')
+    expect((assistants[0] as any).content).toBe('old answer')
+    expect((assistants[1] as any).content).toBe('!')
+    expect((assistants[1] as any).isStreaming).toBe(true)
+    expect(state.lateDeltaTarget).toBeUndefined()
+  })
+
+  it('review: an interrupted that settles no assistant message keeps the previous target', () => {
+    const stateAfterStop = runRealStopSequence(TURN_ID)
+    const settledId = stateAfterStop.lateDeltaTarget!.messageId
+
+    // A silent redirect with nothing pending: no assistant message is settled
+    // here, so the target pinned by the Stop must survive untouched.
+    const bare: InterruptedEvent = { type: 'interrupted', sessionId: 'session-1' }
+    const state = handleInterrupted(stateAfterStop, bare).state
+    expect(state.lateDeltaTarget).toEqual(stateAfterStop.lateDeltaTarget)
+
+    const next = handleTextDelta(state, delta('!', TURN_ID))
+    const assistants = next.session.messages.filter(m => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect((assistants[0] as any).id).toBe(settledId)
+    expect((assistants[0] as any).content).toBe('Hello world!')
   })
 })
