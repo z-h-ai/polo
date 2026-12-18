@@ -1063,11 +1063,18 @@ export default function App() {
           // block latch — the same sweep must preserve billing-blocked drafts
           // so the restore prompt is reachable once the block lifts. Account
           // resets (resetAccountScopedClientState) deliberately omit the flag.
-          // POO-421 B1 (review L1): a space switch rewrites the session
-          // population below — DISCARD the pending text-delta buffers first
-          // (drop, not flush): text deferred for a session the new list does
-          // not contain must neither land onto an evicted atom nor ghost a
-          // processing session back into the shell.
+          // POO-421 B1 (review L1): this is the funnel for EVERY
+          // whole-population rewrite — account/space switches, but also a
+          // same-space in-window workspace switch and a plain load retry all
+          // re-enter here. The `initializeSessions` right below replaces the
+          // in-memory session population WHOLESALE with the server list, and
+          // the pending text-delta buffers are a subset of exactly the
+          // sessions being replaced — so DISCARDING them first (drop, not
+          // flush) is correct in both directions: every surviving session is
+          // re-initialized from the server snapshot anyway, while flushing
+          // would land text onto atoms the new list evicts (and
+          // commitAgentEvent seeing `null` would re-create an empty
+          // processing session — a ghost in the shell).
           dropAllTextDeltas()
           initializeSessions(loadedSessions, { keepBillingDrafts: true })
 
@@ -2333,7 +2340,16 @@ export default function App() {
               applyPendingQuestions(prev => syncPendingQuestionFromSession(prev, createdSession, pendingQuestionGuardRef.current))
               return
             }
-            return window.electronAPI.getSessions().then(initializeSessions)
+            return window.electronAPI.getSessions().then((sessions) => {
+              // POO-421 B1 (review L1 consistency): this fallback is the
+              // third whole-population rewrite (alongside the snapshot apply
+              // and resetAccountScopedClientState) — initializeSessions
+              // replaces the in-memory population wholesale, so discard the
+              // pending text-delta buffers first: flushing could land text
+              // onto an evicted atom and ghost a session back into the shell.
+              dropAllTextDeltas()
+              initializeSessions(sessions)
+            })
           })
           .catch((error: unknown) => console.error('Failed to handle session_created event:', error))
           .finally(() => pendingQuestionGuardRef.current.endSnapshot())
@@ -2446,6 +2462,7 @@ export default function App() {
     reconcilePermissionModeState,
     applyGoalProjection,
     applyEventBillingBlockForSession,
+    dropAllTextDeltas,
   ])
 
   // Transport reconnect recovery — refresh session metadata plus active/processing
