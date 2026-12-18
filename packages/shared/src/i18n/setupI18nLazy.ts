@@ -1,4 +1,4 @@
-import type { InitOptions } from "i18next";
+import type { BackendModule, CallbackError, InitOptions, ReadCallback } from "i18next";
 import { i18n, type I18nInstance } from "./instance";
 import { LOCALE_REGISTRY, type LanguageCode } from "./registry";
 import { SUPPORTED_LANGUAGE_CODES, resolveSupportedLanguage } from "./languages";
@@ -38,7 +38,13 @@ const DEFAULT_NAMESPACE = "translation";
 /**
  * The i18next backend that reads a language through the registry's lazy
  * `load()` thunk (one dynamic-import chunk per language, POO-420 A3 rule 12).
- * Callback-style (`read(lng, ns, cb)`), the shape i18next detects by arity.
+ * Declared against i18next's `BackendModule` so the implicit contract is
+ * explicit (POO-420 round 2 C3): the options come through the factory
+ * closure, so `init` is an empty formality — and `read` is CALLBACK-style ON
+ * PURPOSE: i18next picks the calling convention by the function's arity, so
+ * the third (namespace) parameter is load-bearing. Two parameters would flip
+ * i18next into promise mode and a `void` return would read as an empty,
+ * instantly-successful bundle.
  *
  * A failing language chunk is NEVER fatal by itself (rule 14): the error goes
  * to i18next (which marks the language failed, keeps the fallback language's
@@ -52,15 +58,20 @@ const DEFAULT_NAMESPACE = "translation";
  * as a failure after {@link SetupI18nLazyOptions.loadTimeoutMs} (8 s), and a
  * late result can never call `cb` twice.
  */
-function createLocaleChunkBackend(options: SetupI18nLazyOptions, loadErrors: Map<string, unknown>) {
+function createLocaleChunkBackend(options: SetupI18nLazyOptions, loadErrors: Map<string, unknown>): BackendModule {
   const timeoutMs = options.loadTimeoutMs ?? LOCALE_CHUNK_LOAD_TIMEOUT_MS;
   return {
-    type: "backend" as const,
-    read(
-      lng: string,
-      _ns: string,
-      cb: (err: unknown | null, data: Record<string, string> | null) => void,
-    ): void {
+    type: "backend",
+    // Options ride the closure — nothing to store (round 2 C3).
+    init(): void {},
+    read(lng: string, _ns: string, cb: ReadCallback): void {
+      // Unreachable through i18next today: `supportedLngs` names exactly the
+      // registry's codes and the fallback is `en`, so i18next resolves every
+      // read to a registered language (see the setupI18nLazyOn stored-value
+      // test). Kept as a fail-safe — this read runs in CALLBACK mode, where
+      // i18next does NOT catch a synchronous throw, so an unknown code must
+      // degrade to the English fallback instead of escaping into
+      // changeLanguage (round 2 C3).
       const entry = LOCALE_REGISTRY[lng as LanguageCode];
       if (!entry) {
         const error = new Error(`No locale registered for language "${lng}"`);
@@ -75,7 +86,7 @@ function createLocaleChunkBackend(options: SetupI18nLazyOptions, loadErrors: Map
         : () => entry.load();
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (err: unknown | null, data: Record<string, string> | null): void => {
+      const finish = (err: CallbackError, data: Record<string, string> | null): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -91,11 +102,13 @@ function createLocaleChunkBackend(options: SetupI18nLazyOptions, loadErrors: Map
         (messages) => finish(null, messages),
         (error: unknown) => {
           loadErrors.set(lng, error);
+          const callbackError: CallbackError =
+            error instanceof Error || typeof error === 'string' ? error : new Error(String(error));
           console.warn(
             `[i18n] locale chunk for language "${lng}" failed to load; its strings fall back to English`,
             error,
           );
-          finish(error, null);
+          finish(callbackError, null);
         },
       );
     },
@@ -146,7 +159,6 @@ const pendingInits = new WeakMap<I18nInstance, Promise<I18nInstance>>();
  */
 export function setupI18nLazyOn(
   instance: I18nInstance,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   plugins: any[] = [],
   initialLanguage: string = DEFAULT_UI_LANGUAGE,
   options: SetupI18nLazyOptions = {},
@@ -222,7 +234,6 @@ export function setupI18nLazyOn(
  * process keep the synchronous full-bundle `setupI18n`.
  */
 export function setupI18nLazy(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   plugins: any[] = [],
   initialLanguage: string = DEFAULT_UI_LANGUAGE,
   options: SetupI18nLazyOptions = {},

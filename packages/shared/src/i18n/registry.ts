@@ -1,13 +1,19 @@
 /**
  * Canonical locale registry — single source of truth for all supported locales.
  *
- * To add a new locale:
+ * To add a new locale (POO-420 round 2 C2 — the message table needs an
+ * EXPLICIT static entry too, nothing here is derived from the JSON files):
  * 1. Create the locale JSON file in ./locales/
  * 2. Add one entry to LOCALE_REGISTRY below, with a `load` dynamic import()
  *    for the messages and the static date-fns locale import
+ * 3. Add the language's static message table to ./messages-static.ts
+ *    (import the JSON, add the key) — the synchronous consumers (main
+ *    process, server-core, CLI, secondary renderer entries) read THAT module,
+ *    not this one
  *
  * Everything else (SUPPORTED_LANGUAGE_CODES, LANGUAGES, date locale lookup)
- * is derived automatically. No other file needs to change.
+ * is derived automatically. The locale-parity and registry tests catch a
+ * missing step.
  *
  * POO-420 A3 (rule 12): the registry no longer STATICALLY imports the locale
  * JSON files. Each language carries a `load()` thunk — a dynamic `import()` —

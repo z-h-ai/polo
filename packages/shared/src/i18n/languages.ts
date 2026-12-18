@@ -37,8 +37,3 @@ export function resolveSupportedLanguage(locale: string | null | undefined): Lan
     (code) => code.toLowerCase().split("-")[0] === base,
   ) ?? "en";
 }
-
-// POO-420 A3: `translateRegistryMessage` moved to ./translate-static (it reads
-// the static message module, which the renderer main window's graph must not
-// reach). It is still re-exported from ./index, so caller import paths did
-// not change.
