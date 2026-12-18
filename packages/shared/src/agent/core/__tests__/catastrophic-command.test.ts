@@ -65,8 +65,8 @@ function expectNoHit(command: string, ctx: Ctx): void {
 }
 
 describe('catastrophic-command probe fixtures', () => {
-  it('passes every prototype probe (680 entries)', () => {
-    expect(probes.length).toBe(680);
+  it('passes every prototype probe (682 entries)', () => {
+    expect(probes.length).toBe(682);
     const failures: string[] = [];
     for (const p of probes) {
       let hit: CatastrophicHit | null = null;

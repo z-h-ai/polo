@@ -712,5 +712,7 @@
   {"name": "r2-watch-differences", "command": "watch --differences rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：--differences 是无值长选项，不得吞掉后面的 rm"},
   {"name": "r2-flock-command-after-lock", "command": "flock /tmp/lk -c 'rm -rf ~/Documents'", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：-c 在锁文件之后也要识别，按 shell 内层扫描"},
   {"name": "r2-stdbuf-output-separated", "command": "stdbuf --output 0 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：stdbuf 长选项分离值形态"},
-  {"name": "r2-setsid-c-dir", "command": "setsid -c /tmp rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：setsid -c 取值，跳过后继续"}
+  {"name": "r2-setsid-c-flag", "command": "setsid -c rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "口径更正：util-linux setsid -c 是无值旗标（--ctty），不取值，rm 照常是载荷"},
+  {"name": "r2-setsid-w-rm", "command": "setsid -w rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "setsid -w（--wait）同为无值旗标，跳过后命中"},
+  {"name": "r2-benign-setsid-w-npm", "command": "setsid -w npm test", "platform": "darwin", "expectHit": false, "batch": 6, "note": "良性对照不命中"}
 ]

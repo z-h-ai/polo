@@ -565,7 +565,6 @@ const IONICE_VALUE = new Set(['c', 'n', 'p']);
 const IONICE_LONG_VALUE = new Set(['--class', '--classdata', '--priority', '--pid']);
 const WATCH_VALUE = new Set(['n']);
 const WATCH_LONG_VALUE = new Set(['--interval']);
-const SETSID_VALUE = new Set(['c']);
 const FLOCK_VALUE = new Set(['w', 'E', 'T']);
 const FLOCK_LONG_VALUE = new Set(['--timeout', '--conflict-exit-code']);
 const XARGS_VALUE = new Set(['n', 'L', 's', 'P', 'E', 'd', 'a', 'I', 'o']);
@@ -822,8 +821,10 @@ class Detector {
         return after.length > 1 ? this.runCommand(after.slice(1), cmd, priv) : null;
       }
       case 'setsid': {
-        // review r2 低-3: `-c <dir>` consumes its value, then the payload continues.
-        const after = skipOpts(rest, SETSID_VALUE, new Set<string>(), false);
+        // util-linux setsid has NO value-taking short options: `-c` (--ctty),
+        // `-w` (--wait) and `-f` (--fork) are plain flags, so the first
+        // non-option word is always the payload.
+        const after = skipOpts(rest, new Set<string>(), new Set<string>(), false);
         return after.length ? this.runCommand(after, cmd, priv) : null;
       }
       case 'stdbuf': {
