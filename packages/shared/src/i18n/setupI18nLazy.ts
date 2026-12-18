@@ -119,26 +119,52 @@ function createLocaleChunkBackend(options: SetupI18nLazyOptions, loadErrors: Map
 export const DEFAULT_UI_LANGUAGE: LanguageCode = "zh-Hans";
 
 /**
- * Review item 6 — clear i18next's failed-load marker for one language so the
- * next `reloadResources([lng])` really re-reads its chunk. i18next records a
- * failed backend read PERMANENTLY (`backendConnector.state["<lng>|<ns>"] = -1`)
- * and skips it on every later load — INCLUDING reloads — so an explicit
- * re-select of a previously failed language could never recover within the
- * session. Call this immediately before `reloadResources([lng])`.
+ * POO-420 review item 4 — explicit language switches load a language through
+ * THIS module's own backend (the same bounded, fresh-url-recovering `read`
+ * the boot uses), then put the bundle straight into the store. The previous
+ * mechanism (`clearFailedLanguageLoad` + `reloadResources`) rewrote
+ * i18next's internal `backendConnector.state` through an `any`-typed field
+ * with no contract — a future i18next upgrade would have silently turned it
+ * into a no-op and the language could never be re-selected again. This
+ * function touches no i18next internals: a direct backend `read` cannot be
+ * blocked by i18next's failed-load state, and once the bundle is in the
+ * store i18next's own `queueLoad` marks the language loaded (state 2) — the
+ * subsequent `changeLanguage` just succeeds.
+ *
+ * Rejects when the language's chunk fails (the bounded 8 s wait and the
+ * injected fresh-url wrapper apply exactly as at boot) — the caller decides
+ * what a failed switch means; the UI never lands on a half-loaded language.
  */
-export function clearFailedLanguageLoad(instance: I18nInstance, lng: string): void {
-  const connector = (instance.services as { backendConnector?: { state?: Record<string, number> } } | undefined)
-    ?.backendConnector;
-  const name = `${lng}|${DEFAULT_NAMESPACE}`;
-  if (connector?.state && (connector.state[name] ?? 0) < 0) {
-    delete connector.state[name];
+export async function loadLanguagePack(instance: I18nInstance, lng: string): Promise<Record<string, string>> {
+  const backend = lazyBackends.get(instance);
+  if (!backend) {
+    // Not set up through this module (the synchronous full-bundle setup):
+    // every language is already in memory there, so there is nothing to load.
+    if (instance.hasResourceBundle(lng, DEFAULT_NAMESPACE)) {
+      return instance.getResourceBundle(lng, DEFAULT_NAMESPACE) as Record<string, string>;
+    }
+    throw new Error(`[i18n] language "${lng}" is not loaded and this instance has no lazy backend`);
   }
+  const messages = await new Promise<Record<string, string>>((resolve, reject) => {
+    backend.read(lng, DEFAULT_NAMESPACE, (err, data) => {
+      if (!err && data) {
+        resolve(data);
+      } else {
+        reject(err instanceof Error ? err : new Error(typeof err === "string" ? err : `locale chunk for language "${lng}" failed to load`));
+      }
+    });
+  });
+  instance.addResourceBundle(lng, DEFAULT_NAMESPACE, messages, true, true);
+  return messages;
 }
 
 // POO-420 A3 (rule 13): the lazy setup must be idempotent — concurrent and
 // repeated calls share ONE init. Memoized per instance so unit tests can run
 // scenarios against fresh i18next instances.
 const pendingInits = new WeakMap<I18nInstance, Promise<I18nInstance>>();
+/** The backend instance each lazily-set-up instance reads through (for
+ * {@link loadLanguagePack}) — created once by {@link setupI18nLazyOn}. */
+const lazyBackends = new WeakMap<I18nInstance, BackendModule>();
 
 /**
  * Initialize the given i18next instance asynchronously through the lazy
@@ -171,12 +197,16 @@ export function setupI18nLazyOn(
   if (pending) return pending;
 
   const loadErrors = new Map<string, unknown>();
+  // Created ONCE per instance (review item 4): {@link loadLanguagePack} reads
+  // explicit switches through this same backend, so they carry the bounded
+  // wait and the injected fresh-url recovery exactly like the boot reads.
+  const backend = createLocaleChunkBackend(options, loadErrors);
   const init = (async () => {
     let withPlugins = instance;
     for (const plugin of plugins) {
       withPlugins = withPlugins.use(plugin);
     }
-    withPlugins.use(createLocaleChunkBackend(options, loadErrors));
+    withPlugins.use(backend);
     try {
       // Same options as the static setupI18n, except: the resources come from
       // the backend instead of being bundled inline, init stays asynchronous
@@ -217,6 +247,7 @@ export function setupI18nLazyOn(
     return instance;
   })();
   pendingInits.set(instance, init);
+  lazyBackends.set(instance, backend);
   return init;
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, it, mock } from "bun:test";
 import i18next, { type i18n as I18nInstance } from "i18next";
 import { initReactI18next } from "react-i18next";
 import { LOCALE_REGISTRY } from "../registry";
-import { clearFailedLanguageLoad, setupI18nLazyOn } from "../setupI18nLazy";
+import { loadLanguagePack, setupI18nLazyOn } from "../setupI18nLazy";
 
 /**
  * POO-420 review item 6 — the lazy i18n setup's failure paths, on FRESH
@@ -103,7 +103,11 @@ describe("setupI18nLazy failure paths (POO-420 review item 6)", () => {
     const restoreWarn = silenceWarnings();
     try {
       const loadedThroughInjectedLoader: string[] = [];
-      const instance = await setupFresh("zh-Hans", {
+      // The chunk fails at BOOT: the session falls back to English, and
+      // i18next marks the hu read as failed in its backendConnector state
+      // (the very marker the old clearFailedLanguageLoad mechanism had to
+      // rewrite by hand).
+      const instance = await setupFresh("hu", {
         // The wrapper main.tsx passes (a loadChunkWithFreshUrl stand-in): every
         // registry read goes through it.
         wrapLoad: (load) => () => {
@@ -111,41 +115,31 @@ describe("setupI18nLazy failure paths (POO-420 review item 6)", () => {
           return load();
         },
       });
-      expect(instance.t(KEY, { lng: "zh-Hans" })).toBe("Polo 终端文件缺失，请重新安装 Polo。");
+      expect(instance.resolvedLanguage).toBe("en");
 
-      // First re-select while the chunk is broken: the changeLanguage callback
-      // must NOT report success (no bundle loaded, callback error present) —
-      // the settings page keys its preference write off exactly this.
-      let firstCallbackError: unknown = "unset";
-      await new Promise<void>((resolve) => {
-        clearFailedLanguageLoad(instance, "hu");
-        void instance.reloadResources(["hu"]).catch(() => {});
-        instance.changeLanguage("hu", (err) => {
-          firstCallbackError = err;
-          resolve();
-        });
-      });
-      expect(Boolean(firstCallbackError) || !instance.hasResourceBundle("hu", "translation")).toBe(true);
+      // Re-select while the chunk is broken: loadLanguagePack rejects with the
+      // chunk's own error (the settings page treats that as the failure — no
+      // switch, no persist).
+      await expect(loadLanguagePack(instance, "hu")).rejects.toThrow(/locale chunk gone \(hu\)/);
       expect(instance.hasResourceBundle("hu", "translation")).toBe(false);
+      expect(instance.resolvedLanguage).toBe("en");
 
-      // The file recovers: the same explicit re-select succeeds, its strings
-      // resolve, and every read went through the injected loader.
+      // The file recovers: the same explicit re-select succeeds WITHOUT any
+      // internal state being cleared — the backend is re-read directly
+      // (through the injected loader) and the bundle lands in the store.
       restore();
       loadedThroughInjectedLoader.length = 0;
-      let secondCallbackError: unknown = "unset";
-      await new Promise<void>((resolve) => {
-        clearFailedLanguageLoad(instance, "hu");
-        void instance.reloadResources(["hu"]).catch(() => {});
-        instance.changeLanguage("hu", (err) => {
-          secondCallbackError = err;
-          resolve();
-        });
-      });
-      expect(secondCallbackError == null).toBe(true);
+      const messages = await loadLanguagePack(instance, "hu");
+      expect(messages[KEY]).toBe(HU);
       expect(instance.hasResourceBundle("hu", "translation")).toBe(true);
+      expect(loadedThroughInjectedLoader).toEqual(["read"]);
+
+      // The plain switch then succeeds because the bundle is present —
+      // i18next marks it loaded itself, with no further chunk reads.
+      await instance.changeLanguage("hu");
       expect(instance.resolvedLanguage).toBe("hu");
       expect(instance.t(KEY)).toBe(HU);
-      expect(loadedThroughInjectedLoader.length).toBeGreaterThan(0);
+      expect(loadedThroughInjectedLoader).toEqual(["read"]);
     } finally {
       restoreWarn();
       restore();

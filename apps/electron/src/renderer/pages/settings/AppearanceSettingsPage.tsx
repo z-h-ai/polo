@@ -11,7 +11,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { LANGUAGES, clearFailedLanguageLoad, type LanguageCode } from '@polo-ai/shared/i18n'
+import { LANGUAGES, loadLanguagePack, type LanguageCode } from '@polo-ai/shared/i18n'
 import type { ColumnDef } from '@tanstack/react-table'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -105,42 +105,37 @@ export default function AppearanceSettingsPage() {
   const { t, i18n } = useTranslation()
   const toolIconColumns = useMemo(() => getToolIconColumns(t), [t])
 
-  // POO-420 review item 6 — explicit language switches are honest about
+  // POO-420 review items 4/6 — explicit language switches are honest about
   // failure and recoverable. The bilingual copy here is hardcoded BY
   // CONSTRUCTION: the pack that just failed to load is the one the UI could
   // otherwise resolve the message through.
   const handleUiLanguageChange = useCallback((value: LanguageCode): void => {
-    const currentLanguage = (i18n.resolvedLanguage ?? i18n.language) as LanguageCode
-    // A previously failed (or previously loaded) language must re-read its
-    // chunk: clear i18next's permanent failed-load marker, then reloadResources
-    // drops the in-memory cache so the backend really reads again, through the
-    // injected fresh-url loader (a failed module fetch is cached by Chromium
-    // for the page lifetime; only a fresh url re-fetches).
-    clearFailedLanguageLoad(i18n, value)
-    void i18n.reloadResources([value]).catch(() => {})
-    i18n.changeLanguage(value, (err) => {
-      const loaded = i18n.hasResourceBundle(value, 'translation')
-      if (!err && loaded) {
-        // Success only: persist the explicit user choice and tell the main
-        // process (the renderer no longer uses i18next LanguageDetector
-        // auto-caching).
-        // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; read back at boot in main.tsx
-        window.localStorage.setItem('i18nextLng', value)
-        window.electronAPI?.changeLanguage?.(value)
+    void (async () => {
+      // POO-420 review item 4: load the language's pack FIRST, through the
+      // lazy setup's own backend (the bounded wait and the injected
+      // fresh-url-recovery wrapper apply exactly like at boot), and only
+      // switch once its bundle is really in the store. The UI can therefore
+      // never land on a language whose chunk failed — there is no
+      // switch-back path, and i18next's internal failed-load state never
+      // needs clearing (loadLanguagePack reads the backend directly, so a
+      // previously failed language genuinely re-reads on re-select).
+      try {
+        await loadLanguagePack(i18n, value)
+        await i18n.changeLanguage(value)
+      } catch {
+        // Failure: no switch, no preference write, no IPC — the dropdown (and
+        // the whole UI) simply stays on the language the user had. The one
+        // diagnostic warn already came from the failed backend read.
+        toast.error(LANGUAGE_SWITCH_FAILED_NOTICE)
         return
       }
-      // Failure: no preference write, no IPC. i18next moves `language` onto
-      // the failed code (its strings resolving as English) — switch back to
-      // the previous language from its in-memory bundle so the dropdown (and
-      // the whole UI) returns to the language the user had.
-      if ((i18n.resolvedLanguage ?? i18n.language) !== currentLanguage) {
-        i18n.changeLanguage(currentLanguage, () => {
-          toast.error(LANGUAGE_SWITCH_FAILED_NOTICE)
-        })
-        return
-      }
-      toast.error(LANGUAGE_SWITCH_FAILED_NOTICE)
-    })
+      // Success only: persist the explicit user choice and tell the main
+      // process (the renderer no longer uses i18next LanguageDetector
+      // auto-caching).
+      // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; read back at boot in main.tsx
+      window.localStorage.setItem('i18nextLng', value)
+      window.electronAPI?.changeLanguage?.(value)
+    })()
   }, [i18n])
 
   const {
