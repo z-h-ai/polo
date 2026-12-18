@@ -89,4 +89,22 @@ describe("loadLanguagePack through a useTranslation()-style wrapper (POO-420)", 
     );
     expect(other.hasResourceBundle("es", "translation")).toBe(false);
   });
+
+  it("an instance that was never set up lazily resolves a language its inline resources already hold", async () => {
+    // The synchronous full-bundle setup's shape, with the requested language
+    // IN memory: there is no lazy backend to read, and there is nothing to
+    // load either — the bundle comes straight out of the store.
+    const instance = createInstance();
+    await instance.init({
+      lng: "en",
+      fallbackLng: "en",
+      resources: { en: { translation: { [KEY]: EN } }, es: { translation: { [KEY]: ES } } },
+    });
+    expect(instance.hasResourceBundle("es", "translation")).toBe(true);
+
+    const messages = await loadLanguagePack(instance as I18nInstance, "es");
+    expect(messages[KEY]).toBe(ES);
+    // The resolved table IS the stored bundle (nothing was re-read or rebuilt).
+    expect(messages).toBe(instance.getResourceBundle("es", "translation"));
+  });
 });

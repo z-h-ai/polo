@@ -491,6 +491,24 @@ describe('error-reporting facade (POO-420 A2)', () => {
     expect((sentryLazy.sdkCaptures[1]!.error as Error).message).toBe('queued again while on')
   })
 
+  // C3: the eviction counts exist to report CAPACITY evictions of records
+  // that replay at the load. The toggle-off purge drops the queue — and the
+  // counts with it — so records discarded by the toggle can never be
+  // misreported as capacity evictions at the next load.
+  it('the toggle-off purge resets the eviction counts: no diagnostic at the next load', async () => {
+    facade.installEarlyErrorHooks()
+    for (let index = 0; index < 25; index += 1) {
+      facade.captureException(new Error(`evicted before the purge ${index}`))
+    }
+    facade.syncErrorReportingToggle(false) // purge + counter reset
+    facade.syncErrorReportingToggle(true)
+    await facade.loadErrorReporting()
+
+    // The replay fired with an empty queue and zero counts — no eviction
+    // diagnostic may ride on it.
+    expect(sentryLazy.sdkCaptures).toHaveLength(0)
+  })
+
   it('an unknown toggle state (no electronAPI) keeps the old queueing behavior', async () => {
     delete (window as unknown as { electronAPI?: unknown }).electronAPI
     facade.installEarlyErrorHooks()
@@ -516,6 +534,11 @@ describe('error-reporting facade (POO-420 A2)', () => {
       type: 'auto.browser.global_handlers.onerror',
       data: { filename: 'app.js', lineno: '7', colno: '42' },
     })
+    // C1: the synthetic stack pins the FIRST frame to the real script
+    // location — the single frame the SDK's own `onerror` handler reads into
+    // the event's frames (`_enhanceEventWithInitialFrame`) — instead of this
+    // facade's own stack.
+    expect((error as Error).stack).toBe('Error: synthetic failure\n    at ? (app.js:7:42)')
   })
 
   // Round 2 B4: the replay silences EXACTLY the replayed console calls — a
@@ -611,6 +634,31 @@ describe('error-reporting facade (POO-420 A2)', () => {
       expect(sentryLazy.sdkCaptures).toHaveLength(2)
     })
 
+    it('arms the retry when a capture arrives mid-window after an EMPTY-queue failed load', async () => {
+      jest.useFakeTimers()
+      facade.installEarlyErrorHooks()
+      sentryLazy.shouldFail = true
+      // The IDLE load fails while the queue is empty: the failure itself arms
+      // nothing — there is no record to retry.
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(1)
+
+      // A capture arrives mid-window WITHOUT any explicit load call: the
+      // declined trigger (and nothing else) must arm the one retry timer for
+      // the end of the window — otherwise this capture waits for a next
+      // capture that may never come.
+      sentryLazy.shouldFail = false
+      facade.captureException(new Error('mid-window capture after an idle failure'))
+      jest.advanceTimersByTime(5_000)
+      await drainMicrotasks()
+
+      // Exactly ONE further attempt (the timer's) and the mid-window capture
+      // replayed into it.
+      expect(sentryLazy.initCalls).toBe(2)
+      expect(sentryLazy.sdkCaptures).toHaveLength(1)
+      expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('mid-window capture after an idle failure')
+    })
+
     it('cancels the pending retry when the toggle goes off', async () => {
       jest.useFakeTimers()
       facade.installEarlyErrorHooks()
@@ -627,7 +675,7 @@ describe('error-reporting facade (POO-420 A2)', () => {
       expect(sentryLazy.initCalls).toBe(1)
     })
 
-    it('cancels the pending retry when the SDK registers', async () => {
+    it('a retry timer left armed by a past failure does not disturb the registered SDK', async () => {
       jest.useFakeTimers()
       facade.installEarlyErrorHooks()
       sentryLazy.shouldFail = true
@@ -642,7 +690,12 @@ describe('error-reporting facade (POO-420 A2)', () => {
       await facade.loadErrorReporting()
       expect(sentryLazy.initCalls).toBe(2)
 
-      // The armed retry timer must not fire on top of the registered SDK.
+      // The timer left armed by the failed attempt fires into the registered
+      // SDK — and must not start a second init attempt. (What this pins is the
+      // no-second-init, not the timer's cancellation: the registration does
+      // cancel the timer, but a late fire would only reach the memoized load
+      // promise, so the cancellation itself has no separately observable
+      // effect.)
       jest.advanceTimersByTime(60_000)
       await facade.loadErrorReporting()
       expect(sentryLazy.initCalls).toBe(2)

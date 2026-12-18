@@ -243,6 +243,7 @@ describe('queue replay against the real SDK pipeline (POO-420 item A)', () => {
   it('a replayed queued capture arrives with its original capture time and the generic mechanism', async () => {
     chunkLoader.parkNext = true
     const queued = new Error('queued capture replayed through the real pipeline')
+    const queuedAt = Date.now() / 1000
     facade.captureException(queued)
     await new Promise((resolve) => setTimeout(resolve, 10))
 
@@ -252,10 +253,15 @@ describe('queue replay against the real SDK pipeline (POO-420 item A)', () => {
 
     const events = eventsMentioning('queued capture replayed through the real pipeline')
     expect(events).toHaveLength(1)
-    // The pre-built event's default mechanism (eventFromUnknownInput) and a
-    // numeric timestamp — the SDK's pipeline accepted the replayed event.
+    // The pre-built event's default mechanism (eventFromUnknownInput) — the
+    // SDK's pipeline accepted the replayed event.
     expect(firstMechanism(events[0]!).type).toBe('generic')
-    expect(typeof events[0]!.timestamp).toBe('number')
-    expect(Number.isFinite(events[0]!.timestamp as number)).toBe(true)
+    // The ORIGINAL capture time, not the replay time: the replay path
+    // pre-builds the event and stamps `event.timestamp` with the queued
+    // record's time (sentry-lazy.ts). The park above held the replay at least
+    // 10 ms behind the capture, so an event stamped at REPLAY time cannot fall
+    // inside this window.
+    expect(events[0]!.timestamp).toBeGreaterThanOrEqual(queuedAt)
+    expect(events[0]!.timestamp).toBeLessThan(queuedAt + 0.005)
   })
 })

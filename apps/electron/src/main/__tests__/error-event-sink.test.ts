@@ -219,6 +219,23 @@ describe('error event sink compaction (POO-343, CERR-05)', () => {
     expect(compactSinkErrorEvent(sinkEvent({
       exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'auto.browser.global_handlers.onunhandledrejection' } }] },
     })).kind).toBe('unhandled_rejection')
+    // This process's node SDK global handlers (`auto.node.*`, the strings
+    // @sentry/node-core 10.x puts on unhandled rejections / uncaught
+    // exceptions) map like their browser counterparts.
+    expect(compactSinkErrorEvent(sinkEvent({
+      exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'auto.node.onunhandledrejection' } }] },
+    })).kind).toBe('unhandled_rejection')
+    expect(compactSinkErrorEvent(sinkEvent({
+      exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'auto.node.onuncaughtexception' } }] },
+    })).kind).toBe('uncaught_exception')
+    // The explicit node mapping must also win over the console-arguments
+    // fallback below it: an `auto.node.onuncaughtexception` event carrying
+    // console-shaped `extra.arguments` is an uncaught exception, not a
+    // console_error.
+    expect(compactSinkErrorEvent(sinkEvent({
+      extra: { arguments: ['mislabeled as console'] },
+      exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'auto.node.onuncaughtexception' } }] },
+    })).kind).toBe('uncaught_exception')
     expect(compactSinkErrorEvent(sinkEvent({
       message: 'console.error line',
       extra: { arguments: ['console.error line'] },
