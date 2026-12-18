@@ -674,14 +674,14 @@ function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
   // The mechanisms: what the SDK's own global handlers would have used.
   for (const event of uncaught) {
     const mechanism = firstMechanism(event)
-    if (mechanism.type !== 'onerror' || mechanism.handled !== false) {
-      throw new Error(`The early uncaught exception has mechanism ${JSON.stringify(mechanism)}, expected onerror/handled:false`)
+    if (mechanism.type !== 'auto.browser.global_handlers.onerror' || mechanism.handled !== false) {
+      throw new Error(`The early uncaught exception has mechanism ${JSON.stringify(mechanism)}, expected auto.browser.global_handlers.onerror/handled:false`)
     }
   }
   for (const event of rejection) {
     const mechanism = firstMechanism(event)
-    if (mechanism.type !== 'onunhandledrejection' || mechanism.handled !== false) {
-      throw new Error(`The early rejection has mechanism ${JSON.stringify(mechanism)}, expected onunhandledrejection/handled:false`)
+    if (mechanism.type !== 'auto.browser.global_handlers.onunhandledrejection' || mechanism.handled !== false) {
+      throw new Error(`The early rejection has mechanism ${JSON.stringify(mechanism)}, expected auto.browser.global_handlers.onunhandledrejection/handled:false`)
     }
   }
   // The console capture went through the console integration (a console event).

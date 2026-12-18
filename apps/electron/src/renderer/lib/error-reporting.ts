@@ -12,9 +12,9 @@
  * - explicit `captureException` calls queue;
  * - `window` `error` events (script errors only — resource-load failures do
  *   not bubble to a window listener and are skipped by their event type) and
- *   `unhandledrejection` queue with the mechanisms the SDK's own global
- *   handlers would have used (`onerror` / `onunhandledrejection`,
- *   `handled: false`);
+ *   `unhandledrejection` queue with the mechanism type strings the SDK's own
+ *   global handlers use (`auto.browser.global_handlers.onerror` /
+ *   `auto.browser.global_handlers.onunhandledrejection`, `handled: false`);
  * - `console.error` calls queue (the console.error the facade wraps at hook
  *   time still prints — the console keeps working exactly as before);
  * - the first queued capture of ANY kind triggers the load at once;
@@ -306,26 +306,43 @@ function onErrorEvent(event: Event): void {
   // do not bubble, and the SDK's own global handlers own them after the load.
   if (!(event instanceof ErrorEvent)) return
   if (sdkCapture) return
+  // The mechanism type string the SDK's own global handlers use
+  // (`@sentry/browser` `integrations/globalhandlers.js`).
+  if (event.error) {
+    captureException(event.error, {
+      mechanism: { handled: false, type: 'auto.browser.global_handlers.onerror' },
+    })
+    return
+  }
   // Round 2 B4: without `event.error`, the synthesized Error must not lose
   // the script location — it rides in `Mechanism.data`, where the SDK keeps
   // such mechanism facts.
-  if (event.error) {
-    captureException(event.error, { mechanism: { handled: false, type: 'onerror' } })
-    return
-  }
   const location: Record<string, string | boolean> = {}
   if (event.filename) location.filename = event.filename
   if (typeof event.lineno === 'number') location.lineno = String(event.lineno)
   if (typeof event.colno === 'number') location.colno = String(event.colno)
-  captureException(new Error(event.message || 'Uncaught script error'), {
-    mechanism: { handled: false, type: 'onerror', data: location },
+  const synthetic = new Error(event.message || 'Uncaught script error')
+  // C1: the SDK's own `onerror` handler pins the FIRST stack frame of such a
+  // cross-origin event ("Script error.") to the real script location
+  // (`_enhanceEventWithInitialFrame`, globalhandlers.js) — every such error
+  // would otherwise share this facade's own stack and merge into one issue
+  // in reporting. The synthetic stack carries exactly that single frame,
+  // which the SDK's stack parser reads into the event's frames.
+  synthetic.stack = [
+    `Error: ${synthetic.message}`,
+    `    at ? (${event.filename || window.location.href}:${event.lineno ?? 0}:${event.colno ?? 0})`,
+  ].join('\n')
+  captureException(synthetic, {
+    mechanism: { handled: false, type: 'auto.browser.global_handlers.onerror', data: location },
   })
 }
 
 function onUnhandledRejection(event: PromiseRejectionEvent): void {
   // The SDK's own global handlers own rejections after the load.
   if (sdkCapture) return
-  captureException(event.reason, { mechanism: { handled: false, type: 'onunhandledrejection' } })
+  captureException(event.reason, {
+    mechanism: { handled: false, type: 'auto.browser.global_handlers.onunhandledrejection' },
+  })
 }
 
 /** The `console.error` present at hook time — the facade wrapper stays in the

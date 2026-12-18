@@ -19,7 +19,7 @@
  * (happy-dom globals + bun mock.module). Run per-file:
  * `bun test ./apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`
  */
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { fileURLToPath } from 'node:url'
 import type { ErrorReportingHints, SdkCaptureHints } from '../error-reporting'
@@ -206,7 +206,7 @@ describe('error-reporting facade (POO-420 A2)', () => {
 
     expect(sentryLazy.sdkCaptures).toHaveLength(1)
     expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('script error marker')
-    expect(sentryLazy.sdkCaptures[0]!.hints.mechanism).toEqual({ handled: false, type: 'onerror' })
+    expect(sentryLazy.sdkCaptures[0]!.hints.mechanism).toEqual({ handled: false, type: 'auto.browser.global_handlers.onerror' })
   })
 
   it('records an unhandled rejection with the onunhandledrejection mechanism and skips resource-load shaped events', async () => {
@@ -219,7 +219,7 @@ describe('error-reporting facade (POO-420 A2)', () => {
 
     expect(sentryLazy.sdkCaptures).toHaveLength(1)
     expect((sentryLazy.sdkCaptures[0]!.error as Error).message).toBe('rejection marker')
-    expect(sentryLazy.sdkCaptures[0]!.hints.mechanism).toEqual({ handled: false, type: 'onunhandledrejection' })
+    expect(sentryLazy.sdkCaptures[0]!.hints.mechanism).toEqual({ handled: false, type: 'auto.browser.global_handlers.onunhandledrejection' })
   })
 
   it('replays recorded console.error through the SDK-wrapped console exactly once and does not print a second time', async () => {
@@ -513,7 +513,7 @@ describe('error-reporting facade (POO-420 A2)', () => {
     expect((error as Error).message).toBe('synthetic failure')
     expect(hints.mechanism).toEqual({
       handled: false,
-      type: 'onerror',
+      type: 'auto.browser.global_handlers.onerror',
       data: { filename: 'app.js', lineno: '7', colno: '42' },
     })
   })

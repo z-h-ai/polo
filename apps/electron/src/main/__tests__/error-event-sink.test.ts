@@ -217,7 +217,7 @@ describe('error event sink compaction (POO-343, CERR-05)', () => {
   it('derives the kind from the capture mechanism, console arguments and message-only captures', () => {
     expect(compactSinkErrorEvent(sinkEvent()).kind).toBe('uncaught_exception')
     expect(compactSinkErrorEvent(sinkEvent({
-      exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'onunhandledrejection' } }] },
+      exception: { values: [{ type: 'Error', value: 'x', mechanism: { type: 'auto.browser.global_handlers.onunhandledrejection' } }] },
     })).kind).toBe('unhandled_rejection')
     expect(compactSinkErrorEvent(sinkEvent({
       message: 'console.error line',
