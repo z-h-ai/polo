@@ -24,7 +24,8 @@ import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOpt
 import { defaultSessionOptions, mergeSessionOptions } from './hooks/useSessionOptions'
 import { generateMessageId } from '../shared/types'
 import { useEventProcessor } from './event-processor'
-import type { AgentEvent, Effect } from './event-processor'
+import { useTextDeltaCoalescer } from './event-processor/useTextDeltaCoalescer'
+import type { AgentEvent, Effect, TextDeltaEvent } from './event-processor'
 import { AppShell } from '@/components/app-shell/AppShell'
 import { AppShellProvider, retainPermissionsAfterComplete, upsertPendingPermission, type AppShellContextType, type ChatAccessIssue, type ChatAccessStatus } from '@/context/AppShellContext'
 import { isManagedBillingIssue, refreshResultApplies, resolveBillingRefreshOutcome, type BillingLatchSourceLease } from '@/lib/billing-refresh'
@@ -922,6 +923,17 @@ export default function App() {
   // Event processor hook - handles all agent events through pure functions
   const { processAgentEvent, clearStreamingState } = useEventProcessor()
 
+  // POO-421 B1: the per-session text-delta coalescer. Its applier routes into
+  // the effect below's `commitAgentEvent` through a ref (the commit function
+  // lives inside the event effect where handleEffects/handoffEventTypes are
+  // defined), so a merged delta goes through the EXACT same commit path as a
+  // non-deferred event. The instance survives re-renders; buffers land on
+  // unmount (flushAll).
+  const commitTextDeltaRef = useRef<(event: TextDeltaEvent) => void>(() => {})
+  const { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas } = useTextDeltaCoalescer(
+    (event) => commitTextDeltaRef.current(event),
+  )
+
   const syncSessionOptionsFromSession = useCallback((session: Session) => {
     setSessionOptions(prev => {
       const next = new Map(prev)
@@ -971,6 +983,10 @@ export default function App() {
             ? { ...fresh, messages: prevSession.messages }
             : fresh
 
+          // POO-421 B1: land pending text deltas BEFORE the fresh snapshot
+          // replaces the session — a deferred buffer landing AFTER the
+          // replace would append old-stream text onto the refreshed session.
+          flushTextDeltas(sessionId)
           clearStreamingState(sessionId)
           replaceLoadedSession(nextSession)
           syncSessionOptionsFromSession(nextSession)
@@ -989,7 +1005,7 @@ export default function App() {
       console.error(`[App] Failed to refresh session ${sessionId}:`, err)
       return 'failed'
     }
-  }, [clearStreamingState, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, store])
+  }, [clearStreamingState, flushTextDeltas, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, store])
 
   // POO-415: the ready effect and the space-context effect both load the
   // session list in the same commit — concurrent loads for the SAME space
@@ -2183,6 +2199,87 @@ export default function App() {
       }
     }
 
+    // POO-421 B1: ONE commit path for agent events — a non-deferred event and
+    // a merged text delta go through exactly this function, so the streaming/
+    // handoff vs idle branch decision (atom read, isProcessing) and the commit
+    // order (process → effects → background tasks → atom update) are shared.
+    const commitAgentEvent = (agentEvent: AgentEvent, sessionId: string, workspaceId: string) => {
+      // Check if session is currently streaming (atom is source of truth)
+      const atomSession = store.get(sessionAtomFamily(sessionId))
+      const isStreaming = atomSession?.isProcessing === true
+      const isHandoff = handoffEventTypes.has(agentEvent.type)
+
+      // During streaming OR for handoff events: use atom as source of truth
+      // This ensures all events during streaming see the complete state
+      if (isStreaming || isHandoff) {
+        const currentSession = atomSession ?? null
+
+        // Process the event
+        const { session: updatedSession, effects } = processAgentEvent(
+          agentEvent,
+          currentSession,
+          workspaceId
+        )
+
+        // Update atom directly (UI sees update immediately)
+        updateSessionDirect(sessionId, () => updatedSession)
+
+        // Handle side effects
+        handleEffects(effects, sessionId, agentEvent.type)
+
+        // Handle background task events
+        handleBackgroundTaskEvent(store, sessionId, agentEvent, agentEvent)
+
+        // For handoff events: notify on complete. (The metadata map needs no
+        // handoff-specific write: updateSessionDirect above commits metadata
+        // value-compared on EVERY event — POO-416 C1 — so the former
+        // handoff-only re-commit here was provably a no-op: same store, same
+        // updatedSession, deterministic extraction.)
+        if (isHandoff) {
+          // Show notification on complete (when window is not focused)
+          // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
+          if (agentEvent.type === 'complete' && !updatedSession.hidden) {
+            // Get the last assistant/plan message as preview
+            const lastMessage = updatedSession.messages.findLast(
+              m => (m.role === 'assistant' || m.role === 'plan') && !m.isIntermediate
+            )
+            // Strip markdown so OS notifications display clean plain text
+            const rawPreview = lastMessage?.content?.substring(0, 200) || undefined
+            const preview = rawPreview ? stripMarkdown(rawPreview).substring(0, 100) || undefined : undefined
+            showSessionNotification(updatedSession, preview)
+          }
+        }
+
+        return
+      }
+
+      // Not streaming: use per-session atoms directly (no sessionsAtom)
+      const currentSession = store.get(sessionAtomFamily(sessionId))
+
+      const { session: updatedSession, effects } = processAgentEvent(
+        agentEvent,
+        currentSession,
+        workspaceId
+      )
+
+      // Handle side effects
+      handleEffects(effects, sessionId, agentEvent.type)
+
+      // Handle background task events
+      handleBackgroundTaskEvent(store, sessionId, agentEvent, agentEvent)
+
+      // Update per-session atom. POO-416 C1: updateSessionAtom already commits
+      // the session's metadata into the map (value-compared), so the former
+      // duplicate direct write of the same metadata here is gone.
+      updateSessionDirect(sessionId, () => updatedSession)
+    }
+    // The coalescer's applier always commits through the LATEST effect
+    // instance (the effect re-registers per dep change; the coalescer
+    // instance survives).
+    commitTextDeltaRef.current = (event: TextDeltaEvent) => {
+      commitAgentEvent(event, event.sessionId, windowWorkspaceId ?? '')
+    }
+
     const cleanup = window.electronAPI.onSessionEvent((event: SessionEvent) => {
       if (!('sessionId' in event)) return
 
@@ -2215,6 +2312,9 @@ export default function App() {
       }
 
       if (event.type === 'session_deleted') {
+        // POO-421 B1: the session is gone — discard its pending text-delta
+        // buffer instead of landing text into a deleted session.
+        dropTextDeltas(sessionId)
         // Deletion is a terminal state: the pending question (if any) expires —
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
@@ -2279,79 +2379,28 @@ export default function App() {
         }))
       }
 
-      // Check if session is currently streaming (atom is source of truth)
-      const atomSession = store.get(sessionAtomFamily(sessionId))
-      const isStreaming = atomSession?.isProcessing === true
-      const isHandoff = handoffEventTypes.has(event.type)
-
-      // During streaming OR for handoff events: use atom as source of truth
-      // This ensures all events during streaming see the complete state
-      if (isStreaming || isHandoff) {
-        const currentSession = atomSession ?? null
-
-        // Process the event
-        const { session: updatedSession, effects } = processAgentEvent(
-          agentEvent,
-          currentSession,
-          workspaceId
-        )
-
-        // Update atom directly (UI sees update immediately)
-        updateSessionDirect(sessionId, () => updatedSession)
-
-        // Handle side effects
-        handleEffects(effects, sessionId, event.type)
-
-        // Handle background task events
-        handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
-
-        // For handoff events: notify on complete. (The metadata map needs no
-        // handoff-specific write: updateSessionDirect above commits metadata
-        // value-compared on EVERY event — POO-416 C1 — so the former
-        // handoff-only re-commit here was provably a no-op: same store, same
-        // updatedSession, deterministic extraction.)
-        if (isHandoff) {
-          // Show notification on complete (when window is not focused)
-          // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
-          if (event.type === 'complete' && !updatedSession.hidden) {
-            // Get the last assistant/plan message as preview
-            const lastMessage = updatedSession.messages.findLast(
-              m => (m.role === 'assistant' || m.role === 'plan') && !m.isIntermediate
-            )
-            // Strip markdown so OS notifications display clean plain text
-            const rawPreview = lastMessage?.content?.substring(0, 200) || undefined
-            const preview = rawPreview ? stripMarkdown(rawPreview).substring(0, 100) || undefined : undefined
-            showSessionNotification(updatedSession, preview)
-          }
-        }
-
+      // POO-421 B1 (rules 01–03): only `text_delta` coalesces. `schedule`
+      // applies a leading-edge delta immediately through `commitAgentEvent`
+      // (returns without a second commit) and merges deltas inside the
+      // STREAM_TEXT_COMMIT_MIN_INTERVAL_MS window into ONE event that lands
+      // through the same function when the timer fires. Any OTHER event
+      // lands the session's pending deltas FIRST, so start / tool / status /
+      // complete / error / stop / handoff events keep their order relative
+      // to the text that preceded them.
+      if (agentEvent.type === 'text_delta') {
+        scheduleTextDelta(sessionId, agentEvent)
         return
       }
-
-      // Not streaming: use per-session atoms directly (no sessionsAtom)
-      const currentSession = store.get(sessionAtomFamily(sessionId))
-
-      const { session: updatedSession, effects } = processAgentEvent(
-        agentEvent,
-        currentSession,
-        workspaceId
-      )
-
-      // Handle side effects
-      handleEffects(effects, sessionId, event.type)
-
-      // Handle background task events
-      handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
-
-      // Update per-session atom. POO-416 C1: updateSessionAtom already commits
-      // the session's metadata into the map (value-compared), so the former
-      // duplicate direct write of the same metadata here is gone.
-      updateSessionDirect(sessionId, () => updatedSession)
+      flushTextDeltas(sessionId)
+      commitAgentEvent(agentEvent, sessionId, workspaceId)
     })
 
     return cleanup
   }, [
     processAgentEvent,
+    scheduleTextDelta,
+    flushTextDeltas,
+    dropTextDeltas,
     trackSessionActivity,
     windowWorkspaceId,
     store,
