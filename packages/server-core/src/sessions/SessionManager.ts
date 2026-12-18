@@ -18412,12 +18412,13 @@ export class SessionManager implements ISessionManager {
    */
   async cleanup(): Promise<void> {
     sessionLog.info('Cleaning up resources...')
+    for (const managed of this.sessions.values()) managed.browserFastAbortController?.abort()
     // POO-424 BILL-STOP-04 (quit leg): best-effort finish every live chat
     // billing run 'unknown' before teardown, with a short bounded join — quit
     // is never blocked meaningfully, and whatever does not land in time stays
-    // journaled for the next startup sweep.
+    // journaled for the next startup sweep. Runs AFTER the synchronous aborts
+    // above: cleanup's first act must remain aborting every live turn.
     await this.finishAllLiveBillingRuns('unknown')
-    for (const managed of this.sessions.values()) managed.browserFastAbortController?.abort()
     // Original receipt work remains owned until it is durably staged/settled.
     // Shutdown must not exit while a timed-out suggest is still cleaning up.
     const browserOwners = new Set(this.browserFastDeciders)
