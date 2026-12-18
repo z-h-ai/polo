@@ -9,7 +9,7 @@ import {
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { RememberedGrantGroup } from '@polo-ai/shared/agent/core/remembered-grants'
 
 GlobalRegistrator.register()
