@@ -34,6 +34,14 @@ const assistantFinishResponseSchema = billingRuntimeFinishResponseSchema.shape.r
   settlement: billingRuntimeFinishResponseSchema.shape.settlement,
 }) satisfies z.ZodType<AdminFinishAppRunResponse>
 
+// POO-424 BILL-STOP-04: bounds for the once-per-process startup sweep of runs
+// a previous process left behind (finish 'unknown'). A staged leftover of the
+// verified incident was 15–16 runs; the cap is generous headroom, the deadline
+// keeps app start unaffected (each finish is bounded by the AdminClient
+// deadline; the sweep abandons the rest to the next sweep).
+const ASSISTANT_BILLING_SWEEP_MAX = 64
+const ASSISTANT_BILLING_SWEEP_DEADLINE_MS = 10_000
+
 /** POO-256: quarantines (rejected/conflict) were completely invisible — one
  * bounded diag line makes them observable. POO-247: the event shape is built
  * by the shared `buildBillingQuarantineDiagEvent` so both recovery paths write
@@ -50,12 +58,66 @@ function noteQuarantined(
   writeDiagEvent(buildBillingQuarantineDiagEvent({ source: 'assistant', kind, phase, reason, ...(attempts !== undefined ? { attempts } : {}), entryKey, error }))
 }
 
+/** POO-424: terminal finish statuses of a billing run. `cancelled` (user-initiated
+ * stop) rides the same admin wire contract the server already accepts
+ * (`billingRunFinishSchema`), it was only missing on this client-side type. */
+export type AssistantBillingFinishStatus = 'completed' | 'failed' | 'cancelled' | 'unknown'
+
 export interface AssistantBillingTransport {
   start(scope: AssistantBillingJournalScope, input: { subjectKind: 'polo_assistant'; productSpaceId: string; runId: string }, context?: ManagedBillingContext): Promise<unknown>
   admit(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
   report(scope: AssistantBillingJournalScope, input: BillingRuntimeUsageInput): Promise<{ settlement?: 'pending' | 'confirmed' | 'no_charge'; resolution?: 'platform_absorbed' }>
   inspect(scope: AssistantBillingJournalScope, runId: string, requestId: string): Promise<{ settlement?: 'pending' | 'confirmed' | 'no_charge' }>
-  finish(scope: AssistantBillingJournalScope, runId: string, input: { status: 'completed' | 'unknown' | 'failed' }): Promise<unknown>
+  finish(scope: AssistantBillingJournalScope, runId: string, input: { status: AssistantBillingFinishStatus }): Promise<unknown>
+}
+
+/** A run is finally closed when its terminal finish is acknowledged — a
+ * `run_finalized` 409 counts as closed too (some other path won the race with
+ * an equally terminal status; see finishAfterSettlement). */
+function isTerminalFinishOutcome(error: unknown): boolean {
+  return error instanceof AdminError && error.errorCode === 'run_finalized' && error.status === 409
+}
+
+/** POO-424: session-scoped registry of the billing runs a chat session started
+ * and whose terminal finish has not been acknowledged yet. The chat (pi) path
+ * opens one run per admitted model request inside `hooks().beforeSend`; when a
+ * turn is stopped, the worker dies or the app quits, those runs previously
+ * stayed `running` server-side (their interrupted usage only converges through
+ * the pending-poll settlement) and kept occupying the per-user+space in-flight
+ * admission limit. This mirrors the per-session `startRun`/`finishRun` pattern
+ * of app-sdk-session.ts at the hooks layer: SessionManager owns one registry
+ * per session and finishes its runs with 'cancelled' on user stop, 'unknown'
+ * on worker exit / quit, and the startup sweep clears journal orphans.
+ * Every finish is idempotent (a retired or already-finished run is a no-op)
+ * and never throws: a failed attempt stays tracked so a later stop/quit/sweep
+ * can retry, while the journal recovery keeps owning the receipt. */
+export class AssistantBillingSessionRunRegistry {
+  private readonly live = new Map<string, (status: AssistantBillingFinishStatus) => Promise<unknown>>()
+  track(runId: string, finish: (status: AssistantBillingFinishStatus) => Promise<unknown>): void {
+    if (!this.live.has(runId)) this.live.set(runId, finish)
+  }
+  /** The run reached a terminal finish through its own flow (settlement,
+   * rejected admission) — drop it so stop/quit/sweep never re-finish it. */
+  retire(runId: string): void { this.live.delete(runId) }
+  activeRunIds(): string[] { return [...this.live.keys()] }
+  /** Returns true when this call closed the run (or found it already closed
+   * server-side); false when there was nothing to finish or the attempt
+   * failed transiently. Never throws. */
+  async finishRun(runId: string, status: AssistantBillingFinishStatus): Promise<boolean> {
+    const finish = this.live.get(runId)
+    if (!finish) return false
+    try { await finish(status) } catch (error) {
+      if (isTerminalFinishOutcome(error)) { this.live.delete(runId); return true }
+      return false
+    }
+    this.live.delete(runId)
+    return true
+  }
+  async finishAll(status: AssistantBillingFinishStatus): Promise<string[]> {
+    const closed: string[] = []
+    for (const runId of this.activeRunIds()) if (await this.finishRun(runId, status)) closed.push(runId)
+    return closed
+  }
 }
 
 /** POO-286 D6: settlement visibility for main-assistant host tools. The lease
@@ -101,7 +163,7 @@ export class AssistantBillingCoordinator {
   resetChannel(): void {
     this.channelBackoff.clearAll()
   }
-  hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean): AssistantBillingHooks {
+  hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean, runs?: AssistantBillingSessionRunRegistry): AssistantBillingHooks {
     const scope = { ...originalScope }
     const assertCurrent = () => { if (!isCurrent()) throw new Error('Original assistant billing scope changed') }
     return { beforeSend: async (facts, context) => {
@@ -120,6 +182,15 @@ export class AssistantBillingCoordinator {
       try {
         await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
         started = true
+        // POO-424: the run now exists server-side — track it so the session
+        // layer can finish it on stop / worker exit / quit. The finisher reads
+        // the transport at call time and tolerates losing the race against the
+        // run's own settlement (run_finalized 409 → closed, see the registry).
+        runs?.track(runId, status => {
+          const current = this.transport()
+          if (!current) throw new Error('Trusted assistant billing is unavailable')
+          return current.finish(scope, runId, { status })
+        })
         assertActive()
         const admitted = billingRuntimeAdmissionResponseSchema.parse(await transport.admit(scope, runId, admission, context))
         if (admitted.request.requestId !== requestId) throw new Error('Assistant admission changed its original identity')
@@ -141,7 +212,12 @@ export class AssistantBillingCoordinator {
               this.outbox.stageReceipt(scope, receipt)
               settlement = 'pending'
               this.pendingWrites.delete(key)
-              await this.settle(key, scope, receipt, terminal => { settlement = terminal }).catch(() => {})
+              // POO-424: the run leaves the session registry only once a
+              // terminal finish is acknowledged. A pending-poll (interrupted
+              // request the server cannot settle yet) stays tracked, so the
+              // stop/quit/sweep finish lands instead of waiting out the
+              // admin timeout settlement.
+              await this.settle(key, scope, receipt, terminal => { settlement = terminal }, () => runs?.retire(runId)).catch(() => {})
             } finally { this.live.delete(key) }
           } }
       } catch (error) {
@@ -167,6 +243,10 @@ export class AssistantBillingCoordinator {
           // Keep the original key live through its terminal HTTP acknowledgement:
           // recovery must not concurrently finish this same run.
           this.live.delete(key)
+          // POO-424: a started run got its terminal 'failed' finish attempt
+          // above (its journal entry keeps any retry under the existing
+          // recovery semantics) — it must not stay tracked for stop/quit/sweep.
+          if (started) runs?.retire(runId)
         }
         throw error
       }
@@ -188,7 +268,7 @@ export class AssistantBillingCoordinator {
     }
   }
   private async settle(key: string, scope: AssistantBillingJournalScope, receipt: BillingRuntimeUsageInput,
-    onSettled?: (settlement: 'confirmed' | 'no_charge') => void): Promise<void> {
+    onSettled?: (settlement: 'confirmed' | 'no_charge') => void, onFinished?: () => void): Promise<void> {
     const transport = this.transport()
     if (!transport) return
     const ack = await transport.report(scope, receipt)
@@ -215,6 +295,9 @@ export class AssistantBillingCoordinator {
     // Finish before retirement, so a lost terminal acknowledgement is also
     // recoverable. Retries keep the exact original receipt and run status.
     await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', settlement)
+    // POO-424: the run's terminal finish is acknowledged — the session
+    // registry can drop it (a run_finalized 409 was tolerated above too).
+    onFinished?.()
     this.outbox.applySettlement(key, settlement)
     this.recordRequestSuccess(key, scope)
     onSettled?.(settlement)
@@ -366,6 +449,38 @@ export class AssistantBillingCoordinator {
     } finally { this.recovering = false }
   }
 
+  /** POO-424 BILL-STOP-04: runs a previous process started but never finished.
+   * At app start (or session rebuild) every unresolved journal entry belongs
+   * to a run that is not attached to a live runtime — finish it 'unknown' so
+   * the admin settlement worker closes its pending provider requests promptly
+   * (verified ~1 minute) instead of the run holding an in-flight admission
+   * slot until the timeout settlement. Journal entries keep their own recovery
+   * semantics untouched: after the sweep, the receipt path converges through
+   * the existing report/recovery (a late report on the now-finalized run
+   * retires the entry quarantined, which is the honest terminal outcome).
+   * Bounded: at most ASSISTANT_BILLING_SWEEP_MAX finishes within the deadline;
+   * a run_finalized 409 counts as already closed. Never throws. */
+  async sweepOrphanedRuns(accountId: string, adminOrigin: string,
+    deadlineMs = ASSISTANT_BILLING_SWEEP_DEADLINE_MS): Promise<{ swept: number; failed: number }> {
+    const transport = this.transport()
+    if (!transport) return { swept: 0, failed: 0 }
+    const deadline = this.now() + deadlineMs
+    const entries = this.outbox.entries(accountId, adminOrigin)
+      .filter(entry => (entry.phase === 'admission' || entry.phase === 'receipt') && !this.live.has(entry.key))
+    let swept = 0, failed = 0
+    for (const entry of entries) {
+      if (swept + failed >= ASSISTANT_BILLING_SWEEP_MAX || this.now() >= deadline) break
+      try {
+        await transport.finish(entry.scope, entry.runId, { status: 'unknown' })
+        swept++
+      } catch (error) {
+        if (isTerminalFinishOutcome(error)) { swept++; continue }
+        failed++
+      }
+    }
+    return { swept, failed }
+  }
+
   /** BRC-03: persists one bounded not-found probe outcome. `discard` never
    * reaches here (handled above); the shared decision either counts one more
    * attempt (entry backoff only — no quarantine diagnostics until it actually
@@ -405,12 +520,22 @@ export function setAssistantBillingTransport(next: AssistantBillingTransport, se
   // POO-256: this runs ONCE at process startup; a re-login clears the old
   // transport's cooldown via resetAssistantBillingChannel (below).
   getCoordinator().resetChannel()
-  const recover = async () => {
+  const recover = async (sweepOrphans = false) => {
     const original = await billingSession?.().catch(() => null)
-    if (original) await getCoordinator().recover(original.accountId, original.adminOrigin)
+    if (!original) return
+    await getCoordinator().recover(original.accountId, original.adminOrigin)
+    // POO-424 BILL-STOP-04: once per process start, after the receipt sweep,
+    // finish 'unknown' whatever journaled runs remain unresolved — they are
+    // not attached to a live runtime. The periodic sweeps above do not do
+    // this: while the process lives, an unresolved entry may belong to a
+    // session that is still mid-request.
+    if (sweepOrphans) await getCoordinator().sweepOrphanedRuns(original.accountId, original.adminOrigin)
   }
+  // Strictly once per process: a re-registered transport must never sweep runs
+  // that belong to sessions live in THIS process.
+  const firstRun = !retryTimer
   if (!retryTimer) { retryTimer = setInterval(() => { void recover().catch(() => {}) }, 30_000); retryTimer.unref?.() }
-  void recover().catch(() => {})
+  void recover(firstRun).catch(() => {})
 }
 /** POO-256: a fresh admin session (re-login / deliberate account switch)
  * invalidates the previous transport's channel cooldown. It only clears
@@ -420,8 +545,8 @@ export function setAssistantBillingTransport(next: AssistantBillingTransport, se
 export function resetAssistantBillingChannel(): void {
   getCoordinator().resetChannel()
 }
-export function createAssistantBillingHooks(scope: AssistantBillingJournalScope, isCurrent: () => boolean): ManagedBillingHooks {
-  return getCoordinator().hooks(scope, isCurrent)
+export function createAssistantBillingHooks(scope: AssistantBillingJournalScope, isCurrent: () => boolean, runs?: AssistantBillingSessionRunRegistry): ManagedBillingHooks {
+  return getCoordinator().hooks(scope, isCurrent, runs)
 }
 
 /**
