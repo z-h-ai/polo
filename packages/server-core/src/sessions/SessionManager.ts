@@ -8,7 +8,7 @@ import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
-import { createAssistantBillingHooks, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
+import { createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
 import { inferToolResultError } from './tool-result-error'
@@ -3036,6 +3036,18 @@ export class SessionManager implements ISessionManager {
     // Best-effort inside; failures are swallowed on both sides.
     setProjectFolderAssignedNotifier((productSpaceId, projectId) => {
       return this.backfillProjectLocalDir(productSpaceId, projectId)
+    })
+    // POO-424 (review F4): the billing module's 30 s recover tick re-attempts
+    // stop finishes that were requested but never acknowledged (transient
+    // network failure at stop time), so a stopped turn still reaches its
+    // terminal finish within BILL-STOP-01's 60 s without a new stop. The
+    // subscription is module-level: the newest SessionManager instance owns it.
+    setAssistantBillingRecoverTickSubscriber(() => {
+      for (const managed of this.sessions.values()) {
+        const runs = managed.billingRuns
+        if (!runs || runs.pendingFinishEntries().length === 0) continue
+        void runs.retryPendingFinishes().catch(() => {})
+      }
     })
   }
 
@@ -10486,6 +10498,12 @@ export class SessionManager implements ISessionManager {
     // If processing is in progress, force-abort via Query.close() and wait for cleanup
     if (managed.isProcessing && managed.agent) {
       managed.agent.forceAbort(AbortReason.UserStop)
+      // POO-424 (review F2): this abort point is the deletion's LAST chance to
+      // terminal-finish the session's billing runs — onProcessingStopped
+      // early-returns for a deleted session and the quit path only iterates
+      // live ones. 'cancelled', like the user stop this deletion rides on;
+      // idempotent (a stop that already finished the run is a no-op).
+      this.finishSessionBillingRuns(managed, 'cancelled')
       // Brief wait for the query to finish tearing down before we delete session files.
       // Prevents file corruption from overlapping writes during rapid delete operations.
       await new Promise(resolve => setTimeout(resolve, 100))
@@ -18416,8 +18434,13 @@ export class SessionManager implements ISessionManager {
     // POO-424 BILL-STOP-04 (quit leg): best-effort finish every live chat
     // billing run 'unknown' before teardown, with a short bounded join — quit
     // is never blocked meaningfully, and whatever does not land in time stays
-    // journaled for the next startup sweep. Runs AFTER the synchronous aborts
-    // above: cleanup's first act must remain aborting every live turn.
+    // journaled for the next startup sweep. Ordering (review F7): the
+    // synchronous aborts above run first — cleanup's first act must remain
+    // aborting every live turn — then THIS bounded finish join (≤2.5 s cap),
+    // and only then the decider drain below. The join deliberately precedes
+    // the drain: it is bounded and fast, while the decider disposal can wait
+    // on in-flight suggests; finishing the runs first keeps the quit path
+    // inside BILL-STOP-01's terminal budget even when that drain is slow.
     await this.finishAllLiveBillingRuns('unknown')
     // Original receipt work remains owned until it is durably staged/settled.
     // Shutdown must not exit while a timed-out suggest is still cleaning up.
