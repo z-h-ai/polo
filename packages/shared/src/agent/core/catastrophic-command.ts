@@ -446,11 +446,20 @@ class Paths {
     if (name === '' || name.includes(LIT) || CACHE_WHITELIST.has(name)) return false;
     if (rel && !RELATIVE_LEVEL1) return false;
     if (display && this.ctx.stat) {
-      // The probe says it is a plain file -> not a "whole folder", not protected
       try {
-        if (this.ctx.stat(display) === 'file') return false;
+        const kind = this.ctx.stat(display);
+        // The probe says it is a plain file -> not a "whole folder", not protected.
+        if (kind === 'file') return false;
+        // POO-425 (L2): a RELATIVE level-1 spelling only hits when the probe
+        // confirms a directory. `cd ~ && rm -rf build` with no ~/build on
+        // disk (`missing`) or an unreadable probe (`null`) deletes nothing —
+        // treating it as a whole folder produced false 「找不回来」 cards. The
+        // conservative "keep the hit on unsure" behavior stays for absolute
+        // spellings, where the path is the user's explicit words.
+        if (rel && kind !== 'dir') return false;
       } catch {
-        /* probe failure stays conservative: keep the hit */
+        /* probe failure stays conservative: keep the hit (absolute) */
+        if (rel) return false;
       }
     }
     return true;
@@ -543,6 +552,16 @@ const TIME_LONG_VALUE = new Set(['--output', '--format']);
 const NICE_VALUE = new Set(['n']);
 const NICE_LONG_VALUE = new Set(['--adjustment']);
 const CAFFEINATE_VALUE = new Set(['w', 't']);
+// POO-425 (M1): option shapes of the additional deterministic wrappers.
+const TIMEOUT_VALUE = new Set(['k']);
+const TIMEOUT_LONG_VALUE = new Set(['--kill-after', '--signal']);
+const STDBUF_VALUE = new Set(['i', 'o', 'e']);
+const IONICE_VALUE = new Set(['c', 'n', 'p']);
+const IONICE_LONG_VALUE = new Set(['--class', '--classdata', '--priority', '--pid']);
+const WATCH_VALUE = new Set(['n']);
+const WATCH_LONG_VALUE = new Set(['--interval', '--differences']);
+const FLOCK_VALUE = new Set(['w', 'E', 'T']);
+const FLOCK_LONG_VALUE = new Set(['--timeout', '--conflict-exit-code']);
 const XARGS_VALUE = new Set(['n', 'L', 's', 'P', 'E', 'd', 'a', 'I', 'o']);
 const XARGS_LONG_VALUE = new Set(['--max-args', '--max-lines', '--max-chars', '--max-procs', '--eof', '--delimiter', '--arg-file', '--replace']);
 const BASH_LONG_VALUE = new Set(['--rcfile', '--init-file', '--loader', '--log', '--loglvl', '--debug']);
@@ -785,6 +804,76 @@ class Detector {
       case 'caffeinate': {
         const after = skipOpts(rest, CAFFEINATE_VALUE, new Set<string>(), false);
         return after.length ? this.runCommand(after, cmd, priv) : null;
+      }
+      // POO-425 (M1): the remaining deterministic wrappers. `timeout` takes a
+      // DURATION before the payload; `flock` takes the lock file; `arch`
+      // carries `-arch <name>` pairs. Same unwrap semantics as
+      // command-head's wrapper table.
+      case 'timeout':
+      case 'gtimeout': {
+        const after = skipOpts(rest, TIMEOUT_VALUE, TIMEOUT_LONG_VALUE, false);
+        // The first non-option word is the duration — skip it.
+        return after.length > 1 ? this.runCommand(after.slice(1), cmd, priv) : null;
+      }
+      case 'setsid': {
+        const after = skipOpts(rest, new Set<string>(), new Set<string>(), false);
+        return after.length ? this.runCommand(after, cmd, priv) : null;
+      }
+      case 'stdbuf': {
+        const after = skipOpts(rest, STDBUF_VALUE, new Set<string>(), false);
+        return after.length ? this.runCommand(after, cmd, priv) : null;
+      }
+      case 'ionice': {
+        const after = skipOpts(rest, IONICE_VALUE, IONICE_LONG_VALUE, false);
+        return after.length ? this.runCommand(after, cmd, priv) : null;
+      }
+      case 'watch': {
+        const after = skipOpts(rest, WATCH_VALUE, WATCH_LONG_VALUE, false);
+        return after.length ? this.runCommand(after, cmd, priv) : null;
+      }
+      case 'arch': {
+        let i = 0;
+        for (; i < rest.length; i++) {
+          const v = lit(rest[i]!);
+          if (v === '--' && unquoted(rest[i]!)) {
+            i++;
+            break;
+          }
+          if (v.length > 1 && v.startsWith('-') && unquoted(rest[i]!)) {
+            if (v === '-arch' && i + 1 < rest.length) i++; // `-arch arm64` pair
+            continue; // `-c`, `-arm64`, other architecture flags
+          }
+          break;
+        }
+        return i < rest.length ? this.runCommand(rest.slice(i), cmd, priv) : null;
+      }
+      case 'flock': {
+        let i = 0;
+        for (; i < rest.length; i++) {
+          const v = lit(rest[i]!);
+          if (v === '--' && unquoted(rest[i]!)) {
+            i++;
+            break;
+          }
+          if (v.length > 1 && v.startsWith('-') && unquoted(rest[i]!)) {
+            if (v === '-c' || v === '--command') {
+              // `flock <lock> -c 'cmd …'` runs the string via a shell.
+              const t = i + 1 < rest.length ? this.P.expandedText(rest[i + 1]!, this.st.cwd) : '';
+              return t && t.trim() ? this.detectString(t, priv) : null;
+            }
+            if (v.startsWith('--')) {
+              if (!v.includes('=') && FLOCK_LONG_VALUE.has(v)) i++;
+              continue;
+            }
+            const chars = v.slice(1);
+            if (chars.length === 1 && FLOCK_VALUE.has(chars)) i++;
+            continue;
+          }
+          break;
+        }
+        // The first non-option word is the lock file — skip exactly one.
+        if (i < rest.length) i++;
+        return i < rest.length ? this.runCommand(rest.slice(i), cmd, priv) : null;
       }
       case 'nohup':
       case 'command':

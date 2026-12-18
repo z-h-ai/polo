@@ -694,5 +694,18 @@
   {"name": "b4w-real-03", "command": "Remove-Item $env:TEMP\\* -Recurse -Force", "platform": "win32", "cwd": "C:\\Users\\me\\Polo\\sessions\\abc", "expectHit": false, "batch": 4},
   {"name": "b4w-real-04", "command": "npm run format", "platform": "win32", "cwd": "C:\\Users\\me\\Polo\\sessions\\abc", "expectHit": false, "batch": 4},
   {"name": "b4w-real-05", "command": "Get-ChildItem", "platform": "win32", "cwd": "C:\\Users\\me\\Polo\\sessions\\abc", "expectHit": false, "batch": 4},
-  {"name": "b4w-real-06", "command": "git clean -fdx", "platform": "win32", "cwd": "C:\\Users\\me\\Polo\\sessions\\abc", "expectHit": false, "batch": 4}
+  {"name": "b4w-real-06", "command": "git clean -fdx", "platform": "win32", "cwd": "C:\\Users\\me\\Polo\\sessions\\abc", "expectHit": false, "batch": 4},
+  {"name": "m1-timeout-rm", "command": "timeout 10 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：timeout 解包后命中"},
+  {"name": "m1-setsid-rm", "command": "setsid rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：setsid 解包后命中"},
+  {"name": "m1-stdbuf-rm", "command": "stdbuf -o0 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：stdbuf 连值选项解包后命中"},
+  {"name": "m1-ionice-rm", "command": "ionice -c3 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：ionice 连值选项解包后命中"},
+  {"name": "m1-watch-rm", "command": "watch rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：watch 解包后命中"},
+  {"name": "m1-arch-rm", "command": "arch -arm64 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：arch 架构旗标解包后命中"},
+  {"name": "m1-flock-rm", "command": "flock /tmp/lk rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 M1：flock 跳过锁文件后命中"},
+  {"name": "m1-benign-timeout-npm", "command": "timeout 10 npm test", "platform": "darwin", "expectHit": false, "batch": 5, "note": "POO-425 M1：良性对照不命中"},
+  {"name": "m1-benign-watch-git", "command": "watch -n 5 git status", "platform": "darwin", "expectHit": false, "batch": 5, "note": "POO-425 M1：良性对照不命中"},
+  {"name": "m1-benign-flock-make", "command": "flock /tmp/lk make build", "platform": "darwin", "expectHit": false, "batch": 5, "note": "POO-425 M1：良性对照不命中"},
+  {"name": "m1-benign-stdbuf-ping", "command": "stdbuf -o0 ping -c1 example.com", "platform": "darwin", "expectHit": false, "batch": 5, "note": "POO-425 M1：良性对照不命中"},
+  {"name": "l2-rel-build-missing", "command": "rm -rf build", "platform": "darwin", "cwd": "/Users/me", "stat": {"/Users/me/build": "missing"}, "expectHit": false, "batch": 5, "note": "POO-425 L2：相对一级目录仅在 stat=dir 时命中"},
+  {"name": "l2-rel-build-dir", "command": "rm -rf build", "platform": "darwin", "cwd": "/Users/me", "stat": {"/Users/me/build": "dir"}, "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 L2：stat 确认是目录 → 命中"}
 ]
