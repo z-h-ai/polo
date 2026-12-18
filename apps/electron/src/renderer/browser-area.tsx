@@ -370,11 +370,12 @@ export function carrierPlatformActions(): PlatformActions {
 
 // ---------------------------------------------------------------------------
 // F3 (final review): the carrier is its OWN React root — the main window's
-// root is wrapped in Sentry.ErrorBoundary (main.tsx), this one had no boundary
-// at all, so a render throw in the shared chrome / file viewer blanked the
-// standalone window with no fallback and no log. A lightweight local boundary
-// (same shape as components/app-shell/input/InputErrorBoundary, minus Sentry —
-// the carrier must not pull the Sentry renderer in) shows a readable card
+// root is wrapped in an error boundary (main.tsx: RootErrorBoundary, POO-420),
+// this one had no boundary at all, so a render throw in the shared chrome /
+// file viewer blanked the standalone window with no fallback and no log. A
+// lightweight local boundary (same shape as
+// components/app-shell/input/InputErrorBoundary, minus error reporting — the
+// carrier must not pull the reporting facade in) shows a readable card
 // instead; the tabs stay alive in Main, so closing the window returns the
 // area to the right pane (Spec D6), which the copy says.
 // ---------------------------------------------------------------------------
