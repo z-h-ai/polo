@@ -475,6 +475,12 @@ export const RPC_CHANNELS = {
   permissions: {
     GET_DEFAULTS: 'permissions:getDefaults',
     DEFAULTS_CHANGED: 'permissions:defaultsChanged',
+    // POO-425 U9: the settings-page「已记住的授权」section. Grants live on the
+    // server that owns the session (`~/.polo-ai/remembered-grants.json` of the
+    // runtime that wrote them), so a remote-workspace renderer must hit that
+    // server — same routing class as sessions:respondToPermission.
+    LIST_REMEMBERED_GRANTS: 'permissions:listRememberedGrants',
+    DELETE_REMEMBERED_GRANT: 'permissions:deleteRememberedGrant',
   },
   skills: {
     GET: 'skills:get',
