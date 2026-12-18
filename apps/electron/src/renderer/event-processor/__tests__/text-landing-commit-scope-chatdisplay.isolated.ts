@@ -369,9 +369,15 @@ describe('POO-423 one text landing = one root commit (real ChatDisplay)', () => 
       throw new Error('driver effect never ran')
     }
 
-    // Prime the throttle window so the second delta takes the buffered path.
+    // Prime the throttle window AND settle past the preview's 500 ms
+    // useThrottledValue window, so the landing below is a preview LEADING
+    // edge — the path whose commit window discriminates the POO-423
+    // render-phase derivation from the pre-POO-423 layout-effect apply (the
+    // base showed the nested `priority=1 via flushSyncCallbacks` commit
+    // exactly here; a settle inside the window took the trailing path, where
+    // the base layout effect never fires and the test loses its power).
     portHolder.port.route(delta('Hello ', 't1'))
-    await settle(40)
+    await settle(620)
     renderCounts.RootReplica = 0
     renderCounts.ChatPageReplica = 0
     renderCounts.DriverHarness = 0
