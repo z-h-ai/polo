@@ -18,17 +18,33 @@
 # check is derived from the repo's own documented tool-name invariant.
 #
 # Rules (product code only — tests and build output excluded):
-#   1. No hardcoded parent-task-tool name checks: comparisons
-#      (`===`/`!==`/`==`/`!=`), membership calls (`.includes(...)`/`.has(...)`)
-#      and `case` labels over the literals 'Task' / 'Agent' must go through
-#      isParentTaskTool / PARENT_TASK_TOOLS instead.
-#      (Fixture data like `toolName: 'Task'` in playground registries is data,
+#   1. No hardcoded parent-task-tool name checks. Detected shapes:
+#      - comparisons with a tool-name subject: `tool === 'Task'`,
+#        `msg.toolName !== 'Agent'`, `part.name == 'Task'` (either operand
+#        order, newlines between operand and operator tolerated). The subject
+#        must end in a `tool` / `toolName` / `name` field — comparisons over
+#        other subjects (e.g. `message.role === 'Agent'`) are not tool-name
+#        checks and are not flagged.
+#      - membership over the literal: `x.includes('Task')`, `set?.has('Agent')`
+#      - membership over a collection literal containing the names:
+#        `['Task', 'Agent'].includes(tool)`, `new Set(['Task', 'Agent']).has(x)`
+#        (arrays spanning multiple lines included)
+#      - indexOf probes: `tool.indexOf('Task') !== -1`, `-1 !== x.indexOf('Agent')`
+#      - regex literals testing the alternation: `/^(Task|Agent)$/.test(tool)`
+#        (single-line literals)
+#      - `case 'Task':` labels
+#      Fixture data like `toolName: 'Task'` in playground registries is data,
 #      not a check, and does not match these patterns. A future legitimate
-#      non-tool 'Agent' literal comparison would need an explicit allowlist
-#      entry here.)
-#   2. PARENT_TASK_TOOLS in toolNames.ts must still recognize BOTH names —
-#      'Task' and 'Agent'. Dropping either silently breaks the other side of
-#      the rename in every consumer.
+#      non-tool comparison that still trips a pattern gets an explicit entry
+#      in the ALLOWLIST below (path substring + reason), so the exemption is
+#      reviewed in one place instead of hidden at the callsite.
+#   2. The PARENT_TASK_TOOLS declaration in toolNames.ts must still recognize
+#      BOTH names — 'Task' and 'Agent'. Dropping either silently breaks the
+#      other side of the rename in every consumer. The check is bound to the
+#      PARENT_TASK_TOOLS identifier (up to the `=` on its declaration line)
+#      and asserts both literals inside the parenthesized declaration block,
+#      so whitespace/newlines inside `new Set([...])` do not matter while an
+#      edit that drops a literal — or removes/rename the identifier — fails.
 #
 # Passes with one OK line; on violations lists file:line per rule and exits 1.
 # Optional argument: the repo root to scan (defaults to this repo) — used to
@@ -59,24 +75,103 @@ report() {
   fi
 }
 
+# Rule 1 allowlist: reviewed exemptions (path substrings, matched against the
+# scanned file paths). One entry per array element; keep the reason next to it.
+# Example: ALLOWLIST+=("apps/x/src/roles.ts # 'Agent' is a chat speaker here")
+ALLOWLIST=()
+
 # Rule 1: scattered parent-task-tool name checks anywhere in product code.
-scattered="$(grep -RInE \
-  "((===|!==|==|!=)[[:space:]]*[\"'](Task|Agent)[\"'])|([\"'](Task|Agent)[\"'][[:space:]]*(===|!==|==|!=))|(\.(includes|has)\([\"'](Task|Agent)[\"'][[:space:]]*\))|(case[[:space:]]+[\"'](Task|Agent)[\"'][[:space:]]*:)" \
-  --include='*.ts' --include='*.tsx' \
-  "$TARGET_DIR/packages" "$TARGET_DIR/apps" 2>/dev/null \
+# The file list mirrors the old grep sweep (ts/tsx under packages+apps,
+# toolNames.ts itself and test/build trees excluded); the perl scanner then
+# matches the shapes above over the whole file content, so comparisons and
+# collection literals spanning lines are seen too.
+files="$(find "$TARGET_DIR/packages" "$TARGET_DIR/apps" -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null \
   | grep -vF "$TOOL_NAMES_REL" \
   | grep -vE '__tests__|\.test\.|\.isolated\.|/dist/|/node_modules/|/generated/|/release/|/build/|/coverage/' \
   || true)"
-report "hardcoded 'Task'/'Agent' tool-name check — use isParentTaskTool / PARENT_TASK_TOOLS from @polo-ai/shared/utils/toolNames" \
-  "$scattered"
 
-# Rule 2: the central set must recognize both rename generations.
-for name in 'Task' 'Agent'; do
-  if ! grep -qE "Set\(\[[^]]*[\"']$name[\"']" "$TOOL_NAMES_FILE"; then
-    echo "lint:tool-name-checks: PARENT_TASK_TOOLS no longer recognizes '$name' — both rename generations (Task, Agent) must stay registered" >&2
-    fail=1
-  fi
-done
+if [ "${#ALLOWLIST[@]}" -gt 0 ] && [ -n "$files" ]; then
+  allowlist_file="$(mktemp "${TMPDIR:-/tmp}/poo417-toolnames-allowlist.XXXXXX")"
+  for entry in "${ALLOWLIST[@]}"; do
+    printf '%s\n' "${entry%%#*}" >> "$allowlist_file"
+  done
+  files="$(printf '%s\n' "$files" | grep -vF -f "$allowlist_file" || true)"
+  rm -f "$allowlist_file"
+fi
+
+if [ -n "$files" ]; then
+  scattered="$(printf '%s\n' "$files" | perl -e '
+    my $Q = "[\x27\x22]";
+    my @pats = (
+      [ "comparison against the Task/Agent literal",
+        qr{$Q(?:Task|Agent)$Q\s*(?:===|!==|==|!=)\s*[\w$()\[\].]*\b(?:toolName|tool|name)\b} ],
+      [ "comparison against the Task/Agent literal",
+        qr{[\w$()\[\].]*\b(?:toolName|tool|name)\b\s*(?:===|!==|==|!=)\s*$Q(?:Task|Agent)$Q} ],
+      [ "membership check over the Task/Agent literal",
+        qr{\.\s*(?:includes|has)\s*\(\s*$Q(?:Task|Agent)$Q} ],
+      [ "collection literal containing Task/Agent probed with includes/has/indexOf/some/find",
+        qr{\[[^][]*$Q(?:Task|Agent)$Q[^][]*\]\s*\.\s*(?:includes|has|indexOf|some|find)\b} ],
+      [ "new Set of Task/Agent probed with includes/has",
+        qr{new\s+Set\s*\(\s*\[[^][]*$Q(?:Task|Agent)$Q[^][]*\]\s*\)\s*\.\s*(?:includes|has)\b} ],
+      [ "indexOf probe for the Task/Agent literal",
+        qr{\.\s*indexOf\s*\(\s*$Q(?:Task|Agent)$Q\s*\)\s*(?:===|!==|==|!=|>)\s*-\s*1\b} ],
+      [ "indexOf probe for the Task/Agent literal",
+        qr{-\s*1\b\s*(?:===|!==|==|!=)\s*[\w$()\[\].]*\.\s*indexOf\s*\(\s*$Q(?:Task|Agent)$Q} ],
+      [ "regex literal over the Task/Agent alternation used with test/exec/match",
+        qr{/(?=[^/\n]*\bTask\b)(?=[^/\n]*\bAgent\b)(?=[^/\n]*\|)[^/\n]*/\s*\.\s*(?:test|exec|match)\b} ],
+      [ "case label over the Task/Agent literal",
+        qr{\bcase\s*$Q(?:Task|Agent)$Q\s*:} ],
+    );
+    while (my $file = <STDIN>) {
+      chomp $file;
+      next unless length $file;
+      open my $fh, "<", $file or next;
+      local $/;
+      my $src = <$fh>;
+      close $fh;
+      next unless defined $src;
+      for my $p (@pats) {
+        while ($src =~ /$p->[1]/g) {
+          my $line = 1 + (substr($src, 0, $-[0]) =~ tr/\n//);
+          print "$file:$line: $p->[0]\n";
+        }
+      }
+    }
+  ' 2>/dev/null || true)"
+  report "hardcoded 'Task'/'Agent' tool-name check — use isParentTaskTool / PARENT_TASK_TOOLS from @polo-ai/shared/utils/toolNames (or add a reviewed ALLOWLIST entry here)" \
+    "$scattered"
+fi
+
+# Rule 2: the central set must recognize both rename generations. Bound to the
+# PARENT_TASK_TOOLS identifier: everything between the identifier and the `=`
+# on its declaration line anchors the block; the parenthesized declaration is
+# then extracted with balanced-paren counting (whitespace/newline tolerant)
+# and must contain both literals verbatim.
+perl -e '
+  my $src = do { open my $fh, "<", $ARGV[0] or die "cannot open: $!\n"; local $/; <$fh> };
+  unless ($src =~ /PARENT_TASK_TOOLS\b[^\n=]*=/) {
+    print "PARENT_TASK_TOOLS declaration not found — the central parent task-tool registry is gone or was renamed\n";
+    exit 1;
+  }
+  my $i = $+[0];
+  my $depth = 0;
+  my $block = "";
+  while ($i < length($src) && length($block) < 4000) {
+    my $c = substr($src, $i, 1);
+    $block .= $c;
+    if ($c eq "(") { $depth++; }
+    elsif ($c eq ")") { $depth--; last if $depth <= 0; }
+    $i++;
+  }
+  my $bad = 0;
+  for my $name ("Task", "Agent") {
+    if ($block !~ /[\x27\x22]$name[\x27\x22]/) {
+      print "PARENT_TASK_TOOLS no longer recognizes $name — both rename generations (Task, Agent) must stay registered\n";
+      $bad = 1;
+    }
+  }
+  exit $bad;
+' "$TOOL_NAMES_FILE" >&2 || fail=1
 
 if [ "$fail" -eq 0 ]; then
   echo 'lint:tool-name-checks: OK — parent task-tool checks go through toolNames.ts, both rename generations registered'
