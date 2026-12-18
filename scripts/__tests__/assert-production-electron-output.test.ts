@@ -24,6 +24,7 @@ import { join } from 'node:path'
 import {
   assertBootstrapEntryArtifact,
   assertBootstrapEntryPoints,
+  assertBootstrapPreloadWithinBudget,
   assertDocumentTextWorkerChunkInMainOutput,
   assertFirstFramePlaceholderInBuiltIndexHtml,
   assertFirstScreenClosureSourceMapsContainNoLocales,
@@ -33,15 +34,18 @@ import {
   assertMainBundleBudgetAndMarkers,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
+  assertPreloadBundlesContainNoZod,
   assertRendererFontLicensesAreStaged,
   assertRendererHtmlFilesAreSelfContained,
   BOOTSTRAP_ENTRY_MAX_BYTES,
   BOOTSTRAP_ENTRY_POINT,
+  BOOTSTRAP_PRELOAD_MAX_BYTES,
   collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
   extraMetadataMainOf,
   findPiAgentImageMarkerProblems,
+  findZodMarkersInPreloadBundle,
   FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
   FORBIDDEN_RENDERER_HTML_STRINGS,
   LOCALE_SOURCE_MARKER,
@@ -49,6 +53,8 @@ import {
   MAIN_BUNDLE_MAX_BYTES,
   MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
+  PRELOAD_BUNDLE_FILES,
+  ZOD_PRELOAD_MARKERS,
   RENDERER_FONT_LICENSE_FILES,
   RENDERER_FONT_LICENSES_RELATIVE_DIR,
   SENTRY_SOURCE_MARKER,
@@ -756,6 +762,140 @@ describe('assert-production-electron-output (POO-413 bootstrap entry artifact + 
       expect(() => assertBootstrapEntryPoints(REPO_ROOT)).not.toThrow()
       const entry = assertBootstrapEntryArtifact(join(REPO_ROOT, 'apps/electron/dist'))
       expect(entry.bytes).toBeLessThanOrEqual(BOOTSTRAP_ENTRY_MAX_BYTES)
+    },
+  )
+})
+
+/**
+ * POO-422 (rule 01) — the preload bundles must be ZOD-FREE, and the
+ * cold-start bootstrap preload stays within its measured budget. The
+ * synthetic zod-containing fixture is the card's required failing case
+ * (PLD-02); the clean fixture proves the gate does not false-fire.
+ */
+describe('assert-production-electron-output (POO-422 preload zod-free + budget)', () => {
+  /** Write a clean (zod-free) fake bundle set shaped like the real dist. */
+  function writeCleanPreloadDist(dir: string): void {
+    for (const file of PRELOAD_BUNDLE_FILES) {
+      writeFileSync(join(dir, file), `/* minimal cjs stub for ${file} */\nmodule.exports = {}`)
+    }
+  }
+
+  it('positive: five clean preload bundles pass, all checked, byte total returned', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-zod-ok-'))
+    try {
+      writeCleanPreloadDist(root)
+      const result = assertPreloadBundlesContainNoZod(root)
+      expect(result.checked).toHaveLength(PRELOAD_BUNDLE_FILES.length)
+      expect(result.bytes).toBeGreaterThan(0)
+      expect(() => assertBootstrapPreloadWithinBudget(root, () => 338_731)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('negative: a synthetic bootstrap bundle carrying the zod issue-type literal fails, naming the marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-zod-literal-'))
+    try {
+      writeCleanPreloadDist(root)
+      // The synthetic zod-containing fixture: the minification-surviving
+      // marker (zod core emits `code: "invalid_type"` string literals).
+      writeFileSync(
+        join(root, 'bootstrap-preload.cjs'),
+        'var issue=function(input){payload.issues.push({code:"invalid_type",input})}',
+      )
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/invalid_type/)
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/bootstrap-preload\.cjs/)
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/POO-422 rule 01/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('negative: a bundle carrying the esbuild zod path banner fails (unminified leak shape)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-zod-banner-'))
+    try {
+      writeCleanPreloadDist(root)
+      writeFileSync(
+        join(root, 'app-sdk-preload.cjs'),
+        '// node_modules/zod/v4/core/core.js\nvar zodCore = {}',
+      )
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/node_modules\/zod\//)
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/app-sdk-preload\.cjs/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('negative: a marker in ANY preload bundle trips the gate (not just bootstrap)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-zod-secondary-'))
+    try {
+      writeCleanPreloadDist(root)
+      writeFileSync(join(root, 'browser-toolbar-preload.cjs'), 'var x="invalid_type"')
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/browser-toolbar-preload\.cjs/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when a preload bundle is missing or empty (a stale build cannot prove the negative)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-zod-missing-'))
+    try {
+      writeCleanPreloadDist(root)
+      rmSync(join(root, 'bootstrap-preload.cjs'))
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/MISSING or EMPTY/)
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/bootstrap-preload\.cjs/)
+      writeFileSync(join(root, 'bootstrap-preload.cjs'), '')
+      expect(() => assertPreloadBundlesContainNoZod(root)).toThrow(/MISSING or EMPTY/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('budget negative: a bootstrap preload over the measured budget fails (PLD-02 over-budget fake artifact)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-budget-big-'))
+    try {
+      writeCleanPreloadDist(root)
+      expect(() => assertBootstrapPreloadWithinBudget(root, () => BOOTSTRAP_PRELOAD_MAX_BYTES + 1)).toThrow(
+        new RegExp(`over the size budget.*${String(BOOTSTRAP_PRELOAD_MAX_BYTES)}`.replaceAll('(', '\\(').replaceAll(')', '\\)')),
+      )
+      expect(() => assertBootstrapPreloadWithinBudget(root, () => BOOTSTRAP_PRELOAD_MAX_BYTES + 1)).toThrow(
+        /POO-422/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('budget fails closed when the bootstrap bundle is missing', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo422-budget-missing-'))
+    try {
+      expect(() => assertBootstrapPreloadWithinBudget(root)).toThrow(/Bootstrap preload bundle MISSING/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the marker set and budget constants are sane (no placeholder / no weak marker)', () => {
+    expect(ZOD_PRELOAD_MARKERS).toContain('invalid_type')
+    expect(ZOD_PRELOAD_MARKERS).toContain('node_modules/zod/')
+    for (const marker of ZOD_PRELOAD_MARKERS) expect(marker.length).toBeGreaterThan(3)
+    expect(Number.isFinite(BOOTSTRAP_PRELOAD_MAX_BYTES)).toBe(true)
+    // The measured slim bundle is ~339 KB; the budget must sit near it, not
+    // at the pre-POO-422 1.35 MB (which would let the fat bundle back in).
+    expect(BOOTSTRAP_PRELOAD_MAX_BYTES).toBeGreaterThan(300_000)
+    expect(BOOTSTRAP_PRELOAD_MAX_BYTES).toBeLessThan(600_000)
+  })
+
+  const realPreloadDist = join(REPO_ROOT, 'apps/electron/dist')
+  const allBundlesExist = PRELOAD_BUNDLE_FILES.every((file) => existsSync(join(realPreloadDist, file)))
+
+  it.skipIf(!allBundlesExist)(
+    'the REAL built preload output passes both gates',
+    () => {
+      const result = assertPreloadBundlesContainNoZod(realPreloadDist)
+      expect(result.checked).toHaveLength(PRELOAD_BUNDLE_FILES.length)
+      const budget = assertBootstrapPreloadWithinBudget(realPreloadDist)
+      expect(budget.bytes).toBeLessThanOrEqual(BOOTSTRAP_PRELOAD_MAX_BYTES)
     },
   )
 })
