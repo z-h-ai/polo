@@ -5,8 +5,11 @@
  * driven on a deterministic fake clock. The equivalence section runs the REAL
  * `processEvent` (handlers included) and proves a delta sequence applied
  * one-by-one and through the coalescer produce byte-identical session
- * content — several segments, a turnId change, the first delta, the last
- * delta before `complete`, two interleaved sessions.
+ * content — several segments, the first delta, the last delta before
+ * `complete`, two interleaved sessions. Each turn boundary in that sequence
+ * carries a `text_complete` BEFORE the next turn's deltas, so the coalescer's
+ * turnId-mismatch branch is exercised only by the coalescer-level rule 03
+ * test above, not through `processEvent` here.
  *
  * Run per-file: `bun test ./apps/electron/src/renderer/event-processor/__tests__/text-delta-coalescer.isolated.ts`
  */
@@ -254,6 +257,51 @@ describe('POO-421 B1 coalescer — timing rules', () => {
     clock.advance(10_000)
     expect(applied).toHaveLength(count)
     expect(clock.pendingTimerCount()).toBe(0)
+  })
+
+  it('review L1 dropAll: every pending buffer is discarded unlanded, all timers cancelled', () => {
+    const clock = createFakeClock()
+    const applied: TextDeltaEvent[] = []
+    const coalescer = createTextDeltaCoalescer(clock.deps, event => applied.push(event))
+
+    // Each session's first delta is a leading edge; the second defers.
+    coalescer.schedule('s1', delta('s1', 'one '))
+    coalescer.schedule('s1', delta('s1', 'one-deferred'))
+    coalescer.schedule('s2', delta('s2', 'two '))
+    coalescer.schedule('s2', delta('s2', 'two-deferred'))
+    expect(coalescer.hasPending('s1')).toBe(true)
+    expect(coalescer.hasPending('s2')).toBe(true)
+    expect(clock.pendingTimerCount()).toBe(2)
+
+    // Account exit / space switch: nothing lands, nothing lingers.
+    coalescer.dropAll()
+    expect(coalescer.hasPending('s1')).toBe(false)
+    expect(coalescer.hasPending('s2')).toBe(false)
+    clock.advance(10 * INTERVAL)
+    expect(applied.map(event => event.delta)).toEqual(['one ', 'two '])
+    expect(clock.pendingTimerCount()).toBe(0)
+  })
+
+  it('review N4: drop/dropAll forget the last-applied timestamp — a recreated session id opens on a fresh leading edge', () => {
+    const clock = createFakeClock()
+    const applied: TextDeltaEvent[] = []
+    const coalescer = createTextDeltaCoalescer(clock.deps, event => applied.push(event))
+
+    // s1 applies a leading edge at t=0; a delta 10 ms later defers.
+    coalescer.schedule('s1', delta('s1', 'first'))
+    coalescer.schedule('s1', delta('s1', ' inside window'))
+    expect(coalescer.hasPending('s1')).toBe(true)
+
+    // A live session that applied recently STILL defers (the window stands).
+    expect(coalescer.schedule('s1', delta('s1', ' another'))).toBe(true)
+
+    // After a drop (session deleted + recreated with the same id) the very
+    // next delta is a leading edge again — the dead session's window died
+    // with it, and the lastAppliedAt entry cannot grow without bound.
+    coalescer.drop('s1')
+    expect(coalescer.hasPending('s1')).toBe(false)
+    expect(coalescer.schedule('s1', delta('s1', 'reborn'))).toBe(false)
+    expect(applied.map(event => event.delta)).toEqual(['first', 'reborn'])
   })
 })
 

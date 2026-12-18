@@ -2,11 +2,12 @@
  * useTextDeltaCoalescer (POO-421 B1)
  *
  * Owns the renderer's text-delta coalescer in a ref and exposes the
- * schedule/flush/drop surface App.tsx's `onSessionEvent` handler routes
- * through. Kept OUT of `useEventProcessor.ts` on purpose (that file is being
- * touched by another card); `clearStreamingState` callers flush first via
- * `flush(sessionId)` before clearing the streaming accumulator, so a session
- * refresh/switch never lands stale text after the fresh state.
+ * schedule/flush/drop/dropAll surface App.tsx's `onSessionEvent` routing
+ * (routeAgentEvent) and teardown paths go through. Kept OUT of
+ * `useEventProcessor.ts` on purpose (that file is being touched by another
+ * card); `clearStreamingState` callers flush first via `flush(sessionId)`
+ * before clearing the streaming accumulator, so a session refresh/switch
+ * never lands stale text after the fresh state.
  *
  * The applier is captured in a ref: the coalescer always commits through the
  * CURRENT `commitAgentEvent` closure (same commit path as non-deferred
@@ -27,8 +28,8 @@ export interface UseTextDeltaCoalescerResult {
   flush: (sessionId: string) => void
   /** Discard the session's pending buffer (session deleted). */
   drop: (sessionId: string) => void
-  /** True while the session has a pending (deferred) buffer. */
-  hasPending: (sessionId: string) => boolean
+  /** Discard EVERY pending buffer (account exit / space switch — review L1). */
+  dropAll: () => void
 }
 
 export function useTextDeltaCoalescer(
@@ -41,7 +42,11 @@ export function useTextDeltaCoalescer(
   if (!coalescerRef.current) {
     coalescerRef.current = createTextDeltaCoalescer(
       {
-        now: () => Date.now(),
+        // Review L4: a monotonic clock — Date.now() jumps BACKWARD on wall
+        // clock corrections, which would stretch a trailing window by the
+        // size of the jump. performance.now() is monotonic (and mocked by
+        // the test runners' fake timers, so tests stay deterministic).
+        now: () => performance.now(),
         setTimer: (callback, delayMs) => setTimeout(callback, delayMs),
         clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       },
@@ -57,6 +62,6 @@ export function useTextDeltaCoalescer(
     }
   }, [])
 
-  const { schedule, flush, drop, hasPending } = coalescerRef.current
-  return { schedule, flush, drop, hasPending }
+  const { schedule, flush, drop, dropAll } = coalescerRef.current
+  return { schedule, flush, drop, dropAll }
 }

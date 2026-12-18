@@ -17,9 +17,12 @@
  *   fires;
  * - a delta whose `turnId` differs from the pending buffer's flushes the
  *   buffer first (thinking segments never bleed into each other);
- * - `flush` lands a pending buffer immediately (stop, complete, error,
- *   session switch, …); `flushAll` lands everything (teardown); `drop`
- *   discards a session's buffer (session deleted);
+ * - `flush` lands a pending buffer immediately (the App routing flushes
+ *   before every non-delta event: stop, complete, error, tool, status, …);
+ *   `flushAll` lands everything (teardown); `drop` discards a session's
+ *   buffer AND its last-applied timestamp (session deleted); `dropAll`
+ *   discards every buffer and timestamp (account exit / space switch —
+ *   text for sessions about to be evicted must neither land nor linger);
  * - different sessions coalesce independently.
  *
  * Equivalence guarantee: `handleTextDelta` is a pure concatenation, so a
@@ -70,8 +73,12 @@ export interface TextDeltaCoalescer {
   flush: (sessionId: string) => void
   /** Land every pending buffer (teardown). */
   flushAll: () => void
-  /** Discard the session's pending buffer without landing it (deleted session). */
+  /** Discard the session's pending buffer and last-applied timestamp
+   * without landing it (deleted session). */
   drop: (sessionId: string) => void
+  /** Discard EVERY pending buffer and last-applied timestamp without
+   * landing them (account exit / space switch). */
+  dropAll: () => void
   /** True while the session has a pending (deferred) buffer. */
   hasPending: (sessionId: string) => boolean
 }
@@ -144,14 +151,27 @@ export function createTextDeltaCoalescer(
     }
   }
 
+  // Review N4: the drop paths also forget the last-applied timestamp —
+  // otherwise the map grows with every session id ever seen, and a deleted
+  // + recreated id would inherit the dead session's throttle window.
   const drop = (sessionId: string): void => {
     const buffer = pending.get(sessionId)
-    if (!buffer) return
-    pending.delete(sessionId)
-    if (buffer.timer !== null) clearTimer(buffer.timer)
+    if (buffer) {
+      pending.delete(sessionId)
+      if (buffer.timer !== null) clearTimer(buffer.timer)
+    }
+    lastAppliedAt.delete(sessionId)
+  }
+
+  const dropAll = (): void => {
+    for (const buffer of pending.values()) {
+      if (buffer.timer !== null) clearTimer(buffer.timer)
+    }
+    pending.clear()
+    lastAppliedAt.clear()
   }
 
   const hasPending = (sessionId: string): boolean => pending.has(sessionId)
 
-  return { schedule, flush, flushAll, drop, hasPending }
+  return { schedule, flush, flushAll, drop, dropAll, hasPending }
 }

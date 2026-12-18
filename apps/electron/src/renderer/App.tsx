@@ -24,6 +24,7 @@ import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOpt
 import { defaultSessionOptions, mergeSessionOptions } from './hooks/useSessionOptions'
 import { generateMessageId } from '../shared/types'
 import { useEventProcessor } from './event-processor'
+import { routeAgentEvent } from './event-processor/route-agent-event'
 import { useTextDeltaCoalescer } from './event-processor/useTextDeltaCoalescer'
 import type { AgentEvent, Effect, TextDeltaEvent } from './event-processor'
 import { AppShell } from '@/components/app-shell/AppShell'
@@ -755,6 +756,24 @@ export default function App() {
     sessionOptionsRef.current = sessionOptions
   }, [sessionOptions])
 
+  // POO-421 B1: the per-session text-delta coalescer. Its applier routes into
+  // the event effect's `commitAgentEvent` through a ref (the commit function
+  // lives inside the event effect where handleEffects/handoffEventTypes are
+  // defined), so a merged delta goes through the EXACT same commit path as a
+  // non-deferred event. The instance survives re-renders; buffers land on
+  // unmount (flushAll).
+  // Review L2: the initial value THROWS — the event effect wires the ref
+  // before it registers onSessionEvent, so a silent no-op here would eat a
+  // whole buffer via landBuffer's delete-then-apply instead of exposing the
+  // unreachable path. (Placed above resetAccountScopedClientState because
+  // that teardown closes over dropAllTextDeltas — review L1.)
+  const commitTextDeltaRef = useRef<(event: TextDeltaEvent) => void>(() => {
+    throw new Error('commitTextDeltaRef applied before the event effect wired it')
+  })
+  const { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas, dropAll: dropAllTextDeltas } = useTextDeltaCoalescer(
+    (event) => commitTextDeltaRef.current(event),
+  )
+
   /**
    * Clears every account-scoped renderer projection (P70-BOOT-03): session
    * atoms, the pending permission/credential/question prompts, per-session
@@ -769,6 +788,13 @@ export default function App() {
    * the reset, which must truly forget).
    */
   const resetAccountScopedClientState = useCallback(() => {
+    // POO-421 B1 (review L1): every session atom is about to be evicted with
+    // the account — DISCARD the pending text-delta buffers instead of
+    // flushing them: ~100 ms later a flush would land text onto deleted
+    // atoms, and commitAgentEvent seeing `null` would create an empty
+    // processing session and re-add its atom (a ghost session). Drop, not
+    // flush: this text belongs to the account that is leaving.
+    dropAllTextDeltas()
     // A4 P3-4: initializeSessionsAtom already rewrites sessionMetaMapAtom and
     // sessionIdsAtom (and evicts stale atom-family entries) — the redundant
     // store.set pair that used to follow it is gone.
@@ -818,6 +844,7 @@ export default function App() {
   }, [
     applyPendingQuestions,
     commitBillingLatch,
+    dropAllTextDeltas,
     initializeSessions,
     resetBillingLatchLease,
     setDefaultLlmConnectionSlug,
@@ -922,17 +949,6 @@ export default function App() {
 
   // Event processor hook - handles all agent events through pure functions
   const { processAgentEvent, clearStreamingState } = useEventProcessor()
-
-  // POO-421 B1: the per-session text-delta coalescer. Its applier routes into
-  // the effect below's `commitAgentEvent` through a ref (the commit function
-  // lives inside the event effect where handleEffects/handoffEventTypes are
-  // defined), so a merged delta goes through the EXACT same commit path as a
-  // non-deferred event. The instance survives re-renders; buffers land on
-  // unmount (flushAll).
-  const commitTextDeltaRef = useRef<(event: TextDeltaEvent) => void>(() => {})
-  const { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas } = useTextDeltaCoalescer(
-    (event) => commitTextDeltaRef.current(event),
-  )
 
   const syncSessionOptionsFromSession = useCallback((session: Session) => {
     setSessionOptions(prev => {
@@ -1047,6 +1063,12 @@ export default function App() {
           // block latch — the same sweep must preserve billing-blocked drafts
           // so the restore prompt is reachable once the block lifts. Account
           // resets (resetAccountScopedClientState) deliberately omit the flag.
+          // POO-421 B1 (review L1): a space switch rewrites the session
+          // population below — DISCARD the pending text-delta buffers first
+          // (drop, not flush): text deferred for a session the new list does
+          // not contain must neither land onto an evicted atom nor ghost a
+          // processing session back into the shell.
+          dropAllTextDeltas()
           initializeSessions(loadedSessions, { keepBillingDrafts: true })
 
           // Hydrate pending agent questions from the snapshot — fill holes
@@ -1143,7 +1165,7 @@ export default function App() {
       setSessionLoadError(formatSessionLoadFailure(err))
       setSessionsLoaded(true)
     }
-  }, [initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
+  }, [dropAllTextDeltas, initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
 
   // POO-415: single-flight wrapper — see sessionsLoadInFlightRef above.
   const loadSessionsFromServer = useCallback(async () => {
@@ -2280,6 +2302,13 @@ export default function App() {
       commitAgentEvent(event, event.sessionId, windowWorkspaceId ?? '')
     }
 
+    // POO-421 B1 (review M1): the routing rules (delta→schedule /
+    // deleted→drop / other→flush-then-commit) live in the pure
+    // routeAgentEvent — unit-owned, see
+    // event-processor/__tests__/route-agent-event.isolated.ts. The port
+    // binds the stable coalescer methods for the effect's routing calls.
+    const coalescerPort = { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas }
+
     const cleanup = window.electronAPI.onSessionEvent((event: SessionEvent) => {
       if (!('sessionId' in event)) return
 
@@ -2312,9 +2341,14 @@ export default function App() {
       }
 
       if (event.type === 'session_deleted') {
-        // POO-421 B1: the session is gone — discard its pending text-delta
-        // buffer instead of landing text into a deleted session.
-        dropTextDeltas(sessionId)
+        // POO-421 B1 (review M1): the deleted session's pending text-delta
+        // buffer is DISCARDED by the router (never landed into a removed
+        // atom — landing it would resurrect a ghost session). session_deleted
+        // is not an AgentEvent, so the commit sink is unreachable for it; the
+        // guard below would explode loudly if the router ever changed that.
+        routeAgentEvent(event, sessionId, coalescerPort, () => {
+          throw new Error('routeAgentEvent must never commit a session_deleted event')
+        })
         // Deletion is a terminal state: the pending question (if any) expires —
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
@@ -2379,20 +2413,17 @@ export default function App() {
         }))
       }
 
-      // POO-421 B1 (rules 01–03): only `text_delta` coalesces. `schedule`
-      // applies a leading-edge delta immediately through `commitAgentEvent`
-      // (returns without a second commit) and merges deltas inside the
-      // STREAM_TEXT_COMMIT_MIN_INTERVAL_MS window into ONE event that lands
-      // through the same function when the timer fires. Any OTHER event
-      // lands the session's pending deltas FIRST, so start / tool / status /
-      // complete / error / stop / handoff events keep their order relative
-      // to the text that preceded them.
-      if (agentEvent.type === 'text_delta') {
-        scheduleTextDelta(sessionId, agentEvent)
-        return
-      }
-      flushTextDeltas(sessionId)
-      commitAgentEvent(agentEvent, sessionId, workspaceId)
+      // POO-421 B1 (rules 01–03, review M1): routeAgentEvent owns the
+      // delta/flush discipline — only `text_delta` coalesces (schedule
+      // applies the leading edge through commitAgentEvent and merges the
+      // STREAM_TEXT_COMMIT_MIN_INTERVAL_MS window into ONE landing); any
+      // OTHER event lands the session's pending deltas FIRST, so start /
+      // tool / status / complete / error / stop / handoff events keep their
+      // order relative to the text that preceded them. A failing flush is
+      // logged and swallowed (review L3): the triggering event — a
+      // complete/error a session cannot recover without — still commits.
+      routeAgentEvent(agentEvent, sessionId, coalescerPort, (routed) =>
+        commitAgentEvent(routed, sessionId, workspaceId))
     })
 
     return cleanup
