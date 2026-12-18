@@ -760,7 +760,11 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * chunk): 6,717,322 bytes (15 files), ×1.05 rounded → 7,053,312 (the gate
  * value until the A3 move); the A1/A2 baseline WITHOUT the SDK move measured
  * 6,842,283 bytes with 108 `@sentry/*` sources across the closure chunk maps,
- * zero after the move. Before that, measured AFTER R1–R5 landed (POO-414
+ * zero after the move. The A2-era note claimed only the two SDK-carrying
+ * chunks changed (−124,928 bytes) and "nothing else moved" — off by 33 bytes
+ * (the totals differ by 124,961): `@polo-ai/shared/diagnostics/sanitize` left
+ * the closure with the SDK init and now lives behind `sentry-lazy` too
+ * (POO-420 round 2 B2). Before that, measured AFTER R1–R5 landed (POO-414
  * branch, 2026-12-17): 7,612,171 bytes; after the review fix replaced the
  * last lucide-react namespace import (WorkbenchAccountMenu explicit icon
  * map): 6,804,839 bytes (15 files) → ×1.05 rounded → 7,145,472 (the gate
@@ -850,12 +854,41 @@ export function assertFirstScreenStaticClosureWithinBudget(
 
 /**
  * POO-420 A2 — the marker that must appear in NO first-screen closure source
- * map: the `@sentry/*` packages moved behind the lazy `sentry-lazy` chunk, so
- * any `node_modules/@sentry/` source in a closure chunk's map means a static
- * import dragged the SDK back into the startup path. Checked on the raw map
- * text, so both the `sources` paths and any inlined `sourcesContent` match.
+ * map's `sources` array: the `@sentry/*` packages moved behind the lazy
+ * `sentry-lazy` chunk, so any `node_modules/@sentry/` source in a closure
+ * chunk's map means a static import dragged the SDK back into the startup
+ * path (POO-420 round 2 B3: matched against the PARSED `sources` array, not
+ * the raw map text — a comment mentioning the marker, or `sourcesContent`
+ * quoting our own sources that mention it, must not trip the gate).
  */
 export const SENTRY_SOURCE_MARKER = 'node_modules/@sentry/'
+
+/**
+ * The `sources` array of one chunk's source map, parsed (POO-420 round 2 B3).
+ * `null` means the map cannot prove anything: unreadable, not JSON, or
+ * without a `sources` array — the gates fail closed on that.
+ */
+function parseSourceMapSources(mapPath: string, readFile: (path: string) => string): string[] | null {
+  let map: string
+  try {
+    map = readFile(mapPath)
+  } catch {
+    return null
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(map)
+  } catch {
+    return null
+  }
+  const sources = (parsed as { sources?: unknown } | null)?.sources
+  return Array.isArray(sources) ? sources.filter((source): source is string => typeof source === 'string') : null
+}
+
+/** Whether one parsed map carries a marker in its `sources` array. */
+function mapSourcesContainMarker(sources: string[] | null, marker: string): boolean {
+  return sources?.some((source) => source.includes(marker)) ?? false
+}
 
 /**
  * POO-420 A2 (rule 11) — every JS chunk of the first-screen STATIC closure
@@ -877,17 +910,15 @@ export function assertFirstScreenClosureSourceMapsContainNoSentry(
   const problems: string[] = []
   for (const jsFile of jsFiles) {
     const mapPath = `${jsFile}.map`
-    let map: string
-    try {
-      map = readFile(mapPath)
-    } catch {
+    const sources = parseSourceMapSources(mapPath, readFile)
+    if (sources === null) {
       problems.push(
-        `${mapPath}: sourcemap MISSING for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the SDK stayed out of the closure (POO-420 A2).`,
+        `${mapPath}: sourcemap MISSING, UNPARSEABLE, or without a sources array for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the SDK stayed out of the closure (POO-420 A2).`,
       )
       continue
     }
     checked.push(mapPath)
-    if (map.includes(SENTRY_SOURCE_MARKER)) {
+    if (mapSourcesContainMarker(sources, SENTRY_SOURCE_MARKER)) {
       problems.push(
         `${mapPath}: the first-screen closure's source map carries "@sentry/" sources ("${SENTRY_SOURCE_MARKER}" found) — a static import dragged the renderer Sentry SDK back into the startup path (POO-420 A2): it belongs behind lib/sentry-lazy.ts (dynamic import); find the static import and rebuild.`,
       )
@@ -902,22 +933,40 @@ export function assertFirstScreenClosureSourceMapsContainNoSentry(
 }
 
 /**
- * POO-420 A3 (rule 16) — the marker that must appear in NO first-screen
- * closure source map: the seven UI languages' message bundles moved out of
- * the main window's entry graph (`registry.ts` now carries per-language
- * dynamic-import loaders, and the sync setup reads `messages-static`, which
- * only the main process / server-core / CLI / secondary renderer entries may
- * reach). Any `i18n/locales/` source in a closure chunk's map means a static
- * import dragged a language pack back into the startup path. Checked on the
- * raw map text, so both the `sources` paths and any inlined `sourcesContent`
- * match — same raw-scan convention as the A2 sentry gate above.
+ * POO-420 A3 (rule 16) — markers that must appear in NO first-screen closure
+ * source map's `sources` array. The seven UI languages' message bundles moved
+ * out of the main window's entry graph (`registry.ts` now carries per-language
+ * dynamic-import loaders), and `messages-static` / `translate-static` are
+ * reachable only from the main process / server-core / CLI / secondary
+ * renderer entries.
+ *
+ * POO-420 round 2 C1 — this map scan is a SECONDARY, best-effort gate, and it
+ * is blind to the locale JSON itself: every shipped language pack is far over
+ * Vite's 10 kB JSON threshold, so the bundler emits it as a `JSON.parse(…)`
+ * virtual module with an EMPTY map `mappings`, and the JSON module appears in
+ * NO chunk map's `sources`/`sourcesContent`. The gate that really pins the
+ * rule is {@link assertLocaleLazyChunksOutsideFirstScreenClosure} (the Vite
+ * manifest must name one lazy chunk per registered language, outside the
+ * closure). What THIS gate can still see are the TypeScript modules a static
+ * import would drag in — a `messages-static` / `translate-static` source in a
+ * closure chunk's map — plus the (hypothetical, sub-threshold) `i18n/locales/`
+ * module paths. Matched against the PARSED `sources` array, not the raw map
+ * text (round 2 B3).
  */
 export const LOCALE_SOURCE_MARKER = 'i18n/locales/'
 
+/** The static message modules the closure must never reach (round 2 C1). */
+export const LOCALE_STATIC_MODULE_MARKERS: readonly string[] = [
+  'i18n/messages-static',
+  'i18n/translate-static',
+]
+
 /**
  * POO-420 A3 (rule 16) — every JS chunk of the first-screen STATIC closure
- * must have a source map, and none of them may carry `i18n/locales/` sources.
- * Fail closed on a missing map (an unreadable map cannot prove the negative).
+ * must have a source map, and none of them may carry locale-pack sources.
+ * Secondary gate (see the marker comment above): the manifest-based lazy
+ * chunk assertion is the primary defense. Fail closed on a missing map (an
+ * unreadable map cannot prove the negative).
  */
 export function assertFirstScreenClosureSourceMapsContainNoLocales(
   rendererDistDir: string,
@@ -934,19 +983,20 @@ export function assertFirstScreenClosureSourceMapsContainNoLocales(
   const problems: string[] = []
   for (const jsFile of jsFiles) {
     const mapPath = `${jsFile}.map`
-    let map: string
-    try {
-      map = readFile(mapPath)
-    } catch {
+    const sources = parseSourceMapSources(mapPath, readFile)
+    if (sources === null) {
       problems.push(
-        `${mapPath}: sourcemap MISSING for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the language packs stayed out of the closure (POO-420 A3).`,
+        `${mapPath}: sourcemap MISSING, UNPARSEABLE, or without a sources array for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the language packs stayed out of the closure (POO-420 A3).`,
       )
       continue
     }
     checked.push(mapPath)
-    if (map.includes(LOCALE_SOURCE_MARKER)) {
+    const marker = [LOCALE_SOURCE_MARKER, ...LOCALE_STATIC_MODULE_MARKERS].find((needle) =>
+      mapSourcesContainMarker(sources, needle),
+    )
+    if (marker !== undefined) {
       problems.push(
-        `${mapPath}: the first-screen closure's source map carries a UI language pack ("${LOCALE_SOURCE_MARKER}" found) — a static import dragged a locale bundle back into the startup path (POO-420 A3): registry.ts must only expose the per-language load() dynamic imports, and only main-process/server-core/CLI/secondary-renderer code may reach messages-static / translate-static; find the static import and rebuild.`,
+        `${mapPath}: the first-screen closure's source map carries a UI language pack ("${marker}" found) — a static import dragged locale data back into the startup path (POO-420 A3): registry.ts must only expose the per-language load() dynamic imports, and only main-process/server-core/CLI/secondary-renderer code may reach messages-static / translate-static; find the static import and rebuild.`,
       )
     }
   }
@@ -963,14 +1013,20 @@ export function assertFirstScreenClosureSourceMapsContainNoLocales(
  * outside the first-screen closure. Located through the Vite manifest (the
  * authoritative record of what the bundler emitted per module): each
  * `i18n/locales/<code>.json` must appear as a manifest entry whose output
- * file exists and is NOT part of the first-screen static closure. NOT via the
- * chunk source maps — the real build emits the JSON chunks with EMPTY map
- * `sources` (JSON content carries no mapping segments), so a map scan cannot
- * identify them. A language chunk missing entirely means a switch to that
+ * file exists and is NOT part of the first-screen static closure.
+ *
+ * POO-420 round 2 C1: this is the PRIMARY locale gate — the one that really
+ * catches a regression. The source-map scan
+ * ({@link assertFirstScreenClosureSourceMapsContainNoLocales}) is blind to
+ * the locale JSON itself (over Vite's 10 kB JSON threshold the pack becomes a
+ * `JSON.parse(…)` virtual module with empty map `mappings`, appearing in no
+ * chunk map's `sources`), so a language chunk folded back INTO the closure
+ * would only show up HERE: the manifest entry's output file would be part of
+ * the closure. A language chunk missing entirely means a switch to that
  * language shows English strings; a chunk folded INTO the closure means the
- * pack is back on the startup path (the no-locales gate above also fails
- * then — this one pins the positive for all `LOCALE_REGISTRY` codes, so
- * adding a language cannot silently ship without its chunk).
+ * pack is back on the startup path. This gate pins the positive for all
+ * `LOCALE_REGISTRY` codes, so adding a language cannot silently ship without
+ * its chunk.
  */
 export function assertLocaleLazyChunksOutsideFirstScreenClosure(
   rendererDistDir: string,
@@ -1028,9 +1084,15 @@ export const FIRST_FRAME_PLACEHOLDER_ID = '_boot_splash'
  * POO-420 A1 (rule 11) — the BUILT index.html must carry the first-frame
  * placeholder (the old `#_loader` spinner started at opacity:0 and faded in
  * 0.3s late, so the real first frame waited for React), and the placeholder's
- * own style must paint immediately: no `opacity:0`, no `animation-delay`, and
- * no `animation` shorthand (which can smuggle a delay: `animation: fade 0.4s
- * 0.3s forwards`).
+ * own style must paint immediately: no `opacity:0`, no `visibility:hidden`,
+ * no `display:none`, no `animation-delay`, and no `animation` shorthand
+ * (which can smuggle a delay: `animation: fade 0.4s 0.3s forwards`).
+ *
+ * POO-420 round 2 B3: the rules are checked across EVERY style source the
+ * page carries — every inline `<style>` block mentioning the placeholder
+ * (the old code took only the FIRST such block) and every linked stylesheet
+ * (the built `index-*.css`), not just the inline block. Patterns are
+ * case-insensitive.
  */
 export function assertFirstFramePlaceholderInBuiltIndexHtml(
   rendererDistDir: string,
@@ -1051,26 +1113,44 @@ export function assertFirstFramePlaceholderInBuiltIndexHtml(
       `Built index.html carries no first-frame placeholder (no id="${placeholderId}" in ${htmlPath}) — the cold-start first frame would wait for the React splash again; keep the placeholder markup in apps/electron/src/renderer/index.html (POO-420 A1).`,
     )
   }
-  const styleBlocks = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!)
-  const placeholderStyle = styleBlocks.find((block) => block.includes(`#${placeholderId}`))
-  if (placeholderStyle === undefined) {
+  // Every CSS fragment that styles the placeholder: per-rule bodies from the
+  // inline blocks (each rule separately, so an unrelated rule sharing a block
+  // cannot trip the check) plus per-rule bodies from every linked stylesheet.
+  const placeholderRulePattern = new RegExp(`#${placeholderId}[^{}]*\\{[^}]*\\}`, 'g')
+  const inlineBlocks = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!)
+  const fragments: string[] = inlineBlocks.flatMap((block) => block.match(placeholderRulePattern) ?? [])
+  const stylesheetHrefs = [...html.matchAll(/<link[^>]*rel="stylesheet"[^>]*>/g)]
+    .map((match) => match[0]?.match(/href="([^"]*)"/)?.[1])
+    .filter((href): href is string => typeof href === 'string' && !/^(https?:)?\/\//.test(href) && !href.startsWith('data:'))
+  for (const href of stylesheetHrefs) {
+    const cssPath = join(rendererDistDir, decodeURIComponent(href.replace(/^\.\//, '')))
+    let css: string
+    try {
+      css = readFile(cssPath)
+    } catch {
+      throw new Error(
+        `Built index.html links a stylesheet that cannot be read (${cssPath}) — the placeholder's paint rules cannot be checked there (POO-420 A1 gate).`,
+      )
+    }
+    fragments.push(...(css.match(placeholderRulePattern) ?? []))
+  }
+  if (fragments.length === 0) {
     throw new Error(
-      `Built index.html has the placeholder markup but no inline <style> mentioning "#${placeholderId}" — the placeholder cannot paint immediately (POO-420 A1).`,
+      `Built index.html has the placeholder markup but no inline <style> block or linked stylesheet carries a "#${placeholderId}" rule — the placeholder cannot paint immediately (POO-420 A1).`,
     )
   }
   const problems: string[] = []
-  if (/opacity:\s*0/.test(placeholderStyle)) {
-    problems.push('opacity:0 (the placeholder must be visible on first paint)')
+  const expectProblem = (pattern: RegExp, label: string): void => {
+    if (fragments.some((fragment) => pattern.test(fragment))) problems.push(label)
   }
-  if (/animation-delay/i.test(placeholderStyle)) {
-    problems.push('animation-delay (no delayed appearance)')
-  }
-  if (/animation\s*:/i.test(placeholderStyle)) {
-    problems.push('animation shorthand (a shorthand can smuggle a delay, e.g. "animation: fade 0.4s 0.3s forwards")')
-  }
+  expectProblem(/opacity:\s*0(?:[;\s}]|$)/i, 'opacity:0 (the placeholder must be visible on first paint)')
+  expectProblem(/visibility:\s*hidden/i, 'visibility:hidden (the placeholder must be visible on first paint)')
+  expectProblem(/display:\s*none/i, 'display:none (the placeholder must be visible on first paint)')
+  expectProblem(/animation-delay/i, 'animation-delay (no delayed appearance)')
+  expectProblem(/animation\s*:/i, 'animation shorthand (a shorthand can smuggle a delay, e.g. "animation: fade 0.4s 0.3s forwards")')
   if (problems.length > 0) {
     throw new Error(
-      `First-frame placeholder style is delayed instead of immediate: ${problems.join('; ')} — in ${htmlPath} (POO-420 A1): the placeholder must paint with the document, like SplashScreen's rest state.`,
+      `First-frame placeholder style is delayed or hidden instead of immediate: ${problems.join('; ')} — in ${htmlPath} (POO-420 A1): the placeholder must paint with the document, like SplashScreen's rest state.`,
     )
   }
   return { placeholderId }

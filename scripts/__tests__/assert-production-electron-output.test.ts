@@ -45,6 +45,7 @@ import {
   FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
   FORBIDDEN_RENDERER_HTML_STRINGS,
   LOCALE_SOURCE_MARKER,
+  LOCALE_STATIC_MODULE_MARKERS,
   MAIN_BUNDLE_MAX_BYTES,
   MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
@@ -917,6 +918,12 @@ describe('assert-production-electron-output (POO-414 R6 first-screen gates)', ()
     const result = assertFirstScreenStaticClosureWithinBudget(rendererDist)
     expect(result.bytes).toBeGreaterThan(0)
     expect(result.bytes).toBeLessThanOrEqual(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)
+    // POO-420 (round 2 C6): the real-output spot-check covers the A2/A3
+    // closure gates and the locale lazy-chunk gate too — the gates the
+    // `--require-output` run asserts, exercised on the same tree.
+    expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(rendererDist)).not.toThrow()
+    expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(rendererDist)).not.toThrow()
+    expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(rendererDist)).not.toThrow()
   })
 
   it('staged OFL font license texts pass the license gate', () => {
@@ -995,6 +1002,9 @@ describe('assert-production-electron-output (POO-420 closure source maps + first
       'index.html': { file: 'assets/index-entry.js', imports: [] },
     }))
     writeFileSync(join(dir, 'assets', 'index-entry.js'), 'entry')
+    // The built page links `./assets/index-entry.css` (the compiled index.css)
+    // — the placeholder gate reads it, so the fixture carries one (round 2 B3).
+    writeFileSync(join(dir, 'assets', 'index-entry.css'), ':root { color-scheme: dark; }')
   }
 
   /** Closure fixture like the POO-414 one, plus a source map per static chunk. */
@@ -1048,14 +1058,30 @@ describe('assert-production-electron-output (POO-420 closure source maps + first
       }
     })
 
-    it('negative: an inlined @sentry sourcesContent trips the gate too (raw-map scan)', () => {
-      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-inline-'))
+    it('negative: an unparseable or sources-less map fails closed (round 2 B3)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-broken-'))
+      try {
+        writeClosureWithMaps(root, 'not json at all')
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/UNPARSEABLE/)
+        writeClosureWithMaps(root, '{"version":3}') // a map without a sources array
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/sources array/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    // Round 2 B3: the gate parses the `sources` ARRAY — an inlined
+    // `sourcesContent` that merely QUOTES Polo source mentioning the marker
+    // (a comment in our own code) must not trip it, and neither may the
+    // marker appear anywhere else in the raw map text.
+    it('does not false-positive on a sourcesContent-only marker mention (round 2 B3)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-maps-contentonly-'))
       try {
         writeClosureWithMaps(
           root,
-          `{"sources":["app.ts"],"sourcesContent":["import x from 'file:node_modules/@sentry/react'"]}`,
+          `{"sources":["app.ts"],"sourcesContent":["// never import node_modules/@sentry/ statically"]}`,
         )
-        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).toThrow(/POO-420 A2/)
+        expect(() => assertFirstScreenClosureSourceMapsContainNoSentry(root)).not.toThrow()
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
@@ -1112,6 +1138,50 @@ describe('assert-production-electron-output (POO-420 closure source maps + first
       try {
         writeBuiltIndex(root, IMMEDIATE_INDEX_HTML.replace(PLACEHOLDER_STYLE, ''))
         expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/no inline <style>/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    // Round 2 B3: the hidden/delayed rules are checked in EVERY style source
+    // — the second inline block too, and the linked built stylesheet — and
+    // case-insensitively.
+    it('negative: hidden placeholder rules fail in every style source — the second block and the linked CSS', () => {
+      const hiddenRules = [
+        '#_boot_splash { VISIBILITY: hidden; }',
+        '#_boot_splash { DISPLAY: NONE; }',
+        '#_boot_splash { Opacity:0 }',
+      ]
+      const withStylesheetLink = `${IMMEDIATE_INDEX_HTML}<link rel="stylesheet" href="./assets/index-entry.css">`
+      for (const rule of hiddenRules) {
+        // A SECOND inline block mentioning the placeholder (the first-block
+        // scan would have missed it).
+        const root = mkdtempSync(join(tmpdir(), 'poo420-splash-second-block-'))
+        try {
+          const html = `${IMMEDIATE_INDEX_HTML}<style>${rule}</style>`
+          writeBuiltIndex(root, html)
+          expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/visible on first paint|delayed/)
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+        // The linked built stylesheet.
+        const cssRoot = mkdtempSync(join(tmpdir(), 'poo420-splash-linked-css-'))
+        try {
+          writeBuiltIndex(cssRoot, withStylesheetLink)
+          writeFileSync(join(cssRoot, 'assets', 'index-entry.css'), `${rule}\n:root { color-scheme: dark; }`)
+          expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(cssRoot)).toThrow(/visible on first paint|delayed/)
+        } finally {
+          rmSync(cssRoot, { recursive: true, force: true })
+        }
+      }
+    })
+
+    it('negative: a linked stylesheet that cannot be read fails closed (its rules cannot be checked)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-splash-css-missing-'))
+      try {
+        writeBuiltIndex(root, `${IMMEDIATE_INDEX_HTML}<link rel="stylesheet" href="./assets/index-entry.css">`)
+        rmSync(join(root, 'assets', 'index-entry.css'))
+        expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/stylesheet that cannot be read/)
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
@@ -1179,13 +1249,53 @@ describe('assert-production-electron-output (POO-420 closure source maps + first
       }
     })
 
-    it('negative: a closure chunk map carrying an i18n/locales source fails, naming the map', () => {
+    // Round 2 C1: the shipped locale JSONs are far over Vite's 10 kB JSON
+    // threshold, so a real build emits them as JSON.parse(…) virtual modules
+    // that appear in NO chunk map's sources — a `i18n/locales/*.json` source
+    // in a map is not a shape a real build produces. The realistic leak shape
+    // this gate can see is the STATIC message module a closure module would
+    // drag in (`messages-static` / `translate-static`), so that is the
+    // negative fixture.
+    it('negative: a closure chunk map carrying a static locale-message module fails, naming the map', () => {
       const root = mkdtempSync(join(tmpdir(), 'poo420-locale-maps-leak-'))
       try {
-        writeClosureAndLocaleChunks(root, { vendorMapContent: `{"sources":["../../packages/shared/src/${LOCALE_SOURCE_SUFFIX('zh-Hans')}"]}` })
+        writeClosureAndLocaleChunks(root, {
+          vendorMapContent: `{"sources":["../../packages/shared/src/${LOCALE_STATIC_MODULE_MARKERS[0]}.ts"]}`,
+        })
         expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/POO-420 A3/)
-        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(new RegExp(LOCALE_SOURCE_MARKER.replaceAll('/', '\\/')))
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(new RegExp(LOCALE_STATIC_MODULE_MARKERS[0]!.replaceAll('/', '\\/')))
         expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/vendor-abc\.js\.map/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: an unparseable or sources-less map fails closed (round 2 B3)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-maps-broken-'))
+      try {
+        writeClosureAndLocaleChunks(root, { vendorMapContent: 'not json at all' })
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/UNPARSEABLE/)
+        writeClosureAndLocaleChunks(root, { vendorMapContent: '{"version":3}' })
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/sources array/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('does not false-positive on a sourcesContent-only locale marker mention (round 2 C6)', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-maps-contentonly-'))
+      try {
+        writeClosureAndLocaleChunks(root, {
+          vendorMapContent: `{"sources":["app.ts"],"sourcesContent":["// the gate watches i18n/locales/ paths"]}`,
+        })
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).not.toThrow()
+        // The JSON-path marker stays live for source PATHS (sub-threshold
+        // locale modules) even though the shipped packs are over the JSON
+        // threshold — round 2 C1.
+        writeClosureAndLocaleChunks(root, {
+          vendorMapContent: `{"sources":["../../packages/shared/src/${LOCALE_SOURCE_SUFFIX('zh-Hans')}"]}`,
+        })
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/POO-420 A3/)
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
@@ -1251,7 +1361,9 @@ describe('assert-production-electron-output (POO-420 closure source maps + first
     it('negative: a locale chunk absent from the build output fails closed', () => {
       const root = mkdtempSync(join(tmpdir(), 'poo420-locale-chunks-stale-'))
       try {
-        writeClosureAndLocaleChunks(root, { localeCodes: [...LOCALE_CODES, 'zz-FUTURE'] })
+        // (Round 2 C1: the old fixture also listed a 'zz-FUTURE' code the gate
+        // never looks at — the gate iterates LOCALE_REGISTRY only.)
+        writeClosureAndLocaleChunks(root, { localeCodes: LOCALE_CODES })
         rmSync(join(root, 'assets', 'locale-ja.js'))
         expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/MISSING or EMPTY/)
         expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/locale-ja\.js/)
