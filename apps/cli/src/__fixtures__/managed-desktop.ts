@@ -55,6 +55,11 @@ const admin = Bun.serve({ port: 0, async fetch(req) {
     for (const name of await readdir(join(root, 'assistant-billing')).catch(() => [])) if (name.endsWith('.json')) outbox.push(JSON.parse(await readFile(join(root, 'assistant-billing', name), 'utf8')))
     return Response.json({ providerCalls, billing, bodies: providerBodies, secretsOnDisk, space, accountId, personal, enterprise, outbox, missingRoutes, executions: executionState() })
   }
+  // POO-409 W1: the client probes the assistant billing capability versions on
+  // the PUBLIC auth config before every admission, and the probe deliberately
+  // carries no access token. This fixture speaks the legacy two-step, so it
+  // answers the historical shape with no assistant flags.
+  if (url.pathname === '/api/auth/config') return Response.json({ phoneAuthEnabled: true, browserLoginEnabled: false })
   if (req.headers.get('authorization') !== 'Bearer fixture-admin-token') return Response.json({ error: 'UNAUTHORIZED', message: 'fixture auth required' }, { status: 401 })
   const input = ['POST', 'PATCH'].includes(req.method) ? await req.json() as any : undefined
   if (url.pathname === '/api/me/circles') return Response.json({ circles: [] })
