@@ -1204,8 +1204,14 @@ describe('LOCAL_ACCESS_GUIDANCE wording (POO-425)', () => {
   it('no guidance tells the model to ask for attachments or pasted paths', () => {
     for (const value of Object.values(LOCAL_ACCESS_GUIDANCE)) {
       const text = typeof value === 'string' ? value : (value as (a: string, b?: string) => string)('某位置', '操作数');
+      // A prohibition ("Do not ask the user to attach …") IS the rule, not a
+      // violation: only affirmative sentences are checked against the list.
+      const affirmative = text
+        .split(/(?<=[.!?])\s+/)
+        .filter((sentence) => !/^(do not|never)\b/i.test(sentence))
+        .join(' ');
       for (const pattern of FORBIDDEN) {
-        expect(text).not.toMatch(pattern);
+        expect(affirmative).not.toMatch(pattern);
       }
     }
   });
