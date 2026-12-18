@@ -32,7 +32,10 @@ export class InputErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
-    console.error('[InputErrorBoundary] Composer crashed:', error)
+    // POO-420 review item 4: capture FIRST. Sentry's console integration
+    // promotes every `console.error` into its own exception event — a capture
+    // made after this line would be dropped as "already captured", so the
+    // tagged event (`errorSource: chat-input`) would never reach reporting.
     captureException(error, {
       tags: { errorSource: 'chat-input' },
       extra: {
@@ -40,6 +43,7 @@ export class InputErrorBoundary extends React.Component<
         componentStack: info.componentStack,
       },
     })
+    console.error('[InputErrorBoundary] Composer crashed:', error)
   }
 
   componentDidUpdate(prevProps: InputErrorBoundaryProps) {
