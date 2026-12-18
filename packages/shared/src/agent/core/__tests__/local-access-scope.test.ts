@@ -1,19 +1,25 @@
 /**
- * Tests for the Local File Access Scope Guard (POO-365).
+ * Tests for the Local File Access Scope Guard (POO-365 / POO-425).
  *
  * Table-driven cases for:
- * - 圈层 classification (own territory / personal folders / app data / other projects / allowed)
- * - blanket-scan detection (rule 02 / rule 03)
- * - bash variants: cd chains, redirects, wrappers, globs, $USER, startup volume (rule 04)
+ * - the POO-425 result shape: restricted results are `confirm` + one target
+ *   (personal_folder / app_folder / other_project / computer_search); the
+ *   classifier never produces `block`
+ * - whole-machine sweep detection (recursive home/~/Library/catalog-parent/
+ *   project-root/startup-volume traversals, bare mdfind, recursive copy at
+ *   those roots)
+ * - bash variants: cd chains, redirects, wrappers, globs, $USER, startup volume
  * - easy-to-misjudge forms: echo, commit messages, heredoc bodies (LAS-23)
  * - the incident command itself
  * - file-tool and session-tool path keys across Pi / Claude naming (LAS-27)
- * - explicit designation (rule 01) and per-session folder memory (rule 08)
+ * - structural designation (rule 01), per-session folder memory (rule 08),
+ *   literal designation from recent user messages and remembered grant
+ *   locations (POO-425)
  * - fail-open behavior
  */
 import { describe, it, expect } from 'bun:test';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   classifyBashCommand,
   classifyLocalToolCall,
@@ -22,14 +28,15 @@ import {
   normalizeAccessPath,
   deriveLastCdTarget,
   collectToolPathValues,
-  extractDesignatedPathTokens,
   DesignationStore,
   FolderMemory,
   LOCAL_ACCESS_GUIDANCE,
   LOCAL_PROJECT_FILES_ROOT,
   type LocalAccessScopeContext,
   type LocalAccessResult,
+  type LocalAccessTarget,
 } from '../local-access-scope.ts';
+import { prepareContext } from '../literal-designation.ts';
 
 const HOME = homedir();
 const SESSION_DIR = join(HOME, '.polo-ai', 'sessions', 'sess-test');
@@ -48,11 +55,17 @@ interface BashCase {
   name: string;
   command: string;
   ctx?: LocalAccessScopeContext;
-  expected: 'allow' | 'block' | 'confirm';
-  /** Folder display paths the confirm card must list (exact set). */
+  expected: 'allow' | 'confirm';
+  /** Restricted tier the confirm target must carry. */
+  targetKind?: LocalAccessTarget['kind'];
+  /** Personal-folder display keys the legacy confirm field must list (exact set). */
   folders?: string[];
-  /** Substring the block reason must contain. */
-  reasonIncludes?: string;
+  /** Plain-language label the confirm target must carry. */
+  label?: string;
+  /** Normalized root the confirm target must carry. */
+  root?: string;
+  /** Project name an other_project target must carry. */
+  project?: string;
 }
 
 function runBashTable(cases: BashCase[]): void {
@@ -61,14 +74,17 @@ function runBashTable(cases: BashCase[]): void {
       const result = classifyBashCommand(testCase.command, testCase.ctx ?? baseContext());
       expect(result.action).toBe(testCase.expected);
       if (testCase.expected === 'confirm') {
-        expect(result.folders ?? []).toEqual(testCase.folders ?? expect.anything());
-        expect((result.folders ?? []).length).toBeGreaterThan(0);
-      }
-      if (testCase.expected === 'block') {
-        expect(typeof result.reason).toBe('string');
-        if (testCase.reasonIncludes) {
-          expect(result.reason).toContain(testCase.reasonIncludes);
+        expect(result.target).toBeDefined();
+        if (testCase.targetKind) expect(result.target?.kind).toBe(testCase.targetKind);
+        if (testCase.label) expect(result.target?.label).toBe(testCase.label);
+        if (testCase.root) expect(result.target?.root).toBe(testCase.root);
+        if (testCase.project) expect(result.target?.project).toBe(testCase.project);
+        if (testCase.targetKind === 'personal_folder') {
+          expect((result.folders ?? []).length).toBeGreaterThan(0);
         }
+      }
+      if (testCase.folders) {
+        expect(result.folders).toEqual(testCase.folders);
       }
     });
   }
@@ -79,9 +95,12 @@ interface ToolCase {
   toolName: string;
   input: Record<string, unknown>;
   ctx?: LocalAccessScopeContext;
-  expected: 'allow' | 'block' | 'confirm';
+  expected: 'allow' | 'confirm';
+  targetKind?: LocalAccessTarget['kind'];
   folders?: string[];
-  reasonIncludes?: string;
+  label?: string;
+  root?: string;
+  project?: string;
 }
 
 function runToolTable(cases: ToolCase[]): void {
@@ -89,100 +108,67 @@ function runToolTable(cases: ToolCase[]): void {
     it(testCase.name, () => {
       const result = classifyLocalToolCall(testCase.toolName, testCase.input, testCase.ctx ?? baseContext());
       expect(result.action).toBe(testCase.expected);
-      if (testCase.expected === 'confirm' && testCase.folders) {
-        expect(result.folders).toEqual(testCase.folders);
+      if (testCase.expected === 'confirm') {
+        expect(result.target).toBeDefined();
+        if (testCase.targetKind) expect(result.target?.kind).toBe(testCase.targetKind);
+        if (testCase.label) expect(result.target?.label).toBe(testCase.label);
+        if (testCase.root) expect(result.target?.root).toBe(testCase.root);
+        if (testCase.project) expect(result.target?.project).toBe(testCase.project);
+        if (testCase.targetKind === 'personal_folder') {
+          expect((result.folders ?? []).length).toBeGreaterThan(0);
+        }
       }
-      if (testCase.expected === 'block' && testCase.reasonIncludes) {
-        expect(result.reason).toContain(testCase.reasonIncludes);
+      if (testCase.folders) {
+        expect(result.folders).toEqual(testCase.folders);
       }
     });
   }
 }
 
+function expectTarget(result: LocalAccessResult, kind: LocalAccessTarget['kind']): LocalAccessTarget {
+  expect(result.action).toBe('confirm');
+  expect(result.target?.kind).toBe(kind);
+  return result.target as LocalAccessTarget;
+}
+
 // ============================================================
-// 1. The incident command + LAS-02 blanket scans
+// 1. The incident command + whole-machine sweeps
 // ============================================================
 
-describe('incident command and blanket scans (rule 02)', () => {
+describe('incident command and whole-machine sweeps', () => {
   runBashTable([
     {
-      name: 'blocks the original incident command verbatim',
+      name: 'the original incident command asks as a computer search',
       command: `find ${HOME} -iname "*主持与现场*" -not -path "*/node_modules/*"`,
-      expected: 'block',
-      reasonIncludes: 'Blocked by Polo: this command would search the whole home directory',
+      expected: 'confirm',
+      targetKind: 'computer_search',
+      root: HOME,
     },
+    { name: 'find ~ asks as a computer search (LAS-02)', command: 'find ~ -iname "*x*"', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'grep -r rooted at home', command: 'grep -r pattern ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'rg rooted at home', command: 'rg pattern ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'fd rooted at home', command: 'fd pattern ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'ls -R ~', command: 'ls -R ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'tree ~', command: 'tree ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'du ~', command: 'du ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'find on home parent /Users', command: 'find /Users -maxdepth 1', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'find / (whole disk)', command: 'find / -name x', expected: 'confirm', targetKind: 'computer_search' },
     {
-      name: 'blocks find ~ (LAS-02)',
-      command: 'find ~ -iname "*x*"',
-      expected: 'block',
-      reasonIncludes: 'whole home directory',
-    },
-    {
-      name: 'blocks grep -r rooted at home',
-      command: 'grep -r pattern ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks rg rooted at home',
-      command: 'rg pattern ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks fd rooted at home',
-      command: 'fd pattern ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks ls -R ~',
-      command: 'ls -R ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks tree ~',
-      command: 'tree ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks du ~',
-      command: 'du ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find on home parent /Users',
-      command: 'find /Users -maxdepth 1',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find / (whole disk)',
-      command: 'find / -name x',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find on the Data-volume spelling of home',
+      name: 'find on the Data-volume spelling of home',
       command: `find /System/Volumes/Data/Users/${HOME.split('/').pop()} -name x`,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
+    { name: 'find ~/Library sweeps the whole library', command: 'find ~/Library -name x', expected: 'confirm', targetKind: 'computer_search' },
     {
-      name: 'blocks find ~/Library',
-      command: 'find ~/Library -name x',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find on the project files root',
+      name: 'find on the project files root',
       command: `find ${HOME}/Polo/项目文件 -name x`,
       ctx: baseContext({ projectLocalDir: OWN_PROJECT_DIR }),
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
-    {
-      name: 'blocks mdfind with -onlyin ~',
-      command: 'mdfind -onlyin ~ 主持稿',
-      expected: 'block',
-    },
-    {
-      name: 'blocks bare mdfind (whole-machine index)',
-      command: 'mdfind 主持稿',
-      expected: 'block',
-    },
+    { name: 'mdfind -onlyin ~', command: 'mdfind -onlyin ~ 主持稿', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'bare mdfind (whole-machine index)', command: 'mdfind 主持稿', expected: 'confirm', targetKind: 'computer_search' },
   ]);
 });
 
@@ -208,7 +194,7 @@ describe('ordinary dev flows stay allowed', () => {
       expected: 'allow',
     },
     {
-      name: 'recursive search in a plain home subdirectory is not a blanket scan',
+      name: 'recursive search in a plain home subdirectory is not a whole-machine sweep',
       command: `find ${HOME}/project -name x`,
       expected: 'allow',
     },
@@ -217,41 +203,48 @@ describe('ordinary dev flows stay allowed', () => {
 });
 
 // ============================================================
-// 3. Personal folders: first touch confirms (LAS-03, rule 03)
+// 3. Personal folders: confirm targets (LAS-03)
 // ============================================================
 
-describe('personal folders confirm on first touch', () => {
+describe('personal folders confirm with a personal_folder target', () => {
   runBashTable([
     {
       name: 'find ~/Downloads',
       command: 'find ~/Downloads -name x',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
+      label: '下载',
+      root: join(HOME, 'Downloads'),
     },
     {
       name: 'recursive search rooted at ~/Documents confirms',
       command: 'grep -r pattern ~/Documents',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
-    { name: 'ls ~/Desktop', command: 'ls ~/Desktop', expected: 'confirm', folders: ['~/Desktop'] },
-    { name: 'home-level glob in a listing command', command: 'ls ~/*', expected: 'confirm' },
+    { name: 'ls ~/Desktop', command: 'ls ~/Desktop', expected: 'confirm', targetKind: 'personal_folder', folders: ['~/Desktop'] },
+    { name: 'home-level glob in a listing command', command: 'ls ~/*', expected: 'confirm', targetKind: 'personal_folder' },
     {
       name: 'partial glob matching only Downloads',
       command: 'ls ~/Down*',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
       name: 'mdfind -onlyin ~/Downloads',
       command: 'mdfind -onlyin ~/Downloads 主持稿',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
       name: 'recursive copy sourced in a personal folder confirms',
       command: 'cp -r ~/Downloads/x.zip ~/tmp/',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
   ]);
@@ -274,37 +267,116 @@ describe('personal folders confirm on first touch', () => {
   });
 });
 
+describe('the personal-folder trio and removable volumes map to personal_folder targets', () => {
+  runToolTable([
+    {
+      name: 'Desktop read',
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/a.pdf' },
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: '桌面',
+      root: join(HOME, 'Desktop'),
+    },
+    {
+      name: 'Documents read',
+      toolName: 'Read',
+      input: { path: '~/Documents/报告.pdf' },
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: '文稿',
+      root: join(HOME, 'Documents'),
+    },
+    {
+      name: 'Downloads read',
+      toolName: 'Read',
+      input: { path: '~/Downloads/安装包.dmg' },
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: '下载',
+      root: join(HOME, 'Downloads'),
+    },
+    {
+      name: 'removable volume is a personal folder',
+      toolName: 'Ls',
+      input: { path: '/Volumes/Backup' },
+      ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: 'Backup',
+      root: '/Volumes/Backup',
+    },
+  ]);
+});
+
 // ============================================================
-// 4. App data & cloud containers: silent block (LAS-07)
+// 4. App data & cloud containers: confirm + app_folder target
 // ============================================================
 
-describe('app data and cloud containers block', () => {
+describe('app data and cloud containers confirm with an app_folder target', () => {
   runBashTable([
     {
-      name: 'find ~/Library/CloudStorage',
+      name: 'a recursive sweep of a whole catalog parent is a computer search',
       command: 'find ~/Library/CloudStorage -name x',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'ls inside a container',
+      name: 'ls inside a container asks for that app',
       command: 'ls ~/Library/Containers/com.foo',
-      expected: 'block',
-      reasonIncludes: 'belongs to another app or a cloud drive container',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: 'com.foo',
+      root: join(HOME, 'Library', 'Containers', 'com.foo'),
     },
-    { name: 'ls Group Containers', command: 'ls "~/Library/Group Containers"', expected: 'block' },
-    { name: 'find ~/Library/Mobile Documents', command: 'find "~/Library/Mobile Documents" -name x', expected: 'block' },
-    { name: 'grep -r inside Mail', command: 'grep -r x ~/Library/Mail', expected: 'block' },
     {
-      name: 'non-recursive access to Mail is still blocked',
+      name: 'listing a per-child catalog parent itself asks as app data',
+      command: 'ls "~/Library/Group Containers"',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '应用组容器资料',
+    },
+    { name: 'grep -r inside Mail asks for Mail', command: 'grep -r x ~/Library/Mail', expected: 'confirm', targetKind: 'app_folder', label: '邮件' },
+    {
+      name: 'non-recursive access to Mail still asks',
       command: 'cat ~/Library/Mail/envelope',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
     },
     {
-      name: 'find rooted at an app-data subtree is blanket-classified',
+      name: 'a recursive sweep inside one app container stays that app card',
       command: 'find ~/Library/Containers/com.foo/Data -name x',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      root: join(HOME, 'Library', 'Containers', 'com.foo'),
+    },
+    {
+      name: 'the WeChat container maps to its plain-language name',
+      command: 'find ~/Library/Containers/com.tencent.xinWeChat -name x',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+      root: join(HOME, 'Library', 'Containers', 'com.tencent.xinWeChat'),
+    },
+    {
+      name: 'a recursive sweep of ~/Library is a computer search, not an app card',
+      command: 'find ~/Library -name x',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     { name: '~/Library itself only lists, and listing is allowed', command: 'ls ~/Library', expected: 'allow' },
+    {
+      name: 'Polo AI inside Application Support is not app data',
+      command: 'ls ~/Library/Application\\ Support/Polo\\ AI',
+      expected: 'allow',
+    },
+    {
+      name: 'another app inside Application Support asks',
+      command: 'ls ~/Library/Application\\ Support/OtherApp',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: 'OtherApp',
+    },
   ]);
 
   it('explicit designation of a container path allows it (rule 01)', () => {
@@ -315,25 +387,54 @@ describe('app data and cloud containers block', () => {
   });
 });
 
+describe('Windows chat-app folders are app data too (platform seam)', () => {
+  runToolTable([
+    {
+      name: 'Documents\\WeChat Files',
+      toolName: 'Read',
+      input: { path: '~\\Documents\\WeChat Files\\x.db' },
+      ctx: baseContext({ platform: 'win32' }),
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+      root: join(HOME, 'Documents', 'WeChat Files'),
+    },
+    {
+      name: 'Documents\\WXWork',
+      toolName: 'Read',
+      input: { path: '~\\Documents\\WXWork\\x.db' },
+      ctx: baseContext({ platform: 'win32' }),
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '企业微信',
+      root: join(HOME, 'Documents', 'WXWork'),
+    },
+  ]);
+});
+
 // ============================================================
 // 5. Other spaces / projects under ~/Polo/项目文件 (LAS-21)
 // ============================================================
 
-describe('other spaces and projects', () => {
+describe('other spaces and projects confirm with an other_project target', () => {
   const ctx = baseContext({ projectLocalDir: OWN_PROJECT_DIR });
   runBashTable([
     {
-      name: 'reading another space is blocked',
+      name: 'reading another space asks for that project',
       command: `cat ${HOME}/Polo/项目文件/其他空间/其他项目/notes.md`,
       ctx,
-      expected: 'block',
-      reasonIncludes: 'belongs to another space or project',
+      expected: 'confirm',
+      targetKind: 'other_project',
+      project: '其他项目',
+      label: '项目「其他项目」',
+      root: join(HOME, 'Polo', '项目文件', '其他空间', '其他项目'),
     },
     {
-      name: 'listing the project files root is blocked',
+      name: 'listing the project files root asks',
       command: `ls ${HOME}/Polo/项目文件`,
       ctx,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'other_project',
     },
     {
       name: 'reading the own project dir is allowed',
@@ -342,10 +443,12 @@ describe('other spaces and projects', () => {
       expected: 'allow',
     },
     {
-      name: 'project files root in a ~/ spelling is blocked too',
+      name: 'a recursive search inside one other project asks for that project',
       command: `grep -r x '~/Polo/项目文件/其他空间/其他项目'`,
       ctx,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'other_project',
+      project: '其他项目',
     },
   ]);
 });
@@ -360,59 +463,53 @@ describe('command variants', () => {
       name: 'cd into Documents then recursive grep',
       command: 'cd ~/Documents && grep -r x .',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
       name: 'redirect into Downloads',
       command: 'grep -r x . > ~/Downloads/out.txt',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
       name: 'append redirect into Desktop',
       command: 'echo done >> ~/Desktop/log.txt',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
-    {
-      name: 'bash -c wrapping a home scan',
-      command: 'bash -c "find ~ -name x"',
-      expected: 'block',
-    },
-    {
-      name: 'sh -c wrapping a home scan',
-      command: `sh -c 'grep -r x ~'`,
-      expected: 'block',
-    },
-    {
-      name: 'sudo wrapping a home scan',
-      command: 'sudo find ~ -name x',
-      expected: 'block',
-    },
+    { name: 'bash -c wrapping a home sweep asks', command: 'bash -c "find ~ -name x"', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'sh -c wrapping a home sweep asks', command: `sh -c 'grep -r x ~'`, expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'sudo wrapping a home sweep asks', command: 'sudo find ~ -name x', expected: 'confirm', targetKind: 'computer_search' },
     {
       name: 'xargs pipeline keeps the personal-folder confirm',
       command: 'ls ~/Desktop | xargs file',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
     {
       name: '$USER expands to the home owner',
       command: 'cat /Users/$USER/Documents/a.md',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
       name: '${USER} expands too',
       command: 'cat ${HOME}/../${USER}/Documents/a.md',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
-      name: 'startup volume scan is blanket, not a personal-folder confirm',
+      name: 'startup volume sweep is a computer search, not a personal-folder confirm',
       command: 'find "/Volumes/Macintosh HD" -iname x -not -path "*/node_modules/*"',
       ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
-      expected: 'block',
-      reasonIncludes: 'whole home directory',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
       name: 'startup volume listing is allowed',
@@ -425,70 +522,82 @@ describe('command variants', () => {
       command: 'ls /Volumes/Backup',
       ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['/Volumes/Backup'],
     },
     {
-      name: 'removable volume recursive scan confirms (rule 03)',
+      name: 'removable volume recursive scan confirms',
       command: 'find /Volumes/Backup -name x',
       ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['/Volumes/Backup'],
     },
     {
-      name: 'recursive command with home-level glob blocks',
+      name: 'recursive command with home-level glob is a computer search',
       command: 'find ~/* -name x',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'recursive command with /Users/<user>/* glob blocks',
+      name: 'recursive command with /Users/<user>/* glob is a computer search',
       command: `ls -R ${HOME}/*`,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: '~/Library/* is always blocked, even non-recursive',
+      name: '~/Library/* is a computer search, even non-recursive',
       command: 'ls ~/Library/*',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'cp -r from under home blocks',
+      name: 'recursive copy of a plain home subtree no longer asks',
       command: 'cp -r ~/a ~/b',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'rm -r under home blocks',
+      name: 'rm -r of a plain home subtree no longer asks here',
       command: 'rm -r ~/some/dir',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'tar archiving home blocks',
+      name: 'tar archiving home itself asks as a computer search',
       command: 'tar czf backup.tgz ~',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'tar -f archiving a home subtree blocks',
+      name: 'tar -f archiving a plain home subtree no longer asks',
       command: 'tar -cf backup.tgz ~/project',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'zip -r from home blocks',
+      name: 'zip -r from a plain home subtree no longer asks',
       command: 'zip -r out.zip ~/a',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'ditto from home blocks',
+      name: 'ditto between plain home subtrees no longer asks',
       command: 'ditto ~/a ~/b',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'rsync -a sourced in a personal folder confirms (rule 03 tier)',
+      name: 'rsync -a sourced in a personal folder confirms',
       command: 'rsync -a ~/Downloads/ ~/backup/',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
-      name: 'rsync -a from a plain home subtree blocks',
+      name: 'rsync -a from a plain home subtree no longer asks',
       command: 'rsync -a ~/project/ ~/backup/',
-      expected: 'block',
+      expected: 'allow',
+    },
+    {
+      name: 'cp -r of a build output outside the session stays allowed',
+      command: 'cp -r ~/project/dist /tmp/x',
+      expected: 'allow',
     },
     {
       name: 'cp -r inside the session dir stays allowed',
@@ -499,6 +608,7 @@ describe('command variants', () => {
       name: 'plain mv of a personal file confirms',
       command: 'mv ~/Documents/a.md ~/Documents/b.md',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
@@ -508,16 +618,15 @@ describe('command variants', () => {
     },
   ]);
 
-  it('LAS-25: session cd ~ then find . is a home blanket scan', () => {
+  it('LAS-25: session cd ~ then find . is a home sweep', () => {
     const ctx = baseContext({ lastCdTarget: '~' });
     const result = classifyBashCommand('find . -name x', ctx);
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('whole home directory');
+    expectTarget(result, 'computer_search');
   });
 
   it('LAS-25 variant: cd ~ earlier in the same command', () => {
     const result = classifyBashCommand('cd ~ && find . -name x', baseContext());
-    expect(result.action).toBe('block');
+    expectTarget(result, 'computer_search');
   });
 
   it('strictest result when relative path resolves against two bases', () => {
@@ -563,6 +672,7 @@ describe('easy-to-misjudge forms stay silent', () => {
       name: 'heredoc body skipped but the command after EOF still analyzed',
       command: 'cat <<EOF\n~/Library/Containers\nEOF\nls ~/Downloads',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -589,6 +699,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Read',
       input: { path: '~/Documents/a.md' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
@@ -596,19 +707,39 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Read',
       input: { file_path: '~/Documents/a.md' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
-      name: 'Write with file_path into Mail blocks',
+      name: 'Pi-style read inside a container asks for that app',
+      toolName: 'Read',
+      input: { path: '~/Library/Containers/com.tencent.xinWeChat/Data/x.txt' },
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+    },
+    {
+      name: 'Claude-style read inside a container asks for that app',
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.tencent.xinWeChat/Data/x.txt' },
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+    },
+    {
+      name: 'Write with file_path into Mail asks',
       toolName: 'Write',
       input: { file_path: '~/Library/Mail/x.emlx' },
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '邮件',
     },
     {
       name: 'Ls with path',
       toolName: 'Ls',
       input: { path: '~/Desktop' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
     {
@@ -616,6 +747,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Grep',
       input: { path: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -623,6 +755,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Find',
       input: { path: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -630,6 +763,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Glob',
       input: { path: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -654,6 +788,7 @@ describe('path-carrying session tools', () => {
       toolName: 'browser_tool',
       input: { action: 'upload @e3 ~/Documents/稿.pdf' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
@@ -661,6 +796,7 @@ describe('path-carrying session tools', () => {
       toolName: 'mcp__session__call_llm',
       input: { prompt: 'summarize', attachments: ['~/Desktop/report.pdf'] },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
     {
@@ -668,6 +804,7 @@ describe('path-carrying session tools', () => {
       toolName: 'spawn_session',
       input: { workingDirectory: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -677,16 +814,19 @@ describe('path-carrying session tools', () => {
       expected: 'allow',
     },
     {
-      name: 'spawn_session attachment paths are classified',
+      name: 'spawn_session attachment in a cloud drive asks for that drive',
       toolName: 'mcp__session__spawn_session',
       input: { attachments: [{ path: '~/Library/CloudStorage/Drive/file' }] },
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: 'Drive',
     },
     {
       name: 'send_agent_message attachment',
       toolName: 'send_agent_message',
       input: { sessionId: 's2', message: 'hi', attachments: [{ path: '~/Downloads/x.zip' }] },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -694,13 +834,15 @@ describe('path-carrying session tools', () => {
       toolName: 'install_project_skill',
       input: { sourcePath: '~/Downloads/skill.zip' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
-      name: 'inspect_project_skill sourcePath in a container blocks',
+      name: 'inspect_project_skill sourcePath in a container asks',
       toolName: 'inspect_project_skill',
       input: { sourcePath: '~/Library/Containers/com.app/skill' },
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
     },
   ]);
 
@@ -714,27 +856,26 @@ describe('path-carrying session tools', () => {
       baseContext()
     );
     expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('personal_folder');
     expect([...(result.folders ?? [])].sort()).toEqual(['~/Desktop', '~/Documents'].sort());
   });
 
-  it('block dominates confirm across multiple paths', () => {
+  it('an app folder dominates a personal folder across multiple paths', () => {
     const result = classifyBashCommand(`cat ~/Library/Mail/x ~/Downloads/y`, baseContext());
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('another app or a cloud drive container');
+    expectTarget(result, 'app_folder');
   });
 
-  it('blanket dominates everything', () => {
+  it('a computer search dominates everything', () => {
     const result = classifyBashCommand('find ~/Library/CloudStorage ~/Desktop', baseContext());
-    expect(result.action).toBe('block');
-    expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
+    expectTarget(result, 'computer_search');
   });
 });
 
 // ============================================================
-// 9. Explicit designation (rule 01 / LAS-06)
+// 9. Structural designation (rule 01 / LAS-06)
 // ============================================================
 
-describe('explicit designation', () => {
+describe('structural designation', () => {
   it('designated personal folder no longer confirms', () => {
     const designations = new DesignationStore();
     designations.add('~/Documents');
@@ -755,6 +896,14 @@ describe('explicit designation', () => {
     expect(result.action).toBe('allow');
   });
 
+  it('a working directory equal to home never designates the home territory', () => {
+    const ctx = baseContext({ workingDirectory: '~' });
+    const result = classifyBashCommand('find ~ -name x', ctx);
+    expectTarget(result, 'computer_search');
+    const downloads = classifyLocalToolCall('Read', { path: '~/Downloads/a.pdf' }, ctx);
+    expect(downloads.action).toBe('confirm');
+  });
+
   it('attachment location counts as own territory', () => {
     const ctx = baseContext({ attachmentPaths: [`${HOME}/Desktop/附件`] });
     const result = classifySinglePath(`${HOME}/Desktop/附件/file.md`, ctx);
@@ -765,606 +914,111 @@ describe('explicit designation', () => {
     const result = classifyBashCommand('ls ~/Downloads', baseContext({ designatedPaths: ['~/Downloads'] }));
     expect(result.action).toBe('allow');
   });
+
+  it('a designation equal to home or above is ignored', () => {
+    const result = classifyBashCommand('find ~ -name x', baseContext({ designatedPaths: ['~'] }));
+    expectTarget(result, 'computer_search');
+  });
 });
 
 // ============================================================
-// 9b. extractDesignatedPathTokens (rule 01 / POO-412)
+// 9b. Literal designation from recent user messages (POO-425)
 // ============================================================
 
-describe('extractDesignatedPathTokens', () => {
-  const HOME_PARENT = dirname(HOME);
+describe('literal designation from recent user messages (POO-425)', () => {
+  const WECHAT_CONTAINER = '~/Library/Containers/com.tencent.xinWeChat';
+  const CONTAINER_TARGET = `${WECHAT_CONTAINER}/Data/x.txt`;
 
-  it('never designates the home directory itself or its ancestors (POO-412)', () => {
-    for (const spelling of ['~', '~/', '$HOME', '${HOME}', HOME, HOME_PARENT, '/']) {
-      expect(extractDesignatedPathTokens(spelling)).toEqual([]);
-    }
+  it('a message that spells an app folder allows reads inside it', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看这个文件夹 ~/Library/Containers/com.tencent.xinWeChat 里的聊天记录'] });
+    const result = classifyLocalToolCall('Read', { path: CONTAINER_TARGET }, ctx);
+    expect(result.action).toBe('allow');
   });
 
-  it('never designates home spellings embedded in a sentence (POO-412)', () => {
-    const sentences = [
-      'shell 里 cd ~ 是什么意思？',
-      'cd ~/ 然后看看',
-      'cd $HOME 然后看看',
-      'cd ${HOME} 然后看看',
-      `我的主目录是 ${HOME} 请注意`,
-      `从 ${HOME_PARENT} 往下找`,
-      '从 / 开始找',
-    ];
-    for (const sentence of sentences) {
-      expect(extractDesignatedPathTokens(sentence)).toEqual([]);
-    }
+  it('the designation covers the container through a Claude file_path too', () => {
+    const ctx = baseContext({ recentUserMessages: [`文件在 ${WECHAT_CONTAINER}/Data/x.txt`] });
+    const result = classifyLocalToolCall('Read', { file_path: CONTAINER_TARGET }, ctx);
+    expect(result.action).toBe('allow');
   });
 
-  it('still designates concrete paths under home (POO-412 regression guard)', () => {
-    expect(extractDesignatedPathTokens('~/Documents/a.pdf')).toEqual([join(HOME, 'Documents', 'a.pdf')]);
-    expect(extractDesignatedPathTokens(`${HOME}/project/x`)).toEqual([join(HOME, 'project', 'x')]);
+  it('a message that only writes ~ never designates', () => {
+    const ctx = baseContext({ recentUserMessages: ['~', '帮我找一下文件'] });
+    const container = classifyLocalToolCall('Read', { path: CONTAINER_TARGET }, ctx);
+    expect(container.action).toBe('confirm');
+    expect(container.target?.kind).toBe('app_folder');
+    const homeSweep = classifyBashCommand('find ~ -name x', ctx);
+    expectTarget(homeSweep, 'computer_search');
+    const downloads = classifyBashCommand('ls ~/Downloads', ctx);
+    expect(downloads.action).toBe('confirm');
   });
 
-  it('recognizes an absolute path glued to fullwidth punctuation without a space (POO-412)', () => {
-    const glued = `读一下这个文件，原样告诉我内容：${HOME}/Desktop/NFC-桌面探针.txt`;
-    expect(extractDesignatedPathTokens(glued)).toEqual([join(HOME, 'Desktop', 'NFC-桌面探针.txt')]);
+  it('a literally named other project is allowed', () => {
+    const ctx = baseContext({
+      projectLocalDir: OWN_PROJECT_DIR,
+      recentUserMessages: [`看下 ${HOME}/Polo/项目文件/其他空间/其他项目 的报告`],
+    });
+    const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/其他空间/其他项目/notes.md`, ctx);
+    expect(result.action).toBe('allow');
   });
 
-  it('recognizes tilde paths glued to CJK characters and brackets (POO-412)', () => {
-    expect(extractDesignatedPathTokens('帮我看~/Downloads/a.pdf')).toEqual([join(HOME, 'Downloads', 'a.pdf')]);
-    expect(extractDesignatedPathTokens('路径是~/Documents/a.pdf。')).toEqual([join(HOME, 'Documents', 'a.pdf')]);
-    expect(extractDesignatedPathTokens('（~/Downloads/x.pdf）')).toEqual([join(HOME, 'Downloads', 'x.pdf')]);
+  it('literal words never free a whole-machine sweep', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看 ~/Library 里有什么'] });
+    const result = classifyBashCommand('find ~/Library -name x', ctx);
+    expectTarget(result, 'computer_search');
   });
 
-  it('does not designate URLs — no boundary at ASCII colon or between ASCII letters and /', () => {
-    expect(extractDesignatedPathTokens('看 https://example.com/a/b 和 http://x.y/z')).toEqual([]);
-  });
-
-  it('does not designate file:/ spellings — known limitation: ASCII colon is never a boundary', () => {
-    expect(extractDesignatedPathTokens('file:/Users/x/y')).toEqual([]);
-  });
-
-  it('keeps order and deduplicates across a mixed message', () => {
-    const text = `先看 ~/Downloads/a.pdf 再看 ${HOME}/Documents/b.md 最后 ~/Downloads/a.pdf`;
-    expect(extractDesignatedPathTokens(text)).toEqual([
-      join(HOME, 'Downloads', 'a.pdf'),
-      join(HOME, 'Documents', 'b.md'),
-    ]);
-  });
-
-  it('POO-412 R1: never cuts inner candidates out of a path-shaped token (volume-prefixed home spellings)', () => {
+  it('Windows backslash spellings designate (platform seam)', () => {
     const user = basename(HOME);
-    const texts = [
-      `/Volumes/备份盘/Users/${user}/Desktop`,
-      `/Volumes/Backup(1)/Users/${user}/Documents`,
-      `/Volumes/备份盘/Users/${user}/Library/Containers/com.apple.mail/Data/x`,
-    ];
-    const forbiddenPrefixes = [join(HOME, 'Desktop'), join(HOME, 'Documents'), join(HOME, 'Library')];
-    for (const text of texts) {
-      const out = extractDesignatedPathTokens(text);
-      // The pasted path itself still designates (as a whole).
-      expect(out).toContain(normalizeAccessPath(text));
-      // …but no inner candidate may re-designate the home-territory suffix.
-      for (const entry of out) {
-        for (const prefix of forbiddenPrefixes) {
-          expect(entry.startsWith(prefix)).toBe(false);
-        }
-      }
-    }
+    const ctx = baseContext({
+      platform: 'win32',
+      recentUserMessages: [`资料都在 C:\\Users\\${user}\\Documents\\WeChat Files 目录里`],
+    });
+    const result = classifyLocalToolCall('Read', { path: '~\\Documents\\WeChat Files\\x.db' }, ctx);
+    expect(result.action).toBe('allow');
   });
 
-  it('POO-412 R1: natural-language slashes and URL tails produce no root-level junk', () => {
-    expect(extractDesignatedPathTokens('是/否')).toEqual([]);
-    expect(extractDesignatedPathTokens('和/或')).toEqual([]);
-    expect(extractDesignatedPathTokens('看看这个/那个')).toEqual([]);
-    expect(extractDesignatedPathTokens('~/Documents/[2024]/a.pdf')).toEqual([
-      normalizeAccessPath('~/Documents/[2024]/a.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('https://en.wikipedia.org/wiki/Foo_(bar)/baz')).toEqual([]);
+  it('a caller-held designationCache is reused across calls', () => {
+    const cache = prepareContext({ platform: 'darwin', home: HOME, texts: [], structuralRoots: [] });
+    const ctx = baseContext({
+      recentUserMessages: [`聊天记录在 ${WECHAT_CONTAINER}/Data 目录`],
+      designationCache: cache,
+    });
+    expect(classifyLocalToolCall('Read', { path: `${WECHAT_CONTAINER}/Data/x.txt` }, ctx).action).toBe('allow');
+    expect(classifyLocalToolCall('Read', { path: `${WECHAT_CONTAINER}/Data/y.txt` }, ctx).action).toBe('allow');
+    expect(cache.textMemo.size).toBeGreaterThan(0);
+  });
+});
+
+// ============================================================
+// 9c. Remembered grant locations (POO-425)
+// ============================================================
+
+describe('remembered grant locations (POO-425)', () => {
+  it('a remembered app folder root allows reads under it', () => {
+    const root = join(HOME, 'Library', 'Containers', 'com.foo');
+    const ctx = baseContext({ rememberedLocations: [root] });
+    expect(classifyBashCommand(`ls ${root}`, ctx).action).toBe('allow');
+    expect(classifyBashCommand(`cat ${root}/Data/x.db`, ctx).action).toBe('allow');
+    // A different container still asks.
+    const other = classifyBashCommand('ls ~/Library/Containers/com.bar', ctx);
+    expect(other.action).toBe('confirm');
+    expect(other.target?.kind).toBe('app_folder');
   });
 
-  it('POO-412 R4: two paths glued with fullwidth punctuation and no space both designate', () => {
-    // The fullwidth mark is a RUN boundary now: the first run yields the
-    // inert whole candidate plus its clean prefix, then scanning resumes
-    // after `，` / `、` and the second spelling designates on its own
-    // (the R3 pre-split model could only ever recover the first path).
-    expect(extractDesignatedPathTokens('~/Desktop，~/Documents')).toEqual([
-      normalizeAccessPath('~/Desktop，~/Documents'),
-      normalizeAccessPath('~/Desktop'),
-      normalizeAccessPath('~/Documents'),
-    ]);
-    expect(extractDesignatedPathTokens('~/Desktop、~/Documents')).toEqual([
-      normalizeAccessPath('~/Desktop、~/Documents'),
-      normalizeAccessPath('~/Desktop'),
-      normalizeAccessPath('~/Documents'),
-    ]);
-    // With a space both paths designate as usual (unchanged).
-    expect(extractDesignatedPathTokens('~/Desktop， ~/Documents')).toEqual([
-      normalizeAccessPath('~/Desktop'),
-      normalizeAccessPath('~/Documents'),
-    ]);
+  it('a remembered other project allows access under it', () => {
+    const other = join(HOME, 'Polo', '项目文件', '其他空间', '其他项目');
+    const ctx = baseContext({ projectLocalDir: OWN_PROJECT_DIR, rememberedLocations: [other] });
+    expect(classifyBashCommand(`cat ${other}/notes.md`, ctx).action).toBe('allow');
+    const sweep = classifyBashCommand(`find ${HOME}/Polo/项目文件 -name x`, ctx);
+    expectTarget(sweep, 'computer_search');
   });
 
-  it('POO-412 R1: a path right-glued to CJK registers the clean path alongside the whole-tail candidate', () => {
-    const out = extractDesignatedPathTokens('先看~/Documents/a.pdf再看~/Desktop/NFC-桌面探针.txt最后结束');
-    expect(out).toContain(normalizeAccessPath('~/Documents/a.pdf'));
-    expect(out).toContain(normalizeAccessPath('~/Desktop/NFC-桌面探针.txt'));
-  });
-
-  it('POO-412 R2: paired curly quotes, angle quotes and backticks strip cleanly', () => {
-    expect(extractDesignatedPathTokens('“~/Documents”')).toEqual([normalizeAccessPath('~/Documents')]);
-    expect(extractDesignatedPathTokens('‘~/Documents’')).toEqual([normalizeAccessPath('~/Documents')]);
-    expect(extractDesignatedPathTokens('〈~/Documents〉')).toEqual([normalizeAccessPath('~/Documents')]);
-    expect(extractDesignatedPathTokens('`~/Desktop/a.pdf`')).toEqual([normalizeAccessPath('~/Desktop/a.pdf')]);
-    // A lone CLOSING curly quote rides on the path and must be stripped too.
-    expect(extractDesignatedPathTokens('~/Documents”')).toEqual([normalizeAccessPath('~/Documents')]);
-  });
-
-  it('POO-412 R2: closing punctuation after a fullwidth colon does not ride onto the path', () => {
-    expect(extractDesignatedPathTokens('“内容：~/Desktop/a.txt”')).toEqual([normalizeAccessPath('~/Desktop/a.txt')]);
-  });
-
-  it('POO-412 R1: a 50k-char CJK token without paths returns no designations (no candidate explosion)', () => {
-    const big = '帮我看一下这个流程到底应该怎么处理'.repeat(3000);
-    expect(big).not.toMatch(/\s|[/~$%A-Za-z0-9]/);
-    expect(extractDesignatedPathTokens(big)).toEqual([]);
-  });
-
-  it('POO-412 O3: Windows drive roots are never designated (lexical check, even on macOS)', () => {
-    expect(extractDesignatedPathTokens('C:/')).toEqual([]);
-    expect(extractDesignatedPathTokens('C:\\')).toEqual([]);
-    expect(extractDesignatedPathTokens('C:')).toEqual([]);
-  });
-
-  it('POO-412 R3: fullwidth punctuation inside a pasted path keeps the whole path — never the parent folder', () => {
-    // A token that BEGINS with a path spelling is one path: fullwidth
-    // brackets are filename characters, so the pre-fix behavior of splitting
-    // at `【` re-designated the parent folder (`~/Desktop`) — fail-open.
-    const texts = [
-      '~/Desktop/【紧急】报告.pdf',
-      '~/Documents/【重要】资料.pdf',
-      '~/Downloads/（1）安装包.dmg',
-      '~/Desktop/「会议纪要」.docx',
-      '~/Desktop/（临时）截图.png',
-    ];
-    for (const text of texts) {
-      // Exact equality: the named file itself is the ONLY designation.
-      expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(text)]);
-    }
-  });
-
-  it('POO-412 R3: volume spellings with fullwidth punctuation designate only the pasted path', () => {
-    const texts = [
-      `/Volumes/备份（1）${HOME}/Desktop`,
-      `/Volumes/备份（旧）${HOME}/Library/Containers/com.apple.mail/Data/x`,
-      `/Volumes/移动硬盘：备份${HOME}/Documents`,
-    ];
-    for (const text of texts) {
-      // Pre-fix behavior re-designated the startup-volume suffix
-      // (`${HOME}/Desktop`, `${HOME}/Library/...`) out of these spellings.
-      expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(text)]);
-    }
-  });
-
-  it('POO-412 R3: bracketed filenames still designate the whole pasted path (no fail-closed regression)', () => {
-    expect(extractDesignatedPathTokens('~/Desktop/报告（终稿）.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop/报告（终稿）.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('帮我总结 ~/Documents/合同（已签）.pdf 的要点')).toEqual([
-      normalizeAccessPath('~/Documents/合同（已签）.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('~/Documents/项目（一期）/计划.docx')).toEqual([
-      normalizeAccessPath('~/Documents/项目（一期）/计划.docx'),
-    ]);
-    // `版` follows the ASCII digit `3` but is followed by `.`, so it stays
-    // part of the name instead of being cut as right-glued prose.
-    expect(extractDesignatedPathTokens('~/Desktop/会议纪要：第3版.docx')).toEqual([
-      normalizeAccessPath('~/Desktop/会议纪要：第3版.docx'),
-    ]);
-  });
-
-  it('POO-412 R3: an ASCII+CJK glued segment name is part of the path — no truncated prefix', () => {
-    const texts = [
-      '~/Desktop旧/a.pdf',
-      '~/Library缓存/x',
-      '~/Documents归档/x.pdf',
-      `/Volumes/Backup盘${HOME}/Documents`,
-    ];
-    for (const text of texts) {
-      // The CJK run is followed by `/`, so it continues the NAME: cutting a
-      // clean prefix here re-designated the personal folder (`~/Desktop`,
-      // `~/Library`, `~/Documents`) or another volume — fail-open.
-      expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(text)]);
-    }
-    // Same rule for a CJK-glued token: the interior start yields the whole
-    // remaining spelling with NO truncated prefix (expected value written
-    // from the tilde form — the glued token itself does not start with `~`).
-    expect(extractDesignatedPathTokens('帮我看~/Desktop旧/a.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop旧/a.pdf'),
-    ]);
-    // Prose right-glued AFTER the whole path still yields the clean prefix.
-    expect(extractDesignatedPathTokens('~/Downloads/a.pdf的内容')).toEqual([
-      normalizeAccessPath('~/Downloads/a.pdf的内容'),
-      normalizeAccessPath('~/Downloads/a.pdf'),
-    ]);
-    // Same for a CJK-glued token whose name segment keeps the glued CJK
-    // (`归档` is followed by `/`): only the trailing prose (`发我`) is inert
-    // weight on the whole candidate.
-    expect(extractDesignatedPathTokens('把~/Documents归档/x.pdf发我')).toEqual([
-      normalizeAccessPath('~/Documents归档/x.pdf发我'),
-      normalizeAccessPath('~/Documents归档/x.pdf'),
-    ]);
-  });
-
-  it('POO-412 R3: glued-prose and quote regressions keep their exact designations', () => {
-    expect(extractDesignatedPathTokens('帮我看~/Downloads/a.pdf')).toEqual([normalizeAccessPath('~/Downloads/a.pdf')]);
-    expect(extractDesignatedPathTokens('内容：~/Desktop/NFC-桌面探针.txt')).toEqual([
-      normalizeAccessPath('~/Desktop/NFC-桌面探针.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('“~/Documents”')).toEqual([normalizeAccessPath('~/Documents')]);
-    // Two clean paths plus the two inert whole-tail candidates, in order.
-    expect(extractDesignatedPathTokens('先看~/Documents/a.pdf再看~/Desktop/NFC-桌面探针.txt最后结束')).toEqual([
-      normalizeAccessPath('~/Documents/a.pdf再看~/Desktop/NFC-桌面探针.txt最后结束'),
-      normalizeAccessPath('~/Documents/a.pdf'),
-      normalizeAccessPath('~/Desktop/NFC-桌面探针.txt最后结束'),
-      normalizeAccessPath('~/Desktop/NFC-桌面探针.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('~/a[1].pdf')).toEqual([normalizeAccessPath('~/a[1].pdf')]);
-    // Two spellings glued with `，` plus trailing prose: the first run ends
-    // at the clause mark, scanning resumes after it, and the second
-    // spelling designates through its own clean prefix (its whole candidate
-    // carries the inert `比较一下` tail).
-    expect(extractDesignatedPathTokens('把~/Desktop/a.txt，~/Documents/b.txt比较一下')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt，~/Documents/b.txt比较一下'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-      normalizeAccessPath('~/Documents/b.txt比较一下'),
-      normalizeAccessPath('~/Documents/b.txt'),
-    ]);
-  });
-
-  it('POO-412 R3: home roots and their ancestors still designate nothing', () => {
-    const user = basename(HOME);
-    const spellings = [
-      '~',
-      '~/',
-      '$HOME',
-      '${HOME}',
-      HOME,
-      HOME_PARENT,
-      '/',
-      '~/..',
-      `~/../${user}`,
-      `主目录是：${HOME}`,
-      '(~/)',
-      'shell 里 cd ~ 是什么意思？',
-      'cd ${HOME} 然后看看',
-      '~/Desktop/../..',
-    ];
-    for (const spelling of spellings) {
-      expect(extractDesignatedPathTokens(spelling)).toEqual([]);
-    }
-  });
-
-  it('POO-412 R4: a parent-walk spelling registers only the resolved residual file, never a home ancestor', () => {
-    // `~/Desktop/../)x` — the run ends at the unmatched `)`. The whole
-    // candidate normalizes to a concrete junk path UNDER home
-    // (`<HOME>/)x`), while the clean prefix (`~/Desktop/../` — the home
-    // root itself) is rejected by the home-ancestor filter. A junk
-    // under-home file is not a protected folder; the invariant that matters
-    // is that no home root, ancestor or personal folder comes out.
-    expect(normalizeAccessPath('~/Desktop/../)x')).toBe(join(HOME, ')x'));
-    expect(extractDesignatedPathTokens('~/Desktop/../)x')).toEqual([normalizeAccessPath('~/Desktop/../)x')]);
-  });
-
-  it('POO-412 R3: a bracketed spelling directly under home designates only itself, never a folder', () => {
-    // R1 fullwidth pre-splitting used to DESTROY these spellings (returning
-    // []); under the R3 fix a token beginning with a path spelling
-    // designates WHOLE. Both results are specific paths under home — never
-    // a personal folder or a home root — so the direction stays fail-closed.
-    expect(extractDesignatedPathTokens('~/【备份】x')).toEqual([normalizeAccessPath('~/【备份】x')]);
-    // The trailing `】` rides on the token and is stripped by register.
-    expect(extractDesignatedPathTokens(`${HOME}/【x】`)).toEqual([`${HOME}/【x`]);
-  });
-
-  // ============================================================
-  // POO-412 R4: one path run at a time
-  // ============================================================
-
-  it('POO-412 R4: a CJK-prefixed volume spelling never spawns the home-territory twin path', () => {
-    const user = basename(HOME);
-    const twinSuspects: Array<[string, string]> = [
-      [`帮我看/Volumes/备份盘${HOME}/Desktop`, `/Volumes/备份盘${HOME}/Desktop`],
-      [`帮我看/Volumes/备份（1）${HOME}/Desktop`, `/Volumes/备份（1）${HOME}/Desktop`],
-      [`帮我看/Volumes/移动硬盘：备份${HOME}/Documents`, `/Volumes/移动硬盘：备份${HOME}/Documents`],
-      [`帮我看/Volumes/Backup盘/Users/${user}/Documents`, `/Volumes/Backup盘/Users/${user}/Documents`],
-      [`帮我看/Volumes/Backup(1)${HOME}/Documents`, `/Volumes/Backup(1)${HOME}/Documents`],
-      [
-        '文件在/Volumes/备份（旧）/Library/Containers/com.apple.mail/Data/x',
-        '/Volumes/备份（旧）/Library/Containers/com.apple.mail/Data/x',
-      ],
-      [`帮我比较/Volumes/备份盘${HOME}/Desktop和${HOME}/Desktop`, `/Volumes/备份盘${HOME}/Desktop和${HOME}/Desktop`],
-    ];
-    for (const [message, spelling] of twinSuspects) {
-      // Exact equality: the pasted spelling itself (one run), NOTHING else.
-      // The R3 pre-split model re-designated the home-territory tail
-      // (`${HOME}/Desktop`, `${HOME}/Documents`, `/Library/Containers/…`)
-      // as a second path out of these spellings — fail-open.
-      expect(extractDesignatedPathTokens(message)).toEqual([normalizeAccessPath(spelling)]);
-    }
-    // The `和` conjunction glued to a following `/` is NAME continuation:
-    // both spellings stay ONE inert run and neither designates.
-    const bothSpellings = extractDesignatedPathTokens(`帮我比较/Volumes/备份盘${HOME}/Desktop和${HOME}/Desktop`);
-    expect(bothSpellings).not.toContain(normalizeAccessPath(`${HOME}/Desktop`));
-    // Fullwidth clause punctuation DOES end the run: the message tail rides
-    // on the inert whole candidate, the volume path designates via its
-    // clean prefix — and the home-territory tail must not come back.
-    expect(extractDesignatedPathTokens(`帮我看/Volumes/Backup(1)${HOME}/Desktop，谢谢`)).toEqual([
-      normalizeAccessPath(`/Volumes/Backup(1)${HOME}/Desktop，谢谢`),
-      normalizeAccessPath(`/Volumes/Backup(1)${HOME}/Desktop`),
-    ]);
-  });
-
-  it('POO-412 R4: a CJK-glued filename with fullwidth punctuation designates the FILE', () => {
-    // The glued CJK prefix starts the scan mid-token; the run extends
-    // across the fullwidth marks to the end of the spelling. The R3
-    // severed-guard behavior of returning [] here is gone (fail-closed
-    // fixed), and the parent folder is still never designated.
-    expect(extractDesignatedPathTokens('帮我看~/Desktop/【紧急】报告.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop/【紧急】报告.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('帮我看~/Desktop/「会议纪要」.docx')).toEqual([
-      normalizeAccessPath('~/Desktop/「会议纪要」.docx'),
-    ]);
-    expect(extractDesignatedPathTokens('帮我看~/Desktop/（临时）截图.png')).toEqual([
-      normalizeAccessPath('~/Desktop/（临时）截图.png'),
-    ]);
-    expect(extractDesignatedPathTokens('帮我看~/Downloads/（1）安装包.dmg')).toEqual([
-      normalizeAccessPath('~/Downloads/（1）安装包.dmg'),
-    ]);
-    // The `：` inside the filename follows a digit and is followed by a
-    // name character — it stays part of the name, no truncation.
-    expect(extractDesignatedPathTokens('帮我看~/Desktop/会议纪要：第3版.docx')).toEqual([
-      normalizeAccessPath('~/Desktop/会议纪要：第3版.docx'),
-    ]);
-    // Prose glued after the spelling rides on the inert whole candidate;
-    // the clean prefix is the file itself.
-    expect(extractDesignatedPathTokens('把~/Desktop/【紧急】报告.pdf发给我，谢谢')).toEqual([
-      normalizeAccessPath('~/Desktop/【紧急】报告.pdf发给我，谢谢'),
-      normalizeAccessPath('~/Desktop/【紧急】报告.pdf'),
-    ]);
-  });
-
-  it('POO-412 R4: brackets and quotes around or inside spellings stay one run', () => {
-    // Matched ASCII brackets are filename characters; the closing bracket
-    // that ends outer prose terminates the run before it. Each start
-    // consumes its run before the next begins, so paired spellings both
-    // designate and no parent folder leaks out.
-    expect(extractDesignatedPathTokens('(~/Desktop/a.txt)(~/Documents/b.txt)')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt)(~/Documents/b.txt'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-      normalizeAccessPath('~/Documents/b.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('帮我看(~/Desktop/a.txt)和(~/Documents/b.txt)')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt)和(~/Documents/b.txt'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-      normalizeAccessPath('~/Documents/b.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('把文件(~/Desktop/a.txt)发我')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt)发我'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('他说"~/Desktop/a.txt"然后看~/Documents/b.txt')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt"然后看~/Documents/b.txt'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-      normalizeAccessPath('~/Documents/b.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('`~/Desktop/a.pdf`和`~/Documents/b.pdf`')).toEqual([
-      normalizeAccessPath('~/Desktop/a.pdf`和`~/Documents/b.pdf'),
-      normalizeAccessPath('~/Desktop/a.pdf'),
-      normalizeAccessPath('~/Documents/b.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('看~/Documents/[2024]/a.pdf')).toEqual([
-      normalizeAccessPath('~/Documents/[2024]/a.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('看~/Desktop/a(1)/b.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop/a(1)/b.pdf'),
-    ]);
-  });
-
-  it('POO-412 R4: URL tails and prose fragments designate nothing (regression guard)', () => {
-    expect(extractDesignatedPathTokens('<path>/x')).toEqual([]);
-    expect(extractDesignatedPathTokens('参见https://example.com/a/b和http://x.y/z')).toEqual([]);
-    expect(extractDesignatedPathTokens('(bar)/baz')).toEqual([]);
-    expect(extractDesignatedPathTokens('foo(bar)')).toEqual([]);
-  });
-
-  it('POO-412 R3: pathological repeated prose tokens produce no designations (bounded work)', () => {
-    // No timing assertions (they would be flaky); the bounded-slice work is
-    // reported in the fix notes. These inputs took seconds before the window.
-    expect(extractDesignatedPathTokens('是/否'.repeat(8000))).toEqual([]);
-    expect(extractDesignatedPathTokens('新增/修改'.repeat(8000))).toEqual([]);
-    // R4: the resume pointer skips past each consumed run, so this pattern
-    // yields at most a handful of candidates (585 under the R3 model).
-    expect(extractDesignatedPathTokens('第1项/X说明'.repeat(4200)).length).toBeLessThanOrEqual(5);
-    // R5: `a` after `)` starts a run that consumes the whole window, so the
-    // whole token is ONE inert slice and nothing designates.
-    expect(extractDesignatedPathTokens('a否)'.repeat(16666))).toEqual([]);
-  });
-
-  // ============================================================
-  // POO-412 R5: a run ends at PROSE, not inside the name
-  // ============================================================
-
-  it('POO-412 R5: prose glued after a completed extension ends the run at the real file', () => {
-    // The clean REAL path must be registered, and no entry may be the old
-    // mis-cut that carried a partial prose tail (`…重点看第1`). The whole
-    // run stays as the inert first candidate (its filters reject nothing
-    // here), the clean prefix is the file itself.
-    const cases: Array<[string, string]> = [
-      ['读一下~/Desktop/a.pdf的内容，重点看第1章', '~/Desktop/a.pdf'],
-      ['帮我看下~/Downloads/报表.xlsx里2024年的数据', '~/Downloads/报表.xlsx'],
-      ['打开~/Desktop/a.pdf第3页', '~/Desktop/a.pdf'],
-      ['读~/Documents/说明.md的第2节', '~/Documents/说明.md'],
-      ['请看~/Desktop/a.pdf然后用grep搜索关键字', '~/Desktop/a.pdf'],
-      ['~/Desktop/a.pdf然后告诉我新增/修改了哪些', '~/Desktop/a.pdf'],
-    ];
-    for (const [message, path] of cases) {
-      const out = extractDesignatedPathTokens(message);
-      // Exact equality: the inert whole run (everything from the spelling
-      // on) plus the clean file — nothing mis-cut in between.
-      expect(out).toEqual([
-        normalizeAccessPath(message.slice(message.indexOf('~/'))),
-        normalizeAccessPath(path),
-      ]);
-    }
-  });
-
-  it('POO-412 R5: an earlier 中文/中文 fragment cannot swallow a later real path', () => {
-    // The junk inert candidate (from the `/` inside natural language) is
-    // still registered — it is inert weight — but the REAL path named later
-    // in the same token must come out as its own clean candidate.
-    const cases: Array<[string, string]> = [
-      ['帮我看看这个是/否符合要求，文件在~/Desktop/a.pdf', '~/Desktop/a.pdf'],
-      ['线上/线下对比，数据在~/Downloads/报表.xlsx', '~/Downloads/报表.xlsx'],
-      ['新增/修改的内容请参考~/Documents/说明.pdf', '~/Documents/说明.pdf'],
-      ['和/或的逻辑，见~/Desktop/a.pdf', '~/Desktop/a.pdf'],
-      ['文件是/否在~/Desktop/a.pdf', '~/Desktop/a.pdf'],
-    ];
-    for (const [message, path] of cases) {
-      const out = extractDesignatedPathTokens(message);
-      // Exact equality: the junk inert head (everything from the natural-
-      // language `/` on) plus the clean real path — nothing swallowed.
-      expect(out).toEqual([
-        normalizeAccessPath(message.slice(message.indexOf('/'))),
-        normalizeAccessPath(path),
-      ]);
-    }
-    // Absolute-spelling variant: the real path still comes out.
-    expect(extractDesignatedPathTokens(`是/否的问题，文件在${HOME}/Desktop/a.pdf`)).toEqual([
-      normalizeAccessPath(`/否的问题，文件在${HOME}/Desktop/a.pdf`),
-      join(HOME, 'Desktop', 'a.pdf'),
-    ]);
-  });
-
-  it('POO-412 R5: a quoted name segment keeps the concrete path — never the parent folder', () => {
-    // A quote directly followed by a continuation character is INSIDE the
-    // name; the main loop strips ASCII quotes from the clean prefix. The
-    // fail-open parent designations of the old cut (`~/Desktop`,
-    // `~/Desktop/a`) must never appear.
-    expect(extractDesignatedPathTokens('~/Desktop/"a"/x.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop/"a"/x.pdf'),
-      normalizeAccessPath('~/Desktop/a/x.pdf'),
-    ]);
-    // A space inside the quoted name splits the whitespace token, so the
-    // first fragment ends after `Backup` — its inert candidate and the
-    // de-quoted clean candidate; still never the `/Volumes` parent.
-    expect(extractDesignatedPathTokens('/Volumes/"Backup Disk"/x')).toEqual([
-      '/Volumes/"Backup',
-      '/Volumes/Backup',
-    ]);
-    expect(extractDesignatedPathTokens('`~/Desktop/a`/x.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop/a`/x.pdf'),
-      normalizeAccessPath('~/Desktop/a/x.pdf'),
-    ]);
-  });
-
-  it('POO-412 review: an ASCII quote never leaves a bare parent folder as the clean prefix', () => {
-    // A quote with NO path continuation character after it ends the run
-    // (`~/Desktop/"报告…"`), and so does a closing bracket with nothing
-    // open. When the spelling ended right after a folder's `/`, the clean
-    // prefix is that bare folder — registering it designated exactly the
-    // PARENT folder (`~/Desktop`, `~/Library`), which the user never
-    // spelled — fail-open. The whole pasted spelling stays the only
-    // designation; the parent must not appear.
-    const cases: Array<[string, string]> = [
-      ['~/Desktop/"报告 终稿.pdf"', '~/Desktop/"报告'],
-      ['~/Desktop/"会议 纪要.docx"帮我总结一下', '~/Desktop/"会议'],
-      ['~/Desktop/"（终稿）报告.pdf"', '~/Desktop/"（终稿）报告.pdf'],
-      ['~/Desktop/"(1)报告.pdf"', '~/Desktop/"(1)报告.pdf'],
-      ["~/Desktop/'终稿'/x.pdf", "~/Desktop/'终稿'/x.pdf"],
-      ['~/Desktop/`报告`/x.pdf', '~/Desktop/`报告`/x.pdf'],
-      ["~/Library/'缓存'/x", "~/Library/'缓存'/x"],
-    ];
-    for (const [text, whole] of cases) {
-      // Exact equality: only the whole (inert) candidate — never the parent.
-      // A space inside the quoted name splits the whitespace token, so the
-      // whole candidate is the first fragment (`~/Desktop/"报告`).
-      expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(whole)]);
-    }
-    // No over-suppression: any OTHER end reason keeps naming the folder the
-    // user spelled. A clause mark after the folder's `/` still yields the
-    // clean prefix `~/Desktop`; glued prose right after `~/Desktop` (no
-    // slash — the prose cut) names it too.
-    expect(extractDesignatedPathTokens('~/Desktop/，谢谢')).toEqual([
-      normalizeAccessPath('~/Desktop/，谢谢'),
-      normalizeAccessPath('~/Desktop'),
-    ]);
-    expect(extractDesignatedPathTokens('~/Desktop的内容如下')).toEqual([
-      normalizeAccessPath('~/Desktop的内容如下'),
-      normalizeAccessPath('~/Desktop'),
-    ]);
-    // `/` + glued CJK is ONE swallowed run (`的…` continues the name), so
-    // this spelling designates only itself — before and after the fix.
-    expect(extractDesignatedPathTokens('~/Desktop/的内容如下')).toEqual([
-      normalizeAccessPath('~/Desktop/的内容如下'),
-    ]);
-  });
-
-  it('POO-412 R5: CJK glue before an ASCII bracket stays part of the name — no truncated prefix', () => {
-    // `备份(旧)` after a letter/digit-less segment: the ASCII bracket group
-    // must not sever the name. The old cut re-designated the personal
-    // folder prefix (`~/Documents`, `~/Desktop`, `~/Library`,
-    // `/Volumes/备份(2024`, …) — fail-open.
-    const cases = [
-      '~/Documents备份(旧)/x.pdf',
-      '~/Desktop归档(2024)/x.pdf',
-      '~/Library缓存(旧)/x',
-      '~/Library/Containers备份(旧)/x',
-      `/Volumes/备份(2024年)${HOME}/Desktop`,
-      `/Volumes/Backup(1旧)${HOME}/Documents`,
-      `/Volumes/移动硬盘备份2024年(1)${HOME}/Desktop`,
-      `~/Desktop/a(1]${HOME}/Desktop/x`,
-      `/Volumes/Backup。旧${HOME}/Desktop`,
-    ];
-    for (const text of cases) {
-      // Exact equality: ONLY the whole pasted spelling designates.
-      expect(extractDesignatedPathTokens(text)).toEqual([normalizeAccessPath(text)]);
-    }
-  });
-
-  it('POO-412 R5: a window-filling run owns the rest of the token — no leftover tail candidate', () => {
-    // `/分` × 2048 fills the 4096-character window; the real path after it
-    // is the remainder of the SAME run, so the pre-R5 surplus scan that
-    // re-designated `<HOME>/Desktop/x.pdf` is gone.
-    expect(extractDesignatedPathTokens('/分'.repeat(2048) + '/Users/wow/Desktop/x.pdf')).toEqual([]);
-    expect(extractDesignatedPathTokens('/分'.repeat(2048) + `${HOME}/Desktop/x.pdf`)).toEqual([]);
-  });
-
-  it('POO-412 R5: natural sentences split runs at prose — each named path designates', () => {
-    expect(extractDesignatedPathTokens('对比~/Desktop/a.pdf和~/Documents/b.pdf的区别')).toEqual([
-      normalizeAccessPath('~/Desktop/a.pdf和~/Documents/b.pdf的区别'),
-      normalizeAccessPath('~/Desktop/a.pdf'),
-      normalizeAccessPath('~/Documents/b.pdf的区别'),
-      normalizeAccessPath('~/Documents/b.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('对比~/Desktop/a.pdf、~/Documents/b.pdf')).toEqual([
-      normalizeAccessPath('~/Desktop/a.pdf、~/Documents/b.pdf'),
-      normalizeAccessPath('~/Desktop/a.pdf'),
-      normalizeAccessPath('~/Documents/b.pdf'),
-    ]);
-    expect(extractDesignatedPathTokens('~/Desktop/a.txt，重点看第1章')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt，重点看第1章'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-    ]);
-    expect(extractDesignatedPathTokens('文件：~/Documents/a.docx；还有~/Documents/b.docx')).toEqual([
-      normalizeAccessPath('~/Documents/a.docx；还有~/Documents/b.docx'),
-      normalizeAccessPath('~/Documents/a.docx'),
-      normalizeAccessPath('~/Documents/b.docx'),
-    ]);
-    expect(extractDesignatedPathTokens('帮我看~/Downloads/安装包.dmg，谢谢')).toEqual([
-      normalizeAccessPath('~/Downloads/安装包.dmg，谢谢'),
-      normalizeAccessPath('~/Downloads/安装包.dmg'),
-    ]);
-    expect(extractDesignatedPathTokens('(~/Desktop/a.txt)and(~/Documents/b.txt)')).toEqual([
-      normalizeAccessPath('~/Desktop/a.txt)and(~/Documents/b.txt'),
-      normalizeAccessPath('~/Desktop/a.txt'),
-      normalizeAccessPath('~/Documents/b.txt'),
-    ]);
+  it('remembered locations never free a computer search', () => {
+    const ctx = baseContext({ rememberedLocations: [HOME, join(HOME, 'Library')] });
+    const library = classifyBashCommand('find ~/Library -name x', ctx);
+    expectTarget(library, 'computer_search');
+    const homeSweep = classifyBashCommand('find ~ -name x', ctx);
+    expectTarget(homeSweep, 'computer_search');
   });
 });
 
@@ -1447,14 +1101,14 @@ describe('fail-open', () => {
     const result = classifyBashCommand('if true; then ls ~; fi', baseContext());
     expect(result.action).toBe('allow');
     const loop = classifyBashCommand('for f in ~/Downloads/*; do echo $f; done', baseContext());
-    expect(['allow', 'confirm', 'block']).toContain(loop.action);
+    expect(['allow', 'confirm']).toContain(loop.action);
   });
 
   it('deep wrapper nesting does not blow up', () => {
     const inner = 'bash -c ' + JSON.stringify('ls ~/Downloads');
     const nested = 'bash -c ' + JSON.stringify(inner);
     const result = classifyBashCommand(nested, baseContext());
-    expect(['allow', 'confirm', 'block']).toContain(result.action);
+    expect(['allow', 'confirm']).toContain(result.action);
   });
 });
 
@@ -1496,9 +1150,9 @@ describe('normalizeAccessPath', () => {
 // ============================================================
 
 describe('script text scan', () => {
-  it('flags a literal app-data path', () => {
+  it('asks for a literal app-data path', () => {
     const result = classifyScriptText(`const dir = '~/Library/Containers';`, baseContext());
-    expect(result.action).toBe('block');
+    expectTarget(result, 'app_folder');
   });
 
   it('confirms a literal personal-folder path', () => {
@@ -1507,9 +1161,9 @@ describe('script text scan', () => {
     expect(result.folders).toEqual(['~/Downloads']);
   });
 
-  it('flags recursive home traversal after variable expansion', () => {
+  it('asks as a computer search for recursive home traversal after variable expansion', () => {
     const result = classifyScriptText(`execSync(\`find $HOME -name x\`);`, baseContext());
-    expect(result.action).toBe('block');
+    expectTarget(result, 'computer_search');
   });
 
   it('allows scripts without path literals', () => {
@@ -1541,15 +1195,43 @@ describe('collectToolPathValues', () => {
 });
 
 // ============================================================
-// 15. POO-375: sed/awk script-first operands + raw-token reasons
+// 15. Guidance wording (POO-425)
+// ============================================================
+
+describe('LOCAL_ACCESS_GUIDANCE wording (POO-425)', () => {
+  const FORBIDDEN = [/ask the user to attach/i, /paste its full path/i, /put the full path/i];
+
+  it('no guidance tells the model to ask for attachments or pasted paths', () => {
+    for (const value of Object.values(LOCAL_ACCESS_GUIDANCE)) {
+      const text = typeof value === 'string' ? value : (value as (a: string, b?: string) => string)('某位置', '操作数');
+      for (const pattern of FORBIDDEN) {
+        expect(text).not.toMatch(pattern);
+      }
+    }
+  });
+
+  it('denials point the model at asking WHERE the file is', () => {
+    expect(LOCAL_ACCESS_GUIDANCE.denied('某位置')).toContain('ask the user where the file is');
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('ask the user where the file is');
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('Do not access');
+  });
+
+  it('unattended refusals say to continue without it', () => {
+    expect(LOCAL_ACCESS_GUIDANCE.unattended('某位置')).toContain('Do not retry and do not work around it');
+    expect(LOCAL_ACCESS_GUIDANCE.unattendedRequest('某位置')).toContain('Do not retry and do not work around it');
+    expect(LOCAL_ACCESS_GUIDANCE.unattendedRequest('某位置')).toContain('say what was skipped');
+  });
+});
+
+// ============================================================
+// 16. POO-375: sed/awk script-first operands
 //
 // The real incident (polo v0.65.0): `sed -n '10487,10510p' /tmp/shwg.txt`
-// in a project session was blocked because the line-range script was read
-// as a bare operand and resolved against the session's last `cd` into a
-// fake path under ~/Polo/项目文件 (the machine had no registry, so the
-// session's own project dir was never own territory). The dispatch's
-// LAS-01..08 ids below are the POO-375 card's numbering (they intentionally
-// differ from the POO-365 ids used above).
+// in a project session was classified as other-project because the
+// line-range script was read as a bare operand and resolved against the
+// session's last `cd` into a fake path under ~/Polo/项目文件. The
+// dispatch's LAS-01..08 ids below are the POO-375 card's numbering (they
+// intentionally differ from the POO-365 ids used above).
 // ============================================================
 
 describe('POO-375: sed/awk script-first operand selection (D1)', () => {
@@ -1573,10 +1255,10 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
     expect(result.action).toBe('allow');
   });
 
-  it("POO-375 LAS-02: sed -n '10,20p' relative.txt still classifies via the bases → block", () => {
+  it("POO-375 LAS-02: sed -n '10,20p' relative.txt still classifies via the bases → other-project confirm", () => {
     const result = classifyBashCommand("sed -n '10,20p' relative.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
+    expect(result.target?.project).toBe('另一个项目');
   });
 
   it("POO-375 LAS-02 variant: a relative path into the OWN project stays allowed", () => {
@@ -1610,7 +1292,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375: with an explicit -e program, every bare word is a file operand', () => {
     const result = classifyBashCommand("sed -e 's/a/b/' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
+    expectTarget(result, 'other_project');
   });
 
   it("POO-375 LAS-05: awk '/x/ {print}' /tmp/x.txt → allow", () => {
@@ -1620,7 +1302,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375 LAS-05 variant: gawk with flags and a relative file operand still classifies', () => {
     const result = classifyBashCommand("gawk -F, 'NR>1 {print $2}' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
+    expectTarget(result, 'other_project');
   });
 
   it('POO-375: awk -v consumes the assignment, the file operand confirms', () => {
@@ -1631,10 +1313,9 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375: the line-range script is never an operand, but the file operand still classifies', () => {
     // Only the SCRIPT is exempt; `file.txt` is a genuine operand and its
-    // resolution against a neighbor-project base blocks (LAS-02 semantics).
+    // resolution against a neighbor-project base asks (LAS-02 semantics).
     const result = classifyBashCommand("sed -n '10487,10510p' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain("(triggered by operand: 'file.txt')");
+    expectTarget(result, 'other_project');
   });
 
   // ---- POO-375 review P1: sed `-i` is no longer a value flag ----
@@ -1654,15 +1335,14 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
     expect(result.folders).toEqual(['~/Desktop']);
   });
 
-  it('POO-375 P1 (review): sed -i against another project still blocks', () => {
+  it('POO-375 P1 (review): sed -i against another project still asks', () => {
     const result = classifyBashCommand("sed -i 's/a/b/' ~/Polo/项目文件/其他空间/其他项目/x.md", ownProjectCtx);
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
   });
 
   it('POO-375 P1 (review): sed -i -e script form leaves the /tmp operand alone → allow', () => {
     // `-i` must not swallow `-e`: otherwise the script text becomes a bare
-    // operand and joins the non-own cd base into a fake path (block).
+    // operand and joins the non-own cd base into a fake path (ask).
     const result = classifyBashCommand("sed -i -e 's/x/y/' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
     expect(result.action).toBe('allow');
   });
@@ -1670,7 +1350,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
   it("POO-375 P1 (review): sed -i '' BSD separated suffix consumes the empty string → allow", () => {
     // Pins the empty-suffix special case, BUNDLED spelling included: without
     // it the empty string falls to the operand scan, reads as the script,
-    // and the script text joins the non-own cd base into a fake path (block).
+    // and the script text joins the non-own cd base into a fake path (ask).
     const ctx = baseContext({ lastCdTarget: otherProjectDir });
     expect(classifyBashCommand("sed -i '' 's/x/y/' /tmp/ok.txt", ctx).action).toBe('allow');
     expect(classifyBashCommand("sed -ni '' 's/x/y/' /tmp/ok.txt", ctx).action).toBe('allow');
@@ -1678,7 +1358,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375 P2 (review): awk -l library flag consumes its value, /tmp operand allows', () => {
     // Pins `l` in the awk valueFlags: without it `lib` reads as the script
-    // and the program text joins the non-own cd base into a fake path (block).
+    // and the program text joins the non-own cd base into a fake path (ask).
     const result = classifyBashCommand("awk -l lib '{print}' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
     expect(result.action).toBe('allow');
   });
@@ -1687,13 +1367,13 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375 P2 (review): awk -F , separated form keeps the /tmp operand → allow', () => {
     // Before the fix the stray bare `,` read as the script and the program
-    // text became an operand that joined the non-own cd base (block).
+    // text became an operand that joined the non-own cd base (ask).
     const result = classifyBashCommand("awk -F , '{print $1}' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
     expect(result.action).toBe('allow');
   });
 });
 
-describe('POO-375: own-territory precedence and raw-token reasons', () => {
+describe('POO-375: own-territory precedence', () => {
   const ownProjectCtx = baseContext({ projectLocalDir: OWN_PROJECT_DIR });
 
   it('POO-375 LAS-07: a candidate inside the own project dir is never other-project', () => {
@@ -1704,39 +1384,23 @@ describe('POO-375: own-territory precedence and raw-token reasons', () => {
     expect(relative.action).toBe('allow');
   });
 
-  it('POO-375 LAS-04: reading another project still blocks (isolation intact)', () => {
+  it('POO-375 LAS-04: reading another project still asks (isolation intact)', () => {
     const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
   });
 
-  it('POO-375 LAS-04 (review): a sibling project of the SAME space still blocks against the own project dir', () => {
+  it('POO-375 LAS-04 (review): a sibling project of the SAME space still asks against the own project dir', () => {
     // Isolation is per-PROJECT, not per space root: with the session's own
     // project dir assigned, ANOTHER PROJECT of the same space stays
     // other-territory — loosening the rule to the whole space must turn this
     // red (the cross-space neighbor is pinned by LAS-04 above).
     const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/花火空间/另一个项目/x.md`, baseContext({ projectLocalDir: OWN_PROJECT_DIR }));
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
   });
+});
 
-  it('POO-375 LAS-08: the other-project block reason carries the RAW operand token', () => {
-    // Relative token: the reason must show the token the command contained,
-    // not the joined fake path.
-    const relative = classifyBashCommand("sed -n '10,20p' relative.txt", baseContext({ lastCdTarget: join(HOME, 'Polo', '项目文件', '花火空间', '另一个项目') }));
-    expect(relative.action).toBe('block');
-    expect(relative.reason).toContain("(triggered by operand: 'relative.txt')");
-
-    // Absolute ~ token: shown as written (never the expanded display path
-    // alone).
-    const absolute = classifyBashCommand(`cat ~/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
-    expect(absolute.action).toBe('block');
-    expect(absolute.reason).toContain("(triggered by operand: '~/Polo/项目文件/其他空间/其他项目/x.md')");
-  });
-
-  it('POO-375: the app-data block reason carries the raw operand token too', () => {
-    const result = classifyBashCommand('cat ~/Library/Containers/com.other.Data/x.db', baseContext());
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain("(triggered by operand: '~/Library/Containers/com.other.Data/x.db')");
+describe('LOCAL_PROJECT_FILES_ROOT export stays stable', () => {
+  it('keeps the canonical root', () => {
+    expect(LOCAL_PROJECT_FILES_ROOT).toBe('~/Polo/项目文件');
   });
 });
