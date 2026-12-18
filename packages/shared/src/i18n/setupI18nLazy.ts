@@ -136,7 +136,12 @@ export const DEFAULT_UI_LANGUAGE: LanguageCode = "zh-Hans";
  * what a failed switch means; the UI never lands on a half-loaded language.
  */
 export async function loadLanguagePack(instance: I18nInstance, lng: string): Promise<Record<string, string>> {
-  const backend = lazyBackends.get(instance);
+  // Lookup by `services`, NOT by the instance object: react-i18next's
+  // `useTranslation()` hands components a per-caller wrapper of the
+  // registered instance (see {@link lazyBackends}), so the object a settings
+  // page passes in never is the one {@link setupI18nLazyOn} registered — but
+  // its `services` is the very same object.
+  const backend = lazyBackends.get(instance.services);
   if (!backend) {
     // Not set up through this module (the synchronous full-bundle setup):
     // every language is already in memory there, so there is nothing to load.
@@ -164,9 +169,27 @@ export async function loadLanguagePack(instance: I18nInstance, lng: string): Pro
 // repeated calls share ONE init. Memoized per instance so unit tests can run
 // scenarios against fresh i18next instances.
 const pendingInits = new WeakMap<I18nInstance, Promise<I18nInstance>>();
-/** The backend instance each lazily-set-up instance reads through (for
- * {@link loadLanguagePack}) — created once by {@link setupI18nLazyOn}. */
-const lazyBackends = new WeakMap<I18nInstance, BackendModule>();
+/**
+ * The backend instance each lazily-set-up instance reads through (for
+ * {@link loadLanguagePack}) — created once by {@link setupI18nLazyOn}.
+ *
+ * Keyed by the instance's `services` object, NOT by the instance itself.
+ * react-i18next's `useTranslation()` does not hand components the registered
+ * instance: it builds a PER-CALLER WRAPPER (the instance's own property
+ * descriptors copied onto a same-prototype object, and a NEW wrapper on
+ * every language change so consumers re-render). The wrapper shares
+ * `services` / `store` / `translator` with the registered instance — every
+ * method on it is a bound own property of the real object (i18next 26) —
+ * so callers of {@link loadLanguagePack} (the settings page's
+ * `useUiLanguageSwitch(i18n)`) never pass the registered object. `services`
+ * is the identity those objects DO share: it is public, exists from
+ * construction on (unlike `store`, which appears only at init), and the
+ * wrapper copies it by reference. The private `__original` marker react-i18next
+ * tucks onto the wrapper is deliberately NOT used — it is not part of any
+ * contract and has already changed shape once (it is absent from the copied
+ * descriptors and re-defined non-enumerably).
+ */
+const lazyBackends = new WeakMap<I18nInstance["services"], BackendModule>();
 
 /**
  * Initialize the given i18next instance asynchronously through the lazy
@@ -202,6 +225,8 @@ export function setupI18nLazyOn(
   // Created ONCE per instance (review item 4): {@link loadLanguagePack} reads
   // explicit switches through this same backend, so they carry the bounded
   // wait and the injected fresh-url recovery exactly like the boot reads.
+  // Registered under `instance.services` — see {@link lazyBackends} for why
+  // the instance object itself cannot be the key.
   const backend = createLocaleChunkBackend(options, loadErrors);
   const init = (async () => {
     let withPlugins = instance;
@@ -249,7 +274,7 @@ export function setupI18nLazyOn(
     return instance;
   })();
   pendingInits.set(instance, init);
-  lazyBackends.set(instance, backend);
+  lazyBackends.set(instance.services, backend);
   return init;
 }
 
