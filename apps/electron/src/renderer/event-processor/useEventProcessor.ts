@@ -78,6 +78,12 @@ interface UseEventProcessorResult {
 export function useEventProcessor(): UseEventProcessorResult {
   // Streaming state per session (not in React state - just a ref for accumulation)
   const streamingStates = useRef<Map<string, StreamingState>>(new Map())
+  // POO-421: the Stop-finalized late-delta target per session (see
+  // SessionState.lateDeltaTarget). This hook rebuilds `currentState` for
+  // every event, so the target set by handleInterrupted must be carried here
+  // for the straggler text_delta (~≤50 ms later) to still see it. Renderer
+  // ref only — never persisted, never transmitted.
+  const lateDeltaTargets = useRef<Map<string, NonNullable<SessionState['lateDeltaTarget']>>>(new Map())
 
   const processAgentEvent = useCallback((
     event: AgentEvent,
@@ -91,6 +97,7 @@ export function useEventProcessor(): UseEventProcessorResult {
     const currentState: SessionState = {
       session,
       streaming: streamingStates.current.get(event.sessionId) ?? null,
+      lateDeltaTarget: lateDeltaTargets.current.get(event.sessionId),
     }
 
     // Process through pure function
@@ -108,6 +115,18 @@ export function useEventProcessor(): UseEventProcessorResult {
       streamingStates.current.delete(event.sessionId)
     }
 
+    // Update the late-delta target ref. Most handlers don't participate in
+    // the target's lifecycle (they rebuild SessionState without the field),
+    // so an absent field only counts as an explicit clear on text_delta — the
+    // one handler that owns the consume-or-clear decision (POO-421: the
+    // target must survive `complete` and a queued `user_message` between a
+    // Stop and the straggler).
+    if (result.state.lateDeltaTarget !== undefined) {
+      lateDeltaTargets.current.set(event.sessionId, result.state.lateDeltaTarget)
+    } else if (event.type === 'text_delta') {
+      lateDeltaTargets.current.delete(event.sessionId)
+    }
+
     return {
       session: result.state.session,
       effects: result.effects,
@@ -116,6 +135,9 @@ export function useEventProcessor(): UseEventProcessorResult {
 
   const clearStreamingState = useCallback((sessionId: string) => {
     streamingStates.current.delete(sessionId)
+    // A session refresh/replace brings fresh messages from the server — any
+    // late-delta target pinned to the previous transcript is stale (POO-421).
+    lateDeltaTargets.current.delete(sessionId)
   }, [])
 
   const getStreamingState = useCallback((sessionId: string): StreamingState | null => {

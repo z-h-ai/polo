@@ -12460,6 +12460,7 @@ export class SessionManager implements ISessionManager {
         statusType: 'response_interrupted',
       }
       managed.messages.push(interruptedMessage)
+      // POO-421: flush pending deltas BEFORE the terminal event — a delta landing after `interrupted` spawns a stray fragment card in the renderer.
       this.flushDelta(sessionId, managed.workspace.id)
       this.sendEvent({
         type: 'interrupted',
@@ -12470,6 +12471,7 @@ export class SessionManager implements ISessionManager {
       }, managed.workspace.id)
     } else {
       // Still send interrupted event but without the message (for UI state update)
+      // POO-421: flush pending deltas BEFORE the terminal event — a delta landing after `interrupted` spawns a stray fragment card in the renderer.
       this.flushDelta(sessionId, managed.workspace.id)
       this.sendEvent({
         type: 'interrupted',
@@ -17588,7 +17590,10 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Flush any pending deltas for a session (sends batched IPC event)
-   * Called on timer or when streaming ends (text_complete)
+   * Called on the 50 ms batch timer, when streaming ends (text_complete), and
+   * in cancelProcessing before each `interrupted` (POO-421: pending deltas
+   * must land before the turn's terminal events, or the renderer sees a
+   * text_delta for an already-finalized turn and spawns a stray fragment).
    */
   private flushDelta(sessionId: string, workspaceId: string): void {
     // Clear the timer

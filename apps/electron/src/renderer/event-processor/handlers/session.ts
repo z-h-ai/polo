@@ -112,6 +112,9 @@ export function handleComplete(
         ...(event.hasUnread !== undefined && { hasUnread: event.hasUnread }),
       },
       streaming: null,
+      // POO-421: a Stop's terminal sequence is interrupted → complete → the
+      // ≤50 ms delta batch. Keep the late-delta target alive across complete.
+      lateDeltaTarget: state.lateDeltaTarget,
     },
     effects: [],
   }
@@ -321,6 +324,13 @@ export function handleInterrupted(
   // Clear transient streaming state (isPending, isStreaming) and mark running tools as interrupted
   // These fields are not persisted, so this matches the state after a reload
   // Also filter out status messages - they are transient UI state that shouldn't persist after interruption
+  //
+  // POO-421: remember the LAST assistant message this interruption settles.
+  // The main process flushes its pending delta batch AFTER this terminal
+  // event, so the straggler `text_delta` must append to THAT message instead
+  // of spawning a stray fragment card (see handleTextDelta). When no
+  // assistant message is settled, the field is left untouched.
+  let lateDeltaTarget = state.lateDeltaTarget
   const updatedMessages = session.messages
     .filter(m => m.role !== 'status')  // Remove transient status messages
     // Only drop queued bubbles when the user explicitly stopped — silent
@@ -333,6 +343,7 @@ export function handleInterrupted(
       }
       // Clear pending state on assistant messages (transient streaming state)
       if (m.role === 'assistant' && m.isPending) {
+        lateDeltaTarget = { messageId: m.id, turnId: m.turnId, at: Date.now() }
         return { ...m, isPending: false, isStreaming: false }
       }
       return m
@@ -362,6 +373,9 @@ export function handleInterrupted(
         currentStatus: undefined,  // Clear any lingering status
       },
       streaming: null,
+      // POO-421: the message this interruption settled is the legitimate
+      // target for the ≤50 ms delta straggler that follows the Stop.
+      lateDeltaTarget,
     },
     effects,
   }
@@ -649,6 +663,10 @@ export function handleUserMessage(
           : status === 'accepted' || status === 'processing',
       },
       streaming,
+      // POO-421: with queued messages a user_message can be processed between
+      // a Stop's interrupted and the ≤50 ms delta straggler — the target must
+      // survive it (the window + turnId/messageId match are the guard).
+      lateDeltaTarget: state.lateDeltaTarget,
     },
     effects: [],
   }
