@@ -8,7 +8,7 @@ import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
-import { createAssistantBillingHooks } from '../runtime/assistant-billing'
+import { createAssistantBillingHooks, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
 import { inferToolResultError } from './tool-result-error'
@@ -349,6 +349,12 @@ export const AGENT_FLAGS = {
  * declaration must not run its abort-less cleanup before that.
  */
 const CHAT_START_RESERVATION_WAIT_MS = 15_000
+
+// POO-424: bounded join for the quit-path finish of live chat billing runs.
+// Each finish HTTP call is bounded by the AdminClient deadline; this cap keeps
+// the whole quit wait well under a couple of seconds. Unfinished stragglers
+// stay journaled for the next startup sweep.
+const ASSISTANT_BILLING_FINISH_JOIN_MS = 2_500
 
 const MAX_ADMIN_REMEMBER_MINUTES = 60
 const MAX_ANNOTATIONS_PER_MESSAGE = 200
@@ -1057,6 +1063,15 @@ interface ManagedSession {
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
+  /**
+   * POO-424: billing runs this session started (assistant journal) that have
+   * not reached a terminal finish yet. Runtime-only — never persisted. One
+   * stable registry per session; every hooks object created through
+   * `assistantBillingFor` (turn transport, browser-fast suggests, host tools)
+   * tracks into it, so the stop / worker-exit / quit paths can finish exactly
+   * the runs this session still has open.
+   */
+  billingRuns?: AssistantBillingSessionRunRegistry
   /**
    * POO-265 U3a (decision E): the user's take-over / stop authority over the
    * assistant's browser use, for the CURRENT turn. Absent ≡ `mode: 'none'`.
@@ -2763,7 +2778,27 @@ export class SessionManager implements ISessionManager {
         && getAdminUrl() === adminOrigin && !isRuntimeOfflineReadOnly()
         && getLlmConnection(connection.slug)?.managedBy === 'admin'
         && this.sessions.get(managed.id) === managed
-    })
+    }, this.sessionBillingRuns(managed))
+  }
+
+  /** POO-424: the session's one stable billing-run registry. Hooks objects are
+   * created per turn/request; the runs they open must stay finishable from the
+   * session lifecycle (stop, worker exit, quit). */
+  private sessionBillingRuns(managed: ManagedSession): AssistantBillingSessionRunRegistry {
+    return managed.billingRuns ??= new AssistantBillingSessionRunRegistry()
+  }
+
+  /** POO-424: best-effort terminal finish of every billing run a session still
+   * has open. Never breaks the stop/exit/quit flow: the registry never throws
+   * and a missing registry is a no-op. Fire-and-forget. */
+  private finishSessionBillingRuns(managed: ManagedSession, status: AssistantBillingFinishStatus): void {
+    const runs = managed.billingRuns
+    if (!runs || runs.activeRunIds().length === 0) return
+    const sessionId = managed.id
+    void runs.finishAll(status).then(closed => {
+      const stillOpen = runs.activeRunIds().length
+      if (stillOpen > 0) sessionLog.warn(`Finished ${closed.length} billing run(s) as '${status}' for session ${sessionId}; ${stillOpen} left open for the next sweep`)
+    }).catch(() => {})
   }
 
   /**
@@ -12414,6 +12449,15 @@ export class SessionManager implements ISessionManager {
     // Stop host-side model transport before awaiting durable question cleanup.
     managed.browserFastAbortController?.abort()
 
+    // POO-424 BILL-STOP-01: a user stop must also close the billing runs this
+    // session still has open. The credential proxy completes each interrupted
+    // request honestly, but its settlement can sit in the server-side pending
+    // poll for hours — finish 'cancelled' (user-initiated stop) now so the run
+    // leaves the per-user+space in-flight admission limit. Covers both the
+    // running-turn stop below and a stop landing on an idle session with an
+    // aborted suggest in flight; idempotent (double finishes are no-ops).
+    this.finishSessionBillingRuns(managed, 'cancelled')
+
     // A pending question cannot survive a user stop. This must run BEFORE the
     // isProcessing early-return: the QuestionRequested handoff already flipped
     // isProcessing to false, so "stop while a question is pending" would
@@ -12868,6 +12912,16 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-424: a turn that did not complete normally leaves its in-flight
+    // billing runs interrupted — close them so they stop occupying the
+    // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
+    // usually already done by cancelProcessing — idempotent), 'error'/'timeout'
+    // are abnormal ends ('unknown'). NORMAL COMPLETION IS DELIBERATELY NOT
+    // WIRED HERE: completed runs finish through the existing settlement path
+    // exactly as before (BILL-STOP-05); a typed worker-exit failure is handled
+    // at its event (see the typed_error case).
+    if (reason === 'interrupted') this.finishSessionBillingRuns(managed, 'cancelled')
+    else if (reason === 'error' || reason === 'timeout') this.finishSessionBillingRuns(managed, 'unknown')
     // POO-247: an 'error' cleanup is a turn that ended in failure — every
     // caller of this path (chat-loop exceptions, pre-chat bootstrap failures,
     // replay failures) must leave the failure marked so the next prompt
@@ -17314,6 +17368,13 @@ export class SessionManager implements ISessionManager {
         // retries with a fresh one).
         managed.lastTurnFailure = { code: event.error.code, at: Date.now() }
 
+        // POO-424 BILL-STOP-03: the session worker died mid-turn — every model
+        // request it had in flight is orphaned (its transport can never be
+        // observed again). Finish those runs 'unknown' now instead of letting
+        // them hold in-flight admission slots until the admin timeout
+        // settlement; the request-level receipts stay journaled as before.
+        if (event.error.code === 'session_worker_exited') this.finishSessionBillingRuns(managed, 'unknown')
+
         // Build rich error message with all diagnostic fields for persistence and UI display
         const typedErrorMessage: Message = {
           id: generateMessageId(),
@@ -18351,6 +18412,11 @@ export class SessionManager implements ISessionManager {
    */
   async cleanup(): Promise<void> {
     sessionLog.info('Cleaning up resources...')
+    // POO-424 BILL-STOP-04 (quit leg): best-effort finish every live chat
+    // billing run 'unknown' before teardown, with a short bounded join — quit
+    // is never blocked meaningfully, and whatever does not land in time stays
+    // journaled for the next startup sweep.
+    await this.finishAllLiveBillingRuns('unknown')
     for (const managed of this.sessions.values()) managed.browserFastAbortController?.abort()
     // Original receipt work remains owned until it is durably staged/settled.
     // Shutdown must not exit while a timed-out suggest is still cleaning up.
@@ -18414,5 +18480,29 @@ export class SessionManager implements ISessionManager {
     setProjectFolderAssignedNotifier(null)
 
     sessionLog.info('Cleanup complete')
+  }
+
+  /** POO-424: bounded best-effort terminal finish for every live billing run
+   * of every live session (quit path). The join is capped so quit never blocks
+   * meaningfully; stragglers keep their journal entries for the startup sweep.
+   * Never throws. */
+  private async finishAllLiveBillingRuns(status: AssistantBillingFinishStatus): Promise<void> {
+    const registries = [...new Set([...this.sessions.values()]
+      .map(session => session.billingRuns)
+      .filter((runs): runs is AssistantBillingSessionRunRegistry => !!runs && runs.activeRunIds().length > 0))]
+    if (registries.length === 0) return
+    const total = registries.reduce((sum, runs) => sum + runs.activeRunIds().length, 0)
+    const deadline = new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ASSISTANT_BILLING_FINISH_JOIN_MS)
+      timer.unref?.()
+    })
+    await Promise.race([
+      deadline,
+      Promise.allSettled(registries.map(runs => runs.finishAll(status))),
+    ])
+    const remaining = registries.reduce((sum, runs) => sum + runs.activeRunIds().length, 0)
+    if (remaining > 0) {
+      sessionLog.warn(`Quit finish: closed ${total - remaining}/${total} live billing run(s) as '${status}'; ${remaining} left for the startup sweep`)
+    }
   }
 }
