@@ -148,7 +148,7 @@ export type ErrorCode =
  * Domain unions (`LocalAppErrorCode`,
  * `PcErrorCode`) are spread in so the two can never drift apart again.
  */
-const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+export const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   'HANDLER_ERROR',
   'CHANNEL_NOT_FOUND',
   'AUTH_FAILED',

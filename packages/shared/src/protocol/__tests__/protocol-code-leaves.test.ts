@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { isErrorCode, PROTOCOL_VERSION, REQUEST_TIMEOUT_MS, getRpcRequestTimeoutMs } from '../types'
+import { build } from 'esbuild'
+
+import { isErrorCode, KNOWN_ERROR_CODES, PROTOCOL_VERSION, REQUEST_TIMEOUT_MS, getRpcRequestTimeoutMs } from '../types'
 import * as contractCodes from '../../admin/contract-codes'
 import * as projectContextContract from '../../admin/project-context-contract'
 import * as projectContract from '../../admin/project-contract'
@@ -55,11 +57,29 @@ const ZOD_FREE_LEAF_SOURCES = [
 
 const SHARED_SRC_DIR = join(import.meta.dir, '../..')
 
+/** The repo root (import.meta.dir = packages/shared/src/protocol/__tests__). */
+const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..', '..')
+
+/** Every textual zod-import shape a leaf source must never carry — single-
+ * and double-quoted, package root and /v4 subpath, static and dynamic. */
+const ZOD_IMPORT_SHAPES = [
+  "from 'zod'",
+  'from "zod"',
+  "from 'zod/v4'",
+  'from "zod/v4"',
+  "require('zod')",
+  'require("zod")',
+  "import('zod')",
+  'import("zod")',
+]
+
 describe('POO-422 zod-free protocol code leaves', () => {
-  it('leaf sources carry no zod import', () => {
+  it('leaf sources carry no zod import (any shape)', () => {
     for (const relative of ZOD_FREE_LEAF_SOURCES) {
       const source = readFileSync(join(SHARED_SRC_DIR, relative), 'utf8')
-      expect(source.includes("from 'zod'") || source.includes('from "zod"')).toBe(false)
+      for (const shape of ZOD_IMPORT_SHAPES) {
+        expect(source.includes(shape), `${relative} must not contain "${shape}"`).toBe(false)
+      }
     }
   })
 
@@ -85,29 +105,31 @@ describe('POO-422 zod-free protocol code leaves', () => {
     expect(typeof PROTOCOL_VERSION).toBe('string')
     expect(typeof REQUEST_TIMEOUT_MS).toBe('number')
     expect(typeof getRpcRequestTimeoutMs).toBe('function')
-    // One member of EVERY family — generated contracts + local leaves — must
-    // stay whitelisted (the transport preserves only known codes; a dropped
-    // family would rewrite its codes to HANDLER_ERROR on the wire).
-    expect(isErrorCode('pc_forbidden')).toBe(true)
-    expect(isErrorCode('pc_unavailable_in_personal')).toBe(true)
-    expect(isErrorCode('prj_last_owner')).toBe(true)
-    expect(isErrorCode('pm_scope_changed')).toBe(true)
-    expect(isErrorCode('unauthorized')).toBe(true)
-    expect(isErrorCode('pskill_revision_conflict')).toBe(true)
-    expect(isErrorCode('pskill_read_only')).toBe(true)
-    expect(isErrorCode('myapps_scope_changed')).toBe(true)
-    expect(isErrorCode('PRODUCT_SPACE_CONTEXT_REQUIRED')).toBe(true)
+    // EXHAUSTIVE over the REAL whitelist (POO-422 review: not a 10-sample):
+    // every member of KNOWN_ERROR_CODES must stay recognized (the transport
+    // preserves only known codes; a dropped member would rewrite its code to
+    // HANDLER_ERROR on the wire and erase the receiver's branch distinction).
+    expect(KNOWN_ERROR_CODES.size).toBeGreaterThan(0)
+    for (const code of KNOWN_ERROR_CODES) {
+      expect(isErrorCode(code), `${code} must stay whitelisted`).toBe(true)
+    }
     expect(isErrorCode('definitely_not_a_code')).toBe(false)
   })
 
-  it('types.ts imports no schema module (import list check)', () => {
-    // Guard the STRUCTURE, not just the bundle: protocol/types.ts must not
-    // import from any *schema* module (project-context / project-skills /
-    // project-members / my-apps), which would drag zod back into the preload
-    // graph even with the codes themselves moved out.
-    const source = readFileSync(join(SHARED_SRC_DIR, 'protocol/types.ts'), 'utf8')
-    for (const schemaModule of ['./project-context', './project-skills', './project-members', './my-apps']) {
-      expect(source.includes(`from '${schemaModule}'`)).toBe(false)
+  it('leaf sources import no schema module (specifier check, every leaf, both quote styles)', () => {
+    // Guard the STRUCTURE, not just the bundle: a leaf importing a *schema*
+    // module (project-context / project-skills / project-members / my-apps)
+    // would drag zod back into the preload graph even with the codes
+    // themselves moved out. Every leaf is checked, against relative
+    // ('./x', '../protocol/x') and subpath specifiers in both quote styles;
+    // the *-codes.ts leaves are suffix-distinct ('/project-context-codes'
+    // does not match '/project-context').
+    for (const relative of ZOD_FREE_LEAF_SOURCES) {
+      const source = readFileSync(join(SHARED_SRC_DIR, relative), 'utf8')
+      for (const schemaModule of ['project-context', 'project-skills', 'project-members', 'my-apps']) {
+        expect(source.includes(`/${schemaModule}'`), `${relative} imports the ${schemaModule} schema module`).toBe(false)
+        expect(source.includes(`/${schemaModule}"`), `${relative} imports the ${schemaModule} schema module`).toBe(false)
+      }
     }
   })
 
@@ -117,4 +139,41 @@ describe('POO-422 zod-free protocol code leaves', () => {
     expect(contractCodes.PC_ERROR_CODES.length).toBeGreaterThan(0)
     expect(protocolTypes.isErrorCode(contractCodes.PC_ERROR_CODES[0])).toBe(true)
   })
+
+  it('esbuild metafile over the REAL preload entry pulls in no zod and no barrel', async () => {
+    // The bundle-level property of POO-422 rule 01, proven on the REAL import
+    // graph: bundle apps/electron/src/preload/bootstrap.ts with the same
+    // flags electron-build-preload.ts uses (--bundle --platform=node
+    // --format=cjs --external:electron) but write:false (nothing is written —
+    // no temp dir needed) plus a metafile, and inspect the module INPUTS:
+    // no node_modules/zod/ module, and none of the three barrels the graph
+    // was de-barreled from.
+    const entry = join(REPO_ROOT, 'apps/electron/src/preload/bootstrap.ts')
+    expect(existsSync(entry)).toBe(true)
+    const result = await build({
+      entryPoints: [entry],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      external: ['electron'],
+      write: false,
+      metafile: true,
+      logLevel: 'silent',
+    })
+    const inputs = Object.keys(result.metafile!.inputs)
+    expect(inputs.length).toBeGreaterThan(0)
+    for (const input of inputs) {
+      expect(input.includes('node_modules/zod/'), `zod reached the preload graph: ${input}`).toBe(false)
+    }
+    for (const barrel of [
+      'apps/electron/src/shared/types.ts',
+      'packages/shared/src/protocol/index.ts',
+      'packages/server-core/src/transport/index.ts',
+    ]) {
+      expect(
+        inputs.some((input) => input.endsWith(barrel)),
+        `barrel reached the preload graph: ${barrel}`,
+      ).toBe(false)
+    }
+  }, 30_000)
 })
