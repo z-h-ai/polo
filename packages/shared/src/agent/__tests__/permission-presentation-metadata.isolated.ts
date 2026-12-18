@@ -64,14 +64,17 @@ const APP_FOLDER_INPUT = { file_path: `${APP_FOLDER_ROOT}/Documents/x.txt` };
 /**
  * Rule 14: what BOTH backends must publish for APP_FOLDER_INPUT with no
  * remembered-grant scope bound. `grant.project` is `scope != null` in the
- * pipeline — the project-offering variants assert it separately.
+ * pipeline — the project-offering variants assert it separately. A file-tool
+ * card carries no shell command — `command` is asserted beside each match as
+ * "empty" (Claude publishes '', Pi leaves it undefined; both backends keep
+ * their long-standing convention for tools without a command) — and the
+ * subject names the app by id for the renderer's locale lookup.
  */
 const EXPECTED_APP_FOLDER_REQUEST = {
   toolName: 'Read',
-  command: APP_FOLDER_ROOT,
   description: 'Access folder: 微信',
   type: 'local_folder_access',
-  subject: { kind: 'app_folder', app: '微信' },
+  subject: { kind: 'app_folder', app: '微信', appId: 'wechat' },
   grant: { session: true, project: false },
   canRememberForSession: true,
   folderKeys: [APP_FOLDER_ROOT],
@@ -707,6 +710,8 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(requests).toHaveLength(1);
         expect(requests[0]!.requestId).toMatch(/^perm-/);
         expect(requests[0]).toMatchObject(EXPECTED_APP_FOLDER_REQUEST);
+        // No raw path is published as the "command" of a file-tool card.
+        expect(requests[0]!.command ?? '').toBe('');
 
         // The legacy whitelists were never touched by the folder approval…
         const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
@@ -757,8 +762,13 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
 
         await drain(agent.chat('persistent grant probe'));
         expect(requests).toHaveLength(1);
-        // The card OFFERED the project level (scope bound).
-        expect(requests[0]!.grant).toEqual({ session: true, project: true });
+        // The card OFFERED the project level (scope bound) and says what it
+        // would remember (spec rule 04).
+        expect(requests[0]!.grant).toEqual({
+          session: true,
+          project: true,
+          projectTarget: { kind: 'app_folder', app: '微信' },
+        });
 
         const group = rememberedGrantsStore.list().find((g) => g.scopeKey === scopeKeyOf(scope));
         expect(group).toBeDefined();
@@ -947,6 +957,8 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(requests).toHaveLength(1);
         // Rule 14: the SAME fields Claude publishes for the same input.
         expect(requests[0]).toMatchObject(EXPECTED_APP_FOLDER_REQUEST);
+        // No raw path is published as the "command" of a file-tool card.
+        expect(requests[0]!.command ?? '').toBe('');
         expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-1', action: 'allow' });
 
         const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
@@ -1024,8 +1036,13 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         });
 
         expect(requests).toHaveLength(1);
-        // The scope is bound → the card OFFERS the project level.
-        expect(requests[0]!.grant).toEqual({ session: true, project: true });
+        // The scope is bound → the card OFFERS the project level and names
+        // what it would remember (same shape as the Claude card).
+        expect(requests[0]!.grant).toEqual({
+          session: true,
+          project: true,
+          projectTarget: { kind: 'app_folder', app: '微信' },
+        });
 
         // The persistent grant covers the location — no second card.
         const before = requests.length;
