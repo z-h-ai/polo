@@ -6,8 +6,11 @@
  * Pinned here:
  * - turn 1 (human, attended): one card, answered 允许一次 → the SAME turn's
  *   second identical read passes without a second card;
- * - turn 2 (human, attended, REAL chat() turn boundary): the same read asks
- *   AGAIN — the allowance died with the previous human turn;
+ * - an `source='internal'` continuation turn (attended) of the same agent
+ *   MUST ask again — internal turns read no residual 允许一次 (r3 裁决:
+ *   BaseAgent passes `turnRememberedFolders` only on human-authored turns);
+ * - the next HUMAN turn asks again as well — the allowance died with the
+ *   previous human turn;
  * - internal (non-human) continuation turns of an UNATTENDED session read no
  *   memory at all (the prompt is denied upstream, rule 12).
  *
@@ -15,13 +18,6 @@
  * real PiAgent, real `chat()`, with only the SDK turn body (`chatImpl`)
  * stubbed so the body can issue tool calls through the real
  * `handlePreToolUseRequest` path.
- *
- * Known gap OUT of this branch's file scope (reported, needs a decision):
- * `BaseAgent.buildLocalAccessGuardInput` passes `turnRememberedFolders` to
- * ATTENDED internal turns too (the field lacks the `isHumanAuthoredTurn()`
- * gate that `attachmentPaths` has) — a residual 允许一次 from the last human
- * turn leaks into an internal continuation of an attended session. The fix is
- * a one-line gate in base-agent.ts; it is NOT changed here.
  */
 import { describe, it, expect, afterAll } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -65,7 +61,7 @@ interface LifecycleAgent {
 }
 
 describe('POO-425 review r3: 「允许一次」 lifecycle across REAL chat() turns', () => {
-  it('allow-once covers the rest of turn 1, dies at the turn-2 human boundary, internal unattended turns read nothing', async () => {
+  it('allow-once covers the rest of turn 1, attended internal turns re-ask, the next human turn re-asks, unattended internals read nothing', async () => {
     const agent = new PiAgent({
       provider: 'pi',
       workspace: { id: 'ws-lifecycle', name: 'Lifecycle', rootPath: '/tmp/poo425-lifecycle-ws' } as never,
@@ -114,6 +110,15 @@ describe('POO-425 review r3: 「允许一次」 lifecycle across REAL chat() tur
         expect(await readOnce()).toBe('allow');
         expect(cardsSince(before)).toBe(1);
         // 同一轮第二次读：不出第二张卡。
+        expect(await readOnce()).toBe('allow');
+        expect(cardsSince(before)).toBe(1);
+      });
+
+      // ---- Internal continuation turn (attended, non-human): the residual
+      // 允许一次 from turn 1 must NOT carry over — the guard asks again
+      // (r3 裁决: human-authored turns only pass turn memory).
+      await runTurn('turn1-internal', 'internal', true, async () => {
+        const before = requests.length;
         expect(await readOnce()).toBe('allow');
         expect(cardsSince(before)).toBe(1);
       });

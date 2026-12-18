@@ -638,7 +638,13 @@ export abstract class BaseAgent implements AgentBackend {
       recentUserMessages: this.recentUserMessages.length > 0 ? [...this.recentUserMessages] : undefined,
       designationCache: this.designationCache ?? undefined,
       rememberedGrantScope: attended ? this.rememberedGrantScope : null,
-      turnRememberedFolders: attended && this.turnRememberedFolders.length > 0 ? [...this.turnRememberedFolders] : undefined,
+      // POO-425 (review r3 裁决): 「允许一次」= 本轮（人类发起的）回复结束。
+      // 内部续跑轮（compact / 自动续跑等非人类轮）不读取残留的本轮记忆——
+      // 与上面的 attachmentPaths 用同一个 isHumanAuthoredTurn() 门。只门控
+      // 本轮记忆这一个字段：会话记忆（rememberedFolders）与项目记忆
+      // （rememberedGrantScope）的既有行为不变。
+      turnRememberedFolders:
+        humanTurn && attended && this.turnRememberedFolders.length > 0 ? [...this.turnRememberedFolders] : undefined,
       allowAskingUser: this.allowLocalFolderAsking,
     };
   }
