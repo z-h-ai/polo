@@ -43,7 +43,7 @@ test('a managed request records the beforeSend→send duration once it is sent',
   try {
     const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: upstream.url, credential: 'fixture-private-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] }, {
       billing: { async beforeSend() {
-        return { providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) }, assertCurrent() {}, async complete() {} }
+        return { providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) }, assertCurrent() {}, async stage() {}, async settle() {} }
       } },
     })
     await send(proxy, { messages: [] })

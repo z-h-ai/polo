@@ -83,7 +83,7 @@ describe('combined assistant preparation', () => {
     expect(journal).toHaveLength(1)
     expect(journal[0]!.runId).toBe(lease.runId)
     expect(journal[0]!.admission.requestId).toBe(lease.requestId)
-    await lease.complete(result)
+    await lease.stage(result); await lease.settle()
     expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
     const report = f.events.find(e => e[0] === 'report')!
     expect(report[2]).toMatchObject({ runId: lease.runId, requestId: lease.requestId, productSpaceId: scope.productSpaceId })
@@ -132,7 +132,7 @@ describe('combined assistant preparation', () => {
     const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
     expect(f.events.map(e => e[0])).toEqual(['capabilities', 'start', 'admit'])
     expect(lease.runId).toBe(f.outbox.entries(scope.accountId, scope.adminOrigin)[0]!.runId)
-    await lease.complete(result)
+    await lease.stage(result); await lease.settle()
     expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   })
 })

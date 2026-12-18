@@ -34,7 +34,12 @@ for (const phase of ['admission-cleanup', 'receipt-settlement'] as const) {
       const outbox = new BillingOutbox<AssistantBillingJournalScope>(directory)
       const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
       const ticket = coordinator.hooks(scope, () => true).beforeSend({ model: 'fixture-model', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.fixture.invalid/v1', credentialFingerprint: 'a'.repeat(64) })
-      const operation = phase === 'admission-cleanup' ? ticket.catch(() => {}) : ticket.then(lease => lease.complete({ inputTokens: 1, outputTokens: 1, outputDisposition: 'usable', provenance: 'provider_final' }))
+      const operation = phase === 'admission-cleanup' ? ticket.catch(() => {}) : ticket.then(async lease => {
+        // POO-409 W6: stage durably first; the settle (the network report) is
+        // the step recovery must not race.
+        await lease.stage({ inputTokens: 1, outputTokens: 1, outputDisposition: 'usable', provenance: 'provider_final' })
+        await lease.settle()
+      })
       await entered.promise
       const recovery = coordinator.recover(scope.accountId, scope.adminOrigin)
       // Let recovery reach its first transport await without timing guesses.

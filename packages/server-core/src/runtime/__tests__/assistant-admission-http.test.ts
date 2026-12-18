@@ -43,6 +43,10 @@ const {mkdtempSync,rmSync,readdirSync}=require('node:fs');
 const {tmpdir}=require('node:os');const {join}=require('node:path');const {randomUUID}=require('node:crypto');
 const {AdminClient,BillingOutbox,AssistantBillingCoordinator,createAssistantBillingTransport,startInvocationCredentialProxy}=require('./modules.cjs');
 const checks={};const timers=new Set();const sleep=ms=>new Promise(r=>{const t=setTimeout(()=>{timers.delete(t);r()},ms);timers.add(t)});
+// POO-409 W6: the network settle now runs after the child's response ends, so
+// the journal drains a beat after the fetch resolves. Wait for that drain —
+// the settle itself never re-posts — instead of assuming it landed sync.
+const drained=async(box,account,origin)=>{for(let i=0;i<120;i++){if(box.entries(account,origin).length===0)return true;await sleep(25)}return box.entries(account,origin).length===0};
 const json=(res,status,body)=>{if(!res.destroyed){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body))}};
 const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',r));const close=s=>new Promise(r=>{s.close(r);s.closeAllConnections()});
 (async()=>{
@@ -52,6 +56,10 @@ const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',r));const close=s=>new Pro
   let admissionEntered;let entered=new Promise(r=>admissionEntered=r);
   admin=createServer(async(req,res)=>{
    let text='';for await(const b of req)text+=b;const input=text?JSON.parse(text):{};const path=req.url;
+   // POO-409 W1: capability discovery exists and answers the legacy shape (no
+   // assistant flags), so this suite keeps exercising the two-step admission
+   // over real HTTP exactly as before.
+   if(req.method==='GET'&&path==='/api/auth/config')return json(res,200,{phoneAuthEnabled:true});
    if(req.method==='POST'&&path==='/api/billing/runs')return json(res,201,{run:{runId:input.runId,status:'running'},idempotent:false});
    if(req.method==='POST'&&path.endsWith('/requests')){admissions++;contextOnWire ||= 'signal' in input || 'context' in input;admissionEntered();await sleep(delay);return json(res,201,{request:{requestId:input.requestId,state:'admitted',providerCorrelation:{header:'X-Polo-Request-Id',nonce:'a'.repeat(32)}},idempotent:false})}
    if(req.method==='POST'&&path==='/api/billing/usage')return json(res,200,{receipt:reportState==='pending'?null:{requestId:input.requestId},request:{requestId:input.requestId},recorded:true,idempotent:false,settlement:reportState});
@@ -66,7 +74,7 @@ const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',r));const close=s=>new Pro
   const facts={model:'fixture-model',hostRequestId:'host-'+randomUUID(),transportBaseUrl:'http://127.0.0.1:'+provider.address().port+'/v1',credentialFingerprint:'a'.repeat(64)};
   proxy=await startInvocationCredentialProxy({upstreamBaseUrl:facts.transportBaseUrl,credential:'fixture-key',credentialHeaders:[{name:'authorization',format:'bearer'}]},{billing:coordinator.hooks(scope,()=>current)});
   const response=await fetch(proxy.url+'/v1/chat/completions',{method:'POST',headers:{authorization:'Bearer '+proxy.capability},body:JSON.stringify({model:'fixture-model',messages:[]})});await response.text();
-  checks.slow5500UsesExistingAdminDeadline=response.status===200&&models===1&&admissions===1&&outbox.entries(scope.accountId,origin).length===0;
+  checks.slow5500UsesExistingAdminDeadline=response.status===200&&models===1&&admissions===1&&await drained(outbox,scope.accountId,origin);
   // A real timeout remains bounded, distinct from explicit user cancellation.
   delay=250;let code;try{await client.admitAppRequest('fixture-token',randomUUID(),{...facts,productSpaceId:scope.productSpaceId,requestId:randomUUID()},{signal:AbortSignal.timeout(30)})}catch(e){code=e.errorCode}
   checks.callerTimeoutClassified=code==='TIMEOUT';

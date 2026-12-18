@@ -191,10 +191,16 @@ export class CliManagedBroker {
         try {
           const admission = await hooks.beforeSend(facts, context)
           noteRequestPsQueries('admission')
-          return { ...admission, complete: async (result: ManagedBillingResult) => {
-            try { return await admission.complete(result) }
-            finally { noteRequestPsQueries('request'); requestPsQueries = undefined }
-          } }
+          // POO-409 W6: the per-request ps sample closes when the durable stage
+          // lands — the post-response settle is pure network work and never
+          // queries process identity.
+          return { ...admission,
+            stage: async (result: ManagedBillingResult) => {
+              try { return await admission.stage(result) }
+              finally { noteRequestPsQueries('request'); requestPsQueries = undefined }
+            },
+            settle: () => admission.settle(),
+          }
         } catch (error) {
           noteRequestPsQueries('admission')
           requestPsQueries = undefined

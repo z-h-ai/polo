@@ -46,7 +46,11 @@ test('lease carries original runId/requestId; settlement flips unknown → pendi
   expect(start[1].runId).toBe(lease.runId)
   const admit = f.events.find(e => e[0] === 'admit')!
   expect(admit[2].requestId).toBe(lease.requestId)
-  await lease.complete(result)
+  await lease.stage(result)
+  // POO-409 W6 / POO-286 D6: the receipt is durably staged before the child's
+  // response ends — visibility reads pending already, never unknown.
+  expect(lease.settlement()).toBe('pending')
+  await lease.settle()
   expect(lease.settlement()).toBe('confirmed')
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   expect(f.events.filter(e => e[0] === 'finish')).toHaveLength(1)
@@ -56,7 +60,8 @@ test('platform_absorbed no_charge acknowledgement settles the lease as no_charge
   const f = setup({ reportAck: () => ({ settlement: 'no_charge', resolution: 'platform_absorbed' }) })
   const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
   expect(lease.settlement()).toBe('unknown')
-  await lease.complete(result)
+  await lease.stage(result)
+  await lease.settle()
   expect(lease.settlement()).toBe('no_charge')
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   // The audited resolution already finalized the run: no extra finish call.
@@ -66,7 +71,8 @@ test('platform_absorbed no_charge acknowledgement settles the lease as no_charge
 test('a pending acknowledgement keeps the lease pending and the journal entry queued', async () => {
   const f = setup({ reportAck: () => ({ settlement: 'pending' }) })
   const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
-  await lease.complete(result)
+  await lease.stage(result)
+  await lease.settle()
   expect(lease.settlement()).toBe('pending')
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
 })
@@ -79,8 +85,12 @@ test('stageReceipt disk failure surfaces, keeps settlement unknown, and recovery
   const journalName = readdirSync(f.dir)[0]!
   const saved = readFileSync(join(f.dir, journalName))
   rmSync(join(f.dir, journalName))
-  await expect(lease.complete(result)).rejects.toThrow()
+  await expect(lease.stage(result)).rejects.toThrow()
   expect(lease.settlement()).toBe('unknown')
+  // The proxy still calls settle() once per request; a failed stage means
+  // there is no journaled receipt, so the settle must not report anything.
+  await lease.settle()
+  expect(f.events.filter(e => e[0] === 'report')).toHaveLength(0)
   writeFileSync(join(f.dir, journalName), saved)
   await f.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)

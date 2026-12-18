@@ -312,7 +312,8 @@ async function proxyResponse(
   response: ServerResponse,
   secrets: readonly Buffer[],
   observation?: ManagedBillingObservation,
-  complete?: () => Promise<void>,
+  stage?: (ended: boolean) => Promise<void>,
+  settle?: () => Promise<void>,
 ): Promise<void> {
   const contentEncoding = upstream.headers['content-encoding']
   if (
@@ -372,9 +373,13 @@ async function proxyResponse(
   }
   const final = redactor.transform(Buffer.alloc(0), true)
   observation?.push(Buffer.alloc(0), true)
-  await complete?.()
+  // POO-409 W6: the durable stage lands BEFORE the last write, the child's
+  // response ends, and only then does the network settle run — the consumer
+  // never waits on the billing channel for output it already paid for.
+  await stage?.(true)
   if (final.length > 0) response.write(final)
   response.end()
+  await settle?.()
 }
 
 export async function startInvocationCredentialProxy(
@@ -411,7 +416,8 @@ export async function startInvocationCredentialProxy(
     }
     let lease: ManagedBillingLease | undefined
     let observation: ManagedBillingObservation | undefined
-    let completed = false
+    let staged = false
+    let settled = false
     let privateCorrelation: string | undefined
     let admissionPending = false
     // POO-409 W0: the per-request beforeSend→send duration of the trusted
@@ -423,10 +429,22 @@ export async function startInvocationCredentialProxy(
       admissionNoted = true
       noteAdmissionTiming(admissionStartedAt, sent, error)
     }
-    const complete = async (ended: boolean) => {
-      if (!lease || completed) return
-      completed = true
-      await lease.complete(observation?.result(ended) ?? { inputTokens: 0, outputTokens: 0, providerObservation: { version: 1, state: 'missing' }, outputDisposition: 'unknown', terminalReason: 'transport_not_observed' })
+    // POO-409 W6: exactly one stage attempt and one settle per request. The
+    // flags are set before the awaited call so a failed stage is never retried
+    // with different facts; a lease decides on its own whether a settle after
+    // a failed stage is meaningful (the trusted lease no-ops it).
+    const stage = async (ended: boolean) => {
+      if (!lease || staged) return
+      staged = true
+      await lease.stage(observation?.result(ended) ?? { inputTokens: 0, outputTokens: 0, providerObservation: { version: 1, state: 'missing' }, outputDisposition: 'unknown', terminalReason: 'transport_not_observed' })
+    }
+    const settle = async () => {
+      if (!lease || settled) return
+      settled = true
+      // A settle failure after the response was already delivered cannot be
+      // surfaced to a consumer that has gone; the journal and the recovery
+      // sweep own the retry.
+      await lease.settle().catch(() => {})
     }
     const targetSnapshot = normalizeTarget(target)
     if (
@@ -488,11 +506,12 @@ export async function startInvocationCredentialProxy(
       const abortUpstream = () => { if (!response.writableEnded) upstream.destroy() }
       response.once('close', abortUpstream)
       const secrets = [...credentialSecrets(targetSnapshot), ...(privateCorrelation ? [Buffer.from(privateCorrelation)] : [])]
-      try { await proxyResponse(upstream, response, secrets, observation, () => complete(true)) }
-      finally { response.off('close', abortUpstream); await complete(false) }
+      try { await proxyResponse(upstream, response, secrets, observation, stage, settle) }
+      finally { response.off('close', abortUpstream); await stage(false); await settle() }
     } catch (error) {
       noteAdmissionOnce(false, error)
-      await complete(false).catch(() => {})
+      await stage(false).catch(() => {})
+      await settle()
       const code = (error as { errorCode?: string })?.errorCode
       const insufficientCredit = !!options.billing && isInsufficientCreditCode(code)
       // POO-239: the post-paid in-flight ceiling is its own definitive answer

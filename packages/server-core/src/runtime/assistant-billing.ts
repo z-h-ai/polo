@@ -149,25 +149,35 @@ export class AssistantBillingCoordinator {
         }
         if (admitted.request.requestId !== requestId) throw new Error('Assistant admission changed its original identity')
         assertActive()
-        let completed = false
+        // POO-409 W6: the durable stage and the network settle are separate
+        // steps. `stagedReceipt` is set only once the fsync succeeded, so a
+        // settle after a failed stage can never report an unjournaled receipt.
+        let stagedReceipt: BillingRuntimeUsageInput | undefined
         return { providerCorrelation: admitted.request.providerCorrelation, assertCurrent: assertActive,
           runId, requestId, settlement: () => settlement,
-          complete: async (result: ManagedBillingResult) => {
-            if (completed) return
+          stage: async (result: ManagedBillingResult) => {
+            if (stagedReceipt) return
             // Disk failure must surface. Never pretend an unjournaled receipt
             // is safe to drop, even when provider output was already streamed.
             const receipt = billingUsageSchema.parse({ ...result, productSpaceId: scope.productSpaceId, runId, requestId })
-            completed = true
             // Bounded by the existing admission journal capacity. A temporary
             // disk error retains these exact final facts in memory for retry;
             // recovery never replaces them with an unknown/zero observation.
             this.pendingWrites.set(key, { scope, receipt })
             try {
               this.outbox.stageReceipt(scope, receipt)
-              settlement = 'pending'
-              this.pendingWrites.delete(key)
-              await this.settle(key, scope, receipt, terminal => { settlement = terminal }).catch(() => {})
-            } finally { this.live.delete(key) }
+            } catch (error) {
+              this.live.delete(key)
+              throw error
+            }
+            settlement = 'pending'
+            this.pendingWrites.delete(key)
+            stagedReceipt = receipt
+          },
+          settle: async () => {
+            if (!stagedReceipt) return
+            try { await this.settle(key, scope, stagedReceipt, terminal => { settlement = terminal }).catch(() => {}) }
+            finally { this.live.delete(key) }
           } }
       } catch (error) {
         try {
