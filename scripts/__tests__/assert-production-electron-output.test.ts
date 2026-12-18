@@ -26,8 +26,10 @@ import {
   assertBootstrapEntryPoints,
   assertDocumentTextWorkerChunkInMainOutput,
   assertFirstFramePlaceholderInBuiltIndexHtml,
+  assertFirstScreenClosureSourceMapsContainNoLocales,
   assertFirstScreenClosureSourceMapsContainNoSentry,
   assertFirstScreenStaticClosureWithinBudget,
+  assertLocaleLazyChunksOutsideFirstScreenClosure,
   assertMainBundleBudgetAndMarkers,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
@@ -42,6 +44,7 @@ import {
   findPiAgentImageMarkerProblems,
   FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
   FORBIDDEN_RENDERER_HTML_STRINGS,
+  LOCALE_SOURCE_MARKER,
   MAIN_BUNDLE_MAX_BYTES,
   MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
@@ -49,6 +52,7 @@ import {
   RENDERER_FONT_LICENSES_RELATIVE_DIR,
   SENTRY_SOURCE_MARKER,
 } from '../assert-production-electron-output'
+import { LOCALE_REGISTRY } from '../../packages/shared/src/i18n/registry'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
 const XLSX_LIB_PATH = join(REPO_ROOT, 'node_modules', '@extend-ai', 'react-xlsx', 'dist', 'index.js')
@@ -1117,6 +1121,152 @@ describe('assert-production-electron-output (POO-420 closure source maps + first
       const root = mkdtempSync(join(tmpdir(), 'poo420-splash-nodist-'))
       try {
         expect(() => assertFirstFramePlaceholderInBuiltIndexHtml(root)).toThrow(/index\.html is MISSING/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
+  /**
+   * POO-420 A3 (rule 16): the seven UI language packs left the first-screen
+   * static closure — closure source maps carry no `i18n/locales/` source, and
+   * every registered language keeps a LAZY chunk outside the closure. The
+   * expected codes are derived from LOCALE_REGISTRY, the same source the gate
+   * itself uses. The lazy chunks are located through the Vite manifest (the
+   * real build emits the JSON chunks with EMPTY map `sources`, so the maps
+   * cannot identify them); the manifest keys below mirror the real build's
+   * relative module paths.
+   */
+  const LOCALE_CODES = Object.keys(LOCALE_REGISTRY)
+  const LOCALE_SOURCE_SUFFIX = (code: string): string => `${LOCALE_SOURCE_MARKER}${code}.json`
+
+  /**
+   * Closure fixture plus a manifest entry + on-disk chunk per language code.
+   * `localeChunkFile(code)` can redirect a language's manifest entry at an
+   * arbitrary output file (e.g. a closure chunk) to fake a folded-in pack.
+   */
+  function writeClosureAndLocaleChunks(
+    dir: string,
+    opts: { vendorMapContent?: string; localeCodes?: string[]; localeChunkFile?: (code: string) => string } = {},
+  ): void {
+    writeDistSkeleton(dir, CLEAN_PAGE)
+    const localeEntries: Record<string, { file: string }> = {}
+    for (const code of opts.localeCodes ?? []) {
+      const file = opts.localeChunkFile ? opts.localeChunkFile(code) : `assets/locale-${code}.js`
+      localeEntries[`../../packages/shared/src/${LOCALE_SOURCE_SUFFIX(code)}`] = { file }
+      writeFileSync(join(dir, file), `chunk for ${code}`)
+    }
+    writeFileSync(join(dir, '.vite', 'manifest.json'), JSON.stringify({
+      'index.html': { file: 'assets/index-entry.js', imports: ['_vendor.js'] },
+      '_vendor.js': { file: 'assets/vendor-abc.js', imports: [] },
+      ...localeEntries,
+    }))
+    writeFileSync(join(dir, 'assets', 'index-entry.js'), 'entry')
+    writeFileSync(join(dir, 'assets', 'index-entry.js.map'), '{"sources":["../src/renderer/main.tsx"]}')
+    writeFileSync(join(dir, 'assets', 'vendor-abc.js'), 'vendor')
+    writeFileSync(join(dir, 'assets', 'vendor-abc.js.map'), opts.vendorMapContent ?? '{"sources":["../../packages/shared/src/index.ts"]}')
+  }
+
+  describe('closure source maps carry no locale packs (A3)', () => {
+    it('positive: closure maps of Polo sources only pass, and every chunk map was checked', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-maps-ok-'))
+      try {
+        writeClosureAndLocaleChunks(root, { localeCodes: LOCALE_CODES })
+        const result = assertFirstScreenClosureSourceMapsContainNoLocales(root)
+        expect(result.checked).toHaveLength(2) // index-entry + vendor, both .map files
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a closure chunk map carrying an i18n/locales source fails, naming the map', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-maps-leak-'))
+      try {
+        writeClosureAndLocaleChunks(root, { vendorMapContent: `{"sources":["../../packages/shared/src/${LOCALE_SOURCE_SUFFIX('zh-Hans')}"]}` })
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/POO-420 A3/)
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(new RegExp(LOCALE_SOURCE_MARKER.replaceAll('/', '\\/')))
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/vendor-abc\.js\.map/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a closure chunk without a source map fails closed', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-maps-missing-'))
+      try {
+        writeClosureAndLocaleChunks(root)
+        rmSync(join(root, 'assets', 'vendor-abc.js.map'))
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/sourcemap MISSING/)
+        expect(() => assertFirstScreenClosureSourceMapsContainNoLocales(root)).toThrow(/POO-420 A3/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
+  describe('every language keeps a lazy chunk outside the closure (A3)', () => {
+    it('positive: one lazy chunk per registered language passes and reports where each was found', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-chunks-ok-'))
+      try {
+        writeClosureAndLocaleChunks(root, { localeCodes: LOCALE_CODES })
+        const result = assertLocaleLazyChunksOutsideFirstScreenClosure(root)
+        expect(Object.keys(result.found).sort()).toEqual([...LOCALE_CODES].sort())
+        for (const code of LOCALE_CODES) {
+          expect(result.found[code]).toBe(`assets/locale-${code}.js`)
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: one language missing its manifest entry fails, naming the language', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-chunks-missing-'))
+      try {
+        writeClosureAndLocaleChunks(root, { localeCodes: LOCALE_CODES.filter((code) => code !== 'hu') })
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/POO-420 A3/)
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(new RegExp(`${LOCALE_SOURCE_MARKER}hu\\.json`))
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a locale chunk folded INTO the first-screen closure fails — the chunk must be outside', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-chunks-inclosure-'))
+      try {
+        // vendor-abc.js IS part of the first-screen closure, so the de
+        // manifest entry pointing at it cannot satisfy the lazy-chunk
+        // assertion even though the chunk file exists on disk.
+        writeClosureAndLocaleChunks(root, {
+          localeCodes: LOCALE_CODES,
+          localeChunkFile: (code) => (code === 'de' ? 'assets/vendor-abc.js' : `assets/locale-${code}.js`),
+        })
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/POO-420 A3/)
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/FIRST-SCREEN CLOSURE/)
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/"de"/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a locale chunk absent from the build output fails closed', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-chunks-stale-'))
+      try {
+        writeClosureAndLocaleChunks(root, { localeCodes: [...LOCALE_CODES, 'zz-FUTURE'] })
+        rmSync(join(root, 'assets', 'locale-ja.js'))
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/MISSING or EMPTY/)
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/locale-ja\.js/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('negative: a missing or unreadable Vite manifest fails closed', () => {
+      const root = mkdtempSync(join(tmpdir(), 'poo420-locale-chunks-nomanifest-'))
+      try {
+        writeClosureAndLocaleChunks(root, { localeCodes: LOCALE_CODES })
+        rmSync(join(root, '.vite', 'manifest.json'))
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/manifest MISSING or unreadable/)
+        expect(() => assertLocaleLazyChunksOutsideFirstScreenClosure(root)).toThrow(/POO-420 A3/)
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
