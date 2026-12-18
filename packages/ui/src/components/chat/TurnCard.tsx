@@ -1776,7 +1776,10 @@ export function ResponseCard({
   const { t } = useTranslation()
   // Throttled content for display - updates every CONTENT_THROTTLE_MS during streaming
   const [displayedText, setDisplayedText] = useState(text)
-  const lastUpdateRef = useRef(Date.now())
+  // performance.now (review L4, same as useThrottledValue): a monotonic clock
+  // — Date.now() jumping backward/forward would stretch/shorten the throttle
+  // window. The ref and every read below MUST stay on the same clock.
+  const lastUpdateRef = useRef(performance.now())
   // Copy to clipboard state
   const [copied, setCopied] = useState(false)
   // Fullscreen state
@@ -2472,7 +2475,7 @@ export function ResponseCard({
       return
     }
 
-    const now = Date.now()
+    const now = performance.now()
     const elapsed = now - lastUpdateRef.current
 
     if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) {
@@ -2483,7 +2486,7 @@ export function ResponseCard({
       // Schedule update for remaining time
       const timeout = setTimeout(() => {
         setDisplayedText(text)
-        lastUpdateRef.current = Date.now()
+        lastUpdateRef.current = performance.now()
       }, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed)
       return () => clearTimeout(timeout)
     }

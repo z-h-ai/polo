@@ -196,6 +196,14 @@ describe('POO-421 B3 — the streaming body parses once per DISTINCT displayed t
         await act(async () => {
           jest.advanceTimersByTime(index % 60 === 0 ? 360 : 5)
         })
+        // Settle AND sample after the advance: a 360 ms step overshoots the
+        // 300 ms trigger, so a trailing timer that fires mid-step lands a
+        // displayed text which the NEXT chunk's throttle check (>= 300 ms
+        // since the fire) immediately overwrites — without sampling here that
+        // text would be parsed but never observed, and the parse ==
+        // distinct-displayed equality below would break.
+        const settled = memoLeafText()
+        if (settled !== null && settled !== undefined) displayedSnapshots.add(settled)
       }
 
       // Flush any trailing throttle timer deterministically (no wall-clock
@@ -205,21 +213,23 @@ describe('POO-421 B3 — the streaming body parses once per DISTINCT displayed t
       if (finalShown !== null && finalShown !== undefined) displayedSnapshots.add(finalShown)
 
       // THE CONTRACT (rule 08 / PERF2B-06): the body re-parsed exactly once
-      // per DISTINCT displayed text — not once per render. Under the faked
-      // clock React may batch a throttle apply with the following render, so
-      // an intermediate displayed text can be parsed without ever being
-      // observable at a rerender boundary; the DOM samples therefore assert
-      // the one-sided halves of the contract, and the parse list itself
-      // proves the "exactly once" halves.
-      expect(memoParsedTexts.length).toBe(new Set(memoParsedTexts).size)
+      // per DISTINCT displayed text — not once per render. Every throttle
+      // apply (leading edge at a rerender, trailing timer inside an advance,
+      // final flush) changes the value, so each parse lands in a distinct
+      // displayed text; sampling right after every rerender AND every timer
+      // advance observes each of them, so the two counts must be EQUAL.
+      expect(memoParsedTexts.length).toBe(displayedSnapshots.size)
+      expect(new Set(memoParsedTexts).size).toBe(memoParsedTexts.length)
       for (const shown of displayedSnapshots) {
         expect(memoParsedTexts).toContain(shown)
         expect(memoParsedTexts.filter(parsed => parsed === shown)).toHaveLength(1)
       }
       // The memo really engaged: ~200 renders produced only a handful of
-      // parses (first mount + one per opened 300 ms window + the final flush).
+      // parses (first mount + one per opened 300 ms window + the final flush),
+      // and the sampling actually observed several distinct texts.
       expect(memoParsedTexts.length).toBeGreaterThanOrEqual(2)
       expect(memoParsedTexts.length).toBeLessThanOrEqual(20)
+      expect(displayedSnapshots.size).toBeGreaterThanOrEqual(4)
 
       // Streaming ends: the throttle flushes the FINAL text immediately, and
       // the completed branch (plain Markdown, untouched by rule 08) renders it.
@@ -323,8 +333,10 @@ describe('POO-421 B4 — the turn-header preview text is throttled while streami
       expect(observed.length).toBeGreaterThan(changes.length)
       expect(changes.length).toBeGreaterThanOrEqual(2)
 
-      // Streaming ends: the FINAL preview text shows IMMEDIATELY — no waiting
-      // for a trailing timer (review L7: the value lands before paint).
+      // Streaming ends: the FINAL preview text shows IMMEDIATELY — it does
+      // not wait for a trailing timer. (This harness cannot distinguish
+      // useLayoutEffect from useEffect: exiting act flushes passive effects
+      // too, so no before-paint claim is being made here.)
       await act(async () => {
         mountedView.rerender(h(TurnCard, {
           sessionId: SESSION,
