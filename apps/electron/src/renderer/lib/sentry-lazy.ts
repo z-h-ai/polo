@@ -208,8 +208,10 @@ export async function initErrorReportingSdk(): Promise<void> {
     // <name>` cause error from the component stack, links it as `error.cause`
     // and sets the `react` context — the exact behavior of the
     // `<Sentry.ErrorBoundary fallback={…}>` this replaces. (The component
-    // stack rides in the capture context's `react` context; here it moves to
-    // the parameter the SDK function reads, so it is not applied twice.)
+    // stack rides in the capture context's `react` context AND is set again
+    // by `captureReactException` itself through `scope.setContext` — applied
+    // twice with the same value, which is harmless: the context ends up
+    // identical whichever application the event processor reads.)
     if (hints.mechanism?.type === REACT_ERROR_BOUNDARY_MECHANISM_TYPE) {
       const reactContext = hints.captureContext?.contexts?.react
       const componentStack = typeof reactContext?.componentStack === 'string' ? reactContext.componentStack : undefined

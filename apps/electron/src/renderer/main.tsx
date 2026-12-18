@@ -111,9 +111,10 @@ void i18nReady.then(() => {
 }, (error: unknown) => {
   renderFatalI18nBootError(error)
 }).catch((error: unknown) => {
-  // Round 2 C4: the chain above had no further handler — a throw from the
-  // mount path (or from the fatal-error page itself) used to vanish. This one
-  // must stay loud, locally and in reporting (see reportPostSettleBootFailure
-  // for the capture-before-console order, review item 2).
+  // Round 2 C4: without this handler a throw from the mount path (or from
+  // the fatal-error page itself) still reached reporting — as an unhandled
+  // rejection via the facade's/SDK's `unhandledrejection` path — but nothing
+  // logged it locally and the rejection context was lost. This one must stay
+  // loud, locally and in reporting (see reportPostSettleBootFailure).
   reportPostSettleBootFailure(error)
 })

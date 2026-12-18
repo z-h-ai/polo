@@ -8,8 +8,11 @@
  * through the synchronous `setupI18n` or `translateRegistryMessage`.
  * The renderer MAIN window's dependency graph must NOT reach it: its entry
  * imports the registry's per-language `load()` thunks instead, so every
- * language stays out of the first-screen static closure (rule 16's gate
- * fails on any `i18n/locales/` source in the closure's source maps).
+ * language stays out of the first-screen static closure (rule 16's gate —
+ * the Vite MANIFEST assertion `assertLocaleLazyChunksOutsideFirstScreenClosure`
+ * — fails when a locale pack's output ends up inside the closure. It is the
+ * JS gate and not the sourcemap scan that catches this: over Vite's JSON
+ * threshold a locale pack is in no chunk map's `sources` at all).
  */
 
 import enMessagesRaw from "./locales/en.json";

@@ -1,13 +1,16 @@
 /**
- * POO-420 review item 4 — InputErrorBoundary must capture the crash with the
+ * POO-420 review item 4 — InputErrorBoundary captures the crash with the
  * `errorSource: chat-input` tag BEFORE it console.errors the failure.
  *
- * Sentry's console integration promotes every `console.error` into its own
- * exception event; a capture issued after the console call is dropped by the
- * SDK as "already captured", so the tagged event would never reach reporting.
- * The order is pinned on a shared sequence counter across the mocked facade
- * and a spied console — React's own internal error logging (which also rides
- * console.error) is filtered out by the boundary's message prefix.
+ * POO-420 item B updated the WHY: React itself logs the boundary-caught error
+ * through `console.error` before `componentDidCatch` runs, so the SDK's
+ * console integration captures the error first either way; the boundary's
+ * capture is what carries the hints (the facade remembers them per error
+ * object and `./lib/sentry-lazy`'s `beforeSend` merges them into the event
+ * that actually ships). The capture-before-the-boundary's-own-console-line
+ * order is still pinned here on a shared sequence counter across the mocked
+ * facade and a spied console — React's own internal error logging (which also
+ * rides console.error) is filtered out by the boundary's message prefix.
  *
  * Harness family: components/__tests__/RootErrorBoundary.isolated.ts
  * (happy-dom globals + bun mock.module). Run per-file:

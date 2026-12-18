@@ -42,12 +42,14 @@
  * really retries once the backoff has passed (rule 10; the same precedent as
  * `preloadPinyinMatcher`, POO-414 R5).
  *
- * The "发送错误报告" toggle gates this queue too (round 2 A4), before the
- * main process's transport gate ever sees an event: while the persisted
- * toggle is OFF nothing queues and nothing starts the SDK load; turning the
- * toggle off clears whatever was already queued (the settings page syncs the
- * change). Captures made while the toggle is off are discarded at the source,
- * matching the OBS-RPT-02 promise that off-window captures are never sent.
+ * The "发送错误报告" toggle gates this QUEUE (round 2 A4) — it does not gate
+ * sends by itself: while the persisted toggle is OFF nothing queues and
+ * nothing starts the SDK load, and turning the toggle off clears whatever was
+ * already queued (the settings page syncs the change), so off-window captures
+ * never leave (OBS-RPT-02). Once the SDK is up, captures go straight to it —
+ * the toggle then has no say here, and the main process's transport gate
+ * (`apps/electron/src/main/error-reporting.ts`: `shouldSend`/`shouldStore`/
+ * `beforeSend`) is the final gate every envelope must pass.
  *
  * Known trade-off (card A2, 已知取舍): captures replayed after the load carry
  * no breadcrumbs from before it — clicks, navigation, earlier console lines.
@@ -229,6 +231,13 @@ function enqueue(record: QueuedCapture): void {
  */
 export function clearQueuedEarlyErrorReports(): void {
   queue.length = 0
+  // C3: the counts exist to report CAPACITY evictions of records that still
+  // replay at the load. With the queue purged by the toggle nothing here
+  // replays, so counting the earlier evictions would misreport the
+  // toggle-discarded records as capacity evictions — drop the counts with
+  // the records they describe.
+  droppedExceptionCount = 0
+  droppedConsoleCount = 0
 }
 
 /**

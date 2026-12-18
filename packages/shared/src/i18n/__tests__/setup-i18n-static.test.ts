@@ -28,7 +28,9 @@ describe("setupI18n (static full-bundle path, behaviour unchanged)", () => {
     for (const code of Object.keys(LOCALE_REGISTRY) as LanguageCode[]) {
       expect(i18n.hasResourceBundle(code, "translation")).toBe(true);
     }
-    expect(Object.keys(STATIC_LOCALE_MESSAGES)).toEqual(Object.keys(LOCALE_REGISTRY));
+    // Order-insensitive: the delete-and-restore case below re-adds `de` at
+    // the END of the key order, and `toEqual` on arrays compares in order.
+    expect([...Object.keys(STATIC_LOCALE_MESSAGES)].sort()).toEqual([...Object.keys(LOCALE_REGISTRY)].sort());
   });
 
   it("translates any registered language synchronously right after its own setup", () => {

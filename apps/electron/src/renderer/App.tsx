@@ -743,8 +743,11 @@ export default function App() {
   // renderer Sentry SDK on the first idle callback — the shared scheduler
   // (lib/schedule-idle) the pinyin preload at the bottom of main.tsx uses too
   // (round 2 B4 merged the two copies). Fire-and-forget: the facade
-  // idempotently memoizes the load and everything reported earlier replays
-  // once the SDK is up.
+  // idempotently memoizes the load (and C2's retry timer retries it after a
+  // failed attempt, so this idle call is best-effort), everything reported
+  // earlier replays once the SDK is up, and what reaches the wire is decided
+  // by the main process's transport gate — the "发送错误报告" toggle never
+  // gates sends from here.
   useEffect(() => {
     if (!isFullyReady) return
     scheduleIdleWork(() => {
