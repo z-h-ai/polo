@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { createElement } from 'react'
 
 // DOM + i18n first, then component imports (no mock.module — the real Button

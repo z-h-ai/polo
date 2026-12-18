@@ -18,6 +18,8 @@ import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-b
 import { useAdminEntries } from './hooks/useAdminEntries'
 import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
 import { clearAdminConsoleRejectionsForAccount, markAdminConsoleClickOrigin } from './lib/admin-console-session'
+import { loadErrorReporting } from './lib/error-reporting'
+import { scheduleIdleWork } from './lib/schedule-idle'
 import type { AdminConsoleTabKind } from '../shared/types'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
@@ -736,6 +738,22 @@ export default function App() {
       setSplashExiting(true)
     }
   }, [isFullyReady, splashExiting])
+
+  // POO-420 A2: once the shell is fully ready (sessions included), load the
+  // renderer Sentry SDK on the first idle callback — the shared scheduler
+  // (lib/schedule-idle) the pinyin preload at the bottom of main.tsx uses too
+  // (round 2 B4 merged the two copies). Fire-and-forget: the facade
+  // idempotently memoizes the load (and C2's retry timer retries it after a
+  // failed attempt, so this idle call is best-effort), everything reported
+  // earlier replays once the SDK is up, and what reaches the wire is decided
+  // by the main process's transport gate — the "发送错误报告" toggle never
+  // gates sends from here.
+  useEffect(() => {
+    if (!isFullyReady) return
+    scheduleIdleWork(() => {
+      void loadErrorReporting()
+    })
+  }, [isFullyReady])
 
   // Handler for when splash exit animation completes
   const handleSplashExitComplete = useCallback(() => {

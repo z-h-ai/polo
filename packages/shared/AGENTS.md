@@ -52,10 +52,10 @@ Translations live in `src/i18n/locales/{lang}.json`. All user-facing strings mus
 All locale metadata lives in **`src/i18n/registry.ts`**. To add a new locale:
 
 1. Create `src/i18n/locales/{code}.json` with all keys (copy from `en.json`)
-2. Import the messages and `date-fns` locale in `registry.ts`
-3. Add one entry to `LOCALE_REGISTRY`
+2. Add one entry to `LOCALE_REGISTRY` in `registry.ts` (with a `load` dynamic `import()` for the messages and the static `date-fns` locale import)
+3. Add the language's static message table to **`src/i18n/messages-static.ts`** (import the JSON, add the key) — the synchronous consumers (main process, server-core, CLI, secondary renderer entries) read THAT module, not the registry's lazy loaders
 
-**That's it.** `SUPPORTED_LANGUAGE_CODES`, `LANGUAGES`, i18n resources, and `getDateLocale()` are all derived automatically. No other file needs to change.
+Then `SUPPORTED_LANGUAGE_CODES`, `LANGUAGES`, and `getDateLocale()` are derived automatically. The locale-parity and registry tests catch a missing step (POO-420 round 2 C2: since the registry split, the message table is NOT derived — skipping step 3 breaks every synchronous consumer and `translateRegistryMessage` falls back to English).
 
 ### Key naming convention
 
@@ -133,8 +133,9 @@ When resolving locale merge conflicts, run `bun run validate:ci` and trust the r
 ### Adding a new locale
 
 1. Create `src/i18n/locales/{code}.json` with all keys from `en.json`
-2. Add the entry to `LOCALE_REGISTRY` in `src/i18n/registry.ts` (messages + date-fns locale + native name)
-3. Run tests — the registry tests will catch any missing wiring
+2. Add the entry to `LOCALE_REGISTRY` in `src/i18n/registry.ts` (lazy `load()` dynamic import + date-fns locale + native name)
+3. Add the static message table to `src/i18n/messages-static.ts` (import + key)
+4. Run tests — the registry/parity tests will catch any missing wiring
 
 ## Token refresh for API sources
 

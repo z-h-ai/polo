@@ -39,6 +39,32 @@
  * - `queue-after`:   same config dir, DSN = the fixture again, toggle back on.
  *                    The purged queue must never arrive; a fresh capture must
  *                    (OBS-RPT-02 "已排队的不再发送").
+ * - `early` (POO-420 PERF2A-04): three captures happen on the renderer's
+ *                    LOGIN page — before the renderer Sentry chunk has loaded.
+ *                    The ordering is constructive: one scripted evaluation
+ *                    arms three sequential timers (POO-420 review item 2) and
+ *                    the first capture triggers the chunk's load, whose
+ *                    request the debugger's Fetch hold parks — matched to the
+ *                    exact manifest chunk, and the parked count must be > 0:
+ *                    an uncaught exception, an unhandled rejection and a
+ *                    credential-carrying console.error. All three must arrive
+ *                    scrubbed, each exactly once, with the global-handler
+ *                    mechanisms; the console line must have printed exactly
+ *                    once (the replay prints nothing). No capture-ORDER
+ *                    assertion is made here — envelope arrival is transport
+ *                    completion order — so the replay order is pinned by the
+ *                    renderer unit tests
+ *                    (`apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`).
+ * - `boundary` (POO-420 item B): on a signed-in workbench a component under
+ *                    no nested boundary is crashed (an always-throwing
+ *                    `useState` updater dispatched on a fiber reached from a
+ *                    stable `data-testid`). React logs the boundary-caught
+ *                    error through `console.error` BEFORE the root boundary's
+ *                    `componentDidCatch`, so exactly ONE event must arrive
+ *                    for the crash — mechanism
+ *                    `auto.function.react.error_boundary`, a react component
+ *                    stack present — and no second console-mechanism event
+ *                    for the same error.
  *
  * Every Electron launch is bounded by a watchdog here as well as in the host:
  * a hung run fails with what it printed, it never waits forever.
@@ -426,7 +452,13 @@ async function waitForCondition(description: string, predicate: () => boolean | 
   throw new Error(`Timed out waiting for ${description}`)
 }
 
-interface RunResult { exitCode: number; passEvent: boolean }
+interface RunResult {
+  exitCode: number
+  passEvent: boolean
+  /** The host's own JSON event lines (`{"event":"error_reporting_e2e_…"`), in
+   * print order — the early mode's held-request count is asserted from them. */
+  hostEvents: Array<Record<string, unknown>>
+}
 
 /** One host launch may not take longer than this; a hung one is killed and named.
  * (POO-343 review P2-4: the reporting mode's toggle-off hold is 11.5 s, so the
@@ -469,6 +501,7 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     stdout: 'pipe',
   })
   let passEvent = false
+  const hostEvents: Array<Record<string, unknown>> = []
   /** The host's output, for the failure message of a run that never finished. */
   const outputLines: string[] = []
   let timedOut = false
@@ -494,6 +527,9 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     let buffer = ''
     const emit = (line: string): void => {
       if (line.includes(`error_reporting_e2e_pass_${mode}`)) passEvent = true
+      if (line.includes('"event":"error_reporting_e2e_')) {
+        try { hostEvents.push(JSON.parse(line) as Record<string, unknown>) } catch { /* not a JSON event line */ }
+      }
       outputLines.push(line)
       if (isError) console.error(`[electron:${mode}:stderr] ${line}`)
       else console.log(`[electron:${mode}] ${line}`)
@@ -525,7 +561,7 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     if (timedOut) {
       throw new Error(`Host "${mode}" did not finish within ${HOST_TIMEOUT_MS}ms and was killed. Last output:\n${outputLines.slice(-40).join('\n')}`)
     }
-    return { exitCode, passEvent }
+    return { exitCode, passEvent, hostEvents }
   } finally {
     clearTimeout(watchdog)
     if (graceKill !== undefined) clearTimeout(graceKill)
@@ -581,6 +617,168 @@ function eventsWith(envelopes: RecordedEnvelope[], fragment: string): Array<Reco
 
 function tagsOf(event: Record<string, unknown>): Record<string, string> {
   return (event.tags ?? {}) as Record<string, string>
+}
+
+/**
+ * PERF2A-04 (POO-420 A2) — the early-error scenario's receiver-side view.
+ * The markers/secrets here mirror the host's `runEarly` (kept in sync by the
+ * shared e2e conventions; they live on both sides like the reporting ones).
+ * Asserted: each of the three pre-load captures arrived EXACTLY ONCE,
+ * scrubbed, with the global-handler mechanisms
+ * (`auto.browser.global_handlers.onerror` /
+ * `auto.browser.global_handlers.onunhandledrejection`, `handled:false`) and
+ * the console capture as a `console`-logger event, and every event carries a
+ * numeric timestamp.
+ * (POO-420 review item 5: NO capture-ORDER assertion lives here anymore —
+ * see the block comment below `assertEarlyEnvelopes` for why the previous
+ * timestamp comparison proved nothing — the replay ORDER is pinned
+ * deterministically by the renderer unit tests
+ * `apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`.)
+ */
+const EARLY_UNCAUGHT_MARKER = 'e2e early uncaught'
+const EARLY_REJECTION_MARKER = 'e2e early rejection'
+const EARLY_CONSOLE_MARKER = 'e2e early console marker'
+const EARLY_UNCAUGHT_SECRET = 'e2e-early-token-0fedcba987654321'
+const EARLY_REJECTION_SECRET = 'e2e-early-password-hunter2-early'
+const EARLY_CONSOLE_SECRET = 'e2e-early-console-token-fedcba9876543210'
+
+/** The boundary mode's crash marker (host's runBoundary), kept in sync. */
+const BOUNDARY_CRASH_MARKER = 'e2e root boundary crash'
+
+/** The first exception value's mechanism of an event. */
+function firstMechanism(event: Record<string, unknown>): { type?: string; handled?: boolean } {
+  return ((event.exception as { values?: Array<{ mechanism?: { type?: string; handled?: boolean } }> } | undefined)
+    ?.values?.[0]?.mechanism) ?? {}
+}
+
+function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
+  if (envelopes.length === 0) throw new Error('No envelopes arrived for the early-error scenario')
+  const flattened = allText(envelopes)
+  for (const secret of [EARLY_UNCAUGHT_SECRET, EARLY_REJECTION_SECRET, EARLY_CONSOLE_SECRET]) {
+    if (flattened.includes(secret)) throw new Error(`An early-scenario secret leaked into reporting: ${secret}`)
+  }
+
+  const events = envelopes.flatMap(envelope => envelope.events)
+  // Each early marker must arrive EXACTLY ONCE, on the event whose OWN
+  // capture payload carries it (message / exception values / console
+  // arguments — never breadcrumbs; a whole-event JSON search would wrongly
+  // match events whose breadcrumbs reference an earlier capture). A second
+  // report of the same capture (a replay bug, a double enqueue) fails here.
+  const uncaught = events.filter(event => exceptionValues(event).includes(EARLY_UNCAUGHT_MARKER))
+  const rejection = events.filter(event => exceptionValues(event).includes(EARLY_REJECTION_MARKER))
+  const consoleEvents = events.filter(event =>
+    JSON.stringify((event.extra as { arguments?: unknown } | undefined)?.arguments ?? '').includes(EARLY_CONSOLE_MARKER))
+  if (uncaught.length !== 1) throw new Error(`Expected EXACTLY ONE early uncaught exception (${EARLY_UNCAUGHT_MARKER}), got ${uncaught.length}`)
+  if (rejection.length !== 1) throw new Error(`Expected EXACTLY ONE early unhandled rejection (${EARLY_REJECTION_MARKER}), got ${rejection.length}`)
+  if (consoleEvents.length !== 1) throw new Error(`Expected EXACTLY ONE early console.error (${EARLY_CONSOLE_MARKER}), got ${consoleEvents.length}`)
+
+  // Every early event carries a numeric (seconds) timestamp — the SDK always
+  // stamps events; a non-numeric one means a malformed event must fail the
+  // step, not slip through (review item 5: no silent fallback to 0).
+  for (const event of [...uncaught, ...rejection, ...consoleEvents]) {
+    if (typeof event.timestamp !== 'number' || !Number.isFinite(event.timestamp)) {
+      throw new Error(`An early-scenario event carries a non-numeric timestamp: ${JSON.stringify(event.timestamp)}`)
+    }
+  }
+
+  // Scrubbed: the free text went through the same beforeSend redaction.
+  for (const event of [...uncaught, ...rejection]) {
+    if (!exceptionValues(event).includes('[REDACTED]')) throw new Error(`The early exception was not scrubbed: ${exceptionValues(event).slice(0, 200)}`)
+  }
+  const consoleMessage = typeof consoleEvents[0]!.message === 'string' ? consoleEvents[0]!.message as string : ''
+  if (!consoleMessage.includes(EARLY_CONSOLE_MARKER) || !consoleMessage.includes('[REDACTED]')) {
+    throw new Error(`The early console event message is not the redacted line: ${JSON.stringify(consoleMessage)}`)
+  }
+
+  // The mechanisms: what the SDK's own global handlers would have used.
+  for (const event of uncaught) {
+    const mechanism = firstMechanism(event)
+    if (mechanism.type !== 'auto.browser.global_handlers.onerror' || mechanism.handled !== false) {
+      throw new Error(`The early uncaught exception has mechanism ${JSON.stringify(mechanism)}, expected auto.browser.global_handlers.onerror/handled:false`)
+    }
+  }
+  for (const event of rejection) {
+    const mechanism = firstMechanism(event)
+    if (mechanism.type !== 'auto.browser.global_handlers.onunhandledrejection' || mechanism.handled !== false) {
+      throw new Error(`The early rejection has mechanism ${JSON.stringify(mechanism)}, expected auto.browser.global_handlers.onunhandledrejection/handled:false`)
+    }
+  }
+  // The console capture went through the console integration (a console event).
+  if (consoleEvents[0]!.logger !== 'console') {
+    throw new Error(`The early console event is not a console capture: logger=${JSON.stringify(consoleEvents[0]!.logger)}`)
+  }
+
+  // POO-420 review item 5 — NO capture-order assertion here. The previous
+  // ordering proof compared per-event timestamps, which proves nothing: the
+  // replayed EXCEPTION events carry their ORIGINAL capture time (the replay
+  // path pre-builds each event and stamps `event.timestamp` with the queued
+  // record's time — `sentry-lazy.ts`), while the replayed console capture
+  // carries the REPLAY time (the console integration builds its own event), so
+  // the compared set mixes two clocks; and either way `<=` at millisecond
+  // granularity is trivially true on ties (2 of 3 runs had the first two
+  // events in the same millisecond). The claimed alternative order evidence
+  // does not exist either: the comment below claimed the main process attaches
+  // a `sentry.event` breadcrumb to every forwarded event, but no
+  // `sentry.event` breadcrumb is produced anywhere in this SDK set (the string
+  // appears in no installed @sentry/* package — @sentry/browser/@sentry/core
+  // 10.x, @sentry/electron 7.x — nor in the app source; the only such
+  // breadcrumbs are the renderer SDK's own internal integration records, and
+  // they are not reproducible from the host side). Envelope POST arrival
+  // order is transport completion order anyway. The replay ORDER is therefore
+  // pinned where it is deterministic: the renderer unit tests in
+  // `apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`
+  // assert the queue replays in capture order against the facade.
+}
+
+/**
+ * PERF2A-06 (POO-420 item B) — the boundary-crash scenario's receiver-side
+ * view. React logs a boundary-caught error through `console.error` BEFORE
+ * the root boundary's `componentDidCatch`, so the console integration's
+ * capture would ship an UNTAGGED console-mechanism event and the boundary's
+ * own tagged capture would be deduped away — the item-B `beforeSend` merge
+ * is what turns the single delivered event into the root boundary's report.
+ * Asserted: exactly ONE event carries the crash marker (its exception
+ * values or message — never breadcrumbs), its mechanism is the root
+ * boundary's `auto.function.react.error_boundary` (handled: the fallback IS
+ * the handling), a react component stack is present, and NO console-mechanism
+ * event carries the same error.
+ */
+function assertBoundaryEnvelopes(envelopes: RecordedEnvelope[]): void {
+  if (envelopes.length === 0) throw new Error('No envelopes arrived for the boundary-crash scenario')
+
+  const events = envelopes.flatMap(envelope => envelope.events)
+  const crashEvents = events.filter(event => exceptionValues(event).includes(BOUNDARY_CRASH_MARKER)
+    || event.message === BOUNDARY_CRASH_MARKER
+    || String(event.message ?? '').includes(BOUNDARY_CRASH_MARKER))
+  if (crashEvents.length !== 1) {
+    throw new Error(`Expected EXACTLY ONE event for the boundary crash (${BOUNDARY_CRASH_MARKER}), got ${crashEvents.length}`)
+  }
+  const crashEvent = crashEvents[0]!
+
+  const mechanism = firstMechanism(crashEvent)
+  if (mechanism.type !== 'auto.function.react.error_boundary' || mechanism.handled !== true) {
+    throw new Error(`The boundary crash event has mechanism ${JSON.stringify(mechanism)}, expected auto.function.react.error_boundary/handled:true`)
+  }
+
+  const componentStack = ((crashEvent.contexts as Record<string, Record<string, unknown>> | undefined)?.react ?? {}) as Record<string, unknown>
+  const stack = componentStack.componentStack
+  if (typeof stack !== 'string' || stack.length === 0 || !stack.includes('at ')) {
+    throw new Error(`The boundary crash event carries no react component stack: ${JSON.stringify(stack)}`)
+  }
+
+  // No second, console-mechanism event for the same error: any OTHER event
+  // whose own capture payload (message / exception values / console
+  // arguments) carries the marker is a duplicate report of this crash.
+  const consoleMechanismDuplicates = events.filter(event => event !== crashEvent && (
+    exceptionValues(event).includes(BOUNDARY_CRASH_MARKER)
+    || event.message === BOUNDARY_CRASH_MARKER
+    || String(event.message ?? '').includes(BOUNDARY_CRASH_MARKER)
+    || JSON.stringify((event.extra as { arguments?: unknown } | undefined)?.arguments ?? '').includes(BOUNDARY_CRASH_MARKER)
+  ))
+  if (consoleMechanismDuplicates.length > 0) {
+    const mechanisms = consoleMechanismDuplicates.map(event => JSON.stringify(firstMechanism(event)))
+    throw new Error(`A second event reported the same boundary crash: ${mechanisms.join(', ')}`)
+  }
 }
 
 /**
@@ -952,6 +1150,53 @@ async function main(): Promise<void> {
     const receivedAfter = (await readFixtureEnvelopes()).requestCount
     if (receivedAfter <= receivedBefore) throw new Error('The fresh capture did not reach the receiver')
     console.log(JSON.stringify({ event: 'error_reporting_e2e_queue_verified', receivedBefore, receivedAfter }))
+  }
+
+  // 4. early (POO-420 PERF2A-04): three captures made on the login page —
+  //    before the renderer Sentry chunk has loaded — arrive scrubbed, with
+  //    the right mechanisms, in capture order. No sign-in happens in this
+  //    mode, so the app never reaches the ready state that schedules the
+  //    idle load: the queued captures themselves had to trigger it. The host
+  //    prints the number of chunk requests its Fetch hold parked, and that
+  //    count participates here (review item 2): zero held requests means the
+  //    "before the load" premise was never established.
+  {
+    const configDirectory = prepareConfigDirectory('early')
+    resetFixtureControl()
+    const envelopesBeforeEarly = state.envelopes.length
+    const result = await runElectron('early', configDirectory, fixtureDsn, needsRenderer)
+    assertPassed(result, 'early', configDirectory)
+    const hostVerified = result.hostEvents.find(event => event.event === 'error_reporting_e2e_early_host_verified')
+    const heldChunkRequests = typeof hostVerified?.heldChunkRequests === 'number' ? hostVerified.heldChunkRequests : 0
+    if (heldChunkRequests < 1) {
+      throw new Error(`The early run parked no Sentry chunk request (heldChunkRequests=${heldChunkRequests}); the captures were not proven to predate the SDK load: ${JSON.stringify(result.hostEvents)}`)
+    }
+    const earlyEnvelopes = state.envelopes.slice(envelopesBeforeEarly)
+    assertEarlyEnvelopes(earlyEnvelopes)
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_early_verified', earlyEnvelopeCount: earlyEnvelopes.length, heldChunkRequests }))
+  }
+
+  // 5. boundary (POO-420 item B): a workbench component outside any nested
+  //    boundary crashes; the root boundary's fallback renders and exactly one
+  //    well-formed event arrives — the root boundary's mechanism and component
+  //    stack, no second console-mechanism event for the same error.
+  {
+    const configDirectory = prepareConfigDirectory('boundary')
+    resetFixtureControl()
+    const envelopesBeforeBoundary = state.envelopes.length
+    const result = await runElectron('boundary', configDirectory, fixtureDsn, needsRenderer)
+    assertPassed(result, 'boundary', configDirectory)
+    const hostVerified = result.hostEvents.find(event => event.event === 'error_reporting_e2e_boundary_host_verified')
+    if (!hostVerified) {
+      throw new Error(`The boundary host never verified its scenario: ${JSON.stringify(result.hostEvents)}`)
+    }
+    await waitForCondition('the boundary crash event', async () => {
+      const { envelopes } = await readFixtureEnvelopes()
+      return eventsWith(envelopes, BOUNDARY_CRASH_MARKER).length > 0
+    }, 30_000)
+    const boundaryEnvelopes = state.envelopes.slice(envelopesBeforeBoundary)
+    assertBoundaryEnvelopes(boundaryEnvelopes)
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_boundary_verified', boundaryEnvelopeCount: boundaryEnvelopes.length }))
   }
 
   console.log(JSON.stringify({
