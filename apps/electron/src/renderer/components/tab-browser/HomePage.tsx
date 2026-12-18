@@ -2,7 +2,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import * as Icons from 'lucide-react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MessageSquare, Plus, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
@@ -1327,7 +1327,7 @@ export function HomePage({ onEnterProject }: {
           className={`${afterGrid ? 'mt-[16px] ' : ''}flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card`}
           data-testid="home-my-apps-loading"
         >
-          <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+          <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
         </div>
       )
     }
@@ -1336,7 +1336,7 @@ export function HomePage({ onEnterProject }: {
         className={`${afterGrid ? 'mt-[16px] ' : ''}grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center`}
         data-testid="home-my-apps-error"
       >
-        <Icons.CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
+        <CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
         <p className="m-0 text-[13px] text-muted-foreground">
           {afterGrid ? t('poo205.myApps.spaceRowsLoadFailed') : t('poo205.myApps.loadFailed')}
         </p>
@@ -1413,7 +1413,7 @@ export function HomePage({ onEnterProject }: {
             }}
             className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-[10px] rounded-[12px] px-[10px] py-[9px] text-left text-foreground-70 hover:bg-foreground-5 hover:text-foreground min-[761px]:w-auto min-[761px]:min-w-[210px]"
           >
-            <Icons.UserRoundPlus className="size-4 text-accent" aria-hidden="true" />
+            <UserRoundPlus className="size-4 text-accent" aria-hidden="true" />
             <span className="grid gap-[3px]">
               <strong className="text-[14px] font-semibold">{t('homeSpace.context.myCircles')}</strong>
               {/* Review #6: readable 11px metadata — muted token (AA-compliant). */}
@@ -1423,7 +1423,7 @@ export function HomePage({ onEnterProject }: {
             </span>
             {/* Decorative affordance (aria-hidden) — fg-40 intentionally kept
                 below AA per the review's decorative-semantics exemption. */}
-            <Icons.ChevronRight className="size-3.5 text-foreground-40" aria-hidden="true" />
+            <ChevronRight className="size-3.5 text-foreground-40" aria-hidden="true" />
           </button>
         )}
       </div>
@@ -1511,7 +1511,7 @@ export function HomePage({ onEnterProject }: {
                 className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center shrink-0 whitespace-nowrap'}
                 onClick={() => spaceContext.onOpenCreateProject?.()}
               >
-                <Icons.Plus className="size-[14px]" aria-hidden="true" />
+                <Plus className="size-[14px]" aria-hidden="true" />
                 {t('home.projects.create')}
               </button>
             )}
@@ -1534,7 +1534,7 @@ export function HomePage({ onEnterProject }: {
               className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
               data-testid="home-project-error"
             >
-              <Icons.CloudOff className="size-[20px] text-muted-foreground" aria-hidden="true" />
+              <CloudOff className="size-[20px] text-muted-foreground" aria-hidden="true" />
               {/* P4: the version face is distinct — retrying the same wire
               cannot fix an unsupported negotiation, so it gets copy plus an
               expandable service guide (U4) instead of a retry button. The
@@ -1614,7 +1614,7 @@ export function HomePage({ onEnterProject }: {
                   data-testid="home-project-stale"
                 >
                   <span className="inline-flex items-center gap-[6px]">
-                    <Icons.AlertTriangle className="size-[12px]" aria-hidden="true" />
+                    <AlertTriangle className="size-[12px]" aria-hidden="true" />
                     {t('home.projects.stale')}
                   </span>
                   <button
@@ -1689,7 +1689,7 @@ export function HomePage({ onEnterProject }: {
                             decorative; the card's aria-label stays the pure
                             project name. */}
                             <h3 className="m-0 flex min-w-0 items-start gap-[6px] text-[15px] font-bold leading-[1.35]">
-                              <Icons.MessageSquare className="mt-[2px] size-[15px] shrink-0 text-accent" aria-hidden="true" />
+                              <MessageSquare className="mt-[2px] size-[15px] shrink-0 text-accent" aria-hidden="true" />
                               <span className="line-clamp-2 min-w-0">{entry.name}</span>
                             </h3>
                             {isCurrent && (
@@ -1711,7 +1711,7 @@ export function HomePage({ onEnterProject }: {
                               data-testid="home-project-entering"
                               className="flex items-center gap-[6px] text-[12px] font-medium text-accent"
                             >
-                              <Icons.LoaderCircle className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                              <LoaderCircle className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                               <span>{t('home.projects.entering')}</span>
                             </div>
                           )}
@@ -1746,7 +1746,7 @@ export function HomePage({ onEnterProject }: {
                               className="ml-auto inline-flex shrink-0 items-center gap-[2px] whitespace-nowrap text-[12px] font-semibold leading-[1.6] text-accent"
                             >
                               {t('home.projects.enter')}
-                              <Icons.ChevronRight className="size-[12px]" aria-hidden="true" />
+                              <ChevronRight className="size-[12px]" aria-hidden="true" />
                             </span>
                           </div>
                         </article>
@@ -1930,14 +1930,14 @@ export function HomePage({ onEnterProject }: {
               className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
               data-testid="home-directory-loading"
             >
-              <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+              <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
             </div>
           ) : phase === 'error' && !catalog.state.catalog ? (
             <div
               className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
               data-testid="home-directory-load-failed"
             >
-              <Icons.CloudOff className="mb-2 size-5 text-muted-foreground" />
+              <CloudOff className="mb-2 size-5 text-muted-foreground" />
               <p className="text-sm font-medium">{t('homeApps.allApps.loadFailed')}</p>
               <p className="mt-1 max-w-md text-xs text-muted-foreground">
                 {catalogStateMessage(t, catalog.state.errorCode, 'error', spaceKind)}
@@ -2001,7 +2001,7 @@ export function HomePage({ onEnterProject }: {
                         onClick={() => handleHideApp(entry)}
                         className="absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
                       >
-                        <Icons.EyeOff className="size-[13px]" aria-hidden="true" />
+                        <EyeOff className="size-[13px]" aria-hidden="true" />
                       </button>
                     )}
                     {/* Retained local management: a work App installed on THIS
@@ -2022,7 +2022,7 @@ export function HomePage({ onEnterProject }: {
                             : 'absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
                         }
                       >
-                        <Icons.Trash2 className="size-[13px]" aria-hidden="true" />
+                        <Trash2 className="size-[13px]" aria-hidden="true" />
                       </button>
                     )}
                   </div>
@@ -2041,7 +2041,7 @@ export function HomePage({ onEnterProject }: {
             data-testid="home-directory-hidden-section"
           >
             <div className="flex items-center gap-[8px]">
-              <Icons.EyeOff className="size-[14px] text-muted-foreground" aria-hidden="true" />
+              <EyeOff className="size-[14px] text-muted-foreground" aria-hidden="true" />
               <h2 className="m-0 text-[14px] font-semibold tracking-[-0.01em] text-muted-foreground">
                 {t('poo70.h3.home.hiddenSectionTitle')}
               </h2>
@@ -2077,7 +2077,7 @@ export function HomePage({ onEnterProject }: {
             data-testid="home-directory-rejected"
           >
             <span className="grid size-[52px] place-items-center rounded-[14px] bg-destructive/10 text-destructive">
-              <Icons.ShieldQuestion className="size-[25px]" aria-hidden="true" />
+              <ShieldQuestion className="size-[25px]" aria-hidden="true" />
             </span>
             <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
               {t('poo70.h3.home.rejectedTitle')}
@@ -2123,7 +2123,7 @@ export function HomePage({ onEnterProject }: {
             ) : (
               <>
                 <span className="grid size-[52px] place-items-center rounded-[14px] bg-info/10 text-info">
-                  <Icons.LayoutGrid className="size-[25px]" aria-hidden="true" />
+                  <LayoutGrid className="size-[25px]" aria-hidden="true" />
                 </span>
                 <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
                   {t('poo70.h3.home.emptyPersonalTitle')}
@@ -2265,7 +2265,7 @@ export function HomePage({ onEnterProject }: {
                         {/* Device-local rows carry no iconUrl either — the
                         Shapes glyph tile is the local face (ex POO-154). */}
                         <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent">
-                          <Icons.Shapes className="size-[18px]" aria-hidden="true" />
+                          <Shapes className="size-[18px]" aria-hidden="true" />
                         </span>
                         <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground">
                           {t('poo205.myApps.badge.local')}

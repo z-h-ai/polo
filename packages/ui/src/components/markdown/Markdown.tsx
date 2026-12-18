@@ -8,15 +8,15 @@ import remarkMath from 'remark-math'
 import 'katex/dist/katex.min.css'
 import { cn } from '../../lib/utils'
 import { CodeBlock, InlineCode } from './CodeBlock'
-import { MarkdownDiffBlock } from './MarkdownDiffBlock'
+import { LazyMarkdownDiffBlock } from './LazyMarkdownDiffBlock'
 import { MarkdownJsonBlock } from './MarkdownJsonBlock'
-import { MarkdownMermaidBlock } from './MarkdownMermaidBlock'
+import { LazyMarkdownMermaidBlock } from './LazyMarkdownMermaidBlock'
 import { MarkdownDatatableBlock } from './MarkdownDatatableBlock'
 import { MarkdownSpreadsheetBlock } from './MarkdownSpreadsheetBlock'
 import { MarkdownHtmlBlock } from './MarkdownHtmlBlock'
 import { MarkdownImageBlock } from './MarkdownImageBlock'
 import { MarkdownLatexBlock } from './MarkdownLatexBlock'
-import { MarkdownPdfBlock } from './MarkdownPdfBlock'
+import { LazyMarkdownPdfBlock } from './LazyMarkdownPdfBlock'
 import { MarkdownDocBlock } from './MarkdownDocBlock'
 import { preprocessLinks } from './linkify'
 import { classifyMarkdownLinkTarget, type MarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
@@ -435,7 +435,7 @@ function createComponents(
           const code = String(children).replace(/\n$/, '')
           // Diff code blocks → pierre/diffs for a proper diff viewer
           if (match?.[1] === 'diff') {
-            return wrapBlock('code', code, <MarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
+            return wrapBlock('code', code, <LazyMarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
           }
           // JSON code blocks → interactive tree viewer
           if (match?.[1] === 'json') {
@@ -455,7 +455,7 @@ function createComponents(
           }
           // PDF preview blocks → inline first page with expand to full viewer
           if (match?.[1] === 'pdf-preview' && isPreviewEnabled('pdf-preview')) {
-            return wrapBlock('pdf-preview', code, <MarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
+            return wrapBlock('pdf-preview', code, <LazyMarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
           }
           // Image preview blocks → inline image with expand to full viewer
           if (match?.[1] === 'image-preview' && isPreviewEnabled('image-preview')) {
@@ -490,7 +490,7 @@ function createComponents(
             return wrapBlock(
               'mermaid',
               code,
-              <MarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
+              <LazyMarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
               props.node?.position,
             )
           }
@@ -573,7 +573,7 @@ function createComponents(
         const code = String(children).replace(/\n$/, '')
         // Diff code blocks → pierre/diffs for a proper diff viewer
         if (match?.[1] === 'diff') {
-          return wrapBlock('code', code, <MarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
+          return wrapBlock('code', code, <LazyMarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
         }
         // JSON code blocks → interactive tree viewer
         if (match?.[1] === 'json') {
@@ -593,7 +593,7 @@ function createComponents(
         }
         // PDF preview blocks → inline first page with expand to full viewer
         if (match?.[1] === 'pdf-preview' && isPreviewEnabled('pdf-preview')) {
-          return wrapBlock('pdf-preview', code, <MarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
+          return wrapBlock('pdf-preview', code, <LazyMarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
         }
         // Image preview blocks → inline image with expand to full viewer
         if (match?.[1] === 'image-preview' && isPreviewEnabled('image-preview')) {
@@ -623,7 +623,7 @@ function createComponents(
           return wrapBlock(
             'mermaid',
             code,
-            <MarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
+            <LazyMarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
             props.node?.position,
           )
         }

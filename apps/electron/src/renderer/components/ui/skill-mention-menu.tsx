@@ -41,6 +41,8 @@ import {
   clampFloatLeft,
 } from '@/components/ui/viewport-portal'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
+import { usePinyinLandingRerun } from '@/hooks/usePinyinLandingRerun'
 import { filterBySearchQuery } from '@polo-ai/shared/search'
 import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 import { insertMentionText } from '@/components/ui/mention-menu'
@@ -141,6 +143,11 @@ export interface SkillMentionInputElement {
   element?: Element | null
   value: string
   selectionStart: number
+  /** POO-414 review: what the editor draws RIGHT NOW (DOM text + caret) —
+   * during IME composition `value`/`selectionStart` still hold the last
+   * COMMITTED frame, so readers that must see composing text prefer this.
+   * Present on the real RichTextInputHandle; plain fixtures may omit it. */
+  getRenderedInput?: () => { value: string; selectionStart: number }
 }
 
 export interface UseInlineSkillMentionOptions {
@@ -172,10 +179,27 @@ export function useInlineSkillMention({
   // Current input state for handleSelect (no stale closures).
   const currentInputRef = React.useRef({ value: '', cursorPosition: 0 })
 
-  const filtered = React.useMemo(
-    () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
-    [skills, filter],
-  )
+  // POO-414: while pinyin-pro is still loading, a pinyin-only filter (`$fb`)
+  // screens to zero rows and the no-hits branch below closes the panel with
+  // the filter reset — the activation condition of usePinyinMatcherRefresh
+  // never fires for that query, so nothing re-evaluates it once the module
+  // lands. The shared hook arms on that zero-row trigger, kicks the
+  // idempotent preload, and re-runs the LIVE input through handleInputChange
+  // on landing (see usePinyinLandingRerun).
+  const { armLandingRerun, disarmLandingRerun, handleInputChangeRef } = usePinyinLandingRerun({
+    inputRef,
+    lastInputRef: currentInputRef,
+  })
+
+  // POO-414 review fix: if the startup idle prefetch failed, opening the panel
+  // (or typing a filter) retries the preload; the bump recomputes `filtered`
+  // once the pinyin tiers land so results typed during the load window upgrade.
+  const pinyinReadyBump = usePinyinMatcherRefresh(isOpen || filter !== '')
+
+  const filtered = React.useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
+    return filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description }))
+  }, [skills, filter, pinyinReadyBump])
 
   const handleInputChange = React.useCallback((value: string, cursorPosition: number) => {
     currentInputRef.current = { value, cursorPosition }
@@ -189,6 +213,7 @@ export function useInlineSkillMention({
       && filterBySearchQuery(skills, nextFilter, skill => ({ name: skill.name, description: skill.description })).length > 0
 
     if (trigger && hasHits) {
+      disarmLandingRerun()
       setTriggerStart(trigger.triggerStart)
       setFilter(nextFilter)
       if (inputRef.current) {
@@ -200,11 +225,17 @@ export function useInlineSkillMention({
       }
       setIsOpen(true)
     } else {
+      if (trigger && skills.length > 0) armLandingRerun()
+      else disarmLandingRerun()
       setIsOpen(false)
       setFilter('')
       setTriggerStart(-1)
     }
-  }, [inputRef, skills])
+  }, [inputRef, skills, armLandingRerun, disarmLandingRerun])
+
+  // The shared rerun fires from an effect gated on the landing tick only —
+  // keep its ref on the freshest handler closure (see usePinyinLandingRerun).
+  handleInputChangeRef.current = handleInputChange
 
   const handleSelect = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number } => {
     let result = { value: '', cursorPosition: 0 }
@@ -227,11 +258,15 @@ export function useInlineSkillMention({
     return result
   }, [triggerStart])
 
+  // POO-414 review: an explicit dismiss must also disarm the pinyin-landing
+  // rerun — Esc while a zero-row query waits for the module otherwise lets
+  // the landing pop the panel anyway.
   const close = React.useCallback(() => {
+    disarmLandingRerun()
     setIsOpen(false)
     setFilter('')
     setTriggerStart(-1)
-  }, [])
+  }, [disarmLandingRerun])
 
   return {
     isOpen,
@@ -289,10 +324,14 @@ export function InlineSkillMention({
   const listRef = React.useRef<HTMLDivElement>(null)
   const [panelPos, setPanelPos] = React.useState<{ left: number; bottom: number; width: number; listMax: number } | null>(null)
 
-  const filtered = React.useMemo(
-    () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
-    [skills, filter],
-  )
+  // POO-414 review fix: fallback preload retry + recompute bump (see
+  // useInlineSkillMention above).
+  const pinyinReadyBump = usePinyinMatcherRefresh(open || filter !== '')
+
+  const filtered = React.useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
+    return filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description }))
+  }, [skills, filter, pinyinReadyBump])
 
   const isOpen = open && filtered.length > 0
   const close = React.useCallback(() => onOpenChange(false), [onOpenChange])

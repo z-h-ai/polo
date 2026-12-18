@@ -55,6 +55,8 @@ import {
 } from './atoms/browser-area'
 import { browserFindResultsAtom, browserInstancesMapAtom } from './atoms/browser-pane'
 import { activeElementPickingAtom } from './atoms/sidebar-browser'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles.
+import './fonts.css'
 import './index.css'
 
 // i18n before any React rendering — same explicit resolution as canvas-popout:

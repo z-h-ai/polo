@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
-import * as Icons from 'lucide-react'
+import { Archive, BookmarkCheck, FolderOpen, Info, Plus, Search, SearchX, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto, PcEntrySummaryDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
@@ -1390,7 +1390,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       {/* Toolbar: search / upload / new fact / trash (D2 ordering). */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[180px] flex-1">
-          <Icons.Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input
             value={filters.q}
             onChange={(event) => handleSearchChange(event.target.value)}
@@ -1408,7 +1408,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             disabled={isPersonalSpace ? false : !libraryReady}
             data-testid="pc-upload-button"
           >
-            <Icons.Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             {t('projectContext.library.upload')}
           </Button>
         )}
@@ -1425,7 +1425,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             }}
             data-testid="pc-facts-new"
           >
-            <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             {t('projectContext.facts.newEntry')}
           </Button>
         )}
@@ -1436,7 +1436,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             onClick={() => setView('trash')}
             data-testid="pc-trash-button"
           >
-            <Icons.Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             {t('projectContext.library.trash')}
           </Button>
         )}
@@ -1472,7 +1472,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                 data-testid="pc-readonly-notice"
                 className="m-0 mb-1 flex shrink-0 items-start gap-[8px] rounded-[10px] bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
               >
-                <Icons.Info className="mt-[2px] h-[14px] w-[14px] shrink-0" aria-hidden="true" />
+                <Info className="mt-[2px] h-[14px] w-[14px] shrink-0" aria-hidden="true" />
                 <span>{t('projectContext.readOnlyNotice')}</span>
               </p>
             )}
@@ -1562,33 +1562,33 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             {!pendingLoad && visibleRowCount === 0 && !errorKey && !(factsWanted && facts.errorKey) && (
               displayMode === 'archived' ? (
                 <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
-                  <Icons.Archive className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                  <Archive className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.facts.archivedEmptyTitle')}</p>
                   <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.archivedEmptyHint')}</p>
                 </div>
               ) : displayMode === 'facts-only' ? (
                 debouncedQ.length > 0 ? (
                   <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty-filtered">
-                    <Icons.SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                    <SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                     <p className="text-[13px] text-foreground">{t('projectContext.facts.noMatchesTitle')}</p>
                     <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.noMatchesHint')}</p>
                   </div>
                 ) : (
                   <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
-                    <Icons.BookmarkCheck className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                    <BookmarkCheck className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                     <p className="text-[13px] text-foreground">{t('projectContext.facts.emptyTitle')}</p>
                     <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.emptyHint')}</p>
                   </div>
                 )
               ) : filtersActive ? (
                 <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
-                  <Icons.SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                  <SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.library.noMatchesTitle')}</p>
                   <p className="text-[12px] text-muted-foreground">{t('projectContext.library.noMatchesHint')}</p>
                 </div>
               ) : (
                 <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
-                  <Icons.FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                  <FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitleMerged')}</p>
                   {/* POO-358 review round 4 (缺陷 5): a viewer WITHOUT the
                       write permission gets the neutral read-only hint — the
@@ -1604,13 +1604,13 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                   </p>
                   {canShare && (isPersonalSpace || libraryReady) && (
                     <Button className="mt-1 h-8 gap-1.5 px-3 text-[12px]" onClick={() => setUploadOpen(true)} data-testid="pc-empty-upload">
-                      <Icons.Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('projectContext.library.upload')}
                     </Button>
                   )}
                   {canShare && (
                     <Button className="h-8 gap-1.5 px-3 text-[12px]" onClick={() => setCreating(true)} data-testid="pc-empty-new-fact">
-                      <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('projectContext.facts.newEntry')}
                     </Button>
                   )}

@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { AssetRow, formatAssetDate } from './AssetRow'
@@ -44,7 +44,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, store
           onClick={onBack}
           data-testid="pc-trash-back"
         >
-          <Icons.ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           {t('projectContext.trash.back')}
         </Button>
         <span className="text-[12px] text-muted-foreground">{t('projectContext.trash.hint')}</span>
@@ -56,7 +56,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, store
           disabled={loading}
           data-testid="pc-trash-refresh"
         >
-          <Icons.RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} aria-hidden="true" />
+          <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} aria-hidden="true" />
           {t('projectContext.trash.refresh')}
         </Button>
       </div>
@@ -75,7 +75,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, store
 
       {!loading && !errorKey && assets.length === 0 && (
         <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center">
-          <Icons.Trash2 className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+          <Trash2 className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
           <p className="text-[13px] text-foreground">{t('projectContext.trash.emptyTitle')}</p>
           <p className="text-[12px] text-muted-foreground">{t('projectContext.trash.emptyHint')}</p>
         </div>

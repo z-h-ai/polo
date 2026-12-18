@@ -97,6 +97,7 @@ apps/webui/          — Web thin client
 | `no-inline-source-auth-check` | Use `isSourceUsable()` helper |
 | `no-hardcoded-z-index` | Use CSS variable tokens (`var(--z-*)`) or Tailwind `z-*` |
 | `no-nonstandard-shadows` | Approved shadow classes only (shadow-xs, shadow-tinted, etc.) |
+| `no-lucide-namespace-import` | Named `lucide-react` imports only — namespace imports defeat tree-shaking. Lives in the repo-root `eslint-rules/` and is registered by `packages/ui` + `packages/shared` too (type-only namespace imports are allowed) |
 
 Additionally, `no-restricted-imports` blocks:
 - `react-hotkeys-hook` → use action registry

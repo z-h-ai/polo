@@ -1,14 +1,20 @@
 // POO-305 D3 — the `/` panel's prompt group: trigger recognition (Chinese!),
 // section building, and CMD-11 pinyin screening. Pure functions only; the
 // composer-level insertion is covered by the FreeFormInput isolated suites.
-import { describe, expect, it } from 'bun:test'
+import { beforeAll, describe, expect, it } from 'bun:test'
 import {
   buildPromptTemplatesSection,
   matchPromptRow,
   matchSlashTrigger,
   type SlashPromptItem,
 } from '../slash-command-menu-utils'
-import { matchSearchQuery } from '@polo-ai/shared/search'
+import { matchSearchQuery, preloadPinyinMatcher } from '@polo-ai/shared/search'
+
+// POO-414 R5: pinyin-pro loads via dynamic import; the pinyin tiers are only
+// active after the idle preload resolves.
+beforeAll(async () => {
+  await preloadPinyinMatcher()
+})
 
 const PROMPTS = [
   { name: '整理本周周报', description: '把本周会话与文件整理成周报' },

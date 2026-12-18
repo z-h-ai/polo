@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { FileText, X } from 'lucide-react'
 import type { ProjectAssetReference } from '@polo-ai/shared/protocol'
 import type { ProjectAssetMentionDraft } from '@/atoms/project-context'
 
@@ -60,7 +60,7 @@ export function ProjectAssetChip({ references, mode, onRemove, onOpen }: {
         ].filter(Boolean).join(' ')
         const chipContent = (
           <>
-            <Icons.FileText
+            <FileText
               className={['h-3 w-3 shrink-0', failed ? '' : 'text-accent'].join(' ')}
               aria-hidden="true"
             />
@@ -79,7 +79,7 @@ export function ProjectAssetChip({ references, mode, onRemove, onOpen }: {
                 onClick={() => onRemove(reference.assetId)}
                 className="shrink-0 rounded-full text-muted-foreground transition-colors hover:text-foreground"
               >
-                <Icons.X className="h-3 w-3" aria-hidden="true" />
+                <X className="h-3 w-3" aria-hidden="true" />
               </button>
             )}
           </>

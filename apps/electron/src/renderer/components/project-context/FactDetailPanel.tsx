@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowLeft, Download, FolderClosed, History, Pencil, Trash2, Undo2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
@@ -342,7 +342,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
               onClick={() => onOpenInFiles(asset.id)}
               data-testid="pc-fact-detail-view-in-files"
             >
-              <Icons.FolderClosed className="h-3.5 w-3.5" aria-hidden="true" />
+              <FolderClosed className="h-3.5 w-3.5" aria-hidden="true" />
               {t('projectContext.entry.viewInFiles')}
             </Button>
             <Button
@@ -352,7 +352,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
               disabled={downloading}
               data-testid="pc-fact-detail-download"
             >
-              <Icons.Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
               {t('projectContext.actions.download')}
             </Button>
           </div>
@@ -504,7 +504,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                   disabled={busy}
                   data-testid="pc-fact-detail-edit"
                 >
-                  <Icons.Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                   {t('projectContext.entry.edit')}
                 </Button>
                 <Button
@@ -514,7 +514,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                   disabled={busy}
                   data-testid="pc-fact-detail-history"
                 >
-                  <Icons.History className="h-3.5 w-3.5" aria-hidden="true" />
+                  <History className="h-3.5 w-3.5" aria-hidden="true" />
                   {t('projectContext.entry.history')}
                 </Button>
                 <Button
@@ -524,7 +524,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                   disabled={busy}
                   data-testid="pc-fact-detail-archive"
                 >
-                  <Icons.Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                   {t('projectContext.actions.archive')}
                 </Button>
               </>
@@ -537,7 +537,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 disabled={busy}
                 data-testid="pc-fact-detail-history"
               >
-                <Icons.History className="h-3.5 w-3.5" aria-hidden="true" />
+                <History className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('projectContext.entry.history')}
               </Button>
             )}
@@ -550,7 +550,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                   disabled={busy}
                   data-testid="pc-fact-detail-unarchive"
                 >
-                  <Icons.ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />
+                  <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />
                   {t('projectContext.actions.unarchive')}
                 </Button>
               </>
@@ -563,7 +563,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 disabled={busy}
                 data-testid="pc-fact-detail-delete"
               >
-                <Icons.Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('projectContext.actions.delete')}
               </Button>
             )}
@@ -575,7 +575,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 disabled={busy}
                 data-testid="pc-fact-detail-restore"
               >
-                <Icons.Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('projectContext.trash.restore')}
               </Button>
             )}
@@ -610,7 +610,7 @@ function BackButton({ onClick }: { onClick: () => void }) {
       onClick={onClick}
       data-testid="pc-fact-detail-back"
     >
-      <Icons.ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+      <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
       {t('projectContext.facts.backToList')}
     </Button>
   )
@@ -626,7 +626,7 @@ function CloseButton({ onClick }: { onClick: () => void }) {
       className="shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
       data-testid="pc-fact-detail-close"
     >
-      <Icons.X className="h-4 w-4" />
+      <X className="h-4 w-4" />
     </button>
   )
 }

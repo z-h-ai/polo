@@ -1,7 +1,7 @@
 import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { LifeBuoy, LoaderCircle, UserRoundX } from 'lucide-react'
 import type {
   MemberCircleSnapshot,
   MemberMembership,
@@ -172,7 +172,7 @@ function CircleUnavailableState({
         className="mt-[16px] flex items-center gap-[8px] rounded-[13px] border border-border px-4 py-3 text-xs text-muted-foreground"
         data-testid="circle-detail-unavailable-loading"
       >
-        <Icons.LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
         {t('poo70.c4.content.relationsLoading')}
       </div>
     )
@@ -234,7 +234,7 @@ function CircleUnavailableState({
       data-testid="circle-detail-unavailable-exited"
     >
       <span className="grid size-[52px] place-items-center rounded-[14px] bg-muted text-muted-foreground">
-        <Icons.UserRoundX className="size-[25px]" aria-hidden="true" />
+        <UserRoundX className="size-[25px]" aria-hidden="true" />
       </span>
       <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
         {t('poo70.c4.content.exitedTitle')}
@@ -559,7 +559,7 @@ export function CircleDetailPage({
               onClick={() => setSupportOpen(true)}
               className="inline-flex min-h-[30px] items-center gap-[6px] rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             >
-              <Icons.LifeBuoy className="size-[14px]" aria-hidden="true" />
+              <LifeBuoy className="size-[14px]" aria-hidden="true" />
               {t('poo70.c9.support.entry')}
             </button>
           </div>

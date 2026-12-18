@@ -27,6 +27,11 @@
       "@polo-ai/shared/*": ["../../packages/shared/src/*"]
     }
   },
-  "include": ["src/**/*", "../../packages/shared/src/**/*.d.ts"],
+  "include": [
+    "src/**/*",
+    "vite.devtools-csp-plugin.ts",
+    "vite.devtools-csp-plugin.test.ts",
+    "../../packages/shared/src/**/*.d.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

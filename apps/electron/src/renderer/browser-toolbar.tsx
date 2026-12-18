@@ -20,6 +20,8 @@ import {
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { initReactI18next, useTranslation } from 'react-i18next'
 import { resolveNavigationHint } from './browser-toolbar-navigation'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles.
+import './fonts.css'
 import './index.css'
 
 

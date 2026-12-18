@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { FileText } from 'lucide-react'
 import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
 import type { MentionInputElement } from '@/components/ui/mention-menu'
 import { ViewportPortal, useCloseOnViewportResize } from '@/components/ui/viewport-portal'
@@ -485,7 +485,7 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose }:
             data-highlighted={index === state.selectedIndex ? 'true' : 'false'}
           >
             <span className="flex w-full min-w-0 items-center gap-1.5">
-              <Icons.FileText className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+              <FileText className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
               <span className="truncate text-[13px] text-foreground">{option.name}</span>
               <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">v{option.version}</span>
             </span>

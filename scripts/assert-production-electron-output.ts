@@ -5,6 +5,10 @@
  * 1. (POO_AI_CLI_ARTIFACT_OUTPUT_DIR, pre-existing) the CLI artifact output
  *    override is test-only; production electron:build/electron:dist fail
  *    closed instead of writing artifacts to a redirected directory.
+ * 1b. (POO-414 R6, `--require-output`) every built renderer page (.html)
+ *    carries no Google Fonts origins and no React DevTools origin, and the
+ *    first-screen STATIC import closure stays within its measured budget
+ *    (see the POO-414 section before `main()`).
  * 2. (POO-304 D8, `--require-output`) the BUILT renderer chunks carry the two
  *    Office patch SHAPES (Plan: 「产物断言进发布脚本」). The libraries are
  *    patched in `node_modules` by `scripts/apply-dependency-patches.ts`
@@ -597,6 +601,238 @@ export function assertPiAgentImageRuntimeInStagedOutput(
   return { checkedDirs, bytes }
 }
 
+/**
+ * POO-414 R6 — first-screen gates over the BUILT renderer output.
+ *
+ * ① Every built renderer page must be self-contained: no Google Fonts origins
+ *    (R1 self-hosts Inter / JetBrains Mono behind assets/fonts/ — main window
+ *    AND the secondary entries: playground, browser toolbar / empty state /
+ *    area, canvas popout) and no React DevTools origin (R2 restricts the
+ *    injection to the Vite dev server, which re-adds the CSP entries via
+ *    vite.devtools-csp-plugin.ts). Rule 04: the CSP only ever shrinks.
+ * ② The first-screen STATIC closure stays within budget: starting from the
+ *    main entry chunk in the Vite manifest, follow STATIC `imports` only
+ *    (dynamicImports are async content chunks — mermaid/pdf/diffs/day-picker
+ *    land there by design, R5) and sum the JS+CSS output sizes. The woff2
+ *    font files sit outside the import graph (CSS-referenced) and are a
+ *    constant ~407 KB; the budget below is measured WITHOUT them.
+ */
+
+/**
+ * Strings no built renderer page may carry (POO-414 PERFR-01/R6): the two
+ * Google Fonts origins removed by R1 and the React DevTools origin removed
+ * from the artifact CSP by R2.
+ */
+export const FORBIDDEN_RENDERER_HTML_STRINGS: readonly string[] = [
+  'fonts.googleapis.com',
+  'fonts.gstatic.com',
+  'localhost:8097',
+]
+
+/** Collect every built .html page under the renderer output (recursive). */
+export function collectRendererHtmlFiles(rendererDistDir: string): string[] {
+  const files: string[] = []
+  const visit = (dir: string): void => {
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) visit(path)
+      else if (entry.isFile() && entry.name.endsWith('.html')) files.push(path)
+    }
+  }
+  visit(rendererDistDir)
+  return files.sort()
+}
+
+/**
+ * Fail closed unless EVERY built renderer page (index.html, playground.html,
+ * browser-*.html, canvas-popout.html, …) is free of the R1/R2 external
+ * origins and devtools entries.
+ */
+export function assertRendererHtmlFilesAreSelfContained(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { files: string[] } {
+  const htmlFiles = collectRendererHtmlFiles(rendererDistDir)
+  if (htmlFiles.length === 0) {
+    throw new Error(
+      `No built renderer pages (.html) found under ${rendererDistDir} — run the renderer build first (POO-414 R6 gate).`,
+    )
+  }
+  const problems: string[] = []
+  for (const htmlFile of htmlFiles) {
+    let content: string
+    try {
+      content = readFile(htmlFile)
+    } catch {
+      problems.push(`${htmlFile}: unreadable built page`)
+      continue
+    }
+    const found = FORBIDDEN_RENDERER_HTML_STRINGS.filter((needle) => content.includes(needle))
+    if (found.length > 0) {
+      problems.push(
+        `${htmlFile} carries forbidden external/devtools entries (${found.join(', ')}) — POO-414 R1/R2: fonts are self-hosted (renderer/fonts.css) and the DevTools wiring is dev-server-only (vite.devtools-csp-plugin.ts); no packaged page may reference these origins.`,
+      )
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `Built renderer pages are not self-contained (${htmlFiles.length} pages under ${rendererDistDir}): ${problems.join(' | ')}`,
+    )
+  }
+  return { files: htmlFiles }
+}
+
+/** The manifest the renderer build emits (vite.config.ts `manifest: true`). */
+export const VITE_MANIFEST_RELATIVE_PATH = '.vite/manifest.json'
+
+/**
+ * The renderer output subdirectory the OFL font license texts are staged into
+ * by apps/electron/scripts/copy-assets.ts (POO-414 R1). Vite never emits them
+ * (no code references the .txt files), so without that staging step the
+ * packaged fonts would ship without their required license text.
+ */
+export const RENDERER_FONT_LICENSES_RELATIVE_DIR = 'assets/fonts'
+
+/** The license texts that must accompany the self-hosted Inter / JetBrains Mono woff2 files. */
+export const RENDERER_FONT_LICENSE_FILES: readonly string[] = ['Inter-OFL.txt', 'JetBrainsMono-OFL.txt']
+
+/**
+ * Fail closed unless BOTH OFL font license texts are staged into the built
+ * renderer output. OFL 1.1 requires the license text to accompany any font
+ * distribution; the woff2 files reach dist via fonts.css, the .txt files only
+ * via the explicit copy step.
+ */
+export function assertRendererFontLicensesAreStaged(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { files: string[] } {
+  const files: string[] = []
+  for (const licenseFile of RENDERER_FONT_LICENSE_FILES) {
+    const licensePath = join(rendererDistDir, RENDERER_FONT_LICENSES_RELATIVE_DIR, licenseFile)
+    let content: string
+    try {
+      content = readFile(licensePath)
+    } catch {
+      throw new Error(
+        `Font license text missing from the built renderer output: ${licensePath} — the self-hosted fonts are OFL-licensed and the license text must ship with them (POO-414 R1); keep the copy step in apps/electron/scripts/copy-assets.ts.`,
+      )
+    }
+    if (!content.includes('SIL OPEN FONT LICENSE')) {
+      throw new Error(
+        `${licensePath} does not look like an OFL license text (no "SIL OPEN FONT LICENSE" header) — the staged file must be the verbatim OFL text (POO-414 R1).`,
+      )
+    }
+    files.push(licensePath)
+  }
+  return { files }
+}
+
+/**
+ * The manifest key of the FIRST-SCREEN entry — the main window's page. Other
+ * entries (playground, browser toolbar, …) are separate windows, not part of
+ * the cold-start closure.
+ */
+export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
+
+/**
+ * The first-screen static closure budget (POO-414 R6 / PERFR-05).
+ *
+ * Measured AFTER R1–R5 landed (electron:build renderer output, POO-414 branch,
+ * 2026-12-17): 7,612,171 bytes of JS+CSS from the main entry's manifest import
+ * closure. Re-measured after the review fix replaced the last lucide-react
+ * namespace import (WorkbenchAccountMenu explicit icon map): 6,804,839 bytes
+ * (15 files). ×1.05, rounded up to whole KB → 7,145,472; the card's target
+ * line 7,864,320 is the upper bound, the smaller value wins → 7,145,472.
+ * Baseline before the
+ * card (v0.75.0, same build+measurement on 63431bc77, 2026-12-17):
+ * 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is the same
+ * baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
+ * Inter/JetBrains Mono/KaTeX fonts) sit outside the import graph and are NOT
+ * counted. The budget catches a REGRESSION (a new static import dragging a
+ * heavy module back into the startup path), not intentional changes: raising
+ * it requires a re-measurement and a note in the perf card.
+ */
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_145_472
+
+interface ViteManifestNode {
+  file?: string
+  css?: string[]
+  assets?: string[]
+  imports?: string[]
+  dynamicImports?: string[]
+}
+
+/**
+ * Resolve the first-screen static closure to output files: from the main
+ * entry's manifest node, follow STATIC `imports` transitively (dynamicImports
+ * deliberately NOT followed — R5 puts heavy content there on purpose) and
+ * collect every JS chunk plus its CSS outputs. URL-referenced assets
+ * (node.assets — the woff2/KaTeX fonts, ~800 KB) are NOT part of the import
+ * graph and are excluded (see the budget constant's comment).
+ */
+export function collectFirstScreenStaticClosureFiles(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): string[] {
+  const manifestPath = join(rendererDistDir, VITE_MANIFEST_RELATIVE_PATH)
+  let manifest: Record<string, ViteManifestNode>
+  try {
+    manifest = JSON.parse(readFile(manifestPath)) as Record<string, ViteManifestNode>
+  } catch {
+    throw new Error(
+      `Vite manifest MISSING or unreadable: ${manifestPath} — the renderer build must emit it (vite.config.ts manifest: true); run the renderer build first (POO-414 R6 gate).`,
+    )
+  }
+  const entry = manifest[FIRST_SCREEN_MANIFEST_ENTRY_KEY]
+  if (!entry?.file) {
+    throw new Error(
+      `Vite manifest has no "${FIRST_SCREEN_MANIFEST_ENTRY_KEY}" entry (or it carries no output file): ${manifestPath} — the first-screen closure cannot be computed; check the rollup input list (POO-414 R6 gate).`,
+    )
+  }
+  const files = new Set<string>()
+  const visited = new Set<string>()
+  const visit = (key: string): void => {
+    if (visited.has(key)) return
+    visited.add(key)
+    const node = manifest[key]
+    if (!node?.file) {
+      throw new Error(
+        `Vite manifest references unknown key "${key}" from the first-screen closure: ${manifestPath} — corrupted or hand-edited manifest (POO-414 R6 gate).`,
+      )
+    }
+    files.add(node.file)
+    for (const css of node.css ?? []) files.add(css)
+    for (const imported of node.imports ?? []) visit(imported)
+  }
+  visit(FIRST_SCREEN_MANIFEST_ENTRY_KEY)
+  return [...files].map((file) => join(rendererDistDir, file))
+}
+
+/**
+ * Fail closed unless the first-screen static closure (JS+CSS, main entry,
+ * static imports only) is within {@link FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES}.
+ */
+export function assertFirstScreenStaticClosureWithinBudget(
+  rendererDistDir: string,
+  statSize: (path: string) => number = (path) => statSync(path).size,
+  budget: number = FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
+): { bytes: number; budget: number; files: number } {
+  const files = collectFirstScreenStaticClosureFiles(rendererDistDir)
+  const bytes = files.reduce((sum, file) => sum + statSize(file), 0)
+  if (bytes > budget) {
+    throw new Error(
+      `First-screen static closure ${bytes} bytes exceeds the budget ${budget} bytes (${files.length} files) — a static import dragged a heavy module back into the startup path (POO-414 R5/R6): move it behind a lazy boundary or re-measure and raise the budget with a note in the perf card.`,
+    )
+  }
+  return { bytes, budget, files: files.length }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -608,6 +844,18 @@ function main(): number {
   const { chunks } = assertOfficePatchShapesInRendererOutput(rendererDistDir)
   console.log(
     `[assert-production-electron-output] Office patch shapes present in ${chunks} renderer chunk(s).`,
+  )
+  const htmlPages = assertRendererHtmlFilesAreSelfContained(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] ${htmlPages.files.length} built renderer page(s) self-contained: no Google Fonts origins, no localhost:8097.`,
+  )
+  const fontLicenses = assertRendererFontLicensesAreStaged(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] OFL font license texts staged: ${fontLicenses.files.map((f) => f.split('/').pop()).join(', ')}.`,
+  )
+  const closure = assertFirstScreenStaticClosureWithinBudget(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] First-screen static closure ${closure.bytes} bytes ≤ budget ${closure.budget} bytes (${closure.files} files).`,
   )
   const mainDistDir = join(import.meta.dir, '..', MAIN_DIST_DIR)
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)

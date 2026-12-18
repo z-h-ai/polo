@@ -25,18 +25,26 @@ import {
   assertBootstrapEntryArtifact,
   assertBootstrapEntryPoints,
   assertDocumentTextWorkerChunkInMainOutput,
+  assertFirstScreenStaticClosureWithinBudget,
   assertMainBundleBudgetAndMarkers,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
+  assertRendererFontLicensesAreStaged,
+  assertRendererHtmlFilesAreSelfContained,
   BOOTSTRAP_ENTRY_MAX_BYTES,
   BOOTSTRAP_ENTRY_POINT,
+  collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
   extraMetadataMainOf,
   findPiAgentImageMarkerProblems,
+  FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
+  FORBIDDEN_RENDERER_HTML_STRINGS,
   MAIN_BUNDLE_MAX_BYTES,
   MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
+  RENDERER_FONT_LICENSE_FILES,
+  RENDERER_FONT_LICENSES_RELATIVE_DIR,
 } from '../assert-production-electron-output'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
@@ -742,4 +750,206 @@ describe('assert-production-electron-output (POO-413 bootstrap entry artifact + 
       expect(entry.bytes).toBeLessThanOrEqual(BOOTSTRAP_ENTRY_MAX_BYTES)
     },
   )
+})
+
+/**
+ * POO-414 R6 — the first-screen gates over the built renderer output:
+ * ① index.html carries no Google Fonts origins and no localhost:8097;
+ * ② the first-screen static import closure stays within the measured budget.
+ * Positive and negative per gate; fixtures are synthetic renderer dist dirs.
+ */
+describe('assert-production-electron-output (POO-414 R6 first-screen gates)', () => {
+  const CLEAN_INDEX_HTML = `<!doctype html><html><head>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; font-src 'self' data:;">
+    <link rel="stylesheet" href="./assets/index-entry.css"></head>
+    <body><div id="root"></div><script type="module" src="./assets/index-entry.js"></script></body></html>`
+
+  function writeRendererDist(dir: string, indexHtml: string): string {
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    mkdirSync(join(dir, '.vite'), { recursive: true })
+    writeFileSync(join(dir, 'index.html'), indexHtml)
+    return dir
+  }
+
+  it('self-contained built pages pass the external/devtools gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      writeFileSync(join(root, 'playground.html'), '<html><head><title>p</title></head></html>')
+      const result = assertRendererHtmlFilesAreSelfContained(root)
+      expect(result.files).toHaveLength(2)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('each forbidden external/devtools string in a built page fails the gate, naming the string', () => {
+    for (const needle of FORBIDDEN_RENDERER_HTML_STRINGS) {
+      const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+      try {
+        writeRendererDist(root, CLEAN_INDEX_HTML.replace('</head>', `${needle}</head>`))
+        expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(needle)
+        expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/POO-414 R1\/R2/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('a SECONDARY entry carrying an external origin fails the gate even when index.html is clean', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      writeFileSync(
+        join(root, 'playground.html'),
+        '<html><head><link href="https://fonts.googleapis.com/css2?family=Inter&display=swap" rel="stylesheet"></head></html>',
+      )
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/fonts\.googleapis\.com/)
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/playground\.html/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a built renderer output without any .html page fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      mkdirSync(join(root, 'assets'), { recursive: true })
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/No built renderer pages/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  /** Synthetic manifest: entry + one static chunk (+css) + one dynamic chunk. */
+  function writeClosureFixture(dir: string): void {
+    writeRendererDist(dir, CLEAN_INDEX_HTML)
+    writeFileSync(join(dir, '.vite', 'manifest.json'), JSON.stringify({
+      'index.html': {
+        file: 'assets/index-entry.js',
+        css: ['assets/index-entry.css'],
+        imports: ['_vendor.js'],
+        dynamicImports: ['_chart.js'],
+      },
+      '_vendor.js': { file: 'assets/vendor-abc.js', imports: [] },
+      '_chart.js': { file: 'assets/chart-def.js', imports: [] },
+    }))
+    for (const [name, bytes] of [
+      ['assets/index-entry.js', 10],
+      ['assets/index-entry.css', 20],
+      ['assets/vendor-abc.js', 30],
+      ['assets/chart-def.js', 40],
+    ] as const) {
+      writeFileSync(join(dir, name), Buffer.alloc(bytes, 1))
+    }
+  }
+
+  it('the static closure follows static imports and css, and EXCLUDES dynamic imports', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeClosureFixture(root)
+      const files = collectFirstScreenStaticClosureFiles(root).map((f) => f.replaceAll(root + '/', ''))
+      expect(files.sort()).toEqual(['assets/index-entry.css', 'assets/index-entry.js', 'assets/vendor-abc.js'])
+      const result = assertFirstScreenStaticClosureWithinBudget(root, undefined, 60)
+      expect(result.bytes).toBe(60)
+      expect(result.files).toBe(3)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a closure over the budget fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeClosureFixture(root)
+      expect(() => assertFirstScreenStaticClosureWithinBudget(root, undefined, 59)).toThrow(
+        /exceeds the budget 59 bytes/,
+      )
+      expect(() => assertFirstScreenStaticClosureWithinBudget(root, undefined, 59)).toThrow(
+        /POO-414 R5\/R6/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing manifest and a missing/unknown manifest entry fail closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/manifest MISSING or unreadable/)
+
+      writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({ 'other.html': { file: 'assets/x.js' } }))
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/no "index\.html" entry/)
+
+      writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({
+        'index.html': { file: 'assets/index-entry.js', imports: ['_ghost.js'] },
+      }))
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/unknown key "_ghost\.js"/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the shipped budget constant is a finite number above a plausible floor', () => {
+    // Guards against leaving the placeholder at Infinity (the gate would
+    // never fire) or setting it below the fonts-era measured floor.
+    expect(Number.isFinite(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)).toBe(true)
+    expect(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES).toBeGreaterThan(1_000_000)
+    expect(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES).toBeLessThan(20_000_000)
+  })
+
+  it('the REAL built renderer output passes both gates when a build exists', () => {
+    const rendererDist = join(REPO_ROOT, 'apps/electron/dist/renderer')
+    if (!existsSync(join(rendererDist, 'index.html')) || !existsSync(join(rendererDist, '.vite', 'manifest.json'))) {
+      console.log('[poo414] no built renderer output — run electron:build for the real-output check')
+      return
+    }
+    expect(() => assertRendererHtmlFilesAreSelfContained(rendererDist)).not.toThrow()
+    expect(() => assertRendererFontLicensesAreStaged(rendererDist)).not.toThrow()
+    const result = assertFirstScreenStaticClosureWithinBudget(rendererDist)
+    expect(result.bytes).toBeGreaterThan(0)
+    expect(result.bytes).toBeLessThanOrEqual(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)
+  })
+
+  it('staged OFL font license texts pass the license gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      const licenseDir = join(root, RENDERER_FONT_LICENSES_RELATIVE_DIR)
+      mkdirSync(licenseDir, { recursive: true })
+      for (const licenseFile of RENDERER_FONT_LICENSE_FILES) {
+        writeFileSync(
+          join(licenseDir, licenseFile),
+          'Copyright 2026 The Inter/JetBrains Mono Project Authors\nSIL OPEN FONT LICENSE Version 1.1\n',
+        )
+      }
+      const result = assertRendererFontLicensesAreStaged(root)
+      expect(result.files).toHaveLength(RENDERER_FONT_LICENSE_FILES.length)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing OFL font license text in the built output fails the gate closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/Font license text missing/)
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/POO-414 R1/)
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/copy-assets/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a staged file that is not the OFL text fails the gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      const licenseDir = join(root, RENDERER_FONT_LICENSES_RELATIVE_DIR)
+      mkdirSync(licenseDir, { recursive: true })
+      writeFileSync(join(licenseDir, RENDERER_FONT_LICENSE_FILES[0]!), 'placeholder')
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/SIL OPEN FONT LICENSE/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
