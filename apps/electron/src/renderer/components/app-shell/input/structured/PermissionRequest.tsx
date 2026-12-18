@@ -41,12 +41,56 @@ function isEditableElement(element: Element): boolean {
 }
 
 /**
+ * POO-425 review M5: the pipeline pins `subject.app` to one display language,
+ * so the card resolves the app name in the UI language from `subject.appId`
+ * through the `chat.permission.appName.*` locale keys instead. IDs absent
+ * from this table fall back to `subject.app`. Keys are string literals so
+ * the repo's i18n static checks see every referenced key.
+ */
+const APP_NAME_KEYS: Record<string, string> = {
+  containers: 'chat.permission.appName.containers',
+  groupContainers: 'chat.permission.appName.groupContainers',
+  cloudStorage: 'chat.permission.appName.cloudStorage',
+  icloud: 'chat.permission.appName.icloud',
+  mail: 'chat.permission.appName.mail',
+  messages: 'chat.permission.appName.messages',
+  safari: 'chat.permission.appName.safari',
+  cookies: 'chat.permission.appName.cookies',
+  keychains: 'chat.permission.appName.keychains',
+  calendars: 'chat.permission.appName.calendars',
+  appSupport: 'chat.permission.appName.appSupport',
+  wecom: 'chat.permission.appName.wecom',
+  dingtalk: 'chat.permission.appName.dingtalk',
+  wechat: 'chat.permission.appName.wechat',
+  qq: 'chat.permission.appName.qq',
+  chrome: 'chat.permission.appName.chrome',
+  edge: 'chat.permission.appName.edge',
+  firefox: 'chat.permission.appName.firefox',
+  thunderbird: 'chat.permission.appName.thunderbird',
+  outlook: 'chat.permission.appName.outlook',
+  winCredentials: 'chat.permission.appName.winCredentials',
+  winVault: 'chat.permission.appName.winVault',
+  chromium: 'chat.permission.appName.chromium',
+  evolution: 'chat.permission.appName.evolution',
+  notes: 'chat.permission.appName.notes',
+  photos: 'chat.permission.appName.photos',
+}
+
+/** App name in the UI language: `appId` → locale key, otherwise the pipeline-provided name. */
+function appFolderName(app: { app: string; appId?: string }, translate: ReturnType<typeof useTranslation>['t']) {
+  const key = app.appId === undefined ? undefined : APP_NAME_KEYS[app.appId]
+  return key === undefined ? app.app : translate(key)
+}
+
+/**
  * What 「以后都不再问」 would remember, phrased for the card's confirmation
  * line (spec rule 04). The key follows `grant.projectTarget.kind`.
+ * `resolvedApp` overrides the app_folder target's pinned app name with the
+ * subject-resolved UI-language name (review M5).
  */
-function grantTargetText(target: PermissionGrantTarget, translate: ReturnType<typeof useTranslation>['t']) {
+function grantTargetText(target: PermissionGrantTarget, translate: ReturnType<typeof useTranslation>['t'], resolvedApp?: string) {
   switch (target.kind) {
-    case 'app_folder': return translate('chat.permission.target.appFolder', { app: target.app })
+    case 'app_folder': return translate('chat.permission.target.appFolder', { app: resolvedApp ?? target.app })
     case 'project': return translate('chat.permission.target.project', { name: target.name })
     case 'file': return translate('chat.permission.target.file', { path: target.path })
     case 'command_prefix': return translate('chat.permission.target.commandPrefix', { command: target.command })
@@ -136,15 +180,18 @@ function PermissionApprovalCard({ request, onResponse, unstyled = false }: Permi
       ? t('chat.permission.subject.computerSearch')
       : subject
         ? (subject.kind === 'app_folder'
-          ? t('chat.permission.subject.appFolder', { app: subject.app })
+          ? t('chat.permission.subject.appFolder', { app: appFolderName(subject, t) })
           : t('chat.permission.subject.otherProject', { project: subject.project }))
         : null
   const legacyDescriptionText = isFolderAccess
     ? t('chat.permission.folderAccess', { folders: request.folderPaths?.join('、') ?? '' })
     : request.description
-  // Location cards never show the raw path/command preview; every other card
-  // keeps it (legacy behaviour, and the catastrophic command itself).
-  const showCommandPreview = subject === undefined && Boolean(request.command)
+  // POO-425 review M3: location cards show the command preview too whenever
+  // the pipeline carries one (file-tool triggers send no command) — a
+  // deleting/moving call must be visible, while the plain-language main
+  // sentence stays free of raw paths (rule 03). Every other card keeps the
+  // preview as before (legacy behaviour, and the catastrophic command itself).
+  const showCommandPreview = Boolean(request.command)
   const projectTarget = grant?.project === true ? grant?.projectTarget : undefined
 
   return (
@@ -256,7 +303,13 @@ function PermissionApprovalCard({ request, onResponse, unstyled = false }: Permi
         {/* POO-425: what the project level would remember (spec rule 04) */}
         {showProjectButton && projectTarget && (
           <span className="min-w-0 basis-full text-[14px] text-muted-foreground">
-            {t('chat.permission.rememberProjectTarget', { target: grantTargetText(projectTarget, t) })}
+            {t('chat.permission.rememberProjectTarget', {
+              target: grantTargetText(
+                projectTarget,
+                t,
+                subject?.kind === 'app_folder' ? appFolderName(subject, t) : undefined,
+              ),
+            })}
           </span>
         )}
       </div>
