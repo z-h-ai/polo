@@ -58,6 +58,7 @@ import { realpathSync, readdirSync, statSync } from 'node:fs';
 import { debug } from '../../utils/debug.ts';
 import { matchAppDataLocation, APP_DATA_LOCATIONS, type AppDataPlatform, type AppDataMatch } from './app-data-locations.ts';
 import { defaultLooseAncestors, isDesignated, prepareContext, type PreparedDesignationContext } from './literal-designation.ts';
+import { commandHead, splitCommandSegments } from './command-head.ts';
 
 // ============================================================
 // CONSTANTS
@@ -116,22 +117,6 @@ const TEXT_ONLY_COMMANDS = new Set(['echo', 'printf', 'true', 'false', 'pwd', 'e
 
 /** Value flags whose value is commit-/message-style text, never a path (rule 04). */
 const MESSAGE_VALUE_FLAGS = new Set(['-m', '--message']);
-
-/** Command name prefixes that just wrap the real command (rule 04). */
-const SIMPLE_WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'nohup', 'time', 'nice', 'caffeinate', 'stdbuf']);
-
-/** Wrapper flags that consume a value (not a path operand). */
-const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
-  sudo: new Set(['u', 'g', 'p', 'C', 'r', 't', 'T', 'D']),
-  env: new Set(['u', 'S', 'w']),
-  nice: new Set(['n']),
-  caffeinate: new Set(['t', 'w']),
-  stdbuf: new Set(['i', 'o', 'e']),
-  time: new Set<string>(),
-  command: new Set<string>(),
-  exec: new Set<string>(),
-  nohup: new Set<string>(),
-};
 
 /** Shell/eval wrappers whose `-c` string is re-parsed as a command. */
 const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'eval']);
@@ -1337,17 +1322,39 @@ function stripHerestrings(text: string): string {
  * POO-425 (H2②): heredoc bodies fed to a POSIX shell's stdin ARE the script
  * (`bash <<'EOF'`, `bash -s <<EOF`, `sh <<EOF` …). bash-parser does not
  * understand heredocs and the bodies are stripped before parsing, so this
- * returns the bodies of heredocs whose marker line's command is a shell —
- * each body is then scanned as script text. One nesting level is enough
- * (the scan itself re-runs the blanket regexes on the body).
+ * returns the bodies of heredocs whose marker line feeds a shell — each body
+ * is then analyzed like a directly written command. Nested heredocs are
+ * followed at most ONE level (`MAX_HEREDOC_DEPTH`).
  */
 const STDIN_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+
+const MAX_HEREDOC_DEPTH = 1;
+
+/**
+ * POO-425 (review r2 中-4): whether one marker-line segment's REAL head word
+ * is a shell that reads the heredoc body from stdin. The head comes from the
+ * shared resolver, so `sudo bash <<EOF` and the `bash` segment of
+ * `cd /tmp && bash <<'EOF'` are recognized. A `-c` string or a script
+ * operand means the shell does NOT read stdin.
+ */
+function isStdinShellSegment(segment: string): boolean {
+  const head = commandHead(segment);
+  if (head.ambiguous || head.word === undefined) return false;
+  const name = basenameOf(head.word).toLowerCase();
+  if (!STDIN_SHELLS.has(name)) return false;
+  for (const word of head.words.slice(1)) {
+    if (!word.startsWith('-')) return false; // script operand — stdin not read
+    if (/^-[A-Za-z]*c/.test(word)) return false; // `-c 'string'` — stdin not read
+  }
+  return true;
+}
 
 function shellFedHeredocBodies(text: string): string[] {
   const lines = text.split('\n');
   const bodies: string[] = [];
   for (let i = 0; i < lines.length; i++) {
-    const marker = /<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(lines[i] ?? '');
+    const line = lines[i] ?? '';
+    const marker = /<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(line);
     if (!marker) continue;
     const delimiter = marker[2] ?? '';
     if (!delimiter) continue;
@@ -1359,10 +1366,15 @@ function shellFedHeredocBodies(text: string): string[] {
       }
     }
     if (close === -1) continue;
-    // The command the heredoc feeds: the first word of the marker line.
-    const head = lines[i]!.slice(0, marker.index).trim();
-    const name = basenameOf(head.split(/\s+/)[0] ?? '').toLowerCase();
-    if (STDIN_SHELLS.has(name)) {
+    // POO-425 (review r2 中-4): the marker line's REAL head word decides —
+    // `sudo bash <<EOF`, `cd /tmp && bash <<'EOF'`. A bare shell LATER on the
+    // same line reads the body through the pipe (`cat <<'EOF' | bash`); a
+    // shell BEFORE the marker segment does not (`bash | cat <<'EOF'`).
+    const segments = splitCommandSegments(line);
+    const markerSegIdx = segments.findIndex((seg) => /<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.test(seg));
+    const markerIdx = markerSegIdx >= 0 ? markerSegIdx : 0;
+    const fed = segments.some((seg, idx) => idx >= markerIdx && isStdinShellSegment(seg));
+    if (fed) {
       const body = lines.slice(i + 1, close).join('\n');
       if (body.trim()) bodies.push(body);
     }
@@ -1458,29 +1470,56 @@ function basenameOf(name: string): string {
   return segs[segs.length - 1] ?? normalized;
 }
 
-function skipWrapperArgs(wrapper: string, args: string[]): string[] {
-  const valueFlags = WRAPPER_VALUE_FLAGS[wrapper] ?? new Set<string>();
-  let i = 0;
-  while (i < args.length) {
-    const a = args[i] ?? '';
-    if (a.startsWith('-') && a.length > 1) {
-      if (a.includes('=')) {
-        i++;
-        continue;
-      }
-      const letters = a.slice(1);
-      const takesValue = [...letters].some((ch) => valueFlags.has(ch));
-      if (takesValue && i + 1 < args.length) {
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    // First non-flag word is the wrapped command.
-    return args.slice(i);
+/**
+ * POO-425 (review r2 中-3): strip a command's wrapper words with the ONE
+ * shared resolver in `command-head.ts` — the same table that feeds the grant
+ * keys — instead of a second drifting copy. The shared table knows the extra
+ * wrapper shapes (`timeout`/`gtimeout` durations, `setsid`, `ionice`, `watch`,
+ * `arch`, `flock` lock files, `stdbuf` attached values `-o0`) that the old
+ * local table missed, and its option tables no longer swallow the wrapped
+ * command on attached-value spellings.
+ *
+ * Returns the payload command (real head + words after it) when the head
+ * actually changed — i.e. the command WAS wrapped; null otherwise, so
+ * non-wrapped commands keep their parsed shape untouched (original quoting,
+ * redirects).
+ */
+function unwrapViaSharedHead(cmd: SimpleCommand): SimpleCommand[] | null {
+  const rawName = cmd.name ?? '';
+  const name = basenameOf(rawName).toLowerCase();
+  if (!name) return null;
+  const head = sharedHeadOf(rawName, cmd.args);
+  if (head === null) return null;
+  const [wrapped, ...rest] = head.words;
+  if (!wrapped) return null;
+  return [{ name: wrapped, args: rest, redirects: cmd.redirects }];
+}
+
+/**
+ * Real head of one parsed command via `commandHead`. The resolver looks
+ * wrapper words up by their exact token, so a full-path wrapper
+ * (`/usr/bin/env find …`) misses the table; like the grant-key side (review
+ * r2 高-1), it is retried with the dequoted lowercase basename, which is
+ * the same shared table — no local wrapper list.
+ */
+function sharedHeadOf(rawName: string, args: string[]): ReturnType<typeof commandHead> | null {
+  const text = [rawName, ...args].filter((w) => w.length > 0).join(' ');
+  if (!text.trim()) return null;
+  const head = commandHead(text);
+  if (!head.ambiguous && head.word !== undefined) {
+    const name = basenameOf(rawName).toLowerCase();
+    if (basenameOf(head.word).toLowerCase() !== name) return head;
   }
-  return [];
+  // Nothing stripped: retry plain-name spellings only when the parsed name
+  // was written with a path, quotes or case difference (`/usr/bin/env`).
+  const plain = basenameOf(stripSurroundingQuotes(rawName)).toLowerCase();
+  if (plain && plain !== rawName) {
+    const retry = commandHead([plain, ...args].filter((w) => w.length > 0).join(' '));
+    if (!retry.ambiguous && retry.word !== undefined && basenameOf(retry.word).toLowerCase() !== plain) {
+      return retry;
+    }
+  }
+  return null;
 }
 
 function skipXargsArgs(args: string[]): string[] {
@@ -1527,15 +1566,12 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
   const out: SimpleCommand[] = [];
   for (const cmd of cmds) {
     const name = basenameOf(cmd.name).toLowerCase();
-    if (SIMPLE_WRAPPERS.has(name)) {
-      const rest = skipWrapperArgs(name, cmd.args);
-      if (rest.length === 0) {
-        out.push(cmd);
-        continue;
-      }
-      const wrapped = rest[0] ?? '';
-      const unwrapped = unwrapCommands([{ name: wrapped, args: rest.slice(1), redirects: cmd.redirects }], depth + 1);
-      out.push(...unwrapped);
+    // POO-425 (review r2 中-3): wrapper words come from the shared command-head
+    // table (timeout / setsid / ionice / watch / arch / flock / stdbuf and the
+    // classic sudo / env / time / nohup …) — see unwrapViaSharedHead.
+    const unwrappedPayload = unwrapViaSharedHead(cmd);
+    if (unwrappedPayload) {
+      out.push(...unwrapCommands(unwrappedPayload, depth + 1));
       continue;
     }
     if (name === 'xargs') {
@@ -2363,10 +2399,12 @@ function strictestResult(a: LocalAccessResult, b: LocalAccessResult): LocalAcces
 /**
  * Classify a bash command string (rule 02–04).
  * Parse failures fall back to whitespace tokenization plus conservative
- * blanket-scan regexes. Heredoc bodies fed to a POSIX shell's stdin are
- * scanned as scripts (POO-425 H2②). Any internal error fails open.
+ * blanket-scan regexes. Heredoc bodies fed to a POSIX shell's stdin run the
+ * SAME command analysis as a directly written command (POO-425 H2②, review
+ * r2 中-4: full command profiles instead of the loose script scan), with
+ * nested heredocs followed at most ONE level. Any internal error fails open.
  */
-export function classifyBashCommand(command: string, ctx?: LocalAccessScopeContext): LocalAccessResult {
+export function classifyBashCommand(command: string, ctx?: LocalAccessScopeContext, heredocDepth = 0): LocalAccessResult {
   try {
     if (!command || typeof command !== 'string' || !command.trim()) return allowResult();
     const cleaned = stripHerestrings(stripHeredocBodies(command));
@@ -2386,9 +2424,12 @@ export function classifyBashCommand(command: string, ctx?: LocalAccessScopeConte
       }
     }
     // POO-425 (H2②): `bash <<'EOF' … EOF` runs the body as a script — the
-    // parser strips it, so scan each shell-fed body on its own.
-    for (const body of shellFedHeredocBodies(command)) {
-      result = strictestResult(result, classifyScriptText(body, ctx));
+    // parser strips it, so each shell-fed body is classified on its own,
+    // through the same profiles as the outer command (review r2 中-4).
+    if (heredocDepth < MAX_HEREDOC_DEPTH) {
+      for (const body of shellFedHeredocBodies(command)) {
+        result = strictestResult(result, classifyBashCommand(body, ctx, heredocDepth + 1));
+      }
     }
     return result;
   } catch (error) {

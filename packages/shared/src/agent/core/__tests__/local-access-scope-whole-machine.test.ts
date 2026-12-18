@@ -110,6 +110,89 @@ describe('H2②: heredoc-fed shells scan their body as a script', () => {
 });
 
 // ============================================================
+// review r2 中-3 — wrapper words share the command-head table: the whole
+// wrapper catalog (timeout/setsid/ionice/watch/arch/flock/stdbuf …) must
+// unwrap before classification, so a prefixed whole-home sweep still asks
+// ============================================================
+
+describe('review r2 中-3: wrapper-prefixed whole-machine sweeps ask', () => {
+  it.each([
+    ['timeout 10', 'timeout 10 find ~ -name x'],
+    ['timeout over rg', 'timeout 10 rg -l secret ~'],
+    ['timeout over mdfind', 'timeout 10 mdfind x'],
+    ['timeout over rclone', 'timeout 10 rclone copy ~ remote:bk'],
+    ['setsid', 'setsid find ~ -name x'],
+    ['setsid -f', 'setsid -f find ~ -name x'],
+    ['ionice -c3', 'ionice -c3 find ~ -name x'],
+    ['watch -n 5', 'watch -n 5 find ~ -name x'],
+    ['arch -arm64', 'arch -arm64 find ~ -name x'],
+    ['flock lockfile', 'flock /tmp/lk find ~ -name x'],
+    ['stdbuf -o0 (attached value)', 'stdbuf -o0 find ~ -name x'],
+    ['stdbuf -oL (attached value)', 'stdbuf -oL find ~ -name x'],
+    ['/usr/bin/env (full-path wrapper)', '/usr/bin/env find ~ -name x'],
+  ])('%s + find over home asks as a whole-machine search', (_name, command) => {
+    expectComputerSearch(classifyBashCommand(command, baseContext()));
+  });
+
+  it.each([
+    ['timeout 10 npm test', 'timeout 10 npm test'],
+    ['watch -n 5 git status', 'watch -n 5 git status'],
+    ['flock /tmp/lk make build', 'flock /tmp/lk make build'],
+    ['stdbuf -o0 ping -c1 example.com', 'stdbuf -o0 ping -c1 example.com'],
+  ])('benign wrapped command stays allowed: %s', (_name, command) => {
+    expect(classifyBashCommand(command, baseContext()).action).toBe('allow');
+  });
+
+  it('timeout over a personal-folder ls stays a personal folder (no search / app / project card)', () => {
+    const result = classifyBashCommand('timeout 10 ls ~/Downloads', baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('personal_folder');
+  });
+});
+
+// ============================================================
+// review r2 中-4 — heredoc opening forms: the marker line's REAL head word
+// (via the shared resolver) and a pipeline ending in a bare shell both feed
+// the body to a shell; bodies run the full command-profile analysis with a
+// one-level heredoc depth cap
+// ============================================================
+
+describe('review r2 中-4: heredoc opening forms beyond a bare first-word shell', () => {
+  it.each([
+    ['sudo bash <<EOF', "sudo bash <<EOF\nfind ~ -name x\nEOF"],
+    ['cd /tmp && bash <<\'EOF\'', "cd /tmp && bash <<'EOF'\nfind ~ -name x\nEOF"],
+    ['cat <<\'EOF\' | bash', "cat <<'EOF' | bash\nfind ~ -name x\nEOF"],
+    ['cat <<\'EOF\' | sh', "cat <<'EOF' | sh\nfind ~ -name x\nEOF"],
+  ])('%s scans the body — find over home asks', (_name, command) => {
+    expectComputerSearch(classifyBashCommand(command, baseContext()));
+  });
+
+  it.each([
+    ['rclone copy ~ remote:bk', "bash <<'EOF'\nrclone copy ~ remote:bk\nEOF"],
+    ['ag -l secret ~', "bash <<'EOF'\nag -l secret ~\nEOF"],
+    ['ack -l secret ~', "bash <<'EOF'\nack -l secret ~\nEOF"],
+    ['hdiutil create -srcfolder ~ /tmp/x.dmg', "bash <<'EOF'\nhdiutil create -srcfolder ~ /tmp/x.dmg\nEOF"],
+    ['restic backup ~', "bash <<'EOF'\nrestic backup ~\nEOF"],
+    ['7z a /tmp/b.7z ~', "bash <<'EOF'\n7z a /tmp/b.7z ~\nEOF"],
+    ['borg create ::x ~', "bash <<'EOF'\nborg create ::x ~\nEOF"],
+  ])('H2③ tool inside the body asks as a whole-machine search: %s', (_name, command) => {
+    expectComputerSearch(classifyBashCommand(command, baseContext()));
+  });
+
+  it('heredoc body tar over the project-files root is a whole-machine search (same as the direct form)', () => {
+    expectComputerSearch(classifyBashCommand("bash <<'EOF'\ntar -czf /tmp/x.tgz ~/Polo/项目文件\nEOF", baseContext()));
+  });
+
+  it('benign body stays allowed: npm test', () => {
+    expect(classifyBashCommand("bash <<'EOF'\nnpm test\nEOF", baseContext()).action).toBe('allow');
+  });
+
+  it('a pipeline NOT ending in a shell does not scan the body (cat | grep)', () => {
+    expect(classifyBashCommand("cat <<'EOF' | grep x\nfind ~ -name x\nEOF", baseContext()).action).toBe('allow');
+  });
+});
+
+// ============================================================
 // H2③ — recursive-tool profiles (rclone / 7z / hdiutil / restic / borg / ag / ack / fd / tree)
 // ============================================================
 
