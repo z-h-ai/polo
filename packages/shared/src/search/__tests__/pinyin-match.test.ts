@@ -1,10 +1,17 @@
 /** POO-306 D7 — the matcher's full rule table (Plan Proof). The polyphone
  * expectations below are anchored to the pinyin-pro@3.29.5 probe record
  * (per-char `type:'array'` calls only), not to assumed shapes. */
-import { describe, expect, it } from 'bun:test'
-import { matchSearchQuery, filterBySearchQuery, type PinyinMatchTier } from '../pinyin-match'
+import { beforeAll, describe, expect, it } from 'bun:test'
+import { matchSearchQuery, filterBySearchQuery, preloadPinyinMatcher, type PinyinMatchTier } from '../pinyin-match'
 
 const ZHENG = '整理本周周报'
+
+// POO-414 R5: pinyin-pro loads via dynamic import; the pinyin tiers are only
+// active after `preloadPinyinMatcher()`. Before it lands the matcher degrades
+// to the raw substring tiers (covered in the fallback describe below).
+beforeAll(async () => {
+  await preloadPinyinMatcher()
+})
 
 describe('matchSearchQuery — tier ladder on 整理本周周报', () => {
   it('hits name raw substring at the top tier', () => {

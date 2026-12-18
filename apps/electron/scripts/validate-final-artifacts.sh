@@ -302,6 +302,17 @@ validate_app_bundle() {
       echo "$label is missing a non-empty document-text worker artifact: $app_root/dist/document-text-worker.cjs" >&2
       return 1
     fi
+    # POO-413: the bootstrap entry must ship next to main.cjs — existence and
+    # non-empty only (the build pipeline verifies its syntax; Electron's
+    # packaged `main` points at it, so a current release without it cannot
+    # start). It is a current-release-only artifact behind the same gate:
+    # published predecessors point their packaged package.json at
+    # dist/main.cjs and carry no entry.cjs, and the previous-release upgrade
+    # preflights (which pass false) must not reject them for its absence.
+    if [ ! -s "$app_root/dist/entry.cjs" ]; then
+      echo "$label is missing a non-empty bootstrap entry artifact: $app_root/dist/entry.cjs" >&2
+      return 1
+    fi
   fi
   local uv_version
   uv_version="$(cd "$TEMP_ROOT/clean-cwd" && "$uv" --version)"

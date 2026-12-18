@@ -334,6 +334,10 @@ export const RPC_CHANNELS = {
     // exact password-login body. Credentials never cross a workspace server.
     DESKTOP_LOGIN_INIT: 'admin:desktopLoginInit',
     DESKTOP_LOGIN_POLL: 'admin:desktopLoginPoll',
+    // POO-415: warm the scoped compute-selection cache for the CURRENT
+    // trusted session scope (project landing page mount). Read-only over the
+    // existing resolver; every failure is swallowed on the main side.
+    PREFETCH_COMPUTE_SELECTION: 'admin:prefetchComputeSelection',
   },
   memberCircles: {
     // Member-side circle reads/writes (POO-70 C1). Trusted-session only:

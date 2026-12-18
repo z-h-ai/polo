@@ -176,6 +176,9 @@ const electronApiExplicit: Record<string, unknown> = {
     displayName: FIXTURE_USER.displayName,
   }),
   adminValidate: async () => ({ loggedIn: true, user: FIXTURE_USER }),
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   adminSyncConnections: async () => ({ success: true }),
   // Creator publish bridge target read (mounted Home surface); the probe never
   // publishes, so the deterministic empty list is the fail-closed answer.

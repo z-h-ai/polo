@@ -55,6 +55,7 @@ const EXPECTED_CHANNELS: string[] = [
   "admin:login",
   "admin:logout",
   "admin:paymentHandoff",
+  "admin:prefetchComputeSelection",
   "admin:previewOrganizationJoin",
   "admin:publishCreatorApp",
   "admin:publishCreatorArtifactVersion",

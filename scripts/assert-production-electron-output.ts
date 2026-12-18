@@ -5,6 +5,10 @@
  * 1. (POO_AI_CLI_ARTIFACT_OUTPUT_DIR, pre-existing) the CLI artifact output
  *    override is test-only; production electron:build/electron:dist fail
  *    closed instead of writing artifacts to a redirected directory.
+ * 1b. (POO-414 R6, `--require-output`) every built renderer page (.html)
+ *    carries no Google Fonts origins and no React DevTools origin, and the
+ *    first-screen STATIC import closure stays within its measured budget
+ *    (see the POO-414 section before `main()`).
  * 2. (POO-304 D8, `--require-output`) the BUILT renderer chunks carry the two
  *    Office patch SHAPES (Plan: 「产物断言进发布脚本」). The libraries are
  *    patched in `node_modules` by `scripts/apply-dependency-patches.ts`
@@ -230,7 +234,9 @@ export function assertOfficePatchShapesInRendererOutput(
  * and refuses to convert in-process when it is missing, so an output tree
  * without this file means every document-to-text extraction fails in the
  * packaged app. Fail closed the same way here — the three chunk states
- * (missing / empty / no entry marker) plus ONE reverse check:
+ * (missing / empty / no entry marker), the POO-413 office-library positive
+ * check (review M2: the chunk must actually CARRY markitdown-js), plus ONE
+ * reverse check:
  *
  * - the chunk-side marker is the worker ENTRY's own fail-loud literal
  *   ("document-text-worker must be spawned as a worker_threads Worker"),
@@ -240,11 +246,16 @@ export function assertOfficePatchShapesInRendererOutput(
  *   into the main bundle), so a stale/overwritten chunk failed nothing: the
  *   same WEAK-MARKER failure the U4 P0 review caught for the renderer patch
  *   markers (see the file header above);
- * - the reverse check: main.cjs must NOT carry that literal — its presence
- *   means the worker entry leaked INTO the main bundle (its parentPort guard
- *   would throw at main-process startup instead of the conversion running on
- *   a worker thread). Missing main.cjs fails closed too: an unreadable main
- *   bundle cannot prove the negative.
+ * - the POO-413 positive check (review M2): the chunk must carry markitdown-js'
+ *   converter-selection literal ({@link MARKITDOWN_JS_MARKER}) — a chunk
+ *   rebuilt without the office conversion chain (or with the library moved
+ *   elsewhere) would silently push every attachment conversion onto the
+ *   in-thread fallback or fail it;
+ * - the reverse check: main.cjs must NOT carry the entry literal — its
+ *   presence means the worker entry leaked INTO the main bundle (its
+ *   parentPort guard would throw at main-process startup instead of the
+ *   conversion running on a worker thread). Missing main.cjs fails closed
+ *   too: an unreadable main bundle cannot prove the negative.
  */
 export const DOCUMENT_TEXT_WORKER_CHUNK_FILE = 'document-text-worker.cjs'
 
@@ -259,6 +270,175 @@ export const DOCUMENT_TEXT_WORKER_ENTRY_MARKER =
 
 /** The main-process bundle sits in the same output directory as the chunk. */
 const MAIN_BUNDLE_FILE = 'main.cjs'
+
+/**
+ * POO-413 (PERF-M4) — the MAIN bundle budget. The pre-POO-413 bundle was
+ * 51,479,698 bytes ("51.5 MB", decimal — the wording the card measures in);
+ * the office-conversion libraries now live in the worker chunk, and the budget
+ * pins the result so the weight cannot creep back. Decimal MB (36,000,000
+ * bytes): a 40 MB fake file fails with room to spare (PERFM-07).
+ */
+export const MAIN_BUNDLE_MAX_BYTES = 36_000_000
+
+/**
+ * POO-413 (PERF-M4, review M2) — the office-conversion library marker.
+ * markitdown-js (and its pdf-parse chain, ~17 MB) must live ONLY in the
+ * document-text worker chunk. The package name `pdf-parse-tt-message-gone`
+ * was reviewed as having NO discrimination power: in the built output it
+ * appears ONLY inside esbuild's `// node_modules/…` path banners (20× in the
+ * real worker chunk, 0× as a string literal) — a minified build strips the
+ * banners, so a main.cjs carrying the whole library would still lack the
+ * marker and the absence assertion would idle. The marker below is
+ * markitdown-js' OWN converter-selection failure literal — code a minifier
+ * cannot drop — verified against the real electron:build:main output: exactly
+ * 1× in the worker chunk (the positive check lives in
+ * {@link assertDocumentTextWorkerChunkInMainOutput}), 0× in main.cjs, 0× in
+ * Polo's own sources (comments and test strings only, which bundling strips).
+ */
+export const MARKITDOWN_JS_MARKER = 'No suitable converter found'
+
+/**
+ * POO-413 (PERF-M4) — the bootstrap entry (the Electron `main` module) and
+ * its budget: the entry enables the V8 compile cache and requires main.cjs
+ * from its own directory, so it must bundle NONE of the main bundle — 8 KB
+ * catches an accidental inlining long before it becomes a regression.
+ */
+export const BOOTSTRAP_ENTRY_FILE = 'entry.cjs'
+export const BOOTSTRAP_ENTRY_MAX_BYTES = 8 * 1024
+
+/** The two entry points that must name the bootstrap entry (PERFM-12). */
+export const ELECTRON_PACKAGE_JSON = 'apps/electron/package.json'
+export const ELECTRON_BUILDER_YML = 'apps/electron/electron-builder.yml'
+export const BOOTSTRAP_ENTRY_POINT = 'dist/entry.cjs'
+
+/**
+ * POO-413 (PERF-M4) ① + ② — the main bundle fits its size budget and carries
+ * NO PDF-library marker. Fail closed on a missing/empty main.cjs (an
+ * unreadable bundle cannot prove the negative), on any byte over budget, and
+ * on any marker occurrence.
+ */
+export function assertMainBundleBudgetAndMarkers(
+  mainDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { bytes: number } {
+  const mainBundlePath = join(mainDistDir, MAIN_BUNDLE_FILE)
+  let content: string
+  try {
+    content = readFile(mainBundlePath)
+  } catch {
+    throw new Error(
+      `Main bundle MISSING from the main output: ${mainBundlePath} — the size-budget and PDF-marker assertions cannot run, so the output cannot be accepted; build the electron main bundle first (POO-413).`,
+    )
+  }
+  const bytes = statSync(mainBundlePath).size
+  if (bytes === 0) {
+    throw new Error(`Main bundle is EMPTY: ${mainBundlePath} — rebuild the electron main bundle (POO-413).`)
+  }
+  if (bytes > MAIN_BUNDLE_MAX_BYTES) {
+    throw new Error(
+      `Main bundle is over the size budget: ${mainBundlePath} is ${bytes} bytes, budget ${MAIN_BUNDLE_MAX_BYTES} (${Math.round(bytes / 1_000_000)} MB > 36 MB). The office-conversion libraries belong in the worker chunk — check for a reintroduced markitdown-js import and rebuild (POO-413).`,
+    )
+  }
+  if (content.includes(MARKITDOWN_JS_MARKER)) {
+    throw new Error(
+      `Main bundle carries the office conversion library (markitdown-js marker "${MARKITDOWN_JS_MARKER}" found in ${mainBundlePath}) — markitdown-js and its pdf-parse chain belong ONLY in the document-text worker chunk; remove the static import and rebuild (POO-413).`,
+    )
+  }
+  return { bytes }
+}
+
+/**
+ * POO-413 (PERF-M4) ③ — the bootstrap entry exists in the main output and
+ * stays within its 8 KB budget (it must never inline the main bundle).
+ */
+export function assertBootstrapEntryArtifact(
+  mainDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { path: string; bytes: number } {
+  const entryPath = join(mainDistDir, BOOTSTRAP_ENTRY_FILE)
+  let content: string
+  try {
+    content = readFile(entryPath)
+  } catch {
+    throw new Error(
+      `Bootstrap entry MISSING from the main output: ${entryPath} — Electron's main module IS this entry (both package.json and electron-builder.yml point at it), so a packaged app without it cannot start; build the electron main bundle first (POO-413).`,
+    )
+  }
+  const bytes = statSync(entryPath).size
+  if (bytes === 0) {
+    throw new Error(`Bootstrap entry is EMPTY: ${entryPath} — rebuild the electron main bundle (POO-413).`)
+  }
+  if (bytes > BOOTSTRAP_ENTRY_MAX_BYTES) {
+    throw new Error(
+      `Bootstrap entry is over its budget: ${entryPath} is ${bytes} bytes, budget ${BOOTSTRAP_ENTRY_MAX_BYTES} (8 KB) — the entry bundles part of the main bundle, which defeats the compile-cache bootstrap; fix the entry's imports and rebuild (POO-413).`,
+    )
+  }
+  if (!content.includes('main.cjs')) {
+    throw new Error(
+      `Bootstrap entry does not reference the main bundle: ${entryPath} carries no "main.cjs" — the entry's whole job is requiring the main bundle beside it; the chunk is stale or wrong (POO-413).`,
+    )
+  }
+  return { path: entryPath, bytes }
+}
+
+/**
+ * The `main:` value inside the electron-builder.yml `extraMetadata:` block
+ * (the packaged app's entry point — electron-builder overlays it onto the
+ * packaged package.json). Comment lines and blank lines inside the block are
+ * skipped; the block ends at the first non-indented line. `null` when the
+ * block or the key is absent.
+ */
+export function extraMetadataMainOf(builderYml: string): string | null {
+  const lines = builderYml.split('\n')
+  const start = lines.findIndex(line => line.trim() === 'extraMetadata:')
+  if (start < 0) return null
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index]!
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (!/^\s/.test(line)) break
+    const match = line.match(/^\s+main:\s*(\S+)\s*$/)
+    if (match) return match[1]!
+  }
+  return null
+}
+
+/**
+ * POO-413 (PERF-M4) ③ — BOTH entry points name the bootstrap entry:
+ * `apps/electron/package.json` `main` (dev + `electron .`) and
+ * `electron-builder.yml` `extraMetadata.main` (the packaged app — the second
+ * one is what an installed copy actually runs, PERFM-12).
+ */
+export function assertBootstrapEntryPoints(
+  repoRoot: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): void {
+  const packageJsonPath = join(repoRoot, ELECTRON_PACKAGE_JSON)
+  let packageMain: string | undefined
+  try {
+    packageMain = (JSON.parse(readFile(packageJsonPath)) as { main?: string }).main
+  } catch {
+    throw new Error(`Electron package.json is MISSING or unreadable: ${packageJsonPath} — the entry-point assertion cannot run (POO-413).`)
+  }
+  if (packageMain !== BOOTSTRAP_ENTRY_POINT) {
+    throw new Error(
+      `Electron package.json main is "${String(packageMain)}", expected "${BOOTSTRAP_ENTRY_POINT}" (${packageJsonPath}) — the dev/runtime entry must be the bootstrap, not the 51 MB main bundle (POO-413).`,
+    )
+  }
+
+  const builderYmlPath = join(repoRoot, ELECTRON_BUILDER_YML)
+  let ymlMain: string | null
+  try {
+    ymlMain = extraMetadataMainOf(readFile(builderYmlPath))
+  } catch {
+    throw new Error(`electron-builder.yml is MISSING or unreadable: ${builderYmlPath} — the entry-point assertion cannot run (POO-413).`)
+  }
+  if (ymlMain !== BOOTSTRAP_ENTRY_POINT) {
+    throw new Error(
+      `electron-builder.yml extraMetadata.main is ${ymlMain === null ? 'ABSENT' : `"${ymlMain}"`}, expected "${BOOTSTRAP_ENTRY_POINT}" (${builderYmlPath}) — the PACKAGED entry must be the bootstrap: electron-builder overlays it onto the packaged package.json (POO-413, PERFM-12).`,
+    )
+  }
+}
 
 export function assertDocumentTextWorkerChunkInMainOutput(
   mainDistDir: string,
@@ -281,6 +461,13 @@ export function assertDocumentTextWorkerChunkInMainOutput(
   if (!content.includes(DOCUMENT_TEXT_WORKER_ENTRY_MARKER)) {
     throw new Error(
       `Document-text worker chunk carries no entry marker ("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}"): ${chunkPath} — stale or overwritten chunk (even one that still mentions parentPort, which main.cjs also carries); rebuild the electron main bundle (POO-318).`,
+    )
+  }
+  // POO-413 (review M2): the office conversion chain must actually be IN the
+  // chunk — markitdown-js' own literal, verified once in the real chunk.
+  if (!content.includes(MARKITDOWN_JS_MARKER)) {
+    throw new Error(
+      `Document-text worker chunk carries no office-conversion library marker ("${MARKITDOWN_JS_MARKER}", markitdown-js' own literal): ${chunkPath} — the conversion chain is missing from the chunk (stale rebuild, or the library moved); rebuild the electron main bundle (POO-413).`,
     )
   }
   const mainBundlePath = join(mainDistDir, MAIN_BUNDLE_FILE)
@@ -414,6 +601,238 @@ export function assertPiAgentImageRuntimeInStagedOutput(
   return { checkedDirs, bytes }
 }
 
+/**
+ * POO-414 R6 — first-screen gates over the BUILT renderer output.
+ *
+ * ① Every built renderer page must be self-contained: no Google Fonts origins
+ *    (R1 self-hosts Inter / JetBrains Mono behind assets/fonts/ — main window
+ *    AND the secondary entries: playground, browser toolbar / empty state /
+ *    area, canvas popout) and no React DevTools origin (R2 restricts the
+ *    injection to the Vite dev server, which re-adds the CSP entries via
+ *    vite.devtools-csp-plugin.ts). Rule 04: the CSP only ever shrinks.
+ * ② The first-screen STATIC closure stays within budget: starting from the
+ *    main entry chunk in the Vite manifest, follow STATIC `imports` only
+ *    (dynamicImports are async content chunks — mermaid/pdf/diffs/day-picker
+ *    land there by design, R5) and sum the JS+CSS output sizes. The woff2
+ *    font files sit outside the import graph (CSS-referenced) and are a
+ *    constant ~407 KB; the budget below is measured WITHOUT them.
+ */
+
+/**
+ * Strings no built renderer page may carry (POO-414 PERFR-01/R6): the two
+ * Google Fonts origins removed by R1 and the React DevTools origin removed
+ * from the artifact CSP by R2.
+ */
+export const FORBIDDEN_RENDERER_HTML_STRINGS: readonly string[] = [
+  'fonts.googleapis.com',
+  'fonts.gstatic.com',
+  'localhost:8097',
+]
+
+/** Collect every built .html page under the renderer output (recursive). */
+export function collectRendererHtmlFiles(rendererDistDir: string): string[] {
+  const files: string[] = []
+  const visit = (dir: string): void => {
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) visit(path)
+      else if (entry.isFile() && entry.name.endsWith('.html')) files.push(path)
+    }
+  }
+  visit(rendererDistDir)
+  return files.sort()
+}
+
+/**
+ * Fail closed unless EVERY built renderer page (index.html, playground.html,
+ * browser-*.html, canvas-popout.html, …) is free of the R1/R2 external
+ * origins and devtools entries.
+ */
+export function assertRendererHtmlFilesAreSelfContained(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { files: string[] } {
+  const htmlFiles = collectRendererHtmlFiles(rendererDistDir)
+  if (htmlFiles.length === 0) {
+    throw new Error(
+      `No built renderer pages (.html) found under ${rendererDistDir} — run the renderer build first (POO-414 R6 gate).`,
+    )
+  }
+  const problems: string[] = []
+  for (const htmlFile of htmlFiles) {
+    let content: string
+    try {
+      content = readFile(htmlFile)
+    } catch {
+      problems.push(`${htmlFile}: unreadable built page`)
+      continue
+    }
+    const found = FORBIDDEN_RENDERER_HTML_STRINGS.filter((needle) => content.includes(needle))
+    if (found.length > 0) {
+      problems.push(
+        `${htmlFile} carries forbidden external/devtools entries (${found.join(', ')}) — POO-414 R1/R2: fonts are self-hosted (renderer/fonts.css) and the DevTools wiring is dev-server-only (vite.devtools-csp-plugin.ts); no packaged page may reference these origins.`,
+      )
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `Built renderer pages are not self-contained (${htmlFiles.length} pages under ${rendererDistDir}): ${problems.join(' | ')}`,
+    )
+  }
+  return { files: htmlFiles }
+}
+
+/** The manifest the renderer build emits (vite.config.ts `manifest: true`). */
+export const VITE_MANIFEST_RELATIVE_PATH = '.vite/manifest.json'
+
+/**
+ * The renderer output subdirectory the OFL font license texts are staged into
+ * by apps/electron/scripts/copy-assets.ts (POO-414 R1). Vite never emits them
+ * (no code references the .txt files), so without that staging step the
+ * packaged fonts would ship without their required license text.
+ */
+export const RENDERER_FONT_LICENSES_RELATIVE_DIR = 'assets/fonts'
+
+/** The license texts that must accompany the self-hosted Inter / JetBrains Mono woff2 files. */
+export const RENDERER_FONT_LICENSE_FILES: readonly string[] = ['Inter-OFL.txt', 'JetBrainsMono-OFL.txt']
+
+/**
+ * Fail closed unless BOTH OFL font license texts are staged into the built
+ * renderer output. OFL 1.1 requires the license text to accompany any font
+ * distribution; the woff2 files reach dist via fonts.css, the .txt files only
+ * via the explicit copy step.
+ */
+export function assertRendererFontLicensesAreStaged(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { files: string[] } {
+  const files: string[] = []
+  for (const licenseFile of RENDERER_FONT_LICENSE_FILES) {
+    const licensePath = join(rendererDistDir, RENDERER_FONT_LICENSES_RELATIVE_DIR, licenseFile)
+    let content: string
+    try {
+      content = readFile(licensePath)
+    } catch {
+      throw new Error(
+        `Font license text missing from the built renderer output: ${licensePath} — the self-hosted fonts are OFL-licensed and the license text must ship with them (POO-414 R1); keep the copy step in apps/electron/scripts/copy-assets.ts.`,
+      )
+    }
+    if (!content.includes('SIL OPEN FONT LICENSE')) {
+      throw new Error(
+        `${licensePath} does not look like an OFL license text (no "SIL OPEN FONT LICENSE" header) — the staged file must be the verbatim OFL text (POO-414 R1).`,
+      )
+    }
+    files.push(licensePath)
+  }
+  return { files }
+}
+
+/**
+ * The manifest key of the FIRST-SCREEN entry — the main window's page. Other
+ * entries (playground, browser toolbar, …) are separate windows, not part of
+ * the cold-start closure.
+ */
+export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
+
+/**
+ * The first-screen static closure budget (POO-414 R6 / PERFR-05).
+ *
+ * Measured AFTER R1–R5 landed (electron:build renderer output, POO-414 branch,
+ * 2026-12-17): 7,612,171 bytes of JS+CSS from the main entry's manifest import
+ * closure. Re-measured after the review fix replaced the last lucide-react
+ * namespace import (WorkbenchAccountMenu explicit icon map): 6,804,839 bytes
+ * (15 files). ×1.05, rounded up to whole KB → 7,145,472; the card's target
+ * line 7,864,320 is the upper bound, the smaller value wins → 7,145,472.
+ * Baseline before the
+ * card (v0.75.0, same build+measurement on 63431bc77, 2026-12-17):
+ * 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is the same
+ * baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
+ * Inter/JetBrains Mono/KaTeX fonts) sit outside the import graph and are NOT
+ * counted. The budget catches a REGRESSION (a new static import dragging a
+ * heavy module back into the startup path), not intentional changes: raising
+ * it requires a re-measurement and a note in the perf card.
+ */
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_145_472
+
+interface ViteManifestNode {
+  file?: string
+  css?: string[]
+  assets?: string[]
+  imports?: string[]
+  dynamicImports?: string[]
+}
+
+/**
+ * Resolve the first-screen static closure to output files: from the main
+ * entry's manifest node, follow STATIC `imports` transitively (dynamicImports
+ * deliberately NOT followed — R5 puts heavy content there on purpose) and
+ * collect every JS chunk plus its CSS outputs. URL-referenced assets
+ * (node.assets — the woff2/KaTeX fonts, ~800 KB) are NOT part of the import
+ * graph and are excluded (see the budget constant's comment).
+ */
+export function collectFirstScreenStaticClosureFiles(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): string[] {
+  const manifestPath = join(rendererDistDir, VITE_MANIFEST_RELATIVE_PATH)
+  let manifest: Record<string, ViteManifestNode>
+  try {
+    manifest = JSON.parse(readFile(manifestPath)) as Record<string, ViteManifestNode>
+  } catch {
+    throw new Error(
+      `Vite manifest MISSING or unreadable: ${manifestPath} — the renderer build must emit it (vite.config.ts manifest: true); run the renderer build first (POO-414 R6 gate).`,
+    )
+  }
+  const entry = manifest[FIRST_SCREEN_MANIFEST_ENTRY_KEY]
+  if (!entry?.file) {
+    throw new Error(
+      `Vite manifest has no "${FIRST_SCREEN_MANIFEST_ENTRY_KEY}" entry (or it carries no output file): ${manifestPath} — the first-screen closure cannot be computed; check the rollup input list (POO-414 R6 gate).`,
+    )
+  }
+  const files = new Set<string>()
+  const visited = new Set<string>()
+  const visit = (key: string): void => {
+    if (visited.has(key)) return
+    visited.add(key)
+    const node = manifest[key]
+    if (!node?.file) {
+      throw new Error(
+        `Vite manifest references unknown key "${key}" from the first-screen closure: ${manifestPath} — corrupted or hand-edited manifest (POO-414 R6 gate).`,
+      )
+    }
+    files.add(node.file)
+    for (const css of node.css ?? []) files.add(css)
+    for (const imported of node.imports ?? []) visit(imported)
+  }
+  visit(FIRST_SCREEN_MANIFEST_ENTRY_KEY)
+  return [...files].map((file) => join(rendererDistDir, file))
+}
+
+/**
+ * Fail closed unless the first-screen static closure (JS+CSS, main entry,
+ * static imports only) is within {@link FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES}.
+ */
+export function assertFirstScreenStaticClosureWithinBudget(
+  rendererDistDir: string,
+  statSize: (path: string) => number = (path) => statSync(path).size,
+  budget: number = FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
+): { bytes: number; budget: number; files: number } {
+  const files = collectFirstScreenStaticClosureFiles(rendererDistDir)
+  const bytes = files.reduce((sum, file) => sum + statSize(file), 0)
+  if (bytes > budget) {
+    throw new Error(
+      `First-screen static closure ${bytes} bytes exceeds the budget ${budget} bytes (${files.length} files) — a static import dragged a heavy module back into the startup path (POO-414 R5/R6): move it behind a lazy boundary or re-measure and raise the budget with a note in the perf card.`,
+    )
+  }
+  return { bytes, budget, files: files.length }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -426,10 +845,36 @@ function main(): number {
   console.log(
     `[assert-production-electron-output] Office patch shapes present in ${chunks} renderer chunk(s).`,
   )
+  const htmlPages = assertRendererHtmlFilesAreSelfContained(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] ${htmlPages.files.length} built renderer page(s) self-contained: no Google Fonts origins, no localhost:8097.`,
+  )
+  const fontLicenses = assertRendererFontLicensesAreStaged(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] OFL font license texts staged: ${fontLicenses.files.map((f) => f.split('/').pop()).join(', ')}.`,
+  )
+  const closure = assertFirstScreenStaticClosureWithinBudget(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] First-screen static closure ${closure.bytes} bytes ≤ budget ${closure.budget} bytes (${closure.files} files).`,
+  )
   const mainDistDir = join(import.meta.dir, '..', MAIN_DIST_DIR)
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
   console.log(
     `[assert-production-electron-output] Document-text worker chunk present: ${workerChunk.path} (${workerChunk.bytes} bytes).`,
+  )
+  // POO-413 (PERF-M4): the main bundle budget + PDF-marker absence, the
+  // bootstrap entry artifact, and both entry points.
+  const mainBundle = assertMainBundleBudgetAndMarkers(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Main bundle ${mainBundle.bytes} bytes (budget ${MAIN_BUNDLE_MAX_BYTES}); office-library markers absent.`,
+  )
+  const bootstrapEntry = assertBootstrapEntryArtifact(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Bootstrap entry ${bootstrapEntry.path} ${bootstrapEntry.bytes} bytes (budget ${BOOTSTRAP_ENTRY_MAX_BYTES}).`,
+  )
+  assertBootstrapEntryPoints(join(import.meta.dir, '..'))
+  console.log(
+    `[assert-production-electron-output] Bootstrap entry points (package.json main + electron-builder.yml extraMetadata.main) → ${BOOTSTRAP_ENTRY_POINT}.`,
   )
   const imageRuntime = assertPiAgentImageRuntimeInStagedOutput(
     join(import.meta.dir, '..', PI_AGENT_STAGED_RESOURCE_DIR),

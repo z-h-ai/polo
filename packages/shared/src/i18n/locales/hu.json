@@ -708,7 +708,6 @@
   "chat.skillPicker.systemTag": "Rendszer",
   "chat.sourcesCount": "{{count}} forrás",
   "chat.sourcesTooltip": "Források",
-  "chat.statusBanner.accountDisabled": "This account has been disabled. Please contact your administrator. The current conversation is preserved.",
   "chat.statusBanner.aiConfigSyncFailed": "AI configuration sync failed",
   "chat.statusBanner.aiConfigSyncing": "Syncing the AI configuration for this space…",
   "chat.statusBanner.billingBudgetExhausted": "Ennek a térnek az időszaki kerete elfogyott. A küldés egyelőre szünetel.",

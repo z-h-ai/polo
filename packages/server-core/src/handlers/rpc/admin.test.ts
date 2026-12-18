@@ -45,6 +45,10 @@ type StoredTokens = {
   userId: string
   username: string
   displayName?: string
+  // The real credential store persists the verified identity's role and
+  // group memberships (persistVerifiedAdminUser writes them verbatim).
+  role?: string
+  groupIds?: string[]
 }
 
 type TestConnection = {
@@ -637,7 +641,17 @@ mock.module('@polo-ai/shared/credentials', () => ({
   },
 }))
 
-const { readApiKey, registerAdminHandlers } = await import('./admin')
+const {
+  readApiKey,
+  registerAdminHandlers,
+  resolveProductSpaceConnection,
+  __resetAdminConnectionsSyncedListenerForTests,
+  __resetProductSpaceSelectionCacheForTests,
+} = await import('./admin')
+const {
+  setRuntimeActiveProductSpace,
+  setRuntimeActiveProductSpaceAccount,
+} = await import('../../runtime/product-space-executions')
 
 function createHarness() {
   const handlers = new Map<string, HandlerFn>()
@@ -2458,18 +2472,54 @@ describe('registerAdminHandlers', () => {
       displayName: 'Admin User',
     }
     configState.adminConfigVersion = 'config-v0'
-    adminClientBehavior.validate = async (accessToken: string) => ({
-      valid: true,
-      configVersion: 'config-v1',
-      user: {
-        id: 'user-1',
-        username: 'admin',
-        displayName: 'Admin User',
-        role: 'admin',
-        groupIds: [],
-      },
-      seenAccessToken: accessToken,
-    })
+    // POO-415: the validate round trip and the two capability refreshes are
+    // issued together (the token refresh still gates them all) and the
+    // response only lands after all three complete — so the config sync is
+    // issued strictly after every one of them finished. Staggered delays make
+    // a serial implementation fail the issue-offset assertions below.
+    const completions: string[] = []
+    // POO-415 review: completion order alone cannot distinguish "issued in
+    // parallel" from "issued serially, completed in the same order" — record
+    // how many completions had landed when EACH request was ISSUED. Parallel
+    // issue means all three saw an empty completion list.
+    const issueOffsets: Record<string, number> = {}
+    adminClientBehavior.validate = async (accessToken: string) => {
+      issueOffsets.validate = completions.length
+      await new Promise(resolve => setTimeout(resolve, 10))
+      completions.push('validate')
+      return {
+        valid: true,
+        configVersion: 'config-v1',
+        user: {
+          id: 'user-1',
+          username: 'admin',
+          displayName: 'Admin User',
+          role: 'admin',
+          groupIds: [],
+        },
+        seenAccessToken: accessToken,
+      }
+    }
+    adminClientBehavior.getGenerativeUiCapability = async () => {
+      issueOffsets.capabilities = completions.length
+      await new Promise(resolve => setTimeout(resolve, 5))
+      completions.push('capabilities')
+      return {}
+    }
+    adminClientBehavior.getWebAppArtifactPolicy = async () => {
+      issueOffsets['artifact-policy'] = completions.length
+      await new Promise(resolve => setTimeout(resolve, 20))
+      completions.push('artifact-policy')
+      return { enabled: true, maxBundleBytes: 512 * 1024, maxFileCount: 1 }
+    }
+    adminClientBehavior.getLlmConnections = async () => {
+      completions.push('sync')
+      return {
+        configVersion: 'config-v1',
+        connections: [adminConnection()],
+        defaultConnection: 'admin-anthropic',
+      }
+    }
     const { validate } = createHarness()
 
     const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
@@ -2478,9 +2528,18 @@ describe('registerAdminHandlers', () => {
       loggedIn: true,
       configVersion: 'config-v1',
     })
-    expect(adminClientCalls.map(call => call.method)).toEqual([
-      'refresh', 'validate', 'getGenerativeUiCapability', 'getWebAppArtifactPolicy', 'getLlmConnections',
+    expect(adminClientCalls[0]!.method).toBe('refresh')
+    // All three validated requests were issued (in some order) before the
+    // config sync — and all three COMPLETED before it was even issued.
+    expect(adminClientCalls.slice(1, 4).map(call => call.method).sort()).toEqual([
+      'getGenerativeUiCapability', 'getWebAppArtifactPolicy', 'validate',
     ])
+    expect(completions.slice(0, 3).sort()).toEqual(['artifact-policy', 'capabilities', 'validate'])
+    expect(completions[3]).toBe('sync')
+    // POO-415 review: all three were issued while NOTHING had completed yet
+    // — a serial issue would see its predecessors' completions on the wire.
+    expect(issueOffsets).toEqual({ validate: 0, capabilities: 0, 'artifact-policy': 0 })
+    expect(adminClientCalls[4]!.method).toBe('getLlmConnections')
     expect(adminClientCalls.find(call => call.method === 'validate')?.accessToken).toBe('fresh-access-token')
     expect(managerState.tokens).toMatchObject({
       accessToken: 'fresh-access-token',
@@ -2489,6 +2548,95 @@ describe('registerAdminHandlers', () => {
       username: 'admin',
     })
     expect(configState.adminConfigVersion).toBe('config-v1')
+  })
+
+  it('POO-415: concurrent validate calls share one in-flight round trip, without result caching', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+      role: 'admin',
+      groupIds: [],
+    }
+    // Hold the remote validate open so both callers provably overlap.
+    let releaseValidate!: () => void
+    const validateGate = new Promise<void>(resolve => { releaseValidate = resolve })
+    adminClientBehavior.validate = async () => {
+      await validateGate
+      return {
+        valid: true,
+        configVersion: 'config-v1',
+        user: {
+          id: 'user-1',
+          username: 'admin',
+          displayName: 'Admin User',
+          role: 'admin',
+          groupIds: [],
+        },
+      }
+    }
+    const { validate } = createHarness()
+
+    const first = validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    const second = validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    releaseValidate()
+    const [firstResult, secondResult] = await Promise.all([first, second])
+
+    // Same shared in-flight promise → one result object, one request group.
+    expect(firstResult).toBe(secondResult)
+    expect(firstResult).toMatchObject({ loggedIn: true, configVersion: 'config-v1' })
+    expect(adminClientCalls.filter(call => call.method === 'validate')).toHaveLength(1)
+    expect(adminClientCalls.filter(call => call.method === 'getGenerativeUiCapability')).toHaveLength(1)
+    expect(adminClientCalls.filter(call => call.method === 'getWebAppArtifactPolicy')).toHaveLength(1)
+    expect(adminClientCalls.filter(call => call.method === 'getLlmConnections')).toHaveLength(1)
+
+    // Single-flight only — a settled validate never serves the next caller
+    // from memory: the next call performs a fresh remote round trip.
+    await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(adminClientCalls.filter(call => call.method === 'validate')).toHaveLength(2)
+  })
+
+  it('POO-415: skips the credential write when the verified user matches the stored tokens field-for-field', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+      role: 'admin',
+      groupIds: [],
+    }
+    const setAdminTokensSpy = jest.spyOn(mockCredentialManager, 'setAdminTokens')
+    const { validate } = createHarness()
+
+    // Two sequential validates over an unchanged verified identity: the
+    // identity fields already match the stored tokens, so neither run
+    // rewrites the credential store.
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(setAdminTokensSpy).not.toHaveBeenCalled()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'access-token', userId: 'user-1' })
+
+    // The server stays authoritative: any identity field difference writes.
+    adminClientBehavior.validate = async () => ({
+      valid: true,
+      configVersion: 'config-v1',
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Renamed Admin',
+        role: 'admin',
+        groupIds: [],
+      },
+    })
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(setAdminTokensSpy).toHaveBeenCalledTimes(1)
+    expect(managerState.tokens).toMatchObject({ displayName: 'Renamed Admin' })
+    setAdminTokensSpy.mockRestore()
   })
 
   it('returns a revoked-token signal when refresh fails during validate', async () => {
@@ -3015,5 +3163,251 @@ describe('original native installation session transport', () => {
     release();expect((await result).error?.message).toContain('Original installation session changed')
     expect(adminClientCalls.map(call=>call.method)).toEqual(['refresh'])
     expect(managerState.tokens.accessToken).toBe('b')
+  })
+})
+
+describe('POO-415 product-space compute selection cache', () => {
+  const SCOPE = { accountId: 'user-1', productSpaceId: 'space-1' }
+  const scopedConnectionsResponse = (configVersion: string, defaultModel: string, productSpaceId: string = SCOPE.productSpaceId) => ({
+    configVersion,
+    productSpaceId,
+    connections: [{ ...adminConnection(), slug: `polo-space-${productSpaceId}`, defaultModel }],
+    defaultConnection: `polo-space-${productSpaceId}`,
+  })
+  const connectionPulls = () => adminClientCalls.filter(call => call.method === 'getLlmConnections')
+
+  beforeEach(() => {
+    __resetProductSpaceSelectionCacheForTests()
+    __resetAdminConnectionsSyncedListenerForTests()
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: SCOPE.accountId,
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-model')
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
+  })
+
+  afterEach(() => {
+    setRuntimeActiveProductSpace(null)
+    __resetProductSpaceSelectionCacheForTests()
+  })
+
+  it('caches the selection per scope: the second resolve within the lifetime does not re-pull the connection table', async () => {
+    createHarness()
+    const first = await resolveProductSpaceConnection(SCOPE)
+    expect(first).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    const second = await resolveProductSpaceConnection(SCOPE)
+    expect(second).toEqual(first)
+    expect(connectionPulls()).toHaveLength(1)
+  })
+
+  it('re-syncs once the 60s cache lifetime has passed', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    const realNow = Date.now
+    Date.now = () => realNow() + 61_000
+    try {
+      const selection = await resolveProductSpaceConnection(SCOPE)
+      expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+      expect(connectionPulls()).toHaveLength(2)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it('drops the cache when a connection sync commits a changed digest', async () => {
+    const { syncConnections } = createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    // An explicit sync commits a CHANGED table (new config version + default
+    // model) — a cached selection must not survive it.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v2', 'new-space-model')
+    expect(await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ success: true })
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
+    expect(connectionPulls()).toHaveLength(3)
+  })
+
+  it('bypasses the cache and re-syncs when the cached connection no longer exists locally', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    configState.connections = []
+    configState.defaultConnection = null
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    // The fresh sync reinstalls the MANAGED selection — never a user-owned
+    // endpoint fallback.
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
+    expect(configState.connections.map(connection => connection.slug)).toEqual(['polo-space-space-1'])
+  })
+
+  it('does not fall back when the deleted connection is gone server-side too — the original error surfaces', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    configState.connections = []
+    configState.defaultConnection = null
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v3',
+      productSpaceId: SCOPE.productSpaceId,
+      connections: [],
+      defaultConnection: null,
+    })
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('Space compute is not ready')
+  })
+
+  it('merges concurrent resolves for the same scope into one connection-table pull', async () => {
+    createHarness()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    adminClientBehavior.getLlmConnections = async () => {
+      await gate
+      return scopedConnectionsResponse('config-v1', 'space-model')
+    }
+    const first = resolveProductSpaceConnection(SCOPE)
+    const second = resolveProductSpaceConnection(SCOPE)
+    release()
+    const [a, b] = await Promise.all([first, second])
+    expect(a).toBe(b)
+    expect(connectionPulls()).toHaveLength(1)
+  })
+
+  it('POO-415 review: a validate between two resolves does not evict the cache — the table is still pulled once', async () => {
+    const { validate } = createHarness()
+    const first = await resolveProductSpaceConnection(SCOPE)
+    expect(first).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(1)
+    // The pre-send validate runs between the two resolves. The config
+    // version is unchanged, so it syncs nothing — and the session-snapshot
+    // notifications it fires must NOT clear the cache (that blanket
+    // subscription is what made the cache unreachable on the real send
+    // path, where validate runs before every turn).
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(connectionPulls()).toHaveLength(1)
+    const second = await resolveProductSpaceConnection(SCOPE)
+    expect(second).toEqual(first)
+    expect(connectionPulls()).toHaveLength(1)
+  })
+
+  it('POO-415 review: ending the admin session drops the cached selection', async () => {
+    const { logout } = createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    expect(await logout({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ success: true })
+    // A next login re-commits the fence before its first send, and its own
+    // sync would reinstall the local connections the logout wiped — put one
+    // back so the ONLY thing standing between this resolve and the stale
+    // cache is the session-end clear. With the cache intact this resolve
+    // would answer FROM IT (the local existence check passes) instead of
+    // re-syncing.
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    configState.connections = [{ ...adminConnection(), slug: 'polo-space-space-1', defaultModel: 'space-model' }]
+    configState.defaultConnection = 'polo-space-space-1'
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow(/not logged in/i)
+  })
+
+  it('POO-415 review: a failed sync never caches — the next resolve re-syncs fresh', async () => {
+    createHarness()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('admin unreachable', 'NETWORK_ERROR')
+    }
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('admin unreachable')
+    // The failed attempt cached nothing: with the table reachable again, the
+    // next resolve performs a fresh sync and lands the managed selection.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-model')
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
+  })
+
+  it('POO-415 review: an account switch drops the cache — the new account resolves fresh', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    // Another account commits the same space: the fence rebinds, and the
+    // resolver observes a changed (account, space) pair — the old account's
+    // cached selection must not survive the switch.
+    managerState.tokens = { ...managerState.tokens!, userId: 'user-2' }
+    setRuntimeActiveProductSpaceAccount('user-2')
+    const switched = await resolveProductSpaceConnection({ accountId: 'user-2', productSpaceId: SCOPE.productSpaceId })
+    expect(switched).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
+    // Switching back: the cache was cleared both ways, so the first account
+    // re-syncs instead of serving its pre-switch entry.
+    managerState.tokens = { ...managerState.tokens!, userId: SCOPE.accountId }
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    const back = await resolveProductSpaceConnection(SCOPE)
+    expect(back).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(3)
+  })
+
+  it('POO-415 review: a resolve never joins an in-flight one that an invalidation has superseded', async () => {
+    const { syncConnections } = createHarness()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    // The FIRST pull belongs to the gated resolve (it carries the
+    // pre-commit table); every later pull answers with the committed table.
+    let pullIndex = 0
+    adminClientBehavior.getLlmConnections = async () => {
+      pullIndex += 1
+      if (pullIndex === 1) {
+        await gate
+        // A VALID pre-commit selection — the guard under test must fence it
+        // from the cache even though the resolve itself succeeds.
+        return scopedConnectionsResponse('config-v1', 'space-model')
+      }
+      return scopedConnectionsResponse('config-v2', 'new-space-model')
+    }
+    const stale = resolveProductSpaceConnection(SCOPE)
+    // Let the stale resolve actually issue its (gated) pull before anything
+    // else runs.
+    for (let i = 0; i < 100 && connectionPulls().length === 0; i += 1) await Promise.resolve()
+    expect(connectionPulls()).toHaveLength(1)
+    // A concurrent OTHER-PATH sync commits a CHANGED table while the resolve
+    // is in flight — the in-flight resolve is stamped before that commit.
+    expect(await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ success: true })
+    // A resolve arriving NOW must not join the stale in-flight one: it
+    // re-syncs and lands the committed table.
+    const fresh = await resolveProductSpaceConnection(SCOPE)
+    expect(fresh).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
+    expect(connectionPulls()).toHaveLength(3)
+    release()
+    // The stale resolve carries a VALID pre-commit selection, but its commit
+    // lands AFTER the newer table — its own digest clear must not re-earn
+    // freshness (round-2 review, finding 3): it settles without writing the
+    // cache, so the next resolve re-syncs instead of serving the pre-commit
+    // table.
+    expect(await stale).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    const afterStale = await resolveProductSpaceConnection(SCOPE)
+    expect(afterStale).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
+    expect(connectionPulls()).toHaveLength(4)
+  })
+
+  it('never serves a cached selection across an account/space switch — the resolver clears on a changed scope', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    // A fence replacement must fail closed even with a warm cache.
+    setRuntimeActiveProductSpace('space-2', 'enterprise')
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('Original ProductSpace is not active')
+    expect(connectionPulls()).toHaveLength(1)
+    // Resolving a DIFFERENT space commits the switch: the fresh sync answers
+    // it, and the changed (account, space) pair cleared the old entry.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-2-model', 'space-2')
+    const switched = await resolveProductSpaceConnection({ accountId: SCOPE.accountId, productSpaceId: 'space-2' })
+    expect(switched).toEqual({ connectionSlug: 'polo-space-space-2', model: 'space-2-model' })
+    expect(connectionPulls()).toHaveLength(2)
+    // Back on the original scope: the switch cleared the cache, so this
+    // resolve re-syncs instead of serving the pre-switch entry.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-model')
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(3)
   })
 })

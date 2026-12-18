@@ -15,6 +15,8 @@ import { Toaster } from './components/ui/sonner'
 import { PlaygroundApp } from './playground/PlaygroundApp'
 import { EscapeInterruptProvider } from './context/EscapeInterruptContext'
 import { PlaygroundAppShellProvider } from './playground/PlaygroundAppShellProvider'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles.
+import './fonts.css'
 import './index.css'
 
 // Initialize i18n before any React rendering. `useTranslation()` reads from

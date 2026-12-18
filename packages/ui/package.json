@@ -24,7 +24,8 @@
     "./styles": "./src/styles/index.css",
     "./ui/select": "./src/components/ui/Select.tsx",
     "./ui/option-select": "./src/components/ui/OptionSelect.tsx",
-    "./ui/checkbox": "./src/components/ui/Checkbox.tsx"
+    "./ui/checkbox": "./src/components/ui/Checkbox.tsx",
+    "./tiptap": "./src/tiptap.ts"
   },
   "dependencies": {
     "@aiden0z/pptx-renderer": "1.2.4",

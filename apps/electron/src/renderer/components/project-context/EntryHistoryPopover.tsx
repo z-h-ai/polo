@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { ChevronDown, ChevronRight, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcEntryDto, PcEntryVersionDetail } from '@polo-ai/shared/protocol'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
@@ -180,7 +180,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
               className="shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
               data-testid="pc-entry-history-close"
             >
-              <Icons.X className="h-4 w-4" />
+              <X className="h-4 w-4" />
             </button>
           </div>
 
@@ -215,8 +215,8 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
                     data-testid={`pc-entry-history-toggle-${row.version}`}
                   >
                     {expandedVersion === row.version
-                      ? <Icons.ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      : <Icons.ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+                      ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
                     <span className={cn('shrink-0 font-medium tabular-nums', row.version === currentVersion ? 'text-accent' : 'text-foreground')}>
                       {t('projectContext.row.version', { version: row.version })}
                     </span>

@@ -3,23 +3,30 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { resolve } from 'path'
 import { officeXlsxWorkerPlugin } from './vite.office-xlsx-plugin'
+import { devtoolsCspPlugin } from './vite.devtools-csp-plugin'
 
 // NOTE: Source map upload to Sentry is intentionally disabled.
 // To re-enable, uncomment the sentryVitePlugin below and add SENTRY_AUTH_TOKEN,
 // SENTRY_ORG, SENTRY_PROJECT to CI secrets. See CLAUDE.md "Sentry Error Tracking" section.
 // import { sentryVitePlugin } from '@sentry/vite-plugin'
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [
     react({
       babel: {
-        plugins: [
-          // Jotai HMR support: caches atom instances in globalThis.jotaiAtomCache
-          // so that HMR module re-execution returns stable atom references
-          // instead of creating new (empty) atoms that orphan existing data.
-          'jotai/babel/plugin-debug-label',
-          ['jotai/babel/plugin-react-refresh', { customAtomNames: ['atomFamily'] }],
-        ],
+        plugins:
+          command === 'serve'
+            ? [
+                // Jotai HMR support (dev only, POO-414 R3): caches atom instances
+                // in globalThis.jotaiAtomCache so that HMR module re-execution
+                // returns stable atom references instead of creating new (empty)
+                // atoms that orphan existing data. Keeping these out of
+                // `vite build` avoids the babel pass (and its atom-name
+                // bookkeeping) in the shipped bundle.
+                'jotai/babel/plugin-debug-label',
+                ['jotai/babel/plugin-react-refresh', { customAtomNames: ['atomFamily'] }],
+              ]
+            : [],
       },
     }),
     tailwindcss(),
@@ -27,6 +34,10 @@ export default defineConfig({
     // Blob URL and emit the self-contained `assets/xlsx-worker.js` (see the
     // plugin header for the verified office-spike wiring).
     officeXlsxWorkerPlugin(),
+    // POO-414 (R2): dev-server-only CSP entry for the React DevTools script —
+    // the source index.html (and therefore the built artifact) must not carry
+    // http://localhost:8097.
+    devtoolsCspPlugin(),
     // Sentry source map upload — intentionally disabled. See CLAUDE.md for re-enabling instructions.
     // sentryVitePlugin({
     //   org: process.env.SENTRY_ORG,
@@ -97,4 +108,4 @@ export default defineConfig({
       'Cross-Origin-Embedder-Policy': 'credentialless',
     },
   }
-})
+}))

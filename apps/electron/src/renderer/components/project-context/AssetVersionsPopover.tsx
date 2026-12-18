@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcAssetVersionHistoryItem } from '@polo-ai/shared/protocol'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
@@ -139,7 +139,7 @@ export function AssetVersionsPopover({ scope, asset, onClose }: AssetVersionsPop
               className="shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
               data-testid="pc-versions-close"
             >
-              <Icons.X className="h-4 w-4" />
+              <X className="h-4 w-4" />
             </button>
           </div>
           {/* The only rollback path is a re-upload: say so up front instead of

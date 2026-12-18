@@ -18,7 +18,7 @@ bun run electron:start            # Full build + run
 
 # Build
 bun run electron:build            # main + preload + renderer + resources + assets
-bun run electron:build:main       # esbuild: src/main → dist/main.cjs + dist/document-text-worker.cjs (conversion worker chunk)
+bun run electron:build:main       # esbuild: src/main → dist/entry.cjs (compile-cache bootstrap) + dist/main.cjs + dist/document-text-worker.cjs (conversion worker chunk)
 bun run electron:build:preload    # esbuild: preload scripts → dist/*-preload.cjs
 bun run electron:build:renderer   # Vite: React app → dist/renderer/
 
@@ -97,6 +97,7 @@ apps/webui/          — Web thin client
 | `no-inline-source-auth-check` | Use `isSourceUsable()` helper |
 | `no-hardcoded-z-index` | Use CSS variable tokens (`var(--z-*)`) or Tailwind `z-*` |
 | `no-nonstandard-shadows` | Approved shadow classes only (shadow-xs, shadow-tinted, etc.) |
+| `no-lucide-namespace-import` | Named `lucide-react` imports only — namespace imports defeat tree-shaking. Lives in the repo-root `eslint-rules/` and is registered by `packages/ui` + `packages/shared` too (type-only namespace imports are allowed) |
 
 Additionally, `no-restricted-imports` blocks:
 - `react-hotkeys-hook` → use action registry
@@ -105,7 +106,7 @@ Additionally, `no-restricted-imports` blocks:
 
 ## Build Notes
 
-- Main process is bundled with **esbuild** → `dist/main.cjs`. Only `electron` is externalized; the Claude Agent SDK is bundled (see README.md §1 for path resolution gotcha).
+- Main process is bundled with **esbuild** → `dist/main.cjs`, `dist/entry.cjs` (the bootstrap entry Electron's `main` points at — it enables the V8 compile cache, then requires `main.cjs` from the same directory) and `dist/document-text-worker.cjs` (the document-text conversion chunk). Only `electron` is externalized; the Claude Agent SDK is bundled (see README.md §1 for path resolution gotcha).
 - Renderer is bundled with **Vite** (React + Tailwind). Multiple entry points: `index.html`, `playground.html`, `browser-toolbar.html`, `browser-empty-state.html`.
 - OAuth secrets are baked in at build time via esbuild `--define` flags, sourced from `.env` (gitignored, synced from 1Password via `bun run sync-secrets`).
 - React is aliased to root `node_modules/react` in Vite config to avoid duplicate-React errors from `@polo-ai/ui`.

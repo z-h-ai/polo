@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { Check, ChevronDown, CircleSlash, FileText, MessagesSquare } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto, PcEntrySource } from '@polo-ai/shared/protocol'
 import { PC_ENTRY_BODY_MAX_CHARS, PC_ENTRY_TITLE_MAX_CHARS, PC_LIST_LIMIT_MAX } from '@polo-ai/shared/protocol'
@@ -241,7 +241,7 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
               data-testid="pc-entry-source-trigger"
             >
               <span className="min-w-0 truncate">{sourceLabel}</span>
-              <Icons.ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             </Button>
           </DropdownMenuTrigger>
           <StyledDropdownMenuContent align="start" sideOffset={6} className="max-h-[240px] overflow-y-auto">
@@ -249,17 +249,17 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
               onClick={() => pickSource(null)}
               data-testid="pc-entry-source-none"
             >
-              <Icons.CircleSlash className="h-3.5 w-3.5" />
+              <CircleSlash className="h-3.5 w-3.5" />
               <span className="flex-1">{t('projectContext.entry.sourceEmpty')}</span>
-              {source === null && <Icons.Check className="h-3.5 w-3.5 text-accent" />}
+              {source === null && <Check className="h-3.5 w-3.5 text-accent" />}
             </StyledDropdownMenuItem>
             {/* A carried-over conversation source is preserved as-is — shown
                 selected but not re-pickable (no conversation picker here). */}
             {source?.kind === 'session' && (
               <StyledDropdownMenuItem disabled data-testid="pc-entry-source-session">
-                <Icons.MessagesSquare className="h-3.5 w-3.5" />
+                <MessagesSquare className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.entry.sourceFromSession', { title: source.title ?? '' })}</span>
-                <Icons.Check className="h-3.5 w-3.5 text-accent" />
+                <Check className="h-3.5 w-3.5 text-accent" />
               </StyledDropdownMenuItem>
             )}
             {assetFiles.files.length > 0 && <StyledDropdownMenuSeparator />}
@@ -274,10 +274,10 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
                 onClick={() => pickSource(file)}
                 data-testid={`pc-entry-source-asset-${file.id}`}
               >
-                <Icons.FileText className="h-3.5 w-3.5" />
+                <FileText className="h-3.5 w-3.5" />
                 <span className="flex-1 truncate">{file.name}</span>
                 {source?.kind === 'asset' && source.assetId === file.id && (
-                  <Icons.Check className="h-3.5 w-3.5 text-accent" />
+                  <Check className="h-3.5 w-3.5 text-accent" />
                 )}
               </StyledDropdownMenuItem>
             ))}

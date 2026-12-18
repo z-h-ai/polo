@@ -22,13 +22,29 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  assertBootstrapEntryArtifact,
+  assertBootstrapEntryPoints,
   assertDocumentTextWorkerChunkInMainOutput,
+  assertFirstScreenStaticClosureWithinBudget,
+  assertMainBundleBudgetAndMarkers,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
+  assertRendererFontLicensesAreStaged,
+  assertRendererHtmlFilesAreSelfContained,
+  BOOTSTRAP_ENTRY_MAX_BYTES,
+  BOOTSTRAP_ENTRY_POINT,
+  collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
+  extraMetadataMainOf,
   findPiAgentImageMarkerProblems,
+  FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
+  FORBIDDEN_RENDERER_HTML_STRINGS,
+  MAIN_BUNDLE_MAX_BYTES,
+  MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
+  RENDERER_FONT_LICENSE_FILES,
+  RENDERER_FONT_LICENSES_RELATIVE_DIR,
 } from '../assert-production-electron-output'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
@@ -251,15 +267,16 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     }
   })
 
-  it('passes on a chunk carrying the entry-unique marker beside a clean main.cjs', () => {
+  it('passes on a chunk carrying the entry-unique AND office-library markers beside a clean main.cjs', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
     try {
       const chunkPath = join(root, 'document-text-worker.cjs')
       // The minified REAL chunk keeps the entry's fail-loud literal (a string
-      // no minifier can drop) AND the `.parentPort` property access.
+      // no minifier can drop), the `.parentPort` property access, AND
+      // markitdown-js' own conversion literal (POO-413 review M2).
       writeFileSync(
         chunkPath,
-        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)")`,
+        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
       )
       writeFileSync(join(root, 'main.cjs'), '/* the main bundle never mentions the worker entry */')
       const result = assertDocumentTextWorkerChunkInMainOutput(root)
@@ -270,11 +287,30 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     }
   })
 
+  it('a chunk whose office-conversion library literal is gone fails (POO-413 review M2: stale rebuild without markitdown-js)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      // Entry marker present, office library NOT — the positive check must
+      // catch it (the negative direction of the M2 marker swap).
+      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      writeFileSync(join(root, 'main.cjs'), 'clean main bundle')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(
+        /no office-conversion library marker/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('the worker entry leaking INTO main.cjs turns the assertion red (reverse direction)', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
     try {
       const chunkPath = join(root, 'document-text-worker.cjs')
-      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      writeFileSync(
+        chunkPath,
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
+      )
       // Someone imported the worker entry into the main bundle: its parentPort
       // guard (and the marker literal) shipped inside main.cjs.
       writeFileSync(
@@ -292,7 +328,7 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     try {
       writeFileSync(
         join(root, 'document-text-worker.cjs'),
-        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`,
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
       )
       expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/Main bundle MISSING/)
     } finally {
@@ -523,4 +559,397 @@ describe('assert-production-electron-output (POO-399 pi agent image runtime)', (
       }
     },
   )
+})
+
+/**
+ * POO-413 (PERF-M4, review M2) — the main bundle budget (①), the
+ * office-library marker absence (②: markitdown-js' own literal, which
+ * survives minification — the old package-name marker lived only in esbuild
+ * banner comments and would idle on a minified build), and the bootstrap
+ * entry (③: artifact budget + BOTH entry points). One positive and one
+ * negative per assertion, on temp fixtures; the real built output is
+ * exercised when present (the full-build gate rides the electron:build tail
+ * via `--require-output`).
+ */
+describe('assert-production-electron-output (POO-413 main bundle budget + office-library marker)', () => {
+  it('① positive: a main.cjs under the budget without the marker passes, bytes returned', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-budget-ok-'))
+    try {
+      writeFileSync(join(root, 'main.cjs'), 'console.log("the office libraries live in the worker chunk now")')
+      const result = assertMainBundleBudgetAndMarkers(root)
+      expect(result.bytes).toBe('console.log("the office libraries live in the worker chunk now")'.length)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('① negative: a 40 MB fake main.cjs fails with the budget named (PERFM-07)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-budget-big-'))
+    try {
+      // 40 MB — above the 36 MB budget under either MB reading.
+      writeFileSync(join(root, 'main.cjs'), Buffer.alloc(40 * 1024 * 1024 + 123, 'x'))
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(
+        new RegExp(`over the size budget.*${String(MAIN_BUNDLE_MAX_BYTES)}`.replaceAll('(', '\\(').replaceAll(')', '\\)')),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('② positive: main.cjs content WITHOUT the office-library marker passes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-ok-'))
+    try {
+      writeFileSync(join(root, 'main.cjs'), 'const conversion = "on the worker thread"')
+      expect(() => assertMainBundleBudgetAndMarkers(root)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('② negative: a main.cjs carrying the markitdown-js literal fails (the library bundled back)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-bad-'))
+    try {
+      // A minified bundle: the OLD package-name banner comment would be
+      // stripped here, but the library's own code literal cannot be.
+      writeFileSync(join(root, 'main.cjs'), `var u=function(){return"${MARKITDOWN_JS_MARKER}"}`)
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(
+        new RegExp(`office conversion library.*"${MARKITDOWN_JS_MARKER}"`),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when main.cjs is missing or empty (the negative cannot be skipped)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-budget-missing-'))
+    try {
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(/Main bundle MISSING/)
+      writeFileSync(join(root, 'main.cjs'), '')
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(/Main bundle is EMPTY/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const realMainExists = existsSync(join(REPO_ROOT, 'apps/electron/dist/main.cjs'))
+
+  it.skipIf(!realMainExists)(
+    'the REAL built main.cjs passes the budget and marker assertions',
+    () => {
+      const result = assertMainBundleBudgetAndMarkers(join(REPO_ROOT, 'apps/electron/dist'))
+      expect(result.bytes).toBeLessThanOrEqual(MAIN_BUNDLE_MAX_BYTES)
+      expect(result.bytes).toBeGreaterThan(0)
+    },
+  )
+})
+
+describe('assert-production-electron-output (POO-413 bootstrap entry artifact + entry points)', () => {
+  it('③ positive: a small entry.cjs beside the output and BOTH entry points pass', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-ok-'))
+    const repo = mkdtempSync(join(tmpdir(), 'poo413-entry-ok-repo-'))
+    try {
+      const entrySource = 'require(require("path").join(__dirname,"main.cjs"))'
+      writeFileSync(join(root, 'entry.cjs'), entrySource)
+      const entry = assertBootstrapEntryArtifact(root)
+      expect(entry.bytes).toBe(entrySource.length)
+      expect(entry.path).toBe(join(root, 'entry.cjs'))
+
+      mkdirSync(join(repo, 'apps', 'electron'), { recursive: true })
+      writeFileSync(
+        join(repo, 'apps/electron/package.json'),
+        `${JSON.stringify({ name: '@polo-ai/electron', main: BOOTSTRAP_ENTRY_POINT }, null, 2)}\n`,
+      )
+      writeFileSync(
+        join(repo, 'apps/electron/electron-builder.yml'),
+        'appId: com.poloai.app\nextraMetadata:\n  # a comment the parser must skip\n  main: dist/entry.cjs\nmac:\n  category: public.app-category.productivity\n',
+      )
+      expect(() => assertBootstrapEntryPoints(repo)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: a MISSING entry.cjs fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-missing-'))
+    try {
+      expect(() => assertBootstrapEntryArtifact(root)).toThrow(/Bootstrap entry MISSING/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: an entry over the 8 KB budget fails (the main bundle must not be inlined)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-big-'))
+    try {
+      writeFileSync(join(root, 'entry.cjs'), Buffer.alloc(BOOTSTRAP_ENTRY_MAX_BYTES + 1, 'x'))
+      expect(() => assertBootstrapEntryArtifact(root)).toThrow(/over its budget/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: an entry that no longer references main.cjs fails', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-stale-'))
+    try {
+      writeFileSync(join(root, 'entry.cjs'), 'console.log("wrong chunk")')
+      expect(() => assertBootstrapEntryArtifact(root)).toThrow(/does not reference the main bundle/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: a package.json main pointing at the old main bundle fails', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'poo413-entry-pkg-'))
+    try {
+      mkdirSync(join(repo, 'apps', 'electron'), { recursive: true })
+      writeFileSync(
+        join(repo, 'apps/electron/package.json'),
+        `${JSON.stringify({ name: '@polo-ai/electron', main: 'dist/main.cjs' }, null, 2)}\n`,
+      )
+      writeFileSync(join(repo, 'apps/electron/electron-builder.yml'), 'extraMetadata:\n  main: dist/entry.cjs\n')
+      expect(() => assertBootstrapEntryPoints(repo)).toThrow(
+        /package\.json main is "dist\/main\.cjs", expected "dist\/entry\.cjs"/,
+      )
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: an electron-builder.yml extraMetadata.main pointing elsewhere fails', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'poo413-entry-yml-'))
+    try {
+      mkdirSync(join(repo, 'apps', 'electron'), { recursive: true })
+      writeFileSync(
+        join(repo, 'apps/electron/package.json'),
+        `${JSON.stringify({ name: '@polo-ai/electron', main: BOOTSTRAP_ENTRY_POINT }, null, 2)}\n`,
+      )
+      writeFileSync(join(repo, 'apps/electron/electron-builder.yml'), 'extraMetadata:\n  main: dist/main.cjs\n')
+      expect(() => assertBootstrapEntryPoints(repo)).toThrow(/extraMetadata\.main is "dist\/main\.cjs"/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('extraMetadataMainOf parses the block, skips comments, stops at the next key', () => {
+    expect(extraMetadataMainOf('extraMetadata:\n  # note\n  main: dist/entry.cjs\nmac:\n  icon: x.icns\n')).toBe('dist/entry.cjs')
+    expect(extraMetadataMainOf('other:\n  key: v\n')).toBeNull()
+    expect(extraMetadataMainOf('extraMetadata:\n  files:\n    - dist/**/*\n')).toBeNull()
+  })
+
+  const realRepoFilesExist =
+    existsSync(join(REPO_ROOT, 'apps/electron/package.json')) &&
+    existsSync(join(REPO_ROOT, 'apps/electron/electron-builder.yml'))
+  const realEntryExists = existsSync(join(REPO_ROOT, 'apps/electron/dist/entry.cjs'))
+
+  it.skipIf(!realRepoFilesExist || !realEntryExists)(
+    'the REAL repo entry points and REAL built entry pass',
+    () => {
+      expect(() => assertBootstrapEntryPoints(REPO_ROOT)).not.toThrow()
+      const entry = assertBootstrapEntryArtifact(join(REPO_ROOT, 'apps/electron/dist'))
+      expect(entry.bytes).toBeLessThanOrEqual(BOOTSTRAP_ENTRY_MAX_BYTES)
+    },
+  )
+})
+
+/**
+ * POO-414 R6 — the first-screen gates over the built renderer output:
+ * ① index.html carries no Google Fonts origins and no localhost:8097;
+ * ② the first-screen static import closure stays within the measured budget.
+ * Positive and negative per gate; fixtures are synthetic renderer dist dirs.
+ */
+describe('assert-production-electron-output (POO-414 R6 first-screen gates)', () => {
+  const CLEAN_INDEX_HTML = `<!doctype html><html><head>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; font-src 'self' data:;">
+    <link rel="stylesheet" href="./assets/index-entry.css"></head>
+    <body><div id="root"></div><script type="module" src="./assets/index-entry.js"></script></body></html>`
+
+  function writeRendererDist(dir: string, indexHtml: string): string {
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    mkdirSync(join(dir, '.vite'), { recursive: true })
+    writeFileSync(join(dir, 'index.html'), indexHtml)
+    return dir
+  }
+
+  it('self-contained built pages pass the external/devtools gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      writeFileSync(join(root, 'playground.html'), '<html><head><title>p</title></head></html>')
+      const result = assertRendererHtmlFilesAreSelfContained(root)
+      expect(result.files).toHaveLength(2)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('each forbidden external/devtools string in a built page fails the gate, naming the string', () => {
+    for (const needle of FORBIDDEN_RENDERER_HTML_STRINGS) {
+      const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+      try {
+        writeRendererDist(root, CLEAN_INDEX_HTML.replace('</head>', `${needle}</head>`))
+        expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(needle)
+        expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/POO-414 R1\/R2/)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('a SECONDARY entry carrying an external origin fails the gate even when index.html is clean', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      writeFileSync(
+        join(root, 'playground.html'),
+        '<html><head><link href="https://fonts.googleapis.com/css2?family=Inter&display=swap" rel="stylesheet"></head></html>',
+      )
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/fonts\.googleapis\.com/)
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/playground\.html/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a built renderer output without any .html page fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-index-'))
+    try {
+      mkdirSync(join(root, 'assets'), { recursive: true })
+      expect(() => assertRendererHtmlFilesAreSelfContained(root)).toThrow(/No built renderer pages/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  /** Synthetic manifest: entry + one static chunk (+css) + one dynamic chunk. */
+  function writeClosureFixture(dir: string): void {
+    writeRendererDist(dir, CLEAN_INDEX_HTML)
+    writeFileSync(join(dir, '.vite', 'manifest.json'), JSON.stringify({
+      'index.html': {
+        file: 'assets/index-entry.js',
+        css: ['assets/index-entry.css'],
+        imports: ['_vendor.js'],
+        dynamicImports: ['_chart.js'],
+      },
+      '_vendor.js': { file: 'assets/vendor-abc.js', imports: [] },
+      '_chart.js': { file: 'assets/chart-def.js', imports: [] },
+    }))
+    for (const [name, bytes] of [
+      ['assets/index-entry.js', 10],
+      ['assets/index-entry.css', 20],
+      ['assets/vendor-abc.js', 30],
+      ['assets/chart-def.js', 40],
+    ] as const) {
+      writeFileSync(join(dir, name), Buffer.alloc(bytes, 1))
+    }
+  }
+
+  it('the static closure follows static imports and css, and EXCLUDES dynamic imports', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeClosureFixture(root)
+      const files = collectFirstScreenStaticClosureFiles(root).map((f) => f.replaceAll(root + '/', ''))
+      expect(files.sort()).toEqual(['assets/index-entry.css', 'assets/index-entry.js', 'assets/vendor-abc.js'])
+      const result = assertFirstScreenStaticClosureWithinBudget(root, undefined, 60)
+      expect(result.bytes).toBe(60)
+      expect(result.files).toBe(3)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a closure over the budget fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeClosureFixture(root)
+      expect(() => assertFirstScreenStaticClosureWithinBudget(root, undefined, 59)).toThrow(
+        /exceeds the budget 59 bytes/,
+      )
+      expect(() => assertFirstScreenStaticClosureWithinBudget(root, undefined, 59)).toThrow(
+        /POO-414 R5\/R6/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing manifest and a missing/unknown manifest entry fail closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-closure-'))
+    try {
+      writeRendererDist(root, CLEAN_INDEX_HTML)
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/manifest MISSING or unreadable/)
+
+      writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({ 'other.html': { file: 'assets/x.js' } }))
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/no "index\.html" entry/)
+
+      writeFileSync(join(root, '.vite', 'manifest.json'), JSON.stringify({
+        'index.html': { file: 'assets/index-entry.js', imports: ['_ghost.js'] },
+      }))
+      expect(() => collectFirstScreenStaticClosureFiles(root)).toThrow(/unknown key "_ghost\.js"/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the shipped budget constant is a finite number above a plausible floor', () => {
+    // Guards against leaving the placeholder at Infinity (the gate would
+    // never fire) or setting it below the fonts-era measured floor.
+    expect(Number.isFinite(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)).toBe(true)
+    expect(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES).toBeGreaterThan(1_000_000)
+    expect(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES).toBeLessThan(20_000_000)
+  })
+
+  it('the REAL built renderer output passes both gates when a build exists', () => {
+    const rendererDist = join(REPO_ROOT, 'apps/electron/dist/renderer')
+    if (!existsSync(join(rendererDist, 'index.html')) || !existsSync(join(rendererDist, '.vite', 'manifest.json'))) {
+      console.log('[poo414] no built renderer output — run electron:build for the real-output check')
+      return
+    }
+    expect(() => assertRendererHtmlFilesAreSelfContained(rendererDist)).not.toThrow()
+    expect(() => assertRendererFontLicensesAreStaged(rendererDist)).not.toThrow()
+    const result = assertFirstScreenStaticClosureWithinBudget(rendererDist)
+    expect(result.bytes).toBeGreaterThan(0)
+    expect(result.bytes).toBeLessThanOrEqual(FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES)
+  })
+
+  it('staged OFL font license texts pass the license gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      const licenseDir = join(root, RENDERER_FONT_LICENSES_RELATIVE_DIR)
+      mkdirSync(licenseDir, { recursive: true })
+      for (const licenseFile of RENDERER_FONT_LICENSE_FILES) {
+        writeFileSync(
+          join(licenseDir, licenseFile),
+          'Copyright 2026 The Inter/JetBrains Mono Project Authors\nSIL OPEN FONT LICENSE Version 1.1\n',
+        )
+      }
+      const result = assertRendererFontLicensesAreStaged(root)
+      expect(result.files).toHaveLength(RENDERER_FONT_LICENSE_FILES.length)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing OFL font license text in the built output fails the gate closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/Font license text missing/)
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/POO-414 R1/)
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/copy-assets/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a staged file that is not the OFL text fails the gate', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo414-font-license-'))
+    try {
+      const licenseDir = join(root, RENDERER_FONT_LICENSES_RELATIVE_DIR)
+      mkdirSync(licenseDir, { recursive: true })
+      writeFileSync(join(licenseDir, RENDERER_FONT_LICENSE_FILES[0]!), 'placeholder')
+      expect(() => assertRendererFontLicensesAreStaged(root)).toThrow(/SIL OPEN FONT LICENSE/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

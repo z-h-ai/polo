@@ -59,7 +59,6 @@ export type ChatAccessIssue =
   /** Journey #1: period quota exhausted. `quotaResetAt` carries the server's
    * reset fact; without it the banner stays promise-free. */
   | 'quota-exhausted'
-  | 'account-disabled'
   | 'ai-config-syncing'
   | 'ai-config-sync-failed'
 

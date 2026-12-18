@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import * as Icons from 'lucide-react'
+import { CloudOff, LoaderCircle, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { CatalogApp } from '@polo-ai/shared/admin'
 import type { ProductSpaceAppInstallState } from '@polo-ai/shared/protocol'
@@ -230,7 +230,7 @@ function AppDetail({
           onClick={() => onOpen(app)}
           data-testid="all-apps-inspector-primary"
         >
-          {installState?.state === 'installing' && <Icons.LoaderCircle className="animate-spin" />}
+          {installState?.state === 'installing' && <LoaderCircle className="animate-spin" />}
           {t('common.open')}
         </Button>
         {uninstallable && (
@@ -241,7 +241,7 @@ function AppDetail({
             onClick={() => onUninstall(app)}
             data-testid="all-apps-inspector-uninstall"
           >
-            <Icons.Trash2 />
+            <Trash2 />
             {t('homeApps.actions.uninstall')}
           </Button>
         )}
@@ -379,7 +379,7 @@ function AllAppsRow({
             onClick={() => onOpen(app)}
             data-testid={`all-apps-action-${identityKey}`}
           >
-            {installState?.state === 'installing' && <Icons.LoaderCircle className="animate-spin" />}
+            {installState?.state === 'installing' && <LoaderCircle className="animate-spin" />}
             {t('common.open')}
           </Button>
         )}
@@ -550,10 +550,10 @@ export function AllAppsView({
       })()}
 
       {loading && apps.length === 0 ? (
-        <div className="flex min-h-40 items-center justify-center"><Icons.LoaderCircle className="animate-spin" /></div>
+        <div className="flex min-h-40 items-center justify-center"><LoaderCircle className="animate-spin" /></div>
       ) : errorCode && apps.length === 0 ? (
         <div className="flex min-h-40 flex-col items-center justify-center text-center">
-          <Icons.CloudOff className="mb-3 size-6 text-muted-foreground" />
+          <CloudOff className="mb-3 size-6 text-muted-foreground" />
           <p className="text-sm font-medium" data-testid="all-apps-load-failed">
             {t('homeApps.allApps.loadFailed')}
           </p>

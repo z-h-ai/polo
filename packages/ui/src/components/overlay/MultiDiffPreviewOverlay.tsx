@@ -17,8 +17,11 @@ import * as React from 'react'
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import { PencilLine, FilePlus, X } from 'lucide-react'
 import { parseDiffFromFile, parsePatchFiles, type FileContents } from '@pierre/diffs'
-import { ShikiDiffViewer, getDiffStats } from '../code-viewer/ShikiDiffViewer'
-import { UnifiedDiffViewer, getUnifiedDiffStats } from '../code-viewer/UnifiedDiffViewer'
+// POO-414 R5: the @pierre/diffs renderers load through lazy boundaries of the
+// same name; stats only need the light diffs core.
+import { LazyShikiDiffViewer as ShikiDiffViewer } from '../code-viewer/LazyShikiDiffViewer'
+import { LazyUnifiedDiffViewer as UnifiedDiffViewer } from '../code-viewer/LazyUnifiedDiffViewer'
+import { getDiffStats, getUnifiedDiffStats } from '../code-viewer/diff-stats'
 import { DiffViewerControls } from '../code-viewer/DiffViewerControls'
 import { LANGUAGE_MAP } from '../code-viewer/language-map'
 import { PreviewOverlay, type BadgeVariant } from './PreviewOverlay'

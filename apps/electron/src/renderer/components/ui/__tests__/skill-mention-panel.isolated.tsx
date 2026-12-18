@@ -34,7 +34,7 @@ mock.module('@/components/ui/skill-avatar', () => ({
 setupI18n()
 await i18n.changeLanguage('zh-Hans')
 
-const { cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { I18nextProvider } = await import('react-i18next')
 const { InlineSkillMention } = await import('../skill-mention-menu')
 
@@ -105,11 +105,15 @@ describe('$ 面板 — POO-402 扁平单组', () => {
     expect(screen.getByTestId('flat-footer').textContent).toContain('技能')
   })
 
-  it('with a filter word the tail row AND the footer collapse (规则 13)', () => {
+  // POO-414 lazy-matcher semantics: `fb` has no substring hit, so the row
+  // appears once the lazy pinyin module lands and the panel's own bump
+  // recomputes the filter (the collapse rule itself is filter-driven and
+  // stable throughout).
+  it('with a filter word the tail row AND the footer collapse (规则 13)', async () => {
     renderPanel({ filter: 'fb' })
     // fb → 发布检查清单 only (pinyin initials).
+    await waitFor(() => expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(1))
     const rows = screen.getAllByTestId('skill-picker-row')
-    expect(rows).toHaveLength(1)
     expect(rows[0]!.getAttribute('title')).toBe('发布检查清单 — 上线前的检查项核对')
     expect(screen.queryByTestId('skill-picker-add')).toBeNull()
     expect(screen.queryByTestId('flat-footer')).toBeNull()

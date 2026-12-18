@@ -205,6 +205,8 @@ export const CHANNEL_MAP = {
   adminVerifyPhoneAuthCode: invoke(RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE),
   adminSetPassword: invoke(RPC_CHANNELS.admin.SET_PASSWORD),
   adminValidate: invoke(RPC_CHANNELS.admin.VALIDATE),
+  // POO-415: compute-selection cache warm-up (project landing page mount).
+  adminPrefetchComputeSelection: invoke(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
   adminLogout: invoke(RPC_CHANNELS.admin.LOGOUT),
   adminGetStatus: invoke(RPC_CHANNELS.admin.GET_STATUS),
   adminSyncConnections: invoke(RPC_CHANNELS.admin.SYNC_CONNECTIONS),
@@ -413,7 +415,7 @@ export const CHANNEL_MAP = {
   // POO-385: the upload engine — main-process streamed size+sha256 (prep),
   // the abort handle, and the throttled progress event stream.
   pcPrepareUpload: invokeCoded(RPC_CHANNELS.projectContext.PREPARE_UPLOAD),
-  pcCancelUpload: invoke(RPC_CHANNELS.projectContext.CANCEL_UPLOAD),
+  pcCancelUpload: invokeCoded(RPC_CHANNELS.projectContext.CANCEL_UPLOAD),
   onPcUploadProgress: listener(RPC_CHANNELS.projectContext.UPLOAD_PROGRESS),
   pcUpdateAsset: invokeCoded(RPC_CHANNELS.projectContext.UPDATE_ASSET),
   pcSetConfirmed: invokeCoded(RPC_CHANNELS.projectContext.SET_CONFIRMED),

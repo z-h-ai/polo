@@ -226,6 +226,9 @@ const electronApiExplicit: Record<string, unknown> = {
   adminValidate: async () => authenticated
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   // POO-401: the desktop-login flow is the only login path — INIT mints the
   // fixture flow and the first POLL approves it (openUrl is stubbed below).
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: true }),
@@ -389,10 +392,12 @@ const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@test
 const { default: App } = await import('../App')
 const defaultStatus = electronApiExplicit.adminGetStatus
 const defaultWorkspaces = electronApiExplicit.getWorkspaces
+const defaultSetupNeeds = electronApiExplicit.getSetupNeeds
 beforeEach(async () => {
   authenticated = false
   electronApiExplicit.adminGetStatus = defaultStatus
   electronApiExplicit.getWorkspaces = defaultWorkspaces
+  electronApiExplicit.getSetupNeeds = defaultSetupNeeds
   resetProductSpaceFixture()
   productSpaceState.bootstrap.mockReset()
   productSpaceState.bootstrap.mockImplementation(async () => 'ready')
@@ -484,6 +489,10 @@ describe('authenticated onboarding × real App initialization', () => {
     await assertHome()
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
     expect(electronApiExplicit.adminDesktopLoginPoll).not.toHaveBeenCalled()
+    // POO-415: a configured local store never blocks the gate on a connection
+    // sync — the sync happens only on the validate handler's version change
+    // and on space commits.
+    expect(electronApiExplicit.adminSyncConnections).not.toHaveBeenCalled()
   })
 
   it('POO-313: relaunch with stored memory enters the last-used space directly (multi-space, no select gate)', async () => {
@@ -508,8 +517,18 @@ describe('authenticated onboarding × real App initialization', () => {
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
   })
 
-  it('POO-144: bootstrap recovery of the last space publishes the commit and runs the scoped sync on top of the startup sync', async () => {
+  it('POO-144: bootstrap recovery of the last space publishes the commit and runs the scoped sync on top of the gate self-heal sync', async () => {
     authenticated = true
+    // POO-415: the startup gate only syncs when the local snapshot has no
+    // usable connection (the self-heal path). Present exactly that shape so
+    // the gate's own sync is in flight alongside the POO-144 scoped sync —
+    // the healthy-store path with NO startup sync is covered by the direct
+    // cold-boot test above.
+    electronApiExplicit.getSetupNeeds = async () => ({
+      isFullyConfigured: false, needsAdminLogin: false,
+      needsCredentials: false, needsBillingConfig: false,
+    })
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     // The real hook commits the recovered selection through
     // publishCommittedSelection, which dispatches this exact event — mirror it
     // inside the bootstrap fixture so the App-level subscription sees the
@@ -526,8 +545,9 @@ describe('authenticated onboarding × real App initialization', () => {
     })
     renderApp()
     await assertHome()
-    // Startup's unscoped sync (fence still null) + the scoped sync for the
-    // recovered space — the second call is the POO-144 subscription firing.
+    // The gate self-heal sync (no usable local connection) + the scoped sync
+    // for the recovered space — the second call is the POO-144 subscription
+    // firing.
     expect(electronApiExplicit.adminSyncConnections).toHaveBeenCalledTimes(2)
   })
 

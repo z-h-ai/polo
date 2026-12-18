@@ -18,4 +18,8 @@ export {
   type MarkdownPreviewSpec,
 } from './markdown-preview-helpers'
 export { ImageCardStack, type ImageCardStackProps, type ImageCardStackItem } from './ImageCardStack'
-export { TiptapMarkdownEditor, type TiptapMarkdownEditorProps, type MarkdownEngine } from './TiptapMarkdownEditor'
+// POO-414 R5: NOTHING from './TiptapMarkdownEditor' is re-exported here — the
+// editor AND its types live on '@polo-ai/ui/tiptap' only, so this barrel keeps
+// no reference to the module. (An explicit `export type … from` WOULD be
+// erased at compile time and cost no bundle bytes — excluding it keeps tiptap
+// types out of this barrel's API surface, not out of the bundle.)

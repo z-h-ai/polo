@@ -4,6 +4,8 @@
  * Copies the resources/ directory to dist/resources/.
  * All bundled assets (docs, themes, permissions, tool-icons) now live in resources/
  * which electron-builder handles natively via directories.buildResources.
+ * Also stages the renderer font license texts into dist/renderer/assets/fonts/
+ * (stageRendererFontLicenses — Vite never emits them, no code references them).
  *
  * At Electron startup, setBundledAssetsRoot(__dirname) is called, and then
  * getBundledAssetsDir('docs') resolves to <__dirname>/resources/docs/, etc.
@@ -51,10 +53,37 @@ export function stageResources(electronDir: string = process.cwd()): void {
   }
 }
 
+/**
+ * Font license texts that MUST ship with the installer (POO-414 R1): Inter and
+ * JetBrains Mono are OFL-1.1-licensed, and the license requires the license
+ * text to accompany any font distribution. The woff2 files reach dist because
+ * fonts.css imports them; the two .txt files are referenced by NO code, so
+ * Vite never emits them — this staging step is their only path into the
+ * package (dist/renderer/assets/fonts/, gated by
+ * scripts/assert-production-electron-output.ts).
+ */
+export const RENDERER_FONT_LICENSE_FILES: readonly string[] = [
+  'Inter-OFL.txt',
+  'JetBrainsMono-OFL.txt',
+] as const;
+
+export function stageRendererFontLicenses(electronDir: string = process.cwd()): void {
+  const sourceDir = join(electronDir, 'src', 'renderer', 'assets', 'fonts');
+  const destDir = join(electronDir, 'dist', 'renderer', 'assets', 'fonts');
+  mkdirSync(destDir, { recursive: true });
+  // copyFileSync throws on a missing source — fail the build closed rather
+  // than ship fonts without their license text.
+  for (const file of RENDERER_FONT_LICENSE_FILES) {
+    copyFileSync(join(sourceDir, file), join(destDir, file));
+  }
+  console.log('✓ Copied font license texts → dist/renderer/assets/fonts/');
+}
+
 if (import.meta.main) {
   if (!existsSync('resources')) {
     console.error('✗ resources/ not found — run from apps/electron');
     process.exit(1);
   }
   stageResources(process.cwd());
+  stageRendererFontLicenses(process.cwd());
 }

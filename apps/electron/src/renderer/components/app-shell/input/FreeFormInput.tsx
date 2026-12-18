@@ -938,6 +938,14 @@ export function FreeFormInput({
     return () => window.removeEventListener('craft:approve-plan-with-compact', handleApprovePlanWithCompact as unknown as EventListener)
   }, [sessionId, permissionMode, onPermissionModeChange, onSubmit, consumeInputDraftSnapshot])
 
+  // POO-415: the submit callback is read through a ref at call time — the
+  // caller's handleSubmit is un-memoized, so listing it as a dependency made
+  // this effect re-run on EVERY render and each run performed a synchronous
+  // getPendingPlanExecution round trip. The effect now re-arms only when the
+  // session changes; the compaction-complete listener is unchanged.
+  const pendingPlanSubmitRef = React.useRef(onSubmit)
+  pendingPlanSubmitRef.current = onSubmit
+
   // Reload recovery: Check for pending plan execution on mount.
   // If the page reloaded after compaction completed (awaitingCompaction = false),
   // we need to send the plan execution message that was interrupted by the reload.
@@ -975,7 +983,7 @@ export function FreeFormInput({
           planPath: pending.planPath,
           draftInput: pending.draftInputSnapshot,
         })
-        onSubmit(executionMessage, undefined)
+        pendingPlanSubmitRef.current(executionMessage, undefined)
 
         await window.electronAPI.sessionCommand(sessionId, {
           type: 'clearPendingPlanExecution',
@@ -1003,7 +1011,7 @@ export function FreeFormInput({
     return () => {
       window.removeEventListener('craft:compaction-complete', handleCompactionComplete as unknown as EventListener)
     }
-  }, [sessionId, onSubmit])
+  }, [sessionId])
 
   // Listen for craft:focus-input events (restore focus after popover/dropdown closes)
   React.useEffect(() => {
@@ -1905,6 +1913,14 @@ export function FreeFormInput({
       // Plain Enter is allowed to pass through (adds newline)
     }
     if (e.key === 'Escape') {
+      // POO-414 review: a zero-row trigger query (`$fb` / `/zlbz`) arms a
+      // pinyin-landing rerun in the slash/skill hooks while their panel is
+      // CLOSED — this Esc must count as an explicit dismiss (close() disarms
+      // the rerun) or the landing would pop a ghost panel over the draft.
+      // Unconditional and idempotent: with a panel OPEN the branches above
+      // already closed it and returned, so this only clears the armed rerun.
+      inlineSlash.close()
+      inlineSkill.close()
       // Skip blur if a popover/overlay is open — let the overlay handle ESC instead.
       // This prevents the input from consuming ESC when focus gets pulled back here
       // while a popover is still visible (portal DOM isolation means the event won't

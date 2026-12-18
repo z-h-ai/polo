@@ -111,4 +111,17 @@ describe('channel routing behavior', () => {
     expect(LOCAL_ONLY_CHANNELS.has(channel)).toBe(false)
     expect(isLocalOnly(channel)).toBe(false)
   })
+
+  test('the compute-selection warm-up routes to the workspace owner like sessions.CREATE (POO-415)', () => {
+    // The prefetch runs the SAME scoped resolver the first sessions.CREATE
+    // runs, so it must land on the same server the create will — pinning it
+    // REMOTE_ELIGIBLE keeps the warmed cache the one the create actually
+    // reads (an unclassified channel would silently fall through to the
+    // workspace client anyway; this pins the decision explicitly).
+    const channel = RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION
+    expect(REMOTE_ELIGIBLE_CHANNELS.has(channel)).toBe(true)
+    expect(LOCAL_ONLY_CHANNELS.has(channel)).toBe(false)
+    expect(isLocalOnly(channel)).toBe(false)
+    expect(REMOTE_ELIGIBLE_CHANNELS.has(RPC_CHANNELS.sessions.CREATE)).toBe(true)
+  })
 })

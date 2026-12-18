@@ -3573,6 +3573,29 @@ export const TurnCard = React.memo(function TurnCard({
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
 
+  // POO-416 review fix 2: once a completed card truly skips a render, every
+  // prop outside this comparator stays frozen at its LAST rendered value.
+  // The checks below cover the props that arrive late or flip while the
+  // card is complete — all cheap identity/primitive comparisons:
+  // - distillWriteDisabled: the POO-358 capability verdict lands after
+  //   mount; a frozen card would keep a historical distill card writable
+  //   (rule 16 violation) when the verdict says otherwise.
+  // - onDistillConfirm / onLoadRelated / onLoadRelatedEntry: a late project
+  //   binding swaps `undefined` for the host callbacks (ref-stable
+  //   identities inside useDistillEntries, so these only flip on the
+  //   binding itself).
+  // - sendMessageKey: the follow-up editor preference loads after mount;
+  //   a card mounted before the load kept the 'enter' default forever.
+  // - onBranch: the ChatDisplay handler reads state through a ref and keeps
+  //   a stable identity, so this only fires when the call-site
+  //   supportsBranching gate flips (branch affordance appears/disappears).
+  if (prev.distillWriteDisabled !== next.distillWriteDisabled) return false
+  if (prev.onDistillConfirm !== next.onDistillConfirm) return false
+  if (prev.onLoadRelated !== next.onLoadRelated) return false
+  if (prev.onLoadRelatedEntry !== next.onLoadRelatedEntry) return false
+  if (prev.sendMessageKey !== next.sendMessageKey) return false
+  if (prev.onBranch !== next.onBranch) return false
+
   // POO-331 S5 (D7 #3/#5): the transfer result row re-derives from the
   // transfer tool messages' RESULT — the「落定」rewrite re-delivers
   // `tool_result` for the SAME message id, and awaiting_user→executing is

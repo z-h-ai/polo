@@ -24,6 +24,8 @@ import { useTranslation } from 'react-i18next'
 import { GenUiCardRegistryBridge } from './components/tab-browser/GenUiCardRegistryBridge'
 import { CanvasPaneCard } from './components/app-shell/CanvasPane'
 import type { CanvasPaneApp } from '../shared/types'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles.
+import './fonts.css'
 import './index.css'
 
 // i18n before any React rendering — same explicit resolution as main.tsx:

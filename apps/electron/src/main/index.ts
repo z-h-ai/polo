@@ -1,6 +1,6 @@
 // Load user's shell environment first (before other imports that may use env)
 // This ensures tools like Homebrew, nvm, etc. are available to the agent
-import { loadShellEnv } from './shell-env'
+import { loadShellEnv, registerShellEnvBaseline } from './shell-env'
 loadShellEnv()
 
 import { disconnectCliManagedClient, shutdownCliManagedBrokers } from '@polo-ai/server-core/runtime/cli-managed-broker'
@@ -52,6 +52,10 @@ Sentry.setUser({ id: machineId })
 // Writes the app_start record and reports how the previous run ended; a stale
 // run marker means the last session crashed, was force-quit or lost power.
 const diagRun = initDiagEvents()
+// POO-413 (PERF-M1): the bootstrap entry enabled the V8 compile cache before
+// this bundle could load; with the log running, record its outcome (status
+// code and directory only — the handoff carries nothing else).
+recordStartupCompileCacheStatus()
 if (diagRun.prevRunExit === 'abnormal') {
   mainLog.warn(`[diag] previous run did not exit cleanly (started at ${diagRun.lastStartAt ?? 'unknown time'})`)
 }
@@ -125,7 +129,7 @@ import { registerPiModelResolver } from '@polo-ai/shared/config'
 import { getPiModelsForAuthProvider, getAllPiModels } from '@polo-ai/shared/config'
 import { initNotificationService, initBadgeIcon, initInstanceBadge, updateBadgeCount } from './notifications'
 import { checkForUpdatesOnLaunch, setAutoUpdateEventSink, isUpdating, setBeforeUpdateQuitHook } from './auto-update'
-import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
+import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, recordStartupCompileCacheStatus, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
 import { startErrorReportingForwarding } from './error-reporting'
 import { WsRpcClient, type EventSink } from '@polo-ai/server-core/transport'
 import { validateGitBashPath, checkVCRedistInstalled } from '@polo-ai/server-core/services'
@@ -242,6 +246,14 @@ if (isDebugMode) {
   // - binDir exposes wrapper commands (pdf-tool, docx-tool, ...)
   // - uvPlatformDir exposes raw `uv` for direct shell usage / debugging
   process.env.PATH = `${binDir}${delimiter}${uvPlatformDir}${delimiter}${process.env.PATH}`
+  // POO-413 review (H2): this process just layered its own bin dirs ON TOP of
+  // the shell PATH the loader applied. Re-anchor the shell-env refresh guard
+  // to the layered value — without it the guard (which compares against the
+  // raw cached-applied value) would refuse every fold-back, and a PATH that
+  // changed outside the hashed startup files would stay stale for this whole
+  // process. The layer prefix is remembered and kept in front when a fresh
+  // PATH folds in.
+  registerShellEnvBaseline(['PATH'])
 
   if (!bundledUvExists) {
     mainLog.warn('Bundled uv binary missing, CLI document tools may fail unless uv is available on PATH.', {

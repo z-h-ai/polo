@@ -10,8 +10,8 @@
  *   exact reason (insufficient credit keeps the role copy + legit recharge
  *   action; budget/payment/payer get their own honest classes);
  * - an available snapshot may clear ONLY a managed temporary billing latch —
- *   never a true HTTP-429 period quota, an account-disabled, a config state
- *   or anything the canonical provider-metered read cannot speak for;
+ *   never a true HTTP-429 period quota, a config state or anything the
+ *   canonical provider-metered read cannot speak for;
  * - anything unconfirmed (unknown states, unknown reasons) keeps the old
  *   latch and surfaces as a light failure feedback — never a fake success.
  *

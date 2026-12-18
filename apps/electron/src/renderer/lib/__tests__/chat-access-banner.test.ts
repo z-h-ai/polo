@@ -130,13 +130,11 @@ describe('decideChatAccessBanner (journey #1 classification matrix)', () => {
   test('non-billing issues keep their existing semantics (U2: no recheck on hard blocks)', () => {
     expect(decideChatAccessBanner({ issue: 'no-ai-service' }, { canOpenPayment: true }))
       .toMatchObject({ variant: 'info', messageKey: 'chat.statusBanner.noAiService' })
-    expect(decideChatAccessBanner({ issue: 'account-disabled' }, { canOpenPayment: true }))
-      .toMatchObject({ variant: 'destructive', messageKey: 'chat.statusBanner.accountDisabled' })
     expect(decideChatAccessBanner({ issue: 'ai-config-syncing' }, { canOpenPayment: false }))
       .toMatchObject({ variant: 'info', messageKey: 'chat.statusBanner.aiConfigSyncing' })
     expect(decideChatAccessBanner({ issue: 'ai-config-sync-failed' }, { canOpenPayment: false }))
       .toMatchObject({ variant: 'destructive', messageKey: 'chat.statusBanner.aiConfigSyncFailed', action: 'retry-ai-config-sync' })
-    for (const issue of ['account-disabled', 'ai-config-syncing', 'ai-config-sync-failed'] as const) {
+    for (const issue of ['ai-config-syncing', 'ai-config-sync-failed'] as const) {
       expect(decideChatAccessBanner({ issue }, { canOpenPayment: true })?.secondaryAction).toBeUndefined()
     }
   })

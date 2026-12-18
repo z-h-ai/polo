@@ -708,7 +708,6 @@
   "chat.skillPicker.systemTag": "システム",
   "chat.sourcesCount": "{{count}} 件のソース",
   "chat.sourcesTooltip": "ソース",
-  "chat.statusBanner.accountDisabled": "This account has been disabled. Please contact your administrator. The current conversation is preserved.",
   "chat.statusBanner.aiConfigSyncFailed": "AI configuration sync failed",
   "chat.statusBanner.aiConfigSyncing": "Syncing the AI configuration for this space…",
   "chat.statusBanner.billingBudgetExhausted": "このスペースの期間予算を使い切りました。現在、送信は一時停止中です。",
