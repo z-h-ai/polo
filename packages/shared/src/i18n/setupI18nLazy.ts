@@ -147,8 +147,10 @@ export async function loadLanguagePack(instance: I18nInstance, lng: string): Pro
   }
   const messages = await new Promise<Record<string, string>>((resolve, reject) => {
     backend.read(lng, DEFAULT_NAMESPACE, (err, data) => {
-      if (!err && data) {
-        resolve(data);
+      // This backend only ever delivers a flat message table (or an error) —
+      // the cast narrows ReadCallback's wider `ResourceKey` shape.
+      if (!err && data && typeof data !== "string") {
+        resolve(data as Record<string, string>);
       } else {
         reject(err instanceof Error ? err : new Error(typeof err === "string" ? err : `locale chunk for language "${lng}" failed to load`));
       }

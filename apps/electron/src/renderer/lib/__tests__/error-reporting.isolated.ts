@@ -43,9 +43,9 @@ const freshUrlChunk = {
 // stands in for the browser's real import of the fresh url (the chunk is
 // really there; the original fetch failure was transient). Everything else —
 // `failedChunkUrl`'s message parsing, the per-url memo, the `?retry=` suffix,
-// `pickChunkExport`'s namespace shapes — is the production code.
-// @ts-expect-error — deep source import of a sibling workspace package, the
-// established test-only pattern (see FileTabContent.isolated.ts).
+// `pickChunkExport`'s namespace shapes — is the production code. The deep
+// source import of a sibling workspace package is the established test-only
+// pattern (see FileTabContent.isolated.ts).
 const realLazyBoundary = await import(
   fileURLToPath(new URL('../../../../../../packages/ui/src/components/lazy/LazyBoundary.tsx', import.meta.url))
 )
