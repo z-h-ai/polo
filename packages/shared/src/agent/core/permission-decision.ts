@@ -125,6 +125,12 @@ export interface ApplyPermissionDecisionInput {
   permissionManager: PermissionDecisionSessionStore;
   /** Bound project/workspace scope; `null` = no persistent memory. */
   scope: RememberedGrantScope | null;
+  /**
+   * POO-425 (real-client e2e): 「允许一次」 on a memory-capable location
+   * card hands its folder keys to the agent, which covers the same roots for
+   * the rest of the current turn.
+   */
+  onAllowOnceForTurn?: (folderKeys: string[]) => void;
   /** Test seam: defaults to the process-wide remembered-grants store. */
   projectStore?: Pick<RememberedGrantsStore, 'add'>;
 
@@ -146,7 +152,21 @@ export function applyPermissionDecision(input: ApplyPermissionDecisionInput): Ap
   const level = toGrantLevel(input.allowed, input.alwaysAllow, input.options);
   input.onDebug?.(`Permission decision: level=${level}, promptType=${input.promptType ?? '(none)'}`);
 
-  if (level === 'deny' || level === 'once') {
+  if (level === 'deny') return { level, projectWritten: false };
+
+  if (level === 'once') {
+    // POO-425 (real-client e2e): one user ask must not raise a card per
+    // tool call. 「允许一次」 on a location card that OFFERS memory covers
+    // the same roots until the next human turn; ask-once-only cards (delete
+    // / move, whole-computer search) and legacy cards write nothing.
+    if (
+      input.grant?.session === true
+      && input.promptType === 'local_folder_access'
+      && input.folderKeys
+      && input.folderKeys.length > 0
+    ) {
+      input.onAllowOnceForTurn?.(input.folderKeys);
+    }
     return { level, projectWritten: false };
   }
 

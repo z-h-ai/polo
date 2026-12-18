@@ -404,6 +404,12 @@ export abstract class BaseAgent implements AgentBackend {
    */
   private rememberedGrantScope: RememberedGrantScope | null = null;
   /**
+   * POO-425 (real-client e2e): location roots the user allowed with
+   * 「允许一次」 in the CURRENT human turn — 「允许一次」 covers the rest of
+   * the request. Cleared when the next human turn starts.
+   */
+  private turnRememberedFolders: string[] = [];
+  /**
    * POO-365: the invocation source bound to the turn that is actually
    * starting. `null` (= never set — bare test constructions) is treated as
    * internal: no designation collection, no folder card.
@@ -565,6 +571,8 @@ export abstract class BaseAgent implements AgentBackend {
    * spawn_session turns.
    */
   protected collectTurnDesignations(message: string, attachments?: FileAttachment[]): void {
+    // A new human turn starts: last turn's 「允许一次」 allowances end with it.
+    this.turnRememberedFolders = [];
     this.noteRecentUserMessage(message);
     this.ensureDesignationCache();
     for (const attachment of attachments ?? []) {
@@ -597,6 +605,18 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
+   * POO-425 (real-client e2e): 「允许一次」 on a location card — remember
+   * its roots for the rest of the current turn (see `turnRememberedFolders`).
+   */
+  protected rememberFoldersForTurn(folderKeys: readonly string[]): void {
+    for (const key of folderKeys) {
+      if (typeof key === 'string' && key.trim() && !this.turnRememberedFolders.includes(key)) {
+        this.turnRememberedFolders.push(key);
+      }
+    }
+  }
+
+  /**
    * POO-365/POO-425: assemble the pipeline's scope context. The recent-user-
    * message ring buffer and the designation cache feed the literal-path
    * designation; the session folder memory and the persistent grant scope
@@ -618,6 +638,7 @@ export abstract class BaseAgent implements AgentBackend {
       recentUserMessages: this.recentUserMessages.length > 0 ? [...this.recentUserMessages] : undefined,
       designationCache: this.designationCache ?? undefined,
       rememberedGrantScope: attended ? this.rememberedGrantScope : null,
+      turnRememberedFolders: attended && this.turnRememberedFolders.length > 0 ? [...this.turnRememberedFolders] : undefined,
       allowAskingUser: this.allowLocalFolderAsking,
     };
   }
@@ -1266,6 +1287,7 @@ ${formattedMessages}
     // agent starts with an empty buffer and a fresh designation cache, same
     // as the DesignationStore.
     this.recentUserMessages = [];
+    this.turnRememberedFolders = [];
     this.designationCache = null;
 
     // Disconnect MCP pool to avoid connection leaks

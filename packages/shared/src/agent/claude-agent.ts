@@ -1258,6 +1258,7 @@ export class ClaudeAgent extends BaseAgent {
         rememberKey: pending.rememberKey,
         permissionManager: this.permissionManager,
         scope: this.getRememberedGrantScope() ?? null,
+        onAllowOnceForTurn: (folderKeys) => this.rememberFoldersForTurn(folderKeys),
         onDebug: (message) => this.debug(message),
       };
       applyPermissionDecision(decisionInput);

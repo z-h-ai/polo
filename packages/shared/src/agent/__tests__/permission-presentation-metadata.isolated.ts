@@ -1288,3 +1288,109 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
     });
   });
 });
+
+// ============================================================
+// POO-425 real-client follow-up: 「允许一次」 covers the rest of the
+// current turn (one user ask must not raise a card per tool call).
+// ============================================================
+describe('POO-425 real-client follow-up: 「允许一次」 covers the rest of the turn', () => {
+  it('Claude: once → the same-turn call is auto-allowed, the next human turn asks again, nothing is remembered', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'poo425-claude-once-'));
+    const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+    const agent = new ClaudeAgent({
+      ...createMockBackendConfig({
+        workspace: createMockWorkspace({ rootPath: root }),
+        session: createMockSession({ id: `${TEST_SESSION_ID}-once`, workspaceRootPath: root, workingDirectory: root }),
+        canonicalSkills: authority,
+      }),
+      sessionCallbackOwnerToken: 'poo425-claude-once-owner',
+    });
+    try {
+      (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+      const requests: PermissionRequestPayload[] = [];
+      agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+        requests.push(request);
+        // The card's 「允许一次」 path.
+        agent.respondToPermission(request.requestId, true, false);
+      };
+
+      duringQuery = async (options) => {
+        const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+        const call = (id: string) => hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: id, tool_input: APP_FOLDER_INPUT }, id, {}) as Promise<{ continue: boolean }>;
+
+        // First touch → one card, answered 允许一次.
+        expect((await call('poo425-o1')).continue).toBe(true);
+        expect(requests).toHaveLength(1);
+        expect(requests[0]!.grant).toEqual({ session: true, project: false });
+
+        // Same human turn → no second card.
+        const before = requests.length;
+        expect((await call('poo425-o2')).continue).toBe(true);
+        expect(requests.length).toBe(before);
+
+        // Next human turn → the allowance is gone.
+        (agent as unknown as { collectTurnDesignations: (message: string) => void }).collectTurnDesignations('下一轮的请求');
+        expect((await call('poo425-o3')).continue).toBe(true);
+        expect(requests.length).toBe(before + 1);
+      };
+
+      await drain(agent.chat('allow once probe'));
+      expect(requests).toHaveLength(2);
+      const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
+      // Nothing persisted: not the session folder memory, not the whitelists.
+      expect(pm.isFolderRemembered(APP_FOLDER_ROOT)).toBe(false);
+      expect(pm.getWhitelistedCommands().size).toBe(0);
+    } finally {
+      duringQuery = undefined;
+      agent.destroy();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('Pi: once → the same-turn call is auto-allowed, the next human turn asks again', async () => {
+    const agent = new PiAgent({
+      provider: 'pi',
+      workspace: { id: 'ws-poo365', name: 'Poo365', rootPath: '/tmp/poo365-pi' } as never,
+      session: {
+        id: `${TEST_SESSION_ID}-pi-once`,
+        workspaceRootPath: '/tmp/poo365-pi',
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+      } as never,
+      isHeadless: true,
+    });
+    try {
+      initializeModeState(`${TEST_SESSION_ID}-pi-once`, 'ask');
+      (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+      const requests: PermissionRequestPayload[] = [];
+      agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+        requests.push(request);
+        agent.respondToPermission(request.requestId, true, false);
+      };
+      const sent: Array<Record<string, unknown>> = [];
+      (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+      const handler = (agent as unknown as {
+        handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        collectTurnDesignations: (message: string) => void;
+      });
+
+      await handler.handlePreToolUseRequest({ requestId: 'pi-once-1', toolName: 'Read', input: APP_FOLDER_INPUT });
+      expect(requests).toHaveLength(1);
+      expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-once-1', action: 'allow' });
+
+      const before = requests.length;
+      await handler.handlePreToolUseRequest({ requestId: 'pi-once-2', toolName: 'Read', input: APP_FOLDER_INPUT });
+      expect(requests.length).toBe(before);
+      expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-once-2', action: 'allow' });
+
+      handler.collectTurnDesignations('下一轮的请求');
+      await handler.handlePreToolUseRequest({ requestId: 'pi-once-3', toolName: 'Read', input: APP_FOLDER_INPUT });
+      expect(requests.length).toBe(before + 1);
+      const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
+      expect(pm.isFolderRemembered(APP_FOLDER_ROOT)).toBe(false);
+    } finally {
+      agent.destroy();
+      cleanupModeState(`${TEST_SESSION_ID}-pi-once`);
+    }
+  });
+});

@@ -232,3 +232,61 @@ describe('store input validation (review L5, end to end)', () => {
     expect(scopeKeyOf(SCOPE)).toBeDefined();
   });
 });
+
+describe('「允许一次」 on a location card covers the rest of the turn (real-client follow-up)', () => {
+  const pm = new PermissionManager({
+    sessionId: 'allow-once-turn',
+    permissionMode: 'allow-all',
+    workspaceRootPath: tmpdir(),
+    workingDirectory: tmpdir(),
+    activeSourceSlugs: [],
+  } as never);
+
+  function decide(overrides: Partial<Parameters<typeof applyPermissionDecision>[0]>) {
+    const seen: string[][] = [];
+    applyPermissionDecision({
+      allowed: true,
+      alwaysAllow: false,
+      toolName: 'Read',
+      command: '',
+      baseCommand: '',
+      permissionManager: pm,
+      scope: null,
+      onAllowOnceForTurn: (keys) => seen.push(keys),
+      ...overrides,
+    });
+    return seen;
+  }
+
+  it('a memory-capable location card hands its folder keys to the agent', () => {
+    expect(decide({
+      promptType: 'local_folder_access',
+      folderKeys: ['/Users/me/Library/Containers/com.a'],
+      grant: { session: true, project: false },
+    })).toEqual([['/Users/me/Library/Containers/com.a']]);
+  });
+
+  it('ask-once-only cards (delete / move, whole-computer search) hand over nothing', () => {
+    expect(decide({
+      promptType: 'local_folder_access',
+      folderKeys: ['/Users/me/Library/Containers/com.a'],
+      grant: { session: false, project: false },
+    })).toEqual([]);
+    expect(decide({ promptType: 'computer_search', folderKeys: ['/x'], grant: { session: false, project: false } })).toEqual([]);
+  });
+
+  it('legacy cards (no grant) and non-location cards are unchanged', () => {
+    expect(decide({ promptType: 'local_folder_access', folderKeys: ['/Users/me/Downloads'] })).toEqual([]);
+    expect(decide({ promptType: 'bash', command: 'npm test', baseCommand: 'npm', grant: { session: true, project: false } })).toEqual([]);
+  });
+
+  it('session / project levels never use the turn path', () => {
+    expect(decide({
+      allowed: true,
+      alwaysAllow: true,
+      promptType: 'local_folder_access',
+      folderKeys: ['/Users/me/Library/Containers/com.a'],
+      grant: { session: true, project: false },
+    })).toEqual([]);
+  });
+});

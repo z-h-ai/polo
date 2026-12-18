@@ -730,6 +730,14 @@ export interface LocalAccessGuardInput {
    */
   rememberedGrantScope?: RememberedGrantScope | null;
   /**
+   * POO-425 (real-client e2e): location roots the user allowed with
+   * 「允许一次」 in the CURRENT human turn. 「允许一次」 covers the rest of
+   * the request — one user ask («read the quote in WeChat») must not produce
+   * a card for the listing, the search and the read. Cleared when the next
+   * human turn starts; never consulted for delete/move commands.
+   */
+  turnRememberedFolders?: readonly string[];
+  /**
    * Capability bit (rules 11/12/13): may this session show the in-app confirm
    * card, i.e. is a user present? POO-412: when strictly true and the
    * effective mode is NOT ask, it also lets a `local_folder_access`
@@ -967,6 +975,20 @@ function sessionFolderMemoryHas(
   });
 }
 
+/**
+ * POO-425 (real-client e2e): whether `root` is, or lies under, one of the
+ * roots allowed with 「允许一次」 earlier in the current turn. Same `/`
+ * boundary as the session memory (`com.a` never covers `com.ab`).
+ */
+function turnFolderCovers(turnFolders: readonly string[] | undefined, root: string): boolean {
+  if (!turnFolders || turnFolders.length === 0) return false;
+  const want = foldTargetRoot(root);
+  return turnFolders.some((entry) => {
+    const base = foldTargetRoot(entry);
+    return base !== '' && (want === base || want.startsWith(base.endsWith('/') ? base : base + '/'));
+  });
+}
+
 /** Fold a target root for same-root comparison (POO-425 L8 grouping). */
 function foldTargetRoot(root: string): string {
   return (normalizeAccessPath(root) || root).toLowerCase();
@@ -1036,8 +1058,16 @@ function evaluateLocalAccessScope(
     // recentUserMessages (rule 12: ask-tier positions are always refused),
     // while the structured sources keep applying.
     const attended = localAccess.allowAskingUser === true;
+    // POO-425 (review r2 Q-C, follow-up): a command that deletes / moves /
+    // copies inside an ask-first location consults NO location memory — not
+    // the session memory, not the project grants, not this turn's
+    // 「允许一次」 — it asks every time. Literal designation (rule 10) still
+    // applies: a path the user typed is the user's own instruction.
+    const command = typeof input.command === 'string' ? input.command : undefined;
+    const forbidsLocationMemory =
+      isBashLikeTool(toolName) && typeof command === 'string' && bashCommandForbidsLocationMemory(command);
     const rememberedLocations =
-      attended && localAccess.rememberedGrantScope
+      attended && !forbidsLocationMemory && localAccess.rememberedGrantScope
         ? projectRememberedLocationRoots(localAccess.rememberedGrantScope)
         : [];
 
@@ -1048,7 +1078,7 @@ function evaluateLocalAccessScope(
       workingDirectory: ctx.workingDirectory,
       attachmentPaths: localAccess.attachmentPaths,
       designatedPaths: localAccess.designatedPaths,
-      rememberedFolders: attended ? localAccess.rememberedFolders : undefined,
+      rememberedFolders: attended && !forbidsLocationMemory ? localAccess.rememberedFolders : undefined,
       lastCdTarget: localAccess.lastCdTarget,
       recentUserMessages: attended ? localAccess.recentUserMessages : [],
       designationCache: localAccess.designationCache,
@@ -1081,7 +1111,6 @@ function evaluateLocalAccessScope(
       const folders = result.folders ?? [];
       if (folders.length === 0) return null;
       const folderKeys = [...folders];
-      const command = typeof input.command === 'string' ? input.command : undefined;
       // The pipeline's own `~` expansion (step 5a) has not run yet — expand
       // for the prompt path here so an approved call executes expanded.
       const pathExpansion = expandToolPaths(toolName, input, onDebug);
@@ -1102,7 +1131,6 @@ function evaluateLocalAccessScope(
     // session memory nor the project grants ever covers it (the classifier
     // skips them for this tier as well).
     if (target.kind === 'computer_search') {
-      const command = typeof input.command === 'string' ? input.command : undefined;
       onDebug?.(`Local access guard: confirming ${toolName} — computer search`);
       return {
         type: 'prompt',
@@ -1132,14 +1160,27 @@ function evaluateLocalAccessScope(
       seenRoots.add(key);
       roots.push(t.root);
     }
-    if (attended && roots.every((root) => sessionFolderMemoryHas(localAccess.rememberedFolders, root))) {
+    // POO-425 (real-client e2e): 「允许一次」 earlier in this turn covers the
+    // same roots for the rest of the request.
+    if (
+      attended
+      && !forbidsLocationMemory
+      && roots.every((root) => turnFolderCovers(localAccess.turnRememberedFolders, root))
+    ) {
+      onDebug?.(`Local access guard: ${target.kind} allowed without card (allowed once this turn) — ${roots.join(', ')}`);
+      return null;
+    }
+    if (
+      attended
+      && !forbidsLocationMemory
+      && roots.every((root) => sessionFolderMemoryHas(localAccess.rememberedFolders, root))
+    ) {
       onDebug?.(`Local access guard: ${target.kind} allowed without card (remembered) — ${roots.join(', ')}`);
       return null;
     }
 
     const names = [...new Set(group.map((t) => displayTargetName(t)))];
     const label = names.join('、');
-    const command = typeof input.command === 'string' ? input.command : undefined;
     // The pipeline's own `~` expansion (step 5a) has not run yet — expand
     // for the prompt path here so an approved call executes expanded.
     const pathExpansion = expandToolPaths(toolName, input, onDebug);
@@ -1161,10 +1202,7 @@ function evaluateLocalAccessScope(
     // (the project button only appears when a scope is bound).
     // POO-425 (review r2 Q-C): a Bash command that deletes / moves / copies
     // never offers ANY memory level — every click of such a card asks again.
-    const noMemory =
-      isBashLikeTool(toolName) &&
-      typeof command === 'string' &&
-      bashCommandForbidsLocationMemory(command);
+    const noMemory = forbidsLocationMemory;
     const persistable = !noMemory && roots.length === 1 && !group.some((t) => t.parentDir === true);
     const projectGrant = persistable && localAccess.rememberedGrantScope != null;
     const projectTarget: PermissionGrantTarget | undefined = !projectGrant
