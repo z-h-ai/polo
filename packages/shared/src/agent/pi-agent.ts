@@ -184,7 +184,16 @@ import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type Age
 
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
-import { LOCAL_ACCESS_GUIDANCE } from './core/local-access-scope.ts';
+import {
+  applyPermissionDecision,
+  isUnattendedGatedPromptType,
+  permissionDenialReason,
+  requestDeniedReason,
+  unattendedRequestReason,
+  type ApplyPermissionDecisionInput,
+} from './core/permission-decision.ts';
+import type { PermissionGrantOptions } from '@polo-ai/core/types';
+import type { RememberedGrant } from './core/remembered-grants.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
 import { getRtkEnabled, getBrowserToolEnabled, getContextStablePrefixEnabled, getContextOnDemandSetting, type ContextOnDemandSetting } from '../config/storage.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
@@ -734,6 +743,11 @@ export class PiAgent extends BaseAgent {
     promptType?: string;
     /** POO-365: 'local_folder_access' only — the folder keys "Always Allow" remembers. */
     folderKeys?: string[];
+    /** POO-425 (rule 14): the answer lands through the shared applyPermissionDecision. */
+    command: string;
+    baseCommand: string;
+    grant?: PermissionGrantOptions;
+    rememberKey?: Omit<RememberedGrant, 'createdAt'>;
   }> = new Map();
 
   // Pending tool executions (correlation map for subprocess tool_execute_request -> main process -> tool_execute_response)
@@ -2289,13 +2303,15 @@ export class PiAgent extends BaseAgent {
    * session is unattended in any mode (rule 14); only a non-ask mode with an
    * attended session skips the card (rule 13).
    *
-   * `local_folder_access` rules (POO-365 rules 07/08/11):
-   * - capability bit false, or no handler → deny with the unattended guidance
-   *   BEFORE any card is created. The legacy "no handler → allow" fail-open
-   *   must never apply to a folder card.
-   * - with a handler → one card, `canRememberForSession: true` + folderKeys;
-   *   "Always Allow" remembers the FOLDER KEYS (never a command whitelist).
-   * - deny → the guidance text (rule 07) instead of the generic message.
+   * POO-425 (rules 12/14): the three asking card types (`local_folder_access`,
+   * `computer_search`, `catastrophic_command`) fail CLOSED when the capability
+   * bit is false or no handler exists — the model gets the unattended
+   * guidance and the turn continues. All other types keep the legacy "no
+   * handler → allow" fail-open.
+   *
+   * - with a handler → one card carrying `subject` / `grant` (rule 03/14);
+   *   `canRememberForSession` is `grant.session` — the SAME source as Claude.
+   * - deny → the target-aware guidance text (rule 07) for the asking types.
    */
   private async respondToPromptCheckResult(
     respond: (response: Record<string, unknown>) => Promise<void>,
@@ -2303,17 +2319,15 @@ export class PiAgent extends BaseAgent {
     checkResult: Extract<PreToolUseCheckResult, { type: 'prompt' }>,
     effectiveToolName: string
   ): Promise<void> {
-    const isFolderAccess = checkResult.promptType === 'local_folder_access';
-    const folderList = (checkResult.folderKeys ?? []).join(', ');
-    const folderDenyReason = LOCAL_ACCESS_GUIDANCE.denied(folderList);
-    const denyReason = isFolderAccess ? folderDenyReason : 'Permission denied by user.';
+    const gated = isUnattendedGatedPromptType(checkResult.promptType);
+    const denyReason = gated ? requestDeniedReason(checkResult) : 'Permission denied by user.';
 
-    if (!this.onPermissionRequest || (isFolderAccess && !this.allowLocalFolderAsking)) {
-      if (isFolderAccess) {
-        // Rule 11: unattended (or handler-less) sessions fail CLOSED — the
+    if (!this.onPermissionRequest || (gated && !this.allowLocalFolderAsking)) {
+      if (gated) {
+        // Rule 12: unattended (or handler-less) sessions fail CLOSED — the
         // model gets the remediation guidance and the turn continues.
-        this.debug(`PreToolUse: local folder access denied without card (canAsk=${this.allowLocalFolderAsking}, hasHandler=${!!this.onPermissionRequest}): ${folderList}`);
-        await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: LOCAL_ACCESS_GUIDANCE.unattended(folderList) });
+        this.debug(`PreToolUse: ${checkResult.promptType} denied without card (canAsk=${this.allowLocalFolderAsking}, hasHandler=${!!this.onPermissionRequest})`);
+        await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: unattendedRequestReason(checkResult) });
         return;
       }
       // No permission handler — allow (legacy behavior for other types)
@@ -2328,6 +2342,11 @@ export class PiAgent extends BaseAgent {
     const permRequestId = `pi-perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.debug(`PreToolUse: Prompting user for ${effectiveToolName} - ${checkResult.description}`);
 
+    const command = checkResult.command ?? '';
+    const baseCommand = checkResult.promptType === 'bash'
+      ? this.permissionManager.getBaseCommand(command)
+      : effectiveToolName;
+
     // Wait for user response via pendingPermissions
     const permissionPromise = new Promise<boolean>((resolve) => {
       this.pendingPermissions.set(permRequestId, {
@@ -2335,6 +2354,10 @@ export class PiAgent extends BaseAgent {
         toolName: effectiveToolName,
         promptType: checkResult.promptType,
         folderKeys: checkResult.folderKeys,
+        command,
+        baseCommand,
+        grant: checkResult.grant,
+        rememberKey: checkResult.rememberKey,
       });
     });
 
@@ -2355,19 +2378,27 @@ export class PiAgent extends BaseAgent {
       approvalTtlSeconds: checkResult.approvalTtlSeconds,
       folderKeys: checkResult.folderKeys,
       folderPaths: checkResult.folderPaths,
-      // POO-179: Pi ignores `_alwaysAllow` in respondToPermission, so the
-      // origin metadata states false — the UI must not promise a session
-      // memory this backend will not honor.
-      // POO-365 exception: a folder card's "Always Allow" IS honored (the
-      // folder keys enter the per-session folder memory), so it states true.
-      canRememberForSession: isFolderAccess ? true : false,
+      subject: checkResult.subject,
+      grant: checkResult.grant,
+      // POO-425 (rule 14): BOTH backends derive the presentation metadata
+      // from the same grant — the UI promises exactly what respond honors.
+      canRememberForSession: checkResult.grant?.session === true,
     });
 
     const allowed = await permissionPromise;
     this.pendingPermissions.delete(permRequestId);
 
     if (!allowed) {
-      await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: denyReason });
+      // POO-425 review L9: when the SM's second line of defense resolves
+      // this card as denied because the session turned unattended
+      // mid-flight, the model must get the rule-12 unattended guidance —
+      // not 「User did not allow this」 for a card nobody ever saw.
+      await respond({
+        type: 'pre_tool_use_response',
+        requestId,
+        action: 'block',
+        reason: permissionDenialReason(checkResult, this.allowLocalFolderAsking, denyReason),
+      });
       return;
     }
 
@@ -4215,21 +4246,37 @@ export class PiAgent extends BaseAgent {
   /**
    * Respond to a pending permission request.
    * Permission checking now happens in the main process, so this resolves locally.
+   *
+   * POO-425 (rule 14): Pi previously dropped `alwaysAllow` for every
+   * non-folder type; the answer now lands through the shared
+   * `applyPermissionDecision`, exactly like Claude.
    */
-  respondToPermission(requestId: string, allowed: boolean, _alwaysAllow?: boolean): void {
+  respondToPermission(
+    requestId: string,
+    allowed: boolean,
+    alwaysAllow?: boolean,
+    options?: import('../protocol/dto.ts').PermissionResponseOptions,
+  ): void {
     const pending = this.pendingPermissions.get(requestId);
     if (pending) {
       this.pendingPermissions.delete(requestId);
-      // POO-365 (rules 07/08) — the ONE honored `_alwaysAllow` on the Pi
-      // backend: a folder card's "Always Allow" writes the FOLDER KEYS into
-      // the per-session folder memory. It never touches the command/domain
-      // whitelists (Pi keeps ignoring `_alwaysAllow` for every other type).
-      if (allowed && _alwaysAllow && pending.promptType === 'local_folder_access') {
-        for (const key of pending.folderKeys ?? []) {
-          this.permissionManager.rememberFolder(key);
-          this.debug(`Scope guard: folder "${key}" remembered for this session`);
-        }
-      }
+      const decisionInput: ApplyPermissionDecisionInput = {
+        allowed,
+        alwaysAllow: alwaysAllow ?? false,
+        ...(options !== undefined ? { options } : {}),
+        promptType: pending.promptType,
+        toolName: pending.toolName,
+        command: pending.command,
+        baseCommand: pending.baseCommand,
+        folderKeys: pending.folderKeys,
+        grant: pending.grant,
+        rememberKey: pending.rememberKey,
+        permissionManager: this.permissionManager,
+        scope: this.getRememberedGrantScope() ?? null,
+        onAllowOnceForTurn: (folderKeys) => this.rememberFoldersForTurn(folderKeys),
+        onDebug: (message) => this.debug(message),
+      };
+      applyPermissionDecision(decisionInput);
       pending.resolve(allowed);
     }
   }

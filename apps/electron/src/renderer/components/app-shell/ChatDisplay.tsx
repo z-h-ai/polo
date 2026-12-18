@@ -1896,12 +1896,20 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     if ((response.type === 'permission' || response.type === 'admin_approval') && pendingPermission && onRespondToPermission) {
       if (response.type === 'permission') {
         const permResponse = response as PermissionResponse
+        // POO-425: forward response options (「以后都不再问」 sends
+        // `persistent: true`); browser_action keeps its digest/phase payload.
+        const options = (permResponse.browserActionDigest || permResponse.options)
+          ? {
+              ...(permResponse.browserActionDigest ? { browserActionDigest: permResponse.browserActionDigest, browserActionPhase: permResponse.browserActionPhase } : {}),
+              ...permResponse.options,
+            }
+          : undefined
         onRespondToPermission(
           pendingPermission.sessionId,
           pendingPermission.requestId,
           permResponse.allowed,
           permResponse.alwaysAllow,
-          permResponse.browserActionDigest ? {browserActionDigest:permResponse.browserActionDigest,browserActionPhase:permResponse.browserActionPhase} : undefined
+          options
         )
         return
       }

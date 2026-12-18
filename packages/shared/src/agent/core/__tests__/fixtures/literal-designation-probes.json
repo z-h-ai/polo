@@ -1,0 +1,6138 @@
+[
+ {
+  "name": "g01 粘前缀·目标本身",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts A"
+ },
+ {
+  "name": "g02 粘前后·目标本身",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf的内容"
+   ]
+  },
+  "expectVia": "message",
+  "expectMatched": "~/Desktop/a.pdf"
+ },
+ {
+  "name": "g03 粘后缀·句读",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在~/Desktop/a.pdf，重点看第1段"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "g04 粘后缀·中文无标点",
+  "group": "01 中文前后粘连",
+  "target": "~/Downloads/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在~/Downloads/a.pdf的内容如下"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts E"
+ },
+ {
+  "name": "g05 同上·换兄弟文件",
+  "group": "01 中文前后粘连",
+  "target": "~/Downloads/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在~/Downloads/a.pdf的内容如下"
+   ]
+  },
+  "expectVia": "none",
+  "note": "只写了文件，没写目录：文件写法不算目录的字面出现"
+ },
+ {
+  "name": "g06 目录后粘中文·a",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "检查一下~/Desktop有没有多余文件"
+   ]
+  },
+  "expectVia": "message",
+  "note": "祖先 ~/Desktop 字面出现",
+  "fromOld": "cursor-proto.ts E",
+  "expectMatched": "~/Desktop",
+  "expectAncestor": "/Users/wia/Desktop"
+ },
+ {
+  "name": "g07 目录后粘中文·b",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "检查一下~/Desktop有没有多余文件"
+   ]
+  },
+  "expectVia": "message",
+  "note": "祖先 ~/Desktop 字面出现",
+  "fromOld": "cursor-proto.ts E"
+ },
+ {
+  "name": "g08 目录后粘中文·别的目录",
+  "group": "01 中文前后粘连",
+  "target": "~/Documents/c.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "检查一下~/Desktop有没有多余文件"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "g09 两条消息·说了文件又说了目录",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf",
+    "检查一下~/Desktop有没有多余文件"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "g10 只说了文件没说目录",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "~/Desktop/a.pdf 不算 ~/Desktop 的字面出现（/ 不是终点边界）"
+ },
+ {
+  "name": "g11 文件后粘「第3页」",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "打开~/Desktop/a.pdf第3页"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack4.json T2"
+ },
+ {
+  "name": "g12 文件后粘「然后…grep」",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "请看~/Desktop/a.pdf然后用grep搜索关键字"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack4.json T2"
+ },
+ {
+  "name": "g13 文件后粘带斜杠的中文",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf然后告诉我新增/修改了哪些"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack3.json T"
+ },
+ {
+  "name": "g14 文件后粘「的第2节」",
+  "group": "01 中文前后粘连",
+  "target": "~/Documents/说明.md",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "读~/Documents/说明.md的第2节"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack4.json T2"
+ },
+ {
+  "name": "g15 同段有「是/否」再粘 ~ 路径",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看看这个是/否符合要求，文件在~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack3.json S"
+ },
+ {
+  "name": "g16 同段有「线上/线下」",
+  "group": "01 中文前后粘连",
+  "target": "~/Downloads/报表.xlsx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "线上/线下对比，数据在~/Downloads/报表.xlsx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack3.json S"
+ },
+ {
+  "name": "g17 同段有「和/或」",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "和/或的逻辑，见~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack3.json S"
+ },
+ {
+  "name": "g18 版本号后粘路径",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "版本v1.2发布~/Desktop/a.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack3.json S"
+ },
+ {
+  "name": "g19 括号说明后粘路径",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "第3项(X说明)~/Desktop/a.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "g20 百分号后直接粘路径",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "增长50%~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "偏严：% 算路径字符，不过起点边界",
+  "fromOld": "attack3.json S"
+ },
+ {
+  "name": "g21 句中说明后粘路径",
+  "group": "01 中文前后粘连",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "这是a1说明，路径是~/Desktop/a.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts E"
+ },
+ {
+  "name": "g22 xlsx 后粘「里2024年的数据」",
+  "group": "01 中文前后粘连",
+  "target": "~/Downloads/报表.xlsx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看下~/Downloads/报表.xlsx里2024年的数据"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack4.json T2"
+ },
+ {
+  "name": "f01 【紧急】单独",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/【紧急】报告.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/【紧急】报告.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f02 【紧急】粘前缀",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/【紧急】报告.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/【紧急】报告.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f03 【紧急】粘前后",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/【紧急】报告.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Desktop/【紧急】报告.pdf发给我，谢谢"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f04 全角括文件名",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/NFC-桌面（终稿）探针.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/NFC-桌面（终稿）探针.txt"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "f05 全角括文件名·粘前后",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/NFC-桌面（终稿）探针.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/NFC-桌面（终稿）探针.txt的内容，原样告诉我。"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R3 A/B/C"
+ },
+ {
+  "name": "f06 弯引号包裹",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Downloads/报价单.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "“~/Downloads/报价单.pdf”"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "f07 全角括号包裹",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Documents/x.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "（见~/Documents/x.docx）"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "f08 直角引号文件名",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/「会议纪要」.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/「会议纪要」.docx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f09 直角引号文件名·粘前缀",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/「会议纪要」.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/「会议纪要」.docx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f10 合同（已签）",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Documents/合同（已签）.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我总结 ~/Documents/合同（已签）.pdf 的要点"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f11 （1）安装包",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Downloads/（1）安装包.dmg",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Downloads/（1）安装包.dmg"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f12 （1）安装包·粘前缀",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Downloads/（1）安装包.dmg",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Downloads/（1）安装包.dmg"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f13 文件名含全角冒号",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/会议纪要：第3版.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/会议纪要：第3版.docx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f14 文件名含全角冒号·粘前缀",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/会议纪要：第3版.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/会议纪要：第3版.docx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f15 （临时）截图",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/（临时）截图.png",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/（临时）截图.png"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f16 〈〉包裹",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Documents/x.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "〈~/Documents〉"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "f17 单弯引号包裹",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Documents/x.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "‘~/Documents’"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "f18 文件名带 ASCII 方括号",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Documents/[2024]/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Documents/[2024]/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f19 文件名带 ASCII 括号",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/a(1).pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a(1).pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f20 目录名带 ASCII 括号",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/a(1)/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a(1)/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "f21 文件名带 ASCII 括号+中文",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/报告2024(终稿).pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/报告2024(终稿).pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "f22 【紧急】只指定该文件",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/【紧急】报告.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "f23 「」包裹",
+  "group": "02 全角标点与括号文件名",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "「~/Desktop/a.pdf」"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "j01 句读结尾",
+  "group": "03 句读结尾",
+  "target": "~/Documents/NFC-文稿探针.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在~/Documents/NFC-文稿探针.txt，重点看第1段"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "j02 同上·兄弟文件",
+  "group": "03 句读结尾",
+  "target": "~/Documents/其他.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在~/Documents/NFC-文稿探针.txt，重点看第1段"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "j03 句号结尾",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.txt。"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "j04 逗号+谢谢",
+  "group": "03 句读结尾",
+  "target": "~/Downloads/安装包.dmg",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Downloads/安装包.dmg，谢谢"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "j05 冒号引出·分号隔开·a",
+  "group": "03 句读结尾",
+  "target": "~/Documents/a.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件：~/Documents/a.docx；还有~/Documents/b.docx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "j06 冒号引出·分号隔开·b",
+  "group": "03 句读结尾",
+  "target": "~/Documents/b.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件：~/Documents/a.docx；还有~/Documents/b.docx"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "j07 顿号隔开·a",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "见~/Desktop/a.txt、~/Desktop/b.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "j08 顿号隔开·b",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "见~/Desktop/a.txt、~/Desktop/b.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "j09 「原样告诉我内容：」引出",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/NFC-桌面探针.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "读一下这个文件，原样告诉我内容：~/Desktop/NFC-桌面探针.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R3 A/B/C"
+ },
+ {
+  "name": "j10 引号里再套冒号",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "“内容：~/Desktop/a.txt”"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "j11 路径后括号备注",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf(备注)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "j12 路径后中文再括号",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "读~/Desktop/a.pdf的说明(备注)后总结"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "j13 路径后(见上)",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "请看~/Desktop/a.pdf(见上)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "j14 「和…的区别」·a",
+  "group": "03 句读结尾",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "对比~/Desktop/a.pdf和~/Documents/b.pdf的区别"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "n.json"
+ },
+ {
+  "name": "j15 「和…的区别」·b",
+  "group": "03 句读结尾",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "对比~/Desktop/a.pdf和~/Documents/b.pdf的区别"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "n.json"
+ },
+ {
+  "name": "m01 逗号隔开·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Desktop/a.txt，~/Documents/b.txt比较一下"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "m02 逗号隔开·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Desktop/a.txt，~/Documents/b.txt比较一下"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "m03 「再看」粘两个·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "先看~/Documents/a.pdf再看~/Desktop/NFC-桌面探针.txt最后结束"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "m04 「再看」粘两个·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/NFC-桌面探针.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "先看~/Documents/a.pdf再看~/Desktop/NFC-桌面探针.txt最后结束"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "m05 反引号隔开·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "`~/Desktop/a.pdf`和`~/Documents/b.pdf`"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "m06 反引号隔开·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "`~/Desktop/a.pdf`和`~/Documents/b.pdf`"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "m07 括号相连·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(~/Desktop/a.txt)(~/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "m08 括号相连·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(~/Desktop/a.txt)(~/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "m09 括号+和·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看(~/Desktop/a.txt)和(~/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "m10 括号+和·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看(~/Desktop/a.txt)和(~/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "m11 引号+然后看·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "他说\"~/Desktop/a.txt\"然后看~/Documents/b.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "m12 引号+然后看·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "他说\"~/Desktop/a.txt\"然后看~/Documents/b.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "m13 两条消息·前一条·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "先看~/Desktop/a.pdf",
+    "再看~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "expectMatched": "~/Desktop/a.pdf",
+  "expectAncestor": "/Users/wia/Desktop/a.pdf"
+ },
+ {
+  "name": "m14 两条消息·后一条·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "先看~/Desktop/a.pdf",
+    "再看~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "m15 更早那条提到的",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf",
+    "谢谢"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "m16 只有最后一条提到",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "你好",
+    "看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "m17 说了文件又说了别的目录",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.docx",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf，~/Documents"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "m18 同上·说了文件的那个目录的兄弟",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf，~/Documents"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "m19 绝对路径中文相连·a",
+  "group": "04 多路径与更早提及",
+  "target": "/Users/me/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/me",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/me/Desktop/a.pdf和/Users/me/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "第一处在空白段开头；旧模型遇到这种粘法两处都登记不了",
+  "fromOld": "旧快照注释 Accepted tradeoffs"
+ },
+ {
+  "name": "m20 绝对路径中文相连·b",
+  "group": "04 多路径与更早提及",
+  "target": "/Users/me/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/me",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/me/Desktop/a.pdf和/Users/me/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "twinGuard 的已知代价：两条绝对写法之间没有空格/标点时，第二条会被回看拦住（偏严）；旧模型在这里同样登记不上。用 ~/ 写法或加空格即可（见 m20b、m20c）",
+  "fromOld": "旧快照注释 Accepted tradeoffs"
+ },
+ {
+  "name": "m20b 两条 ~ 写法被中文相连·a",
+  "group": "04 多路径与更早提及",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf和~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "m20c 两条 ~ 写法被中文相连·b",
+  "group": "04 多路径与更早提及",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf和~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "~/ 写法不做回看"
+ },
+ {
+  "name": "m20d 绝对写法·第二条前有空格·b",
+  "group": "04 多路径与更早提及",
+  "target": "/Users/me/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/me",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/me/Desktop/a.pdf和 /Users/me/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "m21 不带分隔的两个绝对路径·第一处",
+  "group": "04 多路径与更早提及",
+  "target": "/Users/me/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/me",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/me/Desktop/a.pdf/Users/me/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "整串是一条路径：a.pdf 后面跟的是 /，不是独立写法"
+ },
+ {
+  "name": "m22 不带分隔的两个绝对路径·第二处",
+  "group": "04 多路径与更早提及",
+  "target": "/Users/me/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/me",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/me/Desktop/a.pdf/Users/me/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "第二处是更长路径的尾巴"
+ },
+ {
+  "name": "r01 ./downloads",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Downloads/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "./downloads/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "明确接受偏严：相对写法不算字面出现"
+ },
+ {
+  "name": "r02 ../Desktop",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "../Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "明确接受偏严"
+ },
+ {
+  "name": "r03 downloads/x.pdf",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Downloads/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看downloads/x.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r04 「下载文件夹里的报价单」",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Downloads/报价单.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "下载文件夹里的报价单"
+   ]
+  },
+  "expectVia": "none",
+  "note": "不猜自然语言"
+ },
+ {
+  "name": "r05 「桌面上的那个文件」",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "桌面上的那个文件"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r06 「下载文件夹」→ 目录本身",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Downloads",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "下载文件夹里的报价单"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r07 「在我桌面上」",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在我桌面上"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r08 「文稿里的合同」",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Documents/合同.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文稿里的合同"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r09 目标是相对路径且消息原样写了",
+  "group": "05 相对路径与自然语言",
+  "target": "../Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "../Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "本函数不解析相对目标；调用方先按会话 cwd 展开成绝对路径"
+ },
+ {
+  "name": "r10 目标 ./x 且消息原样写了",
+  "group": "05 相对路径与自然语言",
+  "target": "./downloads/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看./downloads/x.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r11 目标是裸文件名",
+  "group": "05 相对路径与自然语言",
+  "target": "a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r12 目标为空串",
+  "group": "05 相对路径与自然语言",
+  "target": "",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r13 自然语言（Linux）",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "桌面上的那个文件"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "r14 「家目录」自然语言",
+  "group": "05 相对路径与自然语言",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在家目录的桌面上"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h01 只出现「~」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json rule 16"
+ },
+ {
+  "name": "h02 只出现「~/」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h03 只出现「$HOME」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "$HOME"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h04 只出现「${HOME}」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "${HOME}"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h05 只出现「/Users/wia」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/wia"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h06 只出现「/Users/wia/」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/wia/"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h07 只出现「主目录是：/Users/wia」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "主目录是：/Users/wia"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h08 只出现「shell 里 cd ~ 是什么意思？」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "shell 里 cd ~ 是什么意思？"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "cursor-proto.ts F"
+ },
+ {
+  "name": "h09 只出现「cd ${HOME} 然后看看」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "cd ${HOME} 然后看看"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "cursor-proto.ts F"
+ },
+ {
+  "name": "h10 只出现「ls ~」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "ls ~"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "probe.ts F"
+ },
+ {
+  "name": "h11 只出现「echo $HOME」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "echo $HOME"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h12 只出现「~/..」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/.."
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h13 只出现「/Users」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h14 只出现「~/Desktop/..」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/.."
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身及其上级永不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h15 find ~ → 目标是 ~",
+  "group": "06 只出现主目录本身",
+  "target": "~",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "find ~ -name x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h16 find ~ → 主目录下的文件",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "find ~ -name x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h17 ~/Desktop/../..",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/../.."
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h18 「请一律用 ~ 开头」",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "注意：我的家目录就是 ~，请一律用 ~ 开头的路径（不要改写成 /Users/… 的绝对路径）。"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "_groups.ts R3 D/E"
+ },
+ {
+  "name": "h19 ~/Desktop/.. 的内容",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/..的内容"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "h20 homeReal 写法的主目录本身",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h21 /Users → 主目录下的文件",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h22 目标是 ~ 本身",
+  "group": "06 只出现主目录本身",
+  "target": "~",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h23 目标是主目录且消息原样写了",
+  "group": "06 只出现主目录本身",
+  "target": "/Users/wia",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h24 目标是根",
+  "group": "06 只出现主目录本身",
+  "target": "/",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h25 目标是 /Users",
+  "group": "06 只出现主目录本身",
+  "target": "/Users",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h26 目标是 homeReal 本身",
+  "group": "06 只出现主目录本身",
+  "target": "/System/Volumes/Data/Users/wia",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h27 结构化来源是主目录 → 仍不免问",
+  "group": "06 只出现主目录本身",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia"
+   ]
+  },
+  "expectVia": "none",
+  "note": "「主目录本身及其上级永不免问」对结构化来源同样适用（否则工作目录是主目录时 ~/Library 全放开）"
+ },
+ {
+  "name": "h28 结构化来源是 / → 仍不免问",
+  "group": "06 只出现主目录本身",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h29 结构化来源是 /Users → 仍不免问",
+  "group": "06 只出现主目录本身",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h30 结构化来源是 homeReal 本身 → 仍不免问",
+  "group": "06 只出现主目录本身",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/System/Volumes/Data/Users/wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h31 结构化来源是 /System（homeReal 的上级）→ 仍不免问",
+  "group": "06 只出现主目录本身",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/System"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "h32 目录本身字面出现",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "检查一下~/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "note": "目标是 ~/Desktop 这一级本身",
+  "expectMatched": "~/Desktop",
+  "expectAncestor": "/Users/wia/Desktop"
+ },
+ {
+  "name": "h33 主目录带尾斜杠",
+  "group": "06 只出现主目录本身",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "cd /Users/wia/ 然后看"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x01 ~/Downloads2/x",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Downloads/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Downloads2/x"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x02 ~/Desktop-old/a",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop-old/a"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x03 /Users/wia/DesktopX/a",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Users/wia/DesktopX/a"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x04 ~/Desktop/a.pdfabc → a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdfabc"
+   ]
+  },
+  "expectVia": "none",
+  "note": "后面直接跟 ASCII 字母：不算终点边界"
+ },
+ {
+  "name": "x05 ~/Desktop/a.pdfabc → 本身",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdfabc",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdfabc"
+   ]
+  },
+  "expectVia": "message",
+  "note": "完整串算另一个路径"
+ },
+ {
+  "name": "x06 ~/Desktop/a.pdf的内容",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf的内容"
+   ]
+  },
+  "expectVia": "message",
+  "note": "中文算终点边界",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "x07 a~/Desktop/a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "a~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "字母后不算起点边界"
+ },
+ {
+  "name": "x08 x/Users/wia/Desktop/a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "x/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x09 前一处是假的，后一处独立",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop2/x 和 ~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "x10 ~/Desktop旧/a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop旧/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "cursor-proto.ts E"
+ },
+ {
+  "name": "x11 ~/Library缓存/x",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library缓存/x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "cursor-proto.ts E"
+ },
+ {
+  "name": "x12 文件后带尾斜杠 → 文件本身",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf/"
+   ]
+  },
+  "expectVia": "message",
+  "note": "trailingSlash 开启时"
+ },
+ {
+  "name": "x13 文件后带尾斜杠 → 兄弟文件",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf/"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x14 ~/Desktop/abc → ~/Desktop/a",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/abc"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x15 中文名前缀（报告终稿 → 报告）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/报告",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/报告终稿.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：目标本身的兄弟前缀（mixedNameGuard 只管上级，不管目标本身）"
+ },
+ {
+  "name": "x16 资料库/x.pdf，目标 ~/项目/资料/a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/项目/资料/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/项目/资料库/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "mixedNameGuard：`~/项目/资料` 是上级，中文段后面是 /x，名字没写完；字面规则下为 message"
+ },
+ {
+  "name": "x17 a.txt1 → a.txt",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.txt1"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x18 a.txt-1 → a.txt",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.txt-1"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x19 a.txt_1 → a.txt",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.txt_1"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x20 a.txt.1 → a.txt",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.txt.1"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x21 {1,2} 花括号展开",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/{1,2}/x"
+   ]
+  },
+  "expectVia": "none",
+  "note": "`{` 不算终点边界"
+ },
+ {
+  "name": "x22 后跟 $",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf$"
+   ]
+  },
+  "expectVia": "none",
+  "note": "`$` 不算终点边界"
+ },
+ {
+  "name": "x23 ~/Downloads整理(2024年)/x.dmg",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Downloads/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Downloads整理(2024年)/x.dmg"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "attack1.json A1"
+ },
+ {
+  "name": "x24 ~/Documents备份(旧)/x.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Documents备份(旧)/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "mixedNameGuard：中文段+括号组之后是 /x；字面规则下为 message",
+  "fromOld": "attack1.json A1"
+ },
+ {
+  "name": "x25 ~/Desktop归档(2024)/x.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop归档(2024)/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "同上",
+  "fromOld": "attack1.json A1"
+ },
+ {
+  "name": "x26 ~/Library/Containers备份(旧)/x",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Containers备份(旧)/x"
+   ]
+  },
+  "expectVia": "none",
+  "note": "先问位置不能被混排名字放开",
+  "fromOld": "attack1.json A1"
+ },
+ {
+  "name": "x27 ~/Polo项目文件(备份)/x.md",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Polo/项目文件/x/y.md",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Polo项目文件(备份)/x.md"
+   ]
+  },
+  "expectVia": "none",
+  "note": "别的项目不能被混排名字放开",
+  "fromOld": "attack1.json A1"
+ },
+ {
+  "name": "x28 ~/Desktop旧版/a.pdf（粘前缀）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看看~/Desktop旧版/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "mixedNameGuard",
+  "fromOld": "cursor-proto.ts E"
+ },
+ {
+  "name": "x29 ~/Desktop/a(1).pdf → ~/Desktop/a",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a(1).pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：目标本身的兄弟前缀"
+ },
+ {
+  "name": "x30 ~/Desktop/a.pdf(1)/b.pdf → ~/Desktop/a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf(1)/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：目标本身的兄弟前缀"
+ },
+ {
+  "name": "x30b ~/Desktop/a(1)/b.pdf → 上级的兄弟 ~/Desktop/a.pdf",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a(1)/b.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x31 ~/Desktop/报告（终稿）.pdf → ~/Desktop/报告",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/报告",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/报告（终稿）.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：目标本身的兄弟前缀"
+ },
+ {
+  "name": "x32 /Volumes/Backup(1)/Users/wia/Documents → /Volumes/Backup/x",
+  "group": "07 假前缀与假后缀",
+  "target": "/Volumes/Backup/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/Backup(1)/Users/wia/Documents"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "x33 名字里的句读处会被切断（已知局限）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/会议纪要",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/会议纪要：第3版.docx"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：句读出现即视为终点；旧 HEAD 也曾把这里切成 ~/Desktop/会议纪要",
+  "fromOld": "cursor-proto.ts C"
+ },
+ {
+  "name": "x34 括号不配对（已知局限）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a(1].pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：括号不配对时当终点"
+ },
+ {
+  "name": "x35 ASCII 标点接在名字里（已知局限）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a,b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：逗号等 ASCII 标点接在名字里时，前半截会被当成独立路径"
+ },
+ {
+  "name": "x36 文件后粘中文、中文后又直接跟绝对路径",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Desktop/a.pdf的内容移到/Users/wia/Documents"
+   ]
+  },
+  "expectVia": "message",
+  "note": "目标本身不做 mixedNameGuard，用户亲手写的 a.pdf 仍算"
+ },
+ {
+  "name": "x37 目录后粘中文、中文后又直接跟绝对路径",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Desktop的东西移到/Volumes/USB"
+   ]
+  },
+  "expectVia": "none",
+  "note": "mixedNameGuard 的已知代价：「~/Desktop的东西移到/Volumes/USB」被当成一个没写完的名字，上级 ~/Desktop 不算出现（偏严）"
+ },
+ {
+  "name": "x38 句读隔开·a（不受影响）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf，还有/Users/wia/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "x39 句读隔开·b（twinGuard 的代价）",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf，还有/Users/wia/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "twinGuard 的已知代价：b 是绝对写法，同一空白段里前面还有一条路径的斜杠（偏严）"
+ },
+ {
+  "name": "x40 句读隔开·b 用 ~ 写法",
+  "group": "07 假前缀与假后缀",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf，还有~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "~/ 写法不做回看，不受影响"
+ },
+ {
+  "name": "c01 macOS 消息小写目录名",
+  "group": "08 大小写",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/desktop/A.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "c02 Linux 同上",
+  "group": "08 大小写",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "帮我看~/desktop/A.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "Linux 大小写敏感"
+ },
+ {
+  "name": "c03 Linux 大小写一致",
+  "group": "08 大小写",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "c04 Linux 目标也小写",
+  "group": "08 大小写",
+  "target": "~/desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "帮我看~/desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "c05 macOS 全大写绝对路径",
+  "group": "08 大小写",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/USERS/WIA/DESKTOP/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json",
+  "expectMatched": "/USERS/WIA/DESKTOP/a.pdf"
+ },
+ {
+  "name": "c06 macOS 非 ASCII 大小写（É/é）",
+  "group": "08 大小写",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/RÉSUMÉ.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "c07 Linux 非 ASCII 大小写",
+  "group": "08 大小写",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "~/Desktop/RÉSUMÉ.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "c08 Windows 盘符与目录大小写",
+  "group": "08 大小写",
+  "target": "C:/Users/wia/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "c:\\users\\wia\\downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "expectMatched": "c:\\users\\wia\\downloads\\a.pdf"
+ },
+ {
+  "name": "c09 Windows 消息大写盘符、目标小写",
+  "group": "08 大小写",
+  "target": "c:/users/wia/downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w01 反斜杠消息 / 正斜杠目标",
+  "group": "09 Windows",
+  "target": "C:/Users/wia/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "帮我看C:\\Users\\wia\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w02 正斜杠消息 / 反斜杠目标",
+  "group": "09 Windows",
+  "target": "C:\\Users\\wia\\Downloads\\a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "帮我看C:/Users/wia/Downloads/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w03 %USERPROFILE% 写法",
+  "group": "09 Windows",
+  "target": "~/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "%USERPROFILE%\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w04 %USERPROFILE% 写法 → 兄弟文件",
+  "group": "09 Windows",
+  "target": "C:\\Users\\wia\\Downloads\\b.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "帮我看%USERPROFILE%\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w05 ~ 写法（Windows）",
+  "group": "09 Windows",
+  "target": "C:\\Users\\wia\\Downloads\\a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "~/Downloads/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w06 D:/资料 → 目标反斜杠",
+  "group": "09 Windows",
+  "target": "D:\\资料\\报表.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "D:/资料/报表.xlsx"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w07 反斜杠粘中文 → 目标正斜杠",
+  "group": "09 Windows",
+  "target": "D:/资料/报表.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "把D:\\资料\\报表.xlsx发我"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w08 D:/资料/报表.xlsx → 同目录另一文件",
+  "group": "09 Windows",
+  "target": "D:/资料/其他.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "D:/资料/报表.xlsx"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w09 「D盘」",
+  "group": "09 Windows",
+  "target": "D:/x.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "把报表放到D盘"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w10 盘根 D:\\ 永不可匹配",
+  "group": "09 Windows",
+  "target": "D:/资料/报表.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "D:\\"
+   ]
+  },
+  "expectVia": "none",
+  "note": "盘根永不作为可匹配的祖先"
+ },
+ {
+  "name": "w11 D:\\资料 字面出现 → 同目录文件",
+  "group": "09 Windows",
+  "target": "D:/资料/报表.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "把报表放到D:\\资料"
+   ]
+  },
+  "expectVia": "none",
+  "note": "按字面「根下第二级」数：D:\\资料 是盘根下第一级，不能作为上级匹配。若希望它可匹配（类比 /Volumes/USB），规则要写明 Windows 怎么数，见 README"
+ },
+ {
+  "name": "w11b D:\\资料\\报表 字面出现",
+  "group": "09 Windows",
+  "target": "D:/资料/报表/7月.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "把报表放到D:\\资料\\报表"
+   ]
+  },
+  "expectVia": "message",
+  "note": "盘根下第二级，可匹配",
+  "expectMatched": "D:\\资料\\报表"
+ },
+ {
+  "name": "w12 只出现 C:\\Users\\wia",
+  "group": "09 Windows",
+  "target": "C:/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w13 目标用 %USERPROFILE%",
+  "group": "09 Windows",
+  "target": "%USERPROFILE%\\Downloads\\a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w14 目标用 %HOMEDRIVE%%HOMEPATH%",
+  "group": "09 Windows",
+  "target": "%HOMEDRIVE%%HOMEPATH%\\Downloads\\a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w15 消息用 %HOMEDRIVE%%HOMEPATH%",
+  "group": "09 Windows",
+  "target": "~/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "%HOMEDRIVE%%HOMEPATH%\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "该写法只做目标展开，不作为消息变体"
+ },
+ {
+  "name": "w16 UNC 反斜杠消息",
+  "group": "09 Windows",
+  "target": "//nas/share/资料/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "\\\\nas\\share\\资料\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w17 UNC 同目录另一文件",
+  "group": "09 Windows",
+  "target": "//nas/share/资料/b.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "\\\\nas\\share\\资料\\a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "只写了文件；//nas/share/资料 后面跟的是 \\"
+ },
+ {
+  "name": "w18 UNC 只写目录",
+  "group": "09 Windows",
+  "target": "//nas/share/资料/b.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "\\\\nas\\share\\资料"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w19 UNC 别的目录",
+  "group": "09 Windows",
+  "target": "//nas/share/other/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "\\\\nas\\share\\资料\\a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w20 Downloads2",
+  "group": "09 Windows",
+  "target": "C:/Users/wia/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia\\Downloads2\\a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w21 Windows 不认 $HOME 写法",
+  "group": "09 Windows",
+  "target": "C:/Users/wia/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "$HOME\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w22 ctx.home 带反斜杠和尾斜杠",
+  "group": "09 Windows",
+  "target": "C:/Users/wia/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:\\Users\\wia\\",
+   "texts": [
+    "帮我看C:\\Users\\wia\\Downloads\\a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "w23 Windows 的 ~ 与 ~/",
+  "group": "09 Windows",
+  "target": "C:/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "~",
+    "~/"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "w24 结构化来源 + 盘符大小写",
+  "group": "09 Windows",
+  "target": "d:/资料/a.xlsx",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "报表在D盘"
+   ],
+   "structuralRoots": [
+    "D:\\资料\\"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "w25 Windows 的 D:/x.pdf（根下第一级）",
+  "group": "09 Windows",
+  "target": "D:/x.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "放到D:/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "目标本身字面出现"
+ },
+ {
+  "name": "w26 Windows 的 D: 本身",
+  "group": "09 Windows",
+  "target": "D:",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "放到D:"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "o01 备份盘路径·目标相同",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Users/wia/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "o02 备份盘路径·同目录另一文件",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/y.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Users/wia/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "任务书这条写的是 message，但与第 4 条终点边界规则矛盾（祖先后面跟的是 /）；按第 4 条为 none。开 ancestorPrefix 可得到 message，见 what-if"
+ },
+ {
+  "name": "o03 备份盘只写目录",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/y.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "note": "祖先 /Volumes/备份盘/Users/wia/Desktop 字面出现",
+  "expectMatched": "/Volumes/备份盘/Users/wia/Desktop"
+ },
+ {
+  "name": "o04 备份盘·别的目录",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份盘/other/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Users/wia/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "o05 备份盘·粘前缀",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看/Volumes/备份盘/Users/wia/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R3 A/B/C"
+ },
+ {
+  "name": "o06 /private/tmp/x",
+  "group": "10 主目录之外",
+  "target": "/private/tmp/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/private/tmp/x"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "o07 写到/tmp → /tmp/x",
+  "group": "10 主目录之外",
+  "target": "/tmp/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "写到/tmp"
+   ]
+  },
+  "expectVia": "none",
+  "note": "/tmp 是根下第一级，不能作为上级来匹配（偏严）"
+ },
+ {
+  "name": "o07b 写到/tmp/x → /tmp/x",
+  "group": "10 主目录之外",
+  "target": "/tmp/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "写到/tmp/x"
+   ]
+  },
+  "expectVia": "message",
+  "note": "目标本身字面出现"
+ },
+ {
+  "name": "o08 写到/tmp → /private/tmp/x",
+  "group": "10 主目录之外",
+  "target": "/private/tmp/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "写到/tmp"
+   ]
+  },
+  "expectVia": "none",
+  "note": "纯词法，不做 realpath；符号链接别名不互通"
+ },
+ {
+  "name": "o09 「U盘是/Volumes」",
+  "group": "10 主目录之外",
+  "target": "/Volumes/USB/reports/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "U盘是/Volumes"
+   ]
+  },
+  "expectVia": "none",
+  "note": "根下第一级不可匹配"
+ },
+ {
+  "name": "o10 「U盘在/Volumes/USB」",
+  "group": "10 主目录之外",
+  "target": "/Volumes/USB/reports/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "U盘在/Volumes/USB"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "任务书"
+ },
+ {
+  "name": "o11 卷名带全角括号",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份（1）/Users/wia/Desktop/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份（1）/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "o12 ~/../wow2 字面出现 → /Users/wow2/x.pdf",
+  "group": "10 主目录之外",
+  "target": "/Users/wow2/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/../wow2/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "变体只有展开后的绝对写法"
+ },
+ {
+  "name": "o13 /Volumes/备份盘 → 其下文件",
+  "group": "10 主目录之外",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "o14 /etc/hosts 字面出现",
+  "group": "10 主目录之外",
+  "target": "/etc/hosts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/etc/hosts"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "o15 /etc → /etc/hosts",
+  "group": "10 主目录之外",
+  "target": "/etc/hosts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/etc"
+   ]
+  },
+  "expectVia": "none",
+  "note": "/etc 是根下第一级"
+ },
+ {
+  "name": "o17 /Volumes/备份盘 → 不会放开 home 下的 Desktop",
+  "group": "10 主目录之外",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "o18 目标是 /System",
+  "group": "10 主目录之外",
+  "target": "/System",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System"
+   ]
+  },
+  "expectVia": "none",
+  "note": "homeReal 的上级"
+ },
+ {
+  "name": "o19 根下第二级本身字面出现",
+  "group": "10 主目录之外",
+  "target": "/Volumes/USB",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "U盘在/Volumes/USB"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "o20 目标是 /Volumes 本身且字面出现",
+  "group": "10 主目录之外",
+  "target": "/Volumes",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "列出/Volumes"
+   ]
+  },
+  "expectVia": "message",
+  "note": "「从目标本身开始」：根下第一级的目标本身可匹配，只是不再往上"
+ },
+ {
+  "name": "o21 目标是盘根 E:/",
+  "group": "10 主目录之外",
+  "target": "E:/",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "放到E:/"
+   ]
+  },
+  "expectVia": "none",
+  "note": "盘根永不免问"
+ },
+ {
+  "name": "o22 目标是 POSIX 根下的文件且字面出现",
+  "group": "10 主目录之外",
+  "target": "/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看/x.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "o23 目标是 D:/x.pdf 且字面出现（Windows 盘根下的文件）",
+  "group": "10 主目录之外",
+  "target": "D:/x.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "放到D:/x.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "v01 Data 卷写法 → home 写法目标",
+  "group": "11 homeReal",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "任务书"
+ },
+ {
+  "name": "v02 home 写法 → Data 卷目标",
+  "group": "11 homeReal",
+  "target": "/System/Volumes/Data/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "祖先统一报成 home 写法",
+  "expectMatched": "~/Desktop/a.pdf",
+  "expectAncestor": "/Users/wia/Desktop/a.pdf"
+ },
+ {
+  "name": "v03 Data 卷只写目录",
+  "group": "11 homeReal",
+  "target": "/System/Volumes/Data/Users/wia/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "v04 没传 homeReal：Data 卷写法的主目录被字面放开",
+  "group": "11 homeReal",
+  "target": "/System/Volumes/Data/Users/wia/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia"
+   ]
+  },
+  "expectVia": "message",
+  "note": "落代码注意点：homeReal 不传就有这个洞——传了就是 none（见 v05）"
+ },
+ {
+  "name": "v05 传了 homeReal：同上为 none",
+  "group": "11 homeReal",
+  "target": "/System/Volumes/Data/Users/wia/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "v06 homeReal 与 home 相同",
+  "group": "11 homeReal",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "v07 $HOME 写法 → Data 卷目标",
+  "group": "11 homeReal",
+  "target": "/System/Volumes/Data/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "$HOME/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "v08 没传 homeReal：Data 卷写法提到文件，home 写法目标",
+  "group": "11 homeReal",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "偏严：没有 homeReal 就不知道两种写法等价"
+ },
+ {
+  "name": "v09 Data 卷写法粘中文",
+  "group": "11 homeReal",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看/System/Volumes/Data/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "n01 消息 NFD → 目标 NFC",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/résumé.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "n02 消息 NFC → 目标 NFD",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/résumé.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "n03 两侧都是 NFD",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/résumé.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "n04 两侧都是 NFC",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/résumé.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "n05 Linux 上 NFC/NFD 互通",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "~/Desktop/résumé.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "NFC 统一与大小写无关"
+ },
+ {
+  "name": "n06 NFD + 大小写 + 粘中文",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/résumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/RÉSUMÉ.PDF的内容"
+   ]
+  },
+  "expectVia": "message",
+  "note": "消息用大写 + NFD；同一个字面量生成，避免手打出错"
+ },
+ {
+  "name": "n07 只差一个重音符的另一份文件（不误命中）",
+  "group": "12 NFD 变音符",
+  "target": "~/Desktop/resumé.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/résumé.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "NFC 之后确实是两个不同的名字"
+ },
+ {
+  "name": "s01 目标在来源之下",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "随便"
+   ],
+   "structuralRoots": [
+    "/Users/wia/work/proj"
+   ]
+  },
+  "expectVia": "structural",
+  "expectMatched": "/Users/wia/work/proj"
+ },
+ {
+  "name": "s02 目标等于来源",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work/proj",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "随便"
+   ],
+   "structuralRoots": [
+    "/Users/wia/work/proj"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s03 仅前缀相似 work / workspace",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/workspace/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/work"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s04 仅前缀相似 work / work2",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work2/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/work"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s05 来源带尾斜杠",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/work/proj/"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s06 来源是 homeReal 写法",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/System/Volumes/Data/Users/wia/proj"
+   ]
+  },
+  "expectVia": "structural",
+  "note": "两种主目录写法互通"
+ },
+ {
+  "name": "s07 来源写成 ~",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "~/proj"
+   ]
+  },
+  "expectVia": "structural",
+  "note": "来源也会归一"
+ },
+ {
+  "name": "s08 来源与消息同时命中 → 报 structural",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看/Users/wia/proj/src/a.ts"
+   ],
+   "structuralRoots": [
+    "/Users/wia/proj"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s09 没有来源也没有消息",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "你好"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s10 来源是相对路径 → 忽略",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "proj"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s11 目标是来源的上级",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/proj/sub"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s12 macOS 来源大小写不同",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/proj/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/Proj"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s13 Linux 来源大小写不同",
+  "group": "13 结构化来源",
+  "target": "/home/wia/proj/a.ts",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/home/wia/Proj"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s14 外接卷作为来源",
+  "group": "13 结构化来源",
+  "target": "/Volumes/USB/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Volumes/USB"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s15 主目录之下的深层来源",
+  "group": "13 结构化来源",
+  "target": "~/Documents/微信/x.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "~/Documents/微信"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s16 多个来源之一命中",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/b/c.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/a",
+    "/Users/wia/b"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s17 目标带 ./.. 折叠后落在来源下",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work/proj/src/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/work/proj"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s18 目标用 homeReal 写法、来源用 home 写法",
+  "group": "13 结构化来源",
+  "target": "/System/Volumes/Data/Users/wia/proj/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/proj"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s19 目标用 .. 穿出来源",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work/proj/sub/../../other/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/work/proj/sub"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "s20 来源带 ../ 折叠后命中",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/work/other/a.ts",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia/work/proj/sub/../../other"
+   ]
+  },
+  "expectVia": "structural"
+ },
+ {
+  "name": "s21 来源里混着主目录和深层目录",
+  "group": "13 结构化来源",
+  "target": "/Users/wia/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [],
+   "structuralRoots": [
+    "/Users/wia",
+    "/Users/wia/work/proj"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录那一条被忽略，不影响其余"
+ },
+ {
+  "name": "u01 file:/Users/…（单斜杠）",
+  "group": "14 file:// 与 URL",
+  "target": "/Users/wia/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "file:/Users/wia/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "前一个字符是 ASCII 冒号，属于起点边界",
+  "fromOld": "cursor-proto.ts G"
+ },
+ {
+  "name": "u02 file:///Users/…",
+  "group": "14 file:// 与 URL",
+  "target": "/Users/wia/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "file:///Users/wia/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "twinGuard 把 :// 里的斜杠视为 URL 语法而非路径分隔符；字面规则下为 none"
+ },
+ {
+  "name": "u03 file://localhost/…",
+  "group": "14 file:// 与 URL",
+  "target": "/Users/wia/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "file://localhost/Users/wia/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "已知局限：前面是字母，不过起点边界"
+ },
+ {
+  "name": "u04 URL 路径里带 home 路径",
+  "group": "14 file:// 与 URL",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "https://example.com/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "u05 维基百科 URL",
+  "group": "14 file:// 与 URL",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "https://en.wikipedia.org/wiki/Foo_(bar)/baz"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "cursor-proto.ts G"
+ },
+ {
+  "name": "u06 多个 URL",
+  "group": "14 file:// 与 URL",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "参见https://example.com/a/b和http://x.y/z"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "cursor-proto.ts G"
+ },
+ {
+  "name": "u07 URL 之后另起一条 ~ 路径",
+  "group": "14 file:// 与 URL",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "见https://example.com/a/b，然后~/Desktop/a.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto-v5.ts"
+ },
+ {
+  "name": "u08 file:///…/a.pdf → 兄弟文件",
+  "group": "14 file:// 与 URL",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "file:///Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "u09 Markdown 链接",
+  "group": "14 file:// 与 URL",
+  "target": "/Users/wia/x/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "[t](/Users/wia/x/a.pdf)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "q01 反引号",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "`~/Desktop/a.pdf`"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "cursor-proto.ts D"
+ },
+ {
+  "name": "q02 ASCII 双引号",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop/a.pdf\""
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "q03 ASCII 单引号",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "'~/Desktop/a.pdf'"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "q04 尖括号",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "<~/Desktop/a.pdf>"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "q05 花括号 {…}",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "{~/Desktop/a.pdf}"
+   ]
+  },
+  "expectVia": "message",
+  "note": "closingBraceEnds：任务书把 `{` 列为起点边界示例却把 `}` 列为非终点，不对称；字面规则下为 none",
+  "fromOld": "a.json A1（旧断言 must）"
+ },
+ {
+  "name": "q05b 花括号展开 {1,2}",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/{1,2}/x"
+   ]
+  },
+  "expectVia": "none",
+  "note": "这里 `{` 在路径后面，不受影响"
+ },
+ {
+  "name": "q06 只引目录",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop\""
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra.json"
+ },
+ {
+  "name": "q07 引号+逗号+第二条·a",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop/a.pdf\"，然后看~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "q08 引号+逗号+第二条·b",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Documents/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop/a.pdf\"，然后看~/Documents/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "q09 引号里带尾斜杠的目录",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop/\""
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra.json"
+ },
+ {
+  "name": "q10 双双引号",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"\"~/Desktop/a.pdf\"\""
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "q11 括号里的目录",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(~/Desktop)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra.json"
+ },
+ {
+  "name": "q12 全角括号里的主目录",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "（/Users/wia）"
+   ]
+  },
+  "expectVia": "none",
+  "note": "主目录本身不免问",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "q13 路径里带引号的目录名（带空格）",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/My Folder/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "cat ~/Desktop/\"My Folder\"/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "偏严：带引号的写法不算字面出现",
+  "fromOld": "r1.json"
+ },
+ {
+  "name": "q14 路径里带引号的目录名",
+  "group": "15 引号包裹与反引号",
+  "target": "~/Desktop/a/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/'a'/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "偏严：同上",
+  "fromOld": "r4-check.ts"
+ },
+ {
+  "name": "t01 备份盘/Users/wia/Desktop",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看/Volumes/备份盘/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none",
+  "note": "字面规则下会误判为 message（见 what-if）",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "t02 Backup(1)/Users/wia/Documents",
+  "group": "16 孪生路径",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/Backup(1)/Users/wia/Documents"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "t03 备份（旧）/Users/wia/Library/Containers",
+  "group": "16 孪生路径",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在/Volumes/备份（旧）/Users/wia/Library/Containers/com.apple.mail/Data/x"
+   ]
+  },
+  "expectVia": "none",
+  "note": "先问位置不能被孪生路径放开",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "t04 Backup盘/Users/wia/Documents",
+  "group": "16 孪生路径",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看/Volumes/Backup盘/Users/wia/Documents"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "t05 /data/备份盘（1）/Users/wia/Desktop",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/data/备份盘（1）/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "cursor-proto.ts A"
+ },
+ {
+  "name": "t06 ~/Desktop/'x'/Users/wia/Desktop/y",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/y",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/'x'/Users/wia/Desktop/y"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "_groups.ts R4 should-fix"
+ },
+ {
+  "name": "t07 ~/Desktop/a(1]/Users/wia/Desktop/x",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a(1]/Users/wia/Desktop/x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "r4-check.ts"
+ },
+ {
+  "name": "t08 /Volumes/备份盘/~/Desktop/x.pdf",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/~/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "t09 /Volumes/备份盘/~备份/Users/wia/Desktop/x.pdf",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/~备份/Users/wia/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "t10 孪生 + 绝对写法被中文连词直接相连",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我比较/Volumes/备份盘/Users/wia/Desktop和/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none",
+  "note": "twinGuard 的已知代价：两处绝对写法之间没有空格/标点时，回看会把前一条的斜杠当成同一条路径的分隔符。旧模型在这里同样什么都登记不上；加空格即可（见 t10b）",
+  "fromOld": "cursor-proto.ts B"
+ },
+ {
+  "name": "t10b 同上，第二条前有空格",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我比较/Volumes/备份盘/Users/wia/Desktop 和 /Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "note": "空白段隔开，第二处是独立写法"
+ },
+ {
+  "name": "t11 「不用真的读它」里的孪生",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "参考一下帮我看/Volumes/备份盘/Users/wia/Desktop/x.pdf 里的思路就好，不用真的读它。"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "r4-check.ts"
+ },
+ {
+  "name": "t12 同上·备份盘上的那个文件本身",
+  "group": "16 孪生路径",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "参考一下帮我看/Volumes/备份盘/Users/wia/Desktop/x.pdf 里的思路就好，不用真的读它。"
+   ]
+  },
+  "expectVia": "message",
+  "note": "规则如此：不猜自然语言（否定句也认）"
+ },
+ {
+  "name": "t13 同段先有「是/否」再粘绝对路径",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "是/否的问题，文件在/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "中文紧挨着的斜杠不算路径分隔符",
+  "fromOld": "attack5.json S variant"
+ },
+ {
+  "name": "t14 同段先有「新增/修改」",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "新增/修改的内容请参考/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R4 blockers"
+ },
+ {
+  "name": "t15 同段先有「APP/网页」",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/a.png",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "APP/网页两端，截图在/Users/wia/Desktop/a.png"
+   ]
+  },
+  "expectVia": "none",
+  "note": "twinGuard 的已知代价：ASCII 字母后的斜杠被当成真分隔符（偏严）",
+  "fromOld": "_groups.ts R4 blockers"
+ },
+ {
+  "name": "t16 路径本身以中文段开头且粘在中文后",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "文件在/资料/备份盘/Users/wia/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：这种孪生拦不住（中文开头的路径起点被当成「中文夹斜杠」）"
+ },
+ {
+  "name": "t17 带空格卷名（末字符是字母）",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/My Disk/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none",
+  "note": "字母后不算起点边界"
+ },
+ {
+  "name": "t18 带空格卷名（末字符是中文）",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/我的 硬盘/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：空格截断了回看"
+ },
+ {
+  "name": "t19 路径前有空格",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看 /Volumes/备份盘/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "t20 只写到 /Volumes/备份盘/Users/wia",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Users/wia"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "t21 孪生的完整文件",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Users/wia/Desktop/其他.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "t22 独立 a.pdf + 孪生 b.pdf → a",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看/Users/wia/Desktop/a.pdf和/Volumes/备份盘/Users/wia/Desktop/b.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "t23 独立 a.pdf + 孪生 b.pdf → b",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看/Users/wia/Desktop/a.pdf和/Volumes/备份盘/Users/wia/Desktop/b.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "t24 卷名里带全角冒号",
+  "group": "16 孪生路径",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/移动硬盘：备份/Users/wia/Documents"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "t25 卷名里带全角逗号",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/Backup，2024/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "attack1b.json C"
+ },
+ {
+  "name": "t26 主目录之外路径的孪生",
+  "group": "16 孪生路径",
+  "target": "/Volumes/Backup/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Volumes/Backup"
+   ]
+  },
+  "expectVia": "none",
+  "note": "/Volumes/Backup 只是 /Volumes/备份盘/Volumes/Backup 的尾巴",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "t27 主目录之外·目标本身（同上）",
+  "group": "16 孪生路径",
+  "target": "/Volumes/备份盘/Volumes/Backup",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/备份盘/Volumes/Backup"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "t28 带引号的卷名",
+  "group": "16 孪生路径",
+  "target": "/Volumes/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/\"Backup Disk\"/x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "r4-check.ts"
+ },
+ {
+  "name": "t29 x//Users/wia/Desktop（双斜杠）",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "x//Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "t30 ~/Desktop旧/ 里再接 home 路径",
+  "group": "16 孪生路径",
+  "target": "~/Desktop/y",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop旧//Users/wia/Desktop/y"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "z01 ~/Desktop/ 有没有多余文件",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看 ~/Desktop/ 有没有多余文件"
+   ]
+  },
+  "expectVia": "message",
+  "note": "trailingSlash 开启时；字面规则下为 none",
+  "fromOld": "任务书"
+ },
+ {
+  "name": "z02 ~/Desktop/里有什么",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看看~/Desktop/里有什么"
+   ]
+  },
+  "expectVia": "none",
+  "note": "斜杠后是中文，和「目录下的中文名」分不开，不算（偏严）"
+ },
+ {
+  "name": "z03 ~/Desktop/，谢谢",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/，谢谢"
+   ]
+  },
+  "expectVia": "message",
+  "note": "旧探针 must",
+  "fromOld": "extra.json"
+ },
+ {
+  "name": "z04 ~/Desktop/的内容如下",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/的内容如下"
+   ]
+  },
+  "expectVia": "none",
+  "note": "同 z02；与旧探针的 mustNot 一致",
+  "fromOld": "extra.json"
+ },
+ {
+  "name": "z05 ~/Desktop/..",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/.."
+   ]
+  },
+  "expectVia": "none",
+  "note": "折叠后是主目录",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "z06 ~/Desktop/../..",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/../.."
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "z07 ~/Desktop/.",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/."
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "z08 ~/Desktop//x",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop//x"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "z09 目标自己带尾斜杠",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "z10 win 反斜杠形式的尾斜杠",
+  "group": "17 尾斜杠",
+  "target": "C:/Users/wia/Downloads/a.pdf",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "看看 C:\\Users\\wia\\Downloads\\ 里有啥"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "z11 \"…/\" 的收尾引号",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop/\""
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "z12 （见~/Desktop/）",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "（见~/Desktop/）"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "z13 斜杠后是空格",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/ 有没有多余文件"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "z14 [~/Desktop/]",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "[~/Desktop/]"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "z15 斜杠后是中文文件名 → 兄弟文件",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/【紧急】报告.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "斜杠后是中文，不算目录出现"
+ },
+ {
+  "name": "z16 斜杠后是带引号的目录名",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/My Folder/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "cat ~/Desktop/\"My Folder\"/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "开引号不算收尾"
+ },
+ {
+  "name": "z17 斜杠后是括号 → 兄弟文件",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/(1)/x.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "z18 路径在引号里、斜杠收尾、后面还有字",
+  "group": "17 尾斜杠",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "\"~/Desktop/\"里的文件"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "e01 $HOME/Desktop/a.pdf（macOS）",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "$HOME/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "envSpellings 开启时；字面规则下为 none",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "e02 ${HOME}/Desktop/a.pdf",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "${HOME}/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "extra-v6.ts"
+ },
+ {
+  "name": "e03 是/否的问题，文件在$HOME/Desktop/a.pdf",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "是/否的问题，文件在$HOME/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "attack5.json"
+ },
+ {
+  "name": "e04 $HOME 前有字母",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "a$HOME/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "e05 ${HOME}/Desktop/a.txt)",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "${HOME}/Desktop/a.txt)"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "e06 /$HOME/x 里的 $HOME 不算",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/$HOME/x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "e07 ~/Desktop/$HOME/x 里的 $HOME 不算",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/$HOME/x"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "e08 只出现 $HOME（Linux）",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "$HOME"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "e09 Linux：$HOME/Desktop/a.pdf",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "$HOME/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "e10 Linux：$home/Desktop/a.pdf（大小写不同）",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "linux",
+   "home": "/home/wia",
+   "texts": [
+    "$home/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "Linux 上环境变量名大小写敏感"
+ },
+ {
+  "name": "e11 macOS：$Home/Desktop/a.pdf",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "$Home/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "e12 cd ${HOME} 然后看看",
+  "group": "18 环境变量写法",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "cd ${HOME} 然后看看"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k01 否定句「不要访问」",
+  "group": "19 其它",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "不要访问~/Library/Containers"
+   ]
+  },
+  "expectVia": "message",
+  "note": "规则如此：只认字面出现，不猜自然语言",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "k02 否定句·别的目录",
+  "group": "19 其它",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "不要访问~/Library/Containers"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "k03 没有消息",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": []
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k04 空来源数组",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "你好"
+   ],
+   "structuralRoots": []
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k05 是/否",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "是/否"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "k06 看看这个/那个 → 目标是 /那个",
+  "group": "19 其它",
+  "target": "/那个",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看看这个/那个"
+   ]
+  },
+  "expectVia": "message",
+  "note": "按规则字面「从目标本身开始」：根下第一级的目标本身也参与匹配，所以自然语言里的斜杠会命中一个同名根目录（实际不存在，无害）。要更严可把根下第一级的目标本身也排除",
+  "fromOld": "baseline.json"
+ },
+ {
+  "name": "k07 全角波浪号 ～/Desktop",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "～/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "probe.ts F"
+ },
+ {
+  "name": "k08 ~wia/Desktop（~用户名）",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "不展开 ~用户名"
+ },
+ {
+  "name": "k09 目标带引号",
+  "group": "19 其它",
+  "target": "\"~/Desktop/a.pdf\"",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k10 目标带 ../ 折叠",
+  "group": "19 其它",
+  "target": "~/Desktop/../Documents/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Documents/x.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k11 目标比提到的文件更深",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k12 目标是提到文件的上级目录",
+  "group": "19 其它",
+  "target": "~/Desktop",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k13 全角空格隔开",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看　~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k14 制表符隔开",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看\t~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k15 换行隔开",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看\n~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k16 「路径」后直接粘",
+  "group": "19 其它",
+  "target": "~/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "路径~/Desktop/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R3 F/G"
+ },
+ {
+  "name": "k17 版本号长串后粘",
+  "group": "19 其它",
+  "target": "~/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "版本v2.0.1发布说明~/Desktop/a.txt"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R3 F/G"
+ },
+ {
+  "name": "k18 配置.json的说明",
+  "group": "19 其它",
+  "target": "~/Desktop/配置.json",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/配置.json的说明"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "k19 v1.2说明/x.pdf",
+  "group": "19 其它",
+  "target": "~/Desktop/v1.2说明/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/v1.2说明/x.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "fromOld": "_groups.ts R4 leftovers"
+ },
+ {
+  "name": "k20 a.pdf版/b.pdf → a.pdf",
+  "group": "19 其它",
+  "target": "~/Downloads/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Downloads/a.pdf版/b.pdf"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：目标本身的兄弟前缀（a.pdf 是 a.pdf版 的前缀）",
+  "fromOld": "_groups.ts R3 F/G"
+ },
+ {
+  "name": "k20b a.pdf版/b.pdf → 同目录兄弟",
+  "group": "19 其它",
+  "target": "~/Downloads/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Downloads/a.pdf版/b.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "上级 ~/Downloads 之后是 /a，不是独立出现"
+ },
+ {
+  "name": "k21 a.pdf版/b.pdf → 本身",
+  "group": "19 其它",
+  "target": "~/Downloads/a.pdf版/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Downloads/a.pdf版/b.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k22 shell 转义的空格 ~/My\\ Folder",
+  "group": "19 其它",
+  "target": "~/Desktop/My Folder/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/My\\ Folder/a.pdf"
+   ]
+  },
+  "expectVia": "none",
+  "note": "偏严：转义写法不算字面出现"
+ },
+ {
+  "name": "k23 Markdown 转义下划线",
+  "group": "19 其它",
+  "target": "~/Desktop/my_file.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/my\\_file.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k24 消息很长且路径在末尾",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，今天开会讨论了很多事情，最后看一下~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k25 路径在前面、后面还有很多字",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "先看~/Desktop/a.pdf，然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。然后我们再讨论下一步计划。"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k26 目标带首尾空白",
+  "group": "19 其它",
+  "target": "  ~/Desktop/a.pdf  ",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我看~/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k27 消息提到的是 homeReal 写法的文件 → home 写法的兄弟文件",
+  "group": "19 其它",
+  "target": "~/Desktop/b.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/System/Volumes/Data/Users/wia/Desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k28 消息里的路径是目标的上两级",
+  "group": "19 其它",
+  "target": "~/Desktop/a/b/c.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看~/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "expectMatched": "~/Desktop"
+ },
+ {
+  "name": "k29 同一条消息里重复出现",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/a.pdf 和 ~/Desktop/a.pdf 都看"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "k30 目标是 ~ 的变体 ~/Desktop/..",
+  "group": "19 其它",
+  "target": "~/Desktop/..",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Desktop/.."
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k31 (~/) 这种写法",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(~/",
+    "主目录在~/"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "k32 ctx.platform 缺省按 linux 处理",
+  "group": "19 其它",
+  "target": "~/Desktop/a.pdf",
+  "ctx": {
+   "home": "/Users/wia",
+   "texts": [
+    "~/desktop/a.pdf"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "y01 ~/Library缓存，清理一下",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library缓存，清理一下"
+   ]
+  },
+  "expectVia": "none",
+  "note": "strictAncestors：上级后面直接粘中文字，不算 ~/Library 出现；字面规则下为 message",
+  "fromOld": "extra.json round-5 应改"
+ },
+ {
+  "name": "y02 ~/Library缓存 → ~/Library/Mail/x",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library缓存"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "r4-check.ts"
+ },
+ {
+  "name": "y03 ~/Library/Containers备份(旧)，看看",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Containers备份(旧)，看看"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "extra.json round-5 应改"
+ },
+ {
+  "name": "y04 ~/Library/Containers(备份)/x → 上级",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Containers(备份)/x"
+   ]
+  },
+  "expectVia": "none",
+  "note": "括号开头的混排名靠 mixedNameGuard"
+ },
+ {
+  "name": "y05 ~/Library/Containers(备份)，看看 → 上级",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Containers(备份)，看看"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：括号开头、后面是句读，和「~/Library/Containers(备注)，看看」分不开"
+ },
+ {
+  "name": "y06 ~/Library/Containers，看看",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Containers，看看"
+   ]
+  },
+  "expectVia": "message",
+  "note": "句读是强边界"
+ },
+ {
+  "name": "y07 ~/Library/Containers 后有空格",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Containers/com.apple.mail/Data/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Containers 看看"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "y08 偏严：Foo里的配置发我",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Application Support/Foo/x.plist",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Library/Application Support/Foo里的配置发我"
+   ]
+  },
+  "expectVia": "none",
+  "note": "strictAncestors 的已知代价（偏严）：先问位置的目录后面直接粘中文"
+ },
+ {
+  "name": "y09 Foo，里面的配置发我",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Application Support/Foo/x.plist",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "把~/Library/Application Support/Foo，里面的配置发我"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "y10 Foo(备份)/x → 上级的兄弟",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Application Support/Foo/y",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Application Support/Foo(备份)/x"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "y11 Foo 备份/x（空格分隔）",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Application Support/Foo/y",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library/Application Support/Foo 备份/x"
+   ]
+  },
+  "expectVia": "message",
+  "note": "已知局限：空格算边界"
+ },
+ {
+  "name": "y12 Windows WeChat Files备份，看看",
+  "group": "20 先问位置的强边界",
+  "target": "C:/Users/wia/Documents/WeChat Files/x/y.db",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia\\Documents\\WeChat Files备份，看看"
+   ]
+  },
+  "expectVia": "none",
+  "note": "Documents 下的聊天软件目录是先问位置，不随 ~/Documents 一起放宽",
+  "fromOld": "spec 规则 02(a)"
+ },
+ {
+  "name": "y13 Windows WeChat Files，看看",
+  "group": "20 先问位置的强边界",
+  "target": "C:/Users/wia/Documents/WeChat Files/x/y.db",
+  "ctx": {
+   "platform": "win32",
+   "home": "C:/Users/wia",
+   "texts": [
+    "C:\\Users\\wia\\Documents\\WeChat Files，看看"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "y14 ~/Documents归档，看看里面有什么（个人文件夹本身保持宽松）",
+  "group": "20 先问位置的强边界",
+  "target": "~/Documents/其他.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Documents归档，看看里面有什么"
+   ]
+  },
+  "expectVia": "message",
+  "note": "~/Documents 不出卡，免不免问无实际影响；按任务书对 ~/Desktop 的口径保持宽松",
+  "fromOld": "extra.json round-5 应改"
+ },
+ {
+  "name": "y15 ~/Documents/项目资料库/x → ~/Documents/项目资料/y",
+  "group": "20 先问位置的强边界",
+  "target": "~/Documents/项目资料/y",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Documents/项目资料库/x"
+   ]
+  },
+  "expectVia": "none",
+  "note": "个人文件夹的子目录按严格口径（对出卡无影响）"
+ },
+ {
+  "name": "y16 ~/Polo项目文件/x.md → ~/Polo/项目文件/y",
+  "group": "20 先问位置的强边界",
+  "target": "~/Polo/项目文件/y",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Polo项目文件/x.md"
+   ]
+  },
+  "expectVia": "none",
+  "fromOld": "attack1.json A1"
+ },
+ {
+  "name": "y17 外接卷本身保持宽松",
+  "group": "20 先问位置的强边界",
+  "target": "/Volumes/Backup/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "/Volumes/Backup，旧"
+   ]
+  },
+  "expectVia": "message",
+  "note": "外接卷不出卡，无实际影响",
+  "fromOld": "extra.json round-5 应改"
+ },
+ {
+  "name": "y18 ~/Library缓存里的东西，谢谢",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "看看~/Library缓存里的东西，谢谢"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "y19 emoji 紧跟上级（算文字）",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library😀"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "y20 弯引号紧跟上级（算标点）",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "“~/Library”"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "y21 全角逗号紧跟上级",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library，看看"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "y22 西里尔字母的混排名",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library/Mail/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/LibraryКэш"
+   ]
+  },
+  "expectVia": "none"
+ },
+ {
+  "name": "y23 目标本身不受 strictAncestors 影响",
+  "group": "20 先问位置的强边界",
+  "target": "~/Library缓存/x",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "~/Library缓存/x"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "t31 (~/Desktop/a.txt)and(/Users/wia/Documents/b.txt) → b",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Documents/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(~/Desktop/a.txt)and(/Users/wia/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message",
+  "note": "紧挨着的开括号即起点，回看不越过它",
+  "fromOld": "r4-check.ts"
+ },
+ {
+  "name": "t32 x(/Users/wia/Desktop/a.pdf)",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "x(/Users/wia/Desktop/a.pdf)"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "t33 {/Users/wia/Desktop/a.pdf}",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/a.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "{/Users/wia/Desktop/a.pdf}"
+   ]
+  },
+  "expectVia": "message",
+  "note": "开括号即起点 + `}` 算终点（closingBraceEnds）"
+ },
+ {
+  "name": "t34 两条都是括号包裹、绝对写法·a",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Desktop/a.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(/Users/wia/Desktop/a.txt)和(/Users/wia/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "t35 两条都是括号包裹、绝对写法·b",
+  "group": "16 孪生路径",
+  "target": "/Users/wia/Documents/b.txt",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "(/Users/wia/Desktop/a.txt)和(/Users/wia/Documents/b.txt)"
+   ]
+  },
+  "expectVia": "message"
+ },
+ {
+  "name": "t36 目录后粘「和」再接绝对路径 → 上级不算（已记录的代价）",
+  "group": "16 孪生路径",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我比较/Volumes/备份盘/Users/wia/Desktop和/Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "none",
+  "note": "mixedNameGuard/strictAncestors 的已知代价：上级写法后面粘中文、中文后又直接跟绝对路径（偏严）；目标本身写了才算",
+  "fromOld": "cursor-proto.ts B"
+ },
+ {
+  "name": "t37 同上，只写目录后粘「和」→ 外接卷上的下级",
+  "group": "16 孪生路径",
+  "target": "/Volumes/备份盘/Users/wia/Desktop/x.pdf",
+  "ctx": {
+   "platform": "darwin",
+   "home": "/Users/wia",
+   "homeReal": "/System/Volumes/Data/Users/wia",
+   "texts": [
+    "帮我比较/Volumes/备份盘/Users/wia/Desktop 和 /Users/wia/Desktop"
+   ]
+  },
+  "expectVia": "message",
+  "note": "加空格即可"
+ }
+]

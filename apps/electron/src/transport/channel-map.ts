@@ -372,6 +372,9 @@ export const CHANNEL_MAP = {
   getWorkspacePermissionsConfig: invoke(RPC_CHANNELS.workspace.GET_PERMISSIONS),
   getDefaultPermissionsConfig: invoke(RPC_CHANNELS.permissions.GET_DEFAULTS),
   onDefaultPermissionsChanged: listener(RPC_CHANNELS.permissions.DEFAULTS_CHANGED),
+  // POO-425 U9: settings → 权限 →「已记住的授权」
+  listRememberedGrants: invoke(RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS),
+  deleteRememberedGrant: invoke(RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT),
   getMcpTools: invoke(RPC_CHANNELS.sources.GET_MCP_TOOLS),
 
   // Session content search

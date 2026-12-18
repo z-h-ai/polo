@@ -1,33 +1,51 @@
 /**
- * Local File Access Scope Guard (POO-365)
+ * Local File Access Scope Guard (POO-365 / POO-425)
  *
  * Pure lexical classifier that decides whether a tool call touches locations
- * outside the session's own territory:
+ * outside the session's own territory. Every result is `allow`, or `confirm`
+ * carrying ONE `target` that names what the user must approve. The classifier
+ * is mode-agnostic and never blocks: the pipeline shows a card for confirms
+ * in attended sessions, and unattended sessions (automations, sub-sessions)
+ * turn the same confirm into a refusal upstream.
  *
- * - `own-territory`    — session dir, workspace dir, ~/.polo-ai, the session's
- *                        own project dir under ~/Polo/项目文件, user-selected
- *                        working directory, attachments, user-designated paths
- * - `personal-folders` — Desktop / Documents / Downloads and non-startup
- *                        /Volumes mounts → confirm card on first access,
- *                        but ONLY in ask mode with a user present (POO-412);
- *                        in the other modes an attended session passes
- *                        through without a card, and unattended sessions
- *                        are denied by the agent (the classifier itself
- *                        stays mode-agnostic)
- * - `app-data`         — other apps' containers & cloud drives (macOS only)
- *                        → silent block
- * - `other-project-files` — ~/Polo/项目文件 outside the session's own project
- *                        → silent block
- * - `allowed`          — everything else (~/project, /usr/local, ~/Library/Developer …)
+ * 不用问 (allow):
+ * - own territory — session dir, workspace dir, ~/.polo-ai, the session's own
+ *   project dir under ~/Polo/项目文件, the user-selected working directory,
+ *   attachment locations, explicitly designated paths (structural sources;
+ *   a source equal to home or one of its ancestors never counts)
+ * - personal folders — ~/Desktop, ~/Documents, ~/Downloads and non-startup
+ *   /Volumes mounts; the attended pipeline passes these through without a
+ *   card in every mode (macOS shows its own TCC prompt on first touch), the
+ *   classifier still reports them so unattended sessions can refuse
+ * - remembered grant roots (session-level and project-level, merged by the
+ *   caller) — the target sits at or under a remembered root
+ * - literal designations — the target itself or one of its ancestors is
+ *   spelled verbatim in one of the user's own recent messages; applied to
+ *   app folders and other projects only (「用户亲手给的」的位置不问)
  *
- * Also detects blanket scans (recursive traversal rooted at home, home
- * parents, ~/Library, app data, the project-files root or the startup
- * volume; recursive copy/archive from home; bare `mdfind`) and blocks them.
+ * 先问 (confirm + target):
+ * - `personal_folder` — one of the folders above
+ * - `app_folder`      — one app's data folder (chat apps, mail, browsers,
+ *   cloud drives, credential stores; catalog in `app-data-locations.ts`)
+ * - `other_project`   — another project's directory under ~/Polo/项目文件
+ * - `computer_search` — recursive traversal rooted at home or any of its
+ *   ancestors, ~/Library, an app-data catalog parent, the project-files root
+ *   or the startup volume; `mdfind` without `-onlyin`; recursive copy /
+ *   archive / delete sourced at one of those roots. Never skipped by
+ *   designations or remembered grants — searching the whole machine always
+ *   asks.
  *
- * Classification is purely lexical (rule 05): no existence checks, no
- * realpath resolution — except for the home directory itself, which is
- * recognized in both its homedir() and realpath spellings. Comparisons are
- * case-insensitive on macOS and Windows.
+ * 免问 never applies to home itself or anything above it, so a whole-home
+ * sweep always asks even when home is the working directory.
+ *
+ * 无人值守: unattended sessions do not consult remembered grants and turn
+ * every confirm into a refusal with a reason (agent side + host defense);
+ * this file stays unattended-agnostic.
+ *
+ * Classification is purely lexical: no existence checks, no realpath
+ * resolution — except for the home directory itself, which is recognized in
+ * both its homedir() and realpath spellings. Comparisons are case-insensitive
+ * on macOS and Windows.
  *
  * Design contract: the guard must never break the tool pipeline. Any
  * unexpected internal error results in `allow` plus a debug log (fail-open).
@@ -38,6 +56,9 @@ import bashParser from 'bash-parser';
 import { homedir } from 'node:os';
 import { realpathSync, readdirSync, statSync } from 'node:fs';
 import { debug } from '../../utils/debug.ts';
+import { matchAppDataLocation, APP_DATA_LOCATIONS, type AppDataPlatform, type AppDataMatch } from './app-data-locations.ts';
+import { defaultLooseAncestors, isDesignated, prepareContext, type PreparedDesignationContext } from './literal-designation.ts';
+import { commandHead, splitCommandSegments } from './command-head.ts';
 
 // ============================================================
 // CONSTANTS
@@ -54,56 +75,41 @@ export const MAX_DESIGNATED_PATHS = 200;
 
 const PERSONAL_FOLDER_NAMES = ['Desktop', 'Documents', 'Downloads'] as const;
 
-/** Other apps' data & cloud drive containers (macOS only, rule 02). */
-const APP_DATA_LIBRARY_SUFFIXES = [
-  'Library/Containers',
-  'Library/Group Containers',
-  'Library/CloudStorage',
-  'Library/Mobile Documents',
-  'Library/Mail',
-  'Library/Messages',
-  'Library/Safari',
-  'Library/Cookies',
-  'Library/Keychains',
-  'Library/Calendars',
-  'Library/Application Support/AddressBook',
-] as const;
+/** Plain-language display name of each personal folder (card / refusal copy). */
+const PERSONAL_FOLDER_LABELS: Record<string, string> = {
+  Desktop: '桌面',
+  Documents: '文稿',
+  Downloads: '下载',
+};
+
+/** Card label for a whole-machine search (spec: 「搜整台电脑」). */
+const COMPUTER_SEARCH_LABEL = '整台电脑';
 
 /**
- * Guidance text returned to the model (POO-412: wording kept in sync with
- * the system prompt — no "Polo asks the user once" promise; tests assert
- * `blanketScan` and `unattended` verbatim).
+ * Guidance text for the model. POO-425: every model-facing refusal is
+ * target-aware. The legacy `blanketScan` / `appData` / `otherProject` /
+ * `denied` / `unattended` fields are gone — U6 migrated the Pi / Claude call
+ * sites (and their tests) to these two fields.
  */
 export const LOCAL_ACCESS_GUIDANCE = {
-  blanketScan:
-    'Blocked by Polo: this command would search the whole home directory ' +
-    '(or a whole-disk or app-data location). Do not retry with another broad path. ' +
-    "Look inside the session folder, the attached files, the working directory and the project's own files first. " +
-    'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads. ' +
-    'Otherwise ask the user where the file is.',
-  appData: (path: string, operand?: string) =>
-    `Blocked by Polo: "${path}" belongs to another app or a cloud drive container. ` +
-    'Polo only reads it when the user explicitly provides it. Do not work around this. ' +
-    'If you need it, ask the user to attach the folder or paste its full path.' +
-    // POO-375: the RAW operand that triggered the block — a relative bare
-    // word resolves against the session bases into a path the model never
-    // wrote; showing the original token keeps the guidance debuggable.
-    (operand ? ` (triggered by operand: '${operand}')` : ''),
-  otherProject: (path: string, operand?: string) =>
-    `Blocked by Polo: "${path}" belongs to another space or project. ` +
-    "Use that project's own tools instead. Do not work around this." +
-    // POO-375: the RAW operand that triggered the block (see appData).
-    (operand ? ` (triggered by operand: '${operand}')` : ''),
-  // POO-365 unit 2: the two deny outcomes of the confirm card (rules 07, 11).
-  // Both are agent-side decisions (user clicked Deny, or the session is
-  // unattended) — the classifier never produces them itself, so they ride on
-  // the same guidance object to keep every model-facing string in one place.
-  denied: (folder: string) =>
-    `User denied access to ${folder}. Do not access it again in this conversation. ` +
-    'Continue with what you have, or ask the user for the file.',
-  unattended: (folders: string) =>
-    `Unattended session: access to ${folders} needs the user's approval and nobody can answer. ` +
-    'Do not retry. Continue without these files. Tell the user how to allow it: put the full path in the automation prompt, or set the workspace\'s default working directory.',
+  /** POO-425: target-aware refusal after the user chose 不允许 (one conversation long). */
+  requestDenied: (target: string) =>
+    `User did not allow this. Do not access ${target} again in this conversation. ` +
+    'Continue with what you have, or ask the user where the file probably is. ' +
+    'Do not ask the user to attach or drag the file into the chat, or to paste its path.',
+  /** POO-425: refusal of a catastrophic command after 不允许 — nothing was run. */
+  catastrophicDenied: () =>
+    'User did not allow this command, so it was not run. ' +
+    'Do not run it again in this conversation and do not work around it with another command. ' +
+    'Tell the user in plain words that nothing was deleted or changed, then continue with what you have.',
+  /** POO-425: a catastrophic command in an unattended session (nobody can approve). */
+  catastrophicUnattended: () =>
+    'Unattended session: this command looks like an irreversible operation and nobody can approve it, so it was not run. ' +
+    'Do not retry and do not work around it. Continue without it and say what was skipped.',
+  /** POO-425: target-aware refusal for unattended sessions (nobody can answer). */
+  unattendedRequest: (target: string) =>
+    `Unattended session: ${target} needs the user's approval and nobody can answer. ` +
+    'Do not retry and do not work around it. Continue without it and say what was skipped.',
 } as const;
 
 /** Commands whose arguments are text, never path operands (rule 04). */
@@ -111,22 +117,6 @@ const TEXT_ONLY_COMMANDS = new Set(['echo', 'printf', 'true', 'false', 'pwd', 'e
 
 /** Value flags whose value is commit-/message-style text, never a path (rule 04). */
 const MESSAGE_VALUE_FLAGS = new Set(['-m', '--message']);
-
-/** Command name prefixes that just wrap the real command (rule 04). */
-const SIMPLE_WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'nohup', 'time', 'nice', 'caffeinate', 'stdbuf']);
-
-/** Wrapper flags that consume a value (not a path operand). */
-const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
-  sudo: new Set(['u', 'g', 'p', 'C', 'r', 't', 'T', 'D']),
-  env: new Set(['u', 'S', 'w']),
-  nice: new Set(['n']),
-  caffeinate: new Set(['t', 'w']),
-  stdbuf: new Set(['i', 'o', 'e']),
-  time: new Set<string>(),
-  command: new Set<string>(),
-  exec: new Set<string>(),
-  nohup: new Set<string>(),
-};
 
 /** Shell/eval wrappers whose `-c` string is re-parsed as a command. */
 const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'eval']);
@@ -140,22 +130,61 @@ const MAX_PARSE_DEPTH = 8;
 export type AccessAction = 'allow' | 'block' | 'confirm';
 
 /**
- * Scope of a single path:
- * - own-territory / personal-folders / app-data / other-project-files / allowed
+ * What the user must approve (POO-425). Restricted results are always
+ * `confirm` + one target; the classifier never produces `block` anymore —
+ * unattended sessions convert the confirm into a refusal upstream.
  */
-export type LocalAccessScope =
-  | 'own-territory'
-  | 'personal-folders'
-  | 'app-data'
-  | 'other-project-files'
-  | 'allowed';
+export interface LocalAccessTarget {
+  kind: 'personal_folder' | 'app_folder' | 'other_project' | 'computer_search';
+  /** Normalized absolute path of the grant / scan root. */
+  root: string;
+  /** Plain-language display name for the card (「微信」「项目「预算」」「整台电脑」「下载」). */
+  label: string;
+  /** `app_folder` only: the app's display name (e.g. 微信). */
+  app?: string;
+  /** `other_project` only: the other project's name. */
+  project?: string;
+  /** POO-425 (M5): `app_folder` only — stable display-name ID (renderers resolve localized names from it); absent for unknown containers. */
+  appId?: string;
+  /**
+   * POO-425 (H1): the grant root is a SHARED parent directory (an app-data
+   * catalog parent, the project-files root or one space directory) — the card
+   * stays session-scoped, never persistable (「以后都不再问」一次会覆盖所有应用
+   * /所有项目). Session memory still applies: its keys are exact paths.
+   */
+  parentDir?: boolean;
+}
 
-/** Classification result for a tool call (rule 07 / design point 7). */
+/**
+ * Classification result for a tool call (POO-425 shape). `reason` and the
+ * `block` action are legacy: the classifier no longer produces blocks, the
+ * pipeline turns unattended confirms into refusals instead.
+ */
 export interface LocalAccessResult {
   action: AccessAction;
-  /** Display paths of personal folders involved (for the confirm card). */
+  /** Restricted target the user must approve (confirm results only). */
+  target?: LocalAccessTarget;
+  /**
+   * POO-425 (L8): every restricted target of the same kind as `target` —
+   * `cp -r ~/Library/Mail/V9 ~/Library/Messages/backup` touches TWO apps, and
+   * the card names them all. Memory-side decisions keep per-root granularity.
+   */
+  sameKindTargets?: LocalAccessTarget[];
+  /**
+   * POO-425 (review r3 高): EVERY restricted `app_folder` / `other_project`
+   * target of this call — including the kind that lost the strictest-kind
+   * race — deduped by folded root, the primary kind (＝ `target.kind`) first,
+   * the other kind after. The pipeline decides location memory PER ROOT
+   * against this list, so a mixed-kind command
+   * (`diff -rq <已允许的应用资料> <从未批准的别的项目>`) can no longer
+   * pass whole on the covered kind's memory. Absent for `computer_search`
+   * (搜盘卡优先、不吃任何记忆) and allow / personal results. `target` /
+   * `sameKindTargets` keep their existing semantics.
+   */
+  locationTargets?: LocalAccessTarget[];
+  /** Display paths of personal folders involved (legacy confirm-card field). */
   folders?: string[];
-  /** English guidance text for blocks. */
+  /** English guidance text (legacy block field, no longer produced). */
   reason?: string;
   /** Raw path values that were classified. */
   targets?: string[];
@@ -184,6 +213,14 @@ export interface LocalAccessScopeContext {
   designatedPaths?: DesignatedPathStore | readonly string[];
   /** Personal folders remembered for this session (rule 08) — store or plain list. */
   rememberedFolders?: RememberedFolderStore | readonly string[];
+  /** POO-425: last ~20 user-authored messages, verbatim — literal-path designation (「用户亲手给的」). */
+  recentUserMessages?: string[];
+  /** POO-425: caller-held designation cache (a `prepareContext` result); reused as the `previous` argument so message normalization is memoized across turns. */
+  designationCache?: PreparedDesignationContext;
+  /** POO-425: remembered grant roots (session-level + project-level merged by the caller), normalized absolute paths. A target at or under a remembered root is allowed — never for computer_search. */
+  rememberedLocations?: string[];
+  /** POO-425: platform override for the app-data catalog and literal designation (test seam; defaults to `process.platform`). */
+  platform?: AppDataPlatform;
   /** Debug sink. */
   onDebug?: (message: string) => void;
 }
@@ -205,7 +242,10 @@ interface InternalTarget {
   raw: string;
   /** Expanded path used in reason text. */
   display: string;
-  kind: 'blanket' | 'app-data' | 'other-project' | 'personal' | 'allowed';
+  kind: 'computer_search' | 'app_folder' | 'other_project' | 'personal' | 'allowed';
+  /** Fully-formed approve target (computer_search / app_folder / other_project). */
+  target?: LocalAccessTarget;
+  /** Personal-folder display keys (~/Downloads, /Volumes/Backup …). */
   folders?: string[];
 }
 
@@ -361,25 +401,42 @@ function lexJoin(base: string, rel: string): string {
 
 let homeRootsCache: string[] | undefined;
 
+/** Normalized homedir() spelling, cached. */
+function homeDirPath(): string {
+  try {
+    return normalizeAccessPath(homedir());
+  } catch {
+    return '';
+  }
+}
+
 /**
- * Home directory in both spellings (rule 05): homedir() and its realpath.
+ * Realpath of the home directory (POO-425): computed once, falling back to
+ * homedir() itself when realpath fails. `homeRoots` carries both spellings.
+ */
+let homeRealCache: string | undefined;
+
+function homeRealPath(): string {
+  if (homeRealCache !== undefined) return homeRealCache;
+  try {
+    homeRealCache = normalizeAccessPath(realpathSync(homedir()));
+  } catch {
+    homeRealCache = homeDirPath();
+  }
+  return homeRealCache;
+}
+
+/**
+ * Home directory in both spellings: homedir() and its realpath.
  * realpath is used ONLY for the home directory itself.
  */
 function homeRoots(): string[] {
   if (homeRootsCache) return homeRootsCache;
   const roots = new Set<string>();
-  try {
-    const h = normalizeAccessPath(homedir());
-    if (h && h !== '/') roots.add(h);
-  } catch {
-    /* ignore */
-  }
-  try {
-    const rp = normalizeAccessPath(realpathSync(homedir()));
-    if (rp && rp !== '/') roots.add(rp);
-  } catch {
-    /* ignore */
-  }
+  const h = homeDirPath();
+  if (h && h !== '/') roots.add(h);
+  const rp = homeRealPath();
+  if (rp && rp !== '/') roots.add(rp);
   homeRootsCache = [...roots];
   return homeRootsCache;
 }
@@ -457,25 +514,61 @@ function isStartupVolumeRoot(p: string, ctx?: LocalAccessScopeContext): boolean 
   return sv !== undefined && foldEqual(p, `/Volumes/${sv}`);
 }
 
-let appDataRootsCache: string[] | undefined;
+/** Platform for catalog / designation decisions (explicit override, test seam). */
+function activePlatform(ctx?: LocalAccessScopeContext): AppDataPlatform {
+  return ctx?.platform ?? (process.platform as AppDataPlatform);
+}
 
-function appDataRoots(): string[] {
-  if (appDataRootsCache) return appDataRootsCache;
-  const roots: string[] = [];
-  if (process.platform === 'darwin') {
-    for (const h of homeRoots()) {
-      for (const suffix of APP_DATA_LIBRARY_SUFFIXES) {
-        roots.push(`${h}/${suffix}`);
-      }
-    }
+/** Expand one catalog entry's `~/…` root against the home directory. */
+function expandCatalogRoot(root: string, home: string): string {
+  if (root === '~') return home;
+  if (root.startsWith('~/')) return `${home}/${root.slice(2)}`;
+  return root;
+}
+
+/**
+ * Match a path against the 「别的软件的资料」 catalog (POO-425 design point h,
+ * `app-data-locations.ts`). perChild entries grant at the child directory, so
+ * a whole catalog parent (~/Library/Containers …) matches nothing here —
+ * `catalogParentRoots` covers that case for the whole-disk scan tier.
+ */
+function appDataMatch(p: string, ctx?: LocalAccessScopeContext): AppDataMatch | null {
+  const home = homeDirPath();
+  if (!home) return null;
+  const homeReal = homeRealPath();
+  return matchAppDataLocation(p, { platform: activePlatform(ctx), home, homeReal: homeReal || undefined });
+}
+
+/**
+ * Exact catalog parent roots (per-child entries only): ~/Library/Containers,
+ * ~/Library/Group Containers, … A recursive traversal rooted AT one of them
+ * sweeps every app at once → computer_search; a root inside one app's own
+ * folder is that app's card instead.
+ */
+const catalogParentRootsCache = new Map<string, { key: string; root: string; label: string; id?: string }[]>();
+
+function catalogParentRoots(ctx?: LocalAccessScopeContext): { key: string; root: string; label: string; id?: string }[] {
+  const platform = activePlatform(ctx);
+  const home = homeDirPath();
+  if (!home) return [];
+  const cacheKey = `${platform}\n${home}`;
+  const cached = catalogParentRootsCache.get(cacheKey);
+  if (cached) return cached;
+  const out: { key: string; root: string; label: string; id?: string }[] = [];
+  for (const entry of APP_DATA_LOCATIONS) {
+    if (entry.platform !== platform || !entry.perChild) continue;
+    const root = expandCatalogRoot(entry.root, home);
+    out.push({ key: foldPath(root), root, label: entry.label['zh-Hans'], ...(entry.id ? { id: entry.id } : {}) });
   }
-  appDataRootsCache = roots;
-  return roots;
+  catalogParentRootsCache.set(cacheKey, out);
+  return out;
 }
 
 interface PersonalFolderRoot {
   root: string;
   display: string;
+  /** Plain-language name (桌面 / 文稿 / 下载). */
+  label: string;
 }
 
 let personalFolderRootsCache: PersonalFolderRoot[] | undefined;
@@ -490,7 +583,7 @@ function personalFolderRoots(): PersonalFolderRoot[] {
       const key = foldPath(root);
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push({ root, display: `~/${name}` });
+      out.push({ root, display: `~/${name}`, label: PERSONAL_FOLDER_LABELS[name] ?? name });
     }
   }
   personalFolderRootsCache = out;
@@ -515,10 +608,6 @@ function poloAiRoots(): string[] {
   if (poloAiRootsCache) return poloAiRootsCache;
   poloAiRootsCache = homeRoots().map((h) => lexJoin(h, stripTildePrefix(POLO_AI_DIR)));
   return poloAiRootsCache;
-}
-
-function isUnderAnyHome(p: string): boolean {
-  return homeRoots().some((h) => isLocalPathWithin(p, h));
 }
 
 // ============================================================
@@ -598,16 +687,35 @@ export class FolderMemory implements RememberedFolderStore {
 // SCOPE CLASSIFICATION (design point 3)
 // ============================================================
 
+/** Whether `p` IS the home directory or one of its ancestors (/Users, / …). */
+function isHomeOrAbove(p: string): boolean {
+  return homeRoots().some((h) => isLocalPathWithin(h, p));
+}
+
+/**
+ * Structural designations (rule 01): the session's DesignationStore. Roots
+ * equal to home or one of its ancestors are ignored — making home the
+ * working directory (or designating it) must never hand out the whole home
+ * territory, so a whole-home sweep keeps asking.
+ */
 function storeHasDesignation(p: string, ctx?: LocalAccessScopeContext): boolean {
   const store = ctx?.designatedPaths;
   if (!store) return false;
   if (typeof (store as DesignatedPathStore).has === 'function') {
-    return (store as DesignatedPathStore).has(p);
+    if (!(store as DesignatedPathStore).has(p)) return false;
+    // When the store can enumerate its roots, re-check without the
+    // home-or-above ones; opaque stores are trusted (the collector never
+    // stores home roots).
+    if (typeof (store as DesignationStore).list === 'function') {
+      const roots = (store as DesignationStore).list().map((r) => normalizeAccessPath(r)).filter((r) => r && !isHomeOrAbove(r));
+      return roots.some((root) => isLocalPathWithin(p, root));
+    }
+    return true;
   }
   const list = store as readonly string[];
   return list.some((root) => {
     const norm = normalizeAccessPath(root);
-    return norm ? isLocalPathWithin(p, norm) : false;
+    return norm && !isHomeOrAbove(norm) ? isLocalPathWithin(p, norm) : false;
   });
 }
 
@@ -622,35 +730,155 @@ function storeHasRememberedFolder(folderKey: string, ctx?: LocalAccessScopeConte
   return list.some((f) => foldPath(normalizeAccessPath(f) || f) === want);
 }
 
-/** Own territory per the 圈层 table (session dir, workspace, ~/.polo-ai, own project dir, working dir, attachments). */
+/** Own territory (session dir, workspace, ~/.polo-ai, own project dir, working dir, attachments). */
 function isOwnTerritory(p: string, ctx?: LocalAccessScopeContext): boolean {
   const roots: string[] = [...poloAiRoots()];
   const single = [ctx?.sessionDir, ctx?.workspaceDir, ctx?.projectLocalDir, ctx?.workingDirectory];
   for (const s of single) {
     if (s) {
       const norm = normalizeAccessPath(s);
-      if (norm && isAbsoluteLike(norm)) roots.push(norm);
+      // POO-425: a structural source equal to home or above it is ignored —
+      // workingDirectory=~ must not re-designate the home territory.
+      if (norm && isAbsoluteLike(norm) && !isHomeOrAbove(norm)) roots.push(norm);
     }
   }
   for (const a of ctx?.attachmentPaths ?? []) {
     const norm = normalizeAccessPath(a);
-    if (norm && isAbsoluteLike(norm)) roots.push(norm);
+    if (norm && isAbsoluteLike(norm) && !isHomeOrAbove(norm)) roots.push(norm);
   }
   return roots.some((root) => isLocalPathWithin(p, root));
 }
 
-function matchAppData(p: string): boolean {
-  return appDataRoots().some((root) => isLocalPathWithin(p, root));
+/**
+ * Remembered grant roots (POO-425): session-level and project-level grants,
+ * merged into one list by the caller. A target at or under a remembered root
+ * is allowed. The caller decides what enters the list — unattended sessions
+ * pass nothing.
+ */
+function isWithinRememberedLocation(p: string, ctx?: LocalAccessScopeContext): boolean {
+  const list = ctx?.rememberedLocations;
+  if (!list || list.length === 0) return false;
+  return list.some((root) => {
+    const norm = normalizeAccessPath(root);
+    return norm ? isLocalPathWithin(p, norm) : false;
+  });
 }
 
-function matchOtherProjectFiles(p: string, ctx?: LocalAccessScopeContext): boolean {
-  // The session's own project dir is own territory (checked earlier).
-  return projectFilesRoots().some((root) => isLocalPathWithin(p, root));
+/** Loose ancestors for the literal designation: personal folders + non-startup volumes. */
+function designationLooseAncestors(ctx?: LocalAccessScopeContext): string[] {
+  const home = homeDirPath();
+  if (!home) return [];
+  const out = defaultLooseAncestors({ platform: activePlatform(ctx), home });
+  const sv = getStartupVolumeName(ctx);
+  for (const name of knownVolumeNames()) {
+    if (!sv || !foldEqual(name, sv)) out.push(`/Volumes/${name}`);
+  }
+  return out;
 }
 
-function matchPersonalFolder(p: string, ctx?: LocalAccessScopeContext): string | null {
-  for (const { root, display } of personalFolderRoots()) {
-    if (isLocalPathWithin(p, root)) return display;
+/**
+ * Literal-path designation (POO-425 design point g, rule 10): the target or
+ * one of its ancestors is spelled verbatim in one of the user's own recent
+ * messages. Purely lexical string containment with boundary checks via
+ * `literal-designation.ts`; no tokenization, no natural-language guessing.
+ * Structural sources are NOT passed — own territory is decided by
+ * `isOwnTerritory`/`storeHasDesignation` before this runs. Errors inside the
+ * designation module resolve to "not designated" (ask again) on its own.
+ *
+ * POO-425 (Q1 ruling, revised 2026-12-18): `floor` truncates the ancestor
+ * chain. The floor follows the NATURE of the location (see
+ * `designationFloor`): system-managed app data keeps the app root, so naming
+ * `~/Library` / `~/Library/Containers` / `~/Library/Application Support`
+ * never exempts ONE app under it, while chat-app folders INSIDE a personal
+ * folder take that personal folder as the floor — naming `~/Documents` frees
+ * exactly the entries under it (「~/Documents里面的企业微信文件」). Projects
+ * keep the project directory. Personal folders and non-ask tiers don't reach
+ * this check at all; their behavior is unchanged.
+ */
+function literalDesignated(p: string, ctx: LocalAccessScopeContext | undefined, floor?: string): boolean {
+  const texts = ctx?.recentUserMessages;
+  if (!texts || texts.length === 0) return false;
+  const home = homeDirPath();
+  if (!home) return false;
+  const designationCtx = {
+    platform: activePlatform(ctx),
+    home,
+    homeReal: homeRealPath() || undefined,
+    texts,
+    structuralRoots: [],
+  };
+  const opts = {
+    looseAncestors: designationLooseAncestors(ctx),
+    ...(floor ? { floor } : {}),
+  };
+  const prepared = ctx?.designationCache
+    ? prepareContext(designationCtx, opts, ctx.designationCache)
+    : prepareContext(designationCtx, opts);
+  // POO-425 (L1): pass the SAME `opts` the context was prepared with —
+  // `isDesignated` re-prepares with default options otherwise, dropping
+  // `looseAncestors` (and now `floor`) on the floor.
+  return isDesignated(p, prepared, opts).designated;
+}
+
+/**
+ * POO-425 (Q1 ruling, revised): the designation floor by nature of the
+ * location —
+ * - app data under system-managed trees (`~/Library/…`, Windows
+ *   `%APPDATA%`/`%LOCALAPPDATA%`/`~/AppData/…`, Linux dotfiles): the app root
+ *   itself. Naming the catalog parent frees nothing beneath it.
+ * - ask-tier entries INSIDE a personal folder (`~/Documents/WXWork`,
+ *   Windows `Documents\WeChat Files` …): that personal folder root, so
+ *   naming `~/Documents` frees exactly the entries under it. Reuses the
+ *   classifier's own personal-folder match (`matchPersonalFolder`, incl.
+ *   non-startup volumes) — no second path table.
+ * - other projects: the project directory. H1's space / files-root targets
+ *   keep their own root (their ancestors stay unmatchable).
+ */
+function designationFloor(target: LocalAccessTarget, ctx?: LocalAccessScopeContext): string {
+  if (target.kind === 'app_folder') {
+    const personal = matchPersonalFolder(target.root, ctx);
+    if (personal) return personal.root;
+  }
+  return target.root;
+}
+
+/**
+ * The other-project confirm target for a path under ~/Polo/项目文件: the
+ * project directory (<root>/<space>/<project>) is the grant root. The root
+ * itself and a space directory are SHARED parents (POO-425 H1): they grant at
+ * their own directory — the space directory for a space-level hit, never a
+ * pseudo "project" — with a generic display name and `parentDir` set, so the
+ * card stays session-scoped (`rm -rf ~/Polo/项目文件/<space>` says what it
+ * touches and its session key is that space directory, not the files root).
+ */
+function otherProjectTarget(p: string, ctx?: LocalAccessScopeContext): LocalAccessTarget | null {
+  for (const root of projectFilesRoots()) {
+    if (!isLocalPathWithin(p, root)) continue;
+    const rest = p.slice(root.length).replace(/^\//, '');
+    const segs = rest.length > 0 ? rest.split('/') : [];
+    if (segs.length >= 2) {
+      const project = segs[1] ?? '';
+      return { kind: 'other_project', root: `${root}/${segs[0]}/${project}`, label: `项目「${project}」`, project };
+    }
+    if (segs.length === 1) {
+      const space = segs[0] ?? '';
+      return { kind: 'other_project', root: `${root}/${space}`, label: `空间 ${space} 的项目文件`, project: `空间 ${space} 的项目文件`, parentDir: true };
+    }
+    return { kind: 'other_project', root, label: '项目文件', project: '项目文件', parentDir: true };
+  }
+  return null;
+}
+
+/** The personal-folder target pieces for a matched path (display key for the legacy card, label for the new one). */
+interface PersonalMatch {
+  display: string;
+  root: string;
+  label: string;
+}
+
+function matchPersonalFolder(p: string, ctx?: LocalAccessScopeContext): PersonalMatch | null {
+  for (const { root, display, label } of personalFolderRoots()) {
+    if (isLocalPathWithin(p, root)) return { display, root, label };
   }
   // Removable / network volumes under /Volumes (startup volume excluded —
   // it is unfolded to `/` before this check).
@@ -660,43 +888,74 @@ function matchPersonalFolder(p: string, ctx?: LocalAccessScopeContext): string |
     const name = segs[2];
     if (name) {
       const sv = getStartupVolumeName(ctx);
-      if (sv === undefined || !foldEqual(name, sv)) return `/Volumes/${name}`;
+      if (sv === undefined || !foldEqual(name, sv)) return { display: `/Volumes/${name}`, root: `/Volumes/${name}`, label: name };
     }
   }
   return null;
 }
 
 /**
- * Classify one normalized base path into a scope (rule order, design point 3):
- * designation → own territory → app-data → other-project-files → personal → allowed.
+ * The location tier of one normalized, startup-volume-unfolded base path —
+ * WITHOUT the designation / remembered checks (those wrap this in
+ * `classifyPathToken`). Order: app data → other project → personal → allowed.
  */
-function classifyScope(base: string, ctx?: LocalAccessScopeContext): { scope: LocalAccessScope; folder?: string } {
-  const p = unfoldStartupVolume(base, ctx);
-  if (!p || !isAbsoluteLike(p)) return { scope: 'allowed' };
-  if (storeHasDesignation(p, ctx)) return { scope: 'own-territory' };
-  if (isOwnTerritory(p, ctx)) return { scope: 'own-territory' };
-  if (matchAppData(p)) return { scope: 'app-data' };
-  if (matchOtherProjectFiles(p, ctx)) return { scope: 'other-project-files' };
-  const folder = matchPersonalFolder(p, ctx);
-  if (folder) return { scope: 'personal-folders', folder };
-  return { scope: 'allowed' };
-}
-
-/** Rule 02: locations whose recursive traversal is a blanket scan. */
-function isBlanketScanRoot(base: string, ctx?: LocalAccessScopeContext): boolean {
-  const p = unfoldStartupVolume(base, ctx);
-  if (!p) return false;
-  for (const h of homeRoots()) {
-    // home itself and all its ancestors (/Users, /, /System/Volumes/Data/Users/…)
-    if (isLocalPathWithin(h, p)) return true;
-    if (foldEqual(p, lexJoin(h, 'Library'))) return true;
-    // any location inside other apps' data / cloud containers
-    for (const ad of appDataRoots()) {
-      if (isLocalPathWithin(p, ad)) return true;
+function classifyBaseLocation(p: string, ctx?: LocalAccessScopeContext): { target: LocalAccessTarget | null; personal?: PersonalMatch } {
+  if (!p || !isAbsoluteLike(p)) return { target: null };
+  const ad = appDataMatch(p, ctx);
+  if (ad) {
+    const label = ad.label['zh-Hans'];
+    return { target: { kind: 'app_folder', root: ad.root, label, app: label, ...(ad.id ? { appId: ad.id } : {}) } };
+  }
+  // A per-child catalog parent hit directly (~/Library/Containers itself)
+  // has no single owner app, but listing it still sweeps every app's names.
+  // POO-425 (H1): this is a shared parent directory — the card names the
+  // CATEGORY (「应用容器」) and stays session-scoped (`parentDir`).
+  const home = homeDirPath();
+  if (home) {
+    for (const parent of catalogParentRoots(ctx)) {
+      if (foldEqual(p, parent.root)) {
+        return {
+          target: {
+            kind: 'app_folder',
+            root: parent.root,
+            label: parent.label,
+            ...(parent.id ? { appId: parent.id } : {}),
+            parentDir: true,
+          },
+        };
+      }
     }
   }
+  const other = otherProjectTarget(p, ctx);
+  if (other) return { target: other };
+  const personal = matchPersonalFolder(p, ctx);
+  if (personal) {
+    return {
+      target: { kind: 'personal_folder', root: personal.root, label: personal.label },
+      personal,
+    };
+  }
+  return { target: null };
+}
+
+/**
+ * POO-425: roots whose recursive traversal reads the whole machine's layout —
+ * home ancestors, ~/Library, an app-data catalog parent, the project-files
+ * root (or anything above it), the startup volume. A root inside ONE app's
+ * folder or ONE other project is that location's own card, not this tier.
+ */
+function isComputerSearchRoot(base: string, ctx?: LocalAccessScopeContext): boolean {
+  const p = unfoldStartupVolume(base, ctx);
+  if (!p) return false;
+  if (isHomeOrAbove(p)) return true;
+  for (const h of homeRoots()) {
+    if (foldEqual(p, lexJoin(h, 'Library'))) return true;
+  }
+  for (const parent of catalogParentRoots(ctx)) {
+    if (foldEqual(p, parent.root)) return true;
+  }
   for (const root of projectFilesRoots()) {
-    if (isLocalPathWithin(p, root) || isLocalPathWithin(root, p)) return true;
+    if (foldEqual(p, root) || isLocalPathWithin(root, p)) return true;
   }
   if (isStartupVolumeRoot(p, ctx)) return true;
   return false;
@@ -759,8 +1018,14 @@ function allowedTarget(raw: string): InternalTarget {
   return { raw, display: normalizeAccessPath(raw) || raw, kind: 'allowed' };
 }
 
-function blanketTarget(raw: string): InternalTarget {
-  return { raw, display: normalizeAccessPath(raw) || raw, kind: 'blanket' };
+/** Whole-machine search target; `root` is the enumerated root being swept (or `/` when unbound, e.g. bare mdfind). */
+function computerSearchTarget(raw: string, root = '/'): InternalTarget {
+  return {
+    raw,
+    display: normalizeAccessPath(raw) || raw,
+    kind: 'computer_search',
+    target: { kind: 'computer_search', root, label: COMPUTER_SEARCH_LABEL },
+  };
 }
 
 function personalFoldersTarget(raw: string, folders: string[], ctx?: LocalAccessScopeContext): InternalTarget {
@@ -784,8 +1049,12 @@ interface ClassifyTargetOptions {
 }
 
 /**
- * Classify one raw path token in command/tool context.
- * Globs are classified by their base; recursive roots follow rule 02/03.
+ * Classify one raw path token in command/tool context (POO-425 decision
+ * order): ① recursive traversal of home or above → computer_search (never
+ * skippable) → ② structural sources → allow → location tier with ③ literal
+ * designation (app folders & other projects only) and remembered grant roots
+ * (never for computer_search) → ④ any other whole-disk root under recursion →
+ * computer_search → ⑤ the location's own confirm target.
  */
 function classifyPathToken(
   raw: string,
@@ -799,50 +1068,69 @@ function classifyPathToken(
   const base = unfoldStartupVolume(glob ? globBase(norm) : norm, ctx);
   if (!base || !isAbsoluteLike(base)) return null;
 
-  // 1. Explicit designation / own territory always wins (rule 01).
+  // ① Recursive traversal rooted at home or any of its ancestors always
+  // asks — designations, memories and working directories never cover the
+  // home territory itself.
+  if (opts.recursive && isHomeOrAbove(base)) {
+    return computerSearchTarget(raw, base);
+  }
+
+  // ② Structural sources (explicit designations + own territory) → allow.
   if (storeHasDesignation(base, ctx) || isOwnTerritory(base, ctx)) {
     return allowedTarget(raw);
   }
 
-  // 2. Recursive traversal of a blanket root → silent block (rule 02).
-  if (opts.recursive && isBlanketScanRoot(base, ctx)) {
-    return blanketTarget(raw);
-  }
-  // Recursive copy/archive/delete sourced anywhere under home → blanket,
-  // EXCEPT sources inside a personal folder, which stay on the confirm tier
-  // (rule 03 — the user can approve those).
-  if (opts.recursive && opts.copyLike && isUnderAnyHome(base)) {
-    const scope = classifyScope(base, ctx);
-    if (scope.scope === 'personal-folders' && scope.folder) {
-      return personalFoldersTarget(raw, [scope.folder], ctx);
-    }
-    return blanketTarget(raw);
+  // Location tier of the base path (app data → other project → personal).
+  const location = classifyBaseLocation(base, ctx);
+  const wholeDiskScan = opts.recursive && isComputerSearchRoot(base, ctx);
+
+  // ③ Literal-path designation applies to the two ask-tier location kinds:
+  // a path the user spelled in their own messages is 「用户亲手给的」. It is
+  // skipped for whole-disk scan roots — a recursive sweep of a catalog
+  // parent stays a computer search even when the user named that folder.
+  // POO-425 (Q1, revised): the ancestor chain stops at the designation floor
+  // — the app root under system-managed trees, the hosting personal folder
+  // for entries inside ~/Desktop|Documents|Downloads|volumes, the project
+  // directory for other projects (see `designationFloor`).
+  if (
+    !wholeDiskScan &&
+    (location.target?.kind === 'app_folder' || location.target?.kind === 'other_project') &&
+    literalDesignated(base, ctx, designationFloor(location.target, ctx))
+  ) {
+    return allowedTarget(raw);
   }
 
-  // 3. Regular scope classification of the base.
-  const scope = classifyScope(base, ctx);
-  if (scope.scope === 'app-data') {
-    return { raw, display: base, kind: 'app-data' };
-  }
-  if (scope.scope === 'other-project-files') {
-    return { raw, display: base, kind: 'other-project' };
-  }
-  if (scope.scope === 'personal-folders' && scope.folder) {
-    return personalFoldersTarget(raw, [scope.folder], ctx);
+  // Remembered grant roots (session + project, merged by the caller) allow
+  // the ask-tier locations; a whole-disk scan never consults them.
+  if (!wholeDiskScan && location.target && isWithinRememberedLocation(location.target.root, ctx)) {
+    return allowedTarget(raw);
   }
 
-  // 4. Glob-specific rules (rule 02 bullet 3 + rule 03).
+  // ④ Any other whole-disk root under recursive traversal → computer_search.
+  if (wholeDiskScan) {
+    return computerSearchTarget(raw, base);
+  }
+
+  // ⑤ Restricted locations → their own confirm target.
+  if (location.target?.kind === 'app_folder' || location.target?.kind === 'other_project') {
+    return { raw, display: base, kind: location.target.kind, target: location.target };
+  }
+  if (location.personal) {
+    return personalFoldersTarget(raw, [location.personal.display], ctx);
+  }
+
+  // Glob-specific rules (unchanged behavior, retargeted to the new tiers).
   if (glob) {
-    // `~/Library/*` is blocked regardless of recursion (rule 02).
+    // `~/Library/*` sweeps every library location regardless of recursion.
     if (homeRoots().some((h) => foldEqual(base, lexJoin(h, 'Library')))) {
-      return blanketTarget(raw);
+      return computerSearchTarget(raw, base);
     }
     // `/Volumes/*` reads the roots of every mounted volume.
     if (foldEqual(base, '/Volumes')) {
       return personalFoldersTarget(raw, volumeFolderList(ctx), ctx);
     }
     // Home-level glob (~/*) in a non-recursive command reads the contents of
-    // the personal folders on the first level (rule 03).
+    // the personal folders on the first level.
     if (!opts.recursive && homeRoots().some((h) => foldEqual(base, h))) {
       const pattern = firstGlobSegment(norm);
       const matched = PERSONAL_FOLDER_NAMES.filter((n) => globCouldMatchDir(pattern, n)).map((n) => `~/${n}`);
@@ -857,9 +1145,9 @@ function classifyPathToken(
 
 /** Severity ranking used to pick the strictest candidate. */
 const TARGET_SEVERITY: Record<InternalTarget['kind'], number> = {
-  blanket: 5,
-  'app-data': 4,
-  'other-project': 3,
+  computer_search: 5,
+  app_folder: 4,
+  other_project: 3,
   personal: 2,
   allowed: 1,
 };
@@ -887,21 +1175,29 @@ function strictestTarget(a: InternalTarget | null, b: InternalTarget | null): In
 // AGGREGATION (design point 7 + rule 04 multi-path)
 // ============================================================
 
+/** The personal-folder approve target for a legacy display key (`~/Downloads`). */
+function personalTargetOfDisplay(display: string): LocalAccessTarget {
+  const root = normalizeAccessPath(display) || display;
+  const name = root.split('/').filter(Boolean).pop() ?? display;
+  const known = personalFolderRoots().find((pf) => foldEqual(pf.root, root));
+  return { kind: 'personal_folder', root, label: known?.label ?? name };
+}
+
 function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
   const rawTargets: string[] = [];
-  let blanket: InternalTarget | null = null;
-  let appData: InternalTarget | null = null;
-  let otherProject: InternalTarget | null = null;
+  let computerSearch: InternalTarget | null = null;
+  const appFolders: InternalTarget[] = [];
+  const otherProjects: InternalTarget[] = [];
   const folders = new Map<string, string>();
 
   for (const t of targets) {
     rawTargets.push(t.raw);
-    if (t.kind === 'blanket') {
-      blanket = blanket ?? t;
-    } else if (t.kind === 'app-data') {
-      appData = appData ?? t;
-    } else if (t.kind === 'other-project') {
-      otherProject = otherProject ?? t;
+    if (t.kind === 'computer_search') {
+      computerSearch = computerSearch ?? t;
+    } else if (t.kind === 'app_folder') {
+      appFolders.push(t);
+    } else if (t.kind === 'other_project') {
+      otherProjects.push(t);
     } else if (t.kind === 'personal') {
       for (const f of t.folders ?? []) {
         const key = foldPath(normalizeAccessPath(f) || f);
@@ -910,17 +1206,49 @@ function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
     }
   }
 
-  if (blanket) {
-    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.blanketScan, targets: rawTargets };
+  // POO-425 (review r3 高): every restricted location of the call — the
+  // primary kind first, the other kind after, deduped by folded root. Only
+  // targets that SURVIVED classification land in the two lists; allowed ones
+  // (own territory, designated, remembered) were never collected here.
+  const locationTargetsOf = (primary: 'app_folder' | 'other_project'): LocalAccessTarget[] => {
+    const primaryList = primary === 'app_folder' ? appFolders : otherProjects;
+    const secondaryList = primary === 'app_folder' ? otherProjects : appFolders;
+    const out: LocalAccessTarget[] = [];
+    const seen = new Set<string>();
+    for (const t of [...primaryList, ...secondaryList]) {
+      const target = t.target;
+      if (!target) continue;
+      const key = foldPath(normalizeAccessPath(target.root) || target.root);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(target);
+    }
+    return out;
+  };
+
+  // Restricted results are always `confirm` + one target; the pipeline turns
+  // them into cards (attended) or refusals (unattended). POO-425 (L8): the
+  // card also carries EVERY target of the same kind — `cp -r ~/Library/Mail
+  // ~/Library/Messages` touches two apps and the main sentence names both.
+  if (computerSearch?.target) {
+    return { action: 'confirm', target: computerSearch.target, targets: rawTargets };
   }
-  if (appData) {
-    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.appData(appData.display, appData.raw), targets: rawTargets };
+  if (appFolders.length > 0) {
+    const group = appFolders.map((t) => t.target).filter((t): t is LocalAccessTarget => Boolean(t));
+    return { action: 'confirm', target: group[0], sameKindTargets: group, locationTargets: locationTargetsOf('app_folder'), targets: rawTargets };
   }
-  if (otherProject) {
-    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.otherProject(otherProject.display, otherProject.raw), targets: rawTargets };
+  if (otherProjects.length > 0) {
+    const group = otherProjects.map((t) => t.target).filter((t): t is LocalAccessTarget => Boolean(t));
+    return { action: 'confirm', target: group[0], sameKindTargets: group, locationTargets: locationTargetsOf('other_project'), targets: rawTargets };
   }
   if (folders.size > 0) {
-    return { action: 'confirm', folders: [...folders.values()], targets: rawTargets };
+    const list = [...folders.values()];
+    return {
+      action: 'confirm',
+      target: personalTargetOfDisplay(list[0] ?? ''),
+      folders: list,
+      targets: rawTargets,
+    };
   }
   return { action: 'allow', targets: rawTargets.length > 0 ? rawTargets : undefined };
 }
@@ -975,7 +1303,7 @@ interface AstSubshell {
   list: AstNode;
 }
 
-interface SimpleCommand {
+export interface SimpleCommand {
   name: string;
   args: string[];
   redirects: Array<{ op: string; file: string }>;
@@ -1020,6 +1348,70 @@ function stripHeredocBodies(text: string): string {
 /** Herestrings (`<<< word`) feed stdin text, not file paths — remove them. */
 function stripHerestrings(text: string): string {
   return text.replace(/<<<\s*(?:"[^"]*"|'[^']*'|\S+)/g, ' ');
+}
+
+/**
+ * POO-425 (H2②): heredoc bodies fed to a POSIX shell's stdin ARE the script
+ * (`bash <<'EOF'`, `bash -s <<EOF`, `sh <<EOF` …). bash-parser does not
+ * understand heredocs and the bodies are stripped before parsing, so this
+ * returns the bodies of heredocs whose marker line feeds a shell — each body
+ * is then analyzed like a directly written command. Nested heredocs are
+ * followed at most ONE level (`MAX_HEREDOC_DEPTH`).
+ */
+const STDIN_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+
+const MAX_HEREDOC_DEPTH = 1;
+
+/**
+ * POO-425 (review r2 中-4): whether one marker-line segment's REAL head word
+ * is a shell that reads the heredoc body from stdin. The head comes from the
+ * shared resolver, so `sudo bash <<EOF` and the `bash` segment of
+ * `cd /tmp && bash <<'EOF'` are recognized. A `-c` string or a script
+ * operand means the shell does NOT read stdin.
+ */
+function isStdinShellSegment(segment: string): boolean {
+  const head = commandHead(segment);
+  if (head.ambiguous || head.word === undefined) return false;
+  const name = basenameOf(head.word).toLowerCase();
+  if (!STDIN_SHELLS.has(name)) return false;
+  for (const word of head.words.slice(1)) {
+    if (!word.startsWith('-')) return false; // script operand — stdin not read
+    if (/^-[A-Za-z]*c/.test(word)) return false; // `-c 'string'` — stdin not read
+  }
+  return true;
+}
+
+function shellFedHeredocBodies(text: string): string[] {
+  const lines = text.split('\n');
+  const bodies: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    const marker = /<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(line);
+    if (!marker) continue;
+    const delimiter = marker[2] ?? '';
+    if (!delimiter) continue;
+    let close = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      if ((lines[j] ?? '').trim() === delimiter) {
+        close = j;
+        break;
+      }
+    }
+    if (close === -1) continue;
+    // POO-425 (review r2 中-4): the marker line's REAL head word decides —
+    // `sudo bash <<EOF`, `cd /tmp && bash <<'EOF'`. A bare shell LATER on the
+    // same line reads the body through the pipe (`cat <<'EOF' | bash`); a
+    // shell BEFORE the marker segment does not (`bash | cat <<'EOF'`).
+    const segments = splitCommandSegments(line);
+    const markerSegIdx = segments.findIndex((seg) => /<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.test(seg));
+    const markerIdx = markerSegIdx >= 0 ? markerSegIdx : 0;
+    const fed = segments.some((seg, idx) => idx >= markerIdx && isStdinShellSegment(seg));
+    if (fed) {
+      const body = lines.slice(i + 1, close).join('\n');
+      if (body.trim()) bodies.push(body);
+    }
+  }
+  return bodies;
 }
 
 // ---- AST → flat command list ----
@@ -1110,45 +1502,126 @@ function basenameOf(name: string): string {
   return segs[segs.length - 1] ?? normalized;
 }
 
-function skipWrapperArgs(wrapper: string, args: string[]): string[] {
-  const valueFlags = WRAPPER_VALUE_FLAGS[wrapper] ?? new Set<string>();
-  let i = 0;
-  while (i < args.length) {
-    const a = args[i] ?? '';
-    if (a.startsWith('-') && a.length > 1) {
-      if (a.includes('=')) {
-        i++;
-        continue;
-      }
-      const letters = a.slice(1);
-      const takesValue = [...letters].some((ch) => valueFlags.has(ch));
-      if (takesValue && i + 1 < args.length) {
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    // First non-flag word is the wrapped command.
-    return args.slice(i);
+/**
+ * POO-425 (review r2 中-3): strip a command's wrapper words with the ONE
+ * shared resolver in `command-head.ts` — the same table that feeds the grant
+ * keys — instead of a second drifting copy. The shared table knows the extra
+ * wrapper shapes (`timeout`/`gtimeout` durations, `setsid`, `ionice`, `watch`,
+ * `arch`, `flock` lock files, `stdbuf` attached values `-o0`) that the old
+ * local table missed, and its option tables no longer swallow the wrapped
+ * command on attached-value spellings.
+ *
+ * Returns the payload command (real head + words after it) when the head
+ * actually changed — i.e. the command WAS wrapped; null otherwise, so
+ * non-wrapped commands keep their parsed shape untouched (original quoting,
+ * redirects).
+ */
+function unwrapViaSharedHead(cmd: SimpleCommand): SimpleCommand[] | null {
+  const rawName = cmd.name ?? '';
+  const name = basenameOf(rawName).toLowerCase();
+  if (!name) return null;
+  const head = sharedHeadOf(rawName, cmd.args);
+  if (head === null) return null;
+  const [wrapped, ...rest] = head.words;
+  if (!wrapped) return null;
+  return [{ name: wrapped, args: rest, redirects: cmd.redirects }];
+}
+
+/**
+ * Re-quote ONE dequoted token for re-lexing. bash-parser strips quotes, so
+ * a quoted `-c` script string arrives as one word CONTAINING spaces; joining
+ * tokens with plain spaces splits it back apart and guts the payload
+ * (review r3-2 高-R2: `time bash -c 'cat ~/x'` classified only `cat`).
+ * Single-quoting with the `'\''` escape is lexically exact for any content,
+ * and whitespace-free tokens are passed through untouched so every existing
+ * spelling re-lexes identically.
+ */
+function requoteForRelex(token: string): string {
+  if (token === '') return "''";
+  if (!/\s/.test(token)) return token;
+  return `'${token.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Real head of one parsed command via `commandHead`. The resolver looks
+ * wrapper words up by their exact token, so a full-path wrapper
+ * (`/usr/bin/env find …`) misses the table; like the grant-key side (review
+ * r2 高-1), it is retried with the dequoted lowercase basename, which is
+ * the same shared table — no local wrapper list. Tokens are re-quoted for
+ * the re-lex so quoting-level word boundaries survive the round trip
+ * (review r3-2 高-R2).
+ */
+function sharedHeadOf(rawName: string, args: string[]): ReturnType<typeof commandHead> | null {
+  const text = [rawName, ...args].filter((w) => w.length > 0).map(requoteForRelex).join(' ');
+  if (!text.trim()) return null;
+  const head = commandHead(text);
+  if (!head.ambiguous && head.word !== undefined) {
+    const name = basenameOf(rawName).toLowerCase();
+    if (basenameOf(head.word).toLowerCase() !== name) return head;
   }
-  return [];
+  // Nothing stripped: retry plain-name spellings only when the parsed name
+  // was written with a path, quotes or case difference (`/usr/bin/env`).
+  const plain = basenameOf(stripSurroundingQuotes(rawName)).toLowerCase();
+  if (plain && plain !== rawName) {
+    const retry = commandHead([plain, ...args].filter((w) => w.length > 0).map(requoteForRelex).join(' '));
+    if (!retry.ambiguous && retry.word !== undefined && basenameOf(retry.word).toLowerCase() !== plain) {
+      return retry;
+    }
+  }
+  return null;
 }
 
 function skipXargsArgs(args: string[]): string[] {
   const valueFlags = new Set(['I', 'L', 'P', 'n', 's', 'S', 'E']);
+  // POO-425 (review r3c): GNU xargs long options that TAKE a separate value
+  // (the `=` spelling is handled by the self-contained check below).
+  const valueLongFlags = new Set(['--max-args', '--max-procs', '--max-lines', '--max-chars', '--size', '--arg-file', '--replace']);
   let i = 0;
   while (i < args.length) {
     const a = args[i] ?? '';
     if (a.startsWith('-') && a.length > 1) {
-      if (a.includes('=')) {
+      if (a === '--') {
+        // End-of-options marker: everything after it is the payload.
         i++;
         continue;
       }
-      const takesValue = [...a.slice(1)].some((ch) => valueFlags.has(ch));
-      if (takesValue && i + 1 < args.length) {
+      if (a.includes('=')) {
+        // `--x=y` is lexically self-contained.
+        i++;
+        continue;
+      }
+      // POO-425 (review r3-2 中-R1): the EXACT flag token consumes the next
+      // word (`-I {}`). Attached-value spellings (`-I{}`, `-n1`, `-P4`,
+      // `-s200`) are self-contained — the letter scan used to swallow the
+      // next word too, which was usually the payload command (`xargs -I{}
+      // rm -rf {}` lost its `rm`).
+      if (a.length === 2 && valueFlags.has(a[1] ?? '') && i + 1 < args.length) {
         i += 2;
         continue;
+      }
+      // POO-425 (review r3c): a long option from the value table consumes
+      // the next word (`--max-args 1`); anything else long is unary.
+      if (valueLongFlags.has(a) && i + 1 < args.length) {
+        i += 2;
+        continue;
+      }
+      // POO-425 (review r3c): a CLUSTERED short-flag group whose LAST letter
+      // is a value flag and whose earlier letters are all no-value flags
+      // consumes the next word too (`-rn 1`, `-0n 1`, `-tn 1`, `-rI {}`,
+      // `-0P 4`, `-rs 200` — the value word is often followed by the payload
+      // command). Anything else stays self-contained: attached values
+      // (`-n1`, `-0I{}` — any non-letter suffix), earlier value letters
+      // (`-EI {}` parses as -E with an attached value), or a no-value last
+      // letter (`-0r`, `-tr`).
+      const cluster = /^-([0-9A-Za-z]{2,})$/.exec(a);
+      if (cluster) {
+        const letters = cluster[1] ?? '';
+        const last = letters.charAt(letters.length - 1);
+        const restAllNoValue = [...letters.slice(0, -1)].every((ch) => !valueFlags.has(ch));
+        if (valueFlags.has(last) && restAllNoValue && i + 1 < args.length) {
+          i += 2;
+          continue;
+        }
       }
       i++;
       continue;
@@ -1179,15 +1652,12 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
   const out: SimpleCommand[] = [];
   for (const cmd of cmds) {
     const name = basenameOf(cmd.name).toLowerCase();
-    if (SIMPLE_WRAPPERS.has(name)) {
-      const rest = skipWrapperArgs(name, cmd.args);
-      if (rest.length === 0) {
-        out.push(cmd);
-        continue;
-      }
-      const wrapped = rest[0] ?? '';
-      const unwrapped = unwrapCommands([{ name: wrapped, args: rest.slice(1), redirects: cmd.redirects }], depth + 1);
-      out.push(...unwrapped);
+    // POO-425 (review r2 中-3): wrapper words come from the shared command-head
+    // table (timeout / setsid / ionice / watch / arch / flock / stdbuf and the
+    // classic sudo / env / time / nohup …) — see unwrapViaSharedHead.
+    const unwrappedPayload = unwrapViaSharedHead(cmd);
+    if (unwrappedPayload) {
+      out.push(...unwrapCommands(unwrappedPayload, depth + 1));
       continue;
     }
     if (name === 'xargs') {
@@ -1199,7 +1669,16 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
       continue;
     }
     if (SHELL_WRAPPERS.has(name)) {
-      const inner = findShellCString(cmd.args);
+      // review r3-2 低: a POSIX shell running a SCRIPT FILE operand
+      // (`sh clean.sh`, `bash ~/x/build.sh`) KEEPS its leaf — the leaf-level
+      // memory check must see 「shell + script path」 (a script's content is
+      // not statically decidable, so it never eats location memory), and the
+      // classifier still scans the leaf's path-like operands. A bare
+      // stdin-reading shell (`bash <<EOF`, piped `curl … | sh`) is unwrapped
+      // as before — its heredoc/piped body is analyzed separately; with no
+      // body at all it vanishes from the leaf list (fail-open).
+      const hasCFlag = cmd.args.some((a) => /^-[A-Za-z]*c$/.test(a));
+      const inner = hasCFlag || name === 'eval' ? findShellCString(cmd.args) : null;
       if (inner) {
         try {
           out.push(...unwrapCommands(parseCommandText(inner, depth + 1), depth + 1));
@@ -1207,9 +1686,13 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
           // Inner script could not be parsed — scan it as text instead.
           out.push(...tokenizeFallback(inner));
         }
-      }
-      if (cmd.redirects.length > 0) {
-        out.push({ name: '', args: [], redirects: cmd.redirects });
+        if (cmd.redirects.length > 0) {
+          out.push({ name: '', args: [], redirects: cmd.redirects });
+        }
+      } else {
+        // No `-c` script (and not eval): keep the leaf with its operands and
+        // redirects — duplicates would double-scan the redirect targets.
+        out.push(cmd);
       }
       continue;
     }
@@ -1234,6 +1717,17 @@ interface CommandProfile {
   valueFlags?: ReadonlySet<string>;
   /** Flags that consume a value which IS a path operand (grep -f, du -X…). */
   targetValueFlags?: ReadonlySet<string>;
+  /**
+   * POO-425 (H2③): the first bare word is a SUBCOMMAND selector (`7z a`, `borg
+   * create`) — drop it so `archive-first` sees the archive in its expected
+   * position.
+   */
+  skipSubcommand?: boolean;
+  /**
+   * POO-425 (H2③): `targetValueFlags` values are scanned as (recursive)
+   * operands — `hdiutil create -srcfolder ~` sweeps the home directory.
+   */
+  scanFlagValues?: boolean;
   /**
    * POO-375 (P1): SHORT flag letters whose token consumes the next word ONLY
    * when that word is the EMPTY STRING token — sed's BSD separated in-place
@@ -1357,6 +1851,51 @@ const COMMAND_PROFILES: Record<string, CommandProfile> = {
     valueFlags: new Set(['c']),
     targetValueFlags: new Set(['C', 'F', '--file']),
   },
+  // POO-425 (H2③): common recursive tools outside the profile table let whole
+  // -machine sweeps through — the catalog below is best-effort, not exhaustive.
+  rclone: {
+    mode: 'all-bare',
+    recursive: true,
+    valueFlags: new Set([
+      '--max-age', '--min-age', '--max-size', '--min-size', '--max-depth', '--transfers', '--checkers',
+      '--buffer-size', '--bwlimit', '--tpslimit', '--retries', '--timeout', '--contimeout', '--expect-timeout',
+      '--log-file', '--files-from', '--exclude', '--exclude-from', '--include', '--include-from', '--filter',
+      '--filter-from', '--log-level', '--header', '--drive-id', '--size-only',
+    ]),
+  },
+  '7z': { mode: 'archive-first', recursive: true, copyLike: true, skipSubcommand: true, valueFlags: new Set(['p']) },
+  '7zz': { mode: 'archive-first', recursive: true, copyLike: true, skipSubcommand: true, valueFlags: new Set(['p']) },
+  '7za': { mode: 'archive-first', recursive: true, copyLike: true, skipSubcommand: true, valueFlags: new Set(['p']) },
+  hdiutil: {
+    mode: 'all-bare',
+    recursive: true,
+    valueFlags: new Set(['-volname', '-size', '-format', '-encryption', '-stdinpass', '-passphrase']),
+    targetValueFlags: new Set(['-srcfolder', '-srcdevice']),
+    scanFlagValues: true,
+  },
+  restic: {
+    mode: 'all-bare',
+    recursive: true,
+    copyLike: true,
+    valueFlags: new Set(['-r', '--repo', '--repository', '--password-file', '--tag', '--exclude', '--exclude-file', '--include', '--files-from', '--host', '-H', '--parent', '-o', '--option', '--password-command']),
+  },
+  borg: {
+    mode: 'archive-first',
+    recursive: true,
+    copyLike: true,
+    skipSubcommand: true,
+    valueFlags: new Set(['e', '--exclude', '--exclude-from', '--include-from', '--prefix', '--filter', '--compression', '--paths-from', '--timestamp', '--comment']),
+  },
+  ag: {
+    mode: 'pattern-first',
+    recursive: true,
+    valueFlags: new Set(['A', 'B', 'C', 'G', '--pager', '--ignore-dir', '--ignore', '--output', '--type', '--type-add', '--lines-before', '--lines-after', '--context']),
+  },
+  ack: {
+    mode: 'pattern-first',
+    recursive: true,
+    valueFlags: new Set(['A', 'B', 'C', 'G', 'g', '--pager', '--ignore-dir', '--ignore-file', '--output', '--type', '--type-add', '--type-del', '--lines-before', '--lines-after', '--context']),
+  },
 };
 
 interface Operand {
@@ -1458,10 +1997,33 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
 
   switch (profile.mode) {
     case 'root-first': {
-      // find: only the first non-flag word is the traversal root; the rest
-      // are predicates (-name/-path values are globs, never real paths).
-      const root = args.find((a) => !a.startsWith('-'));
-      if (root) plan.operands.push({ token: root, scan: true });
+      // find: the LEADING non-flag words are the traversal roots (POSIX find
+      // accepts several starting points — `find A B -name y` walks both);
+      // everything after the first flag is a predicate (-name/-path values
+      // are globs, never real paths). POO-425 (review r3 高): scanning only
+      // the first root let `find <已允许的根> <从未批准的根> -name x` hide
+      // the second root from the card and the memory decision entirely.
+      // review r3-2 低: the POSIX leading traversal options -H/-L/-X/-P come
+      // BEFORE the roots — strip them instead of falling back to the single-
+      // root spelling, so `find -L <a> <b> -name x` scans both.
+      const findLeadingOptions = new Set(['-H', '-L', '-P', '-X']);
+      const roots: string[] = [];
+      let idx = 0;
+      while (idx < args.length && findLeadingOptions.has(args[idx] ?? '')) idx++;
+      for (; idx < args.length; idx++) {
+        const a = args[idx] ?? '';
+        if (a.startsWith('-') && a.length > 1) break;
+        roots.push(a);
+      }
+      if (roots.length === 0) {
+        // All-options head (`find -H …` with no root at all): the legacy
+        // single-root fallback keeps those spellings classified.
+        const root = args.find((a) => !a.startsWith('-'));
+        if (root) roots.push(root);
+      }
+      for (const token of roots) {
+        plan.operands.push({ token, scan: true });
+      }
       return plan;
     }
     case 'mdfind': {
@@ -1526,8 +2088,11 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
         return plan;
       }
       const { bare } = splitBareArgs(args, profile);
+      // POO-425 (H2③): `7z a …` / `borg create …` carry a subcommand selector
+      // in the first bare word — drop it so the archive takes its position.
+      const operands = profile.skipSubcommand ? bare.slice(1) : bare;
       // First bare word is the archive (a plain write target), the rest are members.
-      bare.forEach((token, idx) => {
+      operands.forEach((token, idx) => {
         plan.operands.push({ token, scan: idx > 0 && recursive });
       });
       return plan;
@@ -1549,8 +2114,11 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
       for (const token of bare) {
         plan.operands.push({ token, scan: recursive });
       }
+      // POO-425 (H2③): profiles that ask for it scan their target-value flags
+      // (`hdiutil create -srcfolder ~` sweeps the folder recursively).
+      const scanFlagValues = profile?.scanFlagValues === true;
       for (const t of flagValueTargets) {
-        plan.operands.push({ token: t, scan: false });
+        plan.operands.push({ token: t, scan: scanFlagValues && recursive });
       }
       return plan;
     }
@@ -1739,7 +2307,8 @@ function analyzeCommandSequence(cmds: SimpleCommand[], ctx: LocalAccessScopeCont
 
     const plan = buildOperandPlan(name, cmd.args);
     if (plan.syntheticBlanket) {
-      targets.push(blanketTarget(cmd.name));
+      // Bare `mdfind` searches the whole machine index → computer_search.
+      targets.push(computerSearchTarget(cmd.name));
       continue;
     }
     for (const operand of plan.operands) {
@@ -1854,10 +2423,34 @@ function collectPathValues(value: unknown, out: string[]): void {
  * `browser_tool` upload actions carry the paths inside the `action` string.
  */
 export function collectToolPathValues(toolName: string, input: Record<string, unknown>): string[] {
-  const out: string[] = [];
+  return collectToolPathEntries(toolName, input).map((entry) => entry.value);
+}
+
+/** One extracted path value plus the input key it came from. */
+interface ToolPathEntry {
+  key: string;
+  value: string;
+}
+
+function collectToolPathEntries(toolName: string, input: Record<string, unknown>): ToolPathEntry[] {
+  const out: ToolPathEntry[] = [];
+  const push = (key: string, value: unknown): void => {
+    if (typeof value === 'string') {
+      if (value.trim()) out.push({ key, value });
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) push(key, item);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      if (typeof record.path === 'string') out.push({ key, value: record.path });
+    }
+  };
   if (FILE_TOOL_PATH_KEYS[toolName]) {
     for (const key of FILE_TOOL_PATH_KEYS[toolName]) {
-      collectPathValues(input[key], out);
+      push(key, input[key]);
     }
     return out;
   }
@@ -1869,11 +2462,11 @@ export function collectToolPathValues(toolName: string, input: Record<string, un
         // `upload @e3 /path/to/file.pdf [more paths]` — words after the ref.
         const tokens = value.trim().split(/\s+/).map(stripSurroundingQuotes);
         if (tokens[0] === 'upload' && tokens.length > 2) {
-          out.push(...tokens.slice(2));
+          for (const token of tokens.slice(2)) out.push({ key, value: token });
         }
         continue;
       }
-      collectPathValues(value, out);
+      push(key, value);
     }
     return out;
   }
@@ -1906,12 +2499,76 @@ export function classifySinglePath(path: string, ctx?: LocalAccessScopeContext):
   }
 }
 
+/** Final-result severity (POO-425 H2② merging); personal folders rank lowest. */
+const RESULT_TARGET_SEVERITY: Record<LocalAccessTarget['kind'], number> = {
+  computer_search: 5,
+  app_folder: 4,
+  other_project: 3,
+  personal_folder: 2,
+};
+
+/**
+ * Union of two target lists: the PRIMARY (stricter) side first, deduped by
+ * folded root.
+ */
+function mergeTargetLists(primary: LocalAccessTarget[], secondary: LocalAccessTarget[]): LocalAccessTarget[] {
+  const out: LocalAccessTarget[] = [];
+  const seen = new Set<string>();
+  for (const t of [...primary, ...secondary]) {
+    const key = foldPath(normalizeAccessPath(t.root) || t.root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+/**
+ * Strictest of two finished results; personal-folder lists merge on ties.
+ *
+ * POO-425 (review r3-2 高-R1): this merge runs when a shell-fed heredoc
+ * body's result folds into the top-level command's result — the winner used
+ * to carry ONLY its own targets, so `ls <已允许的微信资料> && bash <<EOF
+ * cat <从未批准的别的项目> EOF` passed whole on the top kind's memory. Both
+ * sides' `locationTargets` now union here (stricter side first), and the
+ * loose side's SAME-KIND cousins merge into `sameKindTargets`.
+ */
+function strictestResult(a: LocalAccessResult, b: LocalAccessResult): LocalAccessResult {
+  const sa = a.target ? RESULT_TARGET_SEVERITY[a.target.kind] : 0;
+  const sb = b.target ? RESULT_TARGET_SEVERITY[b.target.kind] : 0;
+  if (sa === sb && a.target?.kind === 'personal_folder' && b.target?.kind === 'personal_folder') {
+    const merged = new Set<string>([...(a.folders ?? []), ...(b.folders ?? [])]);
+    return { ...a, folders: [...merged] };
+  }
+  const strict = sa >= sb ? a : b;
+  const loose = sa >= sb ? b : a;
+  const merged: LocalAccessResult = { ...strict };
+  const strictLocations = strict.locationTargets ?? [];
+  const looseLocations = loose.locationTargets ?? [];
+  if (strictLocations.length > 0 || looseLocations.length > 0) {
+    merged.locationTargets = mergeTargetLists(strictLocations, looseLocations);
+  }
+  if (strict.target) {
+    const strictSame = strict.sameKindTargets ?? [strict.target];
+    const looseSame = (loose.sameKindTargets ?? (loose.target ? [loose.target] : [])).filter(
+      (t) => t.kind === strict.target!.kind,
+    );
+    if (looseSame.length > 0) {
+      merged.sameKindTargets = mergeTargetLists(strictSame, looseSame);
+    }
+  }
+  return merged;
+}
+
 /**
  * Classify a bash command string (rule 02–04).
  * Parse failures fall back to whitespace tokenization plus conservative
- * blanket-scan regexes. Any internal error fails open.
+ * blanket-scan regexes. Heredoc bodies fed to a POSIX shell's stdin run the
+ * SAME command analysis as a directly written command (POO-425 H2②, review
+ * r2 中-4: full command profiles instead of the loose script scan), with
+ * nested heredocs followed at most ONE level. Any internal error fails open.
  */
-export function classifyBashCommand(command: string, ctx?: LocalAccessScopeContext): LocalAccessResult {
+export function classifyBashCommand(command: string, ctx?: LocalAccessScopeContext, heredocDepth = 0): LocalAccessResult {
   try {
     if (!command || typeof command !== 'string' || !command.trim()) return allowResult();
     const cleaned = stripHerestrings(stripHeredocBodies(command));
@@ -1923,8 +2580,19 @@ export function classifyBashCommand(command: string, ctx?: LocalAccessScopeConte
       // Parse failure or unsupported node → whitespace tokenization + regexes.
       const cmds = unwrapCommands(tokenizeFallback(cleaned), 0);
       result = analyzeCommandSequence(cmds, ctx ?? {});
-      if (result.action !== 'block' && fallbackBlanketHit(cleaned)) {
-        return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.blanketScan, targets: [command.trim()] };
+      // Conservative blanket-scan regexes: a whole-disk sweep the tokenizer
+      // missed still asks (computer_search dominates every other tier).
+      const alreadyComputerSearch = result.target?.kind === 'computer_search';
+      if (!alreadyComputerSearch && fallbackBlanketHit(cleaned)) {
+        result = { action: 'confirm', target: { kind: 'computer_search', root: '/', label: COMPUTER_SEARCH_LABEL }, targets: [command.trim()] };
+      }
+    }
+    // POO-425 (H2②): `bash <<'EOF' … EOF` runs the body as a script — the
+    // parser strips it, so each shell-fed body is classified on its own,
+    // through the same profiles as the outer command (review r2 中-4).
+    if (heredocDepth < MAX_HEREDOC_DEPTH) {
+      for (const body of shellFedHeredocBodies(command)) {
+        result = strictestResult(result, classifyBashCommand(body, ctx, heredocDepth + 1));
       }
     }
     return result;
@@ -1936,9 +2604,70 @@ export function classifyBashCommand(command: string, ctx?: LocalAccessScopeConte
 }
 
 /**
+ * POO-425 (review r3 中): the LEAF COMMANDS of a bash command, through the
+ * classifier's own syntax stack — `sh -c`/`bash -c` strings, heredoc bodies
+ * fed to a stdin shell, `$(…)`/backtick substitutions, `xargs` payloads and
+ * wrapper words are all unwrapped, so the consumer sees the REAL heads plus
+ * each leaf's redirects. Built for `bashCommandForbidsLocationMemory`
+ * (pre-tool-use.ts): the delete/move-class verdict used to read only the
+ * TOP-LEVEL segment heads, so `bash -c "rm -rf …"`, `find … -delete`,
+ * `find … | xargs rm`, `busybox rm`, `echo $(rm …)` and `tee`/`sed -i`
+ * slipped past it.
+ *
+ * - `unparseable` is true when a segment starts with a shell keyword
+ *   (`if`/`for`/`while`/…) or blows the parse-depth cap — the same
+ *   「不可解析 → 多问」 direction the old head resolver took; consumers must
+ *   NOT grant memory on it.
+ * - Shell leaves (`sh`/`bash`/…, the ones NOT unwrapped — `fish`, `csh`,
+ *   `tcsh`) keep their own args; a bare stdin-reading shell (heredoc / pipe
+ *   fed) yields no leaf at all because its body is parsed separately (it is
+ *   ALSO returned in `leaves` through the body texts).
+ * - Interpreters (python3 / node / perl …) are deliberately NOT special-
+ *   cased here — out of scope for this round, unchanged behavior.
+ */
+export function commandLeavesForLocationMemory(command: string): { leaves: SimpleCommand[]; unparseable: boolean } {
+  const leaves: SimpleCommand[] = [];
+  let unparseable = false;
+  if (!command || !command.trim()) return { leaves, unparseable };
+  // Heredoc bodies fed to a shell's stdin ARE the script — analyze each like
+  // a directly written command (same seam `classifyBashCommand` uses).
+  for (const text of [command, ...shellFedHeredocBodies(command)]) {
+    let cmds: SimpleCommand[];
+    try {
+      cmds = unwrapCommands(parseCommandText(text, 0), 0);
+    } catch (error) {
+      if (error instanceof UnsupportedSyntaxError) {
+        // 关键字开头（if/for/while/…）或深度超限：不静默放过，按不可解析记。
+        unparseable = true;
+        continue;
+      }
+      // 其它解析失败（引号不闭合等）：与分类器同款退化——按词切。
+      cmds = unwrapCommands(tokenizeFallback(text), 0);
+    }
+    leaves.push(...cmds);
+  }
+  return { leaves, unparseable };
+}
+
+/**
+ * POO-425 (H2②): file SEARCH tools whose `path` parameter names the traversal
+ * root — a `path` of `~` or `~/Library` reads whole trees, not one file. Both
+ * backends use these canonical names (Pi's `grep` / `find` / `glob` map to
+ * `Grep` / `Find` / `Glob` upstream); `ls` / `Read` stay non-recursive.
+ */
+const RECURSIVE_SEARCH_TOOLS = new Set(['glob', 'grep', 'find']);
+
+function isRecursiveSearchTool(toolName: string): boolean {
+  return RECURSIVE_SEARCH_TOOLS.has(toolName.toLowerCase());
+}
+
+/**
  * Classify a tool call. `Bash` goes through command analysis; file tools and
  * the five path-carrying session tools go through the path-key tables.
  * Multiple paths → strictest result, all personal folders listed (rule 04).
+ * Search tools classify their `path` parameter as a RECURSIVE traversal
+ * (POO-425 H2②) — the two-button 「搜整台电脑」 card fires for `~`, `~/Library`
+ * and friends; their other keys stay non-recursive.
  */
 export function classifyLocalToolCall(
   toolName: string,
@@ -1955,13 +2684,15 @@ export function classifyLocalToolCall(
       return classifyBashCommand(command, ctx);
     }
 
-    const paths = collectToolPathValues(toolName, input);
-    if (paths.length === 0) return allowResult();
+    const entries = collectToolPathEntries(toolName, input);
+    if (entries.length === 0) return allowResult();
 
+    const searchRecursive = isRecursiveSearchTool(toolName);
     const bases = computeBases(ctx, []);
     const targets: InternalTarget[] = [];
-    for (const path of paths) {
-      const target = classifyResolved(path, ctx, bases, { recursive: false, copyLike: false });
+    for (const entry of entries) {
+      const recursive = searchRecursive && entry.key === 'path';
+      const target = classifyResolved(entry.value, ctx, bases, { recursive, copyLike: false });
       if (target) targets.push(target);
     }
     return aggregateTargets(targets);
@@ -1983,7 +2714,8 @@ export function classifyScriptText(script: string, ctx?: LocalAccessScopeContext
 
     for (const pattern of FALLBACK_BLANKET_PATTERNS) {
       if (pattern.test(script)) {
-        targets.push({ raw: script.slice(0, 120), display: script.slice(0, 120), kind: 'blanket' });
+        const snippet = script.slice(0, 120);
+        targets.push({ raw: snippet, display: snippet, kind: 'computer_search', target: { kind: 'computer_search', root: '/', label: COMPUTER_SEARCH_LABEL } });
         break;
       }
     }
@@ -2030,439 +2762,5 @@ export function deriveLastCdTarget(command: string, ctx?: LocalAccessScopeContex
   } catch (error) {
     debug('[LocalAccessScope] deriveLastCdTarget failed:', error);
     return undefined;
-  }
-}
-
-/**
- * POO-412: ASCII punctuation after which a path spelling may start inside a
- * whitespace token. Fullwidth punctuation and any non-ASCII character are
- * boundaries too (see {@link isDesignationBoundaryChar}). ASCII `:` is
- * deliberately absent — URLs (`https://…`) must not be split into
- * `/`-leading fragments, and `file:/…` stays whole (a known limitation).
- */
-const DESIGNATION_START_DELIMITERS = new Set([';', ',', '(', ')', '[', ']', '{', '}', '"', "'", '`']);
-
-/**
- * POO-412 (review R1): whether a character can BEGIN a path spelling —
- * checked on the candidate start BEFORE anything is sliced, so a 50k-char
- * CJK token costs one O(n) scan instead of an O(n²) slice-and-test at every
- * offset. Letters admit drive-letter spellings (`C:/…`); `isPathLikeToken`
- * filters the false positives downstream.
- */
-function canBeginAPath(ch: string): boolean {
-  return ch === '/' || ch === '~' || ch === '$' || ch === '%' || /^[A-Za-z]$/.test(ch);
-}
-
-/**
- * POO-412 (review R1): whether a path may start right AFTER this character
- * inside a whitespace token — after a delimiter punctuation character, or
- * after any non-ASCII character (covers CJK glued directly onto a path,
- * e.g. `帮我看~/Downloads/a.pdf`, with no punctuation at all).
- */
-function isDesignationBoundaryChar(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  if (code >= 128) return true;
-  return DESIGNATION_START_DELIMITERS.has(ch);
-}
-
-/**
- * POO-412 (review R3): upper bound for ONE candidate slice. A real path
- * spelling never exceeds PATH_MAX (4096 on Linux, 1024 on macOS). Under the
- * one-path-run scan every start also advances the resume pointer past the
- * consumed run (by the whole window when the run fills it), so a
- * pathological token (`是/否` repeated thousands of times) costs
- * O(window) per start and at most ~n/window starts instead of an O(n²)
- * slice-and-test at every interior offset. Whole path-shaped tokens are
- * exempt (a single candidate, already linear).
- */
-const MAX_DESIGNATION_SLICE = 4096;
-
-/**
- * POO-412 (review R4): fullwidth clause punctuation. Review R5 pinned its
- * two roles inside {@link endOfPathRun}: a mark directly followed by a path
- * start (`a.txt，~/Documents/b.txt`) — or met inside a run that has not
- * seen an ASCII letter/digit yet (`是/否的问题，文件在…`) — SEPARATES and
- * ends the path before it, while a mark whose glued prose continues a
- * spelling belongs to the NAME (`移动硬盘：备份/…`, `会议纪要：第3版.docx`,
- * `Backup。旧/…`).
- */
-const DESIGNATION_CLAUSE_PUNCTUATION = new Set(['，', '。', '；', '：', '！', '？', '、']);
-
-/**
- * POO-412 (review R4): ASCII brackets stay matched INSIDE a path run — they
- * are filename characters (`~/a[1].pdf`, `a(1).pdf`, `{x}/y`). An UNMATCHED
- * closing bracket belongs to the outer text closing around the path
- * (`(~/Desktop/a.txt)`) and ends the run before it. Fullwidth brackets
- * never participate: they are ordinary non-ASCII run characters.
- */
-const DESIGNATION_OPEN_BRACKETS = new Set(['(', '[', '{']);
-const DESIGNATION_CLOSE_TO_OPEN: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
-
-/**
- * POO-412 (review R5): the three ASCII characters a path spelling may START
- * with — `/…`, `~/…`, `$HOME/…`. Met directly after a clause mark inside a
- * run, the mark is a separator, not part of the name.
- */
-const DESIGNATION_PATH_START_CHARS = new Set(['/', '~', '$']);
-
-/** Whether `ch` (possibly past the end of the slice) can begin a spelling. */
-function isDesignationPathStartChar(ch: string | undefined): boolean {
-  return ch !== undefined && DESIGNATION_PATH_START_CHARS.has(ch);
-}
-
-/**
- * POO-412 (review R5): a character that CONTINUES a path spelling once it
- * has started — `/`, an ASCII letter/digit, `.`, `_` or `-`. Everything
- * else is decided by the rules of {@link endOfPathRun} (clause punctuation,
- * brackets, quotes) or is prose.
- */
-const DESIGNATION_PATH_CONTINUATION = /[A-Za-z0-9/._-]/;
-
-/** Whether `ch` (possibly past the end of the slice) continues a spelling. */
-function isDesignationPathContinuation(ch: string | undefined): boolean {
-  return ch !== undefined && DESIGNATION_PATH_CONTINUATION.test(ch);
-}
-
-/**
- * POO-412 (review R5): characters that may appear INSIDE a path name —
- * continuations plus the home spellings (`~`, `$`) and the Windows/URL
- * leftovers (`%`, `:`). {@link endOfPathRun} rule 2 uses this to tell a NEW
- * `~`/`$` spelling from one glued onto a name.
- */
-const DESIGNATION_NAME_CHARS = /[A-Za-z0-9/._~$%:-]/;
-
-/**
- * ASCII letters and digits — the only characters that arm the prose cut of
- * {@link endOfPathRun} (a run with none of them seen yet is natural
- * language around a slash, `是/否的问题，…`).
- */
-const DESIGNATION_ASCII_ALNUM = /[A-Za-z0-9]/;
-
-/**
- * POO-412 (review R5): a text ending in an EXTENSION — a dot plus 1-8
- * ASCII letters. When the text before a cut position ends like this the
- * file name is already complete and whatever follows is prose
- * (`~/Desktop/a.pdf的内容`).
- */
-const DESIGNATION_FILE_EXTENSION = /\.[A-Za-z]{1,8}$/;
-
-/**
- * POO-412 (review R5): skip the prose that starts at `s[i]` and return the
- * index of the first character after it. Prose here means contiguous
- * non-ASCII text that is not clause punctuation, plus any ASCII bracket
- * group or quoted group directly glued to it (the way a Chinese sentence
- * wraps a parenthetical or a quoted word). Reaching the end of `s` inside
- * such a group (unclosed bracket, unclosed quote) consumes the rest.
- */
-function skipProse(s: string, i: number): number {
-  for (;;) {
-    const ch = s[i] ?? '';
-    if (ch.charCodeAt(0) >= 128 && !DESIGNATION_CLAUSE_PUNCTUATION.has(ch)) {
-      i++;
-      continue;
-    }
-    if (DESIGNATION_OPEN_BRACKETS.has(ch)) {
-      let depth = 1;
-      i++;
-      while (i < s.length && depth > 0) {
-        const inner = s[i] ?? '';
-        if (DESIGNATION_OPEN_BRACKETS.has(inner)) {
-          depth++;
-        } else if (DESIGNATION_CLOSE_TO_OPEN[inner] !== undefined) {
-          depth--;
-        }
-        i++;
-      }
-      // An unclosed group swallows the remainder of the string.
-      if (depth > 0) return s.length;
-      continue;
-    }
-    if (DESIGNATION_CLOSE_TO_OPEN[ch] !== undefined) {
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      const quote = ch;
-      i++;
-      while (i < s.length && s[i] !== quote) i++;
-      if (i >= s.length) return s.length;
-      i++;
-      continue;
-    }
-    return i;
-  }
-}
-
-/**
- * POO-412 (review R4, R5): where does the ONE path run that STARTS at
- * `slice[0]` end? Returns `[end, resumeAt)` — `end` is the exclusive index
- * of the run (its clean prefix is `slice.slice(0, end)`), `resumeAt` the
- * index where scanning for the NEXT path may continue (`slice.length` when
- * the run swallowed the whole slice: no further start in this token).
- *
- * The scan walks the slice once and ends the run at PROSE, never inside a
- * name. Per character:
- * - ASCII letters/digits are name characters and arm the prose cut;
- * - a `~`/`$` whose previous character is NOT a name character starts a NEW
- *   path (`~` never sits mid-name in a real spelling: `…a.pdf~/Documents/…`,
- *   `and(~/Documents/b.txt)`);
- * - opening ASCII brackets are filename characters until matched;
- * - a closing bracket that matches the innermost open one is part of the
- *   name (`~/a[1].pdf`, `备份(旧)/x`); with nothing open it closes a group
- *   opened BEFORE the path (`(~/Desktop/a.txt)and…`); mismatched with a
- *   continuation character following, it stays inside the name (`a(1]/…`);
- * - an ASCII quote stays inside a quoted name when a continuation character
- *   follows (`~/Desktop/"a"/x.pdf` — the main loop strips it from the clean
- *   prefix), otherwise it ends the run;
- * - any other ASCII character is a name character;
- * - clause punctuation ends the run when directly followed by a path start
- *   (`a.txt，~/Documents/b.txt`) or when no ASCII letter/digit was seen yet
- *   (`是/否的问题，文件在…`); otherwise {@link skipProse} skips the glued
- *   prose and the mark is part of the name exactly when that prose
- *   continues a spelling (`移动硬盘：备份/…`, `会议纪要：第3版.docx`);
- * - a non-ASCII run preceded by a non-alphanumeric belongs to the name
- *   (`/备份盘/`, `（终稿）`, `【紧急】`); preceded by an ASCII letter/digit
- *   it is the PROSE CUT: an extension ending before the cut (`a.pdf的…`),
- *   a following clause mark (`报告.pdf，谢谢`) or prose that does not
- *   continue a spelling all end the run, while `Desktop旧/`, `备份(旧)/`,
- *   `Backup盘/` continue the name.
- *
- * Reaching the slice end means the entire slice is one run.
- *
- * Returns `[end, resumeAt, endsAtQuoteOrEmptyBracket]`. The third flag is
- * true ONLY for the two cuts that can leave a clean prefix ending in `/`
- * right after a folder whose parent the user never spelled on its own: an
- * ASCII quote with no path continuation after it, or a closing bracket with
- * nothing left open (`~/Desktop/"报告.pdf"` → prefix `~/Desktop/`). The
- * main loop skips registering that bare parent (POO-412 review); every
- * other end reason reports false.
- */
-function endOfPathRun(slice: string): [number, number, boolean] {
-  // Stack of currently open ASCII brackets inside the run, and whether an
-  // ASCII letter/digit has been seen so far (arms the prose cut).
-  const openBrackets: string[] = [];
-  let seenAlnum = false;
-  for (let j = 1; j < slice.length; j++) {
-    const ch = slice[j] ?? '';
-    const prev = slice[j - 1] ?? '';
-    // ASCII letters/digits: name characters.
-    if (DESIGNATION_ASCII_ALNUM.test(ch)) {
-      seenAlnum = true;
-      continue;
-    }
-    // A home spelling whose previous character is not a name character is
-    // the start of a NEW path — the run ends right before it.
-    if ((ch === '~' || ch === '$') && !DESIGNATION_NAME_CHARS.test(prev)) return [j, j, false];
-    if (DESIGNATION_OPEN_BRACKETS.has(ch)) {
-      openBrackets.push(ch);
-      continue;
-    }
-    const matchingOpen = DESIGNATION_CLOSE_TO_OPEN[ch];
-    if (matchingOpen !== undefined) {
-      // A bracket that closes the innermost open one is part of the name.
-      if (openBrackets[openBrackets.length - 1] === matchingOpen) {
-        openBrackets.pop();
-        continue;
-      }
-      // With nothing open it closes a group opened before this path — one
-      // of the two cuts flagged to the main loop: a folder spelling still
-      // open here (`(~/Desktop/)…`) leaves a clean prefix ending in `/`,
-      // i.e. exactly the bare parent folder.
-      if (openBrackets.length === 0) return [j, j + 1, true];
-      // Mismatched but a continuation follows: a name like `a(1]/…`.
-      if (isDesignationPathContinuation(slice[j + 1])) continue;
-      return [j, j + 1, false];
-    }
-    // An ASCII quote belongs to a quoted name when a continuation
-    // character follows; otherwise it ends the run before the quote — the
-    // other cut flagged to the main loop: a folder spelling still open here
-    // (`~/Desktop/"报告…`) leaves a clean prefix ending in `/`, i.e.
-    // exactly the bare parent folder.
-    if (ch === '"' || ch === "'" || ch === '`') {
-      if (isDesignationPathContinuation(slice[j + 1])) continue;
-      return [j, j + 1, true];
-    }
-    // Any other ASCII character is a name character.
-    if (ch.charCodeAt(0) < 128) continue;
-    if (DESIGNATION_CLAUSE_PUNCTUATION.has(ch)) {
-      // A mark directly before a spelling separates the sentence.
-      if (isDesignationPathStartChar(slice[j + 1])) return [j, j + 1, false];
-      // No letter/digit seen yet: natural language around a slash.
-      if (!seenAlnum) return [j, j + 1, false];
-      // The prose after the mark decides: when the text before the mark
-      // already ends in an extension, or the skipped prose does not
-      // continue a spelling, the mark separates the sentence.
-      const m = skipProse(slice, j + 1);
-      if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j)) || !isDesignationPathContinuation(slice[m])) return [j, m, false];
-      // `移动硬盘：备份/…` — the mark is part of the name.
-      j = m - 1;
-      continue;
-    }
-    // A contiguous non-ASCII run that is not clause punctuation. A cut
-    // position needs an ASCII letter/digit right before the run — CJK
-    // after a slash or punctuation inside a filename is never one.
-    let runEnd = j;
-    while (runEnd < slice.length) {
-      const runChar = slice[runEnd] ?? '';
-      if (runChar.charCodeAt(0) < 128 || DESIGNATION_CLAUSE_PUNCTUATION.has(runChar)) break;
-      runEnd++;
-    }
-    if (!DESIGNATION_ASCII_ALNUM.test(prev)) {
-      // `/备份盘/`, `（终稿）`, `【紧急】` — part of the name.
-      j = runEnd - 1;
-      continue;
-    }
-    // The cut: the file name is already complete (`a.pdf的内容`).
-    if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j))) return [j, runEnd, false];
-    // A separator follows the prose run (`报告.pdf，谢谢`).
-    if (DESIGNATION_CLAUSE_PUNCTUATION.has(slice[runEnd] ?? '')) return [j, runEnd, false];
-    // Skip any bracket/quote groups glued to the prose run.
-    const m = skipProse(slice, runEnd);
-    if (!isDesignationPathContinuation(slice[m])) return [j, m, false];
-    // `Desktop旧/`, `备份(旧)/`, `Backup盘/` — part of the name.
-    j = m - 1;
-  }
-  return [slice.length, slice.length, false];
-}
-
-/**
- * POO-365 unit 2: extract the path-shaped words of a HUMAN-WRITTEN message
- * (rule 01 — "在人写的消息里贴出它的完整路径"). Purely lexical; the caller
- * feeds the result into a session {@link DesignationStore}. Only strict path
- * spellings count (`/…`, `~/…`, `$HOME/…`, `$USER/…`, `%USERPROFILE%…`,
- * drive letters) — natural-language mentions of a folder never match.
- *
- * POO-412 (review R4, R5): the scan is ONE PATH RUN AT A TIME. A run may
- * begin (a) at the start of a whitespace token whose beginning is already a
- * path spelling — that token (quote-stripped) is designated whole — or (b)
- * mid-token after a boundary character ({@link isDesignationBoundaryChar})
- * when the character there can begin a spelling ({@link canBeginAPath}).
- * From its start the run extends to where {@link endOfPathRun} says the
- * spelling ends — at PROSE, not inside the name: glued text after a
- * completed extension (`a.pdf的内容，重点看第1章`) or a separator clause
- * mark ends the run, CJK that continues a name (`备份(旧)/`, `Desktop旧/`)
- * does not, and an earlier `中文/中文` fragment cannot swallow a later
- * spelling (`是/否的问题，文件在~/Desktop/a.pdf`). NO new start is
- * generated inside the consumed range (the resume pointer): one run yields
- * at most two candidates — the whole run (inert when it carries glued
- * prose) and its clean prefix (quotes stripped). Fullwidth brackets inside
- * a filename are filename characters, so a pasted spelling like
- * `~/Desktop/【紧急】报告.pdf` designates the FILE, and a volume-prefixed
- * home spelling (`/Volumes/备份盘/Users/<user>/Desktop`) cannot
- * re-designate `/Users/<user>/Desktop` as a second path.
- *
- * Accepted tradeoffs (conservative direction):
- * - Two absolute spellings glued by a bare CJK conjunction with no space and
- *   no punctuation (`/Users/me/a.pdf和/Users/me/b.pdf`) count as ONE run and
- *   designate nothing usable — literally indistinguishable from a name like
- *   `Backup盘/Users/me/Documents`. `~/` spellings are unaffected (the
- *   conjunction is prose before the next run).
- * - A path followed directly by CJK prose (`检查一下~/Desktop有没有多余文件`)
- *   DOES designate `~/Desktop` — the user wrote that folder's spelling
- *   verbatim, which is exactly what rule 01/17 mean by a designation.
- *
- * The home directory itself and any of its ancestors (`~`, `~/`, `$HOME`,
- * `/Users`, `/`, …) are NEVER returned — such a spelling in a sentence would
- * otherwise designate the whole home territory and silently disable the
- * guard inside it. Concrete paths UNDER home keep designating. Attachments
- * and the selected working directory enter the store through the user's
- * explicit action elsewhere and are unaffected.
- */
-export function extractDesignatedPathTokens(text: string): string[] {
-  try {
-    if (!text || typeof text !== 'string') return [];
-    const out: string[] = [];
-    const seen = new Set<string>();
-    // Trailing delimiters (ASCII and fullwidth) ride along when a message
-    // glues punctuation onto the path; the path itself ends before them.
-    // Review R2: closing curly quotes, the closing angle quote and the
-    // backtick strip too (opening marks are boundaries / pre-split already).
-    const trailing = /[.,;:!?)\]}'"`，。；！？、：）】」』》〉”’]+$/u;
-    const register = (candidate: string, requireDeep: boolean): void => {
-      const token = stripSurroundingQuotes(candidate).replace(trailing, '');
-      if (!token || !isPathLikeToken(token)) return;
-      // Review R3: cheap pre-filter for LONG candidates before the (more
-      // expensive) normalization — a 500+ character run without a single
-      // ASCII alphanumeric is prose around slashes (`是/否是/否…`), never a
-      // path spelling. Short candidates keep the exact checks below.
-      if (token.length > 512 && !/[A-Za-z0-9]/.test(token)) return;
-      const norm = normalizeAccessPath(token);
-      if (!norm || !isAbsoluteLike(norm) || norm === '/') return;
-      // Review O3: a drive root (`C:/`, `C:\`) designates an entire disk.
-      if (/^[A-Za-z]:\/$/.test(norm)) return;
-      // Review R1: a normalized candidate without a single ASCII
-      // alphanumeric (`/否` out of `是/否`) is natural language around a
-      // slash, not a path spelling.
-      if (!/[A-Za-z0-9]/.test(norm)) return;
-      // Review R1: a path may only START mid-token when the fragment is a
-      // real location — a root-level remainder cut out of prose (`/baz` out
-      // of a URL's `(bar)/baz`, `/否` out of `是/否`) designates nothing.
-      // A pasted whole spelling (`/tmp`) keeps designating.
-      if (requireDeep && norm.split('/').filter(Boolean).length < 2) return;
-      // POO-412: never designate a home root or anything ABOVE it —
-      // `isLocalPathWithin(homeRoot, norm)` is true exactly when `norm` is
-      // the home root itself or one of its ancestors.
-      if (homeRoots().some((h) => isLocalPathWithin(h, norm))) return;
-      const key = foldPath(norm);
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push(norm);
-    };
-    for (const rawToken of text.split(/\s+/)) {
-      if (!rawToken) continue;
-      // Review R4: a whitespace token that BEGINS with a path spelling is
-      // ONE path run — fullwidth brackets/parentheses are legal filename
-      // characters (`~/Desktop/【紧急】报告.pdf`). Its first run works on the
-      // quote-stripped text; interior runs continue on the raw token.
-      const whole = stripSurroundingQuotes(rawToken);
-      const wholeIsPath = !!whole && isPathLikeToken(whole);
-      // Positions below `resume` sit inside a run an earlier start already
-      // consumed — this is what kills twin paths: one spelling never spawns
-      // a second candidate for its home-territory tail.
-      let resume = 0;
-      for (let i = 0; i < rawToken.length; i++) {
-        if (i < resume) continue;
-        const atWholeStart = i === 0 && wholeIsPath;
-        if (!atWholeStart && !(i > 0 && isDesignationBoundaryChar(rawToken[i - 1] ?? '') && canBeginAPath(rawToken[i] ?? ''))) continue;
-        const useWhole = atWholeStart && whole !== rawToken;
-        // The whole-token start slices the quote-stripped text; interior
-        // starts slice the raw token at their own offset. Either way the
-        // slice is windowed — a real spelling never exceeds PATH_MAX and
-        // the resume pointer skips what a window drops.
-        const base = useWhole ? whole : rawToken;
-        const sliceStart = useWhole ? 0 : i;
-        const slice = base.slice(sliceStart, Math.min(base.length, sliceStart + MAX_DESIGNATION_SLICE));
-        let [end, resumeAt, endsAtQuoteOrEmptyBracket] = endOfPathRun(slice);
-        // Review R5: a run that fills the window owns the rest of the
-        // token — the tail the window dropped is the inert remainder of
-        // the SAME run, so scanning must not resume inside it.
-        if (sliceStart + slice.length < base.length && end >= slice.length) {
-          resumeAt = base.length - sliceStart;
-        }
-        // The whole run is designated (a no-op when register's filters
-        // reject it); the clean prefix is the actual path spelling — with
-        // glued prose cut off (`~/Downloads/a.pdf的内容`) and ASCII quotes
-        // stripped out of a quoted name (`~/Desktop/"a"/x.pdf`).
-        register(slice, !atWholeStart);
-        const clean = slice.slice(0, end).replace(/["'`]/g, '');
-        // POO-412 review: ONLY when the run ended at an ASCII quote (no
-        // continuation followed) or at an empty-stack closing bracket can
-        // `clean` be just the folder spelling with its trailing `/`
-        // (`~/Desktop/"报告.pdf"` → `~/Desktop/`). Registering it would
-        // designate exactly the PARENT folder, which the user never spelled
-        // — fail-open — so the prefix is skipped in exactly that case.
-        // Every other end reason keeps it: a clause mark after the folder's
-        // `/` (`~/Desktop/，谢谢`) still names the folder the user wrote.
-        const cleanIsBareParent = endsAtQuoteOrEmptyBracket && clean.endsWith('/');
-        if (!cleanIsBareParent && (end < slice.length || clean !== slice.slice(0, end))) register(clean, !atWholeStart);
-        // `resume` stays in RAW-token coordinates: a quote-wrapped whole
-        // spelling sits at an offset inside the raw token.
-        resume = (useWhole ? rawToken.indexOf(whole) : i) + resumeAt;
-      }
-    }
-    return out;
-  } catch (error) {
-    debug('[LocalAccessScope] extractDesignatedPathTokens failed:', error);
-    return [];
   }
 }

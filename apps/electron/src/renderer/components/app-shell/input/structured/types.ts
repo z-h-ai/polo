@@ -1,4 +1,4 @@
-import type { PermissionRequest, CredentialRequest, CredentialResponse, QuestionRequest, QuestionResponse } from '../../../../../shared/types'
+import type { PermissionRequest, CredentialRequest, CredentialResponse, QuestionRequest, QuestionResponse, PermissionResponseOptions } from '../../../../../shared/types'
 import type { AdminApprovalRequestData } from './AdminApprovalRequest'
 
 /**
@@ -37,6 +37,13 @@ export interface PermissionResponse {
   type: 'permission'
   allowed: boolean
   alwaysAllow: boolean
+  /**
+   * POO-425: extra options forwarded to the host. The project-level
+   * 「以后都不再问」 button sends `{ persistent: true }`; servers that predate
+   * the field ignore it (the grant degrades to session level). Absent from
+   * once/deny answers, legacy cards and browser_action responses.
+   */
+  options?: PermissionResponseOptions
 }
 
 /**

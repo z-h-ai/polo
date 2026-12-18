@@ -72,6 +72,23 @@ describe('PermissionManager', () => {
       expect(permissionManager.getBaseCommand('sudo apt-get update')).toBe('apt-get');
     });
 
+    it('should resolve the REAL head word through wrappers and assignments (POO-425 B1)', () => {
+      expect(permissionManager.getBaseCommand('time npm test')).toBe('npm');
+      expect(permissionManager.getBaseCommand('sudo -u deploy git pull')).toBe('git');
+      expect(permissionManager.getBaseCommand('FOO=1 npm test')).toBe('npm');
+      expect(permissionManager.getBaseCommand('timeout 10 rm -rf x')).toBe('rm');
+      expect(permissionManager.getBaseCommand('env FOO=1 npm test')).toBe('npm');
+      expect(permissionManager.getBaseCommand('nohup curl https://a.com')).toBe('curl');
+    });
+
+    it('should fall back to the legacy first token when the head is unresolvable', () => {
+      // Bare wrapper: nothing strips to → legacy regex keeps `sudo`.
+      expect(permissionManager.getBaseCommand('sudo -i')).toBe('sudo');
+      expect(permissionManager.getBaseCommand('env')).toBe('env');
+      // `bash` is a real head (a shell), not a wrapper.
+      expect(permissionManager.getBaseCommand('bash -c "npm test"')).toBe('bash');
+    });
+
     it('should detect dangerous commands', () => {
       expect(permissionManager.isDangerousCommand('rm')).toBe(true);
       expect(permissionManager.isDangerousCommand('sudo')).toBe(true);

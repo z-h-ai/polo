@@ -24,6 +24,7 @@ type IconProps = { className?: string }
 
 export const AppSettingsIcon = ({ className }: IconProps) => <ToggleRight className={className} />
 export const AccountSecurityIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
+export const PermissionGrantsIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
 export const AppearanceIcon = ({ className }: IconProps) => <Palette className={className} />
 export const InputIcon = ({ className }: IconProps) => <Keyboard className={className} />
 export const ToolsSettingsIcon = ({ className }: IconProps) => <Wrench className={className} />
@@ -43,6 +44,7 @@ export const DiagnosticsIcon = ({ className }: IconProps) => <Stethoscope classN
 export const SETTINGS_ICONS: Record<SettingsSubpage, React.ComponentType<IconProps>> = {
   app: AppSettingsIcon,
   'account-security': AccountSecurityIcon,
+  'permission-grants': PermissionGrantsIcon,
   appearance: AppearanceIcon,
   input: InputIcon,
   tools: ToolsSettingsIcon,

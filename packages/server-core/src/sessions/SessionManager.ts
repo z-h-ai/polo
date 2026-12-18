@@ -33,6 +33,7 @@ import { createProjectContextToolFacade } from '../project-context/tool-facade'
 // creation-time resolve saw an unassigned registry.
 import { resolveSessionProjectLocalDir, setProjectFolderAssignedNotifier } from '../project-context/local-files'
 import { FolderMemory } from '@polo-ai/shared/agent/core/local-access-scope'
+import type { RememberedGrantScope } from '@polo-ai/shared/agent/core/remembered-grants'
 // POO-331 S3 / D6: the app-decision token registry (main-process memory only)
 // and the chat-side install orchestration the user's choice executes through.
 import {
@@ -171,7 +172,7 @@ import {
   type Workspace,
   type WorkspaceInfo,
 } from '@polo-ai/shared/config'
-import type { ActiveSessionInfo, SessionProcessingStatus } from '@polo-ai/core/types'
+import type { ActiveSessionInfo, PermissionGrantOptions, SessionProcessingStatus } from '@polo-ai/core/types'
 import { loadWorkspaceConfig, migrateWorkspacePermissionModeDefaults } from '@polo-ai/shared/workspaces'
 import {
   // Session persistence functions
@@ -1800,6 +1801,37 @@ export function createManagedSession(
 }
 
 /**
+ * POO-425 (rule 05, plan design point b): which scope persistent 「以后都不
+ * 再问」 grants belong to. A session bound to BOTH a product space and a
+ * project is a project session — grants key on 「空间+项目」 and the group
+ * label is FIXED at write time from the project context name (never
+ * re-resolved on list). Every other session scopes to its workspace.
+ * Exported pure so the derivation matrix is testable without a SessionManager.
+ */
+export interface RememberedGrantScopeSource {
+  workspace: { id: string; name: string }
+  productSpaceId?: string
+  projectId?: string
+  projectContext?: { name: string }
+}
+
+export function deriveRememberedGrantScope(managed: RememberedGrantScopeSource): RememberedGrantScope {
+  if (managed.productSpaceId && managed.projectId) {
+    return {
+      kind: 'project',
+      productSpaceId: managed.productSpaceId,
+      projectId: managed.projectId,
+      label: managed.projectContext?.name ?? managed.projectId,
+    }
+  }
+  return {
+    kind: 'workspace',
+    workspaceId: managed.workspace.id,
+    label: managed.workspace.name,
+  }
+}
+
+/**
  * Resolve supportsBranching for a managed session.
  * Prefers the live agent instance; falls back to true for all backends.
  */
@@ -2867,7 +2899,7 @@ export class SessionManager implements ISessionManager {
   private readonly browserLocalSessionGrants = new BrowserLocalSessionGrants()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access'
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access' | 'computer_search' | 'catastrophic_command'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
@@ -2875,6 +2907,9 @@ export class SessionManager implements ISessionManager {
      *  card, scope 'turnAndSession'); only such a card may pass an
      *  alwaysAllow response through to the authorization. */
     offersSessionGrant?: boolean
+    /** POO-425 (rule 05): which remember levels the card offered. A
+     *  `persistent` response is honored ONLY when `grant.project === true`. */
+    grant?: PermissionGrantOptions
   }> = new Map()
   // POO-286: first-publish confirmation gates (one per session; the gate holds
   // its pending requests by requestId, so parallel publish calls are safe).
@@ -3046,7 +3081,7 @@ export class SessionManager implements ISessionManager {
     toolName: string;
     command?: string;
     description: string;
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
     appName?: string;
     reason?: string;
     impact?: string;
@@ -3058,19 +3093,25 @@ export class SessionManager implements ISessionManager {
     /** POO-365: 'local_folder_access' only — the folder memory keys + display paths. */
     folderKeys?: string[];
     folderPaths?: string[];
+    /** POO-425: structured card subject + offered remember levels, passed through verbatim. */
+    subject?: import('@polo-ai/core/types').PermissionSubject;
+    grant?: PermissionGrantOptions;
   }): void {
     if (this.isOwnedCliSession(managed)) {
       managed.agent?.respondToPermission(request.requestId, false, false)
       return
     }
-    // POO-365 (rule 11) — second line of defense: a folder card must never
-    // render for an unattended session even if an agent-side capability bit
-    // slipped (turn source flipped mid-turn, in-process Task subagent …).
-    // The agent resolves the request as denied and answers the model with the
+    // POO-365 (rule 11) — second line of defense: an asking card (folder /
+    // whole-computer search / catastrophic command) must never render for an
+    // unattended session even if an agent-side capability bit slipped (turn
+    // source flipped mid-turn, in-process Task subagent …). The agent
+    // resolves the request as denied and answers the model with the
     // unattended guidance; nothing reaches the renderer.
-    if (request.type === 'local_folder_access'
+    if ((request.type === 'local_folder_access'
+      || request.type === 'computer_search'
+      || request.type === 'catastrophic_command')
       && !computeLocalFolderAskingEligibility(managed.activeTurnSource, managed.hidden, managed.systemPromptPreset === 'mini')) {
-      sessionLog.info(`Local folder access request auto-denied for unattended session ${managed.id} (source=${managed.activeTurnSource ?? 'unknown'}, hidden=${managed.hidden ?? false}, mini=${managed.systemPromptPreset === 'mini'})`)
+      sessionLog.info(`${request.type} request auto-denied for unattended session ${managed.id} (source=${managed.activeTurnSource ?? 'unknown'}, hidden=${managed.hidden ?? false}, mini=${managed.systemPromptPreset === 'mini'})`)
       managed.agent?.respondToPermission(request.requestId, false, false)
       return
     }
@@ -3102,6 +3143,7 @@ export class SessionManager implements ISessionManager {
       sessionId: managed.id,
       type: request.type,
       commandHash: effectiveCommandHash,
+      grant: request.grant,
     })
 
     if (request.type === 'admin_approval' && effectiveCommandHash && this.hasActiveAdminRememberApproval(managed.id, effectiveCommandHash)) {
@@ -8040,6 +8082,14 @@ export class SessionManager implements ISessionManager {
       } catch (error) {
         sessionLog.warn(`Scope guard: failed to attach folder memory for session ${managed.id}:`, error)
       }
+      // POO-425 (rule 05): bind the project/workspace scope persistent
+      // 「以后都不再问」 grants belong to. Best-effort — a failure must not
+      // break agent creation (the agent then simply has no persistent memory).
+      try {
+        createdAgent.setRememberedGrantScope(deriveRememberedGrantScope(managed))
+      } catch (error) {
+        sessionLog.warn(`Scope guard: failed to bind remembered-grant scope for session ${managed.id}:`, error)
+      }
       try {
         const projectLocalDir = await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)
         // POO-375 (P3 review): while we awaited the resolver, a concurrent
@@ -8440,7 +8490,7 @@ export class SessionManager implements ISessionManager {
         toolName: string;
         command?: string;
         description: string;
-        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
         appName?: string;
         reason?: string;
         impact?: string;
@@ -8453,6 +8503,9 @@ export class SessionManager implements ISessionManager {
         /** POO-365: 'local_folder_access' only — folder memory keys + display paths, passed through. */
         folderKeys?: string[];
         folderPaths?: string[];
+        /** POO-425: structured subject + offered remember levels, passed through verbatim. */
+        subject?: import('@polo-ai/core/types').PermissionSubject;
+        grant?: import('@polo-ai/core/types').PermissionGrantOptions;
       }) => {
         this.handleAgentPermissionRequest(managed, request)
       })
@@ -13199,7 +13252,9 @@ export class SessionManager implements ISessionManager {
     // converted to a denial inside the gate.
     const publishMeta = this.pendingPermissionRequests.get(requestId)
     if (publishMeta?.type === 'publish_confirm') {
-      if (publishMeta.sessionId !== sessionId || alwaysAllow || options?.rememberForMinutes !== undefined) return false
+      // POO-425: publish confirmations never remember — reject the persistent
+      // answer the same way as alwaysAllow (plan design point a).
+      if (publishMeta.sessionId !== sessionId || alwaysAllow || options?.rememberForMinutes !== undefined || options?.persistent === true) return false
       const resolved = this.assistantPublishConfirmations.get(sessionId)?.resolve(requestId, allowed) ?? false
       if (resolved) this.pendingPermissionRequests.delete(requestId)
       return resolved
@@ -13208,6 +13263,7 @@ export class SessionManager implements ISessionManager {
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
       if (!browserMeta || browserMeta.sessionId !== sessionId || !browserMeta.browserScope
         || options?.rememberForMinutes !== undefined
+        || options?.persistent === true
         || options?.browserActionDigest !== browserMeta.actionDigest) return false
       // POO-378 rules 10/12: an alwaysAllow response only passes through for
       // an APPROVAL on a card that OFFERED the session grant (clean local
@@ -13245,7 +13301,15 @@ export class SessionManager implements ISessionManager {
       }
 
       sessionLog.info(`Permission response for ${requestId}: allowed=${allowed}, alwaysAllow=${alwaysAllow}`)
-      managed.agent.respondToPermission(requestId, allowed, alwaysAllow)
+      // POO-425 (rule 05): `persistent` survives ONLY on a card that actually
+      // offered the project level — anything else (no metadata, legacy card,
+      // admin approval) degrades to a session-level answer before the agent
+      // sees it. The agent re-checks the request's own grant as the second gate.
+      const projectOffered = requestMeta?.grant?.project === true
+      const effectiveOptions = options?.persistent === true && !projectOffered
+        ? { ...options, persistent: undefined }
+        : options
+      managed.agent.respondToPermission(requestId, allowed, alwaysAllow, effectiveOptions)
       return true
     } else {
       sessionLog.warn(`Cannot respond to permission - no agent for session ${sessionId}`)

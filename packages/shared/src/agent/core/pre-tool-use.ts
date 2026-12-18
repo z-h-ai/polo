@@ -17,10 +17,12 @@
  * 6. Ask-mode prompt decision: Determine if user approval is needed
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { expandPath } from '../../utils/paths.ts';
+import type { PermissionSubject, PermissionGrantOptions, PermissionGrantTarget } from '@polo-ai/core/types';
 import {
   detectConfigFileType,
   detectAppConfigFileType,
@@ -51,10 +53,24 @@ import type { PrerequisiteCheckResult } from './prerequisite-manager.ts';
 import { rewriteBashWithRtk } from './rtk-rewrite.ts';
 import {
   classifyLocalToolCall,
-  extractDesignatedPathTokens,
+  commandLeavesForLocationMemory,
+  normalizeAccessPath,
   type DesignatedPathStore,
+  type LocalAccessTarget,
   type RememberedFolderStore,
+  type SimpleCommand,
 } from './local-access-scope.ts';
+import { detectCatastrophicCommand, type StatFn } from './catastrophic-command.ts';
+import { commandHead } from './command-head.ts';
+import {
+  commandGrantKey,
+  commandRememberability,
+  scopeKeyOf,
+  type RememberedGrant,
+  type RememberedGrantScope,
+} from './remembered-grants.ts';
+import { rememberedGrantsStore, PATTERN_MAX_LENGTH } from './remembered-grants-store.ts';
+import type { PreparedDesignationContext } from './literal-designation.ts';
 
 // ============================================================
 // TYPES
@@ -589,7 +605,7 @@ export type PreToolUseCheckResult =
   | { type: 'block'; reason: string; source?: 'prerequisite' }
   | {
       type: 'prompt';
-      promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access';
+      promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
       description: string;
       command?: string;
       modifiedInput?: Record<string, unknown>;
@@ -609,6 +625,25 @@ export type PreToolUseCheckResult =
       folderKeys?: string[];
       /** POO-365, 'local_folder_access' only: display paths for the card. */
       folderPaths?: string[];
+      /**
+       * POO-425, location cards only: structured subject for the
+       * plain-language main sentence (which app / which other project).
+       * Absent = legacy request shape.
+       */
+      subject?: PermissionSubject;
+      /**
+       * POO-425: which remember buttons the card offers (「这次对话都允许」 /
+       * 「以后都不再问」). Absent = legacy request. `computer_search` /
+       * `catastrophic_command` cards always carry `{ session: false,
+       * project: false }` (allow-once / deny only).
+       */
+      grant?: PermissionGrantOptions;
+      /**
+       * POO-425: what 「以后都不再问」 would remember when `grant.project` is
+       * true — the key the project-level store gets on that answer (written by
+       * the agent unit, U6). No `createdAt` here; the store stamps the time.
+       */
+      rememberKey?: Omit<RememberedGrant, 'createdAt'>;
     }
   | { type: 'source_activation_needed'; sourceSlug: string; sourceExists: boolean }
   | { type: 'call_llm_intercept'; input: Record<string, unknown> }
@@ -674,30 +709,48 @@ export interface LocalAccessGuardInput {
   projectLocalDir?: string;
   /** Explicitly user-designated paths — the session's DesignationStore. */
   designatedPaths?: DesignatedPathStore | readonly string[];
-  /** Personal folders remembered for this session (rule 08) — store handle. */
+  /** Personal folders / locations remembered for this session (rule 08) — store handle. */
   rememberedFolders?: RememberedFolderStore | readonly string[];
   /** Attachment locations of the current HUMAN turn (own territory). */
   attachmentPaths?: readonly string[];
   /** Resolved target of the session's last `cd` (rule 04, LAS-25). */
   lastCdTarget?: string;
   /**
-   * The CURRENT turn's human-written user message. When provided together
-   * with `addDesignatedPaths`, path-shaped words are registered as explicit
-   * designations (rule 01) before classification. Agents only set it on
-   * human-authored turns (desktop / messaging / automation) — internal and
-   * spawn_session-originated turns must not add designations.
+   * POO-425 (rule 10): the last ~20 user-authored messages, verbatim —
+   * literal-path designation (「用户亲手给的」) consults these instead of
+   * parsing the current message into tokens. The agent owns the buffer.
    */
-  currentTurnUserMessage?: string;
-  /** Sink that registers newly designated paths into the session store. */
-  addDesignatedPaths?: (paths: string[]) => void;
+  recentUserMessages?: string[];
+  /**
+   * POO-425: the agent-held designation cache (a `prepareContext` result);
+   * passed back so message normalization is memoized across turns.
+   */
+  designationCache?: PreparedDesignationContext;
+  /**
+   * POO-425 (rule 05/06): which project/workspace the persistent 「以后都不
+   * 再问」 grants belong to. Null/absent = no persistent memory is consulted.
+   * Only attended sessions (`allowAskingUser === true`) ever read it.
+   */
+  rememberedGrantScope?: RememberedGrantScope | null;
+  /**
+   * POO-425 (real-client e2e): location roots the user allowed with
+   * 「允许一次」 in the CURRENT human turn. 「允许一次」 covers the rest of
+   * the request — one user ask («read the quote in WeChat») must not produce
+   * a card for the listing, the search and the read. Cleared when the next
+   * human turn starts; never consulted for delete/move commands.
+   */
+  turnRememberedFolders?: readonly string[];
   /**
    * Capability bit (rules 11/12/13): may this session show the in-app confirm
    * card, i.e. is a user present? POO-412: when strictly true and the
    * effective mode is NOT ask, it also lets a `local_folder_access`
    * classification through the pipeline without a card (rule 13). When false
-   * or missing, the PIPELINE still returns the `local_folder_access` prompt
-   * in every mode — classification stays in one place; the AGENT turns a
-   * false bit into the unattended deny before any card is created.
+   * or missing, the PIPELINE still returns the confirm prompt in every mode
+   * — classification stays in one place; the AGENT turns a false bit into
+   * the unattended deny before any card is created.
+   *
+   * POO-425: strictly true ALSO gates every memory lookup (session folder
+   * memory + project remembered grants) — unattended sessions consult none.
    */
   allowAskingUser?: boolean;
 }
@@ -712,6 +765,33 @@ export interface PermissionManagerLike {
   getBaseCommand(command: string): string;
   extractDomainFromNetworkCommand(command: string): string | null;
   isDomainWhitelisted(domain: string): boolean;
+  /**
+   * POO-425 (design point i): read-only presentation metadata — whether
+   * "Always Allow" on THIS request would remember it for the session.
+   * Optional so existing stubs keep compiling; missing = false (the card
+   * then offers allow-once / deny only).
+   */
+  canRememberForSession?(input: {
+    promptType: string;
+    toolName: string;
+    command: string;
+    baseCommand: string;
+  }): boolean;
+}
+
+/**
+ * POO-425 (design point i): project-level remembered grants, narrowed to the
+ * three lookups the ask-mode ordinary card needs. Built by the pipeline for
+ * attended sessions with a grant scope only — never for unattended ones.
+ */
+export interface AskPromptMemory {
+  scope: RememberedGrantScope;
+  /** A `file` grant covers this (expanded absolute) path. */
+  hasFile(absPath: string): boolean;
+  /** A `command_prefix` grant covers this command (`commandGrantKey` semantics). */
+  hasCommand(command: string): boolean;
+  /** An `mcp_tool` grant covers this tool name. */
+  hasTool(toolName: string): boolean;
 }
 
 /**
@@ -757,20 +837,295 @@ function withPermissionModeContext(reason: string, sessionId: string, effectiveM
   ].join('\n');
 }
 
+// ============================================================
+// POO-425 STEP 1.5 HELPERS
+// ============================================================
+
+/** Bash-like tool names (mirrors the classifier's bash matching in LAS). */
+function isBashLikeTool(toolName: string): boolean {
+  const name = toolName.toLowerCase();
+  return name === 'bash' || name.endsWith('__bash') || name.endsWith('_bash');
+}
+
+/** `catastrophic-command` stat probe: distinguishes home-level files from folders. */
+const statPathKind: StatFn = (absPath: string): 'dir' | 'file' | 'missing' | null => {
+  try {
+    const stats = lstatSync(absPath);
+    if (stats.isDirectory()) return 'dir';
+    if (stats.isFile()) return 'file';
+    return 'missing';
+  } catch {
+    return null;
+  }
+};
+
+let cachedHomePaths: { home: string; homeReal?: string } | null = null;
+
+/** Home directory (plus its realpath when the two spellings differ). */
+function homePaths(): { home: string; homeReal?: string } {
+  if (cachedHomePaths) return cachedHomePaths;
+  let home = '';
+  let homeReal: string | undefined;
+  try {
+    home = homedir();
+  } catch {
+    home = '';
+  }
+  if (home) {
+    try {
+      const real = realpathSync(home);
+      if (real && real !== home) homeReal = real;
+    } catch {
+      homeReal = undefined;
+    }
+  }
+  cachedHomePaths = { home, ...(homeReal ? { homeReal } : {}) };
+  return cachedHomePaths;
+}
+
 /**
- * POO-365: run the local-access classifier for one tool call.
+ * POO-425 (a): catastrophic commands — the FIRST check of step 1.5, ahead of
+ * every designation pass and every memory. Purely lexical detection, narrow
+ * list;认不准按不命中处理. `allowAskingUser` does not matter here: the prompt
+ * is returned in every case and the agent turns an unattended prompt into
+ * the rule-12 denial (existing contract). POO-425 (L3): this check depends on
+ * no scope context — it runs even for legacy callers that pass no
+ * `localAccess` input at all.
+ */
+function evaluateCatastrophicCommand(
+  localAccess: LocalAccessGuardInput,
+  input: Record<string, unknown>,
+  ctx: PreToolUseInput,
+  onDebug?: (message: string) => void,
+): PreToolUseCheckResult | null {
+  try {
+    const command = typeof input.command === 'string' ? input.command : '';
+    if (!command.trim()) return null;
+    const { home, homeReal } = homePaths();
+    if (!home) return null;
+    const hit = detectCatastrophicCommand(command, {
+      platform: process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin',
+      home,
+      ...(homeReal ? { homeReal } : {}),
+      // Relative level-1 folder spellings resolve against the session's
+      // current base: the last `cd` target, else the working directory.
+      cwd: localAccess.lastCdTarget ?? ctx.workingDirectory ?? ctx.workspaceRootPath,
+      stat: statPathKind,
+    });
+    if (!hit) return null;
+    onDebug?.(`Local access guard: catastrophic command detected (${hit.ruleId}) — ${hit.targets.join(', ')}`);
+    return {
+      type: 'prompt',
+      promptType: 'catastrophic_command',
+      command,
+      description: hit.reasonZh,
+      grant: { session: false, project: false },
+    };
+  } catch (error) {
+    // POO-425 (review r2 低-6 / spec rule 15): since L3 hoisted this check out
+    // of the local-access wrapper it has no outer try/catch — a throw here
+    // would leave `pre_tool_use_request` unanswered. Internal errors fail
+    // OPEN (no hit) like every other guard stage.
+    onDebug?.(`Catastrophic command check fail-open: ${String(error)}`);
+    return null;
+  }
+}
+
+/**
+ * POO-425 (review r2 Q-C ruling): a Bash location card whose command deletes,
+ * moves or copies must ask EVERY time — 「这次对话都允许」 on such a card would
+ * exempt later deletes of the same location for the whole session. Real head
+ * words come from the shared resolver (`commandHead`, wrapper words and
+ * their options included), so `time rm …`, `sudo mv …` count too.
  *
- * Returns `null` when the call may proceed (allow, or no scope context /
- * classifier failure — the guard fails open by contract), otherwise a
- * `block` (blanket scan / app data / other project, with the guidance text)
- * or a `local_folder_access` prompt (first touch of a personal folder not
- * yet remembered for the session).
+ * POO-425 (review r3 中): the verdict used to read only the TOP-LEVEL
+ * segment heads, so `bash -c "rm -rf …"`, heredoc-fed `rm`, `find …
+ * -delete`, `find … | xargs rm`, `busybox rm`, `echo $(rm …)`, write
+ * redirects and `sed -i` slipped past it. It now walks the classifier's own
+ * deep parse (`commandLeavesForLocationMemory`) and decides per LEAF.
+ */
+const NO_MEMORY_LOCATION_HEADS = new Set(['rm', 'rmdir', 'mv', 'cp', 'shred', 'truncate', 'unlink', 'rsync', 'ditto']);
+
+/**
+ * review r3 中: heads that EVALUATE or SOURCE a script, or multiplex one
+ * binary into many tools — their operands/ payload can hide a delete, so no
+ * location memory.
+ */
+const NO_MEMORY_EVAL_HEADS = new Set(['busybox', 'eval', 'source', '.']);
+
+/** Shells a `find -exec` payload (or a surviving leaf) may dispatch through. */
+const SHELL_HEADS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh']);
+
+/** `find` exec-like predicates whose next word is the payload command. */
+const FIND_EXEC_FLAGS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+
+function headBasename(word: string): string {
+  return word.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? word.toLowerCase();
+}
+
+/**
+ * A write redirect on a leaf: any `>`-shaped op whose target is NOT a file
+ * descriptor number or `/dev/null`. `2>/dev/null`, `2>&1` and input
+ * redirects stay read-only (no misfire on `ls x 2>&1 | head`).
+ */
+function isWriteRedirect(redirect: { op: string; file: string }): boolean {
+  if (!redirect.op.includes('>')) return false;
+  const file = redirect.file.trim();
+  if (!file || /^\d+$/.test(file)) return false; // fd duplication (`2>&1`)
+  return file.toLowerCase() !== '/dev/null';
+}
+
+/** `sed` with an in-place flag (`-i`, `-i.bak`, `-ni ''` clusters, `--in-place`). */
+function sedHasInPlaceFlag(args: readonly string[]): boolean {
+  return args.some((a) => a === '--in-place' || a.startsWith('--in-place=') || /^-[A-Za-z]*i/.test(a));
+}
+
+/**
+ * One parsed leaf's delete/move-class verdict. The leaf name may already be
+ * an unwrapped real head; `commandHead` runs once more over the leaf text so
+ * a wrapper `unwrapCommands` missed (`sudo` with an unknown option, a
+ * full-path spelling) still resolves — an unresolvable head stays on the
+ * safe side (ask again).
+ */
+function leafForbidsLocationMemory(leaf: SimpleCommand): boolean {
+  if (leaf.redirects.some(isWriteRedirect)) return true;
+  const text = [leaf.name, ...leaf.args].filter((w) => w.length > 0).join(' ');
+  if (!text.trim()) return false; // redirect-only remnant — redirects checked above
+  const head = commandHead(text);
+  if (head.ambiguous) return true;
+  const word = head.word;
+  if (word === undefined) return false; // headless (options only) — nothing else to check
+  const args = head.words.slice(1);
+  const name = headBasename(word);
+  if (NO_MEMORY_LOCATION_HEADS.has(name)) return true;
+  if (name === 'find') {
+    if (args.includes('-delete')) return true;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i] ?? '';
+      if (!FIND_EXEC_FLAGS.has(a)) continue;
+      const payload = headBasename(args[i + 1] ?? '');
+      if (NO_MEMORY_LOCATION_HEADS.has(payload) || SHELL_HEADS.has(payload)) return true;
+    }
+    return false;
+  }
+  if (name === 'tee' || name === 'dd') return true;
+  if (name === 'sed' && sedHasInPlaceFlag(args)) return true;
+  if (NO_MEMORY_EVAL_HEADS.has(name)) return true;
+  if (SHELL_HEADS.has(name)) {
+    // A surviving shell leaf: fish/csh/tcsh (outside the classifier's unwrap
+    // set) or a wrapper the resolver could not strip. A `-c` script string
+    // was either unparseable or was never parsed — either way it can hide a
+    // delete; a script FILE operand counts too. A bare stdin shell (heredoc
+    // / pipe fed) is fine — its body was parsed separately.
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i] ?? '';
+      if (/^-[A-Za-z]*c$/.test(a)) {
+        const next = args[i + 1];
+        if (typeof next === 'string' && next.length > 0 && !next.startsWith('-')) return true;
+        continue;
+      }
+      if (!a.startsWith('-')) return true; // script file operand
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * True when ANY leaf of the command deletes, moves or writes — or when the
+ * command cannot be parsed to leaves at all (conservative: a hidden delete
+ * stays possible, so no memory buttons). Interpreters (python3/node/perl …)
+ * are deliberately not special-cased — out of scope this round.
+ */
+function bashCommandForbidsLocationMemory(command: string): boolean {
+  if (!command || !command.trim()) return false;
+  const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+  if (unparseable) return true;
+  if (leaves.length === 0) return false;
+  return leaves.some(leafForbidsLocationMemory);
+}
+
+/**
+ * Session-level location memory (rule 08): the FolderMemory handle the agent
+ * assembles. Accepts both the `{ has }` store shape and a plain key list.
+ */
+function sessionFolderMemoryHas(
+  store: RememberedFolderStore | readonly string[] | undefined,
+  folderKey: string,
+): boolean {
+  if (!store) return false;
+  if (typeof (store as RememberedFolderStore).has === 'function') {
+    return (store as RememberedFolderStore).has(folderKey);
+  }
+  const want = normalizeAccessPath(folderKey) || folderKey;
+  return (store as readonly string[]).some((entry) => {
+    const norm = normalizeAccessPath(entry) || entry;
+    return norm.toLowerCase() === want.toLowerCase();
+  });
+}
+
+/**
+ * POO-425 (real-client e2e): whether `root` is, or lies under, one of the
+ * roots allowed with 「允许一次」 earlier in the current turn. Same `/`
+ * boundary as the session memory (`com.a` never covers `com.ab`).
+ */
+function turnFolderCovers(turnFolders: readonly string[] | undefined, root: string): boolean {
+  if (!turnFolders || turnFolders.length === 0) return false;
+  const want = foldTargetRoot(root);
+  return turnFolders.some((entry) => {
+    const base = foldTargetRoot(entry);
+    return base !== '' && (want === base || want.startsWith(base.endsWith('/') ? base : base + '/'));
+  });
+}
+
+/** Fold a target root for same-root comparison (POO-425 L8 grouping). */
+function foldTargetRoot(root: string): string {
+  return (normalizeAccessPath(root) || root).toLowerCase();
+}
+
+/** Plain-language name of a location target: the app / project, else the label. */
+function displayTargetName(target: { app?: string; project?: string; label: string }): string {
+  return target.app ?? target.project ?? target.label;
+}
+
+/**
+ * POO-425 (rule 05/06): roots of the LOCATION-kind grants (`app_folder` /
+ * `project_files`) remembered for this project/workspace. Fed into the
+ * classifier as `rememberedLocations` so a target at or under a remembered
+ * root is allowed without a card. Only attended sessions with a scope ever
+ * reach here — unattended sessions read no persistent memory.
+ */
+function projectRememberedLocationRoots(scope: RememberedGrantScope): string[] {
+  const scopeKey = scopeKeyOf(scope);
+  const group = rememberedGrantsStore.list().find((candidate) => candidate.scopeKey === scopeKey);
+  if (!group) return [];
+  return group.grants
+    .filter((grant) => grant.kind === 'app_folder' || grant.kind === 'project_files')
+    .map((grant) => grant.pattern);
+}
+
+/**
+ * POO-365/POO-425: run the local-access classifier for one tool call.
  *
- * POO-412 (rules 12/13): the caller decides whether the returned prompt is
- * actually surfaced. Only ask mode with the asking capability bit shows the
- * card; in the other modes an attended session proceeds without one, and an
- * unattended session keeps getting the prompt (which the agent then denies
- * with the rule-11 guidance).
+ * Step 1.5 decision order (POO-425):
+ *   (a) catastrophic commands — before every designation pass and every
+ *       memory; the two-button card (or the unattended denial) always fires.
+ *       POO-425 (L3): the check runs in `runPreToolUseChecks` BEFORE this
+ *       wrapper so it applies even when `localAccess` is absent;
+ *   (b) location classification — `confirm` targets decide by kind:
+ *       `personal_folder` → attended sessions pass without a card in EVERY
+ *       mode (the folder cards are gone), unattended sessions get the prompt
+ *       the agent denies; `computer_search` → always the two-button card,
+ *       no memory is consulted; `app_folder` / `other_project` → session
+ *       FolderMemory, then project remembered grants (already consulted
+ *       inside the classifier via `rememberedLocations`), else the four-
+ *       button card with `subject` / `grant` / `rememberKey`.
+ *
+ * Returns `null` when the call may proceed (allow, or guard failure — the
+ * guard fails open by contract). The pipeline still returns the confirm
+ * prompt in every mode: an attended non-ask session proceeds past the caller
+ * (no card), an unattended session keeps getting the prompt, which the agent
+ * turns into the rule-12 denial.
  *
  * Design point 6: this runs BEFORE the pipeline's own step-5a `~` expansion,
  * so a confirm result must carry the expansion itself — `modifiedInput` on
@@ -782,26 +1137,28 @@ function evaluateLocalAccessScope(
   input: Record<string, unknown>,
   ctx: PreToolUseInput,
   onDebug?: (message: string) => void,
-  /**
-   * POO-412 (rule 13): provided by the caller, which owns the effective
-   * mode and the asking capability bit. Runs BEFORE the `~` expansion so
-   * the pass-through path does no wasted work; when it returns true the
-   * confirm prompt is dropped and the call proceeds without a card.
-   */
-  shouldSkipFolderConfirm?: (folderKeys: string[]) => boolean
 ): PreToolUseCheckResult | null {
   try {
-    // Rule 01: path-shaped words of the CURRENT human turn's message become
-    // explicit designations before classification. The agent gates this on
-    // the turn source — internal / spawn_session turns never set
-    // `currentTurnUserMessage`.
-    if (localAccess.currentTurnUserMessage && localAccess.addDesignatedPaths) {
-      const tokens = extractDesignatedPathTokens(localAccess.currentTurnUserMessage);
-      if (tokens.length > 0) {
-        localAccess.addDesignatedPaths(tokens);
-        onDebug?.(`Local access guard: registered ${tokens.length} designated path(s) from the current message`);
-      }
-    }
+    // Attended = the capability bit is strictly true. ONLY attended sessions
+    // consult any memory (rule 06): the session folder memory and the
+    // project-level remembered grants alike. POO-425 (Q2 ruling): literal
+    // designation from recent user messages is likewise an ATTENDED privilege
+    // — an unattended session never gets the 「用户亲手给的」 exemption from
+    // recentUserMessages (rule 12: ask-tier positions are always refused),
+    // while the structured sources keep applying.
+    const attended = localAccess.allowAskingUser === true;
+    // POO-425 (review r2 Q-C, follow-up): a command that deletes / moves /
+    // copies inside an ask-first location consults NO location memory — not
+    // the session memory, not the project grants, not this turn's
+    // 「允许一次」 — it asks every time. Literal designation (rule 10) still
+    // applies: a path the user typed is the user's own instruction.
+    const command = typeof input.command === 'string' ? input.command : undefined;
+    const forbidsLocationMemory =
+      isBashLikeTool(toolName) && typeof command === 'string' && bashCommandForbidsLocationMemory(command);
+    const rememberedLocations =
+      attended && !forbidsLocationMemory && localAccess.rememberedGrantScope
+        ? projectRememberedLocationRoots(localAccess.rememberedGrantScope)
+        : [];
 
     const scopeContext = {
       sessionDir: localAccess.sessionDir,
@@ -810,8 +1167,11 @@ function evaluateLocalAccessScope(
       workingDirectory: ctx.workingDirectory,
       attachmentPaths: localAccess.attachmentPaths,
       designatedPaths: localAccess.designatedPaths,
-      rememberedFolders: localAccess.rememberedFolders,
+      rememberedFolders: attended && !forbidsLocationMemory ? localAccess.rememberedFolders : undefined,
       lastCdTarget: localAccess.lastCdTarget,
+      recentUserMessages: attended ? localAccess.recentUserMessages : [],
+      designationCache: localAccess.designationCache,
+      rememberedLocations: rememberedLocations.length > 0 ? rememberedLocations : undefined,
       onDebug: onDebug ? (message: string) => onDebug(`[LocalAccessScope] ${message}`) : undefined,
     };
 
@@ -819,34 +1179,194 @@ function evaluateLocalAccessScope(
     if (result.action === 'allow') return null;
 
     if (result.action === 'block') {
+      // Legacy shape — the classifier no longer produces blocks; kept
+      // fail-closed in case a future tier reintroduces them.
       const reason = result.reason ?? 'Blocked by Polo: this location is outside this session\'s allowed scope.';
       onDebug?.(`Local access guard: blocking ${toolName} — ${result.targets?.join(', ') ?? ''}`);
       return { type: 'block', reason };
     }
 
-    // confirm — first touch of a personal folder not remembered this session.
-    // POO-412: whether this becomes a surfaced card is decided by the
-    // caller's predicate. It runs before the expansion below so the
-    // pass-through path performs no redundant work (the pipeline's own
-    // step-5a expansion covers a proceeding call).
-    const folders = result.folders ?? [];
-    if (folders.length === 0) return null;
-    const folderKeys = [...folders];
-    if (shouldSkipFolderConfirm?.(folderKeys)) return null;
-    const command = typeof input.command === 'string' ? input.command : undefined;
-    // The pipeline's own `~` expansion (step 5a) has not run yet — expand for
-    // the prompt path here so an approved call executes with expanded paths.
+    const target = result.target;
+    if (!target) return null;
+
+    // (b) personal folders: the folder cards are gone (decision 1). An
+    // attended session passes in every mode; an unattended session gets the
+    // legacy prompt, which the agent denies with the rule-12 guidance.
+    if (target.kind === 'personal_folder') {
+      if (attended) {
+        onDebug?.(`Local access guard: personal folder access allowed without card — ${target.label}`);
+        return null;
+      }
+      const folders = result.folders ?? [];
+      if (folders.length === 0) return null;
+      const folderKeys = [...folders];
+      // The pipeline's own `~` expansion (step 5a) has not run yet — expand
+      // for the prompt path here so an approved call executes expanded.
+      const pathExpansion = expandToolPaths(toolName, input, onDebug);
+      const modifiedInput = pathExpansion.modified ? pathExpansion.input : undefined;
+      onDebug?.(`Local access guard: confirming ${toolName} — folders: ${folderKeys.join(', ')}`);
+      return {
+        type: 'prompt',
+        promptType: 'local_folder_access',
+        description: `Access folder: ${folderKeys.join(', ')}`,
+        command,
+        modifiedInput,
+        folderKeys,
+        folderPaths: folderKeys,
+      };
+    }
+
+    // (b) whole-computer search: two-button card in every case; neither the
+    // session memory nor the project grants ever covers it (the classifier
+    // skips them for this tier as well).
+    if (target.kind === 'computer_search') {
+      onDebug?.(`Local access guard: confirming ${toolName} — computer search`);
+      return {
+        type: 'prompt',
+        promptType: 'computer_search',
+        command,
+        description: target.label,
+        grant: { session: false, project: false },
+      };
+    }
+
+    // (b) app folders and other projects: attended sessions consult the
+    // session FolderMemory first (the project grants were already consulted
+    // inside the classifier via `rememberedLocations`); a hit proceeds
+    // without a card. Everything else — attended first touch, or unattended
+    // — returns the four-button prompt; the agent denies it unattended.
+    // POO-425 (L8): one card can involve SEVERAL same-kind targets
+    // (`cp -r ~/Library/Mail ~/Library/Messages`) — the main sentence names
+    // them all and the session memory keys stay per root.
+    //
+    // POO-425 (review r3 高): memory now decides PER TARGET over EVERY
+    // restricted location of the call (`locationTargets`), not just the
+    // strictest kind's group — a mixed-kind command
+    // (`diff -rq <已允许的应用资料> <从未批准的别的项目>`) used to pass
+    // WHOLE on the covered kind's memory. The card names ONLY the uncovered
+    // roots.
+    const sameKindGroup = result.sameKindTargets && result.sameKindTargets.length > 0 ? result.sameKindTargets : [target];
+    const allTargets = result.locationTargets && result.locationTargets.length > 0 ? result.locationTargets : sameKindGroup;
+    // POO-425 (review r3 中): the read card's 「允许一次」 covers READS only —
+    // a Write/Edit/MultiEdit/NotebookEdit into a turn-allowed location asks
+    // again. Session memory and the project grants keep covering writes
+    // (既有设计: 位置记忆按位置记，读写都算).
+    const isFileWriteTool = FILE_WRITE_TOOLS.has(toolName);
+    const turnMemoryAllowed = attended && !forbidsLocationMemory && !isFileWriteTool;
+    const sessionMemoryAllowed = attended && !forbidsLocationMemory;
+    const uncovered: LocalAccessTarget[] = [];
+    const coveredBy = new Set<'turn' | 'session'>();
+    for (const t of allTargets) {
+      if (turnMemoryAllowed && turnFolderCovers(localAccess.turnRememberedFolders, t.root)) {
+        coveredBy.add('turn');
+        continue;
+      }
+      if (sessionMemoryAllowed && sessionFolderMemoryHas(localAccess.rememberedFolders, t.root)) {
+        coveredBy.add('session');
+        continue;
+      }
+      uncovered.push(t);
+    }
+    if (uncovered.length === 0) {
+      const how = coveredBy.has('turn') && coveredBy.has('session')
+        ? 'allowed once this turn / remembered'
+        : coveredBy.has('turn')
+          ? 'allowed once this turn'
+          : 'remembered';
+      onDebug?.(`Local access guard: ${target.kind} allowed without card (${how}) — ${allTargets.map((t) => t.root).join(', ')}`);
+      return null;
+    }
+    if (uncovered.length < allTargets.length) {
+      onDebug?.(`Local access guard: partial memory cover — the card narrows to the uncovered roots: ${uncovered.map((t) => t.root).join(', ')}`);
+    }
+    const group = uncovered;
+    // Distinct roots, ORIGINAL spelling preserved — these are the session
+    // memory keys and the rememberKey pattern; only the grouping folds case.
+    const roots: string[] = [];
+    const seenRoots = new Set<string>();
+    for (const t of group) {
+      const key = foldTargetRoot(t.root);
+      if (seenRoots.has(key)) continue;
+      seenRoots.add(key);
+      roots.push(t.root);
+    }
+
+    const names = [...new Set(group.map((t) => displayTargetName(t)))];
+    const label = names.join('、');
+    // The pipeline's own `~` expansion (step 5a) has not run yet — expand
+    // for the prompt path here so an approved call executes expanded.
     const pathExpansion = expandToolPaths(toolName, input, onDebug);
     const modifiedInput = pathExpansion.modified ? pathExpansion.input : undefined;
-    onDebug?.(`Local access guard: confirming ${toolName} — folders: ${folderKeys.join(', ')}`);
+    // POO-425 (M5): the stable display-name ID rides along only when every
+    // target in the group shares one — unknown containers carry none.
+    const appIds = new Set(group.map((t) => t.appId).filter((id): id is string => Boolean(id)));
+    const appId = group.every((t) => t.appId) && appIds.size === 1 ? [...appIds][0] : undefined;
+    // POO-425 (real-client copy pass): a card about a shared PARENT directory
+    // (catalog parent / project-files root / space directory) reads
+    // differently — it is not "another app" / "another project".
+    // POO-425 (review r3 中): a write/delete/move card carries `access: true`
+    // (the renderer's neutral 「访问」 sentence) and NO parent-dir variant —
+    // the neutral sentence has no 「查看目录」 form.
+    const primaryKind = group[0]!.kind;
+    const hasAppTargets = group.some((t) => t.kind === 'app_folder');
+    const hasProjectTargets = group.some((t) => t.kind === 'other_project');
+    const writeLikeCard = isFileWriteTool || forbidsLocationMemory;
+    const parentDir = !writeLikeCard && group.some((t) => t.parentDir === true);
+    const accessMark = writeLikeCard ? { access: true as const } : {};
+    const parentDirMark = parentDir ? { parentDir: true as const } : {};
+    let subject: PermissionSubject;
+    if (hasAppTargets && hasProjectTargets) {
+      // 跨类别卡：一张卡同时点名应用与别的项目 — 固定形状（无 appId、无
+      // parentDir），渲染层用合并句式。
+      const appNames = [...new Set(group.filter((t) => t.kind === 'app_folder').map((t) => displayTargetName(t)))].join('、');
+      const projectNames = [...new Set(group.filter((t) => t.kind === 'other_project').map((t) => t.project ?? displayTargetName(t)))].join('、');
+      subject = { kind: 'app_folder', app: appNames, withProject: projectNames, ...accessMark };
+    } else if (primaryKind === 'app_folder') {
+      subject = { kind: 'app_folder', app: names.join('、'), ...(appId ? { appId } : {}), ...parentDirMark, ...accessMark };
+    } else {
+      subject = { kind: 'other_project', project: names.join('、'), ...parentDirMark, ...accessMark };
+    }
+    // POO-425 (H1): a shared parent directory (catalog parent / project-files
+    // root / space directory) never offers the persistent level — one click
+    // would exempt every app or every project at once — and carries no
+    // `rememberKey`. Session memory is exact-path keyed, so 「这次对话都允许」
+    // stays available. (L8): several distinct roots on one card keep the same
+    // conservatism — a cross-category card (app + other project) is at least
+    // two roots, so it lands here automatically. Ordinary single-root cards
+    // keep the legacy rememberKey (the project button only appears when a
+    // scope is bound).
+    // POO-425 (review r2 Q-C): a Bash command that deletes / moves / copies
+    // never offers ANY memory level — every click of such a card asks again.
+    const noMemory = forbidsLocationMemory;
+    const persistable = !noMemory && roots.length === 1 && !group.some((t) => t.parentDir === true);
+    const projectGrant = persistable && localAccess.rememberedGrantScope != null;
+    const projectTarget: PermissionGrantTarget | undefined = !projectGrant
+      ? undefined
+      : primaryKind === 'app_folder'
+        ? { kind: 'app_folder', app: names.join('、') }
+        : { kind: 'project', name: names.join('、') };
+    onDebug?.(`Local access guard: confirming ${toolName} — ${primaryKind}: ${label}`);
     return {
       type: 'prompt',
       promptType: 'local_folder_access',
-      description: `Access folder: ${folderKeys.join(', ')}`,
-      command: command ?? folderKeys.join(', '),
+      subject,
+      description: `Access folder: ${label}`,
+      command,
       modifiedInput,
-      folderKeys,
-      folderPaths: folderKeys,
+      folderKeys: roots,
+      folderPaths: roots,
+      grant: noMemory
+        ? { session: false, project: false }
+        : { session: true, project: projectGrant, ...(projectTarget ? { projectTarget } : {}) },
+      ...(persistable
+        ? {
+            rememberKey: {
+              kind: primaryKind === 'app_folder' ? 'app_folder' : 'project_files',
+              pattern: roots[0] ?? group[0]!.root,
+              label: group[0]!.label,
+            },
+          }
+        : {}),
     };
   } catch (error) {
     // Design point 5: a broken guard must never break the pipeline — fail open.
@@ -918,42 +1438,28 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // session tools (`call_llm`, `spawn_session`) whose early returns at step 4
   // would otherwise bypass classification entirely.
   //
-  // POO-412 (rules 12/13): every mode reaches the guard, but the confirm
-  // prompt is only RETURNED in ask mode for an attended session (capability
-  // bit strictly true). In allow-all and safe modes an attended session
-  // proceeds past the guard with a debug log and no card; unattended
-  // sessions (bit false or missing) in every mode still get the prompt,
-  // which the agent turns into the rule-11 unattended deny. Block results
-  // (blanket scans, other apps' data, other projects) always return.
+  // POO-412/POO-425 (rules 02/06/12): every mode reaches the guard. Attended
+  // sessions pass personal-folder access without a card in EVERY mode (the
+  // folder cards are gone); computer searches, catastrophic commands and
+  // first touches of app folders / other projects always return the confirm
+  // prompt. Unattended sessions (capability bit false or missing) also get
+  // the prompt for every restricted tier — and consult NO memory — and the
+  // agent turns those prompts into the rule-12 denial.
   //
   // Rule 09 (one card per call): when this step returns the guard's prompt,
   // the ask-mode "confirm before change" card at step 6 is never reached for
   // the same call — the guard prompt IS the call's card.
+  //
+  // POO-425 (L3): the catastrophic check needs no scope context, so it runs
+  // for EVERY Bash-like call — legacy callers that pass no `localAccess`
+  // input get it too, instead of the whole step being skipped.
   // ============================================================
+  if (isBashLikeTool(toolName)) {
+    const catastrophic = evaluateCatastrophicCommand(ctx.localAccess ?? {}, input, ctx, onDebug);
+    if (catastrophic) return catastrophic;
+  }
   if (ctx.localAccess) {
-    const accessResult = evaluateLocalAccessScope(
-      ctx.localAccess,
-      toolName,
-      input,
-      ctx,
-      onDebug,
-      // POO-412 (rules 12/13): only the personal-folder confirm prompt is
-      // ever skippable. The predicate is whitelisted to the two non-ask
-      // modes (a future fourth mode must not silently fall into the
-      // pass-through branch) and requires the capability bit strictly true.
-      // It runs inside evaluateLocalAccessScope BEFORE its `~` expansion, so
-      // a passing call does the expansion exactly once (pipeline step 5a)
-      // and never logs "confirming".
-      (folderKeys) => {
-        const passThrough =
-          (effectivePermissionMode === 'allow-all' || effectivePermissionMode === 'safe') &&
-          ctx.localAccess!.allowAskingUser === true;
-        if (passThrough) {
-          onDebug?.(`Local access guard: personal folder access allowed without card (${effectivePermissionMode} mode, attended) — ${folderKeys.join(', ')}`);
-        }
-        return passThrough;
-      }
-    );
+    const accessResult = evaluateLocalAccessScope(ctx.localAccess, toolName, input, ctx, onDebug);
     // Block results already logged "blocking" inside the classifier wrapper;
     // a returned prompt logs "confirming" right before evaluateLocalAccessScope
     // hands it back, so every surfaced card is logged exactly once.
@@ -1085,6 +1591,10 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // 6. ASK MODE PROMPT DECISION
   // ============================================================
   if (effectivePermissionMode === 'ask') {
+    // POO-425 (rules 05/06): attended sessions with a grant scope consult the
+    // project-level remembered grants before the ordinary card fires; an
+    // unattended session or a scope-less workspace reads none.
+    const askMemory = buildAskPromptMemory(ctx.localAccess);
     const promptInfo = shouldPromptInAskMode(
       toolName,
       input, // Use original input for permission decisions (before stripping)
@@ -1092,6 +1602,7 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
       permissionsContext,
       plansFolderPath,
       onDebug,
+      askMemory,
     );
     if (promptInfo) {
       const adminWrappedInput =
@@ -1115,6 +1626,8 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
         rememberForMinutes: promptInfo.rememberForMinutes,
         commandHash: promptInfo.commandHash,
         approvalTtlSeconds: promptInfo.approvalTtlSeconds,
+        grant: promptInfo.grant,
+        rememberKey: promptInfo.rememberKey,
       };
     }
   }
@@ -1133,7 +1646,7 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
 // ============================================================
 
 interface PromptInfo {
-  promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access';
+  promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
   description: string;
   command?: string;
   appName?: string;
@@ -1146,6 +1659,9 @@ interface PromptInfo {
   /** POO-365: 'local_folder_access' only — see PreToolUseCheckResult. */
   folderKeys?: string[];
   folderPaths?: string[];
+  /** POO-425 (design point i): attached by resolveAskPromptGrant. */
+  grant?: PermissionGrantOptions;
+  rememberKey?: Omit<RememberedGrant, 'createdAt'>;
 }
 
 function hashCommand(command: string): string {
@@ -1223,6 +1739,132 @@ function wrapCommandForMacAdminPrompt(command: string): string {
 }
 
 /**
+ * POO-425 (design point i, review B1/M2/L10): the grant buttons + project
+ * remember key of an ask-mode ordinary card.
+ *
+ * - `file_write` → 「以后都不再问」 remembers THE FILE (`file` grant);
+ *   「这次对话都允许」 stays per-tool via the existing session whitelist
+ *   (`canRemember` from the PermissionManager).
+ * - `bash` → the REAL head word decides (shared `commandHead` parser): a
+ *   command that is not rememberable per `commandRememberability` — a
+ *   `NO_PERSIST_COMMAND_WORDS` head in ANY segment (danger list +
+ *   shells/interpreters, review ruling 1 + M2), a destructive two-word
+ *   command (force push / hard reset, review L6), or an unresolvable head
+ *   (review B1: bare wrappers, unknown wrapper options, expansions) — gets
+ *   NO remember button at all (allow-once / deny only). Everything else
+ *   remembers the command class derived from the SAME real head — first
+ *   word (or first two for multi-subcommand tools), or the exact whole
+ *   command for multi-segment commands.
+ * - The project level is offered ONLY when the session has a remembered-
+ *   grant scope bound (review L10 — mirrors the location cards), and the
+ *   remember key is sent only with it.
+ * - `mcp_mutation` → remembers the tool.
+ * - `api_mutation` / `admin_approval` (and the out-of-pipeline
+ *   `browser_action` / `publish_confirm` cards) carry no grant.
+ */
+function resolveAskPromptGrant(
+  toolName: string,
+  input: Record<string, unknown>,
+  promptInfo: PromptInfo,
+  permissionManager: PermissionManagerLike,
+  hasGrantScope: boolean,
+): { grant?: PermissionGrantOptions; rememberKey?: Omit<RememberedGrant, 'createdAt'> } {
+  const command = typeof input.command === 'string' ? input.command : '';
+  const baseCommand = promptInfo.promptType === 'bash' ? permissionManager.getBaseCommand(command) : toolName;
+  // Existing PM presentation metadata decides 「这次对话都允许」 — dangerous
+  // words and domain-less curl/wget behave exactly as today.
+  const canRemember = permissionManager.canRememberForSession?.({
+    promptType: promptInfo.promptType,
+    toolName,
+    command: promptInfo.promptType === 'bash' ? command : promptInfo.command ?? '',
+    baseCommand,
+  }) ?? false;
+
+  if (promptInfo.promptType === 'file_write') {
+    const filePath = (input.file_path as string) || (input.path as string) || (input.notebook_path as string) || '';
+    if (!filePath) return {};
+    const grant: PermissionGrantOptions = { session: canRemember, project: hasGrantScope };
+    if (hasGrantScope) grant.projectTarget = { kind: 'file', path: filePath };
+    return {
+      grant,
+      // The remember key rides ONLY with the project level it feeds (L10).
+      ...(grant.project ? { rememberKey: { kind: 'file' as const, pattern: expandPath(filePath), label: filePath } } : {}),
+    };
+  }
+
+  if (promptInfo.promptType === 'bash') {
+    // One lexical gate for BOTH buttons, on the real head word of every
+    // segment (review B1/M2/L6): `time rm -rf ./build`, `ls && rm …`,
+    // `git push --force` remember nothing.
+    const r = commandRememberability(command);
+    if (!r.session && !r.project) {
+      return { grant: { session: false, project: false } };
+    }
+    const key = commandGrantKey(command);
+    if (!key.pattern) return {};
+    // 低-5: a key the store would silently refuse (PATTERN_MAX_LENGTH) must
+    // not be offered — the click would degrade to the session level without
+    // any feedback. The project button never appears in the first place.
+    if (key.pattern.length > PATTERN_MAX_LENGTH) {
+      return { grant: { session: canRemember && r.session, project: false } };
+    }
+    const grant: PermissionGrantOptions = {
+      session: canRemember && r.session,
+      project: r.project && hasGrantScope,
+    };
+    if (grant.project) {
+      grant.projectTarget = key.match === 'exact'
+        ? { kind: 'command_exact', command: key.pattern }
+        : { kind: 'command_prefix', command: key.pattern };
+    }
+    return {
+      grant,
+      ...(grant.project
+        ? {
+            rememberKey: {
+              kind: 'command_prefix' as const,
+              pattern: key.pattern,
+              label: key.pattern,
+              ...(key.match === 'exact' ? { match: 'exact' as const } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+
+  if (promptInfo.promptType === 'mcp_mutation') {
+    const serverAndTool = toolName.replace('mcp__', '').replace(/__/g, '/');
+    const grant: PermissionGrantOptions = { session: canRemember, project: hasGrantScope };
+    if (hasGrantScope) grant.projectTarget = { kind: 'mcp_tool', tool: toolName };
+    return {
+      grant,
+      ...(grant.project ? { rememberKey: { kind: 'mcp_tool' as const, pattern: toolName, label: serverAndTool } } : {}),
+    };
+  }
+
+  // api_mutation / admin_approval: no remember grant.
+  return {};
+}
+
+/**
+ * POO-425 (rule 06): the project-level memory lookups for the ask-mode
+ * ordinary card. Built only for an ATTENDED session with a grant scope —
+ * unattended sessions and scope-less workspaces read no persistent memory.
+ */
+function buildAskPromptMemory(localAccess: LocalAccessGuardInput | undefined): AskPromptMemory | undefined {
+  if (!localAccess || localAccess.allowAskingUser !== true || !localAccess.rememberedGrantScope) {
+    return undefined;
+  }
+  const scope = localAccess.rememberedGrantScope;
+  return {
+    scope,
+    hasFile: (absPath: string) => rememberedGrantsStore.hasFile(scope, absPath),
+    hasCommand: (command: string) => rememberedGrantsStore.hasCommand(scope, command),
+    hasTool: (toolName: string) => rememberedGrantsStore.hasTool(scope, toolName),
+  };
+}
+
+/**
  * Determine if user approval is needed in 'ask' mode.
  *
  * Returns prompt info if user should be asked, null if auto-allowed.
@@ -1230,6 +1872,12 @@ function wrapCommandForMacAdminPrompt(command: string): string {
  * `shouldAllowToolInMode()` always returns `{allowed: true}` in ask mode, so
  * the prompt decision lives here rather than being inferred from a permission
  * check.
+ *
+ * POO-425: `memory` (project-level remembered grants, attended sessions
+ * only) is consulted after the existing session whitelists — a hit auto-
+ * allows (rule 06: remembered grants count in all three modes). The returned
+ * prompt carries the card's `grant` buttons and `rememberKey` (design point
+ * i); `api_mutation` / `admin_approval` carry neither.
  */
 export function shouldPromptInAskMode(
   toolName: string,
@@ -1238,6 +1886,32 @@ export function shouldPromptInAskMode(
   permissionsContext: PermissionsContext,
   plansFolderPath?: string,
   onDebug?: (message: string) => void,
+  memory?: AskPromptMemory,
+): PromptInfo | null {
+  const promptInfo = shouldPromptBaseInAskMode(
+    toolName, input, permissionManager, permissionsContext, plansFolderPath, onDebug, memory,
+  );
+  if (!promptInfo) return null;
+  if (promptInfo.grant !== undefined || promptInfo.rememberKey !== undefined) return promptInfo;
+  // Review L10: the project level exists only when a remembered-grant scope
+  // is bound (the ask-memory is built ONLY for attended sessions with a
+  // scope — so `memory != null` is exactly that condition).
+  const { grant, rememberKey } = resolveAskPromptGrant(toolName, input, promptInfo, permissionManager, memory?.scope != null);
+  return {
+    ...promptInfo,
+    ...(grant !== undefined ? { grant } : {}),
+    ...(rememberKey !== undefined ? { rememberKey } : {}),
+  };
+}
+
+function shouldPromptBaseInAskMode(
+  toolName: string,
+  input: Record<string, unknown>,
+  permissionManager: PermissionManagerLike,
+  permissionsContext: PermissionsContext,
+  plansFolderPath?: string,
+  onDebug?: (message: string) => void,
+  memory?: AskPromptMemory,
 ): PromptInfo | null {
 
   // --- File writes ---
@@ -1246,7 +1920,13 @@ export function shouldPromptInAskMode(
       onDebug?.(`Auto-allowing "${toolName}" (previously approved)`);
       return null;
     }
-    const filePath = (input.file_path as string) || (input.notebook_path as string) || 'unknown';
+    const filePath = (input.file_path as string) || (input.path as string) || (input.notebook_path as string) || 'unknown';
+    // POO-425: a remembered 「以后都不再问」 for this exact file no longer
+    // prompts (rule 06 — remembered grants count in ask mode too).
+    if (memory?.hasFile(expandPath(filePath))) {
+      onDebug?.(`Auto-allowing "${toolName}" (remembered project grant for ${filePath})`);
+      return null;
+    }
     return {
       promptType: 'file_write',
       description: `${toolName}: ${filePath}`,
@@ -1272,9 +1952,14 @@ export function shouldPromptInAskMode(
       return null;
     }
 
-    // Check session whitelist (not dangerous)
+    // Check session whitelist (not dangerous). POO-425 review r2 高-2: the
+    // whitelist keys the FIRST WORD (`git`), so a remembered plain form must
+    // not auto-allow a variant the rememberability gate refuses
+    // (`git push --force` after plain `git push`, `git reset --hard` after
+    // `git checkout`). The curl/wget domain whitelist below is unaffected.
     if (permissionManager.isCommandWhitelisted(baseCommand) &&
-        !permissionManager.isDangerousCommand(baseCommand)) {
+        !permissionManager.isDangerousCommand(baseCommand) &&
+        commandRememberability(command).session === true) {
       onDebug?.(`Auto-allowing "${baseCommand}" (previously approved)`);
       return null;
     }
@@ -1286,6 +1971,16 @@ export function shouldPromptInAskMode(
         onDebug?.(`Auto-allowing ${baseCommand} to "${domain}" (domain whitelisted)`);
         return null;
       }
+    }
+
+    // POO-425: a remembered command grant (first word / first two words, or
+    // the exact whole command) no longer prompts. POO-425 review r2 高-2:
+    // the remembered class only auto-allows while the command itself is
+    // still rememberable — `git push --force` / `git reset --hard` must ask
+    // again even though plain `git push` / `git reset` is remembered.
+    if (memory?.hasCommand(command) && commandRememberability(command).project === true) {
+      onDebug?.(`Auto-allowing "${baseCommand}" (remembered project command grant)`);
+      return null;
     }
 
     return {
@@ -1305,6 +2000,11 @@ export function shouldPromptInAskMode(
       // It's a mutation — check whitelist
       if (permissionManager.isCommandWhitelisted(toolName)) {
         onDebug?.(`Auto-allowing "${toolName}" (previously approved)`);
+        return null;
+      }
+      // POO-425: a remembered tool grant no longer prompts.
+      if (memory?.hasTool(toolName)) {
+        onDebug?.(`Auto-allowing "${toolName}" (remembered project tool grant)`);
         return null;
       }
       const serverAndTool = toolName.replace('mcp__', '').replace(/__/g, '/');

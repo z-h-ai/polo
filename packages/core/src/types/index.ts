@@ -49,6 +49,11 @@ export type {
   ErrorCode,
   TypedError,
   PermissionRequest,
+  PermissionRequestType,
+  // POO-425: structured card subject / remember-grant metadata
+  PermissionSubject,
+  PermissionGrantTarget,
+  PermissionGrantOptions,
   BrowserActionMain,
   BrowserActionCard,
   AgentEvent,
