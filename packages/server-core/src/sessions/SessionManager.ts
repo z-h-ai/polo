@@ -12381,6 +12381,10 @@ export class SessionManager implements ISessionManager {
       // or a completion notice. When a question WAS pending, the cleanup
       // above already broadcast question_resolved — stay silent.
       if (!silent && !hadPendingQuestion) {
+        // Pending deltas must land before the turn's terminal events —
+        // otherwise the renderer sees a text_delta for an already-finalized
+        // turn and spawns a stray fragment message.
+        this.flushDelta(sessionId, managed.workspace.id)
         this.sendEvent({ type: 'interrupted', sessionId }, managed.workspace.id)
       }
       return // Not processing, nothing to cancel
@@ -12456,6 +12460,7 @@ export class SessionManager implements ISessionManager {
         statusType: 'response_interrupted',
       }
       managed.messages.push(interruptedMessage)
+      this.flushDelta(sessionId, managed.workspace.id)
       this.sendEvent({
         type: 'interrupted',
         sessionId,
@@ -12465,6 +12470,7 @@ export class SessionManager implements ISessionManager {
       }, managed.workspace.id)
     } else {
       // Still send interrupted event but without the message (for UI state update)
+      this.flushDelta(sessionId, managed.workspace.id)
       this.sendEvent({
         type: 'interrupted',
         sessionId,

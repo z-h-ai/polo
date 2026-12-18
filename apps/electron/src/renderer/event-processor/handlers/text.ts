@@ -51,6 +51,30 @@ export function handleTextDelta(
     return { session: updatedSession, streaming: newStreaming }
   }
 
+  // A delta can land AFTER its turn's terminal events: the main process
+  // batches deltas for up to 50 ms and a user Stop finalizes the turn at
+  // once. Such a late delta belongs to that turn's message (the server-side
+  // transcript contains it) — append it to the settled message instead of
+  // spawning a stray fragment card, without re-opening streaming state.
+  if (event.turnId !== undefined) {
+    let lastAssistantIndex = -1
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].role === 'assistant') {
+        lastAssistantIndex = i
+        break
+      }
+    }
+    if (lastAssistantIndex !== -1) {
+      const lastAssistant = session.messages[lastAssistantIndex]
+      if (lastAssistant.turnId === event.turnId && !lastAssistant.isStreaming) {
+        const updatedSession = updateMessageAt(session, lastAssistantIndex, {
+          content: lastAssistant.content + event.delta,
+        })
+        return { session: updatedSession, streaming }
+      }
+    }
+  }
+
   // No streaming message found - create new one
   // Don't update lastMessageAt for streaming messages (they're intermediate)
   const newMessage: Message = {
