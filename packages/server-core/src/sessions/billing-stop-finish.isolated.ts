@@ -116,3 +116,31 @@ test('review F2: deleting a session mid-turn finishes its tracked run cancelled 
   await sm.onProcessingStopped('billing-session', 'interrupted')
   expect(finishCalls).toEqual([{ runId: 'run-delete-1', status: 'cancelled' }])
 })
+
+test('round-2 M6: cleanup releases the module-level recover-tick subscription (POO-375 convention)', async () => {
+  const billing = await import('../runtime/assistant-billing')
+  const { disableDiagLog, enableDiagLog } = await import('@polo-ai/shared/diagnostics')
+  let canaryCalls = 0
+  billing.setAssistantBillingRecoverTickSubscriber(() => { canaryCalls++ })
+  // Wire the module singleton so a tick reaches the subscriber (positive
+  // control): the diag log stays inside the temp root.
+  billing.setAssistantBillingTransport({
+    start: async () => {},
+    admit: async () => { throw new Error('never') },
+    report: async () => ({ settlement: 'confirmed' }),
+    inspect: async () => ({ settlement: 'confirmed' }),
+    finish: async () => {},
+  }, async () => ({ accountId: 'account-owned', adminOrigin: 'https://admin.owned.invalid' }))
+  enableDiagLog({ filePath: join(root, 'diag-m6.log') })
+  try {
+    // The second awaited tick also drains the fire-and-forget startup tick
+    // that setAssistantBillingTransport scheduled.
+    await billing.assistantBillingRecoverTick()
+    await billing.assistantBillingRecoverTick()
+    const before = canaryCalls
+    expect(before).toBeGreaterThan(0)
+    await sm.cleanup()
+    await billing.assistantBillingRecoverTick()
+    expect(canaryCalls).toBe(before) // released — the tick no longer reaches a dead manager
+  } finally { disableDiagLog() }
+})

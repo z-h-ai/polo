@@ -18503,6 +18503,12 @@ export class SessionManager implements ISessionManager {
     // manager after shutdown. The seam accepts null (unregister).
     setProjectFolderAssignedNotifier(null)
 
+    // POO-424 (round-2 review M6): release the billing module's recover-tick
+    // subscription too — same POO-375 convention. Without this, the 30 s tick
+    // keeps invoking a closure over THIS cleaned-up instance after shutdown
+    // (the newest SessionManager instance owns the module-level seam).
+    setAssistantBillingRecoverTickSubscriber(undefined)
+
     sessionLog.info('Cleanup complete')
   }
 
