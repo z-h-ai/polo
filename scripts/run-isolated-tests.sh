@@ -6,24 +6,70 @@
 # hung file froze the whole gate forever AND a failing file stopped the run
 # before the later files executed (set -e). Now:
 #
-#   - each file gets a timeout budget (ISOLATED_TEST_TIMEOUT_SECS, default 300)
-#   - on timeout the file's whole PROCESS GROUP is signalled (TERM, then KILL
-#     after a grace period) — bun spawns workers, so the group must die, not
-#     just the launcher; the file is recorded as TIMEOUT and the run continues
+#   - each file gets a timeout budget (ISOLATED_TEST_TIMEOUT_SECS, default 300;
+#     a non-numeric/zero/negative value falls back to 300 with one warning)
+#   - on timeout the file's whole PROCESS GROUP is signalled (TERM, then KILL)
+#     — bun spawns workers, so the group must die, not just the launcher; the
+#     file is recorded as TIMEOUT and the run continues. When the watchdog's
+#     TERM already took bun down, the runner escalates to a group KILL itself,
+#     so TERM-ignoring grandchildren cannot outlive the watchdog either
 #   - a failing file is recorded and the run continues
-#   - a per-file summary prints at the end; any failure/timeout → exit 1
+#   - the watchdog sleeps in its own process group and the runner kills that
+#     group in the normal path too — no orphaned `sleep` left behind per
+#     completed file (a 362-file run used to leave ~152 of them)
+#   - INT/TERM take down the current bun group: setpgrp takes bun out of the
+#     foreground group, so Ctrl-C alone would kill the script and leave bun
+#     running
+#   - a per-file summary prints at the end; any failure/timeout (bun OR the
+#     Windows powershell steps) → exit 1
 #
-# The bun process is made its own process-group leader via perl setpgrp so the
-# group kill is possible from the watchdog subshell.
+# The bun process and the watchdog are each made their own process-group
+# leader via perl setpgrp so the group kills are possible.
 set -uo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT" || exit 1
+
 TIMEOUT_SECS="${ISOLATED_TEST_TIMEOUT_SECS:-300}"
+case "$TIMEOUT_SECS" in
+  ''|*[!0-9]*|0)
+    echo "── warning: ISOLATED_TEST_TIMEOUT_SECS='$TIMEOUT_SECS' is not a positive integer; falling back to 300" >&2
+    TIMEOUT_SECS=300
+    ;;
+esac
 MARK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/poo417-isolated-watchdog.XXXXXX")"
 trap 'rm -rf "$MARK_DIR"' EXIT
+
+# Ctrl-C / TERM: bun runs in its own process group (setpgrp), so a signal to
+# the script's foreground group does not reach it — take the current groups
+# down here before exiting (TERM, brief grace, then KILL for the bun group so
+# TERM-ignoring grandchildren do not survive either). Guarded: empty outside a
+# running file.
+current_pid=
+current_wpid=
+on_signal() {
+  if [ -n "$current_pid" ]; then
+    kill -TERM -"$current_pid" 2>/dev/null
+    sleep 1
+    kill -KILL -"$current_pid" 2>/dev/null
+  fi
+  [ -n "$current_wpid" ] && kill -TERM -"$current_wpid" 2>/dev/null
+  exit "$1"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 total=0
 failed_files=()
 timeout_files=()
+
+# Watchdog body: runs as its own process-group leader (see run_one) so the
+# normal-path cleanup can take the sleeper down together with the monitor.
+WATCHDOG_SH='sleep "$1"
+: > "$2"
+kill -TERM "-$3" 2>/dev/null
+sleep 10
+kill -KILL "-$3" 2>/dev/null'
 
 # run_one <file>: 0 = ok, non-zero = failed or timed out (already reported).
 run_one() {
@@ -31,23 +77,38 @@ run_one() {
   perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "$test_file" &
   local pid=$!
   local mark="$MARK_DIR/t.$pid"
-  (
-    sleep "$TIMEOUT_SECS"
-    : > "$mark"
-    kill -TERM -"$pid" 2>/dev/null
-    sleep 10
-    kill -KILL -"$pid" 2>/dev/null
-  ) &
+  perl -e 'setpgrp(0, 0); exec @ARGV' -- sh -c "$WATCHDOG_SH" \
+    watchdog "$TIMEOUT_SECS" "$mark" "$pid" &
   local wpid=$!
+  # Barrier: the group kill below must never fire before the watchdog has
+  # become its own group leader (a kill against a not-yet-existing group is
+  # silently lost and the sleeper orphans). Busy-wait until the group exists
+  # or the watchdog process is gone; bounded so a perl failure cannot hang.
+  local n=0
+  until kill -0 -"$wpid" 2>/dev/null || ! kill -0 "$wpid" 2>/dev/null || [ "$n" -ge 100000 ]; do
+    n=$((n + 1))
+  done
+  current_pid=$pid
+  current_wpid=$wpid
   wait "$pid"
   local rc=$?
-  kill "$wpid" 2>/dev/null
+  current_pid=
+  current_wpid=
+  # Normal path: TERM the watchdog's whole group — sleeper dies with its
+  # monitor, so no orphaned `sleep $TIMEOUT_SECS` per completed file.
+  kill -TERM -"$wpid" 2>/dev/null
   wait "$wpid" 2>/dev/null
   if [ "$rc" -eq 0 ]; then
     return 0
   fi
   if [ -f "$mark" ]; then
     rm -f "$mark"
+    # The watchdog fired: either bun already died on its TERM (the watchdog
+    # was killed mid-grace above, before its own KILL could run) or bun is
+    # ignoring TERM. Either way, whatever is still in bun's group — e.g. a
+    # TERM-ignoring grandchild — gets an unconditional group KILL.
+    sleep 1
+    kill -KILL -"$pid" 2>/dev/null
     echo "── TIMEOUT after ${TIMEOUT_SECS}s (exit $rc): $test_file"
     timeout_files+=("$test_file")
   else
@@ -77,6 +138,14 @@ done < <(
     \) -print0
 )
 
+# An empty sweep is a broken gate, not a green one — fail loudly instead of
+# printing "all green (0 file(s))".
+if [ "$total" -eq 0 ]; then
+  echo "isolated tests: ERROR — no *.isolated.ts / *.isolated.tsx files found under $ROOT" >&2
+  exit 1
+fi
+
+ps_fail=0
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     windows_test="$PWD/apps/electron/resources/scripts/tests/windows-terminal-integration.test.ps1"
@@ -86,9 +155,9 @@ case "$(uname -s)" in
       windows_race_test="$(cygpath -w "$windows_race_test")"
     fi
     powershell.exe -NoLogo -NoProfile -NonInteractive \
-      -ExecutionPolicy Bypass -File "$windows_test"
+      -ExecutionPolicy Bypass -File "$windows_test" || ps_fail=1
     powershell.exe -NoLogo -NoProfile -NonInteractive \
-      -ExecutionPolicy Bypass -File "$windows_race_test"
+      -ExecutionPolicy Bypass -File "$windows_race_test" || ps_fail=1
     ;;
 esac
 
@@ -100,9 +169,12 @@ done
 for f in "${failed_files[@]:-}"; do
   [ -n "$f" ] && echo "  FAILED:  $f"
 done
-if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ]; then
+[ "$ps_fail" -ne 0 ] && echo "  FAILED:  windows powershell steps (see output above)"
+if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps_fail" -eq 0 ]; then
   echo "isolated tests: all green"
   exit 0
 fi
-echo "isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total)"
+ps_suffix=""
+[ "$ps_fail" -ne 0 ] && ps_suffix=", windows powershell step failed"
+echo "isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix)"
 exit 1
