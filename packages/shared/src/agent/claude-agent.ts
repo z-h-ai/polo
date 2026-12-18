@@ -1917,6 +1917,11 @@ export class ClaudeAgent extends BaseAgent {
           // `updatedToolOutput`/`updatedMCPToolOutput` (the reason the old
           // PostToolUse hook was removed) are deliberately NOT set, tool
           // output, exit codes and retries are untouched.
+          // Review r2 中-2: PostToolUse judges ONLY a failure signal — the
+          // stderr half of a Bash-shaped `tool_response`, or a string that
+          // OPENS with an error marker; stdout and success-result objects are
+          // never scanned (see system-permission-hint.ts). PostToolUseFailure
+          // keeps judging the error string as-is.
           PostToolUse: [{
             hooks: [async (input, _hookToolUseID) => {
               const typedInput = input as { hook_event_name?: string; tool_name?: string; tool_input?: unknown; tool_response?: unknown };
