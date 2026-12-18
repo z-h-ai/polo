@@ -888,10 +888,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     () => workspaces.find((w) => w.id === activeWorkspaceId) || null,
     [workspaces, activeWorkspaceId]
   )
+  // POO-421 B2 (rule 05, review H1): keyed on the sessionId prop — the session
+  // OBJECT swaps identity on every streamed text commit, so keying this
+  // callback on `[session]` re-created it per commit, flowed into ChatDisplay's
+  // inputProps memo deps and re-rendered the memoized composer on every delta.
+  // The "session exists" guard keeps its exact semantics via a ref (the page
+  // only renders with this page's sessionId; skeleton mounts with no hydrated
+  // session atom still no-op).
+  const sessionRef = React.useRef<import('../../shared/types').Session | null>(null)
+  sessionRef.current = session
   const handleWorkingDirectoryChange = React.useCallback(async (path: string) => {
-    if (!session) return
-    await window.electronAPI.sessionCommand(session.id, { type: 'updateWorkingDirectory', dir: path })
-  }, [session])
+    if (!sessionRef.current) return
+    await window.electronAPI.sessionCommand(sessionId, { type: 'updateWorkingDirectory', dir: path })
+  }, [sessionId])
 
   const handleOpenFile = React.useCallback(
     // POO-366: the handler body lives in lib/chat-open-file-path (unit-owned)
