@@ -10,8 +10,8 @@
 
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
-import { LANGUAGES, loadLanguagePack, type LanguageCode } from '@polo-ai/shared/i18n'
+import { LANGUAGES, type LanguageCode } from '@polo-ai/shared/i18n'
+import { useUiLanguageSwitch } from './useUiLanguageSwitch'
 import type { ColumnDef } from '@tanstack/react-table'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -42,9 +42,6 @@ export const meta: DetailsPageMeta = {
   navigator: 'settings',
   slug: 'appearance',
 }
-
-/** POO-420 review item 6 — shown when a language pack fails to load on an explicit switch. */
-const LANGUAGE_SWITCH_FAILED_NOTICE = '界面语言包加载失败，语言未切换。The UI language pack failed to load. The language was not changed.'
 
 // ============================================
 // Tool Icons Table
@@ -105,38 +102,11 @@ export default function AppearanceSettingsPage() {
   const { t, i18n } = useTranslation()
   const toolIconColumns = useMemo(() => getToolIconColumns(t), [t])
 
-  // POO-420 review items 4/6 — explicit language switches are honest about
-  // failure and recoverable. The bilingual copy here is hardcoded BY
-  // CONSTRUCTION: the pack that just failed to load is the one the UI could
-  // otherwise resolve the message through.
-  const handleUiLanguageChange = useCallback((value: LanguageCode): void => {
-    void (async () => {
-      // POO-420 review item 4: load the language's pack FIRST, through the
-      // lazy setup's own backend (the bounded wait and the injected
-      // fresh-url-recovery wrapper apply exactly like at boot), and only
-      // switch once its bundle is really in the store. The UI can therefore
-      // never land on a language whose chunk failed — there is no
-      // switch-back path, and i18next's internal failed-load state never
-      // needs clearing (loadLanguagePack reads the backend directly, so a
-      // previously failed language genuinely re-reads on re-select).
-      try {
-        await loadLanguagePack(i18n, value)
-        await i18n.changeLanguage(value)
-      } catch {
-        // Failure: no switch, no preference write, no IPC — the dropdown (and
-        // the whole UI) simply stays on the language the user had. The one
-        // diagnostic warn already came from the failed backend read.
-        toast.error(LANGUAGE_SWITCH_FAILED_NOTICE)
-        return
-      }
-      // Success only: persist the explicit user choice and tell the main
-      // process (the renderer no longer uses i18next LanguageDetector
-      // auto-caching).
-      // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; read back at boot in main.tsx
-      window.localStorage.setItem('i18nextLng', value)
-      window.electronAPI?.changeLanguage?.(value)
-    })()
-  }, [i18n])
+  // POO-420 review items 3/4/6 — explicit language switches load the pack
+  // first (the UI never lands on a failed language), persist only real
+  // success, ignore stale results of rapid switching, and are honest about
+  // failure. See useUiLanguageSwitch.
+  const handleUiLanguageChange = useUiLanguageSwitch(i18n)
 
   const {
     mode,
