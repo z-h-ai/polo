@@ -1,35 +1,82 @@
 /**
- * POO-179 permission presentation metadata (`canRememberForSession`).
+ * POO-179 permission presentation metadata (`canRememberForSession`) and
+ * POO-425 four-level grants (U6).
  *
- * The field is READ-ONLY presentation metadata: it only decides whether the
- * renderer may show the existing "Always Allow" action. It is not an
- * authorization credential, never enters `PermissionResponseOptions`, and must
- * not change any legacy respond side effect.
+ * POO-179 contract (unchanged for the pure PM matrix): the field is READ-ONLY
+ * presentation metadata — it only decides whether the renderer may show a
+ * remember action, is not an authorization credential, and never enters
+ * `PermissionResponseOptions` on its own.
  *
- * Contract under test (technical-signoff-draft, origin/请求 matrix):
- * - eligible is DECOUPLED from the legacy write target: eligible=true only when
- *   the target the legacy respond would write is also the key the canonical
- *   lookup consults for the same request.
- * - every legacy respond side effect stays byte-for-byte, including the
- *   mismatched writes (file_write filepath base target, api method-only target).
- * - Pi / unknown / missing metadata render as false.
+ * POO-425 contract (rule 14): BOTH backends derive `canRememberForSession`
+ * from the pipeline's `grant.session` (one source — no more per-backend
+ * computation) and land every answer through the shared
+ * `applyPermissionDecision`:
+ * - location cards carry `subject` + `grant`; Pi and Claude publish IDENTICAL
+ *   request fields for the same input;
+ * - 「这次对话都允许」 writes the session memory (folder keys for location
+ *   cards, command/domain whitelists for ordinary cards) on both backends;
+ * - 「以后都不再问」 (`options.persistent`) writes the project-level
+ *   remembered-grants store when the scope is bound; a scope-less answer
+ *   falls back to the session level; a card that never offered the level
+ *   writes NOTHING;
+ * - personal folders no longer produce cards (decision 1); the three asking
+ *   card types convert to rule-12 refusals in unattended sessions.
  *
  * Runs against the REAL PermissionManager, the REAL canonical
  * `shouldPromptInAskMode`, and the REAL Claude/Pi prompt emitters. External
  * SDK/IPC boundaries are mocked; `canRememberForSession` itself never is.
  */
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AgentEvent } from '@polo-ai/core/types';
+import type { AgentEvent, PermissionGrantOptions } from '@polo-ai/core/types';
 
-import { PermissionManager } from '../core/permission-manager.ts';
-import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
-import { initializeModeState, cleanupModeState } from '../mode-manager.ts';
-import { createMockBackendConfig, createMockWorkspace, createMockSession } from './test-utils.ts';
+// POO-425 U6: bind the persistent remembered-grants store to a TEMP config
+// dir BEFORE any module under test loads — the store singleton captures
+// CONFIG_DIR at import time.
+const TEMP_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'poo425-u6-config-'));
+process.env.POLO_AI_CONFIG_DIR = TEMP_CONFIG_DIR;
+
+const { PermissionManager } = await import('../core/permission-manager.ts');
+const { shouldPromptInAskMode } = await import('../core/pre-tool-use.ts');
+const { rememberedGrantsStore } = await import('../core/remembered-grants-store.ts');
+const { scopeKeyOf } = await import('../core/remembered-grants.ts');
+const { initializeModeState, cleanupModeState } = await import('../mode-manager.ts');
+const { createMockBackendConfig, createMockWorkspace, createMockSession } = await import('./test-utils.ts');
+// The redirected CONFIG_DIR needs the config-defaults file ClaudeAgent reads
+// at construction (ensureConfigDir normally seeds it at app startup).
+const { ensureConfigDir } = await import('../../config/storage.ts');
+ensureConfigDir();
+
+afterAll(() => {
+  rmSync(TEMP_CONFIG_DIR, { recursive: true, force: true });
+});
 
 const TEST_SESSION_ID = 'poo179-presentation-metadata';
+const HOME = homedir();
+
+/** The WeChat container — the app-folder fixture (a per-child catalog entry). */
+const APP_FOLDER_ROOT = `${HOME}/Library/Containers/com.tencent.xinWeChat`;
+const APP_FOLDER_INPUT = { file_path: `${APP_FOLDER_ROOT}/Documents/x.txt` };
+
+/**
+ * Rule 14: what BOTH backends must publish for APP_FOLDER_INPUT with no
+ * remembered-grant scope bound. `grant.project` is `scope != null` in the
+ * pipeline — the project-offering variants assert it separately.
+ */
+const EXPECTED_APP_FOLDER_REQUEST = {
+  toolName: 'Read',
+  command: APP_FOLDER_ROOT,
+  description: 'Access folder: 微信',
+  type: 'local_folder_access',
+  subject: { kind: 'app_folder', app: '微信' },
+  grant: { session: true, project: false },
+  canRememberForSession: true,
+  folderKeys: [APP_FOLDER_ROOT],
+  folderPaths: [APP_FOLDER_ROOT],
+};
 
 // ============================================================
 // Real Claude SDK mock (hook capture only — no network, no subprocess)
@@ -68,6 +115,9 @@ mock.module('@anthropic-ai/claude-agent-sdk', () => ({
 const { ClaudeAgent } = await import('../claude-agent.ts');
 const { PiAgent } = await import('../pi-agent.ts');
 
+/** The dynamically-imported PermissionManager class as a type. */
+type PMInstance = InstanceType<typeof PermissionManager>;
+
 type PermissionRequestPayload = {
   requestId: string;
   toolName: string;
@@ -75,9 +125,13 @@ type PermissionRequestPayload = {
   description: string;
   type?: string;
   canRememberForSession?: boolean;
+  subject?: unknown;
+  grant?: PermissionGrantOptions;
+  folderKeys?: string[];
+  folderPaths?: string[];
 };
 
-function makePermissionManager(sessionId = TEST_SESSION_ID): PermissionManager {
+function makePermissionManager(sessionId = TEST_SESSION_ID): PMInstance {
   return new PermissionManager({
     workspaceId: 'test-workspace',
     sessionId,
@@ -93,12 +147,12 @@ async function drain(turn: AsyncGenerator<AgentEvent>): Promise<void> {
 }
 
 /** Canonical lookup result: null means the request would be auto-allowed. */
-function canonicalPrompt(pm: PermissionManager, toolName: string, input: Record<string, unknown>) {
+function canonicalPrompt(pm: PMInstance, toolName: string, input: Record<string, unknown>) {
   return shouldPromptInAskMode(toolName, input, pm, pm.getPermissionsContext(), '/test/workspace/plans');
 }
 
 describe('POO-179 permission presentation metadata (shared/agent side)', () => {
-  let permissionManager: PermissionManager;
+  let permissionManager: PMInstance;
 
   beforeEach(() => {
     cleanupModeState(TEST_SESSION_ID);
@@ -258,7 +312,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
 
       expect(canonicalPrompt(permissionManager, 'Bash', { command: 'npm run build' })).toBeNull();
       // A different base command in the same session still prompts
-      expect(canonicalPrompt(permissionManager, 'Bash', { command: 'python scripts/x.py' })?.promptType).toBe('bash');
+      expect(canonicalPrompt(permissionManager, 'Bash', { command: 'cargo build' })?.promptType).toBe('bash');
     });
 
     it('bash eligibility does not cross sessions', () => {
@@ -457,7 +511,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
   // Real Claude prompt origin (PreToolUse hook) + real respond
   // ----------------------------------------------------------
   describe('real Claude PreToolUse prompt origin', () => {
-    it('publishes eligible=true for a rememberable bash command and legacy respond keeps its write + second-request auto-allow', async () => {
+    it('publishes eligible=true for a rememberable bash command and the shared respond writes the whitelist + second-request auto-allow', async () => {
       const root = await mkdtemp(join(tmpdir(), 'poo179-claude-perm-'));
       const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
       const agent = new ClaudeAgent({
@@ -472,7 +526,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // Real respond path with the "Always Allow" action
+          // Real respond path with the 「这次对话都允许」 action.
           agent.respondToPermission(request.requestId, true, true);
         };
 
@@ -484,14 +538,14 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
           const first = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'poo179-t1', tool_input: { command: 'npm run build' } }, 'poo179-t1', {})) as { continue: boolean };
           expect(first.continue).toBe(true);
 
-          // Second identical request: auto-allowed by the legacy write (no prompt)
+          // Second identical request: auto-allowed by the whitelist write (no prompt)
           const before = requests.length;
           const second = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'poo179-t2', tool_input: { command: 'npm run build' } }, 'poo179-t2', {})) as { continue: boolean };
           expect(second.continue).toBe(true);
           expect(requests.length).toBe(before);
 
-          // A different base command still prompts, still eligible
-          const third = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'poo179-t3', tool_input: { command: 'python scripts/x.py' } }, 'poo179-t3', {})) as { continue: boolean };
+          // A different (rememberable) base command still prompts, still eligible
+          const third = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'poo179-t3', tool_input: { command: 'cargo build' } }, 'poo179-t3', {})) as { continue: boolean };
           expect(third.continue).toBe(true);
         };
 
@@ -500,13 +554,16 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(requests[0]!.canRememberForSession).toBe(true);
         expect(requests[0]!.requestId).toMatch(/^perm-/);
         expect(requests[0]!.command).toBe('npm run build');
-        expect(requests[1]!.command).toBe('python scripts/x.py');
+        // npm is a multi-subcommand tool: the project button would remember
+        // the two-word class `npm run`.
+        expect(requests[0]!.grant).toEqual({ session: true, project: true, projectTarget: { kind: 'command_prefix', command: 'npm run' } });
+        expect(requests[1]!.command).toBe('cargo build');
         expect(requests[1]!.canRememberForSession).toBe(true);
 
-        // Legacy write reached the real PermissionManager
-        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
+        // The shared respond reached the real PermissionManager
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
         expect(pm.isCommandWhitelisted('npm')).toBe(true);
-        expect(pm.isCommandWhitelisted('python')).toBe(true);
+        expect(pm.isCommandWhitelisted('cargo')).toBe(true);
       } finally {
         duringQuery = undefined;
         agent.destroy();
@@ -514,7 +571,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       }
     });
 
-    it('publishes eligible=false for dangerous / no-domain curl commands and never whitelists them', async () => {
+    it('publishes eligible=false for dangerous commands and never whitelists them', async () => {
       const root = await mkdtemp(join(tmpdir(), 'poo179-claude-perm-neg-'));
       const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
       const agent = new ClaudeAgent({
@@ -543,11 +600,56 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         await drain(agent.chat('permission negative probe'));
         expect(requests).toHaveLength(2);
         expect(requests[0]!.canRememberForSession).toBe(false);
+        expect(requests[0]!.grant).toEqual({ session: false, project: false });
         expect(requests[1]!.canRememberForSession).toBe(false);
 
-        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
         expect(pm.getWhitelistedCommands().size).toBe(0);
         expect(pm.getWhitelistedDomains().size).toBe(0);
+      } finally {
+        duringQuery = undefined;
+        agent.destroy();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('POO-425: a persistent answer on a card that never offered the project level writes nothing', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo179-claude-nopersist-'));
+      const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+      const agent = new ClaudeAgent({
+        ...createMockBackendConfig({
+          workspace: createMockWorkspace({ rootPath: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-nopersist`, workspaceRootPath: root, workingDirectory: root }),
+          canonicalSkills: authority,
+        }),
+        sessionCallbackOwnerToken: 'poo179-claude-owner-nopersist',
+      });
+      try {
+        const scope = { kind: 'workspace' as const, workspaceId: 'ws-claude-nopersist', label: 'Claude NoPersist WS' };
+        agent.setRememberedGrantScope(scope);
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          // The renderer clicked 「以后都不再问」 on a two-button card.
+          agent.respondToPermission(request.requestId, true, true, { persistent: true });
+        };
+
+        duringQuery = async (options) => {
+          const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+          // `python` is a NO_PERSIST first word: two-button card, no grant.
+          const result = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'poo425-np1', tool_input: { command: 'python scripts/x.py' } }, 'poo425-np1', {})) as { continue: boolean };
+          expect(result.continue).toBe(true);
+        };
+
+        await drain(agent.chat('no-persistent probe'));
+        expect(requests).toHaveLength(1);
+        expect(requests[0]!.grant).toEqual({ session: false, project: false });
+
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
+        expect(pm.getWhitelistedCommands().size).toBe(0);
+        expect(pm.getWhitelistedDomains().size).toBe(0);
+        expect(rememberedGrantsStore.list().find((g) => g.scopeKey === scopeKeyOf(scope))).toBeUndefined();
       } finally {
         duringQuery = undefined;
         agent.destroy();
@@ -557,21 +659,21 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
   });
 
   // ----------------------------------------------------------
-  // POO-365: real Claude folder-card origin — "Always Allow" remembers the
-  // FOLDER keys, never the legacy command whitelist; the second identical
-  // call is auto-allowed by the folder memory.
+  // POO-425: attended app-folder card — the card carries subject/grant,
+  // 「这次对话都允许」 writes the FOLDER key, 「以后都不再问」 writes the
+  // project store. Personal folders no longer produce cards at all.
   // ----------------------------------------------------------
-  describe('POO-365 real Claude folder card', () => {
-    it('publishes type + folderKeys + eligible=true, remembers folders on alwaysAllow, and whitelists nothing', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'poo365-claude-folder-'));
+  describe('POO-425 attended app-folder card (Claude)', () => {
+    it('publishes subject + grant + folderKeys, remembers the folder on session-always, and whitelists nothing', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo425-claude-appfolder-'));
       const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
       const agent = new ClaudeAgent({
         ...createMockBackendConfig({
           workspace: createMockWorkspace({ rootPath: root }),
-          session: createMockSession({ id: `${TEST_SESSION_ID}-folder`, workspaceRootPath: root, workingDirectory: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-appfolder`, workspaceRootPath: root, workingDirectory: root }),
           canonicalSkills: authority,
         }),
-        sessionCallbackOwnerToken: 'poo365-claude-folder-owner',
+        sessionCallbackOwnerToken: 'poo425-claude-appfolder-owner',
       });
       try {
         // SessionManager sets this for desktop / non-hidden / non-mini sessions.
@@ -580,7 +682,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // The card's "Always Allow" path.
+          // The card's 「这次对话都允许」 path.
           agent.respondToPermission(request.requestId, true, true);
         };
 
@@ -588,29 +690,28 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
           const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
           expect(hook).toBeDefined();
 
-          // First touch of ~/Downloads → folder card.
-          const first = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo365-t1', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo365-t1', {})) as { continue: boolean };
+          // First touch of the WeChat container → app-folder card.
+          const first = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo425-t1', tool_input: APP_FOLDER_INPUT }, 'poo425-t1', {})) as { continue: boolean };
           expect(first.continue).toBe(true);
 
           // Second identical call → auto-allowed by the folder memory, no card.
           const before = requests.length;
-          const second = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo365-t2', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo365-t2', {})) as { continue: boolean };
+          const second = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo425-t2', tool_input: APP_FOLDER_INPUT }, 'poo425-t2', {})) as { continue: boolean };
           expect(second.continue).toBe(true);
           expect(requests.length).toBe(before);
         };
 
-        await drain(agent.chat('folder card probe'));
+        await drain(agent.chat('app folder card probe'));
         expect(requests).toHaveLength(1);
-        expect(requests[0]!.type).toBe('local_folder_access');
-        expect(requests[0]!.canRememberForSession).toBe(true);
-        expect((requests[0] as unknown as { folderKeys?: string[] }).folderKeys).toEqual(['~/Downloads']);
+        expect(requests[0]!.requestId).toMatch(/^perm-/);
+        expect(requests[0]).toMatchObject(EXPECTED_APP_FOLDER_REQUEST);
 
         // The legacy whitelists were never touched by the folder approval…
-        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
         expect(pm.getWhitelistedCommands().size).toBe(0);
         expect(pm.getWhitelistedDomains().size).toBe(0);
         // …the FOLDER memory was.
-        expect(pm.isFolderRemembered('~/Downloads')).toBe(true);
+        expect(pm.isFolderRemembered(APP_FOLDER_ROOT)).toBe(true);
       } finally {
         duringQuery = undefined;
         agent.destroy();
@@ -618,8 +719,65 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       }
     });
 
-    it('denies a folder card without firing the callback when the capability bit is false (rule 11)', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'poo365-claude-unattended-'));
+    it('「以后都不再问」 writes the project-level store and the next identical call auto-allows from it', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo425-claude-persist-'));
+      const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+      const agent = new ClaudeAgent({
+        ...createMockBackendConfig({
+          workspace: createMockWorkspace({ rootPath: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-persist`, workspaceRootPath: root, workingDirectory: root }),
+          canonicalSkills: authority,
+        }),
+        sessionCallbackOwnerToken: 'poo425-claude-persist-owner',
+      });
+      try {
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+        const scope = { kind: 'workspace' as const, workspaceId: 'ws-claude-persist', label: 'Claude U6 WS' };
+        agent.setRememberedGrantScope(scope);
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          agent.respondToPermission(request.requestId, true, true, { persistent: true });
+        };
+
+        duringQuery = async (options) => {
+          const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+          const first = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo425-p1', tool_input: APP_FOLDER_INPUT }, 'poo425-p1', {})) as { continue: boolean };
+          expect(first.continue).toBe(true);
+
+          // The persistent grant now covers the location — no second card.
+          const before = requests.length;
+          const second = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo425-p2', tool_input: APP_FOLDER_INPUT }, 'poo425-p2', {})) as { continue: boolean };
+          expect(second.continue).toBe(true);
+          expect(requests.length).toBe(before);
+        };
+
+        await drain(agent.chat('persistent grant probe'));
+        expect(requests).toHaveLength(1);
+        // The card OFFERED the project level (scope bound).
+        expect(requests[0]!.grant).toEqual({ session: true, project: true });
+
+        const group = rememberedGrantsStore.list().find((g) => g.scopeKey === scopeKeyOf(scope));
+        expect(group).toBeDefined();
+        expect(group!.label).toBe('Claude U6 WS');
+        expect(group!.grants).toHaveLength(1);
+        expect(group!.grants[0]).toMatchObject({ kind: 'app_folder', pattern: APP_FOLDER_ROOT, label: '微信' });
+
+        // The project level writes ONLY the project store — the session
+        // folder memory stays untouched.
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
+        expect(pm.isFolderRemembered(APP_FOLDER_ROOT)).toBe(false);
+        expect(pm.getWhitelistedCommands().size).toBe(0);
+      } finally {
+        duringQuery = undefined;
+        agent.destroy();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('denies an app-folder prompt without firing the callback when the capability bit is false (rule 12)', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo425-claude-unattended-'));
       const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
       const agent = new ClaudeAgent({
         ...createMockBackendConfig({
@@ -627,7 +785,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
           session: createMockSession({ id: `${TEST_SESSION_ID}-unattended`, workspaceRootPath: root, workingDirectory: root }),
           canonicalSkills: authority,
         }),
-        sessionCallbackOwnerToken: 'poo365-claude-unattended-owner',
+        sessionCallbackOwnerToken: 'poo425-claude-unattended-owner',
       });
       try {
         // Default: allowLocalFolderAsking = false (automation / headless / mini …)
@@ -639,11 +797,12 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
 
         duringQuery = async (options) => {
           const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
-          const result = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo365-u1', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo365-u1', {})) as { continue: boolean; decision?: string; reason?: string };
+          const result = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo425-u1', tool_input: APP_FOLDER_INPUT }, 'poo425-u1', {})) as { continue: boolean; decision?: string; reason?: string };
           expect(result.continue).toBe(false);
           expect(result.decision).toBe('block');
           expect(result.reason).toContain('Unattended session');
-          expect(result.reason).toContain('Downloads');
+          expect(result.reason).toContain('微信');
+          expect(result.reason).toContain('say what was skipped');
         };
 
         await drain(agent.chat('unattended folder probe'));
@@ -654,13 +813,50 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         await rm(root, { recursive: true, force: true });
       }
     });
+
+    it('converts an unattended catastrophic command into the rule-12 refusal with the full command card semantics', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo425-claude-catastrophic-'));
+      const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+      const agent = new ClaudeAgent({
+        ...createMockBackendConfig({
+          workspace: createMockWorkspace({ rootPath: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-catastrophic`, workspaceRootPath: root, workingDirectory: root }),
+          canonicalSkills: authority,
+        }),
+        sessionCallbackOwnerToken: 'poo425-claude-catastrophic-owner',
+      });
+      try {
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          agent.respondToPermission(request.requestId, true, true);
+        };
+
+        duringQuery = async (options) => {
+          const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+          const result = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'poo425-c1', tool_input: { command: 'rm -rf ~/Downloads' } }, 'poo425-c1', {})) as { continue: boolean; decision?: string; reason?: string };
+          expect(result.continue).toBe(false);
+          expect(result.decision).toBe('block');
+          expect(result.reason).toContain('Unattended session');
+          expect(result.reason).toContain('this command');
+          expect(requests).toHaveLength(0);
+        };
+
+        await drain(agent.chat('unattended catastrophic probe'));
+        expect(requests).toHaveLength(0);
+      } finally {
+        duringQuery = undefined;
+        agent.destroy();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   });
 
   // ----------------------------------------------------------
-  // Real Pi prompt origin: origin metadata false, alwaysAllow ignored
+  // Real Pi prompt origin: grant-derived metadata + rule-14 parity
   // ----------------------------------------------------------
   describe('real Pi prompt origin', () => {
-    it('publishes canRememberForSession=false and its respond ignores alwaysAllow (no whitelist write)', async () => {
+    it('rule 14: Pi publishes grant-derived metadata for a rememberable bash command and its respond writes the same whitelist as Claude', async () => {
       const agent = new PiAgent({
         provider: 'pi',
         workspace: { id: 'ws-poo179', name: 'Poo179', rootPath: '/tmp/poo179-pi' } as never,
@@ -673,16 +869,12 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         isHeadless: true,
       });
       try {
-        // POO-363: unlike ClaudeAgent, PiAgent does not self-initialize its
-        // mode state, and the pre-init fallback is now the shared default
-        // 'allow-all' — the ask-mode prompt card would never fire. Explicitly
-        // start this session in 'ask' (same as the beforeEach for the base id).
         initializeModeState(`${TEST_SESSION_ID}-pi`, 'ask');
 
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // Pi's respond ignores _alwaysAllow entirely
+          // 「这次对话都允许」 — now honored by Pi too (rule 14).
           agent.respondToPermission(request.requestId, true, true);
         };
         const sent: Array<Record<string, unknown>> = [];
@@ -697,12 +889,14 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         });
 
         expect(requests).toHaveLength(1);
-        expect(requests[0]!.canRememberForSession).toBe(false);
+        expect(requests[0]!.canRememberForSession).toBe(true);
         expect(requests[0]!.type).toBe('bash');
+        expect(requests[0]!.grant).toEqual({ session: true, project: true, projectTarget: { kind: 'command_prefix', command: 'npm run' } });
         expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo179-1', action: 'allow' });
 
-        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
-        expect(pm.getWhitelistedCommands().size).toBe(0);
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
+        // The whitelist write lands exactly like on Claude.
+        expect(pm.isCommandWhitelisted('npm')).toBe(true);
         expect(pm.getWhitelistedDomains().size).toBe(0);
       } finally {
         agent.destroy();
@@ -710,7 +904,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       }
     });
 
-    it('POO-365: Pi folder card states eligible=true + folderKeys, and its respond honors alwaysAllow for FOLDER memory only', async () => {
+    it('rule 14: Pi and Claude publish IDENTICAL request fields for the same app-folder input; 这次对话都允许 remembers the folder for the session', async () => {
       const agent = new PiAgent({
         provider: 'pi',
         workspace: { id: 'ws-poo365', name: 'Poo365', rootPath: '/tmp/poo365-pi' } as never,
@@ -723,19 +917,14 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         isHeadless: true,
       });
       try {
-        // POO-363: PiAgent does not self-initialize its mode state and the
-        // pre-init fallback is the shared default 'allow-all'. POO-412: the
-        // folder card only fires in ask mode for attended sessions, so this
-        // card test must explicitly run the session in 'ask'.
         initializeModeState(`${TEST_SESSION_ID}-pi-folder`, 'ask');
-
         // SessionManager sets this for desktop / non-hidden / non-mini sessions.
         (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
 
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // The card's "Always Allow" path.
+          // The card's 「这次对话都允许」 path.
           agent.respondToPermission(request.requestId, true, true);
         };
         const sent: Array<Record<string, unknown>> = [];
@@ -748,18 +937,17 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         await handler.handlePreToolUseRequest({
           requestId: 'pi-perm-poo365-1',
           toolName: 'Read',
-          input: { file_path: '~/Downloads/report.pdf' },
+          input: APP_FOLDER_INPUT,
         });
 
         expect(requests).toHaveLength(1);
-        expect(requests[0]!.type).toBe('local_folder_access');
-        expect(requests[0]!.canRememberForSession).toBe(true);
-        expect((requests[0] as unknown as { folderKeys?: string[] }).folderKeys).toEqual(['~/Downloads']);
-        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-1', action: 'modify' });
+        // Rule 14: the SAME fields Claude publishes for the same input.
+        expect(requests[0]).toMatchObject(EXPECTED_APP_FOLDER_REQUEST);
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-1', action: 'allow' });
 
-        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
         // FOLDER memory written, legacy whitelists untouched.
-        expect(pm.isFolderRemembered('~/Downloads')).toBe(true);
+        expect(pm.isFolderRemembered(APP_FOLDER_ROOT)).toBe(true);
         expect(pm.getWhitelistedCommands().size).toBe(0);
         expect(pm.getWhitelistedDomains().size).toBe(0);
 
@@ -768,12 +956,12 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         await handler.handlePreToolUseRequest({
           requestId: 'pi-perm-poo365-2',
           toolName: 'Read',
-          input: { file_path: '~/Downloads/report.pdf' },
+          input: APP_FOLDER_INPUT,
         });
         expect(requests.length).toBe(before);
-        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-2', action: 'modify' });
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-2', action: 'allow' });
 
-        // Deny → the model gets the folder-specific guidance (rule 07).
+        // Deny → the model gets the target-aware guidance (rule 07).
         const deniedSent: Array<Record<string, unknown>> = [];
         (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => deniedSent.push(msg);
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
@@ -782,13 +970,169 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         await handler.handlePreToolUseRequest({
           requestId: 'pi-perm-poo365-3',
           toolName: 'Read',
-          input: { file_path: '~/Documents/notes.md' },
+          input: { file_path: `${HOME}/Library/Containers/com.apple.mail/Data/x.txt` },
         });
         expect(deniedSent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-3', action: 'block' });
-        expect(String((deniedSent.at(-1) as { reason?: string }).reason)).toContain('User denied access to ~/Documents');
+        const denyReason = String((deniedSent.at(-1) as { reason?: string }).reason);
+        expect(denyReason).toContain('User did not allow this');
+        expect(denyReason).toContain('邮件');
       } finally {
         agent.destroy();
         cleanupModeState(`${TEST_SESSION_ID}-pi-folder`);
+      }
+    });
+
+    it('rule 14: 以后都不再问 writes the project store on Pi too; the next identical call auto-allows from the persistent grant', async () => {
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'ws-poo365-persist', name: 'Poo365', rootPath: '/tmp/poo365-pi-persist' } as never,
+        session: {
+          id: `${TEST_SESSION_ID}-pi-persist`,
+          workspaceRootPath: '/tmp/poo365-pi-persist',
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        } as never,
+        isHeadless: true,
+      });
+      try {
+        initializeModeState(`${TEST_SESSION_ID}-pi-persist`, 'ask');
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+        const scope = { kind: 'workspace' as const, workspaceId: 'ws-pi-persist', label: 'Pi U6 WS' };
+        agent.setRememberedGrantScope(scope);
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          // The card's 「以后都不再问」 path.
+          agent.respondToPermission(request.requestId, true, true, { persistent: true });
+        };
+        const sent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+
+        const handler = (agent as unknown as {
+          handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        });
+
+        await handler.handlePreToolUseRequest({
+          requestId: 'pi-perm-pi-persist-1',
+          toolName: 'Read',
+          input: APP_FOLDER_INPUT,
+        });
+
+        expect(requests).toHaveLength(1);
+        // The scope is bound → the card OFFERS the project level.
+        expect(requests[0]!.grant).toEqual({ session: true, project: true });
+
+        // The persistent grant covers the location — no second card.
+        const before = requests.length;
+        await handler.handlePreToolUseRequest({
+          requestId: 'pi-perm-pi-persist-2',
+          toolName: 'Read',
+          input: APP_FOLDER_INPUT,
+        });
+        expect(requests.length).toBe(before);
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-pi-persist-2', action: 'allow' });
+
+        const group = rememberedGrantsStore.list().find((g) => g.scopeKey === scopeKeyOf(scope));
+        expect(group).toBeDefined();
+        expect(group!.label).toBe('Pi U6 WS');
+        expect(group!.grants).toHaveLength(1);
+        expect(group!.grants[0]).toMatchObject({ kind: 'app_folder', pattern: APP_FOLDER_ROOT, label: '微信' });
+      } finally {
+        agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi-persist`);
+      }
+    });
+
+    it('rule 14: a persistent answer on a card without the project level is dropped on Pi (nothing remembered)', async () => {
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'ws-poo365-nopersist', name: 'Poo365', rootPath: '/tmp/poo365-pi-nopersist' } as never,
+        session: {
+          id: `${TEST_SESSION_ID}-pi-nopersist`,
+          workspaceRootPath: '/tmp/poo365-pi-nopersist',
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        } as never,
+        isHeadless: true,
+      });
+      try {
+        initializeModeState(`${TEST_SESSION_ID}-pi-nopersist`, 'ask');
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+        const scope = { kind: 'workspace' as const, workspaceId: 'ws-pi-nopersist', label: 'Pi NoPersist WS' };
+        agent.setRememberedGrantScope(scope);
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          // 「以后都不再问」 clicked on a card that never offered it.
+          agent.respondToPermission(request.requestId, true, true, { persistent: true });
+        };
+        const sent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+
+        await (agent as unknown as {
+          handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        }).handlePreToolUseRequest({
+          requestId: 'pi-perm-pi-nopersist-1',
+          toolName: 'Bash',
+          input: { command: 'python scripts/x.py' },
+        });
+
+        expect(requests).toHaveLength(1);
+        expect(requests[0]!.grant).toEqual({ session: false, project: false });
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-pi-nopersist-1', action: 'allow' });
+
+        const pm = (agent as unknown as { permissionManager: PMInstance }).permissionManager;
+        expect(pm.getWhitelistedCommands().size).toBe(0);
+        expect(pm.getWhitelistedDomains().size).toBe(0);
+        expect(rememberedGrantsStore.list().find((g) => g.scopeKey === scopeKeyOf(scope))).toBeUndefined();
+      } finally {
+        agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi-nopersist`);
+      }
+    });
+
+    it('rule 12: an unattended computer-search prompt is refused without a card', async () => {
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'ws-poo412-search', name: 'Poo412', rootPath: '/tmp/poo412-pi-search' } as never,
+        session: {
+          id: `${TEST_SESSION_ID}-pi-search`,
+          workspaceRootPath: '/tmp/poo412-pi-search',
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        } as never,
+        isHeadless: true,
+      });
+      try {
+        initializeModeState(`${TEST_SESSION_ID}-pi-search`, 'allow-all');
+        // Capability bit false (automation / headless / mini …).
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+        };
+        const sent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+
+        await (agent as unknown as {
+          handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        }).handlePreToolUseRequest({
+          requestId: 'pi-perm-pi-search-1',
+          toolName: 'Bash',
+          input: { command: 'mdfind -name report.pdf' },
+        });
+
+        expect(requests).toHaveLength(0);
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-pi-search-1', action: 'block' });
+        const reason = String((sent.at(-1) as { reason?: string }).reason);
+        expect(reason).toContain('Unattended session');
+        expect(reason).toContain('whole computer');
+        expect(reason).toContain('say what was skipped');
+      } finally {
+        agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi-search`);
       }
     });
 
@@ -867,10 +1211,12 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
           input: { file_path: '~/Documents/a.md' },
         });
 
-        // No card; the model gets the rule-11 unattended guidance instead.
+        // No card; the model gets the rule-12 unattended guidance instead.
         expect(requests).toHaveLength(0);
         expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo412-2', action: 'block' });
-        expect(String((sent.at(-1) as { reason?: string }).reason)).toContain('Unattended session');
+        const reason = String((sent.at(-1) as { reason?: string }).reason);
+        expect(reason).toContain('Unattended session');
+        expect(reason).toContain('Documents');
       } finally {
         agent.destroy();
         cleanupModeState(`${TEST_SESSION_ID}-pi-unattended`);

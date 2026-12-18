@@ -1211,13 +1211,11 @@ describe('LOCAL_ACCESS_GUIDANCE wording (POO-425)', () => {
   });
 
   it('denials point the model at asking WHERE the file is', () => {
-    expect(LOCAL_ACCESS_GUIDANCE.denied('某位置')).toContain('ask the user where the file is');
     expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('ask the user where the file is');
     expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('Do not access');
   });
 
   it('unattended refusals say to continue without it', () => {
-    expect(LOCAL_ACCESS_GUIDANCE.unattended('某位置')).toContain('Do not retry and do not work around it');
     expect(LOCAL_ACCESS_GUIDANCE.unattendedRequest('某位置')).toContain('Do not retry and do not work around it');
     expect(LOCAL_ACCESS_GUIDANCE.unattendedRequest('某位置')).toContain('say what was skipped');
   });

@@ -1749,8 +1749,18 @@ ${formattedMessages}
 
   /**
    * Respond to a pending permission request.
+   *
+   * POO-425 (rule 14): implementations MUST forward the 4th `options`
+   * argument (the host-validated `persistent` flag rides there) into the
+   * shared `applyPermissionDecision` so both backends land answers
+   * identically.
    */
-  abstract respondToPermission(requestId: string, allowed: boolean, alwaysAllow?: boolean): void;
+  abstract respondToPermission(
+    requestId: string,
+    allowed: boolean,
+    alwaysAllow?: boolean,
+    options?: import('../protocol/dto.ts').PermissionResponseOptions,
+  ): void;
 
   /**
    * Run a simple text completion using the agent's auth infrastructure.
