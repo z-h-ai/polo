@@ -102,3 +102,17 @@ test('sessions without billing registries stop and clean up harmlessly', async (
   await sm.cleanup()
   expect(finishCalls).toEqual([])
 })
+
+test('review F2: deleting a session mid-turn finishes its tracked run cancelled exactly once', async () => {
+  // The deletion abort point force-aborts the live turn; onProcessingStopped
+  // early-returns for a deleted session and the quit path only iterates live
+  // sessions — the abort point is the last chance to terminal-finish the runs.
+  managed.agent = { forceAbort: () => {} }
+  trackRun('run-delete-1')
+  await sm.deleteSession('billing-session')
+  expect(sm.sessions.has('billing-session')).toBe(false)
+  expect(finishCalls).toEqual([{ runId: 'run-delete-1', status: 'cancelled' }])
+  // The (early-returning) stop drain afterwards must not double-finish.
+  await sm.onProcessingStopped('billing-session', 'interrupted')
+  expect(finishCalls).toEqual([{ runId: 'run-delete-1', status: 'cancelled' }])
+})
