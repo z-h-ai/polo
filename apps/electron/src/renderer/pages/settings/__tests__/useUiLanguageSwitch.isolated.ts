@@ -53,10 +53,15 @@ const { useUiLanguageSwitch } = await import('../useUiLanguageSwitch')
 const setupModule = await import(fileURLToPath(new URL('../../../../../../../packages/shared/src/i18n/setupI18nLazy.ts', import.meta.url)))
 const { LOCALE_REGISTRY } = await import('@polo-ai/shared/i18n')
 const { renderHook, cleanup, act } = await import('@testing-library/react')
+// The real react-i18next: the plugin registered at boot (main.tsx) and the
+// useTranslation() the settings page actually consumes.
+const { useTranslation, initReactI18next } = await import('react-i18next')
 
 const KEY = 'cli.terminalFilesMissing'
 const ZH = 'Polo 终端文件缺失，请重新安装 Polo。'
 const DE = 'Polo-Terminaldateien fehlen. Installiere Polo erneut.'
+const EN = 'Polo terminal files are missing. Reinstall Polo.'
+const ES = 'Faltan los archivos de terminal de Polo. Reinstala Polo.'
 
 /** IPC calls the hook sent to the main process, in order. */
 const ipcCalls: string[] = []
@@ -201,5 +206,68 @@ describe('useUiLanguageSwitch — rapid switching races (POO-420 review item 3)'
       console.warn = realWarn
       restoreJa()
     }
+  })
+})
+
+/**
+ * POO-420 acceptance regression — the settings page never passes the
+ * registered instance to the hook. `useTranslation()` (react-i18next 17)
+ * hands every caller a per-caller WRAPPER of the instance (own descriptors on
+ * a same-prototype object, new identity on every language change) that shares
+ * `services`/`store` with the registered object, and THAT object reaches
+ * `loadLanguagePack`. These cases go through the REAL `useTranslation()` —
+ * fresh `createInstance()` through the real `setupI18nLazyOn` with the real
+ * `initReactI18next` as the plugin, exactly what main.tsx does — so the
+ * object identity the hook actually receives is the one under test.
+ */
+describe('useUiLanguageSwitch through the REAL useTranslation() (POO-420 acceptance regression)', () => {
+  it('switching to a not-yet-loaded language through the per-caller i18n wrapper loads the pack with no failure toast', async () => {
+    // Real boot path (main.tsx): the lazy setup with initReactI18next as the
+    // plugin — that registration is what makes useTranslation() (no provider)
+    // resolve to this instance inside renderHook.
+    const registered = await setupModule.setupI18nLazyOn(
+      createInstance(),
+      [initReactI18next],
+      'en',
+      { loadTimeoutMs: 500 },
+    )
+    expect(registered.t(KEY)).toBe(EN) // booted on en — es's chunk is not loaded yet
+
+    // The page-shaped hook: i18n consumed through useTranslation(), exactly
+    // like AppearanceSettingsPage.
+    function useSettingsPageHook() {
+      const { t, i18n } = useTranslation()
+      return { t, i18n, switchLanguage: useUiLanguageSwitch(i18n as I18nInstance) }
+    }
+
+    const { result } = renderHook(() => useSettingsPageHook())
+    const pageI18n = result.current.i18n
+    // Sanity (documents why this test exists): the object useTranslation()
+    // handed the page is NOT the registered instance — it is react-i18next's
+    // per-caller wrapper. If react-i18next ever starts returning the instance
+    // itself, this assertion tells the reader the wrapper shape is gone (the
+    // rest of the test then simply covers the direct-instance path again).
+    expect(pageI18n).not.toBe(registered)
+
+    act(() => {
+      result.current.switchLanguage('es')
+    })
+    // Bounded wait for the async load → switch → persist → IPC chain. Inside
+    // act: the pack load settles outside React's control and the language
+    // change re-renders useTranslation()'s subscriber.
+    await act(async () => {
+      for (let i = 0; i < 100 && window.localStorage.getItem('i18nextLng') !== 'es'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    })
+
+    // The regression raised "The UI language pack failed to load…" here and
+    // never switched: loadLanguagePack missed the lazy backend through the
+    // wrapper object.
+    expect(toastCalls).toHaveLength(0)
+    expect(registered.resolvedLanguage).toBe('es')
+    expect(registered.t(KEY)).toBe(ES)
+    expect(window.localStorage.getItem('i18nextLng')).toBe('es')
+    expect(ipcCalls).toEqual(['es'])
   })
 })
