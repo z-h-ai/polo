@@ -173,4 +173,41 @@ describe("setupI18nLazy failure paths (POO-420 review item 6)", () => {
       restore();
     }
   });
+
+  // The backend read's `settled` guard: once the bounded timeout settled the
+  // read as a failure, a chunk result arriving later must be ignored — no
+  // second callback, no bundle, no language change (a second cb call would
+  // make i18next re-enter `loaded` and inject the late bundle into the store).
+  it("ignores a chunk result that arrives after the timeout already settled the read", async () => {
+    const failedInitial: unknown[] = [];
+    const restoreWarn = silenceWarnings();
+    let releaseHang: ((messages: Record<string, string>) => void) | null = null;
+    const originalJa = LOCALE_REGISTRY.ja.load.bind(LOCALE_REGISTRY.ja);
+    LOCALE_REGISTRY.ja.load = () =>
+      new Promise<Record<string, string>>((resolve) => {
+        releaseHang = resolve;
+      });
+    try {
+      const instance = await setupFresh("ja", {
+        loadTimeoutMs: 60,
+        onInitialLanguageFailed: (error) => failedInitial.push(error),
+      });
+      expect(instance.resolvedLanguage).toBe("en");
+      expect(instance.hasResourceBundle("ja", "translation")).toBe(false);
+
+      // The hung chunk finally resolves — AFTER the read already settled as
+      // the timeout failure.
+      releaseHang!({ [KEY]: " ja-late " });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // The late result was dropped entirely.
+      expect(instance.hasResourceBundle("ja", "translation")).toBe(false);
+      expect(instance.t(KEY)).toBe(EN);
+      expect(instance.resolvedLanguage).toBe("en");
+      expect(failedInitial).toHaveLength(1); // one failure, one callback
+    } finally {
+      restoreWarn();
+      LOCALE_REGISTRY.ja.load = originalJa;
+    }
+  });
 });
