@@ -1063,10 +1063,12 @@ export default function App() {
           // block latch — the same sweep must preserve billing-blocked drafts
           // so the restore prompt is reachable once the block lifts. Account
           // resets (resetAccountScopedClientState) deliberately omit the flag.
-          // POO-421 B1 (review L1): this is the funnel for EVERY
-          // whole-population rewrite — account/space switches, but also a
-          // same-space in-window workspace switch and a plain load retry all
-          // re-enter here. The `initializeSessions` right below replaces the
+          // POO-421 B1 (review L1): this is the whole-population rewrite of
+          // the LOADING path — account/space switches, but also a same-space
+          // in-window workspace switch and a plain load retry all re-enter
+          // here. The other two rewrites bypass this callback: the
+          // session_created fallback below and resetAccountScopedClientState.
+          // The `initializeSessions` right below replaces the
           // in-memory session population WHOLESALE with the server list, and
           // the pending text-delta buffers are a subset of exactly the
           // sessions being replaced — so DISCARDING them first (drop, not
@@ -2327,6 +2329,13 @@ export default function App() {
         // SNAPSHOT LIFECYCLE: the guard scope opens BEFORE the fetch RPC and
         // closes after the payload has been applied synchronously.
         pendingQuestionGuardRef.current.beginSnapshot()
+        // P70-BOOT-03 epoch fence: captured before either fetch RPC — a
+        // receipt computed for an account session that has since ended
+        // (auth failure/logout/reset) is dropped below, same pattern as the
+        // loading path. Without it a stale list would overwrite the session
+        // table and dropAllTextDeltas would discard the new scope's pending
+        // text-delta buffers.
+        const capturedEpoch = accountSessionEpochRef.current
         window.electronAPI.getSessionMessages(sessionId)
           .then((createdSession: Session | null) => {
             if (createdSession) {
@@ -2341,6 +2350,9 @@ export default function App() {
               return
             }
             return window.electronAPI.getSessions().then((sessions) => {
+              // Account session ended while a fetch was in flight: publish
+              // nothing for the superseded account.
+              if (accountSessionEpochRef.current !== capturedEpoch) return
               // POO-421 B1 (review L1 consistency): this fallback is the
               // third whole-population rewrite (alongside the snapshot apply
               // and resetAccountScopedClientState) — initializeSessions
