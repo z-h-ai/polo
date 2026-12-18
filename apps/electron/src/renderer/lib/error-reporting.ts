@@ -37,6 +37,7 @@
  * no breadcrumbs from before it — clicks, navigation, earlier console lines.
  * Events captured after the load are unaffected.
  */
+import { loadChunkWithFreshUrl, pickChunkExport } from '@polo-ai/ui'
 
 /** Hints accepted by {@link captureException} — a superset of what the two
  * explicit call sites pass today (`tags` / `extra`, unchanged) plus the
@@ -198,6 +199,12 @@ function recordConsoleError(args: unknown[]): void {
 export function installEarlyErrorHooks(): void {
   if (hooksInstalled) return
   hooksInstalled = true
+  // POO-420 review item 3: the SDK used to raise `Error.stackTraceLimit` to 50
+  // (its `setupOnce`) at `main.tsx` module scope, so every capture had deep
+  // stacks. With the SDK now lazy, captures made before its load would carry
+  // only V8's default 10 frames — raise it here, at hook time, so early
+  // captures keep the same stack depth the in-process SDK produced.
+  Error.stackTraceLimit = Math.max(Error.stackTraceLimit, 50)
   window.addEventListener('error', onErrorEvent)
   window.addEventListener('unhandledrejection', onUnhandledRejection)
   patchConsoleError()
@@ -207,10 +214,21 @@ export function installEarlyErrorHooks(): void {
  * Load and initialize the SDK (`./sentry-lazy`). Idempotent: concurrent
  * callers share one promise. Resolves (never rejects) even when the load
  * failed — the queue stays and the next trigger retries (rule 10).
+ *
+ * The OUTER chunk (`sentry-lazy-*.js`) is loaded through
+ * `loadChunkWithFreshUrl` too — POO-420 review item 1: a bare
+ * `import('./sentry-lazy')` cannot recover within the page lifetime once its
+ * fetch has failed, because Chromium caches a FAILED module fetch by url in
+ * its module map (only an unseen `?retry=` url really re-fetches — see
+ * `LazyBoundary`). The fresh-url fallback imports the chunk's RAW namespace,
+ * which on this chunk may arrive as a Rollup facade (`{ a: { … } }`), so the
+ * init function is resolved through `pickChunkExport`. Both helpers are
+ * already part of the first-screen closure (same bundle unit as the rest of
+ * `@polo-ai/ui` the entry already carries), so the budget is unchanged.
  */
 export function loadErrorReporting(): Promise<void> {
-  loadPromise ??= import('./sentry-lazy')
-    .then((module) => module.initErrorReportingSdk())
+  loadPromise ??= loadChunkWithFreshUrl(() => import('./sentry-lazy'))()
+    .then((module) => (pickChunkExport(module, 'initErrorReportingSdk') as () => Promise<void>)())
     .catch((error: unknown) => {
       // One diagnostic line per failed attempt; the queue stays in memory.
       console.warn('[error-reporting] the Sentry chunk failed to load; captures stay queued:', error)
