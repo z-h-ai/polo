@@ -27,7 +27,7 @@ if (typeof window === 'undefined') {
     },
   })
 }
-const { setupI18n, i18n } = await import('@polo-ai/shared/i18n/setupI18n')
+const { setupI18n, i18n } = await import('@polo-ai/shared/i18n')
 setupI18n()
 
 const { cleanup, render, screen, act } = await import('@testing-library/react')

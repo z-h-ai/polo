@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeAll } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 
 const LOCALES_DIR = join(import.meta.dir, '../../../../../packages/shared/src/i18n/locales')
 const localeFiles = readdirSync(LOCALES_DIR).filter(f => f.endsWith('.json')).sort()

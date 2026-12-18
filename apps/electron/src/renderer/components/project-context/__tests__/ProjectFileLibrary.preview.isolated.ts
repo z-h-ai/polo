@@ -177,6 +177,9 @@ Object.defineProperty(window, 'electronAPI', {
   configurable: true,
   value: {
     pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } }),
+    // POO-385 F10: useBatchUpload subscribes on mount — this suite never
+    // drives batch uploads, so an unsubscribe-only stub suffices.
+    onPcUploadProgress: () => () => {},
     pcListAssets: async () => ({ assets: listAssets, canManage: false }),
     readFile: async (path: string) => {
       readFileCalls.push(path)

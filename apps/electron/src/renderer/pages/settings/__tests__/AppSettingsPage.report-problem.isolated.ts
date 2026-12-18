@@ -11,7 +11,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { SupportReportOutcome, SupportReportPreview } from '@polo-ai/shared/support'
 import { createElement } from 'react'
 import type { ButtonHTMLAttributes, ReactElement, ReactNode } from 'react'

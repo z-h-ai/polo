@@ -1,7 +1,7 @@
 import { describe, it, expect, mock, afterEach } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, StrictMode } from 'react'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
   resolveSlugForMethod,
   apiSetupMethodToConnectionSetup,

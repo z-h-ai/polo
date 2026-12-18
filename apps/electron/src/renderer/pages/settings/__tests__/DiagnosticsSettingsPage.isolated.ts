@@ -49,7 +49,21 @@ mock.module('sonner', () => ({
     info: (message: string) => { toasts.push(`info:${message}`) },
   },
 }))
-mock.module('@polo-ai/ui', () => ({ Spinner: () => null }))
+mock.module('@polo-ai/ui', () => ({
+  Spinner: () => null,
+  // The page's error-reporting toggle path (round 2 A4) pulls in the facade,
+  // which loads these helpers — stubbed like the facade's own harness does.
+  loadChunkWithFreshUrl: (load: () => Promise<unknown>) => load,
+  pickChunkExport: (ns: object, name: string) => (ns as Record<string, unknown>)[name],
+}))
+
+// Round 2 A4: the page must keep the facade's pre-SDK queue in step with the
+// toggle — observed here through this spy instead of the real facade (whose
+// queue would trigger the real lazy SDK load in a component test).
+const toggleSyncs: boolean[] = []
+mock.module('@/lib/error-reporting', () => ({
+  syncErrorReportingToggle: (enabled: boolean) => { toggleSyncs.push(enabled) },
+}))
 mock.module('@/components/app-shell/PanelHeader', () => ({
   PanelHeader: ({ title }: { title?: string }) => createElement('header', null, title),
 }))
@@ -129,6 +143,7 @@ function expectNoServiceAddress() {
 beforeEach(async () => {
   await i18n.changeLanguage('en')
   toasts.length = 0
+  toggleSyncs.length = 0
 })
 
 afterEach(cleanup)
@@ -279,4 +294,39 @@ describe('DiagnosticsSettingsPage (OBS-FB-05)', () => {
       }
     })
   }
+
+  // Round 2 A4: the toggle keeps the facade's pre-SDK queue in step — a
+  // successful change syncs the new state into the facade (whose off-path
+  // drops the queued reports), a failed write reverts without syncing.
+  it('the reporting toggle syncs the facade on success and not on failure', async () => {
+    const writes: boolean[] = []
+    let failWrites = false
+    makeApi([READY])
+    const api = Object.getOwnPropertyDescriptor(window, 'electronAPI')?.value as Record<string, unknown>
+    api.getErrorReportingEnabled = async () => writes.at(-1) ?? true
+    api.setErrorReportingEnabled = async (enabled: boolean) => {
+      if (failWrites) throw new Error('config store down')
+      writes.push(enabled)
+    }
+    renderPage()
+    const toggleArea = await screen.findByTestId('diagnostics-error-reporting')
+    const switchElement = () =>
+      (screen.getByTestId('diagnostics-error-reporting').querySelector('[role="switch"]') as HTMLElement)
+    expect(toggleArea.querySelector('[role="switch"]')).toBeTruthy()
+    expect(switchElement().getAttribute('aria-checked')).toBe('true') // default on
+
+    // Off: the write lands and the facade learns the new state.
+    fireEvent.click(switchElement())
+    await waitFor(() => expect(writes).toEqual([false]))
+    await waitFor(() => expect(toggleSyncs).toEqual([false]))
+    expect(switchElement().getAttribute('aria-checked')).toBe('false')
+
+    // A failed write reverts the switch and does NOT sync the facade.
+    failWrites = true
+    fireEvent.click(switchElement())
+    await waitFor(() => expect(toasts.some((toast) => toast.startsWith('error:'))).toBe(true))
+    expect(writes).toEqual([false]) // the failed write never landed
+    expect(toggleSyncs).toEqual([false]) // no sync for the reverted change
+    expect(switchElement().getAttribute('aria-checked')).toBe('false') // still the persisted state
+  })
 })

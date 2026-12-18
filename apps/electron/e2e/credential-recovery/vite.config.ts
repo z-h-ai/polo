@@ -4,7 +4,7 @@
  * (see workspace-packages.ts). Output stays apps/electron/dist/renderer.
  */
 import { join } from 'node:path'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, type Plugin, type UserConfig } from 'vite'
 import baseConfig from '../../vite.config'
 import { resolveWorkspacePackage } from './workspace-packages'
 
@@ -18,7 +18,17 @@ const resolveWorkspacePackages: Plugin = {
   },
 }
 
+// The base config is the function form (defineConfig(({ command }) => …)),
+// so it must be RESOLVED before it can be spread — spreading the function
+// itself yields no `plugins` and the build dies with "plugins is not
+// iterable" (POO-420: the error-reporting e2e renderer build never ran since
+// the base config grew its `command` argument). Resolved as the build the
+// harness runs (`vite build`).
+const baseResolved: UserConfig = typeof baseConfig === 'function'
+  ? (baseConfig as (env: { command: 'build' | 'serve'; mode?: string }) => UserConfig)({ command: 'build', mode: 'production' })
+  : baseConfig
+
 export default defineConfig({
-  ...baseConfig,
-  plugins: [resolveWorkspacePackages, ...(baseConfig.plugins as Plugin[])],
+  ...baseResolved,
+  plugins: [resolveWorkspacePackages, ...(baseResolved.plugins as Plugin[])],
 })

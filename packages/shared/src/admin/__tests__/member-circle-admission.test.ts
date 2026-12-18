@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'bun:test'
 import { AdminClient } from '../client'
 import { parseMemberMembershipsResponse } from '../member-circles'
-import { isCurrentMembershipAuthorityEntitled, requireMemberCircleAppAdmission } from '../member-circle-admission'
+import { isCurrentMembershipAuthorityEntitled } from '../member-circle-admission'
+import { MemberCircleAdmissionError, requireMemberCircleAppAdmission } from '../member-circle-admission-guard'
+import { i18n } from '../../i18n/instance'
 import { memberMembershipWireFixture, currentEntitlementFixture, CURRENT_CIRCLE_ID } from './fixtures/current-entitlement'
 
 const entry = { kind: 'app', sources: [{ kind: 'creator_circle', circleId: CURRENT_CIRCLE_ID }] }
@@ -77,5 +79,21 @@ describe('R7 paid lineage binding', () => {
   it('keeps free null order/evidence semantics', async () => {
     const member = membership({ billingKind: 'free', currentPeriodEnd: null, currentEntitlement: currentEntitlementFixture({ currentPeriodEnd: null, validUntil: null, source: { ...currentEntitlementFixture().source, billingKind: 'free', orderId: null, authorityEvidenceId: null } }) })
     expect(isCurrentMembershipAuthorityEntitled(member)).toBe(true)
+  })
+})
+
+// POO-420 review item 5: this bun test file's module registry has a FRESH,
+// never-initialized i18next singleton — the same state as the headless server
+// subprocess that builds this error. The copy must be a real sentence there,
+// not the empty string a raw `i18n.t()` returns pre-init.
+describe('MemberCircleAdmissionError copy without i18n initialization', () => {
+  it('resolves a non-empty English sentence when i18next was never initialized', () => {
+    expect(i18n.isInitialized).toBeFalsy()
+    for (const reason of ['unknown', 'not_entitled', 'expired'] as const) {
+      const error = new MemberCircleAdmissionError(reason)
+      expect(error.message.length).toBeGreaterThan(0)
+      expect(error.message).not.toBe('homeApps.errors.circleEntitlementRequired')
+      expect(error.message.startsWith('Current circle authorization could not be confirmed.')).toBe(true)
+    }
   })
 })

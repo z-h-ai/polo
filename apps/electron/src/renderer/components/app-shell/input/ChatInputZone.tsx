@@ -58,7 +58,13 @@ interface ChatInputZoneProps {
   inputProps: React.ComponentProps<typeof InputContainer>
 }
 
-export function ChatInputZone({
+// POO-421 B2 (rule 05): memoized with the DEFAULT shallow comparison so the
+// composer zone is isolated from the per-delta re-renders of the conversation
+// above it during pure text streaming. Callers pass a `useMemo`-stable
+// `inputProps` (ChatDisplay) and stable callbacks; any genuinely changing
+// prop still re-renders the zone. The unmemoised base stays exported for
+// render-count tests.
+export function ChatInputZoneBase({
   compactMode = false,
   showOptionBadges,
   // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
@@ -310,3 +316,6 @@ export function ChatInputZone({
     </div>
   )
 }
+
+export const ChatInputZone = React.memo(ChatInputZoneBase)
+ChatInputZone.displayName = 'ChatInputZone'
