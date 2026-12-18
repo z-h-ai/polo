@@ -170,6 +170,18 @@ export interface LocalAccessResult {
    * the card names them all. Memory-side decisions keep per-root granularity.
    */
   sameKindTargets?: LocalAccessTarget[];
+  /**
+   * POO-425 (review r3 高): EVERY restricted `app_folder` / `other_project`
+   * target of this call — including the kind that lost the strictest-kind
+   * race — deduped by folded root, the primary kind (＝ `target.kind`) first,
+   * the other kind after. The pipeline decides location memory PER ROOT
+   * against this list, so a mixed-kind command
+   * (`diff -rq <已允许的应用资料> <从未批准的别的项目>`) can no longer
+   * pass whole on the covered kind's memory. Absent for `computer_search`
+   * (搜盘卡优先、不吃任何记忆) and allow / personal results. `target` /
+   * `sameKindTargets` keep their existing semantics.
+   */
+  locationTargets?: LocalAccessTarget[];
   /** Display paths of personal folders involved (legacy confirm-card field). */
   folders?: string[];
   /** English guidance text (legacy block field, no longer produced). */
@@ -1194,6 +1206,26 @@ function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
     }
   }
 
+  // POO-425 (review r3 高): every restricted location of the call — the
+  // primary kind first, the other kind after, deduped by folded root. Only
+  // targets that SURVIVED classification land in the two lists; allowed ones
+  // (own territory, designated, remembered) were never collected here.
+  const locationTargetsOf = (primary: 'app_folder' | 'other_project'): LocalAccessTarget[] => {
+    const primaryList = primary === 'app_folder' ? appFolders : otherProjects;
+    const secondaryList = primary === 'app_folder' ? otherProjects : appFolders;
+    const out: LocalAccessTarget[] = [];
+    const seen = new Set<string>();
+    for (const t of [...primaryList, ...secondaryList]) {
+      const target = t.target;
+      if (!target) continue;
+      const key = foldPath(normalizeAccessPath(target.root) || target.root);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(target);
+    }
+    return out;
+  };
+
   // Restricted results are always `confirm` + one target; the pipeline turns
   // them into cards (attended) or refusals (unattended). POO-425 (L8): the
   // card also carries EVERY target of the same kind — `cp -r ~/Library/Mail
@@ -1203,11 +1235,11 @@ function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
   }
   if (appFolders.length > 0) {
     const group = appFolders.map((t) => t.target).filter((t): t is LocalAccessTarget => Boolean(t));
-    return { action: 'confirm', target: group[0], sameKindTargets: group, targets: rawTargets };
+    return { action: 'confirm', target: group[0], sameKindTargets: group, locationTargets: locationTargetsOf('app_folder'), targets: rawTargets };
   }
   if (otherProjects.length > 0) {
     const group = otherProjects.map((t) => t.target).filter((t): t is LocalAccessTarget => Boolean(t));
-    return { action: 'confirm', target: group[0], sameKindTargets: group, targets: rawTargets };
+    return { action: 'confirm', target: group[0], sameKindTargets: group, locationTargets: locationTargetsOf('other_project'), targets: rawTargets };
   }
   if (folders.size > 0) {
     const list = [...folders.values()];
@@ -1271,7 +1303,7 @@ interface AstSubshell {
   list: AstNode;
 }
 
-interface SimpleCommand {
+export interface SimpleCommand {
   name: string;
   args: string[];
   redirects: Array<{ op: string; file: string }>;
@@ -1898,10 +1930,26 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
 
   switch (profile.mode) {
     case 'root-first': {
-      // find: only the first non-flag word is the traversal root; the rest
-      // are predicates (-name/-path values are globs, never real paths).
-      const root = args.find((a) => !a.startsWith('-'));
-      if (root) plan.operands.push({ token: root, scan: true });
+      // find: the LEADING non-flag words are the traversal roots (POSIX find
+      // accepts several starting points — `find A B -name y` walks both);
+      // everything after the first flag is a predicate (-name/-path values
+      // are globs, never real paths). POO-425 (review r3 高): scanning only
+      // the first root let `find <已允许的根> <从未批准的根> -name x` hide
+      // the second root from the card and the memory decision entirely.
+      const roots: string[] = [];
+      for (const a of args) {
+        if (a.startsWith('-') && a.length > 1) break;
+        roots.push(a);
+      }
+      if (roots.length === 0) {
+        // All-options head (`find -H …` / `find -L …`): the legacy single-
+        // root fallback keeps those spellings classified.
+        const root = args.find((a) => !a.startsWith('-'));
+        if (root) roots.push(root);
+      }
+      for (const token of roots) {
+        plan.operands.push({ token, scan: true });
+      }
       return plan;
     }
     case 'mdfind': {
@@ -2437,6 +2485,52 @@ export function classifyBashCommand(command: string, ctx?: LocalAccessScopeConte
     ctx?.onDebug?.(`local-access-scope fail-open (bash): ${String(error)}`);
     return allowResult();
   }
+}
+
+/**
+ * POO-425 (review r3 中): the LEAF COMMANDS of a bash command, through the
+ * classifier's own syntax stack — `sh -c`/`bash -c` strings, heredoc bodies
+ * fed to a stdin shell, `$(…)`/backtick substitutions, `xargs` payloads and
+ * wrapper words are all unwrapped, so the consumer sees the REAL heads plus
+ * each leaf's redirects. Built for `bashCommandForbidsLocationMemory`
+ * (pre-tool-use.ts): the delete/move-class verdict used to read only the
+ * TOP-LEVEL segment heads, so `bash -c "rm -rf …"`, `find … -delete`,
+ * `find … | xargs rm`, `busybox rm`, `echo $(rm …)` and `tee`/`sed -i`
+ * slipped past it.
+ *
+ * - `unparseable` is true when a segment starts with a shell keyword
+ *   (`if`/`for`/`while`/…) or blows the parse-depth cap — the same
+ *   「不可解析 → 多问」 direction the old head resolver took; consumers must
+ *   NOT grant memory on it.
+ * - Shell leaves (`sh`/`bash`/…, the ones NOT unwrapped — `fish`, `csh`,
+ *   `tcsh`) keep their own args; a bare stdin-reading shell (heredoc / pipe
+ *   fed) yields no leaf at all because its body is parsed separately (it is
+ *   ALSO returned in `leaves` through the body texts).
+ * - Interpreters (python3 / node / perl …) are deliberately NOT special-
+ *   cased here — out of scope for this round, unchanged behavior.
+ */
+export function commandLeavesForLocationMemory(command: string): { leaves: SimpleCommand[]; unparseable: boolean } {
+  const leaves: SimpleCommand[] = [];
+  let unparseable = false;
+  if (!command || !command.trim()) return { leaves, unparseable };
+  // Heredoc bodies fed to a shell's stdin ARE the script — analyze each like
+  // a directly written command (same seam `classifyBashCommand` uses).
+  for (const text of [command, ...shellFedHeredocBodies(command)]) {
+    let cmds: SimpleCommand[];
+    try {
+      cmds = unwrapCommands(parseCommandText(text, 0), 0);
+    } catch (error) {
+      if (error instanceof UnsupportedSyntaxError) {
+        // 关键字开头（if/for/while/…）或深度超限：不静默放过，按不可解析记。
+        unparseable = true;
+        continue;
+      }
+      // 其它解析失败（引号不闭合等）：与分类器同款退化——按词切。
+      cmds = unwrapCommands(tokenizeFallback(text), 0);
+    }
+    leaves.push(...cmds);
+  }
+  return { leaves, unparseable };
 }
 
 /**

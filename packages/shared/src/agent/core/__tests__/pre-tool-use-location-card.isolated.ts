@@ -222,7 +222,9 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
       expect(result.promptType).toBe('local_folder_access');
-      expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件', parentDir: true });
+      // review r3: 写/删/移动卡带中性措辞标记 access:true，且不带父目录变体
+      // （中性句式没有「父目录」形态）。
+      expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件', access: true });
       // Q-C 定案：删除/移动类的位置卡每次都问 — no session level, no project level.
       expect(result.grant).toEqual({ session: false, project: false });
       expect(result.rememberKey).toBeUndefined();
@@ -332,7 +334,8 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
 
     expect(multi.type).toBe('prompt');
     if (multi.type === 'prompt') {
-      expect(multi.subject).toEqual({ kind: 'app_folder', app: '邮件、信息' });
+      // review r3: cp 是写/移动类 — 卡面带中性措辞标记 access:true。
+      expect(multi.subject).toEqual({ kind: 'app_folder', app: '邮件、信息', access: true });
       // Q-C 定案: cp is a delete/move-class head — every click asks again.
       expect(multi.grant).toEqual({ session: false, project: false });
       expect(multi.rememberKey).toBeUndefined();
@@ -461,5 +464,102 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
       expect(result.promptType).toBe('computer_search');
       expect(result.grant).toEqual({ session: false, project: false });
     }
+  });
+
+  // ----------------------------------------------------------
+  // review r3 中: delete/move verdicts must not be bypassed by
+  // `sh -c`, heredoc bodies, $(…), xargs, find -delete/-exec,
+  // busybox, write redirects or `sed -i` — every one of these forms
+  // consults NO location memory (session OR this turn's 允许一次),
+  // so each card below offers no memory level at all and marks the
+  // subject `access: true`.
+  // ----------------------------------------------------------
+
+  const DELETE_BYPASS_COMMANDS: Array<[string, string]> = [
+    ['plain rm', `rm -rf ${WECHAT_CONTAINER}/Data/x`],
+    ['mv out', `mv ${WECHAT_CONTAINER}/Data/x /tmp/`],
+    ['cp -r', `cp -r ${WECHAT_CONTAINER}/Data /tmp/backup`],
+    ['tee', `tee ${WECHAT_CONTAINER}/Data/x.txt`],
+    ['sed -i', `sed -i '' -e 's/a/b/' ${WECHAT_CONTAINER}/Data/x.txt`],
+    ['sh -c rm', `sh -c 'rm -rf ${WECHAT_CONTAINER}/Data/x'`],
+    ['bash -c rm', `bash -c "rm -rf ${WECHAT_CONTAINER}/Data/x"`],
+    ['heredoc rm', "bash <<'EOF'\n" + `rm -rf ${WECHAT_CONTAINER}/Data/x` + '\nEOF'],
+    ['find -delete', `find ${WECHAT_CONTAINER}/Data -name '*.eml' -delete`],
+    ['find | xargs rm', `find ${WECHAT_CONTAINER}/Data -name '*.log' | xargs rm`],
+    ['busybox rm', `busybox rm -rf ${WECHAT_CONTAINER}/Data/x`],
+    ['echo $(rm …)', `echo $(rm -rf ${WECHAT_CONTAINER}/Data/x)`],
+    ['truncate via redirect', `cat /dev/null > ${WECHAT_CONTAINER}/Data/x.txt`],
+  ];
+
+  it.each(DELETE_BYPASS_COMMANDS)('%s consults NO location memory (session or turn)', (_name, command) => {
+    for (const memory of [
+      scopeContext({ rememberedFolders: [WECHAT_CONTAINER] }),
+      scopeContext({ turnRememberedFolders: [WECHAT_CONTAINER] }),
+    ]) {
+      const result = runPreToolUseChecks(createInput({
+        toolName: 'Bash',
+        input: { command },
+        permissionMode: 'allow-all',
+        localAccess: memory,
+      }));
+      expect(result.type).toBe('prompt');
+      if (result.type === 'prompt') {
+        expect(result.promptType).toBe('local_folder_access');
+        expect(result.grant).toEqual({ session: false, project: false });
+        expect(result.rememberKey).toBeUndefined();
+        expect((result.subject as { access?: boolean } | undefined)?.access).toBe(true);
+        expect((result.subject as { parentDir?: boolean } | undefined)?.parentDir).toBeUndefined();
+      }
+    }
+  });
+
+  it('read-only commands WITH redirects stay memory-eligible (no misfire)', () => {
+    const session = scopeContext({ rememberedFolders: [WECHAT_CONTAINER] });
+    for (const command of [
+      `ls ${WECHAT_CONTAINER}/Data 2>/dev/null`,
+      `ls ${WECHAT_CONTAINER}/Data 2>&1 | head`,
+      `cat ${WECHAT_CONTAINER}/Data/x.txt > /dev/null`,
+    ]) {
+      // `cat … > /dev/null` writes nothing — memory keeps covering the read.
+      const result = runPreToolUseChecks(createInput({
+        toolName: 'Bash',
+        input: { command },
+        permissionMode: 'allow-all',
+        localAccess: session,
+      }));
+      expect(result.type).not.toBe('prompt');
+    }
+  });
+
+  // ----------------------------------------------------------
+  // 有意设计（锁定现状）：父目录的「允许一次」按前缀覆盖其下全部应用
+  // 容器。父目录被允许后，经由父路径本来就能读到其下全部内容——精确
+  // 匹配挡不住任何东西，只会把「读微信报价表」重新变成多张卡。下一轮
+  // 人类消息清空本轮记忆，重新出卡。
+  // ----------------------------------------------------------
+
+  it('父目录允许一次 → 同一轮读其下任一应用容器都放行；下一轮重新出卡', () => {
+    const turn = scopeContext({ turnRememberedFolders: [CONTAINERS_PARENT] });
+    expect(runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: `${WECHAT_CONTAINER}/Documents/x.txt` },
+      permissionMode: 'allow-all',
+      localAccess: turn,
+    })).type).not.toBe('prompt');
+    expect(runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: `${MAIL_CONTAINER}/Data/y` },
+      permissionMode: 'allow-all',
+      localAccess: turn,
+    })).type).not.toBe('prompt');
+
+    // 下一轮（本轮记忆已随新人类消息清空）→ 重新出卡。
+    const nextTurn = scopeContext();
+    expect(runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: `${WECHAT_CONTAINER}/Documents/x.txt` },
+      permissionMode: 'allow-all',
+      localAccess: nextTurn,
+    })).type).toBe('prompt');
   });
 });
