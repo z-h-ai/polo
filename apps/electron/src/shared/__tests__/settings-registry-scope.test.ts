@@ -33,7 +33,7 @@ describe('settings-registry: scope split (POO-103)', () => {
 
   it('lists the Polo categories in registry order (server stays flag-gated)', () => {
     expect(scopeIds('polo')).toEqual([
-      'app', 'account-security', 'appearance', 'shortcuts', 'server', 'diagnostics',
+      'app', 'account-security', 'permission-grants', 'appearance', 'shortcuts', 'server', 'diagnostics',
     ])
     // POO-226: the diagnostics page must stay reachable without an account —
     // it is where a user who cannot log in reports the problem.
