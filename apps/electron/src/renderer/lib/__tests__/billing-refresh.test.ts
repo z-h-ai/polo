@@ -65,7 +65,6 @@ describe('isManagedBillingIssue', () => {
 
   it('rejects hard blocks, period quota and config states', () => {
     expect(isManagedBillingIssue('quota-exhausted')).toBe(false)
-    expect(isManagedBillingIssue('account-disabled')).toBe(false)
     expect(isManagedBillingIssue('no-ai-service')).toBe(false)
     expect(isManagedBillingIssue('ai-config-sync-failed')).toBe(false)
     expect(isManagedBillingIssue('ai-config-syncing')).toBe(false)

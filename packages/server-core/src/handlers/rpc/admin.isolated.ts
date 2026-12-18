@@ -29,6 +29,7 @@ import {
 } from '../../runtime/switch-lock-internal'
 import {
   getAccountTransitionEpoch,
+  getSyncTrustedProductSpaceAccountId,
   setSyncTrustedProductSpaceAccountId,
 } from './trusted-product-space-account'
 import { mkdtempSync } from 'node:fs'
@@ -384,6 +385,13 @@ const appCatalogCacheBehavior: {
 } = {
   denyWriteError: null,
 }
+const credentialStoreBehavior: {
+  // POO-415 review follow-up: simulates a throwing credential-store read
+  // (keychain failure) for exactly ONE call, then self-clears.
+  getAdminTokensError: Error | null
+} = {
+  getAdminTokensError: null,
+}
 const adminSessionEnding = jest.fn(async (_accountId: string) => {})
 const adminSessionStarted = jest.fn(async (_accountId: string) => {})
 const retainedCatalogAppIds = jest.fn(async (
@@ -400,6 +408,11 @@ const mockCredentialManager = {
     return { status: managerState.tokens ? 'found' as const : 'absent' as const }
   },
   async getAdminTokens(): Promise<StoredTokens | null> {
+    if (credentialStoreBehavior.getAdminTokensError) {
+      const error = credentialStoreBehavior.getAdminTokensError
+      credentialStoreBehavior.getAdminTokensError = null
+      throw error
+    }
     return managerState.tokens
   },
   async setAdminTokens(tokens: StoredTokens): Promise<void> {
@@ -660,6 +673,7 @@ const {
   refreshAppRuntimeAdminSession,
   registerAdminHandlers,
   resolveProductSpaceAppConnection,
+  __resetProductSpaceSelectionCacheForTests,
   __bumpProductSpaceCatalogSyncFenceForTests,
   __latestProductSpaceCatalogSyncInvocationForTests,
   __productSpaceCatalogSyncScopeCountForTests,
@@ -733,6 +747,7 @@ function createHarness(observe?: (runtime: HarnessRuntime) => void) {
     logout: requiredHandler(handlers, RPC_CHANNELS.admin.LOGOUT),
     authLogout: requiredHandler(handlers, RPC_CHANNELS.auth.LOGOUT),
     syncConnections: requiredHandler(handlers, RPC_CHANNELS.admin.SYNC_CONNECTIONS),
+    prefetchComputeSelection: requiredHandler(handlers, RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
     syncAppCatalog: requiredHandler(handlers, RPC_CHANNELS.admin.SYNC_APP_CATALOG),
     productSpaceCatalog: requiredHandler(handlers, RPC_CHANNELS.productSpace.CATALOG),
     productSpaceListSkills: requiredHandler(handlers, RPC_CHANNELS.productSpace.LIST_SKILLS),
@@ -816,6 +831,10 @@ beforeEach(() => {
   listStoredCredentials.mockClear()
   deleteStoredCredential.mockClear()
   resetProductSpaceExecutionRegistryForTests()
+  // POO-415: the module-level selection cache AND its in-flight map — a
+  // timed-out resolve must not leave a dangling in-flight entry that a later
+  // case's resolver would (wrongly or rightly) join.
+  __resetProductSpaceSelectionCacheForTests()
   setRuntimeActiveProductSpace(null)
   setRuntimeActiveProductSpaceAccount(null)
   adminClientCalls.length = 0
@@ -829,6 +848,7 @@ beforeEach(() => {
   appCatalogCache.clear()
   appCatalogAccess.clear()
   appCatalogCacheBehavior.denyWriteError = null
+  credentialStoreBehavior.getAdminTokensError = null
 
   adminClientBehavior.login = async () => ({
     accessToken: 'access-token',
@@ -2063,6 +2083,7 @@ describe('registerAdminHandlers', () => {
       'login',
       'logout',
       'paymentHandoff',
+      'prefetchComputeSelection',
       'previewOrganizationJoin',
       'productSpaceCatalog',
       'productSpaceListSkills',
@@ -5758,7 +5779,6 @@ describe('registerAdminHandlers', () => {
   })
 })
 
-
 describe('ProductSpace App dedicated compute resolution', () => {
   async function setup() {
     const harness = createHarness()
@@ -5812,6 +5832,37 @@ describe('ProductSpace App dedicated compute resolution', () => {
     expect(managerState.llmApiKeys.has('polo-space-space-a')).toBe(false)
   })
 
+  it('a new resolve after A→B→A never joins the in-flight started under the older fence generation', async () => {
+    const responseA = await setup()
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => { entered.resolve(); return delayed.promise }
+    const stale = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+      .then(() => null, error => error)
+    await entered.promise
+    // POO-415: A→B→A moves the fence generation twice while the first resolve
+    // hangs, and the invalidation epoch NOT at all. The second resolve for the
+    // same scope must start its OWN sync — joining the stale flight would ride
+    // a request whose assertScope is already doomed (and, in a test, deadlock
+    // on it).
+    setRuntimeActiveProductSpace('space-b')
+    setRuntimeActiveProductSpace('space-a')
+    adminClientBehavior.getLlmConnections = async () => ({ ...responseA, configVersion: 'current-version' })
+    await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    const installed = structuredClone(configState)
+    delayed.reject(new TestAdminError('old A network failed', 'NETWORK_ERROR'))
+    const failure = await stale
+    // The stale flight's late failure leaves the freshly synced table untouched…
+    expect(configState).toEqual(installed)
+    expect(failure?.name).toBe('AdminSessionChangedError')
+    // …and the new resolve's selection stays cached: a follow-up resolve is a
+    // cache hit with zero extra network calls.
+    const callsBefore = adminClientCalls.filter(call => call.method === 'getLlmConnections').length
+    expect(await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' }))
+      .toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(adminClientCalls.filter(call => call.method === 'getLlmConnections')).toHaveLength(callsBefore)
+  })
+
   for (const returnToA of [false, true]) {
     it(`preserves current credentials when old A lookup rejects after ${returnToA ? 'A-B-A' : 'A-B'} and a successful current sync`, async () => {
       const responseA = await setup()
@@ -5842,6 +5893,11 @@ describe('ProductSpace App dedicated compute resolution', () => {
   it('keeps current-space credentials when the current scope lookup fails temporarily (POO-286)', async () => {
     await setup()
     await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    // POO-415: the selection cache now serves a warm resolve within its TTL
+    // (no lookup, no failure — strictly better than the POO-286 path). Bust
+    // it so THIS test actually exercises the lookup it was written for: a
+    // failing current-scope sync. Assertions below are untouched.
+    __resetProductSpaceSelectionCacheForTests()
     adminClientBehavior.getLlmConnections = async () => { throw new TestAdminError('current network failed', 'NETWORK_ERROR') }
     await expect(resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })).rejects.toThrow('current network failed')
     // POO-286: a temporary failure says nothing about the directory contents,
@@ -5859,6 +5915,364 @@ describe('ProductSpace App dedicated compute resolution', () => {
     await expect(resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })).rejects.toThrow('Space compute is not ready')
     expect(configState.connections).toHaveLength(0)
     expect(managerState.llmApiKeys.has('admin-anthropic')).toBe(false)
+  })
+})
+
+// The renderer-triggered warm-up of the compute-selection cache — same
+// resolver, same harness seams as the dedicated-compute-resolution suite
+// above (its join/intent and zero-consequence cases live here).
+describe('POO-415 compute-selection prefetch', () => {
+  function connectionCalls() {
+    return adminClientCalls.filter(call => call.method === 'getLlmConnections')
+  }
+
+  // Same shape as the dedicated-compute-resolution harness above, plus the
+  // prefetch RPC surface. The login-path connection sync happens BEFORE the
+  // behavior override, so the call log is reset to keep the counts here
+  // scoped to the prefetch/resolve calls under test.
+  async function setup() {
+    const harness = createHarness()
+    await harness.login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+    setRuntimeActiveProductSpaceAccount('user-1')
+    setRuntimeActiveProductSpace('space-a')
+    setSyncTrustedProductSpaceAccountId('user-1')
+    adminClientBehavior.getLlmConnections = async () => ({
+      productSpaceId: 'space-a', configVersion: 'space-a-v1', defaultConnection: 'polo-space-space-a',
+      connections: [adminConnection({ slug: 'polo-space-space-a', apiKey: encryptedApiKey('dedicated-a'), defaultModel: 'space-model' })],
+    })
+    __resetProductSpaceSelectionCacheForTests()
+    adminClientCalls.length = 0
+    return harness
+  }
+
+  it('a cold prefetch warms the cache so the first real resolve issues no second sync', async () => {
+    const harness = await setup()
+    expect(connectionCalls()).toHaveLength(0)
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: true })
+    expect(connectionCalls()).toHaveLength(1)
+    // The warmed cache serves the real resolve — one network sync total, and
+    // the same selection the cold path would have produced.
+    expect(await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' }))
+      .toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(connectionCalls()).toHaveLength(1)
+  })
+
+  it('does nothing without a trusted session scope', async () => {
+    const harness = await setup()
+    // Break the synchronous trusted mirror: the capture must fail closed and
+    // the prefetch must not reach the network at all.
+    setSyncTrustedProductSpaceAccountId('user-2')
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: false, reason: 'no-scope' })
+    expect(connectionCalls()).toHaveLength(0)
+  })
+
+  it('a session-ending auth failure during prefetch stays zero-consequence and caches nothing', async () => {
+    const harness = await setup()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('session revoked', 'UNAUTHORIZED', { status: 401 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: false, reason: 'failed' })
+    // POO-415: the prefetch must NOT end the session — no ending callback,
+    // credentials intact, trusted mirror intact.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).not.toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+    // Nothing was cached: a second prefetch walks the network again (and
+    // fails the same zero-consequence way).
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: false, reason: 'failed' })
+    expect(connectionCalls()).toHaveLength(2)
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+  })
+
+  it('the same auth failure without prefetch still ends the session (regression control)', async () => {
+    await setup()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('session revoked', 'UNAUTHORIZED', { status: 401 })
+    }
+    await expect(resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })).rejects.toThrow('session revoked')
+    expect(adminSessionEnding).toHaveBeenCalled()
+    expect(managerState.tokens).toBeNull()
+  })
+
+  it('does not touch the network when the cache is already hot', async () => {
+    const harness = await setup()
+    await resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    expect(connectionCalls()).toHaveLength(1)
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: true })
+    expect(connectionCalls()).toHaveLength(1)
+  })
+
+  it('an expired token bails the prefetch out before any request — the refresh boundary is never reached', async () => {
+    const harness = await setup()
+    // The idle-then-open-the-landing-page trigger: the stored access token is
+    // already past (or inside) isExpired's leeway. A definite refresh refusal
+    // is staged to prove the prefetch NEVER reaches the refresh boundary —
+    // reaching it would end the session (token_refresh_failed).
+    managerState.tokens = {
+      accessToken: 'stale-access-token',
+      refreshToken: 'stale-refresh-token',
+      expiresAt: Date.now() - 1_000,
+      userId: 'user-1',
+      username: 'admin',
+    }
+    let refreshAttempts = 0
+    adminClientBehavior.refresh = async () => {
+      refreshAttempts += 1
+      throw new TestAdminError('refresh refused', 'UNAUTHORIZED', { status: 401 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'token-expired' })
+    expect(refreshAttempts).toBe(0)
+    expect(connectionCalls()).toHaveLength(0)
+    // Zero consequence: the ending callback never fired and the tokens are
+    // exactly as they were.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'stale-access-token' })
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a temporary failure during prefetch skips the destructive POO-286 cleanup entirely', async () => {
+    const harness = await setup()
+    // Preset TWO managed spaces: the current space-a and a foreign space-b.
+    // The POO-286 cleanup wipes everything outside the CURRENT space and
+    // clears the config version — a prefetch must leave both spaces intact.
+    configState.connections = [
+      adminConnection({ slug: 'polo-space-space-a', managedBy: 'admin' }),
+      adminConnection({ slug: 'polo-space-space-b', managedBy: 'admin' }),
+    ]
+    managerState.llmApiKeys.set('polo-space-space-a', 'key-space-a')
+    managerState.llmApiKeys.set('polo-space-space-b', 'key-space-b')
+    const versionBefore = configState.adminConfigVersion
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('admin outage', 'NETWORK_ERROR')
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'failed' })
+    expect(configState.connections.map(connection => connection.slug).sort())
+      .toEqual(['polo-space-space-a', 'polo-space-space-b'])
+    expect(managerState.llmApiKeys.get('polo-space-space-b')).toBe('key-space-b')
+    expect(managerState.deletedCredentialSlugs).toEqual([])
+    expect(configState.adminConfigVersion).toBe(versionBefore)
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+  })
+
+  it('a REAL resolve joining an in-flight prefetch runs the FULL real cleanup on a temporary failure', async () => {
+    // POO-415 review follow-up (cleanup parity): once a real resolve has
+    // joined a prefetch flight, the join flipped the intent — the failure
+    // handling must be indistinguishable from a resolve that never had a
+    // prefetch involved. The POO-286 temporary cleanup (keep the current
+    // space's connections, drop the foreign ones, clear the config version,
+    // never end the session) must run exactly as in the no-prefetch case.
+    const harness = await setup()
+    configState.connections = [
+      adminConnection({ slug: 'polo-space-space-a', managedBy: 'admin' }),
+      adminConnection({ slug: 'polo-space-space-b', managedBy: 'admin' }),
+    ]
+    managerState.llmApiKeys.set('polo-space-space-a', 'key-space-a')
+    managerState.llmApiKeys.set('polo-space-space-b', 'key-space-b')
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => { entered.resolve(); return delayed.promise }
+    void harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+      .then(() => null, () => null)
+    await entered.promise
+    // The user hits Enter while the warm-up is in flight; the joined flight
+    // then fails with a temporary (non-auth) error.
+    const real = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    delayed.reject(new TestAdminError('admin outage', 'NETWORK_ERROR'))
+    await expect(real).rejects.toThrow('admin outage')
+    // Identical to the no-prefetch temporary-failure cleanup.
+    expect(configState.connections.map(connection => connection.slug)).toEqual(['polo-space-space-a'])
+    expect(configState.adminConfigVersion).toBeUndefined()
+    expect(managerState.llmApiKeys.get('polo-space-space-a')).toBe('key-space-a')
+    expect(managerState.llmApiKeys.has('polo-space-space-b')).toBe(false)
+    expect(managerState.deletedCredentialSlugs).toEqual(['polo-space-space-b'])
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a token inside the 5-minute leeway window also bails the prefetch out before any request', async () => {
+    const harness = await setup()
+    // Not yet expired — but inside isExpired's 5-minute leeway. Feeding it to
+    // the refresh boundary would START a refresh; the prefetch must refuse
+    // here with NO request at all, exactly like the already-expired case.
+    managerState.tokens = {
+      accessToken: 'leeway-access-token',
+      refreshToken: 'leeway-refresh-token',
+      expiresAt: Date.now() + 60_000,
+      userId: 'user-1',
+      username: 'admin',
+    }
+    let refreshAttempts = 0
+    adminClientBehavior.refresh = async () => {
+      refreshAttempts += 1
+      throw new TestAdminError('refresh refused', 'UNAUTHORIZED', { status: 401 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'token-expired' })
+    expect(refreshAttempts).toBe(0)
+    expect(connectionCalls()).toHaveLength(0)
+    // Zero consequence: the ending callback never fired and the tokens are
+    // exactly as they were.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'leeway-access-token' })
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a throwing credential-store read degrades the prefetch to `failed` instead of escaping the handler', async () => {
+    // POO-415 review follow-up: the token pre-check lives INSIDE the try. A
+    // keychain-level read failure (getAdminTokens throwing) must never escape
+    // a handler that cannot throw — it degrades to `failed` with zero
+    // consequence, exactly like any other prefetch failure.
+    const harness = await setup()
+    credentialStoreBehavior.getAdminTokensError = new Error('keychain unavailable')
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'failed' })
+    // Zero consequence: no admin request at all (the connection table was
+    // never consulted), no session ending, credentials and the trusted mirror
+    // intact.
+    expect(adminClientCalls).toHaveLength(0)
+    expect(connectionCalls()).toHaveLength(0)
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).not.toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+    // The failure was transient (throw-once): the follow-up prefetch walks
+    // the network again and warms the cache as usual.
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ prefetched: true })
+    expect(connectionCalls()).toHaveLength(1)
+  })
+
+  it('a deterministic non-session-ending rejection during prefetch leaves all local state alone', async () => {
+    // POO-415 review follow-up (deterministic denial): a business-level
+    // FORBIDDEN is neither session-ending (business RPCs keep the narrower
+    // isSessionEndingAuthFailure set) nor temporary. A REAL resolve in this
+    // spot would run the fail-closed total wipe of ALL managed connections —
+    // the prefetch must rethrow before that branch instead: no session end,
+    // no wipe, no version clear.
+    const harness = await setup()
+    configState.connections = [
+      adminConnection({ slug: 'polo-space-space-a', managedBy: 'admin' }),
+      adminConnection({ slug: 'polo-space-space-b', managedBy: 'admin' }),
+    ]
+    managerState.llmApiKeys.set('polo-space-space-a', 'key-space-a')
+    managerState.llmApiKeys.set('polo-space-space-b', 'key-space-b')
+    const versionBefore = configState.adminConfigVersion
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('space compute denied', 'FORBIDDEN', { status: 403 })
+    }
+    expect(await harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ prefetched: false, reason: 'failed' })
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(configState.connections.map(connection => connection.slug).sort())
+      .toEqual(['polo-space-space-a', 'polo-space-space-b'])
+    expect(managerState.llmApiKeys.get('polo-space-space-a')).toBe('key-space-a')
+    expect(managerState.llmApiKeys.get('polo-space-space-b')).toBe('key-space-b')
+    expect(managerState.deletedCredentialSlugs).toEqual([])
+    expect(configState.adminConfigVersion).toBe(versionBefore)
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
+  })
+
+  it('a REAL resolve joining an in-flight prefetch shares the single sync', async () => {
+    const harness = await setup()
+    const response = {
+      productSpaceId: 'space-a', configVersion: 'space-a-v1', defaultConnection: 'polo-space-space-a',
+      connections: [adminConnection({ slug: 'polo-space-space-a', apiKey: encryptedApiKey('dedicated-a'), defaultModel: 'space-model' })],
+    }
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => { entered.resolve(); return delayed.promise }
+    const prefetching = harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    await entered.promise
+    // The user hits Enter while the warm-up is still in flight: the REAL
+    // resolve joins the same flight…
+    const real = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    delayed.resolve(response)
+    expect(await real).toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(await prefetching).toEqual({ prefetched: true })
+    // …and exactly ONE network sync served both callers.
+    expect(connectionCalls()).toHaveLength(1)
+  })
+
+  it('a REAL resolve joining a prefetch flight restores session-ending semantics on an auth failure', async () => {
+    const harness = await setup()
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => { entered.resolve(); return delayed.promise }
+    void harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+      .then(() => null, () => null)
+    await entered.promise
+    // The user hits Enter, the REAL resolve joins the prefetch flight, and
+    // the admin answers with a session-level auth failure. The prefetch's
+    // zero-consequence stance must NOT apply anymore: the joined sync ends
+    // the session for the real caller.
+    const real = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+    delayed.reject(new TestAdminError('session revoked', 'UNAUTHORIZED', { status: 401 }))
+    await expect(real).rejects.toThrow('session revoked')
+    expect(adminSessionEnding).toHaveBeenCalledTimes(1)
+    expect(managerState.tokens).toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBeNull()
+  })
+
+  it('a REAL resolve issued inside the prefetch-failure window never joins the settling flight', async () => {
+    // POO-415 review follow-up: between the sync's catch adjudicating the
+    // failure as prefetch-owned (the rethrow) and the resolver's `.finally`
+    // deleting the in-flight entry there is a microtask window. A real
+    // resolve issued inside it used to JOIN the doomed flight and inherit
+    // the prefetch's non-session-ending semantics. The test fires the real
+    // resolve EXACTLY inside that window — deterministically, with no
+    // timers — via a one-shot getter on the failing error: the sync's catch
+    // reads `status` while classifying the failure, i.e. synchronously AFTER
+    // the settling stamp and strictly BEFORE the entry cleanup runs.
+    const harness = await setup()
+    const successResponse = {
+      productSpaceId: 'space-a', configVersion: 'space-a-v1', defaultConnection: 'polo-space-space-a',
+      connections: [adminConnection({ slug: 'polo-space-space-a', apiKey: encryptedApiKey('dedicated-a'), defaultModel: 'space-model' })],
+    }
+    let requestIndex = 0
+    const delayed = createDeferred<any>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.getLlmConnections = async () => {
+      const index = requestIndex++
+      if (index === 0) {
+        entered.resolve()
+        return delayed.promise
+      }
+      // The real resolve's OWN flight (post-fix): a healthy sync.
+      return successResponse
+    }
+    const prefetching = harness.prefetchComputeSelection({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    await entered.promise
+    let windowFired = false
+    let real: Promise<unknown> | null = null
+    const windowError = new TestAdminError('admin outage', 'NETWORK_ERROR')
+    Object.defineProperty(windowError, 'status', {
+      configurable: true,
+      get() {
+        if (real === null) {
+          windowFired = true
+          real = resolveProductSpaceAppConnection({ accountId: 'user-1', productSpaceId: 'space-a' })
+        }
+        return undefined
+      },
+    })
+    delayed.reject(windowError)
+    // The prefetch RPC only reports `failed` after the sync's catch ran, so
+    // awaiting it proves the window getter did (or did not) fire.
+    expect(await prefetching).toEqual({ prefetched: false, reason: 'failed' })
+    if (real === null || !windowFired) throw new Error('the settling-window getter never fired')
+    // The real resolve started its OWN flight (second network sync) and
+    // succeeds through it — joining the settling flight would have ridden
+    // the doomed request instead (one call total, and the join would flip
+    // `prefetch` off, turning this very failure into a full real-operation
+    // cleanup).
+    const joined: unknown = await real
+    expect(joined).toEqual({ connectionSlug: 'polo-space-space-a', model: 'space-model' })
+    expect(connectionCalls()).toHaveLength(2)
+    // The prefetch-owned failure stayed zero-consequence even though a real
+    // resolve was issued mid-window.
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    expect(managerState.tokens).not.toBeNull()
+    expect(getSyncTrustedProductSpaceAccountId()).toBe('user-1')
   })
 })
 

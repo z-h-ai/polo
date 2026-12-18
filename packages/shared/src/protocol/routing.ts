@@ -633,6 +633,12 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
 // ---------------------------------------------------------------------------
 
 export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
+  // POO-415: the compute-selection warm-up runs the SAME scoped resolver the
+  // first sessions.CREATE runs — on the server that owns the workspace — so
+  // the pre-warmed cache is the one that session creation actually reads.
+  // Same routing class as sessions.CREATE below.
+  RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION,
+
   // server — server-level operations (no workspace context needed)
   RPC_CHANNELS.server.GET_WORKSPACES,
   RPC_CHANNELS.server.CREATE_WORKSPACE,

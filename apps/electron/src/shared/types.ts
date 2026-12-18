@@ -613,6 +613,14 @@ export type AdminSyncConnectionsResult =
   | { success: true; configVersion: string; connectionCount: number; defaultConnection: string | null }
   | ({ success: false } & AdminRpcErrorPayload)
 
+/**
+ * POO-415: result of the renderer-triggered compute-selection prefetch (the
+ * project landing page warming the scoped cache). The main side never throws
+ * and never ends a session for it — `reason` carries the outcome instead.
+ * Mirrored by the handler-internal type in server-core rpc/admin.ts.
+ */
+export type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'token-expired' | 'failed' }
+
 export type OrganizationRpcResult<T extends object> =
   | ({ success: true } & T)
   | ({ success: false } & AdminRpcErrorPayload)
@@ -1019,6 +1027,8 @@ export interface ElectronAPI {
   adminVerifyPhoneAuthCode(phone: string, code: string): Promise<AdminVerifyPhoneAuthCodeResult>
   adminSetPassword(password: string): Promise<AdminSetPasswordResult>
   adminValidate(): Promise<AdminValidateResult>
+  /** POO-415: warm the scoped compute-selection cache; every failure is swallowed main-side. */
+  adminPrefetchComputeSelection(): Promise<AdminPrefetchComputeSelectionResult>
   adminLogout(): Promise<SessionLogoutResult>
   adminGetStatus(): Promise<AdminStatusResult>
   adminPaymentHandoff(): Promise<{ success: true; url: string; accountId: string; productSpaceId: string } | { success: false; errorCode: string; message: string }>

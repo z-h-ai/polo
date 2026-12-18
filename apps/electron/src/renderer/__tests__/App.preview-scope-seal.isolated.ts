@@ -159,6 +159,9 @@ const electronApiExplicit: Record<string, unknown> = {
     displayName: FIXTURE_USER.displayName,
   }),
   adminValidate: async () => ({ loggedIn: true, user: FIXTURE_USER }),
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   adminSyncConnections: async () => ({ success: true }),
   // Automations / managed-skills inventories and the Creator publish target
   // read (mounted Home surface): deterministic empty answers keep the

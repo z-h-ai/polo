@@ -135,8 +135,6 @@ export function decideChatAccessBanner(
             quotaResetAt: status.quotaResetAt,
           }
         : { variant: 'destructive', messageKey: 'chat.statusBanner.quotaExhaustedNoReset' }
-    case 'account-disabled':
-      return { variant: 'destructive', messageKey: 'chat.statusBanner.accountDisabled' }
     case 'ai-config-syncing':
       return { variant: 'info', messageKey: 'chat.statusBanner.aiConfigSyncing' }
     case 'ai-config-sync-failed':
