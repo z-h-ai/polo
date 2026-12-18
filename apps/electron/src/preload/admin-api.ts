@@ -1,6 +1,11 @@
-import type { RpcClient } from '@polo-ai/server-core/transport'
+// POO-422 (rule 02): type-only needs stay type-only, and the one runtime
+// value (RPC_CHANNELS) comes from the zod-free protocol channels leaf —
+// importing it through `../shared/types` would re-export the whole protocol
+// schema chain (zod) onto the preload startup path.
+import type { RpcClient } from '@polo-ai/server-core/transport/types'
 import type { AdminDesktopLoginInitInput } from '@polo-ai/shared/admin/types'
-import { RPC_CHANNELS, type ElectronAPI } from '../shared/types'
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
+import type { ElectronAPI } from '../shared/types'
 
 type AdminPreloadApi = Pick<
   ElectronAPI,

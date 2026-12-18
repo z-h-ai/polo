@@ -11,9 +11,14 @@
  */
 
 import type { WsRpcClient, TransportConnectionState } from './client'
-import type { RpcClient } from '@polo-ai/server-core/transport'
+import type { RpcClient } from '@polo-ai/server-core/transport/types'
 import type { RemoteServerConfig } from '@polo-ai/core/types'
-import { isLocalOnly, RPC_CHANNELS } from '@polo-ai/shared/protocol'
+// POO-422 (rule 02): leaf imports — the `@polo-ai/shared/protocol` barrel
+// re-exports the schema chain (zod + yaml), which must stay off the preload
+// startup path. `isLocalOnly` lives in routing, `RPC_CHANNELS` in channels;
+// both leaves are zod-free.
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
+import { isLocalOnly } from '@polo-ai/shared/protocol/routing'
 
 // ---------------------------------------------------------------------------
 // Types

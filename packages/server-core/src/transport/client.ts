@@ -17,7 +17,7 @@ import {
   isErrorCode,
   type ErrorCode,
   type MessageEnvelope,
-} from '@polo-ai/shared/protocol'
+} from '@polo-ai/shared/protocol/types'
 import type { RpcClient } from './types'
 import { serializeEnvelope, deserializeEnvelope } from './codec'
 

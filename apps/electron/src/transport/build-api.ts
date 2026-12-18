@@ -5,9 +5,11 @@
  * enforces types at compile time — this proxy provides runtime dispatch.
  */
 
-import type { RpcClient } from '@polo-ai/server-core/transport'
+import type { RpcClient } from '@polo-ai/server-core/transport/types'
 import type { ElectronAPI } from '../shared/types'
 import { toBridgeCarriableError } from '../shared/rpc-error-bridge'
+// POO-422 (rule 02): type-only needs stay type-only — esbuild erases them, so
+// the protocol barrel never reaches the preload bundle through this file.
 import type { LocalAppAdmissionFailure } from '@polo-ai/shared/protocol'
 
 // ---------------------------------------------------------------------------
