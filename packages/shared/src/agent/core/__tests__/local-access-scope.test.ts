@@ -1590,4 +1590,151 @@ describe('find multi-root traversal (review r3 高 复现面)', () => {
     expect(result.target?.kind).toBe('app_folder');
     expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT]);
   });
+
+  it('review r3-2 低: leading -H/-L/-X/-P traversal options precede BOTH roots', () => {
+    for (const option of ['-H', '-L', '-X', '-P']) {
+      const result = classifyBashCommand(`find ${option} "${MAIL_ROOT}" "${OTHER_B}" -name x`, baseContext());
+      expect(result.action).toBe('confirm');
+      expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    }
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 高-R1: strictestResult (top-level command vs
+// each heredoc body's result) must merge locationTargets — the
+// strictest-kind winner used to swallow the other side's targets.
+// ============================================================
+
+describe('heredoc merge keeps every location target (review r3-2 高-R1)', () => {
+  const WECHAT_DATA = `${HOME}/Library/Containers/com.tencent.xinWeChat/Data`;
+  const WECHAT_ROOT = normalizeAccessPath('~/Library/Containers/com.tencent.xinWeChat');
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const OTHER = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it('top-level app + heredoc other project: locationTargets carries BOTH, primary kind first', () => {
+    const result = classifyBashCommand(`ls ${WECHAT_DATA} && bash <<'EOF'\ncat "${OTHER}/报价.xlsx"\nEOF`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([WECHAT_ROOT, OTHER]);
+  });
+
+  it('swapped direction (top other project + heredoc app) keeps the union, stricter kind first', () => {
+    const result = classifyBashCommand(`cat "${OTHER}/报价.xlsx" && bash <<'EOF'\nls ${WECHAT_DATA}\nEOF`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([WECHAT_ROOT, OTHER]);
+  });
+
+  it('sh-fed heredoc and TWO heredocs keep the union too', () => {
+    const shBody = classifyBashCommand(`sh <<'EOF'\ncat "${OTHER}/报价.xlsx"\nEOF`, baseContext());
+    expect(shBody.locationTargets?.map((t) => t.kind)).toEqual(['other_project']);
+
+    const two = classifyBashCommand(
+      `bash <<'EOF'\nls ${MAIL_ROOT}\nEOF\nsh <<'EOF'\ncat "${OTHER}/报价.xlsx"\nEOF`,
+      baseContext(),
+    );
+    expect(two.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(two.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, OTHER]);
+  });
+
+  it('same-kind cousins merge into sameKindTargets across the heredoc body', () => {
+    const result = classifyBashCommand(`ls ${MAIL_ROOT} && bash <<'EOF'\nls ${normalizeAccessPath('~/Library/Messages')}\nEOF`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.sameKindTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, normalizeAccessPath('~/Library/Messages')]);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, normalizeAccessPath('~/Library/Messages')]);
+  });
+
+  it('newline-separated commands keep both targets in ONE pass (pinned)', () => {
+    const result = classifyBashCommand(`ls ${WECHAT_DATA}\ncat "${OTHER}/报价.xlsx"`, baseContext());
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 高-R2: wrapper words + `bash -c '…'` — the
+// payload must survive the wrapper strip (the dequoted -c value used
+// to be split on spaces and only its first word was classified).
+// ============================================================
+
+describe('wrapper + bash -c keeps the script payload (review r3-2 高-R2)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const OTHER = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it.each([
+    ['time', `time bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['nohup', `nohup bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['env', `env bash -c "cat \\"${OTHER}/x.md\\""`, 'other_project'],
+    ['timeout', `timeout 10 bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['nice', `nice bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['setsid', `setsid bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['arch', `arch bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['command', `command bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+  ])('%s-wrapped bash -c classifies the whole script operand', (_name, command, kind) => {
+    const result = classifyBashCommand(command, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe(kind as LocalAccessTarget['kind']);
+  });
+
+  it('a delete payload under a wrapper surfaces its rm leaf', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(`nohup bash -c 'rm -rf ${MAIL_ROOT}/V9'`);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it('multi-word payloads stay one -c value: `time bash -c "cat a b"` scans both operands', () => {
+    const result = classifyBashCommand(`time bash -c 'cat "${MAIL_ROOT}/a" "${MAIL_ROOT}/b"'`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 中-R1: xargs ATTACHED value flags (-I{}, -n1,
+// -P4, -s200) used to swallow the NEXT word — usually the payload
+// command (rm).
+// ============================================================
+
+describe('xargs attached value flags keep the payload (review r3-2 中-R1)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+
+  it.each([
+    ['xargs -I{}', `find ${MAIL_ROOT} -name '*.log' | xargs -I{} rm -rf {}`],
+    ['xargs -0 -n1', `find ${MAIL_ROOT} -name '*.log' | xargs -0 -n1 rm`],
+    ['xargs -P4', `find ${MAIL_ROOT} -name '*.log' | xargs -P4 rm`],
+  ])('%s keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it('separated value flags still consume their value (-I {})', () => {
+    const { leaves } = commandLeavesForLocationMemory(`find ${MAIL_ROOT} -name '*.log' | xargs -I {} rm -rf {}`);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 低: a POSIX shell running a SCRIPT FILE keeps
+// its leaf so the leaf-level memory check sees 「shell + script path」.
+// ============================================================
+
+describe('shell with a script FILE operand keeps its leaf (review r3-2 低)', () => {
+  it('sh <script> keeps the sh leaf and the script operand scans', () => {
+    const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+    const { leaves, unparseable } = commandLeavesForLocationMemory(`sh ${MAIL_ROOT}/clean.sh`);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'sh')).toBe(true);
+    expect(classifyBashCommand(`sh ${MAIL_ROOT}/clean.sh`, baseContext()).action).toBe('confirm');
+  });
+
+  it('a bare stdin shell still drops out of the leaf list', () => {
+    const { leaves } = commandLeavesForLocationMemory("bash <<'EOF'\ncat ~/x\nEOF");
+    // The heredoc body's cat IS analyzed; the bare `bash` wrapper itself
+    // must not turn the command into a delete-class verdict.
+    expect(leaves.some((l) => l.name.toLowerCase() === 'cat')).toBe(true);
+  });
 });

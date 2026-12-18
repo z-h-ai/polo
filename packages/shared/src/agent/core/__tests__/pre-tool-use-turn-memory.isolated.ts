@@ -275,6 +275,33 @@ describe('POO-425 real-client follow-up: 「允许一次」 covers the rest of t
     }
   });
 
+  // ----------------------------------------------------------
+  // review r3-2 高-R1: the heredoc BODY's result merges into the
+  // top-level one — a turn-allowed top-level location plus a heredoc
+  // script touching a never-approved location used to pass WHOLE.
+  // ----------------------------------------------------------
+
+  const HEREDOC_MIXED: Array<[string, string]> = [
+    ['bash heredoc', `ls ${WECHAT_CONTAINER}/Data && bash <<'EOF'\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"\nEOF`],
+    ['sh heredoc', `ls ${WECHAT_CONTAINER}/Data && sh <<'EOF'\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"\nEOF`],
+    ['two heredocs', `bash <<'EOF'\nls ${WECHAT_CONTAINER}/Data\nEOF\nsh <<'EOF'\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"\nEOF`],
+    ['swapped direction', `cat "${OTHER_PROJECT_DIR}/报价.xlsx" && bash <<'EOF'\nls ${WECHAT_CONTAINER}/Data\nEOF`],
+    ['newline separated', `ls ${WECHAT_CONTAINER}/Data\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"`],
+  ];
+
+  it('turn-allowed top-level + heredoc-fed other project still asks, naming only the other project', () => {
+    const turn = scopeContext({ turnRememberedFolders: [WECHAT_CONTAINER] });
+    for (const [name, command] of HEREDOC_MIXED) {
+      const result = check({ toolName: 'Bash', input: { command }, localAccess: turn });
+      expect(result.type, name).toBe('prompt');
+      if (result.type === 'prompt') {
+        // 只点名没覆盖的别的项目 — 微信已被本轮允许。
+        expect(result.subject, name).toEqual({ kind: 'other_project', project: '别的项目' });
+        expect(result.folderKeys, name).toEqual([OTHER_PROJECT_DIR]);
+      }
+    }
+  });
+
   it('both kinds uncovered → one cross-category card (app + withProject), session-only grant, no rememberKey', () => {
     const result = check({
       toolName: 'Bash',

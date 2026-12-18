@@ -1528,14 +1528,31 @@ function unwrapViaSharedHead(cmd: SimpleCommand): SimpleCommand[] | null {
 }
 
 /**
+ * Re-quote ONE dequoted token for re-lexing. bash-parser strips quotes, so
+ * a quoted `-c` script string arrives as one word CONTAINING spaces; joining
+ * tokens with plain spaces splits it back apart and guts the payload
+ * (review r3-2 高-R2: `time bash -c 'cat ~/x'` classified only `cat`).
+ * Single-quoting with the `'\''` escape is lexically exact for any content,
+ * and whitespace-free tokens are passed through untouched so every existing
+ * spelling re-lexes identically.
+ */
+function requoteForRelex(token: string): string {
+  if (token === '') return "''";
+  if (!/\s/.test(token)) return token;
+  return `'${token.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
  * Real head of one parsed command via `commandHead`. The resolver looks
  * wrapper words up by their exact token, so a full-path wrapper
  * (`/usr/bin/env find …`) misses the table; like the grant-key side (review
  * r2 高-1), it is retried with the dequoted lowercase basename, which is
- * the same shared table — no local wrapper list.
+ * the same shared table — no local wrapper list. Tokens are re-quoted for
+ * the re-lex so quoting-level word boundaries survive the round trip
+ * (review r3-2 高-R2).
  */
 function sharedHeadOf(rawName: string, args: string[]): ReturnType<typeof commandHead> | null {
-  const text = [rawName, ...args].filter((w) => w.length > 0).join(' ');
+  const text = [rawName, ...args].filter((w) => w.length > 0).map(requoteForRelex).join(' ');
   if (!text.trim()) return null;
   const head = commandHead(text);
   if (!head.ambiguous && head.word !== undefined) {
@@ -1546,7 +1563,7 @@ function sharedHeadOf(rawName: string, args: string[]): ReturnType<typeof comman
   // was written with a path, quotes or case difference (`/usr/bin/env`).
   const plain = basenameOf(stripSurroundingQuotes(rawName)).toLowerCase();
   if (plain && plain !== rawName) {
-    const retry = commandHead([plain, ...args].filter((w) => w.length > 0).join(' '));
+    const retry = commandHead([plain, ...args].filter((w) => w.length > 0).map(requoteForRelex).join(' '));
     if (!retry.ambiguous && retry.word !== undefined && basenameOf(retry.word).toLowerCase() !== plain) {
       return retry;
     }
@@ -1564,8 +1581,12 @@ function skipXargsArgs(args: string[]): string[] {
         i++;
         continue;
       }
-      const takesValue = [...a.slice(1)].some((ch) => valueFlags.has(ch));
-      if (takesValue && i + 1 < args.length) {
+      // POO-425 (review r3-2 中-R1): only the EXACT flag token consumes the
+      // next word (`-I {}`). Attached-value spellings (`-I{}`, `-n1`, `-P4`,
+      // `-s200`) are self-contained — the letter scan used to swallow the
+      // next word too, which was usually the payload command (`xargs -I{}
+      // rm -rf {}` lost its `rm`).
+      if (a.length === 2 && valueFlags.has(a[1] ?? '') && i + 1 < args.length) {
         i += 2;
         continue;
       }
@@ -1615,7 +1636,16 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
       continue;
     }
     if (SHELL_WRAPPERS.has(name)) {
-      const inner = findShellCString(cmd.args);
+      // review r3-2 低: a POSIX shell running a SCRIPT FILE operand
+      // (`sh clean.sh`, `bash ~/x/build.sh`) KEEPS its leaf — the leaf-level
+      // memory check must see 「shell + script path」 (a script's content is
+      // not statically decidable, so it never eats location memory), and the
+      // classifier still scans the leaf's path-like operands. A bare
+      // stdin-reading shell (`bash <<EOF`, piped `curl … | sh`) is unwrapped
+      // as before — its heredoc/piped body is analyzed separately; with no
+      // body at all it vanishes from the leaf list (fail-open).
+      const hasCFlag = cmd.args.some((a) => /^-[A-Za-z]*c$/.test(a));
+      const inner = hasCFlag || name === 'eval' ? findShellCString(cmd.args) : null;
       if (inner) {
         try {
           out.push(...unwrapCommands(parseCommandText(inner, depth + 1), depth + 1));
@@ -1623,9 +1653,13 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
           // Inner script could not be parsed — scan it as text instead.
           out.push(...tokenizeFallback(inner));
         }
-      }
-      if (cmd.redirects.length > 0) {
-        out.push({ name: '', args: [], redirects: cmd.redirects });
+        if (cmd.redirects.length > 0) {
+          out.push({ name: '', args: [], redirects: cmd.redirects });
+        }
+      } else {
+        // No `-c` script (and not eval): keep the leaf with its operands and
+        // redirects — duplicates would double-scan the redirect targets.
+        out.push(cmd);
       }
       continue;
     }
@@ -1936,14 +1970,21 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
       // are globs, never real paths). POO-425 (review r3 高): scanning only
       // the first root let `find <已允许的根> <从未批准的根> -name x` hide
       // the second root from the card and the memory decision entirely.
+      // review r3-2 低: the POSIX leading traversal options -H/-L/-X/-P come
+      // BEFORE the roots — strip them instead of falling back to the single-
+      // root spelling, so `find -L <a> <b> -name x` scans both.
+      const findLeadingOptions = new Set(['-H', '-L', '-P', '-X']);
       const roots: string[] = [];
-      for (const a of args) {
+      let idx = 0;
+      while (idx < args.length && findLeadingOptions.has(args[idx] ?? '')) idx++;
+      for (; idx < args.length; idx++) {
+        const a = args[idx] ?? '';
         if (a.startsWith('-') && a.length > 1) break;
         roots.push(a);
       }
       if (roots.length === 0) {
-        // All-options head (`find -H …` / `find -L …`): the legacy single-
-        // root fallback keeps those spellings classified.
+        // All-options head (`find -H …` with no root at all): the legacy
+        // single-root fallback keeps those spellings classified.
         const root = args.find((a) => !a.startsWith('-'));
         if (root) roots.push(root);
       }
@@ -2433,7 +2474,32 @@ const RESULT_TARGET_SEVERITY: Record<LocalAccessTarget['kind'], number> = {
   personal_folder: 2,
 };
 
-/** Strictest of two finished results; personal-folder lists merge on ties. */
+/**
+ * Union of two target lists: the PRIMARY (stricter) side first, deduped by
+ * folded root.
+ */
+function mergeTargetLists(primary: LocalAccessTarget[], secondary: LocalAccessTarget[]): LocalAccessTarget[] {
+  const out: LocalAccessTarget[] = [];
+  const seen = new Set<string>();
+  for (const t of [...primary, ...secondary]) {
+    const key = foldPath(normalizeAccessPath(t.root) || t.root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+/**
+ * Strictest of two finished results; personal-folder lists merge on ties.
+ *
+ * POO-425 (review r3-2 高-R1): this merge runs when a shell-fed heredoc
+ * body's result folds into the top-level command's result — the winner used
+ * to carry ONLY its own targets, so `ls <已允许的微信资料> && bash <<EOF
+ * cat <从未批准的别的项目> EOF` passed whole on the top kind's memory. Both
+ * sides' `locationTargets` now union here (stricter side first), and the
+ * loose side's SAME-KIND cousins merge into `sameKindTargets`.
+ */
 function strictestResult(a: LocalAccessResult, b: LocalAccessResult): LocalAccessResult {
   const sa = a.target ? RESULT_TARGET_SEVERITY[a.target.kind] : 0;
   const sb = b.target ? RESULT_TARGET_SEVERITY[b.target.kind] : 0;
@@ -2441,7 +2507,24 @@ function strictestResult(a: LocalAccessResult, b: LocalAccessResult): LocalAcces
     const merged = new Set<string>([...(a.folders ?? []), ...(b.folders ?? [])]);
     return { ...a, folders: [...merged] };
   }
-  return sa >= sb ? a : b;
+  const strict = sa >= sb ? a : b;
+  const loose = sa >= sb ? b : a;
+  const merged: LocalAccessResult = { ...strict };
+  const strictLocations = strict.locationTargets ?? [];
+  const looseLocations = loose.locationTargets ?? [];
+  if (strictLocations.length > 0 || looseLocations.length > 0) {
+    merged.locationTargets = mergeTargetLists(strictLocations, looseLocations);
+  }
+  if (strict.target) {
+    const strictSame = strict.sameKindTargets ?? [strict.target];
+    const looseSame = (loose.sameKindTargets ?? (loose.target ? [loose.target] : [])).filter(
+      (t) => t.kind === strict.target!.kind,
+    );
+    if (looseSame.length > 0) {
+      merged.sameKindTargets = mergeTargetLists(strictSame, looseSame);
+    }
+  }
+  return merged;
 }
 
 /**
