@@ -609,10 +609,15 @@ function tagsOf(event: Record<string, unknown>): Record<string, string> {
  * PERF2A-04 (POO-420 A2) — the early-error scenario's receiver-side view.
  * The markers/secrets here mirror the host's `runEarly` (kept in sync by the
  * shared e2e conventions; they live on both sides like the reporting ones).
- * Asserted: all three pre-load captures arrived, scrubbed, with the
- * global-handler mechanisms (`onerror` / `onunhandledrejection`,
- * `handled:false`) and the console capture as a `console`-logger event; and
- * the capture order is preserved (uncaught → rejection → console).
+ * Asserted: each of the three pre-load captures arrived EXACTLY ONCE,
+ * scrubbed, with the global-handler mechanisms (`onerror` /
+ * `onunhandledrejection`, `handled:false`) and the console capture as a
+ * `console`-logger event, and every event carries a numeric timestamp.
+ * (POO-420 review item 5: NO capture-ORDER assertion lives here anymore —
+ * see the block comment below `assertEarlyEnvelopes` for why the previous
+ * timestamp comparison proved nothing — the replay ORDER is pinned
+ * deterministically by the renderer unit tests
+ * `apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`.)
  */
 const EARLY_UNCAUGHT_MARKER = 'e2e early uncaught'
 const EARLY_REJECTION_MARKER = 'e2e early rejection'
@@ -635,13 +640,27 @@ function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
   }
 
   const events = envelopes.flatMap(envelope => envelope.events)
+  // Each early marker must arrive EXACTLY ONCE, on the event whose OWN
+  // capture payload carries it (message / exception values / console
+  // arguments — never breadcrumbs; a whole-event JSON search would wrongly
+  // match events whose breadcrumbs reference an earlier capture). A second
+  // report of the same capture (a replay bug, a double enqueue) fails here.
   const uncaught = events.filter(event => exceptionValues(event).includes(EARLY_UNCAUGHT_MARKER))
   const rejection = events.filter(event => exceptionValues(event).includes(EARLY_REJECTION_MARKER))
   const consoleEvents = events.filter(event =>
     JSON.stringify((event.extra as { arguments?: unknown } | undefined)?.arguments ?? '').includes(EARLY_CONSOLE_MARKER))
-  if (uncaught.length === 0) throw new Error(`Missing the early uncaught exception (${EARLY_UNCAUGHT_MARKER})`)
-  if (rejection.length === 0) throw new Error(`Missing the early unhandled rejection (${EARLY_REJECTION_MARKER})`)
-  if (consoleEvents.length === 0) throw new Error(`Missing the early console.error (${EARLY_CONSOLE_MARKER})`)
+  if (uncaught.length !== 1) throw new Error(`Expected EXACTLY ONE early uncaught exception (${EARLY_UNCAUGHT_MARKER}), got ${uncaught.length}`)
+  if (rejection.length !== 1) throw new Error(`Expected EXACTLY ONE early unhandled rejection (${EARLY_REJECTION_MARKER}), got ${rejection.length}`)
+  if (consoleEvents.length !== 1) throw new Error(`Expected EXACTLY ONE early console.error (${EARLY_CONSOLE_MARKER}), got ${consoleEvents.length}`)
+
+  // Every early event carries a numeric (seconds) timestamp — the SDK always
+  // stamps events; a non-numeric one means a malformed event must fail the
+  // step, not slip through (review item 5: no silent fallback to 0).
+  for (const event of [...uncaught, ...rejection, ...consoleEvents]) {
+    if (typeof event.timestamp !== 'number' || !Number.isFinite(event.timestamp)) {
+      throw new Error(`An early-scenario event carries a non-numeric timestamp: ${JSON.stringify(event.timestamp)}`)
+    }
+  }
 
   // Scrubbed: the free text went through the same beforeSend redaction.
   for (const event of [...uncaught, ...rejection]) {
@@ -670,45 +689,23 @@ function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
     throw new Error(`The early console event is not a console capture: logger=${JSON.stringify(consoleEvents[0]!.logger)}`)
   }
 
-  // Capture order preserved: uncaught before rejection before console. Two
-  // wire facts make a naive whole-event JSON search wrong (review item 2):
-  // 1. the main process attaches a `sentry.event` breadcrumb for every event
-  //    it forwards, so each LATER event's serialized form contains the
-  //    EARLIER captures' markers — with all three markers on the last event,
-  //    findIndex returned 0,0,0;
-  // 2. envelope POST arrival order is transport completion order, not capture
-  //    order — the console capture builds its event synchronously and reaches
-  //    the receiver first (observed in this very scenario).
-  // So each marker is located on the ENVELOPE ENTRY (event) whose OWN capture
-  // payload — message, exception values, console arguments, never breadcrumbs
-  // — carries it, and the entries are then ordered by the SDK's per-event
-  // timestamps, which follow the capture (replay) order.
-  const entryAt = (marker: string): number => {
-    const index = events.findIndex(event => ownCaptureText(event).includes(marker))
-    if (index < 0) throw new Error(`Missing an early envelope entry carrying ${marker}`)
-    return index
-  }
-  const entryTimestamp = (index: number): number =>
-    typeof events[index]!.timestamp === 'number' ? events[index]!.timestamp as number : 0
-  const uncaughtAt = entryAt(EARLY_UNCAUGHT_MARKER)
-  const rejectionAt = entryAt(EARLY_REJECTION_MARKER)
-  const consoleAt = entryAt(EARLY_CONSOLE_MARKER)
-  const uncaughtTs = entryTimestamp(uncaughtAt)
-  const rejectionTs = entryTimestamp(rejectionAt)
-  const consoleTs = entryTimestamp(consoleAt)
-  if (!(uncaughtTs <= rejectionTs && rejectionTs <= consoleTs)) {
-    throw new Error(`The early capture order was not preserved: uncaught@${uncaughtTs}, rejection@${rejectionTs}, console@${consoleTs} (entries ${uncaughtAt}, ${rejectionAt}, ${consoleAt})`)
-  }
-}
-
-/** An event's OWN capture text — its message, exception values and console
- * arguments, never its breadcrumbs (see the order assertion above). */
-function ownCaptureText(event: Record<string, unknown>): string {
-  return JSON.stringify([
-    event.message ?? null,
-    exceptionValues(event),
-    (event.extra as { arguments?: unknown } | undefined)?.arguments ?? null,
-  ])
+  // POO-420 review item 5 — NO capture-order assertion here. The previous
+  // ordering proof compared per-event timestamps, which proves nothing: SDK
+  // 10.x never reads a `hint.timestamp`, so replayed events carry the REPLAY
+  // time at millisecond granularity and `<=` is trivially true on ties (2 of
+  // 3 runs had the first two events in the same millisecond). The claimed
+  // alternative order evidence does not exist either: the comment below
+  // claimed the main process attaches a `sentry.event` breadcrumb to every
+  // forwarded event, but no `sentry.event` breadcrumb is produced anywhere
+  // in this SDK set (the string appears in no installed @sentry/* package —
+  // @sentry/browser/@sentry/core 10.x, @sentry/electron 7.x — nor in the app
+  // source; the only such breadcrumbs are the renderer SDK's own internal
+  // integration records, and they are not reproducible from the host side).
+  // Envelope POST arrival order is transport completion order anyway. The
+  // replay ORDER is therefore pinned where it is deterministic: the renderer
+  // unit tests in
+  // `apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`
+  // assert the queue replays in capture order against the facade.
 }
 
 /**
