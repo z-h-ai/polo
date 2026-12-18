@@ -63,6 +63,7 @@ import {
 } from './mode-manager.ts';
 import { getLastApiError } from '../interceptor-common.ts';
 import { guardCanonicalToolHook } from './canonical-tool-hook.ts';
+import { buildSystemPermissionHookOutput } from './core/system-permission-hint.ts';
 import { extractWorkspaceSlug } from '../utils/workspace.ts';
 import {
   ConfigWatcher,
@@ -1906,7 +1907,31 @@ export class ClaudeAgent extends BaseAgent {
               }
             }, originalQueryAbortController.signal)],
           }],
-          // NOTE: PostToolUse hook was removed because updatedMCPToolOutput is not a valid SDK output field.
+          // POO-425 rule 11: when macOS itself (TCC) refused access, append ONE
+          // sentence of context telling the model to explain the refusal in
+          // plain language (System Settings → Privacy & Security). CONTEXT
+          // APPEND ONLY — `additionalContext` is the SDK 0.2.123 legal field;
+          // `updatedToolOutput`/`updatedMCPToolOutput` (the reason the old
+          // PostToolUse hook was removed) are deliberately NOT set, tool
+          // output, exit codes and retries are untouched.
+          PostToolUse: [{
+            hooks: [async (input, _hookToolUseID) => {
+              const typedInput = input as { hook_event_name?: string; tool_name?: string; tool_input?: unknown; tool_response?: unknown };
+              if (typedInput.hook_event_name !== 'PostToolUse' || !typedInput.tool_name) {
+                return { continue: true };
+              }
+              return buildSystemPermissionHookOutput(typedInput.tool_name, typedInput.tool_input, typedInput.tool_response) ?? { continue: true };
+            }],
+          }],
+          PostToolUseFailure: [{
+            hooks: [async (input, _hookToolUseID) => {
+              const typedInput = input as { hook_event_name?: string; tool_name?: string; tool_input?: unknown; error?: string };
+              if (typedInput.hook_event_name !== 'PostToolUseFailure' || !typedInput.tool_name) {
+                return { continue: true };
+              }
+              return buildSystemPermissionHookOutput(typedInput.tool_name, typedInput.tool_input, typedInput.error ?? '', 'PostToolUseFailure') ?? { continue: true };
+            }],
+          }],
           // For API tools (api_*), summarization happens in api-tools.ts.
           // For external MCP servers (stdio/HTTP), we cannot modify their output - they're responsible
           // for their own size management via pagination or filtering.
