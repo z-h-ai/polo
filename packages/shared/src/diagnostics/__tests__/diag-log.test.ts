@@ -1898,3 +1898,64 @@ describe('session_tool_args_rejected field whitelist (POO-361 rule 05)', () => {
     expect(readAllLines(filePath)).toHaveLength(1);
   });
 });
+
+describe('compile_cache_status field whitelist (POO-413 PERF-M1)', () => {
+  it('lands with status, dir and the errno reason code', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'compile_cache_status',
+      status: 'failed',
+      dir: 'node-compile-cache/v22.21.1-x',
+      reason: 'ENOTDIR',
+    });
+
+    expect(readAllLines(filePath)).toEqual([
+      {
+        ts: expect.any(String),
+        event: 'compile_cache_status',
+        status: 'failed',
+        dir: 'node-compile-cache/v22.21.1-x',
+        reason: 'ENOTDIR',
+      },
+    ]);
+  });
+
+  it('still drops its OWN unknown fields — the raw failure message has no route in', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'compile_cache_status',
+      status: 'failed',
+      reason: 'ENOTDIR',
+      // Not whitelisted: the API's free-text message can carry absolute paths.
+      message: "ENOTDIR: not a directory, open '/Users/alice/Library/Polo AI/node-compile-cache'",
+    } as never);
+
+    const [record] = readAllLines(filePath);
+    expect(record).toEqual({
+      ts: expect.any(String),
+      event: 'compile_cache_status',
+      status: 'failed',
+      reason: 'ENOTDIR',
+    });
+    expect(JSON.stringify(record)).not.toContain('/Users/alice');
+  });
+
+  it('keeps refusing unknown fields on OTHER events — `reason` there is not whitelisted', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_login_finished',
+      method: 'password',
+      ok: true,
+      // Not whitelisted on this event: adding it to compile_cache_status must
+      // not loosen any other family.
+      reason: 'ENOTDIR',
+    } as never);
+
+    const [record] = readAllLines(filePath);
+    expect(Object.keys(record!).sort()).toEqual(['event', 'method', 'ok', 'ts']);
+    expect(record!.reason).toBeUndefined();
+  });
+});
