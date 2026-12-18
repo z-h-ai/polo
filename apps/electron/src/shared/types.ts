@@ -1609,6 +1609,10 @@ export interface ElectronAPI {
   getSourcePermissionsConfig(workspaceId: string, sourceSlug: string): Promise<import('@polo-ai/shared/agent').PermissionsConfigFile | null>
   getWorkspacePermissionsConfig(workspaceId: string): Promise<import('@polo-ai/shared/agent').PermissionsConfigFile | null>
   getDefaultPermissionsConfig(): Promise<{ config: import('@polo-ai/shared/agent').PermissionsConfigFile | null; path: string }>
+  // POO-425 U9: settings → 权限 →「已记住的授权」. Lists every persisted
+  // grant group (all projects/workspaces); delete removes one entry.
+  listRememberedGrants(): Promise<import('@polo-ai/shared/agent/core/remembered-grants').RememberedGrantGroup[]>
+  deleteRememberedGrant(scopeKey: string, kind: import('@polo-ai/shared/agent/core/remembered-grants').RememberedGrantKind, pattern: string): Promise<{ removed: boolean }>
   getMcpTools(workspaceId: string, sourceSlug: string): Promise<McpToolsResult>
 
   // OAuth (server-owned credentials, client-orchestrated flow)
