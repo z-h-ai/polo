@@ -68,6 +68,8 @@ export interface PromptGuidanceFacts {
   promptType?: string;
   subject?: PermissionSubject;
   folderKeys?: string[];
+  /** The offered remember levels — distinguishes a real asking card (L9). */
+  grant?: PermissionGrantOptions;
 }
 
 /**
@@ -156,7 +158,13 @@ export function applyPermissionDecision(input: ApplyPermissionDecisionInput): Ap
       input.onDebug?.('Persistent grant ignored: the request carries no remember key');
     } else if (!input.scope) {
       input.onDebug?.('Persistent grant fell back to session-level: no remembered-grant scope is bound');
-      writeSessionLevel(input);
+      // POO-425 review L4: the fallback is a SESSION-level write — it may
+      // only land when the card actually offered 「这次对话都允许」.
+      if (input.grant?.session === true) {
+        writeSessionLevel(input);
+      } else {
+        input.onDebug?.('Session memory skipped: the request did not offer the session level');
+      }
       return { level, projectWritten: false };
     } else {
       try {
@@ -165,7 +173,12 @@ export function applyPermissionDecision(input: ApplyPermissionDecisionInput): Ap
         return { level, projectWritten: true };
       } catch (error) {
         input.onDebug?.(`Persistent grant write failed; fell back to session-level: ${String(error)}`);
-        writeSessionLevel(input);
+        // POO-425 review L4: same gate as the scope-less fallback.
+        if (input.grant?.session === true) {
+          writeSessionLevel(input);
+        } else {
+          input.onDebug?.('Session memory skipped: the request did not offer the session level');
+        }
         return { level, projectWritten: false };
       }
     }
@@ -203,15 +216,37 @@ function writeSessionLevel(input: ApplyPermissionDecisionInput): void {
 }
 
 // ============================================================
-// SCOPE READER (structural, keeps BaseAgent's surface unchanged)
+// DENIAL REASON (POO-425 review L9: the SM second line of defense)
 // ============================================================
 
 /**
- * BaseAgent holds the bound scope in a private field; the backends read it
- * structurally so the U6 change budget on `base-agent.ts` stays limited to
- * the `options` passthrough of `respondToPermission`.
+ * The model-facing reason for a DENIED permission request (rule 07 / rule
+ * 12). `SessionManager`'s second line of defense resolves an asking card as
+ * `respondToPermission(…, false)` when the session turned unattended
+ * mid-flight; the backends' legacy denial text would then tell the model
+ * 「User did not allow this」 although NOBODY ever saw a card. When the
+ * pending request is one of the nobody-can-answer cards — `computer_search`,
+ * `catastrophic_command`, or a `local_folder_access` carrying its structured
+ * `subject`/`grant` — and the session cannot ask (`allowAskingUser` is not
+ * strictly true), the rule-12 unattended guidance is used instead. Every
+ * other denial keeps the caller's fallback text.
  */
-export function rememberedGrantScopeOf(agent: unknown): RememberedGrantScope | null {
-  const holder = agent as { rememberedGrantScope?: RememberedGrantScope | null } | null | undefined;
-  return holder?.rememberedGrantScope ?? null;
+export function permissionDenialReason(
+  facts: PromptGuidanceFacts,
+  allowAskingUser: boolean | undefined,
+  fallbackReason: string,
+): string {
+  if (allowAskingUser !== true && isUnanswerableCard(facts)) {
+    return unattendedRequestReason(facts);
+  }
+  return fallbackReason;
+}
+
+/** The card types nobody can answer in an unattended session (rule 12). */
+function isUnanswerableCard(facts: PromptGuidanceFacts): boolean {
+  if (facts.promptType === 'computer_search' || facts.promptType === 'catastrophic_command') return true;
+  if (facts.promptType === 'local_folder_access') {
+    return facts.subject !== undefined || facts.grant !== undefined;
+  }
+  return false;
 }

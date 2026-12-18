@@ -60,7 +60,7 @@ import {
 import { detectCatastrophicCommand, type StatFn } from './catastrophic-command.ts';
 import {
   commandGrantKey,
-  NO_PERSIST_COMMAND_WORDS,
+  commandRememberability,
   scopeKeyOf,
   type RememberedGrant,
   type RememberedGrantScope,
@@ -1463,17 +1463,25 @@ function wrapCommandForMacAdminPrompt(command: string): string {
 }
 
 /**
- * POO-425 (design point i): the grant buttons + project remember key of an
- * ask-mode ordinary card.
+ * POO-425 (design point i, review B1/M2/L10): the grant buttons + project
+ * remember key of an ask-mode ordinary card.
  *
  * - `file_write` → 「以后都不再问」 remembers THE FILE (`file` grant);
  *   「这次对话都允许」 stays per-tool via the existing session whitelist
  *   (`canRemember` from the PermissionManager).
- * - `bash` → the first word decides: a `NO_PERSIST_COMMAND_WORDS` word
- *   (danger list + shells/interpreters, review ruling 1) gets NO remember
- *   button at all (allow-once / deny only); everything else remembers the
- *   command class — first word (or first two for multi-subcommand tools),
- *   or the exact whole command for multi-segment commands.
+ * - `bash` → the REAL head word decides (shared `commandHead` parser): a
+ *   command that is not rememberable per `commandRememberability` — a
+ *   `NO_PERSIST_COMMAND_WORDS` head in ANY segment (danger list +
+ *   shells/interpreters, review ruling 1 + M2), a destructive two-word
+ *   command (force push / hard reset, review L6), or an unresolvable head
+ *   (review B1: bare wrappers, unknown wrapper options, expansions) — gets
+ *   NO remember button at all (allow-once / deny only). Everything else
+ *   remembers the command class derived from the SAME real head — first
+ *   word (or first two for multi-subcommand tools), or the exact whole
+ *   command for multi-segment commands.
+ * - The project level is offered ONLY when the session has a remembered-
+ *   grant scope bound (review L10 — mirrors the location cards), and the
+ *   remember key is sent only with it.
  * - `mcp_mutation` → remembers the tool.
  * - `api_mutation` / `admin_approval` (and the out-of-pipeline
  *   `browser_action` / `publish_confirm` cards) carry no grant.
@@ -1483,6 +1491,7 @@ function resolveAskPromptGrant(
   input: Record<string, unknown>,
   promptInfo: PromptInfo,
   permissionManager: PermissionManagerLike,
+  hasGrantScope: boolean,
 ): { grant?: PermissionGrantOptions; rememberKey?: Omit<RememberedGrant, 'createdAt'> } {
   const command = typeof input.command === 'string' ? input.command : '';
   const baseCommand = promptInfo.promptType === 'bash' ? permissionManager.getBaseCommand(command) : toolName;
@@ -1498,41 +1507,56 @@ function resolveAskPromptGrant(
   if (promptInfo.promptType === 'file_write') {
     const filePath = (input.file_path as string) || (input.path as string) || (input.notebook_path as string) || '';
     if (!filePath) return {};
+    const grant: PermissionGrantOptions = { session: canRemember, project: hasGrantScope };
+    if (hasGrantScope) grant.projectTarget = { kind: 'file', path: filePath };
     return {
-      grant: { session: canRemember, project: true, projectTarget: { kind: 'file', path: filePath } },
-      rememberKey: { kind: 'file', pattern: expandPath(filePath), label: filePath },
+      grant,
+      // The remember key rides ONLY with the project level it feeds (L10).
+      ...(grant.project ? { rememberKey: { kind: 'file' as const, pattern: expandPath(filePath), label: filePath } } : {}),
     };
   }
 
   if (promptInfo.promptType === 'bash') {
-    const firstWord = ((baseCommand.trim().split(/\s+/)[0] ?? '').split(/[\\/]/).pop() ?? '').toLowerCase();
-    if (NO_PERSIST_COMMAND_WORDS.has(firstWord)) {
+    // One lexical gate for BOTH buttons, on the real head word of every
+    // segment (review B1/M2/L6): `time rm -rf ./build`, `ls && rm …`,
+    // `git push --force` remember nothing.
+    const r = commandRememberability(command);
+    if (!r.session && !r.project) {
       return { grant: { session: false, project: false } };
     }
     const key = commandGrantKey(command);
     if (!key.pattern) return {};
+    const grant: PermissionGrantOptions = {
+      session: canRemember && r.session,
+      project: r.project && hasGrantScope,
+    };
+    if (grant.project) {
+      grant.projectTarget = key.match === 'exact'
+        ? { kind: 'command_exact', command: key.pattern }
+        : { kind: 'command_prefix', command: key.pattern };
+    }
     return {
-      grant: {
-        session: canRemember,
-        project: true,
-        projectTarget: key.match === 'exact'
-          ? { kind: 'command_exact', command: key.pattern }
-          : { kind: 'command_prefix', command: key.pattern },
-      },
-      rememberKey: {
-        kind: 'command_prefix',
-        pattern: key.pattern,
-        label: key.pattern,
-        ...(key.match === 'exact' ? { match: 'exact' as const } : {}),
-      },
+      grant,
+      ...(grant.project
+        ? {
+            rememberKey: {
+              kind: 'command_prefix' as const,
+              pattern: key.pattern,
+              label: key.pattern,
+              ...(key.match === 'exact' ? { match: 'exact' as const } : {}),
+            },
+          }
+        : {}),
     };
   }
 
   if (promptInfo.promptType === 'mcp_mutation') {
     const serverAndTool = toolName.replace('mcp__', '').replace(/__/g, '/');
+    const grant: PermissionGrantOptions = { session: canRemember, project: hasGrantScope };
+    if (hasGrantScope) grant.projectTarget = { kind: 'mcp_tool', tool: toolName };
     return {
-      grant: { session: canRemember, project: true, projectTarget: { kind: 'mcp_tool', tool: toolName } },
-      rememberKey: { kind: 'mcp_tool', pattern: toolName, label: serverAndTool },
+      grant,
+      ...(grant.project ? { rememberKey: { kind: 'mcp_tool' as const, pattern: toolName, label: serverAndTool } } : {}),
     };
   }
 
@@ -1587,7 +1611,10 @@ export function shouldPromptInAskMode(
   );
   if (!promptInfo) return null;
   if (promptInfo.grant !== undefined || promptInfo.rememberKey !== undefined) return promptInfo;
-  const { grant, rememberKey } = resolveAskPromptGrant(toolName, input, promptInfo, permissionManager);
+  // Review L10: the project level exists only when a remembered-grant scope
+  // is bound (the ask-memory is built ONLY for attended sessions with a
+  // scope — so `memory != null` is exactly that condition).
+  const { grant, rememberKey } = resolveAskPromptGrant(toolName, input, promptInfo, permissionManager, memory?.scope != null);
   return {
     ...promptInfo,
     ...(grant !== undefined ? { grant } : {}),

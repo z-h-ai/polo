@@ -79,7 +79,7 @@ import {
 import {
   applyPermissionDecision,
   isUnattendedGatedPromptType,
-  rememberedGrantScopeOf,
+  permissionDenialReason,
   requestDeniedReason,
   unattendedRequestReason,
   type ApplyPermissionDecisionInput,
@@ -1257,7 +1257,7 @@ export class ClaudeAgent extends BaseAgent {
         grant: pending.grant,
         rememberKey: pending.rememberKey,
         permissionManager: this.permissionManager,
-        scope: rememberedGrantScopeOf(this),
+        scope: this.getRememberedGrantScope() ?? null,
         onDebug: (message) => this.debug(message),
       };
       applyPermissionDecision(decisionInput);
@@ -1868,9 +1868,12 @@ export class ClaudeAgent extends BaseAgent {
                       decision: 'block' as const,
                       // POO-425 (rule 07): the asking card types get the
                       // target-aware denial guidance instead of the generic
-                      // message.
+                      // message. Review L9: when the SM second line of
+                      // defense denies because the session turned
+                      // unattended mid-flight, the model gets the rule-12
+                      // unattended guidance instead.
                       reason: gated
-                        ? requestDeniedReason(checkResult)
+                        ? permissionDenialReason(checkResult, this.allowLocalFolderAsking, requestDeniedReason(checkResult))
                         : 'User denied permission',
                     };
                   }

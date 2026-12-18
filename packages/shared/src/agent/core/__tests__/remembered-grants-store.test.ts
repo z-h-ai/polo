@@ -174,4 +174,53 @@ describe('remembered grants store', () => {
       expect(statSync(filePath).mode & 0o777).toBe(0o600);
     }
   });
+
+  // POO-425 review L5: `add` rejects entries the reader would drop.
+  describe('add input validation (L5)', () => {
+    it('rejects an unknown kind', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'not-a-kind' as never, pattern: '/x', label: 'x' })
+      ).toThrow(/kind/);
+    });
+
+    it('rejects an empty pattern', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() => store.add(SCOPE, { kind: 'file', pattern: '', label: 'x' })).toThrow(/pattern/);
+    });
+
+    it('rejects a pattern longer than 4096 characters', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'command_prefix', pattern: `/${'a'.repeat(4097)}`, label: 'x' })
+      ).toThrow(/pattern/);
+      // 4096 exactly is fine.
+      expect(() =>
+        store.add(SCOPE, { kind: 'command_prefix', pattern: `/${'a'.repeat(4095)}`, label: 'x' })
+      ).not.toThrow();
+    });
+
+    it('rejects a non-string label', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'file', pattern: '/x', label: 123 as unknown as string })
+      ).toThrow(/label/);
+    });
+
+    it('rejects an unknown match value', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'file', pattern: '/x', label: 'x', match: 'sometimes' as never })
+      ).toThrow(/match/);
+    });
+
+    it('accepts every legal combination and never writes the rejected ones', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.add(SCOPE, { kind: 'file', pattern: '/ok.txt', label: 'ok' });
+      expect(store.hasFile(SCOPE, '/ok.txt')).toBe(true);
+      expect(() => store.add(SCOPE, { kind: 'file', pattern: '', label: 'bad' })).toThrow();
+      expect(store.hasFile(SCOPE, '/ok.txt')).toBe(true);
+      expect(store.list()[0]?.grants).toHaveLength(1);
+    });
+  });
 });

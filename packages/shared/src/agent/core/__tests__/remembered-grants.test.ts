@@ -8,6 +8,7 @@ import {
   MULTI_SUBCOMMAND_TOOLS,
   NO_PERSIST_COMMAND_WORDS,
   commandGrantKey,
+  commandRememberability,
   parseRememberedGrantScopeKey,
   scopeKeyOf,
   toGrantLevel,
@@ -77,7 +78,14 @@ describe('commandGrantKey', () => {
     expect(commandGrantKey('/usr/bin/git status')).toEqual({ pattern: 'git status', match: 'prefix' });
     expect(commandGrantKey('/usr/local/bin/docker compose up')).toEqual({ pattern: 'docker compose', match: 'prefix' });
     expect(commandGrantKey('./npm run build')).toEqual({ pattern: 'npm run', match: 'prefix' });
-    expect(commandGrantKey('C:\\tools\\git.exe status')).toEqual({ pattern: 'git.exe', match: 'prefix' });
+    // Backslash paths: bash lexes `\t`/`\g` as escapes (the shared lexer's
+    // POSIX mode, matching catastrophic-command); cmd.exe-style paths only
+    // survive verbatim on win32 where the backslash is not an escape.
+    if (process.platform === 'win32') {
+      expect(commandGrantKey('C:\\tools\\git.exe status')).toEqual({ pattern: 'git.exe', match: 'prefix' });
+    } else {
+      expect(commandGrantKey('C:/tools/git.exe status')).toEqual({ pattern: 'git.exe', match: 'prefix' });
+    }
     expect(commandGrantKey('GIT status')).toEqual({ pattern: 'git status', match: 'prefix' });
   });
 
@@ -88,7 +96,27 @@ describe('commandGrantKey', () => {
     expect(commandGrantKey('time npm run build')).toEqual({ pattern: 'npm run', match: 'prefix' });
     expect(commandGrantKey('command cargo build')).toEqual({ pattern: 'cargo build', match: 'prefix' });
     expect(commandGrantKey('sudo nohup git status')).toEqual({ pattern: 'git status', match: 'prefix' });
-    expect(commandGrantKey('sudo')).toEqual({ pattern: 'sudo', match: 'prefix' });
+    // POO-425 review B1: a bare wrapper strips to nothing — no key at all.
+    expect(commandGrantKey('sudo')).toEqual({ pattern: '', match: 'exact' });
+    expect(commandGrantKey('sudo -i')).toEqual({ pattern: '', match: 'exact' });
+    expect(commandGrantKey('env')).toEqual({ pattern: '', match: 'exact' });
+    expect(commandGrantKey('FOO=bar')).toEqual({ pattern: '', match: 'exact' });
+  });
+
+  it('derives the key from the REAL head word (POO-425 review B1 probes)', () => {
+    expect(commandGrantKey('sudo -u deploy git pull')).toEqual({ pattern: 'git pull', match: 'prefix' });
+    expect(commandGrantKey('sudo --user=deploy git pull')).toEqual({ pattern: 'git pull', match: 'prefix' });
+    expect(commandGrantKey('sudo -u root cat /etc/shadow')).toEqual({ pattern: 'cat', match: 'prefix' });
+    expect(commandGrantKey('env FOO=1 npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('FOO=bar npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('nice -n 10 npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('timeout 30s npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('env rm -rf x')).toEqual({ pattern: 'rm', match: 'prefix' });
+    expect(commandGrantKey('xargs rm')).toEqual({ pattern: 'xargs', match: 'prefix' });
+    expect(commandGrantKey('watch -n 5 npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('flock /tmp/lk npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('stdbuf -o0 npm test')).toEqual({ pattern: 'npm test', match: 'prefix' });
+    expect(commandGrantKey('bash -c "npm test"')).toEqual({ pattern: 'bash', match: 'prefix' });
   });
 
   it('falls back to exact whole-command matching for multi-segment commands', () => {
@@ -129,6 +157,7 @@ describe('NO_PERSIST_COMMAND_WORDS', () => {
       'diskutil', 'diskpart', 'format', 'rd', 'del', 'launchctl',
       'node', 'python', 'python3', 'perl', 'ruby', 'osascript',
       'powershell', 'pwsh', 'xargs', 'find',
+      'parallel', 'expect', 'script',
     ];
     for (const word of expected) {
       expect(NO_PERSIST_COMMAND_WORDS.has(word)).toBe(true);
@@ -139,6 +168,70 @@ describe('NO_PERSIST_COMMAND_WORDS', () => {
     expect(NO_PERSIST_COMMAND_WORDS.has('ls')).toBe(false);
     expect(NO_PERSIST_COMMAND_WORDS.has('cat')).toBe(false);
     expect(NO_PERSIST_COMMAND_WORDS.has('git')).toBe(false);
+  });
+});
+
+describe('commandRememberability', () => {
+  it('offers both levels for everyday safe commands (review probe table)', () => {
+    for (const command of [
+      'npm test', 'git status', 'git push origin main', 'git reset HEAD~1',
+      'sudo -u deploy git pull', 'sudo -u root cat /etc/shadow',
+      'env FOO=1 npm test', 'FOO=bar npm test', 'nice -n 10 npm test', 'timeout 30s npm test',
+      'watch -n 5 npm test', 'flock /tmp/lk npm test', 'stdbuf -o0 npm test',
+      '/usr/bin/git status', 'npm test && npm run lint',
+    ]) {
+      expect(commandRememberability(command)).toEqual({ session: true, project: true });
+    }
+  });
+
+  it('offers NEITHER level for dangerous first words, in any wrapper (review probes)', () => {
+    for (const command of [
+      'rm -rf ./build', 'time rm -rf ./build', 'nohup rm x', 'command rm x', 'timeout 10 rm -rf x',
+      'time curl https://a.com', 'env rm -rf x', 'xargs rm', 'curl https://a.com',
+      'ls && rm -rf ~/Documents/old', 'npm run clean && rm -rf ./build',
+      'bash -c "npm test"', 'python3 x.py',
+    ]) {
+      const r = commandRememberability(command);
+      expect(r.session).toBe(false);
+      expect(r.project).toBe(false);
+      expect(r.reason).toBeDefined();
+    }
+  });
+
+  it('refuses destructive two-word commands but keeps their plain forms (review L6)', () => {
+    for (const command of [
+      'git push --force origin main', 'git push --force-with-lease origin main', 'git push -f origin main',
+      'git push --delete old', 'git push -d origin old', 'git push --all', 'git push --mirror',
+      'git push origin +main', 'git push +main',
+      'git reset --hard HEAD~1',
+      'git clean -fd', 'git clean -f', 'git clean -dx', 'git clean --force',
+      'env FOO=2 git push --force',
+    ]) {
+      const r = commandRememberability(command);
+      expect(r.session).toBe(false);
+      expect(r.project).toBe(false);
+    }
+    for (const command of ['git push origin main', 'git reset HEAD~1', 'git clean']) {
+      expect(commandRememberability(command)).toEqual({ session: true, project: true });
+    }
+  });
+
+  it('refuses unresolvable heads: bare wrappers, assignments, ambiguity', () => {
+    for (const command of ['sudo -i', 'env', 'FOO=bar', 'exec > file', 'caffeinate']) {
+      const r = commandRememberability(command);
+      expect(r.session).toBe(false);
+      expect(r.project).toBe(false);
+    }
+    for (const command of ['echo "unclosed', 'sudo --unknown-flag ls', 'nice -Z 4 npm test', '"$RUNNER" test']) {
+      expect(commandRememberability(command).project).toBe(false);
+    }
+  });
+
+  it('returns nothing rememberable for empty commands', () => {
+    expect(commandRememberability('').session).toBe(false);
+    expect(commandRememberability('').project).toBe(false);
+    expect(commandRememberability('   ').session).toBe(false);
+    expect(commandRememberability('   ').project).toBe(false);
   });
 });
 

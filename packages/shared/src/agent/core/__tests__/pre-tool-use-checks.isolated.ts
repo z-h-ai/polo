@@ -1686,6 +1686,9 @@ describe('shouldPromptInAskMode', () => {
     mockValidateConfigFileContent.mockImplementation(() => null);
     mockReadOnlyBashPatterns = [];
     mockPoloAiCliFlag = false;
+    // The step-1.5 describe's wiring tests push grants here; leaking them
+    // into THIS describe's memory-backed assertions suppresses cards.
+    mockRememberedGrants = [];
   });
 
   // --- File writes ---
@@ -2027,10 +2030,12 @@ describe('shouldPromptInAskMode', () => {
     }
 
     it('file_write card offers the file-level project grant and remember key', () => {
+      // POO-425 review L10: the project level needs a bound grant scope —
+      // these tests pass the in-memory scope via askMemory().
       const result = shouldPromptInAskMode('Write', { file_path: '/Users/test/report.md', content: 'x' }, pm, {
         workspaceRootPath: '/test',
         activeSourceSlugs: [],
-      });
+      }, undefined, undefined, askMemory());
 
       expect(result).not.toBeNull();
       if (!result) return;
@@ -2047,7 +2052,7 @@ describe('shouldPromptInAskMode', () => {
       const result = shouldPromptInAskMode('Write', { file_path: '/Users/test/a.md' }, pm, {
         workspaceRootPath: '/test',
         activeSourceSlugs: [],
-      });
+      }, undefined, undefined, askMemory());
 
       expect(result?.grant?.session).toBe(true);
       expect(result?.grant?.project).toBe(true);
@@ -2057,7 +2062,7 @@ describe('shouldPromptInAskMode', () => {
       const result = shouldPromptInAskMode('Bash', { command: 'npm install left-pad' }, pm, {
         workspaceRootPath: '/test',
         activeSourceSlugs: [],
-      });
+      }, undefined, undefined, askMemory());
 
       expect(result?.promptType).toBe('bash');
       expect(result?.grant?.project).toBe(true);
@@ -2070,7 +2075,7 @@ describe('shouldPromptInAskMode', () => {
       const result = shouldPromptInAskMode('Bash', { command }, pm, {
         workspaceRootPath: '/test',
         activeSourceSlugs: [],
-      });
+      }, undefined, undefined, askMemory());
 
       expect(result?.grant?.project).toBe(true);
       expect(result?.grant?.projectTarget).toEqual({ kind: 'command_exact', command });
@@ -2101,7 +2106,7 @@ describe('shouldPromptInAskMode', () => {
       const result = shouldPromptInAskMode('mcp__linear__createIssue', { title: 'Bug' }, pm, {
         workspaceRootPath: '/test',
         activeSourceSlugs: ['linear'],
-      });
+      }, undefined, undefined, askMemory());
 
       expect(result?.promptType).toBe('mcp_mutation');
       expect(result?.grant).toEqual({
