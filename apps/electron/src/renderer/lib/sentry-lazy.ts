@@ -174,11 +174,22 @@ export async function initErrorReportingSdk(): Promise<void> {
     // Known limit: captures routed through `captureReactException` above, and
     // the console replays (the console integration builds its own event),
     // carry the replay time — their paths cannot take a pre-built event.
+    //
+    // POO-420 item A: the hint MUST carry `originalException`. Only
+    // `Scope.captureException` adds it; `captureEvent` passes the hint
+    // through untouched, and without it (a) `LinkedErrors` returns
+    // immediately, so a queued error's `cause` chain would be lost
+    // (`aggregate-errors.js`), and (b) the client's "already caught" dedupe
+    // — which only runs when `hint.originalException` exists
+    // (`client.js`) — never marks or checks the error, so an explicitly
+    // captured error replayed later through `console.error` would deliver a
+    // SECOND event for it.
     const capturedAt: number = hints.timestamp
-    void eventFromException(defaultStackParser, error, toEventHint(hints)).then((event) => {
+    const replayHint = { ...toEventHint(hints), originalException: error }
+    void eventFromException(defaultStackParser, error, replayHint).then((event) => {
       if (!event) return
       event.timestamp = capturedAt
-      void captureEvent(event, toEventHint(hints))
+      void captureEvent(event, replayHint)
     })
   })
 }
