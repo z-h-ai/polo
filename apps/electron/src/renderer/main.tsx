@@ -2,12 +2,12 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { Provider as JotaiProvider, useAtomValue } from 'jotai'
 import { MotionConfig } from 'motion/react'
-import { toast } from 'sonner'
 import App from './App'
 import { RootErrorBoundary } from './components/RootErrorBoundary'
 import { captureException, installEarlyErrorHooks } from './lib/error-reporting'
 import { ThemeProvider } from './context/ThemeContext'
 import { windowWorkspaceIdAtom } from './atoms/sessions'
+import { BootFallbackNotice } from './components/BootFallbackNotice'
 import { Toaster } from '@/components/ui/sonner'
 import { loadChunkWithFreshUrl } from '@polo-ai/ui'
 import { setupI18nLazy, DEFAULT_UI_LANGUAGE } from '@polo-ai/shared/i18n'
@@ -43,10 +43,9 @@ if (!storedLanguage) {
   window.localStorage.setItem(STORED_LANGUAGE_KEY, DEFAULT_UI_LANGUAGE)
 }
 
-// POO-420 review item 6: the boot-time copy for the lazy-pack failure paths
-// is hardcoded bilingual BY CONSTRUCTION — the preferred language's pack just
-// failed to load, so a locale key could not be trusted to resolve it.
-const FELL_BACK_TO_ENGLISH_NOTICE = '界面语言包加载失败，已临时使用英文。The UI language pack failed to load. English is used for now.'
+// POO-420 review item 6: the boot-time copy for the fatal lazy-pack failure
+// page is hardcoded bilingual BY CONSTRUCTION — the preferred language's pack
+// just failed to load, so a locale key could not be trusted to resolve it.
 const FATAL_PACK_FAILURE_ZH = '应用界面文件加载失败，应用文件可能已损坏，请重新安装 Polo。'
 const FATAL_PACK_FAILURE_EN = 'The application UI files failed to load and may be corrupted. Please reinstall Polo.'
 
@@ -106,6 +105,12 @@ function Root() {
     <ThemeProvider activeWorkspaceId={workspaceId}>
       <App />
       <Toaster />
+      {/* Review item 6: the session fell back to English at boot — ONE
+          bilingual notice, fired from this sibling's mount effect (after the
+          Toaster above has subscribed; a same-tick `toast.warning` next to
+          `root.render()` never reaches sonner's subscribers and never
+          renders — see BootFallbackNotice). */}
+      <BootFallbackNotice fellBackToEnglish={bootFellBackToEnglish} />
     </ThemeProvider>
   )
 }
@@ -130,13 +135,6 @@ void i18nReady.then(() => {
       </RootErrorBoundary>
     </React.StrictMode>
   )
-
-  // Review item 6: the session fell back to English at boot — one bilingual
-  // notice. sonner's Toaster mounts with the commit above and its store keeps
-  // toasts created in the same tick, so this shows right after the first frame.
-  if (bootFellBackToEnglish) {
-    toast.warning(FELL_BACK_TO_ENGLISH_NOTICE)
-  }
 
   // POO-414 R5: warm the pinyin matcher once startup settles, so CJK search
   // upgrades from substring matching to the pinyin tiers without a visible miss
