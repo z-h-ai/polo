@@ -158,6 +158,18 @@ function ShellReplica({ children }: { children: React.ReactNode }) {
   return h('div', { 'data-testid': 'shell-replica' }, children)
 }
 
+/** A static two-level subtree pinned under the shell stand-in. Its leaf
+ * rendered exactly once (at mount) and its fiber is REUSED by every later
+ * commit — which is what makes it the pin for the PerformedWork read-and-
+ * clear: without the clear, the leaf's mount-time flag would survive on the
+ * committed tree and every later landing's walk would report it. */
+function Static({ children }: { children: React.ReactNode }) {
+  return h('div', { 'data-testid': 'static-band' }, children)
+}
+function StaticLeaf() {
+  return h('div', { 'data-testid': 'static-leaf' })
+}
+
 /** The Root replica (main.tsx Root): reads the shared workspace atom above
  * the shell, for the theme provider. */
 function RootReplica({ children }: { children: React.ReactNode }) {
@@ -222,6 +234,7 @@ function HarnessApp({ onReady, initial }: {
     h(ProvidersReplica, null,
       h(RootReplica, null,
         h(ShellReplica, null,
+          h(Static, null, h(StaticLeaf)),
           h(DriverHarness, { onReady, initial }),
           h(ChatLeaf, { sessionId: SESSION_ID })))))
 }
@@ -275,6 +288,10 @@ describe('POO-423 rule 03 — one text landing, one root commit, scoped re-rende
     expect(performedInLanding.has('ShellReplica')).toBe(false) // AppShell level untouched
     expect(performedInLanding.has('RootReplica')).toBe(false) // root level untouched
     expect(performedInLanding.has('ProvidersReplica')).toBe(false) // provider band untouched
+    // Pin on the read-and-clear: StaticLeaf re-rendered only at MOUNT, so its
+    // PerformedWork flag exists solely on re-cloned fibers — without the
+    // clear-after-read this walk would report the stale flag as a landing hit.
+    expect(performedInLanding.has('StaticLeaf')).toBe(false)
 
     root.unmount()
     container.remove()
