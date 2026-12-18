@@ -131,7 +131,11 @@ export async function initErrorReportingSdk(): Promise<void> {
         // `console.error` and the boundary's `componentDidCatch` run in the
         // same synchronous job, so waiting ONE macrotask here is enough for
         // the hints to have been recorded. An event with no later explicit
-        // capture finds no hints and goes out unchanged below.
+        // capture finds no hints and goes out unchanged below. The rescue
+        // window is exactly that one macrotask: an explicit capture issued
+        // later — say 60 ms after the `console.error` — finds this console
+        // event already gone out untagged (`auto.core.capture_console`) and
+        // is itself dropped as already caught.
         const firstException = event.exception?.values?.[0]
         const mechanismType = firstException?.mechanism?.type
         const original = (hint as { originalException?: unknown } | undefined)?.originalException
@@ -203,13 +207,24 @@ export async function initErrorReportingSdk(): Promise<void> {
   // The client is up: the facade may hand captures straight to the SDK and
   // replay whatever it queued while this chunk was loading.
   registerErrorReportingSdk((error, hints) => {
-    // Round 2 A1: a React root-boundary capture goes through the SDK's OWN
-    // `captureReactException`, which synthesizes the `React ErrorBoundary
-    // <name>` cause error from the component stack, links it as `error.cause`
-    // and sets the `react` context — the exact behavior of the
-    // `<Sentry.ErrorBoundary fallback={…}>` this replaces. (The component
-    // stack rides in the capture context's `react` context AND is set again
-    // by `captureReactException` itself through `scope.setContext` — applied
+    // Round 2 A1: a React root-boundary capture is routed through the SDK's
+    // OWN `captureReactException` — the exact call `<Sentry.ErrorBoundary>`
+    // makes. In production this capture itself never DELIVERS an event:
+    // React has already logged the same error object through `console.error`
+    // (its `logCaughtError` precedes `componentDidCatch`), that capture marked
+    // the error "already caught", and this explicit capture is dropped as a
+    // duplicate. What survives is `captureReactException`'s `setCause` side
+    // effect — the synthesized `React ErrorBoundary <name>` error linked as
+    // `error.cause` on the error object. The event that actually goes out is
+    // the console capture, rescued by the `beforeSend` merge above into ONE
+    // event whose only exception is the crash itself, carrying the boundary
+    // mechanism and the component stack (verified against the real SDK
+    // pipeline in `sentry-boundary-merge-real-sdk.isolated.ts`, case (v); only
+    // a boundary capture with NO preceding console.error — an order React
+    // never produces — would deliver through this route, as an event whose
+    // first exception is the synthesized cause error). (The component stack
+    // rides in the capture context's `react` context AND is set again by
+    // `captureReactException` itself through `scope.setContext` — applied
     // twice with the same value, which is harmless: the context ends up
     // identical whichever application the event processor reads.)
     if (hints.mechanism?.type === REACT_ERROR_BOUNDARY_MECHANISM_TYPE) {

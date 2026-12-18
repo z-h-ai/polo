@@ -185,9 +185,11 @@ const pendingInits = new WeakMap<I18nInstance, Promise<I18nInstance>>();
  * is the identity those objects DO share: it is public, exists from
  * construction on (unlike `store`, which appears only at init), and the
  * wrapper copies it by reference. The private `__original` marker react-i18next
- * tucks onto the wrapper is deliberately NOT used — it is not part of any
- * contract and has already changed shape once (it is absent from the copied
- * descriptors and re-defined non-enumerably).
+ * tucks onto the wrapper is deliberately NOT used: in react-i18next 17.0.2
+ * (`src/useTranslation.js`, `createI18nWrapper`) it is deleted from the copied
+ * descriptors and re-defined non-writable, non-enumerable and
+ * non-configurable — a private implementation detail, not part of any
+ * contract.
  */
 const lazyBackends = new WeakMap<I18nInstance["services"], BackendModule>();
 

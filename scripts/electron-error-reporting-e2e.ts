@@ -48,9 +48,13 @@
  *                    exact manifest chunk, and the parked count must be > 0:
  *                    an uncaught exception, an unhandled rejection and a
  *                    credential-carrying console.error. All three must arrive
- *                    scrubbed, with the global-handler mechanisms and the
- *                    capture order preserved; the console line must have
- *                    printed exactly once (the replay prints nothing).
+ *                    scrubbed, each exactly once, with the global-handler
+ *                    mechanisms; the console line must have printed exactly
+ *                    once (the replay prints nothing). No capture-ORDER
+ *                    assertion is made here — envelope arrival is transport
+ *                    completion order — so the replay order is pinned by the
+ *                    renderer unit tests
+ *                    (`apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`).
  * - `boundary` (POO-420 item B): on a signed-in workbench a component under
  *                    no nested boundary is crashed (an always-throwing
  *                    `useState` updater dispatched on a fiber reached from a
@@ -620,9 +624,11 @@ function tagsOf(event: Record<string, unknown>): Record<string, string> {
  * The markers/secrets here mirror the host's `runEarly` (kept in sync by the
  * shared e2e conventions; they live on both sides like the reporting ones).
  * Asserted: each of the three pre-load captures arrived EXACTLY ONCE,
- * scrubbed, with the global-handler mechanisms (`onerror` /
- * `onunhandledrejection`, `handled:false`) and the console capture as a
- * `console`-logger event, and every event carries a numeric timestamp.
+ * scrubbed, with the global-handler mechanisms
+ * (`auto.browser.global_handlers.onerror` /
+ * `auto.browser.global_handlers.onunhandledrejection`, `handled:false`) and
+ * the console capture as a `console`-logger event, and every event carries a
+ * numeric timestamp.
  * (POO-420 review item 5: NO capture-ORDER assertion lives here anymore —
  * see the block comment below `assertEarlyEnvelopes` for why the previous
  * timestamp comparison proved nothing — the replay ORDER is pinned
@@ -703,20 +709,23 @@ function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
   }
 
   // POO-420 review item 5 — NO capture-order assertion here. The previous
-  // ordering proof compared per-event timestamps, which proves nothing: SDK
-  // 10.x never reads a `hint.timestamp`, so replayed events carry the REPLAY
-  // time at millisecond granularity and `<=` is trivially true on ties (2 of
-  // 3 runs had the first two events in the same millisecond). The claimed
-  // alternative order evidence does not exist either: the comment below
-  // claimed the main process attaches a `sentry.event` breadcrumb to every
-  // forwarded event, but no `sentry.event` breadcrumb is produced anywhere
-  // in this SDK set (the string appears in no installed @sentry/* package —
-  // @sentry/browser/@sentry/core 10.x, @sentry/electron 7.x — nor in the app
-  // source; the only such breadcrumbs are the renderer SDK's own internal
-  // integration records, and they are not reproducible from the host side).
-  // Envelope POST arrival order is transport completion order anyway. The
-  // replay ORDER is therefore pinned where it is deterministic: the renderer
-  // unit tests in
+  // ordering proof compared per-event timestamps, which proves nothing: the
+  // replayed EXCEPTION events carry their ORIGINAL capture time (the replay
+  // path pre-builds each event and stamps `event.timestamp` with the queued
+  // record's time — `sentry-lazy.ts`), while the replayed console capture
+  // carries the REPLAY time (the console integration builds its own event), so
+  // the compared set mixes two clocks; and either way `<=` at millisecond
+  // granularity is trivially true on ties (2 of 3 runs had the first two
+  // events in the same millisecond). The claimed alternative order evidence
+  // does not exist either: the comment below claimed the main process attaches
+  // a `sentry.event` breadcrumb to every forwarded event, but no
+  // `sentry.event` breadcrumb is produced anywhere in this SDK set (the string
+  // appears in no installed @sentry/* package — @sentry/browser/@sentry/core
+  // 10.x, @sentry/electron 7.x — nor in the app source; the only such
+  // breadcrumbs are the renderer SDK's own internal integration records, and
+  // they are not reproducible from the host side). Envelope POST arrival
+  // order is transport completion order anyway. The replay ORDER is therefore
+  // pinned where it is deterministic: the renderer unit tests in
   // `apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`
   // assert the queue replays in capture order against the facade.
 }
