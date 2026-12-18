@@ -143,19 +143,20 @@ test('AdminClient wire contract accepts cancelled (PATCH body pinned)', async ()
   } finally { globalThis.fetch = originalFetch }
 })
 
-test('startup sweep (BILL-STOP-04): finishes unresolved journal runs unknown exactly once, skips quarantined and unacknowledged-receipt entries and respects its deadline', async () => {
+test('startup sweep (BILL-STOP-04): finishes unresolved journal runs unknown exactly once — admission-phase entries and receipts alike (round-2 M2) — skipping quarantined entries and respecting its deadline', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-sweep-')); dirs.push(dir)
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
   const orphanAdmission = randomUUID(), orphanReceipt = randomUUID(), unackedReceipt = randomUUID(), quarantined = randomUUID()
   outbox.stageAdmission(scope, orphanAdmission, admissionOf(randomUUID()))
   outbox.stageAdmission(scope, orphanReceipt, admissionOf(randomUUID()))
-  // Review F5: a receipt the server already answered `pending` IS a sweep
-  // candidate (acknowledged; only its settlement is outstanding)…
+  // Round-2 review M2: a receipt the server already answered `pending` IS a
+  // sweep candidate (acknowledged; only its settlement is outstanding)…
   const orphanReceiptKey = outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId: orphanReceipt, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.runId === orphanReceipt)!.admission.requestId, inputTokens: 1, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
   outbox.markPendingPoll(orphanReceiptKey, Date.now() + 60_000)
-  // …while a receipt whose report never landed is NOT: finishing first would
-  // make the server refuse the later report (run_finalized) and quarantine
-  // healthy usage.
+  // …and so is a receipt whose report never landed (round-2 M2 reverts F5's
+  // exclusion): polo-admin accepts a late report on the now-finalized run as
+  // pending (probe R1) and the existing pending-poll retires it, so the sweep
+  // must not strand the run behind the F3 latch.
   outbox.stageAdmission(scope, unackedReceipt, admissionOf(randomUUID()))
   outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId: unackedReceipt, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.runId === unackedReceipt)!.admission.requestId, inputTokens: 1, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
   const rejectedKey = outbox.stageAdmission(scope, quarantined, admissionOf(randomUUID()))
@@ -167,50 +168,58 @@ test('startup sweep (BILL-STOP-04): finishes unresolved journal runs unknown exa
   }
   const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
   const first = await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)
-  expect(first).toEqual({ swept: 2, failed: 0, remaining: 0 })
+  expect(first).toEqual({ swept: 3, failed: 0, remaining: 0 })
   expect(finishes.map(([, runId, input]) => [runId, input.status]).sort())
-    .toEqual([[orphanAdmission, 'unknown'], [orphanReceipt, 'unknown']].sort())
-  expect(finishes.map(([s]) => s)).toEqual([scope, scope])
+    .toEqual([[orphanAdmission, 'unknown'], [orphanReceipt, 'unknown'], [unackedReceipt, 'unknown']].sort())
+  expect(finishes.map(([s]) => s)).toEqual([scope, scope, scope])
   expect(finishes.some(([, runId]) => runId === quarantined)).toBe(false)
-  // Review F5 boundary: the never-acknowledged receipt is never finished.
-  expect(finishes.some(([, runId]) => runId === unackedReceipt)).toBe(false)
+  // Round-2 M2: the never-acknowledged receipt IS finished; the still-protected
+  // case is an entry whose report is in flight right now (the coordinator's
+  // live set) — pinned by the dedicated boundary test below.
   // A zero deadline sweeps nothing (bounded app-start behaviour), and a
   // follow-up sweep never re-finishes an already-swept run (review F3).
   expect(await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin, 0)).toEqual({ swept: 0, failed: 0, remaining: 0 })
-  expect(finishes).toHaveLength(2)
+  expect(finishes).toHaveLength(3)
   await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)
-  expect(finishes).toHaveLength(2)
+  expect(finishes).toHaveLength(3)
   // Without a transport (billing not wired) the sweep is a no-op.
   const bare = new AssistantBillingCoordinator(outbox, () => null)
   expect(await bare.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)).toEqual({ swept: 0, failed: 0, remaining: 0 })
 })
 
-test('startup sweep (review F5 boundary): >32 unacknowledged receipts are all left for their own report; only admission and pending-poll entries are swept', async () => {
+test('startup sweep boundary (round-2 M2): >32 unacknowledged receipts ARE swept; a run whose report is in flight right now is not', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-sweep-f5-')); dirs.push(dir)
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
-  // 33 receipts whose report never landed: finishing any of them 'unknown'
-  // before its first report is what produced the T3 false quarantines.
+  // 33 receipts whose report never landed are swept like any other orphan
+  // (round-2 M2 reverts F5's exclusion): polo-admin accepts their late reports
+  // as pending (probe R1) and the pending-poll retires them.
+  const receiptRuns: string[] = []
   for (let i = 0; i < 33; i++) {
     const runId = randomUUID()
+    receiptRuns.push(runId)
     outbox.stageAdmission(scope, runId, admissionOf(randomUUID()))
     outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.runId === runId)!.admission.requestId, inputTokens: 1, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
   }
-  // The only legitimate candidates: one admission-phase orphan and one
-  // receipt already acknowledged as `pending`.
   const admission = randomUUID()
   outbox.stageAdmission(scope, admission, admissionOf(randomUUID()))
-  const pendingRun = randomUUID()
-  outbox.stageAdmission(scope, pendingRun, admissionOf(randomUUID()))
-  const pendingKey = outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId: pendingRun, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.runId === pendingRun)!.admission.requestId, inputTokens: 1, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
-  outbox.markPendingPoll(pendingKey, Date.now() + 60_000)
   const finishes: FinishEvent[] = []
   const transport: AssistantBillingTransport = {
-    start: async () => {}, admit: async () => { throw new Error('never') }, report: async () => ({ settlement: 'confirmed' }), inspect: async () => ({ settlement: 'confirmed' }),
+    start: async () => {},
+    admit: async (_s, _runId, input) => ({ request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false }),
+    report: async () => ({ settlement: 'confirmed' }), inspect: async () => ({ settlement: 'confirmed' }),
     finish: async (s, runId, input) => { finishes.push([s, runId, input]) },
   }
   const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
-  expect(await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)).toEqual({ swept: 2, failed: 0, remaining: 0 })
-  expect(finishes.map(([, runId]) => runId).sort()).toEqual([admission, pendingRun].sort())
+  // One live in-flight run: beforeSend staged its admission and holds the key
+  // in the coordinator's live set — its report is in flight right now, which
+  // is exactly what the sweep must keep protecting.
+  const lease = await coordinator.hooks(scope, () => true).beforeSend(facts)
+  expect(await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)).toEqual({ swept: 34, failed: 0, remaining: 0 })
+  expect(finishes.map(([, runId]) => runId).sort()).toEqual([admission, ...receiptRuns].sort())
+  expect(finishes.some(([, runId]) => runId === lease.runId)).toBe(false)
+  // The in-flight run's own settlement closes it 'completed', as always.
+  await lease.complete(usableResult)
+  expect(finishes.filter(([, runId]) => runId === lease.runId)).toEqual([[scope, lease.runId, { status: 'completed' }]])
 })
 
 test('startup sweep counts transient finish failures without throwing and reports what remains (review F3)', async () => {
@@ -336,8 +345,9 @@ test('review F1: a run_finalized 409 on a run this client did NOT finish still q
 })
 
 // ---------------------------------------------------------------------------
-// Review F5 boundary (33 unacknowledged receipts) lives above with the sweep.
-// Review F6: registry coalescing/precedence and the retire holes.
+// Round-2 M2 sweep boundary (33 unacknowledged receipts / in-flight reports)
+// lives above with the sweep. Review F6: registry coalescing/precedence and
+// the retire holes.
 // ---------------------------------------------------------------------------
 
 test('review F6a: concurrent stop+quit coalesce onto ONE PATCH — no second PATCH while one is on the wire', async () => {
@@ -478,4 +488,188 @@ test('review F4: retryPendingFinishes re-attempts only requested-but-unacked run
   expect(runs.pendingFinishEntries()).toEqual([])
   // Only the requested run closed; the never-requested mid-turn run stays live.
   expect(runs.activeRunIds()).toEqual(['run-mid-turn'])
+})
+
+// ---------------------------------------------------------------------------
+// Round-2 review M1: stop/delete/quit landing INSIDE the start→admit window.
+// The session registry's finish finalizes the run while beforeSend is still
+// between start and admit, so the catch's compensation finish('failed') gets
+// run_finalized 409. When OUR OWN finish caused that 409 (the tracked finisher
+// recorded self-finalized), the admission entry is discarded immediately — the
+// client never received an admission, so no usage can exist, and leaving the
+// entry made every recover round probe the dead run (inspect 404 → probe 409 →
+// finish_transient ×3) until not_found_exhausted quarantined a healthy entry.
+// ---------------------------------------------------------------------------
+
+/** Admit never lands (window open); inspect 404s and the probe finish 409s —
+ * exactly the dead-run probe loop the reviewer reproduced on polo-admin. */
+function setupWindowTransport(finishes: FinishEvent[]) {
+  let releaseAdmit: () => void = () => {}
+  const admitGate = new Promise<void>(resolve => { releaseAdmit = resolve })
+  let startedRunId = ''
+  const transport: AssistantBillingTransport = {
+    start: async (_s, input) => { startedRunId = input.runId },
+    admit: async () => { await admitGate; throw new Error('admit interrupted inside the start→admit window') },
+    report: async () => { throw new Error('never') },
+    inspect: async () => { throw new AdminError('no such admission', 'NOT_FOUND', { status: 404 }) },
+    finish: async (s, runId, input) => {
+      finishes.push([s, runId, input])
+      // The run was already terminal (finished by the stop, or by another
+      // instance / the server timeout in the foreign case) → 409.
+      if (input.status === 'failed') throw finalized409()
+    },
+  }
+  return { transport, releaseAdmit, startedRunId: () => startedRunId }
+}
+
+test('round-2 M1: a stop inside the start→admit window discards the admission entry cleanly (no rejected, no quarantine event, capacity freed)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m1-window-')); dirs.push(dir)
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m1-window-diag-')); dirs.push(diagDir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const finishes: FinishEvent[] = []
+  const window = setupWindowTransport(finishes)
+  const coordinator = new AssistantBillingCoordinator(outbox, () => window.transport)
+  const runs = new AssistantBillingSessionRunRegistry()
+  const sending = coordinator.hooks(scope, () => true, runs).beforeSend(facts)
+  // The run is tracked right after start; the admit is still parked on the
+  // gate — the USER STOP lands inside the window.
+  while (runs.activeRunIds().length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+  const runId = window.startedRunId()
+  expect(await runs.finishRun(runId, 'cancelled')).toBe(true)
+  expect(finishes.map(([, , input]) => input.status)).toEqual(['cancelled'])
+  window.releaseAdmit()
+  await expect(sending).rejects.toThrow('admit interrupted')
+  // The compensation 'failed' hit the run our own stop already finalized
+  // (409) — recorded self-finalized at track time — so the entry was
+  // discarded at the source, before any recover round could probe it.
+  expect(finishes.map(([, , input]) => input.status)).toEqual(['cancelled', 'failed'])
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(readdirSync(dir)).toHaveLength(0)
+    expect(readQuarantineEvents()).toHaveLength(0)
+  } finally { disableDiagLog() }
+})
+
+test('round-2 M1: the same window WITHOUT self-finalization (another instance finalized) keeps the quarantine semantics', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m1-foreign-')); dirs.push(dir)
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m1-foreign-diag-')); dirs.push(diagDir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const finishes: FinishEvent[] = []
+  const window = setupWindowTransport(finishes)
+  // No registry: nobody in THIS process terminal-finished the run (another
+  // instance / the server timeout finalized it). The compensation finish's
+  // 409 must NOT discard the entry (review M3: that finalizer is outside the
+  // self-finalized audit scope).
+  const coordinator = new AssistantBillingCoordinator(outbox, () => window.transport)
+  const sending = coordinator.hooks(scope, () => true).beforeSend(facts)
+  window.releaseAdmit()
+  await expect(sending).rejects.toThrow('admit interrupted')
+  expect(finishes.map(([, , input]) => input.status)).toEqual(['failed'])
+  // The entry SURVIVES the compensation finish's 409 — it keeps the shared
+  // quarantine semantics, exactly the M1 test's counterfactual.
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    // The reviewer's mechanism, driven deterministically with an injected
+    // clock (probe rounds are backoff-separated in production): inspect 404 →
+    // probe finish 409 → finish_transient ×3 → not_found_exhausted.
+    let clock = 1_000_000
+    const timed = new AssistantBillingCoordinator(outbox, () => window.transport, () => clock, () => 0.5)
+    for (let round = 0; round < 2; round++) {
+      await timed.recover(scope.accountId, scope.adminOrigin)
+      clock += 3 * 60 * 60 * 1000
+      expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    }
+    await timed.recover(scope.accountId, scope.adminOrigin)
+    expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    const events = readQuarantineEvents()
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ kind: 'rejected', phase: 'admission', reason: 'not_found_exhausted', attempts: 3, errorCode: 'NOT_FOUND', status: 404 })
+  } finally { disableDiagLog() }
+})
+
+test('round-2 M3: a sweep whose finish attempt is answered 409 (another instance finalized) does not claim self-finalization — the entry still quarantines', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m3-sweep409-')); dirs.push(dir)
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m3-sweep409-diag-')); dirs.push(diagDir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const finishes: FinishEvent[] = []
+  const runId = randomUUID()
+  outbox.stageAdmission(scope, runId, admissionOf(randomUUID()))
+  outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.runId === runId)!.admission.requestId, inputTokens: 1, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
+  const transport: AssistantBillingTransport = {
+    start: async () => {}, admit: async () => { throw new Error('never') },
+    report: async () => { throw finalized409() }, inspect: async () => ({ settlement: 'pending' }),
+    finish: async (s, r, input) => {
+      finishes.push([s, r, input])
+      // Another process / the server timeout finalized the run before our
+      // sweep attempt → the sweep's finish is refused.
+      if (input.status === 'unknown') throw finalized409()
+    },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
+  expect(await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)).toEqual({ swept: 1, failed: 0, remaining: 0 })
+  expect(finishes).toEqual([[scope, runId, { status: 'unknown' }]])
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    // The entry's later report lands on the foreign-finalized run → 409. Under
+    // the pre-M3 behaviour the sweep's 409 branch claimed self-finalization and
+    // this retired SILENTLY; the shared quarantine semantics must hold instead.
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    const events = readQuarantineEvents()
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ kind: 'rejected', phase: 'receipt', source: 'assistant', errorCode: 'run_finalized', status: 409 })
+  } finally { disableDiagLog() }
+})
+
+test('round-2 M4: a synchronously-throwing finisher clears the attempt — the second finish retries on the wire', async () => {
+  const f = setup('pending')
+  const runs = new AssistantBillingSessionRunRegistry()
+  let syncThrows = true
+  runs.track('run-sync-throw', status => {
+    if (syncThrows) throw new Error('sync transport failure')
+    return f.transport.finish(scope, 'run-sync-throw', { status })
+  })
+  expect(await runs.finishRun('run-sync-throw', 'cancelled')).toBe(false)
+  syncThrows = false
+  // Without the attempt deferral (review M4) the second call coalesced onto
+  // the stranded settled attempt and never reached the wire.
+  expect(await runs.finishRun('run-sync-throw', 'cancelled')).toBe(true)
+  expect(f.finishes).toEqual([[scope, 'run-sync-throw', { status: 'cancelled' }]])
+  expect(runs.activeRunIds()).toHaveLength(0)
+})
+
+test('round-2 M5: consecutive failed finish attempts are capped at 10 — the registry stops retrying with one counts-only diag line', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-m5-cap-')); dirs.push(dir)
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-assistant-m5-cap-diag-')); dirs.push(diagDir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  let attempts = 0
+  const transport: AssistantBillingTransport = {
+    start: async () => {},
+    admit: async (_s, _runId, input) => ({ request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false }),
+    report: async () => ({ settlement: 'pending' }), inspect: async () => ({ settlement: 'pending' }),
+    finish: async () => { attempts++; throw new AdminError('channel offline', 'NETWORK_ERROR') },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
+  const runs = new AssistantBillingSessionRunRegistry()
+  const lease = await coordinator.hooks(scope, () => true, runs).beforeSend(facts)
+  await lease.complete(interruptedResult)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    // Stop / quit / recover-tick retries share one counter (ASSISTANT_BILLING_FINISH_RETRY_CAP = 10).
+    for (let i = 0; i < 10; i++) expect(await runs.finishRun(lease.runId, 'cancelled')).toBe(false)
+    expect(attempts).toBe(10)
+    // Capped: the run left the registry — no further retries from stop/quit/tick.
+    expect(runs.activeRunIds()).toHaveLength(0)
+    expect(runs.pendingFinishEntries()).toHaveLength(0)
+    expect(await runs.retryPendingFinishes()).toEqual([])
+    expect(await runs.finishAll('cancelled')).toEqual([])
+    expect(attempts).toBe(10)
+    const events = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>).filter(record => record.event === 'billing_finish_retry_capped')
+    expect(events).toEqual([expect.objectContaining({ attempts: 10 })])
+  } finally { disableDiagLog() }
 })

@@ -100,6 +100,11 @@ const EVENT_FIELDS = {
   // requestId, receipt or journal key. `remaining` > 0 means the sweep stays
   // pending and the 30 s recover tick re-attempts it.
   billing_sweep_outcome: ['swept', 'failed', 'remaining'],
+  // POO-424 (round-2 review M5): ONE line when a run's consecutive
+  // unacknowledged finish attempts reach the retry cap and the session
+  // registry stops retrying (the server's 12–24 h timeout settlement is the
+  // backstop). Counts only — never a runId, requestId, receipt or journal key.
+  billing_finish_retry_capped: ['attempts'],
   // POO-288: a locally rejected credential-proxy request (never a plain client
   // cancel — those stay silent). `reason` is the caller-side sanitised message
   // (fixed text or scrubbed/pathless summary), `status` the HTTP status the

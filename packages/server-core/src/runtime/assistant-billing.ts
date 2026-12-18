@@ -44,6 +44,13 @@ const assistantFinishResponseSchema = billingRuntimeFinishResponseSchema.shape.r
 const ASSISTANT_BILLING_SWEEP_MAX = 64
 const ASSISTANT_BILLING_SWEEP_DEADLINE_MS = 10_000
 
+/** POO-424 (round-2 review M5): bound on CONSECUTIVE unacknowledged finish
+ * attempts per run (stop / quit / sweep / recover-tick retries share one
+ * counter). Past the cap the registry stops retrying and writes one counts-only
+ * diag line; the server's 12–24 h timeout settlement remains the documented
+ * backstop that finally releases the run's in-flight admission slot. */
+const ASSISTANT_BILLING_FINISH_RETRY_CAP = 10
+
 /** POO-256: quarantines (rejected/conflict) were completely invisible — one
  * bounded diag line makes them observable. POO-247: the event shape is built
  * by the shared `buildBillingQuarantineDiagEvent` so both recovery paths write
@@ -80,19 +87,6 @@ function isTerminalFinishOutcome(error: unknown): boolean {
   return error instanceof AdminError && error.errorCode === 'run_finalized' && error.status === 409
 }
 
-/** POO-424: session-scoped registry of the billing runs a chat session started
- * and whose terminal finish has not been acknowledged yet. The chat (pi) path
- * opens one run per admitted model request inside `hooks().beforeSend`; when a
- * turn is stopped, the worker dies or the app quits, those runs previously
- * stayed `running` server-side (their interrupted usage only converges through
- * the pending-poll settlement) and kept occupying the per-user+space in-flight
- * admission limit. This mirrors the per-session `startRun`/`finishRun` pattern
- * of app-sdk-session.ts at the hooks layer: SessionManager owns one registry
- * per session and finishes its runs with 'cancelled' on user stop, 'unknown'
- * on worker exit / quit, and the startup sweep clears journal orphans.
- * Every finish is idempotent (a retired or already-finished run is a no-op)
- * and never throws: a failed attempt stays tracked so a later stop/quit/sweep
- * can retry, while the journal recovery keeps owning the receipt. */
 /** POO-424 (review F6a): coalescing precedence when several terminal statuses
  * race for one run (user stop vs worker exit vs quit). `cancelled` is the
  * user's explicit decision and must never degrade to failed/unknown; `failed`
@@ -113,7 +107,24 @@ interface TrackedAssistantBillingRun {
   /** The attempt currently on the wire, if any: concurrent requests coalesce
    * onto it instead of firing a second PATCH (review F6a). */
   attempt?: Promise<boolean>
+  /** Round-2 review M5: consecutive unacknowledged finish attempts (any
+   * status). Reaching ASSISTANT_BILLING_FINISH_RETRY_CAP drops the run from
+   * the registry — no further stop/quit/sweep/tick retries. */
+  failedFinishAttempts?: number
 }
+/** POO-424: session-scoped registry of the billing runs a chat session started
+ * and whose terminal finish has not been acknowledged yet. The chat (pi) path
+ * opens one run per admitted model request inside `hooks().beforeSend`; when a
+ * turn is stopped, the worker dies or the app quits, those runs previously
+ * stayed `running` server-side (their interrupted usage only converges through
+ * the pending-poll settlement) and kept occupying the per-user+space in-flight
+ * admission limit. This mirrors the per-session `startRun`/`finishRun` pattern
+ * of app-sdk-session.ts at the hooks layer: SessionManager owns one registry
+ * per session and finishes its runs with 'cancelled' on user stop, 'unknown'
+ * on worker exit / quit, and the startup sweep clears journal orphans.
+ * Every finish is idempotent (a retired or already-finished run is a no-op)
+ * and never throws: a failed attempt stays tracked so a later stop/quit/sweep
+ * can retry, while the journal recovery keeps owning the receipt. */
 export class AssistantBillingSessionRunRegistry {
   private readonly live = new Map<string, TrackedAssistantBillingRun>()
   track(runId: string, finish: (status: AssistantBillingFinishStatus) => Promise<unknown>): void {
@@ -154,32 +165,49 @@ export class AssistantBillingSessionRunRegistry {
     // unknown — the user's explicit stop must never degrade to a quit's
     // unknown; `completed` never enters this race (the settlement path retires
     // the run directly, never through the registry).
-    entry.attempt ??= this.runFinishAttempt(runId, entry)
+    // Round-2 review M4: clear the attempt through a `.finally` REACTION, not
+    // a `finally` block inside the attempt body. A synchronously-throwing
+    // finisher settles the attempt body BEFORE the `??=` below stores the
+    // promise; a reaction always runs AFTER that assignment, so the stranded
+    // settled promise is still cleared and the next finish retries. The
+    // attempt body itself still starts synchronously, preserving the F6a
+    // coalescing/precedence ordering for statuses that arrive while a dispatch
+    // is pending.
+    entry.attempt ??= this.runFinishAttempt(runId, entry).finally(() => { entry.attempt = undefined })
     return entry.attempt
   }
   private async runFinishAttempt(runId: string, entry: TrackedAssistantBillingRun): Promise<boolean> {
-    try {
-      for (;;) {
-        const requested = entry.requested
-        // Retired meanwhile (its own settlement/recovery path) or nothing left.
-        if (requested === undefined || !this.live.has(runId)) return false
-        const sent = requested
-        try {
-          await entry.finish(requested)
-          this.settleTracked(runId, entry)
-          return true
-        } catch (error) {
-          // A run_finalized 409 means the run is terminal server-side — closed.
-          if (isTerminalFinishOutcome(error)) { this.settleTracked(runId, entry); return true }
-          // Transient: `requested` stays remembered for the recover tick
-          // (review F4) and a later stop/quit/sweep. Loop ONLY for a
-          // higher-precedence status that arrived while this attempt was on
-          // the wire; otherwise stop here.
-          const pending = entry.requested
-          if (pending === undefined || FINISH_STATUS_PRECEDENCE[pending] <= FINISH_STATUS_PRECEDENCE[sent]) return false
+    for (;;) {
+      const requested = entry.requested
+      // Retired meanwhile (its own settlement/recovery path) or nothing left.
+      if (requested === undefined || !this.live.has(runId)) return false
+      const sent = requested
+      try {
+        await entry.finish(requested)
+        this.settleTracked(runId, entry)
+        return true
+      } catch (error) {
+        // A run_finalized 409 means the run is terminal server-side — closed.
+        if (isTerminalFinishOutcome(error)) { this.settleTracked(runId, entry); return true }
+        // Round-2 review M5: count consecutive unacknowledged attempts; at
+        // the cap drop the run from the registry (no further stop/quit/sweep/
+        // tick retries) with one counts-only diag line — the server's
+        // 12–24 h timeout settlement remains the backstop.
+        const failures = (entry.failedFinishAttempts ?? 0) + 1
+        entry.failedFinishAttempts = failures
+        if (failures >= ASSISTANT_BILLING_FINISH_RETRY_CAP) {
+          writeDiagEvent({ event: 'billing_finish_retry_capped', attempts: failures })
+          this.live.delete(runId)
+          return false
         }
+        // Transient: `requested` stays remembered for the recover tick
+        // (review F4) and a later stop/quit/sweep. Loop ONLY for a
+        // higher-precedence status that arrived while this attempt was on
+        // the wire; otherwise stop here.
+        const pending = entry.requested
+        if (pending === undefined || FINISH_STATUS_PRECEDENCE[pending] <= FINISH_STATUS_PRECEDENCE[sent]) return false
       }
-    } finally { entry.attempt = undefined }
+    }
   }
   private settleTracked(runId: string, entry: TrackedAssistantBillingRun): void {
     entry.requested = undefined
@@ -264,6 +292,14 @@ export class AssistantBillingCoordinator {
   }
   private hasSelfFinalized(scope: AssistantBillingJournalScope, runId: string): boolean {
     return this.selfFinalizedRuns.has(AssistantBillingCoordinator.selfFinalizedKey(scope, runId))
+  }
+  /** POO-424 (round-2 review M7): the journal entry that carried this run left
+   * the outbox (discarded or settled) — no recovery operation can ever touch
+   * the run again, so drop its self-finalized marker (and any sweep-ledger
+   * key) instead of holding it for the rest of the process lifetime. */
+  private forgetFinishedRun(scope: AssistantBillingJournalScope, runId: string, key?: string): void {
+    this.selfFinalizedRuns.delete(AssistantBillingCoordinator.selfFinalizedKey(scope, runId))
+    if (key !== undefined) this.sweepFinishedKeys.delete(key)
   }
   /** POO-424 (review F6b): a run was just finalized outside the session
    * lifecycle (recovery settle, sweep finish) — drop it from every known
@@ -354,11 +390,32 @@ export class AssistantBillingCoordinator {
             // request can have been sent. A transient admission failure can still
             // finish authoritatively with no charge. Retire only that exact run's
             // validated terminal acknowledgement, never a 404 or missing receipt.
-            const finished = await transport.finish(scope, runId, { status: 'failed' })
-              .then(value => assistantFinishResponseSchema.safeParse(value))
-              .catch(() => null)
-            if (started && finished?.success && finished.data.runId === runId
-              && finished.data.settlement === 'no_charge') this.outbox.discardRejectedAdmission(key)
+            // Round-2 review M1: stop/delete/quit can land INSIDE this
+            // start→admit window — the session registry's finish (recorded
+            // self-finalized at track time above) finalizes the run while the
+            // admit is still in flight, so THIS compensation finish answers
+            // run_finalized 409. The client never received an admission, so no
+            // usage can exist for the run: discard the admission entry
+            // immediately instead of leaving it to recover, where every round
+            // would probe the dead run (inspect 404 → probe 409 → recorded
+            // finish_transient) until not_found_exhausted marks it rejected
+            // with a false quarantine event. A 409 from a finalizer this
+            // process did not issue (another instance, server timeout) is not
+            // recorded as self-finalized (round-2 review M3) and keeps the
+            // shared quarantine semantics below.
+            let compensation: 'no_charge' | 'self_finalized' | null = null
+            try {
+              const value = await transport.finish(scope, runId, { status: 'failed' })
+              const parsed = assistantFinishResponseSchema.safeParse(value)
+              if (parsed.success && parsed.data.runId === runId && parsed.data.settlement === 'no_charge') compensation = 'no_charge'
+            } catch (error) {
+              if (isTerminalFinishOutcome(error) && this.hasSelfFinalized(scope, runId)) compensation = 'self_finalized'
+            }
+            if (started && compensation !== null) {
+              this.outbox.discardRejectedAdmission(key)
+              // Round-2 review M7: the entry is gone — drop the run's markers.
+              this.forgetFinishedRun(scope, runId)
+            }
           }
         } finally {
           // Keep the original key live through its terminal HTTP acknowledgement:
@@ -410,6 +467,8 @@ export class AssistantBillingCoordinator {
       // A late usable observation must not turn unknown/cancelled into completed.
       this.outbox.applySettlement(key, 'no_charge')
       this.recordRequestSuccess(key, scope)
+      // Round-2 review M7: the entry left the journal — drop the run's markers.
+      this.forgetFinishedRun(scope, receipt.runId, key)
       // POO-424 (review F6b): platform_absorbed IS the terminal — the session
       // registry must drop the run or stop/quit would re-PATCH a closed run.
       onFinished?.()
@@ -424,6 +483,8 @@ export class AssistantBillingCoordinator {
     onFinished?.()
     this.outbox.applySettlement(key, settlement)
     this.recordRequestSuccess(key, scope)
+    // Round-2 review M7: the entry left the journal — drop the run's markers.
+    this.forgetFinishedRun(scope, receipt.runId, key)
     onSettled?.(settlement)
   }
   /** POO-256: any HTTP 200 answer — a `pending` one included — is one
@@ -488,6 +549,8 @@ export class AssistantBillingCoordinator {
               this.channelBackoff.recordSuccess(channelKey)
               // POO-424 (review F6b): recovery-settled → retire from registries.
               this.retireTrackedRun(entry.runId)
+              // Round-2 review M7: the entry left the journal — drop the run's markers.
+              this.forgetFinishedRun(entry.scope, entry.runId, entry.key)
             }
             // keep_queued: the inspect answered without a settlement — the
             // entry stays queued with its existing clocks.
@@ -506,6 +569,8 @@ export class AssistantBillingCoordinator {
             this.outbox.discardFinalizedEntry(entry.key)
             // The server answered over a working channel — reset the entry's clocks.
             this.recordRequestSuccess(entry.key, entry.scope)
+            // Round-2 review M7: the entry is gone — drop the run's markers.
+            this.forgetFinishedRun(entry.scope, entry.runId, entry.key)
             continue
           }
           // POO-247 BRC-01/03/06: ONE shared decision — no path-local status
@@ -544,7 +609,10 @@ export class AssistantBillingCoordinator {
               // admission and a lost finish response. A 404 from the finish
               // itself proves the run never existed (immediate quarantine);
               // anything else counts one persisted attempt towards the
-              // bounded quarantine.
+              // bounded quarantine. This probe NEVER records self-finalization
+              // (round-2 review M3): a run_finalized 409 here is another
+              // finalizer's — the run was merely probed, not finished by this
+              // process — so the entry keeps the quarantine semantics.
               const attempted = await this.transport()!.finish(entry.scope, entry.runId, { status: 'failed' })
                 .then((value): { kind: 'parsed'; result: ReturnType<typeof assistantFinishResponseSchema.safeParse> } => ({ kind: 'parsed', result: assistantFinishResponseSchema.safeParse(value) }))
                 .catch((finishError: unknown): { kind: 'error'; error: unknown } => ({ kind: 'error', error: finishError }))
@@ -560,6 +628,8 @@ export class AssistantBillingCoordinator {
                 // further for it (the old code fell through into the original
                 // error's classification and re-recorded a discarded key).
                 this.entryBackoff.clear(entry.key)
+                // Round-2 review M7: the entry is gone — drop the run's markers.
+                this.forgetFinishedRun(entry.scope, entry.runId, entry.key)
                 break
               }
               this.applyNotFoundOutcome(probe, hasReceipt, entry.key, error)
@@ -600,14 +670,19 @@ export class AssistantBillingCoordinator {
    * (verified ~1 minute) instead of the run holding an in-flight admission
    * slot until the timeout settlement. Journal entries keep their own recovery
    * semantics untouched: after the sweep, the receipt path converges through
-   * the existing report/recovery — and since the sweep's own finish is
+   * the existing report/recovery — and since an acknowledged sweep finish is
    * recorded as self-finalized (review F1), a follow-up 409 on such an entry
-   * retires it silently instead of quarantining it.
-   * Review F5: the sweep NEVER finishes a run whose receipt the server has not
-   * acknowledged yet — the finish would make the server refuse the entry's
-   * later report (run_finalized) and quarantine healthy usage. Only
-   * admission-phase entries (no receipt at all) and receipts already
-   * acknowledged as `pending` (recovery.pendingPoll) are swept.
+   * retires it silently instead of quarantining it (a 409 ON the sweep attempt
+   * is another finalizer's — round-2 review M3 — and is not recorded).
+   * Receipts are swept regardless of acknowledgement (round-2 review M2,
+   * reverting F5's exclusion): polo-admin probes (review R1) showed a late
+   * report on a terminal run is ACCEPTED as pending and the existing
+   * pending-poll retires it cleanly, so an unacknowledged receipt needs no
+   * protection from the sweep — excluding it could strand the run for the
+   * server's whole 12–24 h timeout behind the F3 latch (the sweep latches off
+   * before the receipt ever becomes a poll candidate). The in-flight boundary
+   * is the coordinator's live set: a run whose report is in flight right now
+   * is never swept.
    * Bounded: at most ASSISTANT_BILLING_SWEEP_MAX finishes within the deadline;
    * a run_finalized 409 counts as already closed. `remaining` reports the
    * candidates left unswept (review F3: the module tick retries while > 0).
@@ -621,7 +696,7 @@ export class AssistantBillingCoordinator {
     if (!transport) return { swept: 0, failed: 0, remaining: 0 }
     const deadline = this.now() + deadlineMs
     const entries = this.outbox.entries(accountId, adminOrigin)
-      .filter(entry => (entry.phase === 'admission' || (entry.phase === 'receipt' && entry.recovery?.pendingPoll === true))
+      .filter(entry => (entry.phase === 'admission' || entry.phase === 'receipt')
         && !this.live.has(entry.key) && !this.sweepFinishedKeys.has(entry.key))
     let swept = 0, failed = 0
     for (const entry of entries) {
@@ -634,8 +709,13 @@ export class AssistantBillingCoordinator {
         this.sweepFinishedKeys.add(entry.key)
       } catch (error) {
         if (isTerminalFinishOutcome(error)) {
+          // Round-2 review M3: the 409 says someone ELSE finalized the run
+          // (another process, the server timeout) — this process's sweep did
+          // NOT finish it, so it must NOT be recorded as self-finalized; a
+          // later 409 on this entry keeps the shared quarantine semantics.
+          // The run IS closed, so it counts as swept, leaves the registries
+          // and enters the sweep ledger (never re-PATCHed).
           swept++
-          this.noteSelfFinalized(entry.scope, entry.runId)
           this.retireTrackedRun(entry.runId)
           this.sweepFinishedKeys.add(entry.key)
           continue

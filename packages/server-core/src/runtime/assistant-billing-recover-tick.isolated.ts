@@ -142,6 +142,55 @@ test('review F4: the tick re-attempts an un-acked stop finish once the transport
   expect(runs.activeRunIds()).toHaveLength(0)
 })
 
+test('round-2 M2: an unacknowledged receipt is swept by the latch round itself — settling to pendingPoll later cannot strand it', async () => {
+  finishCalls.length = 0
+  const orphanRun = randomUUID()
+  stageOrphan(orphanRun)
+  const orphanKey = outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId: orphanRun, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.runId === orphanRun)!.admission.requestId, inputTokens: 1, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
+  // The report answers a settlement-less 200 while the sweep latch is on
+  // (keep_queued — no pendingPoll yet), so the receipt is UNACKNOWLEDGED at
+  // sweep time. Under F5's exclusion the latch round skipped it and latched
+  // off; once it settled to pendingPoll nothing ever swept the run again and
+  // it held its in-flight admission slot for the server's whole 12–24 h
+  // timeout (the review's stranding scenario).
+  let reportAnswer: 'queued' | 'pending' = 'queued'
+  let inspectAnswer: 'pending' | 'confirmed' = 'pending'
+  const m2Transport: AssistantBillingTransport = {
+    start: async () => {},
+    admit: async () => { throw new Error('never') },
+    report: async () => (reportAnswer === 'pending' ? { settlement: 'pending' as const } : {}),
+    inspect: async () => ({ settlement: inspectAnswer }),
+    finish: async (_s, runId, input) => { finishCalls.push({ runId, status: input.status }) },
+  }
+  enableDiagLog({ filePath: join(diagDir, 'diag-m2.log') })
+  try {
+    setAssistantBillingTransport(m2Transport, sessionProvider)
+    // Explicit sweep request (what the first wiring does): the latch round
+    // runs while the receipt is still unacknowledged… (the file's journal
+    // also carries the F4 test's pendingPoll leftover — scope to this run).
+    await assistantBillingRecoverTick(true)
+    expect(finishCalls.filter(call => call.runId === orphanRun)).toEqual([{ runId: orphanRun, status: 'unknown' }])
+    // …and latches off; only NOW does the receipt settle to pendingPoll.
+    reportAnswer = 'pending'
+    await assistantBillingRecoverTick()
+    expect(outbox.entries(scope.accountId, scope.adminOrigin).find(e => e.key === orphanKey)!.recovery?.pendingPoll).toBe(true)
+    // The pending-poll then retires the entry cleanly — no stranding, no
+    // quarantine, and the run's slot was released by the sweep finish above.
+    outbox.markPendingPoll(orphanKey, Date.now() - 61_000)
+    inspectAnswer = 'confirmed'
+    await assistantBillingRecoverTick()
+    expect(outbox.entries(scope.accountId, scope.adminOrigin).some(e => e.key === orphanKey)).toBe(false)
+    expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.event === 'billing_entry_quarantined')).toHaveLength(0)
+    // Sweep finish + the pending-poll's finishAfterSettlement, nothing else.
+    expect(finishCalls.filter(call => call.runId === orphanRun)).toEqual([
+      { runId: orphanRun, status: 'unknown' },
+      { runId: orphanRun, status: 'unknown' },
+    ])
+  } finally { disableDiagLog() }
+})
+
 afterAll(() => {
   setAssistantBillingRecoverTickSubscriber(undefined)
   rmSync(root, { recursive: true, force: true })
