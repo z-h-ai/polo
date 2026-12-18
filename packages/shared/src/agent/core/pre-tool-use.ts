@@ -53,12 +53,15 @@ import type { PrerequisiteCheckResult } from './prerequisite-manager.ts';
 import { rewriteBashWithRtk } from './rtk-rewrite.ts';
 import {
   classifyLocalToolCall,
+  commandLeavesForLocationMemory,
   normalizeAccessPath,
   type DesignatedPathStore,
+  type LocalAccessTarget,
   type RememberedFolderStore,
+  type SimpleCommand,
 } from './local-access-scope.ts';
 import { detectCatastrophicCommand, type StatFn } from './catastrophic-command.ts';
-import { commandHeads } from './command-head.ts';
+import { commandHead } from './command-head.ts';
 import {
   commandGrantKey,
   commandRememberability,
@@ -932,28 +935,114 @@ function evaluateCatastrophicCommand(
  * POO-425 (review r2 Q-C ruling): a Bash location card whose command deletes,
  * moves or copies must ask EVERY time — 「这次对话都允许」 on such a card would
  * exempt later deletes of the same location for the whole session. Real head
- * words come from the shared resolver (`commandHeads`, wrapper words and
+ * words come from the shared resolver (`commandHead`, wrapper words and
  * their options included), so `time rm …`, `sudo mv …` count too.
+ *
+ * POO-425 (review r3 中): the verdict used to read only the TOP-LEVEL
+ * segment heads, so `bash -c "rm -rf …"`, heredoc-fed `rm`, `find …
+ * -delete`, `find … | xargs rm`, `busybox rm`, `echo $(rm …)`, write
+ * redirects and `sed -i` slipped past it. It now walks the classifier's own
+ * deep parse (`commandLeavesForLocationMemory`) and decides per LEAF.
  */
 const NO_MEMORY_LOCATION_HEADS = new Set(['rm', 'rmdir', 'mv', 'cp', 'shred', 'truncate', 'unlink', 'rsync', 'ditto']);
+
+/**
+ * review r3 中: heads that EVALUATE or SOURCE a script, or multiplex one
+ * binary into many tools — their operands/ payload can hide a delete, so no
+ * location memory.
+ */
+const NO_MEMORY_EVAL_HEADS = new Set(['busybox', 'eval', 'source', '.']);
+
+/** Shells a `find -exec` payload (or a surviving leaf) may dispatch through. */
+const SHELL_HEADS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh']);
+
+/** `find` exec-like predicates whose next word is the payload command. */
+const FIND_EXEC_FLAGS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 
 function headBasename(word: string): string {
   return word.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? word.toLowerCase();
 }
 
 /**
- * True when ANY segment of the command has a real head in the delete/move
- * class — or whose head cannot be resolved at all (conservative: a hidden
- * delete stays possible, so no memory buttons).
+ * A write redirect on a leaf: any `>`-shaped op whose target is NOT a file
+ * descriptor number or `/dev/null`. `2>/dev/null`, `2>&1` and input
+ * redirects stay read-only (no misfire on `ls x 2>&1 | head`).
+ */
+function isWriteRedirect(redirect: { op: string; file: string }): boolean {
+  if (!redirect.op.includes('>')) return false;
+  const file = redirect.file.trim();
+  if (!file || /^\d+$/.test(file)) return false; // fd duplication (`2>&1`)
+  return file.toLowerCase() !== '/dev/null';
+}
+
+/** `sed` with an in-place flag (`-i`, `-i.bak`, `-ni ''` clusters, `--in-place`). */
+function sedHasInPlaceFlag(args: readonly string[]): boolean {
+  return args.some((a) => a === '--in-place' || a.startsWith('--in-place=') || /^-[A-Za-z]*i/.test(a));
+}
+
+/**
+ * One parsed leaf's delete/move-class verdict. The leaf name may already be
+ * an unwrapped real head; `commandHead` runs once more over the leaf text so
+ * a wrapper `unwrapCommands` missed (`sudo` with an unknown option, a
+ * full-path spelling) still resolves — an unresolvable head stays on the
+ * safe side (ask again).
+ */
+function leafForbidsLocationMemory(leaf: SimpleCommand): boolean {
+  if (leaf.redirects.some(isWriteRedirect)) return true;
+  const text = [leaf.name, ...leaf.args].filter((w) => w.length > 0).join(' ');
+  if (!text.trim()) return false; // redirect-only remnant — redirects checked above
+  const head = commandHead(text);
+  if (head.ambiguous) return true;
+  const word = head.word;
+  if (word === undefined) return false; // headless (options only) — nothing else to check
+  const args = head.words.slice(1);
+  const name = headBasename(word);
+  if (NO_MEMORY_LOCATION_HEADS.has(name)) return true;
+  if (name === 'find') {
+    if (args.includes('-delete')) return true;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i] ?? '';
+      if (!FIND_EXEC_FLAGS.has(a)) continue;
+      const payload = headBasename(args[i + 1] ?? '');
+      if (NO_MEMORY_LOCATION_HEADS.has(payload) || SHELL_HEADS.has(payload)) return true;
+    }
+    return false;
+  }
+  if (name === 'tee' || name === 'dd') return true;
+  if (name === 'sed' && sedHasInPlaceFlag(args)) return true;
+  if (NO_MEMORY_EVAL_HEADS.has(name)) return true;
+  if (SHELL_HEADS.has(name)) {
+    // A surviving shell leaf: fish/csh/tcsh (outside the classifier's unwrap
+    // set) or a wrapper the resolver could not strip. A `-c` script string
+    // was either unparseable or was never parsed — either way it can hide a
+    // delete; a script FILE operand counts too. A bare stdin shell (heredoc
+    // / pipe fed) is fine — its body was parsed separately.
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i] ?? '';
+      if (/^-[A-Za-z]*c$/.test(a)) {
+        const next = args[i + 1];
+        if (typeof next === 'string' && next.length > 0 && !next.startsWith('-')) return true;
+        continue;
+      }
+      if (!a.startsWith('-')) return true; // script file operand
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * True when ANY leaf of the command deletes, moves or writes — or when the
+ * command cannot be parsed to leaves at all (conservative: a hidden delete
+ * stays possible, so no memory buttons). Interpreters (python3/node/perl …)
+ * are deliberately not special-cased — out of scope this round.
  */
 function bashCommandForbidsLocationMemory(command: string): boolean {
   if (!command || !command.trim()) return false;
-  const heads = commandHeads(command);
-  if (heads.length === 0) return false;
-  return heads.some((head) => {
-    if (head.word === undefined || head.ambiguous) return true;
-    return NO_MEMORY_LOCATION_HEADS.has(headBasename(head.word));
-  });
+  const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+  if (unparseable) return true;
+  if (leaves.length === 0) return false;
+  return leaves.some(leafForbidsLocationMemory);
 }
 
 /**
@@ -1149,7 +1238,48 @@ function evaluateLocalAccessScope(
     // POO-425 (L8): one card can involve SEVERAL same-kind targets
     // (`cp -r ~/Library/Mail ~/Library/Messages`) — the main sentence names
     // them all and the session memory keys stay per root.
-    const group = result.sameKindTargets && result.sameKindTargets.length > 0 ? result.sameKindTargets : [target];
+    //
+    // POO-425 (review r3 高): memory now decides PER TARGET over EVERY
+    // restricted location of the call (`locationTargets`), not just the
+    // strictest kind's group — a mixed-kind command
+    // (`diff -rq <已允许的应用资料> <从未批准的别的项目>`) used to pass
+    // WHOLE on the covered kind's memory. The card names ONLY the uncovered
+    // roots.
+    const sameKindGroup = result.sameKindTargets && result.sameKindTargets.length > 0 ? result.sameKindTargets : [target];
+    const allTargets = result.locationTargets && result.locationTargets.length > 0 ? result.locationTargets : sameKindGroup;
+    // POO-425 (review r3 中): the read card's 「允许一次」 covers READS only —
+    // a Write/Edit/MultiEdit/NotebookEdit into a turn-allowed location asks
+    // again. Session memory and the project grants keep covering writes
+    // (既有设计: 位置记忆按位置记，读写都算).
+    const isFileWriteTool = FILE_WRITE_TOOLS.has(toolName);
+    const turnMemoryAllowed = attended && !forbidsLocationMemory && !isFileWriteTool;
+    const sessionMemoryAllowed = attended && !forbidsLocationMemory;
+    const uncovered: LocalAccessTarget[] = [];
+    const coveredBy = new Set<'turn' | 'session'>();
+    for (const t of allTargets) {
+      if (turnMemoryAllowed && turnFolderCovers(localAccess.turnRememberedFolders, t.root)) {
+        coveredBy.add('turn');
+        continue;
+      }
+      if (sessionMemoryAllowed && sessionFolderMemoryHas(localAccess.rememberedFolders, t.root)) {
+        coveredBy.add('session');
+        continue;
+      }
+      uncovered.push(t);
+    }
+    if (uncovered.length === 0) {
+      const how = coveredBy.has('turn') && coveredBy.has('session')
+        ? 'allowed once this turn / remembered'
+        : coveredBy.has('turn')
+          ? 'allowed once this turn'
+          : 'remembered';
+      onDebug?.(`Local access guard: ${target.kind} allowed without card (${how}) — ${allTargets.map((t) => t.root).join(', ')}`);
+      return null;
+    }
+    if (uncovered.length < allTargets.length) {
+      onDebug?.(`Local access guard: partial memory cover — the card narrows to the uncovered roots: ${uncovered.map((t) => t.root).join(', ')}`);
+    }
+    const group = uncovered;
     // Distinct roots, ORIGINAL spelling preserved — these are the session
     // memory keys and the rememberKey pattern; only the grouping folds case.
     const roots: string[] = [];
@@ -1159,24 +1289,6 @@ function evaluateLocalAccessScope(
       if (seenRoots.has(key)) continue;
       seenRoots.add(key);
       roots.push(t.root);
-    }
-    // POO-425 (real-client e2e): 「允许一次」 earlier in this turn covers the
-    // same roots for the rest of the request.
-    if (
-      attended
-      && !forbidsLocationMemory
-      && roots.every((root) => turnFolderCovers(localAccess.turnRememberedFolders, root))
-    ) {
-      onDebug?.(`Local access guard: ${target.kind} allowed without card (allowed once this turn) — ${roots.join(', ')}`);
-      return null;
-    }
-    if (
-      attended
-      && !forbidsLocationMemory
-      && roots.every((root) => sessionFolderMemoryHas(localAccess.rememberedFolders, root))
-    ) {
-      onDebug?.(`Local access guard: ${target.kind} allowed without card (remembered) — ${roots.join(', ')}`);
-      return null;
     }
 
     const names = [...new Set(group.map((t) => displayTargetName(t)))];
@@ -1192,18 +1304,37 @@ function evaluateLocalAccessScope(
     // POO-425 (real-client copy pass): a card about a shared PARENT directory
     // (catalog parent / project-files root / space directory) reads
     // differently — it is not "another app" / "another project".
-    const parentDir = group.some((t) => t.parentDir === true);
-    const subject: PermissionSubject =
-      target.kind === 'app_folder'
-        ? { kind: 'app_folder', app: names.join('、'), ...(appId ? { appId } : {}), ...(parentDir ? { parentDir: true } : {}) }
-        : { kind: 'other_project', project: names.join('、'), ...(parentDir ? { parentDir: true } : {}) };
+    // POO-425 (review r3 中): a write/delete/move card carries `access: true`
+    // (the renderer's neutral 「访问」 sentence) and NO parent-dir variant —
+    // the neutral sentence has no 「查看目录」 form.
+    const primaryKind = group[0]!.kind;
+    const hasAppTargets = group.some((t) => t.kind === 'app_folder');
+    const hasProjectTargets = group.some((t) => t.kind === 'other_project');
+    const writeLikeCard = isFileWriteTool || forbidsLocationMemory;
+    const parentDir = !writeLikeCard && group.some((t) => t.parentDir === true);
+    const accessMark = writeLikeCard ? { access: true as const } : {};
+    const parentDirMark = parentDir ? { parentDir: true as const } : {};
+    let subject: PermissionSubject;
+    if (hasAppTargets && hasProjectTargets) {
+      // 跨类别卡：一张卡同时点名应用与别的项目 — 固定形状（无 appId、无
+      // parentDir），渲染层用合并句式。
+      const appNames = [...new Set(group.filter((t) => t.kind === 'app_folder').map((t) => displayTargetName(t)))].join('、');
+      const projectNames = [...new Set(group.filter((t) => t.kind === 'other_project').map((t) => t.project ?? displayTargetName(t)))].join('、');
+      subject = { kind: 'app_folder', app: appNames, withProject: projectNames, ...accessMark };
+    } else if (primaryKind === 'app_folder') {
+      subject = { kind: 'app_folder', app: names.join('、'), ...(appId ? { appId } : {}), ...parentDirMark, ...accessMark };
+    } else {
+      subject = { kind: 'other_project', project: names.join('、'), ...parentDirMark, ...accessMark };
+    }
     // POO-425 (H1): a shared parent directory (catalog parent / project-files
     // root / space directory) never offers the persistent level — one click
     // would exempt every app or every project at once — and carries no
     // `rememberKey`. Session memory is exact-path keyed, so 「这次对话都允许」
     // stays available. (L8): several distinct roots on one card keep the same
-    // conservatism. Ordinary single-root cards keep the legacy rememberKey
-    // (the project button only appears when a scope is bound).
+    // conservatism — a cross-category card (app + other project) is at least
+    // two roots, so it lands here automatically. Ordinary single-root cards
+    // keep the legacy rememberKey (the project button only appears when a
+    // scope is bound).
     // POO-425 (review r2 Q-C): a Bash command that deletes / moves / copies
     // never offers ANY memory level — every click of such a card asks again.
     const noMemory = forbidsLocationMemory;
@@ -1211,10 +1342,10 @@ function evaluateLocalAccessScope(
     const projectGrant = persistable && localAccess.rememberedGrantScope != null;
     const projectTarget: PermissionGrantTarget | undefined = !projectGrant
       ? undefined
-      : target.kind === 'app_folder'
+      : primaryKind === 'app_folder'
         ? { kind: 'app_folder', app: names.join('、') }
         : { kind: 'project', name: names.join('、') };
-    onDebug?.(`Local access guard: confirming ${toolName} — ${target.kind}: ${label}`);
+    onDebug?.(`Local access guard: confirming ${toolName} — ${primaryKind}: ${label}`);
     return {
       type: 'prompt',
       promptType: 'local_folder_access',
@@ -1230,9 +1361,9 @@ function evaluateLocalAccessScope(
       ...(persistable
         ? {
             rememberKey: {
-              kind: target.kind === 'app_folder' ? 'app_folder' : 'project_files',
-              pattern: roots[0] ?? target.root,
-              label: target.label,
+              kind: primaryKind === 'app_folder' ? 'app_folder' : 'project_files',
+              pattern: roots[0] ?? group[0]!.root,
+              label: group[0]!.label,
             },
           }
         : {}),

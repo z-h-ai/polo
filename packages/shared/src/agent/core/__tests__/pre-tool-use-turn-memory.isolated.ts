@@ -234,4 +234,145 @@ describe('POO-425 real-client follow-up: 「允许一次」 covers the rest of t
       localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
     }).type).not.toBe('prompt');
   });
+
+  // ----------------------------------------------------------
+  // POO-425 review r3 高: a mixed-kind command used to pass WHOLE on
+  // the covered kind's memory — the card now names ONLY the
+  // uncovered roots.
+  // ----------------------------------------------------------
+
+  const OTHER_PROJECT_DIR = `${FILES_ROOT}/空间乙/别的项目`;
+
+  const MIXED_COMMANDS: Array<{ toolName: string; input: Record<string, unknown> }> = [
+    { toolName: 'Bash', input: { command: `diff -rq ${WECHAT_CONTAINER}/Data "${OTHER_PROJECT_DIR}"` } },
+    { toolName: 'Bash', input: { command: `ls ${WECHAT_CONTAINER}/Data "${OTHER_PROJECT_DIR}"` } },
+    { toolName: 'Bash', input: { command: `grep -rl 报价 ${WECHAT_CONTAINER}/Data "${OTHER_PROJECT_DIR}"` } },
+    { toolName: 'Bash', input: { command: `find ${WECHAT_CONTAINER}/Data "${OTHER_PROJECT_DIR}" -name 报价表.xlsx` } },
+  ];
+
+  const expectCardNamesOnlyOtherProject = (result: ReturnType<typeof check>): void => {
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      // 只点名没覆盖的别的项目 — 微信已在本轮被允许过，不再上卡。
+      expect(result.subject).toEqual({ kind: 'other_project', project: '别的项目' });
+      expect(result.folderKeys).toEqual([OTHER_PROJECT_DIR]);
+      expect(result.folderPaths).toEqual([OTHER_PROJECT_DIR]);
+    }
+  };
+
+  it('turn-allowed WeChat + never-approved other project in ONE command still asks, naming only the other project', () => {
+    const turn = scopeContext({ turnRememberedFolders: [WECHAT_CONTAINER] });
+    for (const call of MIXED_COMMANDS) {
+      expectCardNamesOnlyOtherProject(check({ ...call, localAccess: turn }));
+    }
+  });
+
+  it('session memory with WeChat only: the same mixed commands still ask for the other project (session same-shape hole)', () => {
+    const session = scopeContext({ rememberedFolders: [WECHAT_CONTAINER] });
+    for (const call of MIXED_COMMANDS) {
+      expectCardNamesOnlyOtherProject(check({ ...call, localAccess: session }));
+    }
+  });
+
+  // ----------------------------------------------------------
+  // review r3-2 高-R1: the heredoc BODY's result merges into the
+  // top-level one — a turn-allowed top-level location plus a heredoc
+  // script touching a never-approved location used to pass WHOLE.
+  // ----------------------------------------------------------
+
+  const HEREDOC_MIXED: Array<[string, string]> = [
+    ['bash heredoc', `ls ${WECHAT_CONTAINER}/Data && bash <<'EOF'\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"\nEOF`],
+    ['sh heredoc', `ls ${WECHAT_CONTAINER}/Data && sh <<'EOF'\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"\nEOF`],
+    ['two heredocs', `bash <<'EOF'\nls ${WECHAT_CONTAINER}/Data\nEOF\nsh <<'EOF'\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"\nEOF`],
+    ['swapped direction', `cat "${OTHER_PROJECT_DIR}/报价.xlsx" && bash <<'EOF'\nls ${WECHAT_CONTAINER}/Data\nEOF`],
+    ['newline separated', `ls ${WECHAT_CONTAINER}/Data\ncat "${OTHER_PROJECT_DIR}/报价.xlsx"`],
+  ];
+
+  it('turn-allowed top-level + heredoc-fed other project still asks, naming only the other project', () => {
+    const turn = scopeContext({ turnRememberedFolders: [WECHAT_CONTAINER] });
+    for (const [name, command] of HEREDOC_MIXED) {
+      const result = check({ toolName: 'Bash', input: { command }, localAccess: turn });
+      expect(result.type, name).toBe('prompt');
+      if (result.type === 'prompt') {
+        // 只点名没覆盖的别的项目 — 微信已被本轮允许。
+        expect(result.subject, name).toEqual({ kind: 'other_project', project: '别的项目' });
+        expect(result.folderKeys, name).toEqual([OTHER_PROJECT_DIR]);
+      }
+    }
+  });
+
+  it('both kinds uncovered → one cross-category card (app + withProject), session-only grant, no rememberKey', () => {
+    const result = check({
+      toolName: 'Bash',
+      input: { command: `diff -rq ${MAIL_CONTAINER}/Data "${OTHER_PROJECT_DIR}"` },
+      localAccess: scopeContext(),
+    });
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.subject).toEqual({ kind: 'app_folder', app: '邮件', withProject: '别的项目' });
+      // 一张卡多位置不给持久层（沿用 L8 保守口径）。
+      expect(result.grant).toEqual({ session: true, project: false });
+      expect(result.rememberKey).toBeUndefined();
+      expect(result.folderKeys).toEqual([MAIL_CONTAINER, OTHER_PROJECT_DIR]);
+    }
+  });
+
+  it('one root covered by this turn, the other by session memory → no card at all', () => {
+    // 原实现两组 `roots.every(...)` 都不过 → 两边都重新出卡；逐根判定后放行。
+    const split = scopeContext({
+      turnRememberedFolders: [MAIL_CONTAINER],
+      rememberedFolders: [OTHER_PROJECT_DIR],
+    });
+    expect(check({
+      toolName: 'Bash',
+      input: { command: `diff -rq ${MAIL_CONTAINER}/Data "${OTHER_PROJECT_DIR}"` },
+      localAccess: split,
+    }).type).toBe('allow');
+  });
+
+  // ----------------------------------------------------------
+  // POO-425 review r3 中: the read card's 「允许一次」 covers READS
+  // only — a Write/Edit into the same turn-allowed container asks,
+  // with the neutral-access marker on the subject.
+  // ----------------------------------------------------------
+
+  it('read-card 允许一次 does not carry writes: Write/Edit ask again with access:true; Read still passes', () => {
+    const turn = scopeContext({ turnRememberedFolders: [WECHAT_CONTAINER] });
+    expect(check({
+      toolName: 'Read',
+      input: { file_path: `${WECHAT_CONTAINER}/Documents/报价表.txt` },
+      localAccess: turn,
+    }).type).not.toBe('prompt');
+
+    const write = check({
+      toolName: 'Write',
+      input: { file_path: `${WECHAT_CONTAINER}/Documents/new.txt`, content: 'x' },
+      localAccess: turn,
+    });
+    expect(write.type).toBe('prompt');
+    if (write.type === 'prompt') {
+      // access:true（中性措辞），无父目录变体；appId 照常保留。
+      expect(write.subject).toEqual({ kind: 'app_folder', app: '微信', appId: 'wechat', access: true });
+    }
+
+    const edit = check({
+      toolName: 'Edit',
+      input: { file_path: `${WECHAT_CONTAINER}/Documents/new.txt`, old_string: 'a', new_string: 'b' },
+      localAccess: turn,
+    });
+    expect(edit.type).toBe('prompt');
+    if (edit.type === 'prompt') {
+      expect(edit.subject).toEqual({ kind: 'app_folder', app: '微信', appId: 'wechat', access: true });
+    }
+  });
+
+  it('session memory still covers a Write into the remembered container (读写都算, 既有设计)', () => {
+    const session = scopeContext({ rememberedFolders: [WECHAT_CONTAINER] });
+    expect(check({
+      toolName: 'Write',
+      input: { file_path: `${WECHAT_CONTAINER}/Documents/new.txt`, content: 'x' },
+      localAccess: session,
+    }).type).not.toBe('prompt');
+  });
 });

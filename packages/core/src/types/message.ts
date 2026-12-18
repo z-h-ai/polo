@@ -626,8 +626,23 @@ export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'ap
  * Absent from old requests (old renderers keep the legacy folder text).
  */
 export type PermissionSubject =
-  | { kind: 'app_folder'; app: string; appId?: string; parentDir?: boolean }
-  | { kind: 'other_project'; project: string; parentDir?: boolean };
+  | {
+    kind: 'app_folder';
+    app: string;
+    appId?: string;
+    parentDir?: boolean;
+    /** POO-425 fix-r3-ui: true = this call writes/deletes/moves instead of reading; the card then uses the neutral 「访问」 phrasing. */
+    access?: boolean;
+    /** POO-425 fix-r3-ui: set when the same card also names another project's files; the card then uses the combined sentence. */
+    withProject?: string;
+  }
+  | {
+    kind: 'other_project';
+    project: string;
+    parentDir?: boolean;
+    /** POO-425 fix-r3-ui: true = this call writes/deletes/moves instead of reading; the card then uses the neutral 「访问」 phrasing. */
+    access?: boolean;
+  };
 
 /**
  * POO-425: what 「以后都不再问」 would remember, phrased for the card's

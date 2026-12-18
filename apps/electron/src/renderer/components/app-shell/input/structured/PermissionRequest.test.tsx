@@ -436,6 +436,46 @@ describe('PermissionRequest — parent-directory subjects (fix-polish)', () => {
   })
 })
 
+describe('PermissionRequest — neutral access and with-project subjects (fix-r3-ui)', () => {
+  it('app_folder with access speaks the neutral access sentence, never 「想读取」', () => {
+    const { container } = renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '微信', appId: 'com.tencent.xinWeChat', access: true },
+      grant: { session: true, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想访问「微信」的资料')).toBeDefined()
+    // A write/delete/move call must not be described as a read.
+    expect(container.textContent).not.toContain('想读取')
+  })
+
+  it('other_project with access speaks the neutral access sentence', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'other_project', project: '预算', access: true },
+      grant: { session: true, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想访问另一个项目「预算」的文件')).toBeDefined()
+  })
+
+  it('withProject speaks the combined sentence and ignores parentDir/access', () => {
+    renderCard(makeRequest({
+      type: 'local_folder_access',
+      description: 'Access folder: …',
+      subject: { kind: 'app_folder', app: '微信', withProject: '预算', parentDir: true, access: true },
+      grant: { session: true, project: false },
+    }))
+
+    expect(screen.getByText('Polo 想访问「微信」的资料，还想访问另一个项目「预算」的文件')).toBeDefined()
+    // The combined card only offers session-level memory — no project button.
+    expect(screen.queryByText('以后都不再问')).toBeNull()
+    expect(screen.getByText('这次对话都允许')).toBeDefined()
+  })
+})
+
 describe('PermissionRequest — app name resolved in the UI language (review M5)', () => {
   // The pipeline pins subject.app to one display language; the card must
   // resolve the name from subject.appId via chat.permission.appName.*.
