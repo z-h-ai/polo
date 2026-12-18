@@ -149,6 +149,15 @@ export interface LocalAccessTarget {
   app?: string;
   /** `other_project` only: the other project's name. */
   project?: string;
+  /** POO-425 (M5): `app_folder` only — stable display-name ID (renderers resolve localized names from it); absent for unknown containers. */
+  appId?: string;
+  /**
+   * POO-425 (H1): the grant root is a SHARED parent directory (an app-data
+   * catalog parent, the project-files root or one space directory) — the card
+   * stays session-scoped, never persistable (「以后都不再问」一次会覆盖所有应用
+   * /所有项目). Session memory still applies: its keys are exact paths.
+   */
+  parentDir?: boolean;
 }
 
 /**
@@ -160,6 +169,12 @@ export interface LocalAccessResult {
   action: AccessAction;
   /** Restricted target the user must approve (confirm results only). */
   target?: LocalAccessTarget;
+  /**
+   * POO-425 (L8): every restricted target of the same kind as `target` —
+   * `cp -r ~/Library/Mail/V9 ~/Library/Messages/backup` touches TWO apps, and
+   * the card names them all. Memory-side decisions keep per-root granularity.
+   */
+  sameKindTargets?: LocalAccessTarget[];
   /** Display paths of personal folders involved (legacy confirm-card field). */
   folders?: string[];
   /** English guidance text (legacy block field, no longer produced). */
@@ -523,20 +538,20 @@ function appDataMatch(p: string, ctx?: LocalAccessScopeContext): AppDataMatch | 
  * sweeps every app at once → computer_search; a root inside one app's own
  * folder is that app's card instead.
  */
-const catalogParentRootsCache = new Map<string, { key: string; root: string; label: string }[]>();
+const catalogParentRootsCache = new Map<string, { key: string; root: string; label: string; id?: string }[]>();
 
-function catalogParentRoots(ctx?: LocalAccessScopeContext): { key: string; root: string; label: string }[] {
+function catalogParentRoots(ctx?: LocalAccessScopeContext): { key: string; root: string; label: string; id?: string }[] {
   const platform = activePlatform(ctx);
   const home = homeDirPath();
   if (!home) return [];
   const cacheKey = `${platform}\n${home}`;
   const cached = catalogParentRootsCache.get(cacheKey);
   if (cached) return cached;
-  const out: { key: string; root: string; label: string }[] = [];
+  const out: { key: string; root: string; label: string; id?: string }[] = [];
   for (const entry of APP_DATA_LOCATIONS) {
     if (entry.platform !== platform || !entry.perChild) continue;
     const root = expandCatalogRoot(entry.root, home);
-    out.push({ key: foldPath(root), root, label: entry.label['zh-Hans'] });
+    out.push({ key: foldPath(root), root, label: entry.label['zh-Hans'], ...(entry.id ? { id: entry.id } : {}) });
   }
   catalogParentRootsCache.set(cacheKey, out);
   return out;
@@ -762,8 +777,15 @@ function designationLooseAncestors(ctx?: LocalAccessScopeContext): string[] {
  * Structural sources are NOT passed — own territory is decided by
  * `isOwnTerritory`/`storeHasDesignation` before this runs. Errors inside the
  * designation module resolve to "not designated" (ask again) on its own.
+ *
+ * POO-425 (Q1 ruling): `floor` truncates the ancestor chain at the location
+ * root — for the two ask-tier kinds the caller passes `target.root`, so a
+ * message naming a catalog parent (`~/Library/Containers`) or a personal
+ * folder that hosts catalog entries (`~/Documents`) no longer exempts ONE
+ * app / ONE project under it. Personal folders and non-ask tiers don't reach
+ * this check at all; their behavior is unchanged.
  */
-function literalDesignated(p: string, ctx?: LocalAccessScopeContext): boolean {
+function literalDesignated(p: string, ctx: LocalAccessScopeContext | undefined, floor?: string): boolean {
   const texts = ctx?.recentUserMessages;
   if (!texts || texts.length === 0) return false;
   const home = homeDirPath();
@@ -775,17 +797,27 @@ function literalDesignated(p: string, ctx?: LocalAccessScopeContext): boolean {
     texts,
     structuralRoots: [],
   };
-  const opts = { looseAncestors: designationLooseAncestors(ctx) };
+  const opts = {
+    looseAncestors: designationLooseAncestors(ctx),
+    ...(floor ? { floor } : {}),
+  };
   const prepared = ctx?.designationCache
     ? prepareContext(designationCtx, opts, ctx.designationCache)
     : prepareContext(designationCtx, opts);
-  return isDesignated(p, prepared).designated;
+  // POO-425 (L1): pass the SAME `opts` the context was prepared with —
+  // `isDesignated` re-prepares with default options otherwise, dropping
+  // `looseAncestors` (and now `floor`) on the floor.
+  return isDesignated(p, prepared, opts).designated;
 }
 
 /**
  * The other-project confirm target for a path under ~/Polo/项目文件: the
- * project directory (<root>/<space>/<project>) is the grant root; the root
- * itself and space level grant at the enclosing directory.
+ * project directory (<root>/<space>/<project>) is the grant root. The root
+ * itself and a space directory are SHARED parents (POO-425 H1): they grant at
+ * their own directory — the space directory for a space-level hit, never a
+ * pseudo "project" — with a generic display name and `parentDir` set, so the
+ * card stays session-scoped (`rm -rf ~/Polo/项目文件/<space>` says what it
+ * touches and its session key is that space directory, not the files root).
  */
 function otherProjectTarget(p: string, ctx?: LocalAccessScopeContext): LocalAccessTarget | null {
   for (const root of projectFilesRoots()) {
@@ -798,9 +830,9 @@ function otherProjectTarget(p: string, ctx?: LocalAccessScopeContext): LocalAcce
     }
     if (segs.length === 1) {
       const space = segs[0] ?? '';
-      return { kind: 'other_project', root, label: `项目「${space}」`, project: space };
+      return { kind: 'other_project', root: `${root}/${space}`, label: `空间 ${space} 的项目文件`, project: `空间 ${space} 的项目文件`, parentDir: true };
     }
-    return { kind: 'other_project', root, label: '项目文件总目录', project: '项目文件' };
+    return { kind: 'other_project', root, label: '项目文件', project: '项目文件', parentDir: true };
   }
   return null;
 }
@@ -840,15 +872,25 @@ function classifyBaseLocation(p: string, ctx?: LocalAccessScopeContext): { targe
   const ad = appDataMatch(p, ctx);
   if (ad) {
     const label = ad.label['zh-Hans'];
-    return { target: { kind: 'app_folder', root: ad.root, label, app: label } };
+    return { target: { kind: 'app_folder', root: ad.root, label, app: label, ...(ad.id ? { appId: ad.id } : {}) } };
   }
   // A per-child catalog parent hit directly (~/Library/Containers itself)
   // has no single owner app, but listing it still sweeps every app's names.
+  // POO-425 (H1): this is a shared parent directory — the card names the
+  // CATEGORY (「应用容器资料」) and stays session-scoped (`parentDir`).
   const home = homeDirPath();
   if (home) {
     for (const parent of catalogParentRoots(ctx)) {
       if (foldEqual(p, parent.root)) {
-        return { target: { kind: 'app_folder', root: parent.root, label: parent.label } };
+        return {
+          target: {
+            kind: 'app_folder',
+            root: parent.root,
+            label: parent.label,
+            ...(parent.id ? { appId: parent.id } : {}),
+            parentDir: true,
+          },
+        };
       }
     }
   }
@@ -1014,10 +1056,12 @@ function classifyPathToken(
   // a path the user spelled in their own messages is 「用户亲手给的」. It is
   // skipped for whole-disk scan roots — a recursive sweep of a catalog
   // parent stays a computer search even when the user named that folder.
+  // POO-425 (Q1): the ancestor chain stops at the location root, so naming
+  // the catalog parent / hosting personal folder never exempts ONE app.
   if (
     !wholeDiskScan &&
     (location.target?.kind === 'app_folder' || location.target?.kind === 'other_project') &&
-    literalDesignated(base, ctx)
+    literalDesignated(base, ctx, location.target.root)
   ) {
     return allowedTarget(raw);
   }
@@ -1108,8 +1152,8 @@ function personalTargetOfDisplay(display: string): LocalAccessTarget {
 function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
   const rawTargets: string[] = [];
   let computerSearch: InternalTarget | null = null;
-  let appFolder: InternalTarget | null = null;
-  let otherProject: InternalTarget | null = null;
+  const appFolders: InternalTarget[] = [];
+  const otherProjects: InternalTarget[] = [];
   const folders = new Map<string, string>();
 
   for (const t of targets) {
@@ -1117,9 +1161,9 @@ function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
     if (t.kind === 'computer_search') {
       computerSearch = computerSearch ?? t;
     } else if (t.kind === 'app_folder') {
-      appFolder = appFolder ?? t;
+      appFolders.push(t);
     } else if (t.kind === 'other_project') {
-      otherProject = otherProject ?? t;
+      otherProjects.push(t);
     } else if (t.kind === 'personal') {
       for (const f of t.folders ?? []) {
         const key = foldPath(normalizeAccessPath(f) || f);
@@ -1129,15 +1173,19 @@ function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
   }
 
   // Restricted results are always `confirm` + one target; the pipeline turns
-  // them into cards (attended) or refusals (unattended).
+  // them into cards (attended) or refusals (unattended). POO-425 (L8): the
+  // card also carries EVERY target of the same kind — `cp -r ~/Library/Mail
+  // ~/Library/Messages` touches two apps and the main sentence names both.
   if (computerSearch?.target) {
     return { action: 'confirm', target: computerSearch.target, targets: rawTargets };
   }
-  if (appFolder?.target) {
-    return { action: 'confirm', target: appFolder.target, targets: rawTargets };
+  if (appFolders.length > 0) {
+    const group = appFolders.map((t) => t.target).filter((t): t is LocalAccessTarget => Boolean(t));
+    return { action: 'confirm', target: group[0], sameKindTargets: group, targets: rawTargets };
   }
-  if (otherProject?.target) {
-    return { action: 'confirm', target: otherProject.target, targets: rawTargets };
+  if (otherProjects.length > 0) {
+    const group = otherProjects.map((t) => t.target).filter((t): t is LocalAccessTarget => Boolean(t));
+    return { action: 'confirm', target: group[0], sameKindTargets: group, targets: rawTargets };
   }
   if (folders.size > 0) {
     const list = [...folders.values()];
@@ -1246,6 +1294,43 @@ function stripHeredocBodies(text: string): string {
 /** Herestrings (`<<< word`) feed stdin text, not file paths — remove them. */
 function stripHerestrings(text: string): string {
   return text.replace(/<<<\s*(?:"[^"]*"|'[^']*'|\S+)/g, ' ');
+}
+
+/**
+ * POO-425 (H2②): heredoc bodies fed to a POSIX shell's stdin ARE the script
+ * (`bash <<'EOF'`, `bash -s <<EOF`, `sh <<EOF` …). bash-parser does not
+ * understand heredocs and the bodies are stripped before parsing, so this
+ * returns the bodies of heredocs whose marker line's command is a shell —
+ * each body is then scanned as script text. One nesting level is enough
+ * (the scan itself re-runs the blanket regexes on the body).
+ */
+const STDIN_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+
+function shellFedHeredocBodies(text: string): string[] {
+  const lines = text.split('\n');
+  const bodies: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const marker = /<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(lines[i] ?? '');
+    if (!marker) continue;
+    const delimiter = marker[2] ?? '';
+    if (!delimiter) continue;
+    let close = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      if ((lines[j] ?? '').trim() === delimiter) {
+        close = j;
+        break;
+      }
+    }
+    if (close === -1) continue;
+    // The command the heredoc feeds: the first word of the marker line.
+    const head = lines[i]!.slice(0, marker.index).trim();
+    const name = basenameOf(head.split(/\s+/)[0] ?? '').toLowerCase();
+    if (STDIN_SHELLS.has(name)) {
+      const body = lines.slice(i + 1, close).join('\n');
+      if (body.trim()) bodies.push(body);
+    }
+  }
+  return bodies;
 }
 
 // ---- AST → flat command list ----
@@ -1461,6 +1546,17 @@ interface CommandProfile {
   /** Flags that consume a value which IS a path operand (grep -f, du -X…). */
   targetValueFlags?: ReadonlySet<string>;
   /**
+   * POO-425 (H2③): the first bare word is a SUBCOMMAND selector (`7z a`, `borg
+   * create`) — drop it so `archive-first` sees the archive in its expected
+   * position.
+   */
+  skipSubcommand?: boolean;
+  /**
+   * POO-425 (H2③): `targetValueFlags` values are scanned as (recursive)
+   * operands — `hdiutil create -srcfolder ~` sweeps the home directory.
+   */
+  scanFlagValues?: boolean;
+  /**
    * POO-375 (P1): SHORT flag letters whose token consumes the next word ONLY
    * when that word is the EMPTY STRING token — sed's BSD separated in-place
    * suffix (`sed -i '' -e 's/x/y/' f`). Bundled spellings that END at the
@@ -1582,6 +1678,51 @@ const COMMAND_PROFILES: Record<string, CommandProfile> = {
     mode: 'all-bare',
     valueFlags: new Set(['c']),
     targetValueFlags: new Set(['C', 'F', '--file']),
+  },
+  // POO-425 (H2③): common recursive tools outside the profile table let whole
+  // -machine sweeps through — the catalog below is best-effort, not exhaustive.
+  rclone: {
+    mode: 'all-bare',
+    recursive: true,
+    valueFlags: new Set([
+      '--max-age', '--min-age', '--max-size', '--min-size', '--max-depth', '--transfers', '--checkers',
+      '--buffer-size', '--bwlimit', '--tpslimit', '--retries', '--timeout', '--contimeout', '--expect-timeout',
+      '--log-file', '--files-from', '--exclude', '--exclude-from', '--include', '--include-from', '--filter',
+      '--filter-from', '--log-level', '--header', '--drive-id', '--size-only',
+    ]),
+  },
+  '7z': { mode: 'archive-first', recursive: true, copyLike: true, skipSubcommand: true, valueFlags: new Set(['p']) },
+  '7zz': { mode: 'archive-first', recursive: true, copyLike: true, skipSubcommand: true, valueFlags: new Set(['p']) },
+  '7za': { mode: 'archive-first', recursive: true, copyLike: true, skipSubcommand: true, valueFlags: new Set(['p']) },
+  hdiutil: {
+    mode: 'all-bare',
+    recursive: true,
+    valueFlags: new Set(['-volname', '-size', '-format', '-encryption', '-stdinpass', '-passphrase']),
+    targetValueFlags: new Set(['-srcfolder', '-srcdevice']),
+    scanFlagValues: true,
+  },
+  restic: {
+    mode: 'all-bare',
+    recursive: true,
+    copyLike: true,
+    valueFlags: new Set(['-r', '--repo', '--repository', '--password-file', '--tag', '--exclude', '--exclude-file', '--include', '--files-from', '--host', '-H', '--parent', '-o', '--option', '--password-command']),
+  },
+  borg: {
+    mode: 'archive-first',
+    recursive: true,
+    copyLike: true,
+    skipSubcommand: true,
+    valueFlags: new Set(['e', '--exclude', '--exclude-from', '--include-from', '--prefix', '--filter', '--compression', '--paths-from', '--timestamp', '--comment']),
+  },
+  ag: {
+    mode: 'pattern-first',
+    recursive: true,
+    valueFlags: new Set(['A', 'B', 'C', 'G', '--pager', '--ignore-dir', '--ignore', '--output', '--type', '--type-add', '--lines-before', '--lines-after', '--context']),
+  },
+  ack: {
+    mode: 'pattern-first',
+    recursive: true,
+    valueFlags: new Set(['A', 'B', 'C', 'G', 'g', '--pager', '--ignore-dir', '--ignore-file', '--output', '--type', '--type-add', '--type-del', '--lines-before', '--lines-after', '--context']),
   },
 };
 
@@ -1752,8 +1893,11 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
         return plan;
       }
       const { bare } = splitBareArgs(args, profile);
+      // POO-425 (H2③): `7z a …` / `borg create …` carry a subcommand selector
+      // in the first bare word — drop it so the archive takes its position.
+      const operands = profile.skipSubcommand ? bare.slice(1) : bare;
       // First bare word is the archive (a plain write target), the rest are members.
-      bare.forEach((token, idx) => {
+      operands.forEach((token, idx) => {
         plan.operands.push({ token, scan: idx > 0 && recursive });
       });
       return plan;
@@ -1775,8 +1919,11 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
       for (const token of bare) {
         plan.operands.push({ token, scan: recursive });
       }
+      // POO-425 (H2③): profiles that ask for it scan their target-value flags
+      // (`hdiutil create -srcfolder ~` sweeps the folder recursively).
+      const scanFlagValues = profile?.scanFlagValues === true;
       for (const t of flagValueTargets) {
-        plan.operands.push({ token: t, scan: false });
+        plan.operands.push({ token: t, scan: scanFlagValues && recursive });
       }
       return plan;
     }
@@ -2081,10 +2228,34 @@ function collectPathValues(value: unknown, out: string[]): void {
  * `browser_tool` upload actions carry the paths inside the `action` string.
  */
 export function collectToolPathValues(toolName: string, input: Record<string, unknown>): string[] {
-  const out: string[] = [];
+  return collectToolPathEntries(toolName, input).map((entry) => entry.value);
+}
+
+/** One extracted path value plus the input key it came from. */
+interface ToolPathEntry {
+  key: string;
+  value: string;
+}
+
+function collectToolPathEntries(toolName: string, input: Record<string, unknown>): ToolPathEntry[] {
+  const out: ToolPathEntry[] = [];
+  const push = (key: string, value: unknown): void => {
+    if (typeof value === 'string') {
+      if (value.trim()) out.push({ key, value });
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) push(key, item);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      if (typeof record.path === 'string') out.push({ key, value: record.path });
+    }
+  };
   if (FILE_TOOL_PATH_KEYS[toolName]) {
     for (const key of FILE_TOOL_PATH_KEYS[toolName]) {
-      collectPathValues(input[key], out);
+      push(key, input[key]);
     }
     return out;
   }
@@ -2096,11 +2267,11 @@ export function collectToolPathValues(toolName: string, input: Record<string, un
         // `upload @e3 /path/to/file.pdf [more paths]` — words after the ref.
         const tokens = value.trim().split(/\s+/).map(stripSurroundingQuotes);
         if (tokens[0] === 'upload' && tokens.length > 2) {
-          out.push(...tokens.slice(2));
+          for (const token of tokens.slice(2)) out.push({ key, value: token });
         }
         continue;
       }
-      collectPathValues(value, out);
+      push(key, value);
     }
     return out;
   }
@@ -2133,10 +2304,30 @@ export function classifySinglePath(path: string, ctx?: LocalAccessScopeContext):
   }
 }
 
+/** Final-result severity (POO-425 H2② merging); personal folders rank lowest. */
+const RESULT_TARGET_SEVERITY: Record<LocalAccessTarget['kind'], number> = {
+  computer_search: 5,
+  app_folder: 4,
+  other_project: 3,
+  personal_folder: 2,
+};
+
+/** Strictest of two finished results; personal-folder lists merge on ties. */
+function strictestResult(a: LocalAccessResult, b: LocalAccessResult): LocalAccessResult {
+  const sa = a.target ? RESULT_TARGET_SEVERITY[a.target.kind] : 0;
+  const sb = b.target ? RESULT_TARGET_SEVERITY[b.target.kind] : 0;
+  if (sa === sb && a.target?.kind === 'personal_folder' && b.target?.kind === 'personal_folder') {
+    const merged = new Set<string>([...(a.folders ?? []), ...(b.folders ?? [])]);
+    return { ...a, folders: [...merged] };
+  }
+  return sa >= sb ? a : b;
+}
+
 /**
  * Classify a bash command string (rule 02–04).
  * Parse failures fall back to whitespace tokenization plus conservative
- * blanket-scan regexes. Any internal error fails open.
+ * blanket-scan regexes. Heredoc bodies fed to a POSIX shell's stdin are
+ * scanned as scripts (POO-425 H2②). Any internal error fails open.
  */
 export function classifyBashCommand(command: string, ctx?: LocalAccessScopeContext): LocalAccessResult {
   try {
@@ -2154,8 +2345,13 @@ export function classifyBashCommand(command: string, ctx?: LocalAccessScopeConte
       // missed still asks (computer_search dominates every other tier).
       const alreadyComputerSearch = result.target?.kind === 'computer_search';
       if (!alreadyComputerSearch && fallbackBlanketHit(cleaned)) {
-        return { action: 'confirm', target: { kind: 'computer_search', root: '/', label: COMPUTER_SEARCH_LABEL }, targets: [command.trim()] };
+        result = { action: 'confirm', target: { kind: 'computer_search', root: '/', label: COMPUTER_SEARCH_LABEL }, targets: [command.trim()] };
       }
+    }
+    // POO-425 (H2②): `bash <<'EOF' … EOF` runs the body as a script — the
+    // parser strips it, so scan each shell-fed body on its own.
+    for (const body of shellFedHeredocBodies(command)) {
+      result = strictestResult(result, classifyScriptText(body, ctx));
     }
     return result;
   } catch (error) {
@@ -2166,9 +2362,24 @@ export function classifyBashCommand(command: string, ctx?: LocalAccessScopeConte
 }
 
 /**
+ * POO-425 (H2②): file SEARCH tools whose `path` parameter names the traversal
+ * root — a `path` of `~` or `~/Library` reads whole trees, not one file. Both
+ * backends use these canonical names (Pi's `grep` / `find` / `glob` map to
+ * `Grep` / `Find` / `Glob` upstream); `ls` / `Read` stay non-recursive.
+ */
+const RECURSIVE_SEARCH_TOOLS = new Set(['glob', 'grep', 'find']);
+
+function isRecursiveSearchTool(toolName: string): boolean {
+  return RECURSIVE_SEARCH_TOOLS.has(toolName.toLowerCase());
+}
+
+/**
  * Classify a tool call. `Bash` goes through command analysis; file tools and
  * the five path-carrying session tools go through the path-key tables.
  * Multiple paths → strictest result, all personal folders listed (rule 04).
+ * Search tools classify their `path` parameter as a RECURSIVE traversal
+ * (POO-425 H2②) — the two-button 「搜整台电脑」 card fires for `~`, `~/Library`
+ * and friends; their other keys stay non-recursive.
  */
 export function classifyLocalToolCall(
   toolName: string,
@@ -2185,13 +2396,15 @@ export function classifyLocalToolCall(
       return classifyBashCommand(command, ctx);
     }
 
-    const paths = collectToolPathValues(toolName, input);
-    if (paths.length === 0) return allowResult();
+    const entries = collectToolPathEntries(toolName, input);
+    if (entries.length === 0) return allowResult();
 
+    const searchRecursive = isRecursiveSearchTool(toolName);
     const bases = computeBases(ctx, []);
     const targets: InternalTarget[] = [];
-    for (const path of paths) {
-      const target = classifyResolved(path, ctx, bases, { recursive: false, copyLike: false });
+    for (const entry of entries) {
+      const recursive = searchRecursive && entry.key === 'path';
+      const target = classifyResolved(entry.value, ctx, bases, { recursive, copyLike: false });
       if (target) targets.push(target);
     }
     return aggregateTargets(targets);

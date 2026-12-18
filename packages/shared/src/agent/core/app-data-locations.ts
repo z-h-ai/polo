@@ -32,6 +32,12 @@ export interface AppDataLocationEntry {
   /** Child names to exclude (perChild only). A child matches when its name equals an entry or starts with it — this keeps Polo AI itself (incl. dev-instance subfolders named `Polo AI …`) out of its own catalog. */
   exclude?: readonly string[];
   label: LocalizedLabel;
+  /**
+   * POO-425 (M5): stable display-name ID from the fixed set the renderers
+   * resolve localized names from (mail, wechat, containers …). Absent for
+   * unknown containers — those carry no `subject.appId`.
+   */
+  id?: string;
 }
 
 export interface AppDataMatchContext {
@@ -47,6 +53,8 @@ export interface AppDataMatch {
   root: string;
   /** Display name (perChild → resolved from the child name, see CONTAINER_DISPLAY_NAMES). */
   label: LocalizedLabel;
+  /** POO-425 (M5): stable display-name ID; absent for unknown containers. */
+  id?: string;
 }
 
 // ============================================================
@@ -59,93 +67,104 @@ export const APP_DATA_LOCATIONS: readonly AppDataLocationEntry[] = [
     platform: 'darwin',
     root: '~/Library/Containers',
     perChild: true,
+    id: 'containers',
     label: { 'zh-Hans': '应用容器资料', en: 'App container data' },
   },
   {
     platform: 'darwin',
     root: '~/Library/Group Containers',
     perChild: true,
+    id: 'groupContainers',
     label: { 'zh-Hans': '应用组容器资料', en: 'App group container data' },
   },
   {
     platform: 'darwin',
     root: '~/Library/CloudStorage',
     perChild: true,
+    id: 'cloudStorage',
     label: { 'zh-Hans': '云盘资料', en: 'Cloud storage' },
   },
   {
     platform: 'darwin',
     root: '~/Library/Mobile Documents',
     perChild: true,
+    id: 'icloud',
     label: { 'zh-Hans': 'iCloud 文件', en: 'iCloud documents' },
   },
   // --- macOS: whole-directory system/app libraries ---
-  { platform: 'darwin', root: '~/Library/Mail', label: { 'zh-Hans': '邮件', en: 'Mail' } },
-  { platform: 'darwin', root: '~/Library/Messages', label: { 'zh-Hans': '信息', en: 'Messages' } },
-  { platform: 'darwin', root: '~/Library/Safari', label: { 'zh-Hans': 'Safari', en: 'Safari' } },
-  { platform: 'darwin', root: '~/Library/Cookies', label: { 'zh-Hans': 'Cookie 数据', en: 'Cookies' } },
-  { platform: 'darwin', root: '~/Library/Keychains', label: { 'zh-Hans': '钥匙串', en: 'Keychains' } },
-  { platform: 'darwin', root: '~/Library/Calendars', label: { 'zh-Hans': '日历', en: 'Calendars' } },
+  { platform: 'darwin', root: '~/Library/Mail', id: 'mail', label: { 'zh-Hans': '邮件', en: 'Mail' } },
+  { platform: 'darwin', root: '~/Library/Messages', id: 'messages', label: { 'zh-Hans': '信息', en: 'Messages' } },
+  { platform: 'darwin', root: '~/Library/Safari', id: 'safari', label: { 'zh-Hans': 'Safari', en: 'Safari' } },
+  { platform: 'darwin', root: '~/Library/Cookies', id: 'cookies', label: { 'zh-Hans': 'Cookie 数据', en: 'Cookies' } },
+  { platform: 'darwin', root: '~/Library/Keychains', id: 'keychains', label: { 'zh-Hans': '钥匙串', en: 'Keychains' } },
+  { platform: 'darwin', root: '~/Library/Calendars', id: 'calendars', label: { 'zh-Hans': '日历', en: 'Calendars' } },
   {
     platform: 'darwin',
     root: '~/Library/Application Support',
     perChild: true,
     exclude: ['Polo AI'],
+    id: 'appSupport',
     label: { 'zh-Hans': '应用资料', en: 'App data' },
   },
   // --- macOS: chat/office app folders under Documents ---
-  { platform: 'darwin', root: '~/Documents/WXWork', label: { 'zh-Hans': '企业微信', en: 'WeCom' } },
-  { platform: 'darwin', root: '~/Documents/DingTalk', label: { 'zh-Hans': '钉钉', en: 'DingTalk' } },
+  { platform: 'darwin', root: '~/Documents/WXWork', id: 'wecom', label: { 'zh-Hans': '企业微信', en: 'WeCom' } },
+  { platform: 'darwin', root: '~/Documents/DingTalk', id: 'dingtalk', label: { 'zh-Hans': '钉钉', en: 'DingTalk' } },
 
   // --- Windows: chat app folders ---
-  { platform: 'win32', root: '~/Documents/WeChat Files', label: { 'zh-Hans': '微信', en: 'WeChat' } },
-  { platform: 'win32', root: '~/Documents/xwechat_files', label: { 'zh-Hans': '微信', en: 'WeChat' } },
-  { platform: 'win32', root: '~/Documents/Tencent Files', label: { 'zh-Hans': 'QQ', en: 'QQ' } },
-  { platform: 'win32', root: '~/Documents/WXWork', label: { 'zh-Hans': '企业微信', en: 'WeCom' } },
-  { platform: 'win32', root: '~/Documents/DingTalk', label: { 'zh-Hans': '钉钉', en: 'DingTalk' } },
+  { platform: 'win32', root: '~/Documents/WeChat Files', id: 'wechat', label: { 'zh-Hans': '微信', en: 'WeChat' } },
+  { platform: 'win32', root: '~/Documents/xwechat_files', id: 'wechat', label: { 'zh-Hans': '微信', en: 'WeChat' } },
+  { platform: 'win32', root: '~/Documents/Tencent Files', id: 'qq', label: { 'zh-Hans': 'QQ', en: 'QQ' } },
+  { platform: 'win32', root: '~/Documents/WXWork', id: 'wecom', label: { 'zh-Hans': '企业微信', en: 'WeCom' } },
+  { platform: 'win32', root: '~/Documents/DingTalk', id: 'dingtalk', label: { 'zh-Hans': '钉钉', en: 'DingTalk' } },
   // --- Windows: browser profiles ---
   {
     platform: 'win32',
     root: '~/AppData/Local/Google/Chrome/User Data',
+    id: 'chrome',
     label: { 'zh-Hans': 'Chrome 浏览器资料', en: 'Chrome browser data' },
   },
   {
     platform: 'win32',
     root: '~/AppData/Local/Microsoft/Edge/User Data',
+    id: 'edge',
     label: { 'zh-Hans': 'Edge 浏览器资料', en: 'Edge browser data' },
   },
   {
     platform: 'win32',
     root: '~/AppData/Local/Mozilla/Firefox/Profiles',
+    id: 'firefox',
     label: { 'zh-Hans': 'Firefox 浏览器资料', en: 'Firefox browser data' },
   },
   // --- Windows: mail ---
-  { platform: 'win32', root: '~/AppData/Roaming/Thunderbird', label: { 'zh-Hans': 'Thunderbird 邮件', en: 'Thunderbird mail' } },
-  { platform: 'win32', root: '~/AppData/Local/Microsoft/Outlook', label: { 'zh-Hans': 'Outlook 邮件', en: 'Outlook mail' } },
+  { platform: 'win32', root: '~/AppData/Roaming/Thunderbird', id: 'thunderbird', label: { 'zh-Hans': 'Thunderbird 邮件', en: 'Thunderbird mail' } },
+  { platform: 'win32', root: '~/AppData/Local/Microsoft/Outlook', id: 'outlook', label: { 'zh-Hans': 'Outlook 邮件', en: 'Outlook mail' } },
   // --- Windows: OS credential stores ---
   {
     platform: 'win32',
     root: '~/AppData/Local/Microsoft/Credentials',
+    id: 'winCredentials',
     label: { 'zh-Hans': 'Windows 凭据', en: 'Windows Credentials' },
   },
   {
     platform: 'win32',
     root: '~/AppData/Roaming/Microsoft/Credentials',
+    id: 'winCredentials',
     label: { 'zh-Hans': 'Windows 凭据', en: 'Windows Credentials' },
   },
   {
     platform: 'win32',
     root: '~/AppData/Local/Microsoft/Vault',
+    id: 'winVault',
     label: { 'zh-Hans': 'Windows 凭据保管库', en: 'Windows Vault' },
   },
 
   // --- Linux: browsers / mail ---
-  { platform: 'linux', root: '~/.mozilla/firefox', label: { 'zh-Hans': 'Firefox 浏览器资料', en: 'Firefox browser data' } },
-  { platform: 'linux', root: '~/.config/google-chrome', label: { 'zh-Hans': 'Chrome 浏览器资料', en: 'Chrome browser data' } },
-  { platform: 'linux', root: '~/.config/chromium', label: { 'zh-Hans': 'Chromium 浏览器资料', en: 'Chromium browser data' } },
-  { platform: 'linux', root: '~/.thunderbird', label: { 'zh-Hans': 'Thunderbird 邮件', en: 'Thunderbird mail' } },
-  { platform: 'linux', root: '~/.config/evolution', label: { 'zh-Hans': 'Evolution 邮件', en: 'Evolution mail' } },
-  { platform: 'linux', root: '~/.local/share/evolution', label: { 'zh-Hans': 'Evolution 邮件', en: 'Evolution mail' } },
+  { platform: 'linux', root: '~/.mozilla/firefox', id: 'firefox', label: { 'zh-Hans': 'Firefox 浏览器资料', en: 'Firefox browser data' } },
+  { platform: 'linux', root: '~/.config/google-chrome', id: 'chrome', label: { 'zh-Hans': 'Chrome 浏览器资料', en: 'Chrome browser data' } },
+  { platform: 'linux', root: '~/.config/chromium', id: 'chromium', label: { 'zh-Hans': 'Chromium 浏览器资料', en: 'Chromium browser data' } },
+  { platform: 'linux', root: '~/.thunderbird', id: 'thunderbird', label: { 'zh-Hans': 'Thunderbird 邮件', en: 'Thunderbird mail' } },
+  { platform: 'linux', root: '~/.config/evolution', id: 'evolution', label: { 'zh-Hans': 'Evolution 邮件', en: 'Evolution mail' } },
+  { platform: 'linux', root: '~/.local/share/evolution', id: 'evolution', label: { 'zh-Hans': 'Evolution 邮件', en: 'Evolution mail' } },
 ];
 
 // ============================================================
@@ -154,20 +173,25 @@ export const APP_DATA_LOCATIONS: readonly AppDataLocationEntry[] = [
 
 /**
  * Well-known macOS container/bundle IDs. A per-child directory not found here
- * falls back to the raw directory name.
+ * falls back to the raw directory name. `id` is the POO-425 (M5) stable
+ * display-name ID; unknown containers carry none.
  */
-export const CONTAINER_DISPLAY_NAMES: Readonly<Record<string, LocalizedLabel>> = {
-  'com.tencent.xinWeChat': { 'zh-Hans': '微信', en: 'WeChat' },
-  'com.tencent.xinWeChatWork': { 'zh-Hans': '企业微信', en: 'WeCom' },
-  'com.tencent.qq': { 'zh-Hans': 'QQ', en: 'QQ' },
-  'com.alibaba.DingTalk': { 'zh-Hans': '钉钉', en: 'DingTalk' },
-  'DingTalk': { 'zh-Hans': '钉钉', en: 'DingTalk' },
-  'com.apple.mail': { 'zh-Hans': '邮件', en: 'Mail' },
-  'com.apple.MobileSMS': { 'zh-Hans': '信息', en: 'Messages' },
-  'com.apple.Messages': { 'zh-Hans': '信息', en: 'Messages' },
-  'com.apple.Safari': { 'zh-Hans': 'Safari', en: 'Safari' },
-  'com.apple.Notes': { 'zh-Hans': '备忘录', en: 'Notes' },
-  'com.apple.Photos': { 'zh-Hans': '照片', en: 'Photos' },
+export interface ContainerLabel extends LocalizedLabel {
+  id: string;
+}
+
+export const CONTAINER_DISPLAY_NAMES: Readonly<Record<string, ContainerLabel>> = {
+  'com.tencent.xinWeChat': { 'zh-Hans': '微信', en: 'WeChat', id: 'wechat' },
+  'com.tencent.xinWeChatWork': { 'zh-Hans': '企业微信', en: 'WeCom', id: 'wecom' },
+  'com.tencent.qq': { 'zh-Hans': 'QQ', en: 'QQ', id: 'qq' },
+  'com.alibaba.DingTalk': { 'zh-Hans': '钉钉', en: 'DingTalk', id: 'dingtalk' },
+  'DingTalk': { 'zh-Hans': '钉钉', en: 'DingTalk', id: 'dingtalk' },
+  'com.apple.mail': { 'zh-Hans': '邮件', en: 'Mail', id: 'mail' },
+  'com.apple.MobileSMS': { 'zh-Hans': '信息', en: 'Messages', id: 'messages' },
+  'com.apple.Messages': { 'zh-Hans': '信息', en: 'Messages', id: 'messages' },
+  'com.apple.Safari': { 'zh-Hans': 'Safari', en: 'Safari', id: 'safari' },
+  'com.apple.Notes': { 'zh-Hans': '备忘录', en: 'Notes', id: 'notes' },
+  'com.apple.Photos': { 'zh-Hans': '照片', en: 'Photos', id: 'photos' },
 };
 
 // ============================================================
@@ -209,6 +233,11 @@ function labelForChildName(childName: string): LocalizedLabel {
   const known = CONTAINER_DISPLAY_NAMES[childName];
   if (known) return known;
   return { 'zh-Hans': childName, en: childName };
+}
+
+/** POO-425 (M5): the stable display-name ID of a container child, when known. */
+function idForChildName(childName: string): string | undefined {
+  return CONTAINER_DISPLAY_NAMES[childName]?.id;
 }
 
 /**
@@ -256,14 +285,16 @@ export function matchAppDataLocation(absPath: string, ctx: AppDataMatchContext):
       const childName = targetSegments[rootSegmentCount];
       if (childName === undefined || childName === '') continue;
       if (childNameExcluded(entry, childName, caseInsensitive)) continue;
+      const id = idForChildName(childName);
       return {
         root: `${rootTrue}/${childName}`,
         label: labelForChildName(childName),
+        ...(id ? { id } : {}),
       };
     }
 
     if (targetCompare !== rootCompare && !targetCompare.startsWith(rootCompare + '/')) continue;
-    return { root: rootTrue, label: entry.label };
+    return { root: rootTrue, label: entry.label, ...(entry.id ? { id: entry.id } : {}) };
   }
   return null;
 }
