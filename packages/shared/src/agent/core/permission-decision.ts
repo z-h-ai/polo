@@ -87,11 +87,13 @@ export function promptDenialTarget(facts: PromptGuidanceFacts): string {
 
 /** Rule 12: the model-facing refusal when nobody can answer the card. */
 export function unattendedRequestReason(facts: PromptGuidanceFacts): string {
+  if (facts.promptType === 'catastrophic_command') return LOCAL_ACCESS_GUIDANCE.catastrophicUnattended();
   return LOCAL_ACCESS_GUIDANCE.unattendedRequest(promptDenialTarget(facts));
 }
 
 /** Rule 07: the model-facing refusal after the user chose 不允许. */
 export function requestDeniedReason(facts: PromptGuidanceFacts): string {
+  if (facts.promptType === 'catastrophic_command') return LOCAL_ACCESS_GUIDANCE.catastrophicDenied();
   return LOCAL_ACCESS_GUIDANCE.requestDenied(promptDenialTarget(facts));
 }
 

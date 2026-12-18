@@ -6,7 +6,7 @@
  * 「User did not allow this」 for a card nobody ever saw.
  */
 import { describe, it, expect } from 'bun:test';
-import { permissionDenialReason } from '../permission-decision.ts';
+import { permissionDenialReason, requestDeniedReason, unattendedRequestReason } from '../permission-decision.ts';
 
 const SUBJECT = { kind: 'app_folder' as const, app: '微信' };
 const GRANT = { session: true, project: true };
@@ -66,5 +66,31 @@ describe('permissionDenialReason (L9)', () => {
     expect(
       permissionDenialReason({ promptType: 'local_folder_access', folderKeys: ['~/x'] }, false, 'fallback'),
     ).toBe('fallback');
+  });
+});
+
+describe('catastrophic_command guidance (real-client e2e follow-up)', () => {
+  // A denied `rm -rf ~/Downloads` used to get 「… ask the user where the file is」,
+  // which reads as nonsense for a destructive command.
+  it('a denied catastrophic command says it was not run and must not be worked around', () => {
+    const reason = requestDeniedReason({ promptType: 'catastrophic_command' });
+    expect(reason).toContain('it was not run');
+    expect(reason).toContain('Do not run it again in this conversation');
+    expect(reason).toContain('nothing was deleted or changed');
+    expect(reason).not.toContain('where the file');
+  });
+
+  it('an unattended catastrophic command gets its own rule-12 text', () => {
+    const reason = unattendedRequestReason({ promptType: 'catastrophic_command' });
+    expect(reason).toContain('Unattended session');
+    expect(reason).toContain('irreversible operation');
+    expect(reason).toContain('it was not run');
+  });
+
+  it('other card types keep the target-aware texts', () => {
+    expect(requestDeniedReason({ promptType: 'computer_search' })).toContain('the whole computer');
+    expect(requestDeniedReason({ promptType: 'computer_search' })).toContain('Do not ask the user to attach or drag the file');
+    expect(requestDeniedReason({ subject: SUBJECT })).toContain('微信');
+    expect(unattendedRequestReason({ promptType: 'computer_search' })).toContain('whole computer');
   });
 });

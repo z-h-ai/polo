@@ -96,6 +96,15 @@ export const LOCAL_ACCESS_GUIDANCE = {
     `User did not allow this. Do not access ${target} again in this conversation. ` +
     'Continue with what you have, or ask the user where the file probably is. ' +
     'Do not ask the user to attach or drag the file into the chat, or to paste its path.',
+  /** POO-425: refusal of a catastrophic command after 不允许 — nothing was run. */
+  catastrophicDenied: () =>
+    'User did not allow this command, so it was not run. ' +
+    'Do not run it again in this conversation and do not work around it with another command. ' +
+    'Tell the user in plain words that nothing was deleted or changed, then continue with what you have.',
+  /** POO-425: a catastrophic command in an unattended session (nobody can approve). */
+  catastrophicUnattended: () =>
+    'Unattended session: this command looks like an irreversible operation and nobody can approve it, so it was not run. ' +
+    'Do not retry and do not work around it. Continue without it and say what was skipped.',
   /** POO-425: target-aware refusal for unattended sessions (nobody can answer). */
   unattendedRequest: (target: string) =>
     `Unattended session: ${target} needs the user's approval and nobody can answer. ` +
