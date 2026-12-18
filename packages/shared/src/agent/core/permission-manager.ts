@@ -28,6 +28,7 @@ import { permissionsConfigCache, type PermissionsContext } from '../permissions-
 import type { PermissionMode } from '../mode-types.ts';
 import type { PermissionManagerConfig, ToolPermissionResult } from './types.ts';
 import { FolderMemory } from './local-access-scope.ts';
+import { commandHead, splitCommandSegments } from './command-head.ts';
 
 const log = createLogger('permissions');
 
@@ -305,12 +306,35 @@ export class PermissionManager {
    * Extract the base command (first word) from a bash command string.
    * Handles pipes, redirects, and other shell constructs.
    *
+   * POO-425 review B1: delegates to the shared real-head parser
+   * (`commandHead`) so the dangerous-word gate, the session whitelist key
+   * and the domain-extraction trigger all see the REAL first word —
+   * `time npm test` → `npm`, `sudo -u deploy git pull` → `git`,
+   * `timeout 10 rm` → `rm`. When the parser cannot resolve a head word
+   * (ambiguous, bare wrapper like `sudo -i`) or fails, the legacy
+   * first-token regex is the fallback (unchanged behavior).
+   *
    * @param command - Full bash command
    * @returns Base command name
    */
   getBaseCommand(command: string): string {
     const trimmed = command.trim();
-    // Extract first word, handling common prefixes
+    try {
+      const segment = splitCommandSegments(trimmed)[0] ?? trimmed;
+      const head = commandHead(segment);
+      if (!head.ambiguous) {
+        if (head.word !== undefined) {
+          return head.word;
+        }
+        // Deterministically headless (bare wrapper like `sudo -i` / `env`):
+        // the wrapper word itself is the effective program, so keep the
+        // FIRST RAW word — `sudo -i` must stay dangerous.
+        return trimmed.split(/\s+/)[0] ?? '';
+      }
+    } catch {
+      // Parser failure falls through to the legacy regex below.
+    }
+    // Ambiguous head: the legacy first-token fallback.
     const match = trimmed.match(/^(?:sudo\s+)?(\S+)/);
     return match?.[1] ?? trimmed.split(/\s+/)[0] ?? '';
   }
