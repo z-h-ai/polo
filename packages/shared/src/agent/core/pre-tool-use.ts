@@ -65,7 +65,7 @@ import {
   type RememberedGrant,
   type RememberedGrantScope,
 } from './remembered-grants.ts';
-import { rememberedGrantsStore } from './remembered-grants-store.ts';
+import { rememberedGrantsStore, PATTERN_MAX_LENGTH } from './remembered-grants-store.ts';
 import type { PreparedDesignationContext } from './literal-designation.ts';
 
 // ============================================================
@@ -1583,6 +1583,12 @@ function resolveAskPromptGrant(
     }
     const key = commandGrantKey(command);
     if (!key.pattern) return {};
+    // 低-5: a key the store would silently refuse (PATTERN_MAX_LENGTH) must
+    // not be offered — the click would degrade to the session level without
+    // any feedback. The project button never appears in the first place.
+    if (key.pattern.length > PATTERN_MAX_LENGTH) {
+      return { grant: { session: canRemember && r.session, project: false } };
+    }
     const grant: PermissionGrantOptions = {
       session: canRemember && r.session,
       project: r.project && hasGrantScope,
@@ -1727,9 +1733,14 @@ function shouldPromptBaseInAskMode(
       return null;
     }
 
-    // Check session whitelist (not dangerous)
+    // Check session whitelist (not dangerous). POO-425 review r2 高-2: the
+    // whitelist keys the FIRST WORD (`git`), so a remembered plain form must
+    // not auto-allow a variant the rememberability gate refuses
+    // (`git push --force` after plain `git push`, `git reset --hard` after
+    // `git checkout`). The curl/wget domain whitelist below is unaffected.
     if (permissionManager.isCommandWhitelisted(baseCommand) &&
-        !permissionManager.isDangerousCommand(baseCommand)) {
+        !permissionManager.isDangerousCommand(baseCommand) &&
+        commandRememberability(command).session === true) {
       onDebug?.(`Auto-allowing "${baseCommand}" (previously approved)`);
       return null;
     }
@@ -1744,8 +1755,11 @@ function shouldPromptBaseInAskMode(
     }
 
     // POO-425: a remembered command grant (first word / first two words, or
-    // the exact whole command) no longer prompts.
-    if (memory?.hasCommand(command)) {
+    // the exact whole command) no longer prompts. POO-425 review r2 高-2:
+    // the remembered class only auto-allows while the command itself is
+    // still rememberable — `git push --force` / `git reset --hard` must ask
+    // again even though plain `git push` / `git reset` is remembered.
+    if (memory?.hasCommand(command) && commandRememberability(command).project === true) {
       onDebug?.(`Auto-allowing "${baseCommand}" (remembered project command grant)`);
       return null;
     }

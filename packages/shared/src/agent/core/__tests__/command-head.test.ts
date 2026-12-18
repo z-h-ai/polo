@@ -120,6 +120,110 @@ describe('commandHead — review probe table', () => {
   });
 });
 
+// ============================================================
+// POO-425 review r2 probes
+// ============================================================
+
+describe('commandHead — review r2 高-1: wrappers spelled with a full path', () => {
+  it('strips path-form wrappers onto the real head (basename lookup)', () => {
+    for (const command of [
+      '/usr/bin/env rm -rf ./build',
+      '/usr/bin/time rm -rf ./build',
+      '/usr/bin/nohup rm -rf ./build',
+      '/usr/bin/nice rm -rf ./build',
+      '/usr/bin/arch -arm64 rm -rf ./build',
+      '/usr/bin/caffeinate rm -rf ./build',
+      'arch -x86_64 /usr/bin/env rm -rf ./build',
+      '/USR/BIN/ENV rm -rf ./build',
+    ]) {
+      expect(summary(command)).toEqual({ word: 'rm', pair: ['rm', '-rf'], ambiguous: false });
+    }
+  });
+
+  it('strips path-form wrappers onto curl and onto the real tool', () => {
+    expect(summary('/usr/bin/time curl https://a.com')).toEqual({ word: 'curl', pair: ['curl', 'https://a.com'], ambiguous: false });
+    expect(summary('/usr/bin/env npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+    expect(summary('/usr/bin/env bash scripts/build.sh')).toEqual({ word: 'bash', pair: ['bash', 'scripts/build.sh'], ambiguous: false });
+  });
+});
+
+describe('commandHead — review r2 中-1: shell keyword segments', () => {
+  it('marks reserved-word heads ambiguous (a condition/word list follows, not a command)', () => {
+    for (const command of [
+      'for f in ./cache/*', 'if true', 'while true', 'until ok', 'case $x in a', 'function f',
+      '[[ -f x ]]', 'select x in a',
+    ]) {
+      const head = commandHead(command);
+      expect(head.ambiguous).toBe(true);
+      expect(head.word).toBeUndefined();
+    }
+  });
+
+  it('strips leading negation, brace punctuation and list connectors onto the real command', () => {
+    expect(summary('! npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+    expect(summary('! ! npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+    expect(summary('{ rm -rf x')).toEqual({ word: 'rm', pair: ['rm', '-rf'], ambiguous: false });
+    expect(summary('then rm -rf x')).toEqual({ word: 'rm', pair: ['rm', '-rf'], ambiguous: false });
+    expect(summary('do npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+    expect(summary('else npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+    expect(summary('elif npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+  });
+
+  it('a lone closer brace is headless, not a command', () => {
+    const head = commandHead('}');
+    expect(head.word).toBeUndefined();
+    expect(head.words).toEqual([]);
+    expect(head.ambiguous).toBe(false);
+  });
+
+  it('keyword stripping does not touch later words', () => {
+    expect(summary('npm run -- --if-present')).toEqual({ word: 'npm', pair: ['npm', 'run'], ambiguous: false });
+    expect(summary('grep for x').word).toBe('grep');
+  });
+});
+
+describe('commandHead — review r2 低-1: balanced command substitution', () => {
+  it('balanced $(…) no longer trips the unclosed-construct check', () => {
+    expect(commandHead('git commit -m "$(cat VERSION)"').ambiguous).toBe(false);
+    expect(commandHead('tar -czf backup-$(date +%F).tgz src').ambiguous).toBe(false);
+    expect(commandHead('echo $(date) >> log.txt').ambiguous).toBe(false);
+    expect(commandHead('echo `date`').ambiguous).toBe(false);
+  });
+
+  it('unbalanced substitutions stay ambiguous', () => {
+    expect(commandHead('echo $(date').ambiguous).toBe(true);
+    expect(commandHead('echo "hi $(date').ambiguous).toBe(true);
+    expect(commandHead('echo `date').ambiguous).toBe(true);
+  });
+
+  it('exposes the inner substitution texts', () => {
+    expect(commandHead('echo $(rm -rf x)').subs).toEqual(['rm -rf x']);
+    expect(commandHead('git commit -m "$(cat VERSION)"').subs).toEqual(['cat VERSION']);
+    expect(commandHead('echo `date`').subs).toEqual(['date']);
+    expect(commandHead('npm test').subs).toEqual([]);
+  });
+});
+
+describe('commandHead — review r2 低-2: sudo/doas option tables', () => {
+  it('an option letter outside the sudo/doas tables is ambiguous', () => {
+    // -a auth (authentication type) used to key as `auth`.
+    expect(commandHead('sudo -a auth rm -rf ./build').ambiguous).toBe(true);
+    expect(commandHead('sudo -Z npm test').ambiguous).toBe(true);
+    expect(commandHead('doas -x npm test').ambiguous).toBe(true);
+  });
+
+  it('sudo -e (edit a file) is ambiguous, never a command head', () => {
+    expect(commandHead('sudo -e /etc/hosts').ambiguous).toBe(true);
+  });
+
+  it('known sudo flags and value options still resolve', () => {
+    expect(summary('sudo -n npm test')).toEqual({ word: 'npm', pair: ['npm', 'test'], ambiguous: false });
+    expect(summary('sudo -i')).toEqual({ word: undefined, pair: undefined, ambiguous: false });
+    expect(summary('sudo -u deploy git pull')).toEqual({ word: 'git', pair: ['git', 'pull'], ambiguous: false });
+    expect(summary('doas -u root rm x')).toEqual({ word: 'rm', pair: ['rm', 'x'], ambiguous: false });
+  });
+});
+
 describe('splitCommandSegments', () => {
   it('splits on && || ; | and newlines', () => {
     expect(splitCommandSegments('a && b')).toEqual(['a', 'b']);
