@@ -43,11 +43,15 @@
  *    must.
  * - `early` (POO-420 PERF2A-04): with the renderer SDK now behind a lazy
  *    chunk, three captures happen on the LOGIN page — before the shell could
- *    be ready and before the chunk can have loaded (its requests are parked
- *    with the debugger's Fetch hold): an uncaught exception, an unhandled
- *    rejection and a credential-carrying console.error. Each must reach the
- *    receiver scrubbed (asserted by the runner), the console line must print
- *    exactly once (the replay prints nothing), and no sign-in ever happens.
+ *    be ready and before the chunk can have loaded. The ordering is
+ *    constructive: one scripted evaluation arms three sequential timers (an
+ *    uncaught exception, then an unhandled rejection, then a
+ *    credential-carrying console.error), and the first capture triggers the
+ *    chunk's load, whose request the debugger's Fetch hold parks — a hold
+ *    that never fires fails the run (POO-420 review item 2). Each capture
+ *    must reach the receiver scrubbed (asserted by the runner), the console
+ *    line must print exactly once (the replay prints nothing), and no sign-in
+ *    ever happens.
  *
  * Every wait is bounded and names what it waited for; the watchdog at the
  * bottom is the last resort, and the runner holds its own. Everything
@@ -58,8 +62,8 @@
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import log from 'electron-log/main'
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { Workspace } from '@polo-ai/core/types'
 import { readDiagTail, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { registerCoreRpcHandlers } from '@polo-ai/server-core/handlers/rpc'
@@ -505,19 +509,36 @@ const EARLY_UNCAUGHT_SECRET = 'e2e-early-token-0fedcba987654321'
 const EARLY_REJECTION_SECRET = 'e2e-early-password-hunter2-early'
 const EARLY_CONSOLE_SECRET = 'e2e-early-console-token-fedcba9876543210'
 
+/**
+ * The Fetch hold's url pattern: the renderer's Sentry lazy chunk, derived from
+ * the built renderer's Vite manifest (POO-420 review item 2). The former
+ * `*sentry*` pattern would park ANY request whose path merely contains
+ * "sentry"; the manifest names the exact chunk file
+ * (`assets/sentry-lazy-<hash>.js`), so only its fetch is held.
+ */
+function sentryLazyChunkPattern(): string {
+  const manifestPath = join(dirname(rendererHtmlPath), '.vite', 'manifest.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, { file?: string }>
+  const entry = Object.values(manifest).find(asset => typeof asset.file === 'string' && /sentry-lazy-[^/]*\.js$/.test(asset.file))
+  if (!entry?.file) throw new Error(`The renderer manifest has no sentry-lazy chunk entry: ${manifestPath}`)
+  return `*${entry.file}`
+}
+
 async function runEarly(): Promise<void> {
-  // Hold any Sentry chunk request the renderer makes, the way the perf
-  // harness holds the pinyin chunk (Fetch.requestPaused). The file-scheme
-  // interception may be a no-op on some Chromium builds — that only removes
-  // the belt-and-braces hold; the login-page ordering above already
-  // guarantees the captures happen before the shell could ever be ready.
+  const chunkPattern = sentryLazyChunkPattern()
+  // Hold the renderer's Sentry lazy chunk request (Fetch.requestPaused), the
+  // way the perf harness holds the pinyin chunk. The hold is not decorative:
+  // the scenario's first capture is what TRIGGERS the SDK chunk's load, and
+  // the bounded check below fails the run unless the interception really
+  // parked that request (a no-op file-scheme interception is a failed run
+  // now, not a quietly weaker test).
   const heldRequests = new Set<string>()
   let debuggerAttached = false
   const holdChunkRequests = async (): Promise<void> => {
     const webContents = window!.webContents
     webContents.debugger.attach('1.3')
     await webContents.debugger.sendCommand('Fetch.enable', {
-      patterns: [{ urlPattern: '*sentry*', requestStage: 'Request' }],
+      patterns: [{ urlPattern: chunkPattern, requestStage: 'Request' }],
     })
     debuggerAttached = true
     webContents.debugger.on('message', (_event, method, params) => {
@@ -537,10 +558,24 @@ async function runEarly(): Promise<void> {
     },
   })
   // The three pre-load captures, in this order — the runner asserts this
-  // order on the receiver. Each queues and triggers the SDK load.
-  await evaluate(`setTimeout(() => { throw new Error(${JSON.stringify(`${EARLY_UNCAUGHT_MARKER} token=${EARLY_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`)}) })`)
-  await evaluate(`Promise.reject(new Error(${JSON.stringify(`${EARLY_REJECTION_MARKER} password=${EARLY_REJECTION_SECRET}`)})); true`)
-  await evaluate(`console.error(${JSON.stringify(`${EARLY_CONSOLE_MARKER} token=${EARLY_CONSOLE_SECRET} password=${EARLY_REJECTION_SECRET}`)})`)
+  // order on the receiver. The ordering is CONSTRUCTIVE (review item 2): one
+  // scripted evaluation arms three sequential timers, so the uncaught error
+  // fires before the rejection before the console.error, no matter how the
+  // individual executeJavaScript calls would have been scheduled. Each
+  // capture queues (the chunk is held above) and triggers the SDK load.
+  await evaluate(`
+    (() => {
+      setTimeout(() => { throw new Error(${JSON.stringify(`${EARLY_UNCAUGHT_MARKER} token=${EARLY_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`)}) }, 0)
+      setTimeout(() => { Promise.reject(new Error(${JSON.stringify(`${EARLY_REJECTION_MARKER} password=${EARLY_REJECTION_SECRET}`)})) }, 40)
+      setTimeout(() => { console.error(${JSON.stringify(`${EARLY_CONSOLE_MARKER} token=${EARLY_CONSOLE_SECRET} password=${EARLY_REJECTION_SECRET}`)}) }, 80)
+    })()
+    true
+  `)
+
+  // Review item 2: the hold itself is asserted — if the first capture did not
+  // park the chunk request within this bounded wait, the scenario lost its
+  // "captured before the SDK load" premise and the run must fail.
+  await waitFor('the Sentry chunk request to be held by the debugger', () => heldRequests.size > 0, 10_000)
 
   // Release the parked chunk requests so the load can complete and replay.
   if (debuggerAttached) {

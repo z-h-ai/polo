@@ -40,8 +40,12 @@
  *                    The purged queue must never arrive; a fresh capture must
  *                    (OBS-RPT-02 "已排队的不再发送").
  * - `early` (POO-420 PERF2A-04): three captures happen on the renderer's
- *                    LOGIN page — before the renderer Sentry chunk has loaded
- *                    (its requests are parked via the debugger's Fetch hold):
+ *                    LOGIN page — before the renderer Sentry chunk has loaded.
+ *                    The ordering is constructive: one scripted evaluation
+ *                    arms three sequential timers (POO-420 review item 2) and
+ *                    the first capture triggers the chunk's load, whose
+ *                    request the debugger's Fetch hold parks — matched to the
+ *                    exact manifest chunk, and the parked count must be > 0:
  *                    an uncaught exception, an unhandled rejection and a
  *                    credential-carrying console.error. All three must arrive
  *                    scrubbed, with the global-handler mechanisms and the
@@ -434,7 +438,13 @@ async function waitForCondition(description: string, predicate: () => boolean | 
   throw new Error(`Timed out waiting for ${description}`)
 }
 
-interface RunResult { exitCode: number; passEvent: boolean }
+interface RunResult {
+  exitCode: number
+  passEvent: boolean
+  /** The host's own JSON event lines (`{"event":"error_reporting_e2e_…"`), in
+   * print order — the early mode's held-request count is asserted from them. */
+  hostEvents: Array<Record<string, unknown>>
+}
 
 /** One host launch may not take longer than this; a hung one is killed and named.
  * (POO-343 review P2-4: the reporting mode's toggle-off hold is 11.5 s, so the
@@ -477,6 +487,7 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     stdout: 'pipe',
   })
   let passEvent = false
+  const hostEvents: Array<Record<string, unknown>> = []
   /** The host's output, for the failure message of a run that never finished. */
   const outputLines: string[] = []
   let timedOut = false
@@ -502,6 +513,9 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     let buffer = ''
     const emit = (line: string): void => {
       if (line.includes(`error_reporting_e2e_pass_${mode}`)) passEvent = true
+      if (line.includes('"event":"error_reporting_e2e_')) {
+        try { hostEvents.push(JSON.parse(line) as Record<string, unknown>) } catch { /* not a JSON event line */ }
+      }
       outputLines.push(line)
       if (isError) console.error(`[electron:${mode}:stderr] ${line}`)
       else console.log(`[electron:${mode}] ${line}`)
@@ -533,7 +547,7 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     if (timedOut) {
       throw new Error(`Host "${mode}" did not finish within ${HOST_TIMEOUT_MS}ms and was killed. Last output:\n${outputLines.slice(-40).join('\n')}`)
     }
-    return { exitCode, passEvent }
+    return { exitCode, passEvent, hostEvents }
   } finally {
     clearTimeout(watchdog)
     if (graceKill !== undefined) clearTimeout(graceKill)
@@ -656,15 +670,45 @@ function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
     throw new Error(`The early console event is not a console capture: logger=${JSON.stringify(consoleEvents[0]!.logger)}`)
   }
 
-  // Capture order preserved: uncaught before rejection before console, in the
-  // recorded event sequence.
-  const serialized = events.map(event => JSON.stringify(event))
-  const uncaughtAt = serialized.findIndex(text => text.includes(EARLY_UNCAUGHT_MARKER))
-  const rejectionAt = serialized.findIndex(text => text.includes(EARLY_REJECTION_MARKER))
-  const consoleAt = serialized.findIndex(text => text.includes(EARLY_CONSOLE_MARKER))
-  if (!(uncaughtAt >= 0 && uncaughtAt < rejectionAt && rejectionAt < consoleAt)) {
-    throw new Error(`The early capture order was not preserved: uncaught@${uncaughtAt}, rejection@${rejectionAt}, console@${consoleAt}`)
+  // Capture order preserved: uncaught before rejection before console. Two
+  // wire facts make a naive whole-event JSON search wrong (review item 2):
+  // 1. the main process attaches a `sentry.event` breadcrumb for every event
+  //    it forwards, so each LATER event's serialized form contains the
+  //    EARLIER captures' markers — with all three markers on the last event,
+  //    findIndex returned 0,0,0;
+  // 2. envelope POST arrival order is transport completion order, not capture
+  //    order — the console capture builds its event synchronously and reaches
+  //    the receiver first (observed in this very scenario).
+  // So each marker is located on the ENVELOPE ENTRY (event) whose OWN capture
+  // payload — message, exception values, console arguments, never breadcrumbs
+  // — carries it, and the entries are then ordered by the SDK's per-event
+  // timestamps, which follow the capture (replay) order.
+  const entryAt = (marker: string): number => {
+    const index = events.findIndex(event => ownCaptureText(event).includes(marker))
+    if (index < 0) throw new Error(`Missing an early envelope entry carrying ${marker}`)
+    return index
   }
+  const entryTimestamp = (index: number): number =>
+    typeof events[index]!.timestamp === 'number' ? events[index]!.timestamp as number : 0
+  const uncaughtAt = entryAt(EARLY_UNCAUGHT_MARKER)
+  const rejectionAt = entryAt(EARLY_REJECTION_MARKER)
+  const consoleAt = entryAt(EARLY_CONSOLE_MARKER)
+  const uncaughtTs = entryTimestamp(uncaughtAt)
+  const rejectionTs = entryTimestamp(rejectionAt)
+  const consoleTs = entryTimestamp(consoleAt)
+  if (!(uncaughtTs <= rejectionTs && rejectionTs <= consoleTs)) {
+    throw new Error(`The early capture order was not preserved: uncaught@${uncaughtTs}, rejection@${rejectionTs}, console@${consoleTs} (entries ${uncaughtAt}, ${rejectionAt}, ${consoleAt})`)
+  }
+}
+
+/** An event's OWN capture text — its message, exception values and console
+ * arguments, never its breadcrumbs (see the order assertion above). */
+function ownCaptureText(event: Record<string, unknown>): string {
+  return JSON.stringify([
+    event.message ?? null,
+    exceptionValues(event),
+    (event.extra as { arguments?: unknown } | undefined)?.arguments ?? null,
+  ])
 }
 
 /**
@@ -1042,16 +1086,24 @@ async function main(): Promise<void> {
   //    before the renderer Sentry chunk has loaded — arrive scrubbed, with
   //    the right mechanisms, in capture order. No sign-in happens in this
   //    mode, so the app never reaches the ready state that schedules the
-  //    idle load: the queued captures themselves had to trigger it.
+  //    idle load: the queued captures themselves had to trigger it. The host
+  //    prints the number of chunk requests its Fetch hold parked, and that
+  //    count participates here (review item 2): zero held requests means the
+  //    "before the load" premise was never established.
   {
     const configDirectory = prepareConfigDirectory('early')
     resetFixtureControl()
     const envelopesBeforeEarly = state.envelopes.length
     const result = await runElectron('early', configDirectory, fixtureDsn, needsRenderer)
     assertPassed(result, 'early', configDirectory)
+    const hostVerified = result.hostEvents.find(event => event.event === 'error_reporting_e2e_early_host_verified')
+    const heldChunkRequests = typeof hostVerified?.heldChunkRequests === 'number' ? hostVerified.heldChunkRequests : 0
+    if (heldChunkRequests < 1) {
+      throw new Error(`The early run parked no Sentry chunk request (heldChunkRequests=${heldChunkRequests}); the captures were not proven to predate the SDK load: ${JSON.stringify(result.hostEvents)}`)
+    }
     const earlyEnvelopes = state.envelopes.slice(envelopesBeforeEarly)
     assertEarlyEnvelopes(earlyEnvelopes)
-    console.log(JSON.stringify({ event: 'error_reporting_e2e_early_verified', earlyEnvelopeCount: earlyEnvelopes.length }))
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_early_verified', earlyEnvelopeCount: earlyEnvelopes.length, heldChunkRequests }))
   }
 
   console.log(JSON.stringify({
