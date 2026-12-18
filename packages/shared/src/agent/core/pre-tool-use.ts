@@ -58,6 +58,7 @@ import {
   type RememberedFolderStore,
 } from './local-access-scope.ts';
 import { detectCatastrophicCommand, type StatFn } from './catastrophic-command.ts';
+import { commandHeads } from './command-head.ts';
 import {
   commandGrantKey,
   commandRememberability,
@@ -886,28 +887,65 @@ function evaluateCatastrophicCommand(
   ctx: PreToolUseInput,
   onDebug?: (message: string) => void,
 ): PreToolUseCheckResult | null {
-  const command = typeof input.command === 'string' ? input.command : '';
-  if (!command.trim()) return null;
-  const { home, homeReal } = homePaths();
-  if (!home) return null;
-  const hit = detectCatastrophicCommand(command, {
-    platform: process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin',
-    home,
-    ...(homeReal ? { homeReal } : {}),
-    // Relative level-1 folder spellings resolve against the session's
-    // current base: the last `cd` target, else the working directory.
-    cwd: localAccess.lastCdTarget ?? ctx.workingDirectory ?? ctx.workspaceRootPath,
-    stat: statPathKind,
+  try {
+    const command = typeof input.command === 'string' ? input.command : '';
+    if (!command.trim()) return null;
+    const { home, homeReal } = homePaths();
+    if (!home) return null;
+    const hit = detectCatastrophicCommand(command, {
+      platform: process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin',
+      home,
+      ...(homeReal ? { homeReal } : {}),
+      // Relative level-1 folder spellings resolve against the session's
+      // current base: the last `cd` target, else the working directory.
+      cwd: localAccess.lastCdTarget ?? ctx.workingDirectory ?? ctx.workspaceRootPath,
+      stat: statPathKind,
+    });
+    if (!hit) return null;
+    onDebug?.(`Local access guard: catastrophic command detected (${hit.ruleId}) — ${hit.targets.join(', ')}`);
+    return {
+      type: 'prompt',
+      promptType: 'catastrophic_command',
+      command,
+      description: hit.reasonZh,
+      grant: { session: false, project: false },
+    };
+  } catch (error) {
+    // POO-425 (review r2 低-6 / spec rule 15): since L3 hoisted this check out
+    // of the local-access wrapper it has no outer try/catch — a throw here
+    // would leave `pre_tool_use_request` unanswered. Internal errors fail
+    // OPEN (no hit) like every other guard stage.
+    onDebug?.(`Catastrophic command check fail-open: ${String(error)}`);
+    return null;
+  }
+}
+
+/**
+ * POO-425 (review r2 Q-C ruling): a Bash location card whose command deletes,
+ * moves or copies must ask EVERY time — 「这次对话都允许」 on such a card would
+ * exempt later deletes of the same location for the whole session. Real head
+ * words come from the shared resolver (`commandHeads`, wrapper words and
+ * their options included), so `time rm …`, `sudo mv …` count too.
+ */
+const NO_MEMORY_LOCATION_HEADS = new Set(['rm', 'rmdir', 'mv', 'cp', 'shred', 'truncate', 'unlink', 'rsync', 'ditto']);
+
+function headBasename(word: string): string {
+  return word.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? word.toLowerCase();
+}
+
+/**
+ * True when ANY segment of the command has a real head in the delete/move
+ * class — or whose head cannot be resolved at all (conservative: a hidden
+ * delete stays possible, so no memory buttons).
+ */
+function bashCommandForbidsLocationMemory(command: string): boolean {
+  if (!command || !command.trim()) return false;
+  const heads = commandHeads(command);
+  if (heads.length === 0) return false;
+  return heads.some((head) => {
+    if (head.word === undefined || head.ambiguous) return true;
+    return NO_MEMORY_LOCATION_HEADS.has(headBasename(head.word));
   });
-  if (!hit) return null;
-  onDebug?.(`Local access guard: catastrophic command detected (${hit.ruleId}) — ${hit.targets.join(', ')}`);
-  return {
-    type: 'prompt',
-    promptType: 'catastrophic_command',
-    command,
-    description: hit.reasonZh,
-    grant: { session: false, project: false },
-  };
 }
 
 /**
@@ -1121,7 +1159,13 @@ function evaluateLocalAccessScope(
     // stays available. (L8): several distinct roots on one card keep the same
     // conservatism. Ordinary single-root cards keep the legacy rememberKey
     // (the project button only appears when a scope is bound).
-    const persistable = roots.length === 1 && !group.some((t) => t.parentDir === true);
+    // POO-425 (review r2 Q-C): a Bash command that deletes / moves / copies
+    // never offers ANY memory level — every click of such a card asks again.
+    const noMemory =
+      isBashLikeTool(toolName) &&
+      typeof command === 'string' &&
+      bashCommandForbidsLocationMemory(command);
+    const persistable = !noMemory && roots.length === 1 && !group.some((t) => t.parentDir === true);
     const projectGrant = persistable && localAccess.rememberedGrantScope != null;
     const projectTarget: PermissionGrantTarget | undefined = !projectGrant
       ? undefined
@@ -1138,7 +1182,9 @@ function evaluateLocalAccessScope(
       modifiedInput,
       folderKeys: roots,
       folderPaths: roots,
-      grant: { session: true, project: projectGrant, ...(projectTarget ? { projectTarget } : {}) },
+      grant: noMemory
+        ? { session: false, project: false }
+        : { session: true, project: projectGrant, ...(projectTarget ? { projectTarget } : {}) },
       ...(persistable
         ? {
             rememberKey: {

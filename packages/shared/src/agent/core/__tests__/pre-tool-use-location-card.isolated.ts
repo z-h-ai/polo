@@ -211,7 +211,7 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     }
   });
 
-  it('rm -rf of a space directory names the space and keys the session at the space dir', () => {
+  it('rm -rf of a space directory names the space but offers NO memory (review r2 Q-C)', () => {
     const result = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: `rm -rf ${SPACE_DIR}` },
@@ -223,7 +223,8 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     if (result.type === 'prompt') {
       expect(result.promptType).toBe('local_folder_access');
       expect(result.subject).toEqual({ kind: 'other_project', project: '空间 空间甲 的项目文件' });
-      expect(result.grant).toEqual({ session: true, project: false });
+      // Q-C 定案：删除/移动类的位置卡每次都问 — no session level, no project level.
+      expect(result.grant).toEqual({ session: false, project: false });
       expect(result.rememberKey).toBeUndefined();
       expect(result.folderKeys).toEqual([SPACE_DIR]);
     }
@@ -321,7 +322,7 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
   // L8: several same-kind targets on one card
   // ----------------------------------------------------------
 
-  it('cp between Mail and Messages names both apps and drops the project level', () => {
+  it('cp between Mail and Messages names both apps and offers NO memory (review r2 Q-C)', () => {
     const multi = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: `cp -r "${HOME}/Library/Mail/V9" "${HOME}/Library/Messages/backup"` },
@@ -332,9 +333,8 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     expect(multi.type).toBe('prompt');
     if (multi.type === 'prompt') {
       expect(multi.subject).toEqual({ kind: 'app_folder', app: '邮件、信息' });
-      // Two distinct roots → no persistent level (avoiding an ambiguous grant),
-      // session level stays per root.
-      expect(multi.grant).toEqual({ session: true, project: false });
+      // Q-C 定案: cp is a delete/move-class head — every click asks again.
+      expect(multi.grant).toEqual({ session: false, project: false });
       expect(multi.rememberKey).toBeUndefined();
       expect([...multi.folderKeys ?? []].sort()).toEqual([normalizeAccessPath('~/Library/Mail'), normalizeAccessPath('~/Library/Messages')].sort());
     }
@@ -383,6 +383,72 @@ describe('POO-425 location cards: parent directories, projectTarget, appId, comm
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
       expect(result.command).toBeUndefined();
+    }
+  });
+
+  // ----------------------------------------------------------
+  // review r2 Q-C: delete/move heads on Bash location cards ask EVERY time
+  // (two buttons — no session level, no project level, no rememberKey);
+  // read-only heads keep the four-button card.
+  // ----------------------------------------------------------
+
+  it.each([
+    ['rm under Mail', `rm -rf ${normalizeAccessPath('~/Library/Mail')}/x`],
+    ['mv a container out', `mv ${CONTAINERS_PARENT}/com.a/Data /tmp/`],
+    ['time-wrapped rm inside a project', `time rm -rf ${normalizeAccessPath('~/Polo/项目文件')}/s/p/x`],
+    ['cp -r of the Mail root', `cp -r ${normalizeAccessPath('~/Library/Mail')} ~/tmp`],
+  ])('%s: two-button location card (no memory)', (_name, command) => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.grant).toEqual({ session: false, project: false });
+      expect(result.rememberKey).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ['ls of Mail', `ls ${normalizeAccessPath('~/Library/Mail')}`],
+    ['cat under Mail', `cat ${normalizeAccessPath('~/Library/Mail')}/x`],
+    ['find inside a container', `find ${CONTAINERS_PARENT}/com.a -name x`],
+  ])('%s: read-only location card keeps the session level', (_name, command) => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.grant).toEqual({ session: true, project: false });
+    }
+  });
+
+  // ----------------------------------------------------------
+  // review r2 中-3: a wrapped whole-machine search shows the TWO-button
+  // computer-search card, not the ordinary four-button ask card.
+  // ----------------------------------------------------------
+
+  it('timeout-wrapped rg over home asks as a computer search (two buttons)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'timeout 10 rg -l secret ~' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('computer_search');
+      expect(result.grant).toEqual({ session: false, project: false });
     }
   });
 });
