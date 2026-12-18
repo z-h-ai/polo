@@ -36,11 +36,18 @@
  *   purge below has something to purge — then the toggle goes off (purge +
  *   gate) and the queue directory must be gone.
  * - `queue-after`: the same config directory, ingest URL back on the
- *   receiver, toggle re-enabled. The purged queue must never arrive — the
- *   host checks that nothing of it survived on disk, then stays alive past
- *   the offline transport's startup retry and post-send drain so a surviving
- *   envelope would have had every chance to arrive — and a fresh capture
- *   must.
+ *    receiver, toggle re-enabled. The purged queue must never arrive — the
+ *    host checks that nothing of it survived on disk, then stays alive past
+ *    the offline transport's startup retry and post-send drain so a surviving
+ *    envelope would have had every chance to arrive — and a fresh capture
+ *    must.
+ * - `early` (POO-420 PERF2A-04): with the renderer SDK now behind a lazy
+ *    chunk, three captures happen on the LOGIN page — before the shell could
+ *    be ready and before the chunk can have loaded (its requests are parked
+ *    with the debugger's Fetch hold): an uncaught exception, an unhandled
+ *    rejection and a credential-carrying console.error. Each must reach the
+ *    receiver scrubbed (asserted by the runner), the console line must print
+ *    exactly once (the replay prints nothing), and no sign-in ever happens.
  *
  * Every wait is bounded and names what it waited for; the watchdog at the
  * bottom is the last resort, and the runner holds its own. Everything
@@ -297,8 +304,15 @@ async function click(selector: string): Promise<void> {
   `)
 }
 
-/** The renderer, on its login page: main.tsx module scope (the renderer Sentry init included) has run by now. */
-async function openRenderer(): Promise<void> {
+/** The renderer, on its login page: main.tsx module scope (the renderer's
+ * early error hooks included) has run by now. `options.beforeLoad` runs after
+ * the window exists and before the page loads — where the early mode parks
+ * the Sentry chunk requests; `options.onConsoleMessage` sees every console
+ * line (the early mode counts its marker's prints). */
+async function openRenderer(options: {
+  beforeLoad?: () => Promise<void>
+  onConsoleMessage?: (message: string) => void
+} = {}): Promise<void> {
   window = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -309,17 +323,22 @@ async function openRenderer(): Promise<void> {
   let rendererErrors = 0
   // Electron 39 passes one details object (the positional form is deprecated).
   window.webContents.on('console-message', (details) => {
+    options.onConsoleMessage?.(details.message)
     // Errors only, and not a flood: enough to see what the page complained about.
     if (details.level === 'error' && rendererErrors < 20) {
       rendererErrors += 1
       console.warn('[production-renderer]', details.message.slice(0, 300))
     }
   })
+  await options.beforeLoad?.()
   await window.loadFile(rendererHtmlPath)
   await waitForLoginPage()
 }
 
 async function waitForLoginPage(): Promise<void> {
+  // POO-420 A2: the renderer SDK no longer initializes at main.tsx module
+  // scope — what has run by now is the module scope with the error-reporting
+  // facade's early hooks installed.
   await waitForSelector('[data-testid="admin-login-step"]')
   // POO-401: the browser start button renders only after config discovery.
   await waitForSelector('[data-testid="admin-browser-login-start"]')
@@ -463,6 +482,86 @@ async function setReportingThroughProductionChannel(enabled: boolean): Promise<v
 async function throwRendererUncaught(secret: string): Promise<void> {
   // Outside any handler, so the renderer's global handlers capture it.
   await evaluate(`setTimeout(() => { throw new Error(${JSON.stringify(`renderer uncaught token=${secret} 验证码：${FAKE_VERIFICATION_CODE}`)}) })`)
+}
+
+/**
+ * PERF2A-04 — the early-error scenario (POO-420 A2): the renderer Sentry SDK
+ * no longer loads with the first screen; it loads once the shell is fully
+ * ready — or immediately, when something reports while it is absent. Here the
+ * renderer reports three captures while it is still on the LOGIN page (the
+ * app cannot be ready, so the lazy chunk is guaranteed not to have loaded —
+ * and the debugger's Fetch hold below keeps its requests parked regardless):
+ * an uncaught exception, an unhandled rejection and a credential-carrying
+ * `console.error`. The facade must queue all three, trigger the load, and
+ * replay them — scrubbed, with the global-handler mechanisms, in capture
+ * order (asserted by the runner); the console line must have printed ONCE
+ * (the replay goes through the SDK-wrapped console.error without printing a
+ * second time).
+ */
+const EARLY_UNCAUGHT_MARKER = 'e2e early uncaught'
+const EARLY_REJECTION_MARKER = 'e2e early rejection'
+const EARLY_CONSOLE_MARKER = 'e2e early console marker'
+const EARLY_UNCAUGHT_SECRET = 'e2e-early-token-0fedcba987654321'
+const EARLY_REJECTION_SECRET = 'e2e-early-password-hunter2-early'
+const EARLY_CONSOLE_SECRET = 'e2e-early-console-token-fedcba9876543210'
+
+async function runEarly(): Promise<void> {
+  // Hold any Sentry chunk request the renderer makes, the way the perf
+  // harness holds the pinyin chunk (Fetch.requestPaused). The file-scheme
+  // interception may be a no-op on some Chromium builds — that only removes
+  // the belt-and-braces hold; the login-page ordering above already
+  // guarantees the captures happen before the shell could ever be ready.
+  const heldRequests = new Set<string>()
+  let debuggerAttached = false
+  const holdChunkRequests = async (): Promise<void> => {
+    const webContents = window!.webContents
+    webContents.debugger.attach('1.3')
+    await webContents.debugger.sendCommand('Fetch.enable', {
+      patterns: [{ urlPattern: '*sentry*', requestStage: 'Request' }],
+    })
+    debuggerAttached = true
+    webContents.debugger.on('message', (_event, method, params) => {
+      if (method !== 'Fetch.requestPaused') return
+      const requestId = (params as { requestId?: string } | undefined)?.requestId
+      if (requestId) {
+        heldRequests.add(requestId)
+        console.log(JSON.stringify({ event: 'error_reporting_e2e_early_chunk_held', requestId }))
+      }
+    })
+  }
+  let earlyConsolePrints = 0
+  await openRenderer({
+    beforeLoad: holdChunkRequests,
+    onConsoleMessage: (message) => {
+      if (message.includes(EARLY_CONSOLE_MARKER)) earlyConsolePrints += 1
+    },
+  })
+  // The three pre-load captures, in this order — the runner asserts this
+  // order on the receiver. Each queues and triggers the SDK load.
+  await evaluate(`setTimeout(() => { throw new Error(${JSON.stringify(`${EARLY_UNCAUGHT_MARKER} token=${EARLY_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`)}) })`)
+  await evaluate(`Promise.reject(new Error(${JSON.stringify(`${EARLY_REJECTION_MARKER} password=${EARLY_REJECTION_SECRET}`)})); true`)
+  await evaluate(`console.error(${JSON.stringify(`${EARLY_CONSOLE_MARKER} token=${EARLY_CONSOLE_SECRET} password=${EARLY_REJECTION_SECRET}`)})`)
+
+  // Release the parked chunk requests so the load can complete and replay.
+  if (debuggerAttached) {
+    const webContents = window!.webContents
+    for (const requestId of heldRequests) {
+      await webContents.debugger.sendCommand('Fetch.continueRequest', { requestId }).catch(() => {})
+    }
+    await webContents.debugger.sendCommand('Fetch.disable').catch(() => {})
+    webContents.debugger.removeAllListeners('message')
+    webContents.debugger.detach()
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_early_released', held: heldRequests.size }))
+  }
+
+  await waitForEventAtReceiver('the early uncaught exception at the receiver', EARLY_UNCAUGHT_MARKER)
+  await waitForEventAtReceiver('the early unhandled rejection at the receiver', EARLY_REJECTION_MARKER)
+  await waitForEventAtReceiver('the early console.error at the receiver', EARLY_CONSOLE_MARKER)
+
+  if (earlyConsolePrints !== 1) {
+    throw new Error(`The early console line printed ${earlyConsolePrints} time(s); it must print exactly once (the replay prints nothing)`)
+  }
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_early_host_verified', earlyConsolePrints, heldChunkRequests: heldRequests.size }))
 }
 
 async function runReporting(): Promise<void> {
@@ -695,6 +794,7 @@ async function run(): Promise<void> {
     case 'unconfigured': await runUnconfigured(); break
     case 'queue-stage': await runQueueStage(); break
     case 'queue-after': await runQueueAfter(); break
+    case 'early': await runEarly(); break
     default: throw new Error(`Unknown mode: ${mode}`)
   }
 

@@ -39,6 +39,14 @@
  * - `queue-after`:   same config dir, DSN = the fixture again, toggle back on.
  *                    The purged queue must never arrive; a fresh capture must
  *                    (OBS-RPT-02 "已排队的不再发送").
+ * - `early` (POO-420 PERF2A-04): three captures happen on the renderer's
+ *                    LOGIN page — before the renderer Sentry chunk has loaded
+ *                    (its requests are parked via the debugger's Fetch hold):
+ *                    an uncaught exception, an unhandled rejection and a
+ *                    credential-carrying console.error. All three must arrive
+ *                    scrubbed, with the global-handler mechanisms and the
+ *                    capture order preserved; the console line must have
+ *                    printed exactly once (the replay prints nothing).
  *
  * Every Electron launch is bounded by a watchdog here as well as in the host:
  * a hung run fails with what it printed, it never waits forever.
@@ -584,6 +592,82 @@ function tagsOf(event: Record<string, unknown>): Record<string, string> {
 }
 
 /**
+ * PERF2A-04 (POO-420 A2) — the early-error scenario's receiver-side view.
+ * The markers/secrets here mirror the host's `runEarly` (kept in sync by the
+ * shared e2e conventions; they live on both sides like the reporting ones).
+ * Asserted: all three pre-load captures arrived, scrubbed, with the
+ * global-handler mechanisms (`onerror` / `onunhandledrejection`,
+ * `handled:false`) and the console capture as a `console`-logger event; and
+ * the capture order is preserved (uncaught → rejection → console).
+ */
+const EARLY_UNCAUGHT_MARKER = 'e2e early uncaught'
+const EARLY_REJECTION_MARKER = 'e2e early rejection'
+const EARLY_CONSOLE_MARKER = 'e2e early console marker'
+const EARLY_UNCAUGHT_SECRET = 'e2e-early-token-0fedcba987654321'
+const EARLY_REJECTION_SECRET = 'e2e-early-password-hunter2-early'
+const EARLY_CONSOLE_SECRET = 'e2e-early-console-token-fedcba9876543210'
+
+/** The first exception value's mechanism of an event. */
+function firstMechanism(event: Record<string, unknown>): { type?: string; handled?: boolean } {
+  return ((event.exception as { values?: Array<{ mechanism?: { type?: string; handled?: boolean } }> } | undefined)
+    ?.values?.[0]?.mechanism) ?? {}
+}
+
+function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
+  if (envelopes.length === 0) throw new Error('No envelopes arrived for the early-error scenario')
+  const flattened = allText(envelopes)
+  for (const secret of [EARLY_UNCAUGHT_SECRET, EARLY_REJECTION_SECRET, EARLY_CONSOLE_SECRET]) {
+    if (flattened.includes(secret)) throw new Error(`An early-scenario secret leaked into reporting: ${secret}`)
+  }
+
+  const events = envelopes.flatMap(envelope => envelope.events)
+  const uncaught = events.filter(event => exceptionValues(event).includes(EARLY_UNCAUGHT_MARKER))
+  const rejection = events.filter(event => exceptionValues(event).includes(EARLY_REJECTION_MARKER))
+  const consoleEvents = events.filter(event =>
+    JSON.stringify((event.extra as { arguments?: unknown } | undefined)?.arguments ?? '').includes(EARLY_CONSOLE_MARKER))
+  if (uncaught.length === 0) throw new Error(`Missing the early uncaught exception (${EARLY_UNCAUGHT_MARKER})`)
+  if (rejection.length === 0) throw new Error(`Missing the early unhandled rejection (${EARLY_REJECTION_MARKER})`)
+  if (consoleEvents.length === 0) throw new Error(`Missing the early console.error (${EARLY_CONSOLE_MARKER})`)
+
+  // Scrubbed: the free text went through the same beforeSend redaction.
+  for (const event of [...uncaught, ...rejection]) {
+    if (!exceptionValues(event).includes('[REDACTED]')) throw new Error(`The early exception was not scrubbed: ${exceptionValues(event).slice(0, 200)}`)
+  }
+  const consoleMessage = typeof consoleEvents[0]!.message === 'string' ? consoleEvents[0]!.message as string : ''
+  if (!consoleMessage.includes(EARLY_CONSOLE_MARKER) || !consoleMessage.includes('[REDACTED]')) {
+    throw new Error(`The early console event message is not the redacted line: ${JSON.stringify(consoleMessage)}`)
+  }
+
+  // The mechanisms: what the SDK's own global handlers would have used.
+  for (const event of uncaught) {
+    const mechanism = firstMechanism(event)
+    if (mechanism.type !== 'onerror' || mechanism.handled !== false) {
+      throw new Error(`The early uncaught exception has mechanism ${JSON.stringify(mechanism)}, expected onerror/handled:false`)
+    }
+  }
+  for (const event of rejection) {
+    const mechanism = firstMechanism(event)
+    if (mechanism.type !== 'onunhandledrejection' || mechanism.handled !== false) {
+      throw new Error(`The early rejection has mechanism ${JSON.stringify(mechanism)}, expected onunhandledrejection/handled:false`)
+    }
+  }
+  // The console capture went through the console integration (a console event).
+  if (consoleEvents[0]!.logger !== 'console') {
+    throw new Error(`The early console event is not a console capture: logger=${JSON.stringify(consoleEvents[0]!.logger)}`)
+  }
+
+  // Capture order preserved: uncaught before rejection before console, in the
+  // recorded event sequence.
+  const serialized = events.map(event => JSON.stringify(event))
+  const uncaughtAt = serialized.findIndex(text => text.includes(EARLY_UNCAUGHT_MARKER))
+  const rejectionAt = serialized.findIndex(text => text.includes(EARLY_REJECTION_MARKER))
+  const consoleAt = serialized.findIndex(text => text.includes(EARLY_CONSOLE_MARKER))
+  if (!(uncaughtAt >= 0 && uncaughtAt < rejectionAt && rejectionAt < consoleAt)) {
+    throw new Error(`The early capture order was not preserved: uncaught@${uncaughtAt}, rejection@${rejectionAt}, console@${consoleAt}`)
+  }
+}
+
+/**
  * POO-343 (CERR-01..06): the mirror posts' shape, scrubbing and identity —
  * the second recorder's view of the same run the envelopes came from.
  */
@@ -952,6 +1036,22 @@ async function main(): Promise<void> {
     const receivedAfter = (await readFixtureEnvelopes()).requestCount
     if (receivedAfter <= receivedBefore) throw new Error('The fresh capture did not reach the receiver')
     console.log(JSON.stringify({ event: 'error_reporting_e2e_queue_verified', receivedBefore, receivedAfter }))
+  }
+
+  // 4. early (POO-420 PERF2A-04): three captures made on the login page —
+  //    before the renderer Sentry chunk has loaded — arrive scrubbed, with
+  //    the right mechanisms, in capture order. No sign-in happens in this
+  //    mode, so the app never reaches the ready state that schedules the
+  //    idle load: the queued captures themselves had to trigger it.
+  {
+    const configDirectory = prepareConfigDirectory('early')
+    resetFixtureControl()
+    const envelopesBeforeEarly = state.envelopes.length
+    const result = await runElectron('early', configDirectory, fixtureDsn, needsRenderer)
+    assertPassed(result, 'early', configDirectory)
+    const earlyEnvelopes = state.envelopes.slice(envelopesBeforeEarly)
+    assertEarlyEnvelopes(earlyEnvelopes)
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_early_verified', earlyEnvelopeCount: earlyEnvelopes.length }))
   }
 
   console.log(JSON.stringify({
