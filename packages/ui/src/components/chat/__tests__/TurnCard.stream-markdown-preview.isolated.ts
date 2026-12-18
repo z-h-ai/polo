@@ -485,53 +485,57 @@ const PRIME_TEXT = Array.from({ length: 66 }, (_, i) => `word${i}`).join(' ')
  * could be the preview's advance rather than the ResponseCard derivation. */
 const bodyLeafText = () => document.querySelector('[data-testid="mock-memo-markdown"]')?.textContent ?? ''
 
-describe('POO-423 review r1 — ResponseCard landing behaviour (real TurnCard)', () => {
-  /** Build the wrapped TurnCard element for mount() and rerender(). */
-  const buildCard = (options: {
-    activities: ActivityItem[]
-    response?: { text: string; isStreaming: boolean; streamStartTime?: number; messageId?: string } | null
-    isStreaming: boolean
-    isComplete: boolean
-    strictMode?: boolean
-  }) => {
-    const card = h(TurnCard, {
-      sessionId: SESSION,
-      turnId: 'turn-review-r1',
-      activities: options.activities,
-      ...(options.response ? { response: options.response } : {}),
-      isStreaming: options.isStreaming,
-      isComplete: options.isComplete,
-      onOpenFile,
-      onOpenUrl,
-      onOpenSourceUrl,
-      animateResponse: false,
-    } as never)
-    const wrapped = h(I18nextProvider as unknown as (props: { i18n: unknown; children?: React.ReactNode }) => React.ReactElement,
-      { i18n: i18next },
-      options.strictMode ? h(React.StrictMode, null, card) : card,
-    )
-    return h(PlatformProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement, null, wrapped)
-  }
+/** Build the wrapped TurnCard element for mount()/rerender()/raw-root
+ * render(). (Module scope: shared by the r1 and r2 landing describes.) */
+const buildCard = (options: {
+  activities: ActivityItem[]
+  response?: { text: string; isStreaming: boolean; streamStartTime?: number; messageId?: string } | null
+  isStreaming: boolean
+  isComplete: boolean
+  strictMode?: boolean
+}) => {
+  const card = h(TurnCard, {
+    sessionId: SESSION,
+    turnId: 'turn-review-r1',
+    activities: options.activities,
+    ...(options.response ? { response: options.response } : {}),
+    isStreaming: options.isStreaming,
+    isComplete: options.isComplete,
+    onOpenFile,
+    onOpenUrl,
+    onOpenSourceUrl,
+    animateResponse: false,
+  } as never)
+  const wrapped = h(I18nextProvider as unknown as (props: { i18n: unknown; children?: React.ReactNode }) => React.ReactElement,
+    { i18n: i18next },
+    options.strictMode ? h(React.StrictMode, null, card) : card,
+  )
+  return h(PlatformProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement, null, wrapped)
+}
 
-  /** Mount a streaming ≥60-word response and get the ResponseCard MOUNTED:
-   * advance past the 500 ms response buffer (the faked Date.now), then
-   * rerender with a fresh response object so isBuffering recomputes and the
-   * card mounts with displayedText initialised to that text (its throttle
-   * anchor starts at this rerender's virtual time). */
-  async function mountMountedCard(strictMode = false) {
-    const streamStart = Date.now()
-    const activities = [activity({ id: 'tool-1', toolName: 'Read' })]
-    const responseAt = (text: string) => ({ text, isStreaming: true, streamStartTime: streamStart, messageId: 'm-1' })
-    let view: ReturnType<typeof render>
-    await act(async () => {
-      view = mount({ activities, response: responseAt(PRIME_TEXT), isStreaming: true, isComplete: false, strictMode })
-    })
-    await act(async () => { jest.advanceTimersByTime(600) })
-    await act(async () => {
-      view!.rerender(buildCard({ activities, response: responseAt(PRIME_TEXT), isStreaming: true, isComplete: false, strictMode }))
-    })
-    return { view: view!, responseAt, activities }
-  }
+/** Mount a streaming ≥60-word response and get the ResponseCard MOUNTED:
+ * advance past the 500 ms response buffer (the faked Date.now), then
+ * rerender with a fresh response object so isBuffering recomputes and the
+ * card mounts with displayedText initialised to that text (its throttle
+ * anchor starts at this rerender's virtual time). (Module scope: shared by
+ * the r1 and r2 landing describes.) */
+async function mountMountedCard(strictMode = false) {
+  const streamStart = Date.now()
+  const activities = [activity({ id: 'tool-1', toolName: 'Read' })]
+  const responseAt = (text: string) => ({ text, isStreaming: true, streamStartTime: streamStart, messageId: 'm-1' })
+  let view: ReturnType<typeof render>
+  await act(async () => {
+    view = mount({ activities, response: responseAt(PRIME_TEXT), isStreaming: true, isComplete: false, strictMode })
+  })
+  await act(async () => { jest.advanceTimersByTime(600) })
+  await act(async () => {
+    view!.rerender(buildCard({ activities, response: responseAt(PRIME_TEXT), isStreaming: true, isComplete: false, strictMode }))
+  })
+  return { view: view!, responseAt, activities }
+}
+
+describe('POO-423 review r1 — ResponseCard landing behaviour (real TurnCard)', () => {
+
 
   // ---------------------------------------------------------------------------
   // (a) A leading-edge landing on the MOUNTED ResponseCard. The reviewer's
@@ -555,8 +559,15 @@ describe('POO-423 review r1 — ResponseCard landing behaviour (real TurnCard)',
       await act(async () => { jest.advanceTimersByTime(60) })
       const windowCommits = commitRecords.slice(baseline)
 
-      // The effect-applied landing produced 3 commits (probe P-A), one of
-      // them the nested sync-lane flush — both signatures must be gone.
+      // Measured on the pre-POO-423 base in THIS recipe (review r2): the
+      // landing window held 2 default-lane commits [3,3] — no priority=1
+      // here (that signature was the reviewer's probe P-A, a different
+      // recipe; the ≥2 wording in the file header is the measured one for
+      // this recipe) — and the landing did NOT display in its own commit:
+      // base's mount-time phantom timer re-anchored the clock at mount+300,
+      // so this +350 landing became a TRAILING one, shown later by its
+      // timer. This recipe must hold the window at exactly ONE default-lane
+      // commit, with the leading text displayed in that commit.
       expect(windowCommits).toHaveLength(1)
       expect(windowCommits[0].priority).toBe(3)
       expect(windowCommits.some((commit) => commit.priority === 1)).toBe(false)
@@ -686,6 +697,151 @@ describe('POO-423 review r1 — ResponseCard landing behaviour (real TurnCard)',
       // The card's own trailing timer still lands L3 (≤300 ms cadence kept).
       await act(async () => { jest.advanceTimersByTime(250) })
       expect(bodyLeafText()).toContain('trailL3')
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+})
+
+// =============================================================================
+// POO-423 review r2 — trailing-timer BOUNDARY regressions vs base (H1 stall,
+// H2 revert flash). The fix: the trailing effect no longer bare-returns when
+// the flush-time elapsed has crossed anchor+CONTENT_THROTTLE_MS (H1: base
+// displayed the landing in that flush; bare-returning dropped it until the
+// NEXT landing or stream end) — it arms the timer with the delay CLAMPED at
+// 0; and the timer callback is a guarded functional update that no-ops when
+// the anchor moved since arming (F2-gate semantics) and otherwise lands the
+// LATEST text via a prop mirror (H2: the stale closure text was what reverted
+// the display new→old for one window when a stale timer survived into the
+// next landing's deferred cleanup).
+//
+// REPRESENTABILITY LIMIT (probed, do not "fix" by deleting intent): the exact
+// production interleaves are NOT stageable in this harness. flushSync (inside
+// or outside act) and act exits always flush the commit's passive effects at
+// the SAME fake-clock reading as the render (probe-verified: [dbg] render
+// elapsed=290 → effect elapsed=290 in one flush), so the effect-time clock
+// can never straddle anchor+300 past the render-time read, and a stale timer
+// can never outlive the cleanup of the landing that superseded it (anchor
+// changes only in the same flush that re-arms). The fixed branches are
+// therefore unreachable from any fake-timer test; the two cases below pin
+// the REACHABLE boundary surface the fix rewrote — the delay arithmetic at
+// the window edge and the land-the-LATEST-text fire semantics — and would
+// fail on the classic regressions of those surfaces (shifted/late trailing
+// fire, fire landing an older landing than the newest rendered one).
+// =============================================================================
+
+describe('POO-423 review r2 — trailing-timer boundary (real TurnCard)', () => {
+  // ---------------------------------------------------------------------------
+  // (e) H1 approximation — the window edge, to the millisecond. A landing
+  // whose render read is anchor+290 must NOT display in-commit, must be
+  // landed by the trailing timer at EXACTLY anchor+300 (delay arithmetic
+  // exact: not before, not after), and a landing read exactly AT anchor+300
+  // is a leading edge displayed in its own commit. The r2 fix rewrote this
+  // arithmetic (Math.max(0, CONTENT_THROTTLE_MS - elapsed)); the probe
+  // documented why the H1 flush-time straddle itself is unstageable here.
+  // ---------------------------------------------------------------------------
+  it('(e) H1 approx: a landing read at anchor+290 lands exactly at anchor+300 by the trailing timer; one read AT anchor+300 displays in-commit', async () => {
+    jest.useFakeTimers()
+    try {
+      const { view, responseAt, activities } = await mountMountedCard()
+
+      // L1 read at anchor+290: inside the window → NOT displayed in-commit.
+      jest.advanceTimersByTime(290)
+      await act(async () => {
+        view.rerender(buildCard({ activities, response: responseAt(`${PRIME_TEXT} h1edge`), isStreaming: true, isComplete: false }))
+      })
+      expect(bodyLeafText()).not.toContain('h1edge')
+
+      // Half-way to the boundary: not landed yet (the delay is the exact
+      // remainder 10 ms — a shifted/round-up delay would already have fired).
+      await act(async () => { jest.advanceTimersByTime(5) })
+      expect(bodyLeafText()).not.toContain('h1edge')
+
+      // The trailing fire lands L1 EXACTLY at anchor+300 — the cadence the
+      // review requires (base's timer; the fix keeps the same fire moment).
+      await act(async () => { jest.advanceTimersByTime(5) })
+      expect(bodyLeafText()).toContain('h1edge')
+
+      // A landing read exactly AT the next window edge (elapsed == 300) is a
+      // LEADING edge: displayed in the SAME commit that carries it — the
+      // pre-paint side of the contract (this harness cannot observe paint
+      // order; same caveat as case (b) — "immediately" = in the rerender's
+      // own flush, before any timer).
+      jest.advanceTimersByTime(300)
+      await act(async () => {
+        view.rerender(buildCard({ activities, response: responseAt(`${PRIME_TEXT} h1edge leadAtEdge`), isStreaming: true, isComplete: false }))
+      })
+      expect(bodyLeafText()).toContain('leadAtEdge')
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  // ---------------------------------------------------------------------------
+  // (f) H2 approximation — a trailing timer IN FLIGHT while further landings
+  // render inside the window. The fire must land the NEWEST accumulated
+  // landing (LATEST-text semantics at fire time), the display must never
+  // move backwards, and one fire closes the whole window (the F2 gate then
+  // keeps nothing pending). The probe documented why the literal stale-closure
+  // fire (the true new→old revert) is unstageable here: every landing that
+  // renders re-arms the timer in the same flush, so the closure can never go
+  // stale under fake timers — the prop mirror + guard are what carry this
+  // guarantee in production.
+  // ---------------------------------------------------------------------------
+  it('(f) H2 approx: one in-flight timer covers two in-window landings and lands the NEWEST text at anchor+300, the display never reverts', async () => {
+    jest.useFakeTimers()
+    try {
+      const { view, responseAt, activities } = await mountMountedCard()
+      // Display snapshots — the "never reverts" assertion checks at the end
+      // that the text only ever advanced (each observation extends the last).
+      const observed: string[] = []
+      const snap = () => observed.push(bodyLeafText())
+      snap()
+
+      // L2: leading edge (anchor+300) — arms the trailing timer (due
+      // L2+300, closure = L2 text).
+      jest.advanceTimersByTime(300)
+      await act(async () => {
+        view.rerender(buildCard({ activities, response: responseAt(`${PRIME_TEXT} h2L2`), isStreaming: true, isComplete: false }))
+      })
+      expect(bodyLeafText()).toContain('h2L2')
+      snap()
+
+      // L3 (L2+80) and L4 (L2+150) render inside the window: the derivation
+      // skips both; each re-arms the ONE pending timer for L2+300.
+      jest.advanceTimersByTime(80)
+      await act(async () => {
+        view.rerender(buildCard({ activities, response: responseAt(`${PRIME_TEXT} h2L2 h2L3`), isStreaming: true, isComplete: false }))
+      })
+      expect(bodyLeafText()).not.toContain('h2L3')
+      snap()
+      jest.advanceTimersByTime(70)
+      await act(async () => {
+        view.rerender(buildCard({ activities, response: responseAt(`${PRIME_TEXT} h2L2 h2L3 h2L4`), isStreaming: true, isComplete: false }))
+      })
+      expect(bodyLeafText()).not.toContain('h2L4')
+      snap()
+
+      // ONE fire at exactly L2+300 lands the NEWEST landing (L4) — not the
+      // arming-time L2 text and not an intermediate one.
+      await act(async () => { jest.advanceTimersByTime(150) })
+      expect(bodyLeafText()).toContain('h2L4')
+      expect(bodyLeafText()).toContain('h2L3')
+      snap()
+
+      // Never reverts: every observation extends the previous one — the
+      // display only ever moved forward through the landings.
+      for (let i = 1; i < observed.length; i++) {
+        expect(observed[i].startsWith(observed[i - 1])).toBe(true)
+      }
+
+      // The leading-edge path is untouched: a landing ≥300 ms after the fire
+      // still displays in its own commit.
+      jest.advanceTimersByTime(350)
+      await act(async () => {
+        view.rerender(buildCard({ activities, response: responseAt(`${PRIME_TEXT} h2L2 h2L3 h2L4 h2L5`), isStreaming: true, isComplete: false }))
+      })
+      expect(bodyLeafText()).toContain('h2L5')
     } finally {
       jest.useRealTimers()
     }
