@@ -718,6 +718,14 @@ html[data-font="inter"] {
     box-shadow: inset 0 -1px 0 var(--color-border);
   }
 
+  /* POO-417 U3: named utility for the selected-row inset accent marker
+     (skills panel R3 constant) — the arbitrary-value inset-shadow class the
+     shadow rule flags, spelled once here. Same var(--accent) the packaged
+     CSS defines for the AssetRow activation stroke (FIX10). */
+  .inset-marker-accent {
+    box-shadow: inset 3px 0 0 0 var(--accent);
+  }
+
   .shadow-minimal {
     box-shadow: var(--shadow-minimal);
   }
@@ -1400,6 +1408,28 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 .react-pdf__Page__canvas {
   max-width: 100%;
   height: auto !important;
+}
+
+/* ============================================================================
+ * ANNOTATION MARKER BOX-SHADOWS (POO-417 U3)
+ *
+ * The annotation marker code (packages/ui block-markers.ts / TurnCard.tsx)
+ * used to assign these box-shadows imperatively via el.style. They are fixed
+ * values, so they live here as unlayered attribute rules — unlayered keeps
+ * the near-inline precedence the old inline assignments had (only inline
+ * style itself beats them). The dynamic per-annotation background color
+ * stays an inline style.
+ * ==========================================================================*/
+
+/* Block-annotation marker ring (block-markers.ts apply/clear). */
+[data-ca-block-annotated='true'] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--info) 22%, transparent);
+}
+
+/* An annotated inline code element suppresses its box-shadow while marked
+   (TurnCard.tsx). */
+code[data-ca-annotation-inline-code='true'] {
+  box-shadow: none;
 }
 
 /* PDF text layer (for text selection) */

@@ -1579,7 +1579,8 @@ function clearAnnotationMarks(root: HTMLElement): void {
   annotatedInlineCodeNodes.forEach((codeNode) => {
     codeNode.removeAttribute('data-ca-annotation-inline-code')
     codeNode.style.backgroundColor = ''
-    codeNode.style.boxShadow = ''
+    // POO-417 U3: the shadow suppression rides the attribute (see the marker
+    // rules in the renderer index.css) — removing the attribute clears it.
   })
 
   const marks = root.querySelectorAll('span[data-ca-annotation-id]')
@@ -1654,7 +1655,8 @@ function applyTextHighlightRange(
     if (inlineCodeParent) {
       inlineCodeParent.setAttribute('data-ca-annotation-inline-code', 'true')
       inlineCodeParent.style.backgroundColor = annotationColorToCss(annotation.style?.color)
-      inlineCodeParent.style.boxShadow = 'none'
+      // POO-417 U3: shadow suppression moved to the renderer's CSS attribute
+      // rule — no inline box-shadow here anymore.
     }
 
     const mark = document.createElement('span')
