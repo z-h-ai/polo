@@ -2466,30 +2466,40 @@ export function ResponseCard({
     />
   )
 
-  // Throttle content updates during streaming for performance
-  // Updates immediately when streaming ends to show final content
-  useEffect(() => {
-    if (!isStreaming) {
-      // Streaming ended - show final content immediately
-      setDisplayedText(text)
-      return
-    }
-
+  // Throttle content updates during streaming for performance.
+  // POO-423: the landing no longer applies state from inside an effect. A
+  // setState scheduled while React is committing a landing's tree adds a
+  // second root commit right after the landing's own (the stream-end final
+  // flush did it every landing; the leading edge every ≥300 ms). Both the
+  // stream-end final content and the leading edge now derive DURING RENDER
+  // (the React-sanctioned state-adjustment pattern): the text lands in the
+  // same commit as the landing that carried it, and only the ≤300 ms trailing
+  // timer below still updates on its own cadence.
+  if (!isStreaming) {
+    // Streaming ended - show final content immediately
+    if (displayedText !== text) setDisplayedText(text)
+  } else if (displayedText !== text) {
     const now = performance.now()
     const elapsed = now - lastUpdateRef.current
-
     if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) {
       // Enough time passed - update immediately
-      setDisplayedText(text)
       lastUpdateRef.current = now
-    } else {
-      // Schedule update for remaining time
-      const timeout = setTimeout(() => {
-        setDisplayedText(text)
-        lastUpdateRef.current = performance.now()
-      }, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed)
-      return () => clearTimeout(timeout)
+      setDisplayedText(text)
     }
+  }
+  // Schedule the ≤300 ms trailing update for the remaining time. The effect
+  // re-runs per landing ([text, isStreaming]) and re-schedules — the previous
+  // cleanup + reschedule semantics are unchanged — but it only ever arms the
+  // timer; it never applies state directly.
+  useEffect(() => {
+    if (!isStreaming) return
+    const elapsed = performance.now() - lastUpdateRef.current
+    if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) return
+    const timeout = setTimeout(() => {
+      setDisplayedText(text)
+      lastUpdateRef.current = performance.now()
+    }, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed)
+    return () => clearTimeout(timeout)
   }, [text, isStreaming])
 
   // Calculate buffering decision based on current text (not displayed text)

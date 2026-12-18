@@ -12,8 +12,20 @@
  * Used for the TurnCard header preview text: while the turn streams, the
  * preview follows the streamed thinking content, which used to change on
  * every chunk and restart the crossfade animation per chunk (rule 09).
+ *
+ * POO-423 (rule 05): the value no longer lands from a useLayoutEffect. A
+ * setState scheduled while React is COMMITTING a landing's tree is queued on
+ * the SyncLane and flushed by commitRoot's tail `flushSyncCallbacks()` — a
+ * second root commit nested inside the first, 0 ms after it (measured on the
+ * real client: every text landing produced exactly two commits). Both the
+ * leading edge and the stream-end final value are now derived DURING RENDER
+ * (the React-sanctioned "adjust state when props change" pattern): the value
+ * lands within the same render pass — still before the frame paints, which is
+ * what review L7 required for the stream-end frame — and the throttle adds
+ * ZERO root commits of its own. The trailing update keeps its timer, which
+ * fires outside React's work loop like before.
  */
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 /** POO-421 B4 rule 09: the preview line changes at most every 500 ms while
  * the turn streams. */
@@ -38,71 +50,70 @@ export function useThrottledValue<T>(
   const latestValueRef = useRef(value)
   latestValueRef.current = value
 
-  // useLayoutEffect (review L7): the value lands BEFORE the browser paints,
-  // so the frame that ends a stream already shows the final text — with a
-  // passive effect the first post-stream frame painted a one-behind preview.
-  // The renderer is client-only (Electron / bun-test DOM), so the SSR
-  // unsupported-warning concern does not apply.
-  useLayoutEffect(() => {
-    if (!throttleActive) {
-      // Inactive (typically the turn finished): show the final value now and
-      // reset so the next streaming session opens on a leading edge.
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current)
-        timerRef.current = null
-      }
-      lastAppliedAtRef.current = Number.NaN
-      lastAppliedValueRef.current = value
-      setDisplayed(value)
-      return
-    }
-
-    // Nothing new to show (identical to what was last applied). On the FIRST
-    // active render the initial state display itself counts as the last
-    // change — record its time so the next chunk does not get a spurious
-    // leading edge 20 ms later.
-    if (value === lastAppliedValueRef.current) {
-      if (Number.isNaN(lastAppliedAtRef.current)) lastAppliedAtRef.current = performance.now()
-      return
-    }
-
-    // Review L4: performance.now — a monotonic clock; Date.now() jumping
-    // backward (wall-clock correction) would stretch the current window and
-    // delay the trailing update by the size of the jump.
-    const now = performance.now()
-    const elapsed = now - lastAppliedAtRef.current
-    if (Number.isNaN(elapsed) || elapsed >= intervalMs) {
-      // Leading edge: at least one interval since the last change.
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current)
-        timerRef.current = null
-      }
-      lastAppliedAtRef.current = now
-      lastAppliedValueRef.current = value
-      setDisplayed(value)
-      return
-    }
-
-    // Inside the interval: schedule ONE trailing update carrying the latest
-    // value. A pending timer is left alone — it already fires at the right
-    // moment and reads the newest value from the ref.
-    if (timerRef.current === null) {
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null
-        const latest = latestValueRef.current
-        lastAppliedAtRef.current = performance.now()
-        lastAppliedValueRef.current = latest
-        setDisplayed(latest)
-      }, intervalMs - elapsed)
-    }
-  }, [value, throttleActive, intervalMs])
-
-  // Clear the trailing timer on unmount.
+  // Clear the trailing timer on unmount. Declared BEFORE the render-phase
+  // branches below — hooks must run unconditionally on every render.
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) clearTimeout(timerRef.current)
     }
   }, [])
+
+  if (!throttleActive) {
+    // Inactive (typically the turn finished): show the final value now and
+    // reset so the next streaming session opens on a leading edge. The state
+    // adjustment happens in THIS render pass (no layout effect, no sync-lane
+    // nested commit — see the POO-423 note above), so the frame that ends a
+    // stream already shows the final text.
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    lastAppliedAtRef.current = Number.NaN
+    lastAppliedValueRef.current = value
+    if (displayed !== value) setDisplayed(value)
+    return displayed
+  }
+
+  // Nothing new to show (identical to what was last applied). On the FIRST
+  // active render the initial state display itself counts as the last
+  // change — record its time so the next chunk does not get a spurious
+  // leading edge 20 ms later.
+  if (value === lastAppliedValueRef.current) {
+    if (Number.isNaN(lastAppliedAtRef.current)) lastAppliedAtRef.current = performance.now()
+    return displayed
+  }
+
+  // Review L4: performance.now — a monotonic clock; Date.now() jumping
+  // backward (wall-clock correction) would stretch the current window and
+  // delay the trailing update by the size of the jump.
+  const now = performance.now()
+  const elapsed = now - lastAppliedAtRef.current
+  if (Number.isNaN(elapsed) || elapsed >= intervalMs) {
+    // Leading edge: at least one interval since the last change. Land the
+    // value in THIS render pass (same commit, still pre-paint) instead of a
+    // layout effect — no SyncLane nested commit (POO-423 rule 05).
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    lastAppliedAtRef.current = now
+    lastAppliedValueRef.current = value
+    if (displayed !== value) setDisplayed(value)
+    return displayed
+  }
+
+  // Inside the interval: schedule ONE trailing update carrying the latest
+  // value. A pending timer is left alone — it already fires at the right
+  // moment and reads the newest value from the ref.
+  if (timerRef.current === null) {
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      const latest = latestValueRef.current
+      lastAppliedAtRef.current = performance.now()
+      lastAppliedValueRef.current = latest
+      setDisplayed(latest)
+    }, intervalMs - elapsed)
+  }
 
   return displayed
 }
