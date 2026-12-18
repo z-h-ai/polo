@@ -230,6 +230,33 @@ const DESTRUCTIVE_COMMAND_RULES: readonly DestructiveCommandRule[] = [
     reason: 'git clean with force flags',
     has: (words) => words.some((word) => /^-[fdx]+$/.test(word) || word === '--force'),
   },
+  {
+    // Same damage class as `git reset --hard`: uncommitted work is gone and
+    // the reflog does not bring it back (found while re-running the B1 probes).
+    head: ['git', 'checkout'],
+    reason: 'git checkout -- <path> discards uncommitted changes',
+    has: (words) => words.includes('--'),
+  },
+  {
+    head: ['git', 'restore'],
+    reason: 'git restore without --staged discards uncommitted changes',
+    has: (words) => {
+      const stagedOnly = (words.includes('--staged') || words.includes('-S'))
+        && !words.includes('--worktree')
+        && !words.includes('-W');
+      return !stagedOnly;
+    },
+  },
+  {
+    head: ['git', 'stash'],
+    reason: 'git stash drop/clear discards stashed changes',
+    has: (words) => words.some((word) => word === 'drop' || word === 'clear'),
+  },
+  {
+    head: ['git', 'branch'],
+    reason: 'git branch -D / --force deletes a branch',
+    has: (words) => words.some((word) => word === '-D' || word === '--force' || /^-[a-z]*[dD][a-z]*$/.test(word) && word.includes('f')),
+  },
 ];
 
 /** Why a command's real head carries destructive flags, or undefined. */
@@ -269,8 +296,9 @@ export interface CommandRememberability {
  *    segment of a multi-segment command — `ls && rm -rf x` remembers
  *    nothing);
  * c. any segment is a destructive two-word command (force push, hard reset,
- *    forced clean — see `DESTRUCTIVE_COMMAND_RULES`) → neither level;
- *    plain `git push` / `git reset` stay rememberable;
+ *    forced clean, `checkout --`, non-staged `restore`, `stash drop/clear`,
+ *    `branch -D` — see `DESTRUCTIVE_COMMAND_RULES`) → neither level;
+ *    plain `git push` / `git reset` / `git checkout <branch>` stay rememberable;
  * d. otherwise both levels may be offered.
  *
  * Purely lexical;认不准一律不给记忆按钮.

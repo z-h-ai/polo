@@ -258,3 +258,40 @@ describe('toGrantLevel', () => {
     expect(toGrantLevel(false, true, { persistent: true })).toBe('deny');
   });
 });
+
+describe('DESTRUCTIVE_COMMAND_RULES follow-ups (same class as reset --hard)', () => {
+  const neither = (command: string) => {
+    const r = commandRememberability(command);
+    return r.session === false && r.project === false;
+  };
+  it('discarding uncommitted work is never rememberable', () => {
+    for (const c of [
+      'git checkout -- .',
+      'git checkout -- src/a.ts',
+      'git restore .',
+      'git restore src/a.ts',
+      'git restore --source=HEAD~1 .',
+      'git stash drop',
+      'git stash drop stash@{0}',
+      'git stash clear',
+      'git branch -D feature/x',
+      'git branch --force -d feature/x',
+    ]) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+  it('the harmless git forms stay rememberable', () => {
+    for (const c of [
+      'git checkout main',
+      'git checkout -b feature/x',
+      'git restore --staged src/a.ts',
+      'git restore -S src/a.ts',
+      'git stash',
+      'git stash pop',
+      'git branch -d merged-branch',
+      'git branch',
+    ]) {
+      expect(commandRememberability(c).project).toBe(true);
+    }
+  });
+});
