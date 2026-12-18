@@ -613,9 +613,46 @@ export interface TypedError {
 }
 
 /**
- * Permission request type categories
+ * Permission request type categories.
+ * POO-425: `computer_search` (whole-computer recursive search) and
+ * `catastrophic_command` (irreversible destructive command) are ask-once
+ * cards — they never carry a remember grant.
  */
-export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
+
+/**
+ * POO-425: structured main sentence of a location card (「哪类位置、哪个软件
+ * /哪个项目」) — the renderer shows it via i18n instead of the raw path.
+ * Absent from old requests (old renderers keep the legacy folder text).
+ */
+export type PermissionSubject =
+  | { kind: 'app_folder'; app: string }
+  | { kind: 'other_project'; project: string };
+
+/**
+ * POO-425: what 「以后都不再问」 would remember, phrased for the card's
+ * confirmation line and the settings page (spec rule 04).
+ */
+export type PermissionGrantTarget =
+  | { kind: 'app_folder'; app: string }
+  | { kind: 'project'; name: string }
+  | { kind: 'file'; path: string }
+  | { kind: 'command_prefix'; command: string }
+  | { kind: 'command_exact'; command: string }
+  | { kind: 'mcp_tool'; tool: string };
+
+/**
+ * POO-425: which remember actions a card offers. `session` → 「这次对话都
+ * 允许」, `project` → 「以后都不再问」. Strict `true` shows the action;
+ * missing/unknown/false never do. `computer_search` and
+ * `catastrophic_command` cards always send `{ session: false, project: false }`.
+ */
+export interface PermissionGrantOptions {
+  session: boolean;
+  project: boolean;
+  /** What the project-level button would remember (shown on the card). */
+  projectTarget?: PermissionGrantTarget;
+}
 
 /**
  * POO-378: structured main sentence of a browser action confirmation card.
@@ -700,6 +737,17 @@ export interface PermissionRequest {
    * and never part of PermissionResponseOptions.
    */
   canRememberForSession?: boolean;
+  /**
+   * POO-425, location cards only: structured subject for the plain-language
+   * main sentence (which app / which other project). Absent = legacy request.
+   */
+  subject?: PermissionSubject;
+  /**
+   * POO-425: which remember buttons the card offers (「这次对话都允许」 /
+   * 「以后都不再问」). Absent = legacy request; the renderer keeps its
+   * existing three-button path driven by `canRememberForSession`.
+   */
+  grant?: PermissionGrantOptions;
 }
 
 /**

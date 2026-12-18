@@ -37,8 +37,10 @@ export type { ToolCheckResult, PermissionMode };
 /**
  * Dangerous commands that should always require permission in 'ask' mode.
  * These are never auto-allowed regardless of user configuration.
+ * POO-425: exported as the single source of truth — the remembered-grants
+ * `NO_PERSIST_COMMAND_WORDS` extends this list (and its tests assert that).
  */
-const DANGEROUS_COMMANDS = new Set([
+export const DANGEROUS_COMMANDS = new Set([
   'rm', 'rmdir', 'sudo', 'su', 'chmod', 'chown', 'chgrp',
   'mv', 'cp', 'dd', 'mkfs', 'fdisk', 'parted',
   'kill', 'killall', 'pkill',
@@ -394,7 +396,7 @@ export class PermissionManager {
    * @returns true only when the legacy target matches the canonical lookup key
    */
   canRememberForSession(input: {
-    promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | string;
+    promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command' | string;
     toolName: string;
     command: string;
     baseCommand: string;

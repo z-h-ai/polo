@@ -2867,7 +2867,7 @@ export class SessionManager implements ISessionManager {
   private readonly browserLocalSessionGrants = new BrowserLocalSessionGrants()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access'
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access' | 'computer_search' | 'catastrophic_command'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
@@ -3046,7 +3046,7 @@ export class SessionManager implements ISessionManager {
     toolName: string;
     command?: string;
     description: string;
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
     appName?: string;
     reason?: string;
     impact?: string;
@@ -8440,7 +8440,7 @@ export class SessionManager implements ISessionManager {
         toolName: string;
         command?: string;
         description: string;
-        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
         appName?: string;
         reason?: string;
         impact?: string;

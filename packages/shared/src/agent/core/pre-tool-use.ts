@@ -589,7 +589,7 @@ export type PreToolUseCheckResult =
   | { type: 'block'; reason: string; source?: 'prerequisite' }
   | {
       type: 'prompt';
-      promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access';
+      promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
       description: string;
       command?: string;
       modifiedInput?: Record<string, unknown>;
@@ -1133,7 +1133,7 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
 // ============================================================
 
 interface PromptInfo {
-  promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access';
+  promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
   description: string;
   command?: string;
   appName?: string;
