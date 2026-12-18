@@ -12,6 +12,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+// Type-only imports are erased at runtime: they must never load the modules
+// that resolve CONFIG_DIR (the value imports below stay dynamic, after the
+// env override).
+import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
+import type { AssistantBillingTransport } from '../assistant-billing'
 
 const root = mkdtempSync(join(tmpdir(), 'polo-assistant-startup-sweep-'))
 const originalConfig = process.env.POLO_AI_CONFIG_DIR
@@ -26,7 +31,7 @@ disableDiagLog()
 // Fail fast instead of pointing the singleton at the developer's real journal.
 expect(CONFIG_DIR).toBe(root)
 
-const scope: import('@polo-ai/shared/admin/billing-outbox').AssistantBillingJournalScope = { subjectKind: 'polo_assistant', accountId: 'account-owned', productSpaceId: randomUUID(), adminOrigin: 'https://admin.owned.invalid' }
+const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', accountId: 'account-owned', productSpaceId: randomUUID(), adminOrigin: 'https://admin.owned.invalid' }
 const admissionOf = (requestId: string) => ({ productSpaceId: scope.productSpaceId, requestId, model: 'owned-model', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.owned.invalid/v1', credentialFingerprint: 'c'.repeat(64) })
 const outbox = new BillingOutbox<AssistantBillingJournalScope>(join(CONFIG_DIR, 'assistant-billing'))
 const orphanOne = randomUUID(), orphanTwo = randomUUID()
@@ -35,7 +40,7 @@ outbox.stageAdmission(scope, orphanTwo, admissionOf(randomUUID()))
 outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId: orphanTwo, requestId: outbox.entries(scope.accountId, scope.adminOrigin).find(entry => entry.runId === orphanTwo)!.admission.requestId, inputTokens: 2, outputTokens: 1, outputDisposition: 'unknown', terminalReason: 'transport_interrupted' })
 
 const finishCalls: Array<{ runId: string; status: string }> = []
-const makeTransport = (): import('../assistant-billing').AssistantBillingTransport => ({
+const makeTransport = (): AssistantBillingTransport => ({
   start: async () => {}, admit: async () => { throw new Error('never') },
   report: async () => { throw new Error('sweep test: no reports') },
   inspect: async () => { throw new Error('sweep test: no inspects') },
