@@ -152,10 +152,14 @@ const pendingInits = new WeakMap<I18nInstance, Promise<I18nInstance>>();
  *   UI), `onInitialLanguageFailed` fires once, the stored preference is
  *   untouched;
  * - initial language intact, English fallback failed → RESOLVES (the seven
- *   languages' keys are parity-checked; no visible impact), one warn;
+ *   languages' keys are parity-checked; no visible impact);
  * - BOTH failed → REJECTS: mounting would render a full screen of raw keys,
  *   which must never happen. `main.tsx` catches this and renders the fatal
  *   bilingual error page instead of the app.
+ *
+ * Review item 6: EVERY failed read already logs exactly ONE diagnostic
+ * console.warn at the backend (see {@link createLocaleChunkBackend}) — this
+ * setup adds no warnings of its own, so each failure path warns exactly once.
  */
 export function setupI18nLazyOn(
   instance: I18nInstance,
@@ -196,25 +200,16 @@ export function setupI18nLazyOn(
     const englishLoaded = instance.hasResourceBundle("en", DEFAULT_NAMESPACE);
     if (!englishLoaded && !initialLoaded) {
       // Nothing readable at all: a mounted app would be a wall of raw keys.
-      const error = new Error(
+      // No console.warn here — each failed read already warned once at the
+      // backend (review item 6), and main.tsx reports this rejection loudly.
+      throw new Error(
         `[i18n] neither the initial language ("${initialKey}") nor the English fallback could be loaded; refusing to mount with raw keys`,
-      );
-      console.warn("[i18n] the UI language packs failed to load", error);
-      throw error;
-    }
-    if (!englishLoaded) {
-      // English alone failed under an intact initial language: invisible with
-      // parity-checked keys, but every missing key would surface raw — say so.
-      console.warn(
-        `[i18n] the English fallback chunk failed to load (initial language "${initialKey}" is intact); missing keys surface as raw keys`,
-        loadErrors.get("en"),
       );
     }
     if (!initialLoaded) {
-      console.warn(
-        `[i18n] locale chunk for language "${initialKey}" failed to load; this session uses the English fallback`,
-        loadErrors.get(initialKey),
-      );
+      // The session continues on the English fallback; the failed read already
+      // logged its one diagnostic (review item 6). Only the product-facing
+      // surface (the boot notice) is driven from here.
       options.onInitialLanguageFailed?.(
         loadErrors.get(initialKey) ?? new Error(`locale chunk for language "${initialKey}" failed to load`),
       );
