@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, mock, setDefaultTimeout } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, forwardRef, type ComponentProps } from 'react'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { MenuComponents } from '@/components/ui/menu-context'
 import type { SessionStatus } from '@/config/session-status-config'
 

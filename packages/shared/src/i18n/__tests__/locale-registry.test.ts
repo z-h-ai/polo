@@ -6,8 +6,9 @@ import {
   SUPPORTED_LANGUAGE_CODES,
   LANGUAGES,
   resolveSupportedLanguage,
-  translateRegistryMessage,
 } from "../languages";
+import { translateRegistryMessage } from "../translate-static";
+import { STATIC_LOCALE_MESSAGES } from "../messages-static";
 import { getDateLocale } from "../date-locale";
 
 // ---------------------------------------------------------------------------
@@ -47,8 +48,12 @@ describe("locale registry entries", () => {
       expect(entry.nativeName.length).toBeGreaterThan(0);
     });
 
-    it(`${code} has messages (non-empty object)`, () => {
-      expect(Object.keys(entry.messages).length).toBeGreaterThan(0);
+    it(`${code} has messages (non-empty object, via its lazy loader)`, async () => {
+      // POO-420 A3: the registry carries a load() thunk per language instead
+      // of the statically imported bundle; the messages must still resolve.
+      const messages = await entry.load();
+      expect(Object.keys(messages).length).toBeGreaterThan(0);
+      expect(messages).toEqual(STATIC_LOCALE_MESSAGES[code as LanguageCode]);
     });
 
     it(`${code} has a dateLocale`, () => {
@@ -96,15 +101,15 @@ describe("derived exports", () => {
     ).toBe("Polo 终端文件缺失，请重新安装 Polo。");
     expect(
       translateRegistryMessage("de-DE", "cli.terminalFilesMissing"),
-    ).toBe(LOCALE_REGISTRY.de.messages["cli.terminalFilesMissing"] as string);
+    ).toBe(STATIC_LOCALE_MESSAGES.de["cli.terminalFilesMissing"] as string);
   });
 
   it("localizes the terminal command validation error with stable parameters", () => {
     const key = "settings.terminalFeatures.error.invalidCommand";
-    const english = LOCALE_REGISTRY.en.messages[key];
+    const english = STATIC_LOCALE_MESSAGES.en[key];
     expect(english).toContain("{{operations}}");
     for (const code of SUPPORTED_LANGUAGE_CODES) {
-      const message = LOCALE_REGISTRY[code].messages[key];
+      const message = STATIC_LOCALE_MESSAGES[code][key];
       expect(message).toBeDefined();
       expect(message).toContain("{{operations}}");
       if (code !== "en") expect(message).not.toBe(english);

@@ -1,6 +1,6 @@
 import type { MemberMembership } from './member-circles.ts'
 import type { AdminClient } from './client.ts'
-import { i18n, translateRegistryMessage } from '../i18n/index.ts'
+import { i18n } from '../i18n/index.ts'
 
 type CurrentMembership = Pick<MemberMembership,
   'membershipId' | 'status' | 'billingKind' | 'currentPeriodEnd' | 'currentEntitlement'>
@@ -49,7 +49,12 @@ export class MemberCircleAdmissionError extends Error {
   readonly errorCode = this.code
   readonly details: { reason: 'unknown' | 'not_entitled' | 'expired'; recovery: 'refresh_membership' }
   constructor(reason: 'unknown' | 'not_entitled' | 'expired') {
-    super(translateRegistryMessage(i18n.resolvedLanguage ?? i18n.language, 'homeApps.errors.circleEntitlementRequired'))
+    // POO-420 A3 (rule 15): this module sits on the renderer main window's
+    // graph (member-circle-view), so it must not reach the static message
+    // bundle via translateRegistryMessage — it resolves through the shared
+    // i18next instance instead, which the lazy setup has initialized by the
+    // time an admission check can run (post-mount).
+    super(i18n.t('homeApps.errors.circleEntitlementRequired', { lng: i18n.resolvedLanguage ?? i18n.language }))
     this.name = 'MemberCircleAdmissionError'
     this.details = { reason, recovery: 'refresh_membership' }
   }
