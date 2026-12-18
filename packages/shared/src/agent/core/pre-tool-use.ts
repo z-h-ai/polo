@@ -22,7 +22,7 @@ import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { expandPath } from '../../utils/paths.ts';
-import type { PermissionSubject, PermissionGrantOptions } from '@polo-ai/core/types';
+import type { PermissionSubject, PermissionGrantOptions, PermissionGrantTarget } from '@polo-ai/core/types';
 import {
   detectConfigFileType,
   detectAppConfigFileType,
@@ -876,7 +876,9 @@ function homePaths(): { home: string; homeReal?: string } {
  * every designation pass and every memory. Purely lexical detection, narrow
  * list;认不准按不命中处理. `allowAskingUser` does not matter here: the prompt
  * is returned in every case and the agent turns an unattended prompt into
- * the rule-12 denial (existing contract).
+ * the rule-12 denial (existing contract). POO-425 (L3): this check depends on
+ * no scope context — it runs even for legacy callers that pass no
+ * `localAccess` input at all.
  */
 function evaluateCatastrophicCommand(
   localAccess: LocalAccessGuardInput,
@@ -927,6 +929,16 @@ function sessionFolderMemoryHas(
   });
 }
 
+/** Fold a target root for same-root comparison (POO-425 L8 grouping). */
+function foldTargetRoot(root: string): string {
+  return (normalizeAccessPath(root) || root).toLowerCase();
+}
+
+/** Plain-language name of a location target: the app / project, else the label. */
+function displayTargetName(target: { app?: string; project?: string; label: string }): string {
+  return target.app ?? target.project ?? target.label;
+}
+
 /**
  * POO-425 (rule 05/06): roots of the LOCATION-kind grants (`app_folder` /
  * `project_files`) remembered for this project/workspace. Fed into the
@@ -948,7 +960,9 @@ function projectRememberedLocationRoots(scope: RememberedGrantScope): string[] {
  *
  * Step 1.5 decision order (POO-425):
  *   (a) catastrophic commands — before every designation pass and every
- *       memory; the two-button card (or the unattended denial) always fires;
+ *       memory; the two-button card (or the unattended denial) always fires.
+ *       POO-425 (L3): the check runs in `runPreToolUseChecks` BEFORE this
+ *       wrapper so it applies even when `localAccess` is absent;
  *   (b) location classification — `confirm` targets decide by kind:
  *       `personal_folder` → attended sessions pass without a card in EVERY
  *       mode (the folder cards are gone), unattended sessions get the prompt
@@ -976,15 +990,13 @@ function evaluateLocalAccessScope(
   onDebug?: (message: string) => void,
 ): PreToolUseCheckResult | null {
   try {
-    // (a) Catastrophic commands first — no memory, no designation pass.
-    if (isBashLikeTool(toolName)) {
-      const catastrophic = evaluateCatastrophicCommand(localAccess, input, ctx, onDebug);
-      if (catastrophic) return catastrophic;
-    }
-
     // Attended = the capability bit is strictly true. ONLY attended sessions
     // consult any memory (rule 06): the session folder memory and the
-    // project-level remembered grants alike.
+    // project-level remembered grants alike. POO-425 (Q2 ruling): literal
+    // designation from recent user messages is likewise an ATTENDED privilege
+    // — an unattended session never gets the 「用户亲手给的」 exemption from
+    // recentUserMessages (rule 12: ask-tier positions are always refused),
+    // while the structured sources keep applying.
     const attended = localAccess.allowAskingUser === true;
     const rememberedLocations =
       attended && localAccess.rememberedGrantScope
@@ -1000,7 +1012,7 @@ function evaluateLocalAccessScope(
       designatedPaths: localAccess.designatedPaths,
       rememberedFolders: attended ? localAccess.rememberedFolders : undefined,
       lastCdTarget: localAccess.lastCdTarget,
-      recentUserMessages: localAccess.recentUserMessages,
+      recentUserMessages: attended ? localAccess.recentUserMessages : [],
       designationCache: localAccess.designationCache,
       rememberedLocations: rememberedLocations.length > 0 ? rememberedLocations : undefined,
       onDebug: onDebug ? (message: string) => onDebug(`[LocalAccessScope] ${message}`) : undefined,
@@ -1041,7 +1053,7 @@ function evaluateLocalAccessScope(
         type: 'prompt',
         promptType: 'local_folder_access',
         description: `Access folder: ${folderKeys.join(', ')}`,
-        command: command ?? folderKeys.join(', '),
+        command,
         modifiedInput,
         folderKeys,
         folderPaths: folderKeys,
@@ -1068,37 +1080,74 @@ function evaluateLocalAccessScope(
     // inside the classifier via `rememberedLocations`); a hit proceeds
     // without a card. Everything else — attended first touch, or unattended
     // — returns the four-button prompt; the agent denies it unattended.
-    if (attended && sessionFolderMemoryHas(localAccess.rememberedFolders, target.root)) {
-      onDebug?.(`Local access guard: ${target.kind} allowed without card (remembered) — ${target.root}`);
+    // POO-425 (L8): one card can involve SEVERAL same-kind targets
+    // (`cp -r ~/Library/Mail ~/Library/Messages`) — the main sentence names
+    // them all and the session memory keys stay per root.
+    const group = result.sameKindTargets && result.sameKindTargets.length > 0 ? result.sameKindTargets : [target];
+    // Distinct roots, ORIGINAL spelling preserved — these are the session
+    // memory keys and the rememberKey pattern; only the grouping folds case.
+    const roots: string[] = [];
+    const seenRoots = new Set<string>();
+    for (const t of group) {
+      const key = foldTargetRoot(t.root);
+      if (seenRoots.has(key)) continue;
+      seenRoots.add(key);
+      roots.push(t.root);
+    }
+    if (attended && roots.every((root) => sessionFolderMemoryHas(localAccess.rememberedFolders, root))) {
+      onDebug?.(`Local access guard: ${target.kind} allowed without card (remembered) — ${roots.join(', ')}`);
       return null;
     }
 
+    const names = [...new Set(group.map((t) => displayTargetName(t)))];
+    const label = names.join('、');
     const command = typeof input.command === 'string' ? input.command : undefined;
-    // The pipeline's own `~` expansion (step 5a) has not run yet — expand for
-    // the prompt path here so an approved call executes expanded.
+    // The pipeline's own `~` expansion (step 5a) has not run yet — expand
+    // for the prompt path here so an approved call executes expanded.
     const pathExpansion = expandToolPaths(toolName, input, onDebug);
     const modifiedInput = pathExpansion.modified ? pathExpansion.input : undefined;
+    // POO-425 (M5): the stable display-name ID rides along only when every
+    // target in the group shares one — unknown containers carry none.
+    const appIds = new Set(group.map((t) => t.appId).filter((id): id is string => Boolean(id)));
+    const appId = group.every((t) => t.appId) && appIds.size === 1 ? [...appIds][0] : undefined;
     const subject: PermissionSubject =
       target.kind === 'app_folder'
-        ? { kind: 'app_folder', app: target.app ?? target.label }
-        : { kind: 'other_project', project: target.project ?? target.label };
-    const folderKeys = [target.root];
-    onDebug?.(`Local access guard: confirming ${toolName} — ${target.kind}: ${target.label}`);
+        ? { kind: 'app_folder', app: names.join('、'), ...(appId ? { appId } : {}) }
+        : { kind: 'other_project', project: names.join('、') };
+    // POO-425 (H1): a shared parent directory (catalog parent / project-files
+    // root / space directory) never offers the persistent level — one click
+    // would exempt every app or every project at once — and carries no
+    // `rememberKey`. Session memory is exact-path keyed, so 「这次对话都允许」
+    // stays available. (L8): several distinct roots on one card keep the same
+    // conservatism. Ordinary single-root cards keep the legacy rememberKey
+    // (the project button only appears when a scope is bound).
+    const persistable = roots.length === 1 && !group.some((t) => t.parentDir === true);
+    const projectGrant = persistable && localAccess.rememberedGrantScope != null;
+    const projectTarget: PermissionGrantTarget | undefined = !projectGrant
+      ? undefined
+      : target.kind === 'app_folder'
+        ? { kind: 'app_folder', app: names.join('、') }
+        : { kind: 'project', name: names.join('、') };
+    onDebug?.(`Local access guard: confirming ${toolName} — ${target.kind}: ${label}`);
     return {
       type: 'prompt',
       promptType: 'local_folder_access',
       subject,
-      description: `Access folder: ${target.label}`,
-      command: command ?? target.root,
+      description: `Access folder: ${label}`,
+      command,
       modifiedInput,
-      folderKeys,
-      folderPaths: folderKeys,
-      grant: { session: true, project: localAccess.rememberedGrantScope != null },
-      rememberKey: {
-        kind: target.kind === 'app_folder' ? 'app_folder' : 'project_files',
-        pattern: target.root,
-        label: target.label,
-      },
+      folderKeys: roots,
+      folderPaths: roots,
+      grant: { session: true, project: projectGrant, ...(projectTarget ? { projectTarget } : {}) },
+      ...(persistable
+        ? {
+            rememberKey: {
+              kind: target.kind === 'app_folder' ? 'app_folder' : 'project_files',
+              pattern: roots[0] ?? target.root,
+              label: target.label,
+            },
+          }
+        : {}),
     };
   } catch (error) {
     // Design point 5: a broken guard must never break the pipeline — fail open.
@@ -1181,7 +1230,15 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // Rule 09 (one card per call): when this step returns the guard's prompt,
   // the ask-mode "confirm before change" card at step 6 is never reached for
   // the same call — the guard prompt IS the call's card.
+  //
+  // POO-425 (L3): the catastrophic check needs no scope context, so it runs
+  // for EVERY Bash-like call — legacy callers that pass no `localAccess`
+  // input get it too, instead of the whole step being skipped.
   // ============================================================
+  if (isBashLikeTool(toolName)) {
+    const catastrophic = evaluateCatastrophicCommand(ctx.localAccess ?? {}, input, ctx, onDebug);
+    if (catastrophic) return catastrophic;
+  }
   if (ctx.localAccess) {
     const accessResult = evaluateLocalAccessScope(ctx.localAccess, toolName, input, ctx, onDebug);
     // Block results already logged "blocking" inside the classifier wrapper;
