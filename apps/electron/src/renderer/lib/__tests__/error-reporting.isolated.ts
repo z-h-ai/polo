@@ -549,4 +549,103 @@ describe('error-reporting facade (POO-420 A2)', () => {
     console.error('post-replay line')
     expect(printSpy).toHaveBeenCalledTimes(4)
   })
+
+  // C2: while the backoff window is open AND the queue is non-empty, exactly
+  // one retry timer is armed for the end of the window; a failed attempt arms
+  // the next one; the toggle-off purge and the SDK registration cancel it.
+  describe('load backoff windows and the retry timer (POO-420 C2)', () => {
+    /** Settle the async attempt chain a fired timer started (no timers left to wait on). */
+    async function drainMicrotasks(): Promise<void> {
+      for (let tick = 0; tick < 50; tick += 1) await Promise.resolve()
+    }
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('retries through 5→10→20→40 and caps the window at 60s', async () => {
+      jest.useFakeTimers()
+      facade.installEarlyErrorHooks()
+      sentryLazy.shouldFail = true
+      facade.captureException(new Error('queued through the backoff ladder'))
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(1) // the first attempt failed
+
+      // Each window: no attempt just before its end, exactly one at it — the
+      // retry comes from the armed timer alone (no explicit load call here).
+      for (const window of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]) {
+        jest.advanceTimersByTime(window - 1)
+        await drainMicrotasks()
+        const before = sentryLazy.initCalls
+        jest.advanceTimersByTime(1)
+        await drainMicrotasks()
+        expect(sentryLazy.initCalls).toBe(before + 1)
+      }
+      // 6 attempts total: the initial one plus five timer retries — the last
+      // two windows were both the 60s cap (the uncapped doubling is 80s).
+    })
+
+    it('retries at the end of the window WITHOUT any new capture, exactly once per declined load', async () => {
+      jest.useFakeTimers()
+      facade.installEarlyErrorHooks()
+      sentryLazy.shouldFail = true
+      facade.captureException(new Error('queued before the failure'))
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(1)
+
+      // Several declined loads while the window is open: still exactly one
+      // retry timer (a leaked timer per decline would fire one attempt each).
+      facade.captureException(new Error('queued while the window is open'))
+      void facade.loadErrorReporting()
+      void facade.loadErrorReporting()
+      void facade.loadErrorReporting()
+
+      // No new capture happens before the window ends; the queued records
+      // alone must trigger the retry at its end — through the timer, with no
+      // explicit load call in between.
+      sentryLazy.shouldFail = false
+      jest.advanceTimersByTime(5_000)
+      await drainMicrotasks()
+      expect(sentryLazy.initCalls).toBe(2)
+      // The queue survived the failure and replays into the successful load.
+      expect(sentryLazy.sdkCaptures).toHaveLength(2)
+    })
+
+    it('cancels the pending retry when the toggle goes off', async () => {
+      jest.useFakeTimers()
+      facade.installEarlyErrorHooks()
+      sentryLazy.shouldFail = true
+      facade.captureException(new Error('queued then purged with the toggle'))
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(1) // failed; retry timer armed
+
+      facade.syncErrorReportingToggle(false) // purge + cancel
+      jest.advanceTimersByTime(60_000)
+      // Drain microtasks (no new load call here — it would be an attempt of
+      // its own) and check that no timer-driven attempt fired.
+      for (let tick = 0; tick < 25; tick += 1) await Promise.resolve()
+      expect(sentryLazy.initCalls).toBe(1)
+    })
+
+    it('cancels the pending retry when the SDK registers', async () => {
+      jest.useFakeTimers()
+      facade.installEarlyErrorHooks()
+      sentryLazy.shouldFail = true
+      facade.captureException(new Error('queued, load fails once'))
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(1) // failed; retry timer armed
+
+      // The SDK recovers within the window (the test hook opens it).
+      sentryLazy.shouldFail = false
+      facade.__setNextLoadAllowedAtForTests(0)
+      facade.captureException(new Error('captured into the successful load'))
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(2)
+
+      // The armed retry timer must not fire on top of the registered SDK.
+      jest.advanceTimersByTime(60_000)
+      await facade.loadErrorReporting()
+      expect(sentryLazy.initCalls).toBe(2)
+    })
+  })
 })

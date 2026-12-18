@@ -238,6 +238,10 @@ export function clearQueuedEarlyErrorReports(): void {
   // the records they describe.
   droppedExceptionCount = 0
   droppedConsoleCount = 0
+  // C2: nothing is queued any more, so the pending backoff retry timer has
+  // nothing to retry — cancel it. A capture while reporting is off does not
+  // re-arm it (nothing queues, and the timer is only armed for a queue).
+  cancelBackoffRetryTimer()
 }
 
 /**
@@ -426,6 +430,38 @@ const LOAD_RETRY_BACKOFF_BASE_MS = 5_000
 const LOAD_RETRY_BACKOFF_MAX_MS = 60_000
 let loadFailures = 0
 let nextLoadAllowedAt = 0
+/**
+ * C2 — the ONE retry timer armed while the backoff window is open with a
+ * non-empty queue. Without it a capture arriving mid-window would only
+ * re-arm the load at the NEXT capture (or never, if it was the last one);
+ * with it the load is retried exactly once, at the end of the window. A
+ * failed attempt arms the next timer for its own (doubled) window.
+ */
+let backoffRetryTimer: ReturnType<typeof setTimeout> | null = null
+
+/** Cancel the pending backoff retry timer (toggle-off purge, SDK register, test reset). */
+function cancelBackoffRetryTimer(): void {
+  if (backoffRetryTimer !== null) {
+    clearTimeout(backoffRetryTimer)
+    backoffRetryTimer = null
+  }
+}
+
+/**
+ * Arm the retry timer for the end of the current backoff window — exactly
+ * one, however many declined loads fire while it is pending. The callback
+ * goes through {@link loadErrorReporting}, so a window that meanwhile moved
+ * (another failure) simply declines again and re-arms for the new end.
+ */
+function scheduleBackoffRetry(): void {
+  if (backoffRetryTimer !== null) return
+  backoffRetryTimer = setTimeout(() => {
+    backoffRetryTimer = null
+    void loadErrorReporting()
+  }, Math.max(nextLoadAllowedAt - Date.now(), 0))
+  // Test processes and app shutdown must not be held open by the retry.
+  backoffRetryTimer.unref?.()
+}
 
 function loadRetryBackoffMs(): number {
   const delay = LOAD_RETRY_BACKOFF_BASE_MS * 2 ** Math.min(Math.max(loadFailures - 1, 0), 4)
@@ -437,7 +473,8 @@ function loadRetryBackoffMs(): number {
  * callers share one promise. Resolves (never rejects) even when the load
  * failed — the queue stays and the next trigger after the backoff retries
  * (rule 10). While the backoff window is open this resolves without starting
- * a new attempt (round 2 B4).
+ * a new attempt (round 2 B4); with a non-empty queue it also arms the one
+ * retry timer for the end of the window (C2).
  *
  * The OUTER chunk (`sentry-lazy-*.js`) is loaded through
  * `loadChunkWithFreshUrl` too — POO-420 review item 1: a bare
@@ -452,7 +489,13 @@ function loadRetryBackoffMs(): number {
  */
 export function loadErrorReporting(): Promise<void> {
   if (loadPromise) return loadPromise
-  if (Date.now() < nextLoadAllowedAt) return Promise.resolve()
+  if (Date.now() < nextLoadAllowedAt) {
+    // C2: a declined attempt must not stall the queue until the NEXT capture
+    // — with records waiting, the load is retried once at the end of the
+    // window instead.
+    if (queue.length > 0) scheduleBackoffRetry()
+    return Promise.resolve()
+  }
   loadPromise = loadChunkWithFreshUrl(() => import('./sentry-lazy'))()
     .then((module) => (pickChunkExport(module, 'initErrorReportingSdk') as () => Promise<void>)())
     .catch((error: unknown) => {
@@ -463,6 +506,9 @@ export function loadErrorReporting(): Promise<void> {
       loadFailures += 1
       nextLoadAllowedAt = Date.now() + loadRetryBackoffMs()
       loadPromise = null
+      // C2: the queue survives the failure, so the retry timer arms for the
+      // new window — the records do not wait for a capture that may never come.
+      if (queue.length > 0) scheduleBackoffRetry()
     })
   return loadPromise
 }
@@ -483,6 +529,8 @@ export function loadErrorReporting(): Promise<void> {
 export function registerErrorReportingSdk(capture: SdkCapture): void {
   if (queueReplayed) return
   queueReplayed = true
+  // C2: the SDK is up — a pending backoff retry has nothing left to load.
+  cancelBackoffRetryTimer()
   sdkCapture = capture
   const pending = queue.splice(0, queue.length)
   const droppedExceptions = droppedExceptionCount
@@ -534,6 +582,7 @@ export function __resetErrorReportingForTests(): void {
   queue.length = 0
   droppedExceptionCount = 0
   droppedConsoleCount = 0
+  cancelBackoffRetryTimer()
   hintsByError = new WeakMap()
   sdkCapture = null
   loadPromise = null
