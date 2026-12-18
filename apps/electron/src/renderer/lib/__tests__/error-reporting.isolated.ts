@@ -21,6 +21,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { fileURLToPath } from 'node:url'
 import type { ErrorReportingHints, SdkCaptureHints } from '../error-reporting'
 
 if (typeof window === 'undefined') GlobalRegistrator.register()
@@ -28,25 +29,51 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 /** Controllable stub of `loadChunkWithFreshUrl`'s fresh-url behavior. */
 const freshUrlChunk = {
   /** Arm: the chunk's FIRST fetch fails with Chromium's cached-failure error;
-   * the helper then re-imports under a fresh url (loader call 2). */
+   * the real helper then re-imports under a fresh url (loader call 2). */
   failNextFirstFetch: false,
   loaderCalls: 0,
+  /** The urls the simulated dynamic import actually received — the fresh-url
+   * retry must carry a `?retry=` suffix (review item 9). */
+  importUrls: [] as string[],
 }
+
+// The REAL chunk-recovery helpers from packages/ui, exercised against the
+// facade without any network (review item 9): `loadChunkWithFreshUrl` runs
+// with only the actual dynamic import simulated — the injected `importByUrl`
+// stands in for the browser's real import of the fresh url (the chunk is
+// really there; the original fetch failure was transient). Everything else —
+// `failedChunkUrl`'s message parsing, the per-url memo, the `?retry=` suffix,
+// `pickChunkExport`'s namespace shapes — is the production code.
+// @ts-expect-error — deep source import of a sibling workspace package, the
+// established test-only pattern (see FileTabContent.isolated.ts).
+const realLazyBoundary = await import(
+  fileURLToPath(new URL('../../../../../../packages/ui/src/components/lazy/LazyBoundary.tsx', import.meta.url))
+)
 
 // The specifier resolves from THIS file: the facade imports '@polo-ai/ui' by
 // the package name; stubbing by the same name intercepts that import.
 mock.module('@polo-ai/ui', () => ({
-  loadChunkWithFreshUrl: (load: () => Promise<unknown>) => async () => {
-    freshUrlChunk.loaderCalls += 1
-    if (freshUrlChunk.failNextFirstFetch) {
-      freshUrlChunk.failNextFirstFetch = false
-      // Chromium's message for a failed (and now module-map-cached) fetch —
-      // exactly the shape the real helper parses for the fresh-url re-import.
-      throw new Error('Failed to fetch dynamically imported module: file:///…/assets/sentry-lazy-abc123.js')
+  loadChunkWithFreshUrl: (load: () => Promise<unknown>) => {
+    // One simulated dynamic import: the armed first fetch fails with
+    // Chromium's cached-failure message (the REAL failedChunkUrl must parse
+    // it for the retry to happen); every later import succeeds.
+    const importOnce = (): Promise<unknown> => {
+      freshUrlChunk.loaderCalls += 1
+      if (freshUrlChunk.failNextFirstFetch) {
+        freshUrlChunk.failNextFirstFetch = false
+        return Promise.reject(
+          new Error('Failed to fetch dynamically imported module: file:///…/assets/sentry-lazy-abc123.js'),
+        )
+      }
+      return load()
     }
-    return await load()
+    return realLazyBoundary.loadChunkWithFreshUrl(importOnce, (url: string) => {
+      freshUrlChunk.importUrls.push(url)
+      // The fresh url re-fetches the SAME chunk file, which now imports fine.
+      return importOnce()
+    })
   },
-  pickChunkExport: (ns: object, name: string) => (ns as Record<string, unknown>)[name],
+  pickChunkExport: realLazyBoundary.pickChunkExport,
 }))
 
 const facade = await import('../error-reporting')
@@ -105,6 +132,8 @@ beforeEach(() => {
   sentryLazy.consoleCaptures = []
   freshUrlChunk.failNextFirstFetch = false
   freshUrlChunk.loaderCalls = 0
+  freshUrlChunk.importUrls = []
+  realLazyBoundary.__resetChunkRetryMemoForTests()
   facade.__resetErrorReportingForTests()
 })
 
@@ -384,34 +413,29 @@ describe('error-reporting facade (POO-420 A2)', () => {
   })
 
   // POO-420 review item 1: the OUTERMOST `sentry-lazy` chunk goes through
-  // `loadChunkWithFreshUrl` as well — when its fetch fails, the load attempt
-  // resolves empty (queue kept, promise not cached) and the NEXT trigger
-  // imports the chunk through the fresh-url loader and reaches the SDK. With
-  // a bare `import()` Chromium would fail every such retry instantly (the
-  // failed fetch stays in its module map for the document lifetime).
+  // `loadChunkWithFreshUrl` as well — when its fetch fails, the REAL helper
+  // parses Chromium's failure message and re-imports under a fresh `?retry=`
+  // url WITHIN the same load attempt (with a bare `import()` Chromium would
+  // fail every such retry instantly — the failed fetch stays in its module
+  // map for the document lifetime). Exercised against the production helper
+  // now; only the actual dynamic import is simulated (review item 9).
   it('recovers a failed fetch of the outermost sentry-lazy chunk through the fresh-url loader', async () => {
     facade.installEarlyErrorHooks()
     freshUrlChunk.failNextFirstFetch = true
     const earlyError = new Error('queued while the outermost chunk fetch fails')
-    facade.captureException(earlyError) // also starts the first load attempt
+    facade.captureException(earlyError) // also starts the load attempt
 
-    // Attempt 1 (the one the capture triggered): the chunk fetch fails.
+    // ONE attempt: the primary import fails, the fresh-url re-import succeeds
+    // and the SDK initializes; the queued capture replays.
     await facade.loadErrorReporting()
-    expect(freshUrlChunk.loaderCalls).toBe(1)
-    expect(sentryLazy.initCalls).toBe(0)
-    expect(sentryLazy.sdkCaptures).toHaveLength(0) // the queue kept the capture
-
-    // Attempt 2 (the next trigger, backoff elapsed — pinned by the test hook,
-    // round 2 B4): the helper imports the chunk again and the SDK initializes;
-    // the queue replays.
-    facade.__setNextLoadAllowedAtForTests(0)
-    await facade.loadErrorReporting()
-    expect(freshUrlChunk.loaderCalls).toBe(2)
+    expect(freshUrlChunk.loaderCalls).toBe(2) // the primary import + the fresh-url re-import
+    expect(freshUrlChunk.importUrls).toHaveLength(1)
+    expect(freshUrlChunk.importUrls[0]).toContain('sentry-lazy-abc123.js?retry=')
     expect(sentryLazy.initCalls).toBe(1)
     expect(sentryLazy.sdkCaptures).toHaveLength(1)
     expect(sentryLazy.sdkCaptures[0]!.error).toBe(earlyError)
 
-    // A later load reuses the settled promise (no third chunk import, no
+    // A later load reuses the settled promise (no second chunk import, no
     // second init) — the retry loaded the SAME chunk path, once more.
     await facade.loadErrorReporting()
     expect(freshUrlChunk.loaderCalls).toBe(2)
