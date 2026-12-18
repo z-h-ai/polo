@@ -52,6 +52,16 @@
  *    must reach the receiver scrubbed (asserted by the runner), the console
  *    line must print exactly once (the replay prints nothing), and no sign-in
  *    ever happens.
+ * - `boundary` (POO-420 item B): once the shell is up (a signed-in
+ *    workbench), a component OUTSIDE any nested boundary is crashed — a
+ *    boolean `useState` updater that ALWAYS throws, dispatched on the React
+ *    fiber reached from a stable `data-testid` (an always-throwing updater is
+ *    required because React evaluates the updater eagerly and again during
+ *    render). React logs the boundary-caught error through `console.error`
+ *    BEFORE `RootErrorBoundary.componentDidCatch` runs, so the crash must
+ *    arrive at the receiver as exactly ONE event carrying the root boundary's
+ *    mechanism and component stack (the item-B `beforeSend` merge), and the
+ *    root crash fallback must render.
  *
  * Every wait is bounded and names what it waited for; the watchdog at the
  * bottom is the last resort, and the runner holds its own. Everything
@@ -611,6 +621,76 @@ async function runEarly(): Promise<void> {
   console.log(JSON.stringify({ event: 'error_reporting_e2e_early_host_verified', earlyConsolePrints, heldChunkRequests: heldRequests.size }))
 }
 
+/**
+ * POO-420 item B — the boundary-crash scenario: crash a workbench component
+ * that sits under no nested boundary, and expect the ROOT boundary's
+ * fallback plus exactly one well-formed crash event at the receiver.
+ */
+const BOUNDARY_CRASH_MARKER = 'e2e root boundary crash'
+/** The zh-Hans copy of `errors.crash.title` (CrashFallback), the root boundary's fallback. */
+const CRASH_FALLBACK_TITLE = '出了点问题'
+
+/** The `data-testid`s of crashable workbench components, nearest-first. */
+const BOUNDARY_CRASH_TARGETS = ['home-directory-title', 'project-tab-name'] as const
+
+async function runBoundary(): Promise<void> {
+  await setControl({ login: 'accept', sync: 'ok' })
+  await openRenderer()
+  // The shell must be UP: a signed-in workbench (the root boundary wraps all
+  // of it, and the crash target lives in the workbench, not the login page).
+  await signInThroughProductionUi()
+  // Give the shell-ready idle callback time to load the renderer SDK, so the
+  // crash exercises the live capture path (the queued-replay path is covered
+  // by the real-SDK unit tests and yields the same event either way).
+  await new Promise(resolve => setTimeout(resolve, 3_000))
+
+  // Dispatch an ALWAYS-throwing boolean useState updater on the fiber reached
+  // from a stable testid. React evaluates the updater eagerly AND again
+  // during render, so it must throw every time; the throw during render is
+  // what the root boundary catches.
+  const dispatched = await evaluate<boolean>(`
+    (() => {
+      const thrower = () => { throw new Error(${JSON.stringify(BOUNDARY_CRASH_MARKER)}) }
+      for (const testId of ${JSON.stringify([...BOUNDARY_CRASH_TARGETS])}) {
+        const element = document.querySelector('[data-testid="' + testId + '"]')
+        if (!element) continue
+        const fiberKey = Object.keys(element).find((key) => key.startsWith('__reactFiber$'))
+        if (!fiberKey) continue
+        let fiber = element[fiberKey]
+        for (let hop = 0; hop < 12 && fiber; hop += 1) {
+          if (typeof fiber.type === 'function') {
+            let hook = fiber.memoizedState
+            for (let index = 0; index < 30 && hook; index += 1) {
+              if (hook.queue && typeof hook.queue.dispatch === 'function') {
+                hook.queue.dispatch(thrower)
+                return true
+              }
+              hook = hook.next
+            }
+          }
+          fiber = fiber.return
+        }
+      }
+      return false
+    })()
+  `)
+  if (!dispatched) {
+    throw new Error(`Could not dispatch the always-throwing updater from any of ${JSON.stringify(BOUNDARY_CRASH_TARGETS)}`)
+  }
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_boundary_dispatched' }))
+
+  // The root boundary's fallback must render (the crash was caught at the
+  // root, not swallowed or caught by a nested boundary).
+  await waitFor('the root crash fallback to render', () => evaluate<boolean>(
+    `document.body.textContent.includes(${JSON.stringify(CRASH_FALLBACK_TITLE)})`,
+  ))
+
+  // Exactly one well-formed crash event at the receiver (mechanism and
+  // component stack asserted by the runner on the recorded envelopes).
+  await waitForEventAtReceiver('the root boundary crash event at the receiver', BOUNDARY_CRASH_MARKER)
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_boundary_host_verified', marker: BOUNDARY_CRASH_MARKER }))
+}
+
 async function runReporting(): Promise<void> {
   // The fixture's knobs are shared by every launch of one runner run; start
   // from "the server refuses the sign-in".
@@ -842,6 +922,7 @@ async function run(): Promise<void> {
     case 'queue-stage': await runQueueStage(); break
     case 'queue-after': await runQueueAfter(); break
     case 'early': await runEarly(); break
+    case 'boundary': await runBoundary(); break
     default: throw new Error(`Unknown mode: ${mode}`)
   }
 

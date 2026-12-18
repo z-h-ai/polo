@@ -51,6 +51,16 @@
  *                    scrubbed, with the global-handler mechanisms and the
  *                    capture order preserved; the console line must have
  *                    printed exactly once (the replay prints nothing).
+ * - `boundary` (POO-420 item B): on a signed-in workbench a component under
+ *                    no nested boundary is crashed (an always-throwing
+ *                    `useState` updater dispatched on a fiber reached from a
+ *                    stable `data-testid`). React logs the boundary-caught
+ *                    error through `console.error` BEFORE the root boundary's
+ *                    `componentDidCatch`, so exactly ONE event must arrive
+ *                    for the crash — mechanism
+ *                    `auto.function.react.error_boundary`, a react component
+ *                    stack present — and no second console-mechanism event
+ *                    for the same error.
  *
  * Every Electron launch is bounded by a watchdog here as well as in the host:
  * a hung run fails with what it printed, it never waits forever.
@@ -626,6 +636,9 @@ const EARLY_UNCAUGHT_SECRET = 'e2e-early-token-0fedcba987654321'
 const EARLY_REJECTION_SECRET = 'e2e-early-password-hunter2-early'
 const EARLY_CONSOLE_SECRET = 'e2e-early-console-token-fedcba9876543210'
 
+/** The boundary mode's crash marker (host's runBoundary), kept in sync. */
+const BOUNDARY_CRASH_MARKER = 'e2e root boundary crash'
+
 /** The first exception value's mechanism of an event. */
 function firstMechanism(event: Record<string, unknown>): { type?: string; handled?: boolean } {
   return ((event.exception as { values?: Array<{ mechanism?: { type?: string; handled?: boolean } }> } | undefined)
@@ -706,6 +719,57 @@ function assertEarlyEnvelopes(envelopes: RecordedEnvelope[]): void {
   // unit tests in
   // `apps/electron/src/renderer/lib/__tests__/error-reporting.isolated.ts`
   // assert the queue replays in capture order against the facade.
+}
+
+/**
+ * PERF2A-06 (POO-420 item B) — the boundary-crash scenario's receiver-side
+ * view. React logs a boundary-caught error through `console.error` BEFORE
+ * the root boundary's `componentDidCatch`, so the console integration's
+ * capture would ship an UNTAGGED console-mechanism event and the boundary's
+ * own tagged capture would be deduped away — the item-B `beforeSend` merge
+ * is what turns the single delivered event into the root boundary's report.
+ * Asserted: exactly ONE event carries the crash marker (its exception
+ * values or message — never breadcrumbs), its mechanism is the root
+ * boundary's `auto.function.react.error_boundary` (handled: the fallback IS
+ * the handling), a react component stack is present, and NO console-mechanism
+ * event carries the same error.
+ */
+function assertBoundaryEnvelopes(envelopes: RecordedEnvelope[]): void {
+  if (envelopes.length === 0) throw new Error('No envelopes arrived for the boundary-crash scenario')
+
+  const events = envelopes.flatMap(envelope => envelope.events)
+  const crashEvents = events.filter(event => exceptionValues(event).includes(BOUNDARY_CRASH_MARKER)
+    || event.message === BOUNDARY_CRASH_MARKER
+    || String(event.message ?? '').includes(BOUNDARY_CRASH_MARKER))
+  if (crashEvents.length !== 1) {
+    throw new Error(`Expected EXACTLY ONE event for the boundary crash (${BOUNDARY_CRASH_MARKER}), got ${crashEvents.length}`)
+  }
+  const crashEvent = crashEvents[0]!
+
+  const mechanism = firstMechanism(crashEvent)
+  if (mechanism.type !== 'auto.function.react.error_boundary' || mechanism.handled !== true) {
+    throw new Error(`The boundary crash event has mechanism ${JSON.stringify(mechanism)}, expected auto.function.react.error_boundary/handled:true`)
+  }
+
+  const componentStack = ((crashEvent.contexts as Record<string, Record<string, unknown>> | undefined)?.react ?? {}) as Record<string, unknown>
+  const stack = componentStack.componentStack
+  if (typeof stack !== 'string' || stack.length === 0 || !stack.includes('at ')) {
+    throw new Error(`The boundary crash event carries no react component stack: ${JSON.stringify(stack)}`)
+  }
+
+  // No second, console-mechanism event for the same error: any OTHER event
+  // whose own capture payload (message / exception values / console
+  // arguments) carries the marker is a duplicate report of this crash.
+  const consoleMechanismDuplicates = events.filter(event => event !== crashEvent && (
+    exceptionValues(event).includes(BOUNDARY_CRASH_MARKER)
+    || event.message === BOUNDARY_CRASH_MARKER
+    || String(event.message ?? '').includes(BOUNDARY_CRASH_MARKER)
+    || JSON.stringify((event.extra as { arguments?: unknown } | undefined)?.arguments ?? '').includes(BOUNDARY_CRASH_MARKER)
+  ))
+  if (consoleMechanismDuplicates.length > 0) {
+    const mechanisms = consoleMechanismDuplicates.map(event => JSON.stringify(firstMechanism(event)))
+    throw new Error(`A second event reported the same boundary crash: ${mechanisms.join(', ')}`)
+  }
 }
 
 /**
@@ -1101,6 +1165,29 @@ async function main(): Promise<void> {
     const earlyEnvelopes = state.envelopes.slice(envelopesBeforeEarly)
     assertEarlyEnvelopes(earlyEnvelopes)
     console.log(JSON.stringify({ event: 'error_reporting_e2e_early_verified', earlyEnvelopeCount: earlyEnvelopes.length, heldChunkRequests }))
+  }
+
+  // 5. boundary (POO-420 item B): a workbench component outside any nested
+  //    boundary crashes; the root boundary's fallback renders and exactly one
+  //    well-formed event arrives — the root boundary's mechanism and component
+  //    stack, no second console-mechanism event for the same error.
+  {
+    const configDirectory = prepareConfigDirectory('boundary')
+    resetFixtureControl()
+    const envelopesBeforeBoundary = state.envelopes.length
+    const result = await runElectron('boundary', configDirectory, fixtureDsn, needsRenderer)
+    assertPassed(result, 'boundary', configDirectory)
+    const hostVerified = result.hostEvents.find(event => event.event === 'error_reporting_e2e_boundary_host_verified')
+    if (!hostVerified) {
+      throw new Error(`The boundary host never verified its scenario: ${JSON.stringify(result.hostEvents)}`)
+    }
+    await waitForCondition('the boundary crash event', async () => {
+      const { envelopes } = await readFixtureEnvelopes()
+      return eventsWith(envelopes, BOUNDARY_CRASH_MARKER).length > 0
+    }, 30_000)
+    const boundaryEnvelopes = state.envelopes.slice(envelopesBeforeBoundary)
+    assertBoundaryEnvelopes(boundaryEnvelopes)
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_boundary_verified', boundaryEnvelopeCount: boundaryEnvelopes.length }))
   }
 
   console.log(JSON.stringify({
