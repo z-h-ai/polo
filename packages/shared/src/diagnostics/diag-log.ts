@@ -95,6 +95,11 @@ const EVENT_FIELDS = {
   // (first 12 hex of the journal key). Still no runId / requestId / path /
   // receipt — the APP-BREC-11 privacy constraint holds.
   billing_entry_quarantined: ['kind', 'phase', 'source', 'reason', 'attempts', 'entryRef', 'errorCode', 'status'],
+  // POO-424 (BILL-STOP-04): one bounded outcome line per startup-sweep attempt
+  // of runs a previous process left behind. Counts only — never a runId,
+  // requestId, receipt or journal key. `remaining` > 0 means the sweep stays
+  // pending and the 30 s recover tick re-attempts it.
+  billing_sweep_outcome: ['swept', 'failed', 'remaining'],
   // POO-288: a locally rejected credential-proxy request (never a plain client
   // cancel — those stay silent). `reason` is the caller-side sanitised message
   // (fixed text or scrubbed/pathless summary), `status` the HTTP status the

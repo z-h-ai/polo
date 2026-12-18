@@ -183,6 +183,20 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
     if (!prior) return
     this.write({ ...prior, recovery: { ...prior.recovery, pendingPoll: true, nextPollAt } })
   }
+  /** POO-424 (review F1): unlink a journal entry whose run THIS client itself
+   * terminal-finished and whose follow-up report/inspect the server answered
+   * `run_finalized` 409. The server's own finalization answer is the
+   * authoritative terminal — the usage facts can never land on a finalized
+   * run, so keeping the file would only fill the shared quarantine ring to
+   * capacity. No audit record on purpose: the outcome was caused and observed
+   * by this client (unlike markRejected, no quarantine event is written).
+   * Returns true when an entry was removed. */
+  discardFinalizedEntry(key: string): boolean {
+    const prior = this.read(key)
+    if (!prior) return false
+    unlinkSync(this.path(key))
+    return true
+  }
   /** POO-247 BRC-03: count one persisted not-found observation and return
    * the new total; the caller quarantines once the shared maximum is hit. */
   recordNotFoundAttempt(key: string): number {
