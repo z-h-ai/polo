@@ -191,6 +191,34 @@ test('round-2 M2: an unacknowledged receipt is swept by the latch round itself �
   } finally { disableDiagLog() }
 })
 
+test('tick wiring: an idle tick probes the session in the same turn; only in-flight ticks serialize', async () => {
+  // Regression pin (POO-424): the wiring tick's session probe is two exclusive
+  // AdminSessionCoordinator ops. Chaining an idle tick unconditionally put
+  // microtask hops ahead of that probe, landing it inside a concurrent
+  // logout/login transition and flipping the account token CAS the admin
+  // suite pins ("keeps account B intact when common logout for A finishes
+  // cleanup late"): the replacement login then saw no previous tokens and
+  // skipped its total-cleanup step. Serialization must therefore cost its
+  // hops only while a cycle is actually in flight.
+  finishCalls.length = 0
+  sessionAvailable = true
+  const probedAtSubscriber: number[] = []
+  setAssistantBillingRecoverTickSubscriber(() => { probedAtSubscriber.push(sessionCalls) })
+  try {
+    const beforeWiring = sessionCalls
+    setAssistantBillingTransport(makeTransport(), sessionProvider)
+    // Idle start: the probe runs synchronously inside the wiring call…
+    expect(sessionCalls).toBe(beforeWiring + 1)
+    // …so a tick requested now chains behind the in-flight wiring tick: its
+    // probe must wait until the first cycle fully completed (its subscriber
+    // step — the cycle's last step — observed the still-pre-probe count).
+    const second = assistantBillingRecoverTick()
+    await second
+    expect(probedAtSubscriber[0]).toBe(beforeWiring + 1)
+    expect(sessionCalls).toBe(beforeWiring + 2)
+  } finally { setAssistantBillingRecoverTickSubscriber(undefined) }
+})
+
 afterAll(() => {
   setAssistantBillingRecoverTickSubscriber(undefined)
   rmSync(root, { recursive: true, force: true })

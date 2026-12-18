@@ -794,11 +794,38 @@ function getCoordinator(): AssistantBillingCoordinator {
  * (review F4). The module interval runs it every 30 s; exported so tests and
  * integrators can run one cycle deterministically. Ticks are serialized: a
  * wiring tick overlapping the interval tick waits its turn instead of double-
- * sweeping the same orphans. */
+ * sweeping the same orphans.
+ * Serialization only costs its chain hops while a cycle is actually in
+ * flight. Chaining an idle call unconditionally put two microtask hops ahead
+ * of the wiring tick's session probe (`billingSession()` → two exclusive
+ * AdminSessionCoordinator ops), which is enough to land that probe inside a
+ * concurrent common-logout/login-replace transition and flip which flow wins
+ * the account token CAS — the stale logout's `finishEndingIfCurrent` then
+ * committed the deletion before the replacement's exclusive op ran, so the
+ * replacement observed no previous tokens and skipped its own total-cleanup
+ * step (the account-transition drain + fence revoke that
+ * `completeAdminLogin` must run before account B's tokens land). That broke
+ * the ordering the admin suite pins with "keeps account B intact when common
+ * logout for A finishes cleanup late" (POO-415/R38: replacement must be
+ * total BEFORE B lands — it may never depend on a billing-tick race). An
+ * idle call therefore starts its cycle immediately, exactly like the
+ * pre-POO-424 wiring recover did. */
 let tickChain: Promise<void> = Promise.resolve()
+/** True from the moment a cycle is queued until it has fully settled. Only an
+ * in-flight cycle forces the next one onto the chain; an idle call starts its
+ * body immediately. */
+let tickInFlight = false
 export function assistantBillingRecoverTick(sweepRequested = false): Promise<void> {
-  const run = tickChain.catch(() => {}).then(() => recoverTickBody(sweepRequested))
-  tickChain = run.catch(() => {})
+  const start = (): Promise<void> => {
+    tickInFlight = true
+    return recoverTickBody(sweepRequested)
+  }
+  // `.then(start)`: the chain never rejects (it is always a `.catch(() => {})`
+  // derivative), so a chained body must be the FULFILLMENT reaction.
+  const run = tickInFlight ? tickChain.then(start) : start()
+  const settled = run.catch(() => {})
+  tickChain = settled
+  void settled.finally(() => { tickInFlight = false })
   return run
 }
 async function recoverTickBody(sweepRequested: boolean): Promise<void> {
