@@ -342,6 +342,7 @@ export function AssetRow({
         // shadow): the legacy `.ring-*` utilities that kill the ring chain
         // never match here, and the 「参考了」 info outline keeps the outline
         // property, so when both ride the same row each stays visible.
+        // eslint-disable-next-line craft-styles/no-nonstandard-shadows -- FIX10 deliberate arbitrary-value inset ring: ring-* and outline-* chains are broken in the packaged legacy CSS (see above); the literal is pinned by AssetRow.interaction.isolated.ts.
         activeInPane && 'border-accent shadow-[inset_0_0_0_1px_var(--accent)]',
       )}
       data-testid={`pc-asset-row-${asset.id}`}

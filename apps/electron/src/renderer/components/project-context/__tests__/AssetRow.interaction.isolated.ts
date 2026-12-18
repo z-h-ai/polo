@@ -178,6 +178,7 @@ describe('FIX10 (真机走查 FAIL#1): the activation highlight dyes the row bor
     expect(row.className).toContain('border-accent')
     // The inset shadow's color is baked into the arbitrary value — no ring
     // or shadow-color variable chain the packaged legacy CSS can break.
+    // eslint-disable-next-line craft-styles/no-nonstandard-shadows -- pinned FIX10 regression literal (assertion string, not a class application)
     expect(row.className).toContain('shadow-[inset_0_0_0_1px_var(--accent)]')
     // The legacy `.ring-*` utilities override TW4's ring into
     // box-shadow:none — the activation stroke must not lean on it at all.
@@ -192,6 +193,7 @@ describe('FIX10 (真机走查 FAIL#1): the activation highlight dyes the row bor
     expect(row.className).toContain('border-accent')
     // Each highlight keeps its own property — no later-class-wins clobber.
     expect(row.className).toContain('outline')
+    // eslint-disable-next-line craft-styles/no-nonstandard-shadows -- pinned FIX10 regression literal (assertion string, not a class application)
     expect(row.className).toContain('shadow-[inset_0_0_0_1px')
   })
 

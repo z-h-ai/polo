@@ -349,6 +349,7 @@ export function carrierPlatformActions(): PlatformActions {
     // module-level instance the entry sets up at import time); the Toaster is
     // mounted in the carrier bootstrap.
     onOpenFileExternal: (path: string) => {
+      // eslint-disable-next-line craft-links/no-direct-file-open -- this IS the carrier window's platform bridge — the context provider (App.tsx's counterpart in this standalone React root), not a consumer; there is no link interceptor here to route through (U6U7-r1/U9 design, see the doc block above).
       void window.electronAPI?.openFile(path).catch((error) => {
         // POO-304 (D1): error.message (English main-process prose) never
         // reaches the interface — one localized line, details in the log.

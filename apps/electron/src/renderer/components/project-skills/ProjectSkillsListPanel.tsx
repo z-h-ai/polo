@@ -49,11 +49,12 @@ import {
 
 /**
  * R3: the shared selected-row highlight for the three groups (project / space /
- * system). One module constant so the value — an arbitrary inset-shadow class
- * the shadow rule currently flags — is spelled exactly once; the named
- * utility class / allowlist cleanup is a tracked follow-up.
+ * system). One module constant so the value is spelled exactly once. The
+ * inset accent marker is the named `.inset-marker-accent` utility
+ * (renderer index.css, POO-417 U3) — the arbitrary-value class this used to
+ * inline was the tracked follow-up.
  */
-const selectedSkillRowClassName = 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+const selectedSkillRowClassName = 'bg-accent/[0.09] inset-marker-accent'
 
 export interface ProjectSkillsListPanelProps {
   scope: ProjectSkillsScope

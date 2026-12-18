@@ -1,0 +1,23 @@
+/* ============================================================================
+ * ANNOTATION MARKER BOX-SHADOWS (POO-417 U3)
+ *
+ * The annotation marker code (this module and TurnCard.tsx's annotation
+ * section) used to assign these box-shadows imperatively via el.style. They
+ * are fixed values, so they live here as unlayered attribute rules — unlayered
+ * keeps the near-inline precedence the old inline assignments had (only inline
+ * style itself beats them). The dynamic per-annotation background color stays
+ * an inline style. The rules travel with the components that toggle the
+ * attributes (electron renderer, session viewer) instead of living in one
+ * consumer's global stylesheet.
+ * ==========================================================================*/
+
+/* Block-annotation marker ring (block-markers.ts apply/clear). */
+[data-ca-block-annotated='true'] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--info) 22%, transparent);
+}
+
+/* An annotated inline code element suppresses its box-shadow while marked
+   (TurnCard.tsx). */
+code[data-ca-annotation-inline-code='true'] {
+  box-shadow: none;
+}
