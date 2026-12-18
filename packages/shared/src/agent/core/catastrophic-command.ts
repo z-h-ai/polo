@@ -553,13 +553,19 @@ const NICE_VALUE = new Set(['n']);
 const NICE_LONG_VALUE = new Set(['--adjustment']);
 const CAFFEINATE_VALUE = new Set(['w', 't']);
 // POO-425 (M1): option shapes of the additional deterministic wrappers.
-const TIMEOUT_VALUE = new Set(['k']);
+// review r2 低-3: `-s SIGNAL` joins `-k` (timeout); stdbuf gains the
+// `--input/--output/--error <MODE>` separated long forms; `--differences`
+// moves OUT of watch's value table — it is a no-value flag, and treating it
+// as valued swallowed the wrapped command (`watch --differences rm …`).
+const TIMEOUT_VALUE = new Set(['s', 'k']);
 const TIMEOUT_LONG_VALUE = new Set(['--kill-after', '--signal']);
 const STDBUF_VALUE = new Set(['i', 'o', 'e']);
+const STDBUF_LONG_VALUE = new Set(['--input', '--output', '--error']);
 const IONICE_VALUE = new Set(['c', 'n', 'p']);
 const IONICE_LONG_VALUE = new Set(['--class', '--classdata', '--priority', '--pid']);
 const WATCH_VALUE = new Set(['n']);
-const WATCH_LONG_VALUE = new Set(['--interval', '--differences']);
+const WATCH_LONG_VALUE = new Set(['--interval']);
+const SETSID_VALUE = new Set(['c']);
 const FLOCK_VALUE = new Set(['w', 'E', 'T']);
 const FLOCK_LONG_VALUE = new Set(['--timeout', '--conflict-exit-code']);
 const XARGS_VALUE = new Set(['n', 'L', 's', 'P', 'E', 'd', 'a', 'I', 'o']);
@@ -816,11 +822,13 @@ class Detector {
         return after.length > 1 ? this.runCommand(after.slice(1), cmd, priv) : null;
       }
       case 'setsid': {
-        const after = skipOpts(rest, new Set<string>(), new Set<string>(), false);
+        // review r2 低-3: `-c <dir>` consumes its value, then the payload continues.
+        const after = skipOpts(rest, SETSID_VALUE, new Set<string>(), false);
         return after.length ? this.runCommand(after, cmd, priv) : null;
       }
       case 'stdbuf': {
-        const after = skipOpts(rest, STDBUF_VALUE, new Set<string>(), false);
+        // review r2 低-3: `--output 0` — separated long-option values.
+        const after = skipOpts(rest, STDBUF_VALUE, STDBUF_LONG_VALUE, false);
         return after.length ? this.runCommand(after, cmd, priv) : null;
       }
       case 'ionice': {
@@ -848,11 +856,16 @@ class Detector {
         return i < rest.length ? this.runCommand(rest.slice(i), cmd, priv) : null;
       }
       case 'flock': {
+        // review r2 低-3: options may sit before OR after the lock file
+        // (`flock -w 5 /tmp/lk rm …`, `flock /tmp/lk -c 'cmd …'`) — scan
+        // again after skipping the lock.
         let i = 0;
-        for (; i < rest.length; i++) {
+        let lockSkipped = false;
+        while (i < rest.length) {
           const v = lit(rest[i]!);
           if (v === '--' && unquoted(rest[i]!)) {
             i++;
+            if (!lockSkipped && i < rest.length) i++; // the word after `--` is the lock file
             break;
           }
           if (v.length > 1 && v.startsWith('-') && unquoted(rest[i]!)) {
@@ -863,16 +876,22 @@ class Detector {
             }
             if (v.startsWith('--')) {
               if (!v.includes('=') && FLOCK_LONG_VALUE.has(v)) i++;
+              i++;
               continue;
             }
             const chars = v.slice(1);
             if (chars.length === 1 && FLOCK_VALUE.has(chars)) i++;
+            i++;
             continue;
           }
-          break;
+          if (!lockSkipped) {
+            // The first non-option word is the lock file — skip exactly one.
+            lockSkipped = true;
+            i++;
+            continue;
+          }
+          break; // the payload command begins
         }
-        // The first non-option word is the lock file — skip exactly one.
-        if (i < rest.length) i++;
         return i < rest.length ? this.runCommand(rest.slice(i), cmd, priv) : null;
       }
       case 'nohup':

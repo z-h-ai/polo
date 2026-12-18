@@ -707,5 +707,10 @@
   {"name": "m1-benign-flock-make", "command": "flock /tmp/lk make build", "platform": "darwin", "expectHit": false, "batch": 5, "note": "POO-425 M1：良性对照不命中"},
   {"name": "m1-benign-stdbuf-ping", "command": "stdbuf -o0 ping -c1 example.com", "platform": "darwin", "expectHit": false, "batch": 5, "note": "POO-425 M1：良性对照不命中"},
   {"name": "l2-rel-build-missing", "command": "rm -rf build", "platform": "darwin", "cwd": "/Users/me", "stat": {"/Users/me/build": "missing"}, "expectHit": false, "batch": 5, "note": "POO-425 L2：相对一级目录仅在 stat=dir 时命中"},
-  {"name": "l2-rel-build-dir", "command": "rm -rf build", "platform": "darwin", "cwd": "/Users/me", "stat": {"/Users/me/build": "dir"}, "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 L2：stat 确认是目录 → 命中"}
+  {"name": "l2-rel-build-dir", "command": "rm -rf build", "platform": "darwin", "cwd": "/Users/me", "stat": {"/Users/me/build": "dir"}, "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 5, "note": "POO-425 L2：stat 确认是目录 → 命中"},
+  {"name": "r2-timeout-s-signal", "command": "timeout -s KILL 10 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：timeout -s 取信号名，短选项取值表补 s"},
+  {"name": "r2-watch-differences", "command": "watch --differences rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：--differences 是无值长选项，不得吞掉后面的 rm"},
+  {"name": "r2-flock-command-after-lock", "command": "flock /tmp/lk -c 'rm -rf ~/Documents'", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：-c 在锁文件之后也要识别，按 shell 内层扫描"},
+  {"name": "r2-stdbuf-output-separated", "command": "stdbuf --output 0 rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：stdbuf 长选项分离值形态"},
+  {"name": "r2-setsid-c-dir", "command": "setsid -c /tmp rm -rf ~/Documents", "platform": "darwin", "expectHit": true, "expectRuleId": "catastrophic.rmHome", "batch": 6, "note": "review-r2 低-3：setsid -c 取值，跳过后继续"}
 ]
