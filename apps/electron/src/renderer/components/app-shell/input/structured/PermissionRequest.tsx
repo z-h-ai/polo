@@ -24,7 +24,9 @@ interface PermissionRequestProps {
  * - computer_search / catastrophic_command → 「允许一次 / 不允许」 only,
  *   never autofocus, never rememberable
  * - request.grant → 「允许一次」+ optional 「这次对话都允许」/「以后都不再问」
- *   + 「不允许」; the project answer carries `options.persistent`
+ *   + 「不允许」; the project answer carries `options.persistent`. A bash
+ *   card with a grant speaks the localized `subject.bash` sentence; subjects
+ *   with `parentDir` (shared parent roots) use the dedicated parent phrasing
  * - legacy requests (no grant, no subject) → the existing three-button path
  *   with the original copy keys
  */
@@ -178,11 +180,25 @@ function PermissionApprovalCard({ request, onResponse, unstyled = false }: Permi
     ? t('chat.permission.subject.catastrophic')
     : request.type === 'computer_search'
       ? t('chat.permission.subject.computerSearch')
-      : subject
-        ? (subject.kind === 'app_folder'
-          ? t('chat.permission.subject.appFolder', { app: appFolderName(subject, t) })
-          : t('chat.permission.subject.otherProject', { project: subject.project }))
-        : null
+      // POO-425 fix-polish: a new-server bash card (grant present) speaks the
+      // localized plain sentence instead of the backend-assembled English
+      // `description`; the command itself stays in the preview below. Legacy
+      // bash cards (no grant) keep `description` (AUF-17 compatibility).
+      : request.type === 'bash' && grant
+        ? t('chat.permission.subject.bash')
+        : subject
+          ? (subject.parentDir === true
+            // POO-425 fix-polish: the grant root is a SHARED parent directory
+            // (app-data catalogs, the project-files root, a space directory) —
+            // the regular sentence misdescribed it as ONE app / ONE other
+            // project, so parent roots get their own phrasing.
+            ? (subject.kind === 'app_folder'
+              ? t('chat.permission.subject.appFolderParent', { app: appFolderName(subject, t) })
+              : t('chat.permission.subject.otherProjectParent', { name: subject.project }))
+            : (subject.kind === 'app_folder'
+              ? t('chat.permission.subject.appFolder', { app: appFolderName(subject, t) })
+              : t('chat.permission.subject.otherProject', { project: subject.project })))
+          : null
   const legacyDescriptionText = isFolderAccess
     ? t('chat.permission.folderAccess', { folders: request.folderPaths?.join('、') ?? '' })
     : request.description
