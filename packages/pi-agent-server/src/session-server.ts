@@ -85,6 +85,11 @@ import { createSearchTool } from './tools/search/create-search-tool.ts';
 import { allowPoloAiMetadataProperties, stripPoloAiMetadata } from './polo-ai-metadata-schema.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitizer.ts';
+import {
+  buildSystemPermissionHint,
+  defaultSystemPermissionHintContext,
+  type SystemPermissionHintContext,
+} from '../../shared/src/agent/core/system-permission-hint.ts';
 // Side-effect-free registry module ONLY — never unified-network-interceptor.ts
 // (module top level installs a global fetch proxy) nor interceptor-common.ts
 // (module top level creates/rotates the interceptor log) in this subprocess.
@@ -857,6 +862,18 @@ function makeErrorResult(message: string): AgentToolResult<any> {
   };
 }
 
+// POO-425 rule 11: when macOS itself (TCC) refused access, one explanatory
+// hint is APPENDED to the tool outcome — output is never rewritten, exit
+// codes never change, no retry. Computed once; home/homeReal do not change
+// for the life of this subprocess.
+let systemPermissionHintCtx: SystemPermissionHintContext | null = null;
+function getSystemPermissionHintCtx(): SystemPermissionHintContext {
+  if (systemPermissionHintCtx === null) {
+    systemPermissionHintCtx = defaultSystemPermissionHintContext();
+  }
+  return systemPermissionHintCtx;
+}
+
 function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any> {
   const originalExecute = tool.execute;
   // POO-361: the tool's OWN root property names, read BEFORE the widening
@@ -920,7 +937,22 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
 
     // Execute original tool with (potentially modified) input
     promptTurns.assert(originalTurn, signal);
-    const result = await originalExecute(toolCallId, inputObj, signal, onUpdate, ctx);
+    let result: AgentToolResult<any>;
+    try {
+      result = await originalExecute(toolCallId, inputObj, signal, onUpdate, ctx);
+    } catch (error) {
+      // POO-425 rule 11: macOS refused access itself (TCC) → rethrow with one
+      // hint APPENDED to the original message; the SDK wraps this into the
+      // usual isError result. Same output, same failure, extra context only.
+      if (initConfig?.toolExecutionPolicy !== 'app-sandbox') {
+        const message = error instanceof Error ? error.message : String(error);
+        const hint = buildSystemPermissionHint(sdkToolName, inputObj, message, getSystemPermissionHintCtx());
+        if (hint) {
+          throw new Error(`${message}\n\n${hint}`);
+        }
+      }
+      throw error;
+    }
 
     // --- Post-execute: large response summarization ---
 
@@ -973,6 +1005,19 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
         debugLog(
           `Large response handling failed: ${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+    }
+
+    // POO-425 rule 11: same refusal surfacing for tools that RETURN an error
+    // result instead of throwing — one appended text item AFTER the
+    // large-response handling. The original content is never rewritten.
+    if (initConfig?.toolExecutionPolicy !== 'app-sandbox') {
+      const hint = buildSystemPermissionHint(sdkToolName, inputObj, resultText, getSystemPermissionHintCtx());
+      if (hint) {
+        return {
+          content: [...result.content, { type: 'text', text: hint }],
+          details: result.details,
+        };
       }
     }
 
