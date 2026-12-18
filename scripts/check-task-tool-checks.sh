@@ -40,10 +40,12 @@
 #      reviewed in one place instead of hidden at the callsite.
 #   2. The PARENT_TASK_TOOLS declaration in toolNames.ts must still recognize
 #      BOTH names — 'Task' and 'Agent'. Dropping either silently breaks the
-#      other side of the rename in every consumer. The check is bound to the
-#      PARENT_TASK_TOOLS identifier (up to the `=` on its declaration line)
-#      and asserts both literals inside the parenthesized declaration block,
-#      so whitespace/newlines inside `new Set([...])` do not matter while an
+#      other side of the rename in every consumer. The check is anchored to
+#      the declaration form (`const|let|var` + the PARENT_TASK_TOOLS
+#      identifier, up to the `=` on its declaration line — a comment mention
+#      or a `*_PARENT_TASK_TOOLS` sibling cannot satisfy it) and asserts both
+#      literals inside the parenthesized declaration block, so
+#      whitespace/newlines inside `new Set([...])` do not matter while an
 #      edit that drops a literal — or removes/rename the identifier — fails.
 #
 # Passes with one OK line; on violations lists file:line per rule and exits 1.
@@ -92,14 +94,34 @@ files="$(find "$TARGET_DIR/packages" "$TARGET_DIR/apps" -type f \( -name '*.ts' 
 
 if [ "${#ALLOWLIST[@]}" -gt 0 ] && [ -n "$files" ]; then
   allowlist_file="$(mktemp "${TMPDIR:-/tmp}/poo417-toolnames-allowlist.XXXXXX")"
+  allowlist_patterns=0
+  : > "$allowlist_file"
   for entry in "${ALLOWLIST[@]}"; do
-    printf '%s\n' "${entry%%#*}" >> "$allowlist_file"
+    # Strip the trailing " # reason" comment, then trim whitespace: the
+    # documented format puts a space before '#', and keeping it makes the
+    # pattern never match. An entry that is only a comment must be skipped —
+    # an empty pattern in `grep -vF -f` matches EVERY line, which would
+    # exclude all files and silently disable rule 1.
+    pattern="${entry%%#*}"
+    pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+    pattern="${pattern%"${pattern##*[![:space:]]}"}"
+    [ -n "$pattern" ] || continue
+    printf '%s\n' "$pattern" >> "$allowlist_file"
+    allowlist_patterns=$((allowlist_patterns + 1))
   done
-  files="$(printf '%s\n' "$files" | grep -vF -f "$allowlist_file" || true)"
+  # With no valid patterns left, skip the exclusion step entirely (a `-f`
+  # file without patterns would error; without it rule 1 would still run,
+  # so only descend when there is something to exclude).
+  if [ "$allowlist_patterns" -gt 0 ]; then
+    files="$(printf '%s\n' "$files" | grep -vF -f "$allowlist_file" || true)"
+  fi
   rm -f "$allowlist_file"
 fi
 
 if [ -n "$files" ]; then
+  # The scanner exits 0 when it finds hits (and when it finds none) — a
+  # nonzero exit can only be a crash. Do not swallow it: a broken scanner
+  # printing nothing must fail the gate, not print OK.
   scattered="$(printf '%s\n' "$files" | perl -e '
     my $Q = "[\x27\x22]";
     my @pats = (
@@ -137,19 +159,26 @@ if [ -n "$files" ]; then
         }
       }
     }
-  ' 2>/dev/null || true)"
+  ')"
+  scanner_rc=$?
+  if [ "$scanner_rc" -ne 0 ]; then
+    echo "lint:tool-name-checks: rule-1 scanner crashed (exit $scanner_rc) — failing the gate instead of silently passing" >&2
+    fail=1
+  fi
   report "hardcoded 'Task'/'Agent' tool-name check — use isParentTaskTool / PARENT_TASK_TOOLS from @polo-ai/shared/utils/toolNames (or add a reviewed ALLOWLIST entry here)" \
     "$scattered"
 fi
 
-# Rule 2: the central set must recognize both rename generations. Bound to the
-# PARENT_TASK_TOOLS identifier: everything between the identifier and the `=`
-# on its declaration line anchors the block; the parenthesized declaration is
-# then extracted with balanced-paren counting (whitespace/newline tolerant)
-# and must contain both literals verbatim.
+# Rule 2: the central set must recognize both rename generations. Anchored to
+# the declaration form (`const|let|var` + PARENT_TASK_TOOLS): everything
+# between the identifier and the `=` on its declaration line anchors the
+# block; the parenthesized declaration is then extracted with balanced-paren
+# counting (whitespace/newline tolerant) and must contain both literals
+# verbatim. Without the keyword anchor, a same-line mention in a comment or a
+# `LEGACY_PARENT_TASK_TOOLS = ...` sibling would be anchored instead.
 perl -e '
   my $src = do { open my $fh, "<", $ARGV[0] or die "cannot open: $!\n"; local $/; <$fh> };
-  unless ($src =~ /PARENT_TASK_TOOLS\b[^\n=]*=/) {
+  unless ($src =~ /\b(?:const|let|var)\s+PARENT_TASK_TOOLS\b[^\n=]*=/) {
     print "PARENT_TASK_TOOLS declaration not found — the central parent task-tool registry is gone or was renamed\n";
     exit 1;
   }
