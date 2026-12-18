@@ -1,9 +1,12 @@
-import {BrowserActionPermissionRequest} from './BrowserActionPermissionRequest'
+import * as React from 'react'
+import { BrowserActionPermissionRequest } from './BrowserActionPermissionRequest'
 import { useTranslation } from 'react-i18next'
 import { ShieldAlert, Check, X, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
+import { useOptionalAppShellContext } from '@/context/AppShellContext'
 import type { PermissionRequest as PermissionRequestType } from '../../../../../shared/types'
+import type { PermissionGrantTarget } from '@polo-ai/core/types'
 import type { PermissionResponse } from './types'
 
 interface PermissionRequestProps {
@@ -16,21 +19,55 @@ interface PermissionRequestProps {
 /**
  * PermissionRequest - Self-contained structured input for permission approval
  *
- * Shows:
- * - Shield icon + "Permission Required" header
- * - Tool name badge
- * - Description of what the tool wants to do
- * - Command preview (scrollable)
- * - Action buttons: Allow, Always Allow, Deny
+ * Card shapes (POO-425, spec rule 03):
+ * - browser_action → BrowserActionPermissionRequest (unchanged)
+ * - computer_search / catastrophic_command → 「允许一次 / 不允许」 only,
+ *   never autofocus, never rememberable
+ * - request.grant → 「允许一次」+ optional 「这次对话都允许」/「以后都不再问」
+ *   + 「不允许」; the project answer carries `options.persistent`
+ * - legacy requests (no grant, no subject) → the existing three-button path
+ *   with the original copy keys
  */
-export function PermissionRequest({ request, onResponse, unstyled = false }: PermissionRequestProps) {
+export function PermissionRequest(props: PermissionRequestProps) {
+  if (props.request.type === 'browser_action') return <BrowserActionPermissionRequest request={props.request} onResponse={props.onResponse} unstyled={props.unstyled}/>
+  return <PermissionApprovalCard {...props} />
+}
+
+/** True when focus currently sits in a text field the user may be typing in. */
+function isEditableElement(element: Element): boolean {
+  if (!(element instanceof HTMLElement)) return false
+  const tag = element.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || element.isContentEditable
+}
+
+/**
+ * What 「以后都不再问」 would remember, phrased for the card's confirmation
+ * line (spec rule 04). The key follows `grant.projectTarget.kind`.
+ */
+function grantTargetText(target: PermissionGrantTarget, translate: ReturnType<typeof useTranslation>['t']) {
+  switch (target.kind) {
+    case 'app_folder': return translate('chat.permission.target.appFolder', { app: target.app })
+    case 'project': return translate('chat.permission.target.project', { name: target.name })
+    case 'file': return translate('chat.permission.target.file', { path: target.path })
+    case 'command_prefix': return translate('chat.permission.target.commandPrefix', { command: target.command })
+    case 'command_exact': return translate('chat.permission.target.commandExact', { command: target.command })
+    case 'mcp_tool': return translate('chat.permission.target.mcpTool', { tool: target.tool })
+  }
+}
+
+function PermissionApprovalCard({ request, onResponse, unstyled = false }: PermissionRequestProps) {
   const { t } = useTranslation()
-  if (request.type === 'browser_action') return <BrowserActionPermissionRequest request={request} onResponse={onResponse} unstyled={unstyled}/>
+  const appShellContext = useOptionalAppShellContext()
+  // POO-425 focus safety: same panel-focus gate as InputContainer — a split
+  // pane that is not the focused panel never grabs focus for its buttons.
+  const isFocusedPanel = appShellContext?.isFocusedPanel ?? true
+  const allowButtonRef = React.useRef<HTMLButtonElement>(null)
 
   // POO-179: read-only presentation metadata from the request origin. Only a
-  // strict `true` may show the session-remember action — missing, unknown or
-  // false origins (Pi, legacy servers, dangerous/no-domain commands,
-  // mismatched legacy targets) hide it without any placeholder or extra copy.
+  // strict `true` may show the legacy session-remember action — missing,
+  // unknown or false origins (Pi, legacy servers, dangerous/no-domain
+  // commands, mismatched legacy targets) hide it without any placeholder or
+  // extra copy.
   const canRememberForSession = request.canRememberForSession === true
 
   // POO-365: folder access cards swap the description and the session-remember
@@ -38,20 +75,82 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
   // (which carries the actual command for this type) stay unchanged.
   const isFolderAccess = request.type === 'local_folder_access'
 
-  const handleAllow = () => {
+  // POO-425 card shapes. computer_search / catastrophic_command never offer a
+  // remember action; grant-driven cards offer exactly the levels their origin
+  // marked strict-true. Subject without grant (old server on a mixed version
+  // matrix) still renders the plain-language card but only ask-once actions.
+  const isAskOnceOnlyCard = request.type === 'computer_search' || request.type === 'catastrophic_command'
+  const grant = request.grant
+  const showSessionButton = grant?.session === true
+  const showProjectButton = grant?.project === true
+  const isLegacyCard = !isAskOnceOnlyCard && !grant && !request.subject
+
+  const handleAllowOnce = () => {
     onResponse({ type: 'permission', allowed: true, alwaysAllow: false })
   }
 
-  const handleAlwaysAllow = () => {
+  const handleAllowSession = () => {
     onResponse({ type: 'permission', allowed: true, alwaysAllow: true })
+  }
+
+  const handleAllowProject = () => {
+    onResponse({ type: 'permission', allowed: true, alwaysAllow: true, options: { persistent: true } })
   }
 
   const handleDeny = () => {
     onResponse({ type: 'permission', allowed: false, alwaysAllow: false })
   }
 
+  // POO-425 focus safety: the card must not steal focus from a text field the
+  // user is typing in, and split panes that are not focused never autofocus.
+  // computer_search / catastrophic_command cards never autofocus at all — a
+  // stray Enter while typing must never approve them. Decided once at mount;
+  // later panel-focus flips never move focus.
+  const wantsAutoFocusOnMount = isFocusedPanel && !isAskOnceOnlyCard
+  const autoFocusDecisionRef = React.useRef(wantsAutoFocusOnMount)
+  React.useEffect(() => {
+    if (!autoFocusDecisionRef.current) return
+    const active = document.activeElement
+    if (active !== null && isEditableElement(active)) return
+    allowButtonRef.current?.focus()
+  }, [])
+
+  // Enter equals 「允许一次」 only when the CARD itself is focused — the user
+  // clicked the card body or Tabbed to it. A focused button handles Enter
+  // natively; focus anywhere else is left untouched.
+  const handleCardKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Enter') return
+    if (event.target !== event.currentTarget) return
+    event.preventDefault()
+    handleAllowOnce()
+  }
+
+  // POO-425 card face. Subject / search cards speak plain language (rule 03:
+  // no raw paths in the main sentence); the catastrophic card must show the
+  // FULL command. Legacy cards keep their copy keys untouched.
+  const isCatastrophicCard = request.type === 'catastrophic_command'
+  const subject = request.subject
+  const mainSentence = isCatastrophicCard
+    ? t('chat.permission.subject.catastrophic')
+    : request.type === 'computer_search'
+      ? t('chat.permission.subject.computerSearch')
+      : subject
+        ? (subject.kind === 'app_folder'
+          ? t('chat.permission.subject.appFolder', { app: subject.app })
+          : t('chat.permission.subject.otherProject', { project: subject.project }))
+        : null
+  const legacyDescriptionText = isFolderAccess
+    ? t('chat.permission.folderAccess', { folders: request.folderPaths?.join('、') ?? '' })
+    : request.description
+  // Location cards never show the raw path/command preview; every other card
+  // keeps it (legacy behaviour, and the catastrophic command itself).
+  const showCommandPreview = subject === undefined && Boolean(request.command)
+  const projectTarget = grant?.project === true ? grant?.projectTarget : undefined
+
   return (
     <div
+      tabIndex={0}
+      onKeyDown={handleCardKeyDown}
       className={cn(
         'overflow-hidden h-full flex flex-col bg-info/5',
         unstyled
@@ -67,17 +166,33 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
             <ShieldAlert className="h-3.5 w-3.5 text-info" />
             <span>{t('chat.permissionRequired')}</span>
           </div>
-          <div className="text-xs leading-[18px] text-muted-foreground">
-            <span className="font-medium text-foreground">{t('table.tool')}:</span> {request.toolName}
-            <br />
-            {isFolderAccess
-              ? t('chat.permission.folderAccess', { folders: request.folderPaths?.join('、') ?? '' })
-              : request.description}
-          </div>
+          {mainSentence === null ? (
+            // Legacy card: tool line and description share one block, as before.
+            <div className="text-xs leading-[18px] text-muted-foreground">
+              <span className="font-medium text-foreground">{t('table.tool')}:</span> {request.toolName}
+              <br />
+              {legacyDescriptionText}
+            </div>
+          ) : (
+            // POO-425 card face: tool line, then the plain-language main
+            // sentence in its own block (no raw paths), plus the
+            // cannot-be-undone hint on the catastrophic card.
+            <>
+              <div className="text-xs leading-[18px] text-muted-foreground">
+                <span className="font-medium text-foreground">{t('table.tool')}:</span> {request.toolName}
+              </div>
+              <div className="text-xs leading-[18px] text-foreground">{mainSentence}</div>
+              {isCatastrophicCard && (
+                <div className="text-xs leading-[18px] text-muted-foreground">
+                  {t('chat.permission.subject.catastrophicHint')}
+                </div>
+              )}
+            </>
+          )}
         </div>
 
         {/* Command preview */}
-        {request.command && (
+        {showCommandPreview && (
           <div className="bg-foreground/5 rounded-md p-3 font-mono text-xs text-foreground/90 whitespace-pre-wrap break-all max-h-24 overflow-y-auto">
             {request.command}
           </div>
@@ -87,24 +202,36 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
       {/* Action buttons */}
       <div className="shrink-0 flex flex-wrap items-center gap-2 px-3 py-2 border-t border-border/50">
         <Button
+          ref={allowButtonRef}
           size="sm"
           variant="default"
           className="h-7 gap-1.5"
-          onClick={handleAllow}
+          onClick={handleAllowOnce}
           data-tutorial="permission-allow-button"
         >
           <Check className="h-3.5 w-3.5" />
-          {t('chat.permission.allow')}
+          {isLegacyCard ? t('chat.permission.allow') : t('chat.permission.allowOnce')}
         </Button>
-        {canRememberForSession && (
+        {(showSessionButton || (isLegacyCard && canRememberForSession)) && (
           <Button
             size="sm"
             variant="ghost"
             className="h-7 gap-1.5 border border-foreground/10 hover:bg-foreground/5 active:bg-foreground/10"
-            onClick={handleAlwaysAllow}
+            onClick={handleAllowSession}
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            {t('chat.permission.alwaysAllow')}
+            {showSessionButton ? t('chat.permission.allowSession') : t('chat.permission.alwaysAllow')}
+          </Button>
+        )}
+        {showProjectButton && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1.5 border border-foreground/10 hover:bg-foreground/5 active:bg-foreground/10"
+            onClick={handleAllowProject}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            {t('chat.permission.allowProject')}
           </Button>
         )}
         <Button
@@ -114,15 +241,22 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
           onClick={handleDeny}
         >
           <X className="h-3.5 w-3.5" />
-          {t('chat.permission.deny')}
+          {isLegacyCard ? t('chat.permission.deny') : t('chat.permission.denyOnce')}
         </Button>
 
         {/* Tip text */}
-        {canRememberForSession && (
+        {isLegacyCard && canRememberForSession && (
           <span className="min-w-0 flex-1 basis-full text-[14px] text-muted-foreground sm:basis-auto sm:text-right">
             {isFolderAccess
               ? t('chat.permission.rememberFolderForSession')
               : t('chat.permission.rememberForSession', { action: t('chat.permission.alwaysAllow') })}
+          </span>
+        )}
+
+        {/* POO-425: what the project level would remember (spec rule 04) */}
+        {showProjectButton && projectTarget && (
+          <span className="min-w-0 basis-full text-[14px] text-muted-foreground">
+            {t('chat.permission.rememberProjectTarget', { target: grantTargetText(projectTarget, t) })}
           </span>
         )}
       </div>
