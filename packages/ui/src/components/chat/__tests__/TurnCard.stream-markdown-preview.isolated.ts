@@ -124,13 +124,12 @@ const mount = (props: {
   ),
 )
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
-void sleep // kept for potential real-time debugging; the tests below run on
-// bun's fake timers (jest.useFakeTimers, the useProjectFacts harness recipe):
-// they fake Date.now AND performance.now (the clocks the 300 ms content
-// throttle, the 500 ms response buffer and useThrottledValue read), so every
-// window boundary is driven deterministically via jest.advanceTimersByTime
-// instead of real sleeps with wall-clock tolerances.
+// Both tests below run on bun's fake timers (jest.useFakeTimers, the
+// useProjectFacts harness recipe): they fake Date.now AND performance.now
+// (the clocks the 300 ms content throttle, the 500 ms response buffer and
+// useThrottledValue read), so every window boundary is driven
+// deterministically via jest.advanceTimersByTime instead of real sleeps with
+// wall-clock tolerances.
 
 /** The turn-header preview span (the crossfade motion.span's text). */
 const previewTextOf = (container: HTMLElement): string | null => {
