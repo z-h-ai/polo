@@ -97,9 +97,12 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
   // POO-421 B2: callers build the scope object INLINE per render (ChatPage's
   // re-renders per streamed text delta), so keying the memos below on the
   // object identity re-created the whole projection — and the object returned
-  // to the caller — on every render. The scope key string contains ALL scope
-  // fields, so it fully determines the scope-dependent behavior; the latest
-  // object rides a ref for the request callbacks and the projection read.
+  // to the caller — on every render. The memo scope key covers the roster's
+  // identity fields (account / space / org / project) but NOT workspaceId:
+  // workspaceId partitions the DATA through `storeKey` (which includes it)
+  // and rides `latestScopeRef` into the wire requests, so it never needs to
+  // invalidate these memos directly. The latest object rides a ref for the
+  // request callbacks and the projection read.
   const latestScopeRef = useRef(scope)
   latestScopeRef.current = scope
 

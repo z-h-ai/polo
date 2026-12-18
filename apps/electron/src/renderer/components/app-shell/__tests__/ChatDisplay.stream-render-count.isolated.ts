@@ -48,10 +48,11 @@ const CountingMarkdown = ({ children }: { children?: React.ReactNode }) =>
 // relative to packages/ui/src/components/chat/) — resolved from THIS file.
 mock.module('../../../../../../../packages/ui/src/components/markdown/index.ts', () => ({
   Markdown: CountingMarkdown,
-  // POO-421 B3: the streaming branch renders the memoized leaf. The stub stays
-  // UNmemoized so this harness keeps its previous semantics (the streaming
-  // card's leaf re-renders whenever its displayed text advances; ChatDisplay's
-  // fresh per-rerender noop props would defeat the memo anyway).
+  // POO-421 B3: the streaming branch renders the leaf through the
+  // ShallowMemoMarkdown slot. The stub stays UNmemoized, so it counts EVERY
+  // render of the streaming card — not only the rerenders where its
+  // displayed text advanced (that narrowing is what the production memo
+  // contributes, and exactly what the assertions below must detect).
   ShallowMemoMarkdown: CountingMarkdown,
   StreamingMarkdown: CountingMarkdown,
   CollapsibleMarkdownProvider: ({ children }: { children?: React.ReactNode }) => children,

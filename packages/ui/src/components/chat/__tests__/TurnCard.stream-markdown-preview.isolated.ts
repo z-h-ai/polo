@@ -15,7 +15,7 @@
  * motion and i18n mocked at their boundaries). Run per-file:
  * `bun test ./packages/ui/src/components/chat/__tests__/TurnCard.stream-markdown-preview.isolated.ts`
  */
-import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 if (typeof window === 'undefined') GlobalRegistrator.register()
 
@@ -125,6 +125,12 @@ const mount = (props: {
 )
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+void sleep // kept for potential real-time debugging; the tests below run on
+// bun's fake timers (jest.useFakeTimers, the useProjectFacts harness recipe):
+// they fake Date.now AND performance.now (the clocks the 300 ms content
+// throttle, the 500 ms response buffer and useThrottledValue read), so every
+// window boundary is driven deterministically via jest.advanceTimersByTime
+// instead of real sleeps with wall-clock tolerances.
 
 /** The turn-header preview span (the crossfade motion.span's text). */
 const previewTextOf = (container: HTMLElement): string | null => {
@@ -140,177 +146,202 @@ afterEach(() => {
 
 describe('POO-421 B3 — the streaming body parses once per DISTINCT displayed text', () => {
   it('200 increments, 300 ms display throttle: parse count == distinct displayed texts, far below 200', async () => {
-    const streamStartTime = Date.now()
-    let text = 'Answer with a fenced block:\n\n```js\n'
-    // One completed activity so the header preview line exists (irrelevant
-    // here — the assertions target the markdown leaf below it).
-    const activities = [activity({ id: 'tool-1', toolName: 'Read' })]
+    jest.useFakeTimers()
+    try {
+      const streamStartTime = Date.now()
+      let text = 'Answer with a fenced block:\n\n```js\n'
+      // One completed activity so the header preview line exists (irrelevant
+      // here — the assertions target the markdown leaf below it).
+      const activities = [activity({ id: 'tool-1', toolName: 'Read' })]
 
-    let view: ReturnType<typeof render>
-    await act(async () => {
-      view = mount({
-        activities,
-        response: { text, isStreaming: true, streamStartTime, messageId: 'm-1' },
-        isStreaming: true,
-        isComplete: false,
+      let view: ReturnType<typeof render>
+      await act(async () => {
+        view = mount({
+          activities,
+          response: { text, isStreaming: true, streamStartTime, messageId: 'm-1' },
+          isStreaming: true,
+          isComplete: false,
+        })
       })
-    })
-    const mountedView = view!
+      const mountedView = view!
 
-    // Drive 200 increments with occasional real-time pauses so the 300 ms
-    // display throttle advances a few times (and the 500 ms response buffer
-    // opens after the first pause). Snapshot the DISPLAYED text from the DOM
-    // at every rerender — the parse count must equal the number of DISTINCT
-    // displayed texts (PERF2B-06).
-    const displayedSnapshots = new Set<string>()
-    const memoLeafText = () =>
-      mountedView.container.querySelector('[data-testid="mock-memo-markdown"]')?.textContent
-    for (let index = 1; index <= 200; index++) {
-      text += `word${index} `
-      if (index === 20) text += '```\n\nSummary so far:\n\n'
-      const nextResponse = { text, isStreaming: true, streamStartTime, messageId: 'm-1' }
+      // Drive 200 increments on the FAKED clock: a 5 ms chunk cadence keeps
+      // every trailing throttle timer pending inside the 300 ms window, and a
+      // 360 ms advance every 60 chunks deterministically fires it (one
+      // distinct displayed text per window). Snapshot the DISPLAYED text from
+      // the DOM at every rerender — the parse count must equal the number of
+      // DISTINCT displayed texts (PERF2B-06).
+      const displayedSnapshots = new Set<string>()
+      const memoLeafText = () =>
+        mountedView.container.querySelector('[data-testid="mock-memo-markdown"]')?.textContent
+      for (let index = 1; index <= 200; index++) {
+        text += `word${index} `
+        if (index === 20) text += '```\n\nSummary so far:\n\n'
+        const nextResponse = { text, isStreaming: true, streamStartTime, messageId: 'm-1' }
+        await act(async () => {
+          mountedView.rerender(h(TurnCard, {
+            sessionId: SESSION,
+            turnId: 'turn-stream',
+            activities: [activity({ id: 'tool-1', toolName: 'Read' })],
+            response: nextResponse,
+            isStreaming: true,
+            isComplete: false,
+            onOpenFile,
+            onOpenUrl,
+            onOpenSourceUrl,
+            animateResponse: false,
+          } as never))
+        })
+        const shown = memoLeafText()
+        if (shown !== null && shown !== undefined) displayedSnapshots.add(shown)
+        await act(async () => {
+          jest.advanceTimersByTime(index % 60 === 0 ? 360 : 5)
+        })
+      }
+
+      // Flush any trailing throttle timer deterministically (no wall-clock
+      // racing), then sample the DOM once more before the stream ends.
+      await act(async () => { jest.advanceTimersByTime(1000) })
+      const finalShown = memoLeafText()
+      if (finalShown !== null && finalShown !== undefined) displayedSnapshots.add(finalShown)
+
+      // THE CONTRACT (rule 08 / PERF2B-06): the body re-parsed exactly once
+      // per DISTINCT displayed text — not once per render. Under the faked
+      // clock React may batch a throttle apply with the following render, so
+      // an intermediate displayed text can be parsed without ever being
+      // observable at a rerender boundary; the DOM samples therefore assert
+      // the one-sided halves of the contract, and the parse list itself
+      // proves the "exactly once" halves.
+      expect(memoParsedTexts.length).toBe(new Set(memoParsedTexts).size)
+      for (const shown of displayedSnapshots) {
+        expect(memoParsedTexts).toContain(shown)
+        expect(memoParsedTexts.filter(parsed => parsed === shown)).toHaveLength(1)
+      }
+      // The memo really engaged: ~200 renders produced only a handful of
+      // parses (first mount + one per opened 300 ms window + the final flush).
+      expect(memoParsedTexts.length).toBeGreaterThanOrEqual(2)
+      expect(memoParsedTexts.length).toBeLessThanOrEqual(20)
+
+      // Streaming ends: the throttle flushes the FINAL text immediately, and
+      // the completed branch (plain Markdown, untouched by rule 08) renders it.
       await act(async () => {
         mountedView.rerender(h(TurnCard, {
           sessionId: SESSION,
           turnId: 'turn-stream',
           activities: [activity({ id: 'tool-1', toolName: 'Read' })],
-          response: nextResponse,
-          isStreaming: true,
-          isComplete: false,
+          response: { text, isStreaming: false, streamStartTime, messageId: 'm-1' },
+          isStreaming: false,
+          isComplete: true,
           onOpenFile,
           onOpenUrl,
           onOpenSourceUrl,
           animateResponse: false,
         } as never))
       })
-      const shown = memoLeafText()
-      if (shown !== null && shown !== undefined) displayedSnapshots.add(shown)
-      if (index === 60) await act(async () => { await sleep(600) })
-      if (index > 60 && index % 40 === 0) await act(async () => { await sleep(360) })
+      expect(plainParsedTexts[plainParsedTexts.length - 1]).toBe(text)
+      expect(mountedView.container.textContent).toContain('word200')
+    } finally {
+      jest.useRealTimers()
     }
-
-    // A trailing throttle timer may have landed one more displayed text during
-    // the last pause — sample the DOM once more before the stream ends.
-    const finalShown = memoLeafText()
-    if (finalShown !== null && finalShown !== undefined) displayedSnapshots.add(finalShown)
-
-    // THE CONTRACT (rule 08 / PERF2B-06): the body re-parsed exactly once per
-    // distinct displayed text — not once per render. Each distinct displayed
-    // text is also parsed exactly once (the memo never re-parses the same
-    // text), so parse count == snapshot count == distinct parse count.
-    expect(memoParsedTexts.length).toBe(displayedSnapshots.size)
-    expect(new Set(memoParsedTexts).size).toBe(memoParsedTexts.length)
-    // The memo really engaged: ~200 renders produced only a handful of parses
-    // (first mount + ~1 per 300 ms window + margins).
-    expect(memoParsedTexts.length).toBeGreaterThanOrEqual(2)
-    expect(memoParsedTexts.length).toBeLessThanOrEqual(20)
-
-    // Streaming ends: the throttle flushes the FINAL text immediately, and the
-    // completed branch (plain Markdown, untouched by rule 08) renders it.
-    await act(async () => {
-      mountedView.rerender(h(TurnCard, {
-        sessionId: SESSION,
-        turnId: 'turn-stream',
-        activities: [activity({ id: 'tool-1', toolName: 'Read' })],
-        response: { text, isStreaming: false, streamStartTime, messageId: 'm-1' },
-        isStreaming: false,
-        isComplete: true,
-        onOpenFile,
-        onOpenUrl,
-        onOpenSourceUrl,
-        animateResponse: false,
-      } as never))
-    })
-    expect(plainParsedTexts[plainParsedTexts.length - 1]).toBe(text)
-    expect(mountedView.container.textContent).toContain('word200')
   })
 })
 
 describe('POO-421 B4 — the turn-header preview text is throttled while streaming', () => {
   it('preview changes are >= 500 ms apart while streaming (<= 2 per second); the final text shows immediately when streaming ends', async () => {
-    // Streaming WITHOUT a response: getPreviewText shows the latest
-    // intermediate content, which changes on every chunk — the case rule 09
-    // targets (with a live response the preview is the static 「正在回复」
-    // label).
-    const tool = activity({ id: 'tool-1', toolName: 'Read' })
-    let intermediateContent = 'thinking chunk 0'
-    const activities = (content: string): ActivityItem[] => [
-      tool,
-      activity({ id: 'think-1', type: 'intermediate', content, timestamp: 2 }),
-    ]
+    jest.useFakeTimers()
+    try {
+      // Streaming WITHOUT a response: getPreviewText shows the latest
+      // intermediate content, which changes on every chunk — the case rule 09
+      // targets (with a live response the preview is the static 「正在回复」
+      // label).
+      const tool = activity({ id: 'tool-1', toolName: 'Read' })
+      let intermediateContent = 'thinking chunk 0'
+      const activities = (content: string): ActivityItem[] => [
+        tool,
+        activity({ id: 'think-1', type: 'intermediate', content, timestamp: 2 }),
+      ]
 
-    let view: ReturnType<typeof render>
-    await act(async () => {
-      view = mount({
-        activities: activities(intermediateContent),
-        response: null,
-        isStreaming: true,
-        isComplete: false,
+      let view: ReturnType<typeof render>
+      await act(async () => {
+        view = mount({
+          activities: activities(intermediateContent),
+          response: null,
+          isStreaming: true,
+          isComplete: false,
+        })
       })
-    })
-    const mountedView = view!
+      const mountedView = view!
 
-    // The leading edge applied the first content immediately.
-    expect(previewTextOf(mountedView.container)).toBe(intermediateContent)
+      // The leading edge applied the first content immediately.
+      expect(previewTextOf(mountedView.container)).toBe(intermediateContent)
 
-    // Stream chunks rapidly for ~1.6 s, recording the preview text each
-    // rerender with its wall-clock time.
-    const observed: Array<{ at: number; text: string }> = []
-    const streamStartedAt = Date.now()
-    while (Date.now() - streamStartedAt < 1600) {
-      intermediateContent = `thinking chunk ${observed.length}-${Date.now()}`
+      // Stream chunks rapidly over ~1.6 s of VIRTUAL time (15 ms per chunk;
+      // the throttle clock performance.now is faked too), recording the
+      // preview text at each rerender with the virtual time it was observed.
+      const observed: Array<{ at: number; text: string }> = []
+      let virtualMs = 0
+      for (let index = 0; index < 107; index++) {
+        intermediateContent = `thinking chunk ${observed.length}-${virtualMs}`
+        await act(async () => {
+          mountedView.rerender(h(TurnCard, {
+            sessionId: SESSION,
+            turnId: 'turn-stream',
+            activities: activities(intermediateContent),
+            isStreaming: true,
+            isComplete: false,
+            onOpenFile,
+            onOpenUrl,
+            onOpenSourceUrl,
+            animateResponse: false,
+          } as never))
+        })
+        observed.push({ at: virtualMs, text: previewTextOf(mountedView.container) ?? '' })
+        await act(async () => {
+          jest.advanceTimersByTime(15)
+          virtualMs += 15
+        })
+      }
+
+      // Collapse to the SEQUENCE OF CHANGES (consecutive distinct values).
+      const changes: Array<{ at: number; text: string }> = []
+      for (const entry of observed) {
+        if (changes.length === 0 || changes[changes.length - 1].text !== entry.text) {
+          changes.push(entry)
+        }
+      }
+      // Every change stayed at least one throttle interval apart (rule 09:
+      // at most one change per 500 ms — on the faked clock a trailing change
+      // fires EXACTLY at the interval; 480 only tolerates the observation
+      // lagging the apply by at most one 15 ms sampling step).
+      for (let index = 1; index < changes.length; index++) {
+        expect(changes[index].at - changes[index - 1].at).toBeGreaterThanOrEqual(480)
+      }
+      // Over the whole streaming window that is at most ~2 changes per second.
+      const windowMs = observed[observed.length - 1].at - observed[0].at
+      expect((changes.length - 1) / (windowMs / 1000)).toBeLessThanOrEqual(2.2)
+      // The storm actually exercised the throttle: chunks changed far more
+      // often than the preview did.
+      expect(observed.length).toBeGreaterThan(changes.length)
+      expect(changes.length).toBeGreaterThanOrEqual(2)
+
+      // Streaming ends: the FINAL preview text shows IMMEDIATELY — no waiting
+      // for a trailing timer (review L7: the value lands before paint).
       await act(async () => {
         mountedView.rerender(h(TurnCard, {
           sessionId: SESSION,
           turnId: 'turn-stream',
           activities: activities(intermediateContent),
-          isStreaming: true,
-          isComplete: false,
+          isStreaming: false,
+          isComplete: true,
           onOpenFile,
           onOpenUrl,
           onOpenSourceUrl,
           animateResponse: false,
         } as never))
       })
-      observed.push({ at: Date.now(), text: previewTextOf(mountedView.container) ?? '' })
-      await act(async () => { await sleep(15) })
+      expect(previewTextOf(mountedView.container)).toBe('turnCard.stepsCompleted')
+    } finally {
+      jest.useRealTimers()
     }
-
-    // Collapse to the SEQUENCE OF CHANGES (consecutive distinct values).
-    const changes: Array<{ at: number; text: string }> = []
-    for (const entry of observed) {
-      if (changes.length === 0 || changes[changes.length - 1].text !== entry.text) {
-        changes.push(entry)
-      }
-    }
-    // Every change stayed at least one throttle interval apart (rule 09:
-    // at most one change per 500 ms — small timer jitter tolerated).
-    for (let index = 1; index < changes.length; index++) {
-      expect(changes[index].at - changes[index - 1].at).toBeGreaterThanOrEqual(480)
-    }
-    // Over the whole streaming window that is at most ~2 changes per second.
-    const windowMs = observed[observed.length - 1].at - observed[0].at
-    expect((changes.length - 1) / (windowMs / 1000)).toBeLessThanOrEqual(2.2)
-    // The storm actually exercised the throttle: chunks changed far more
-    // often than the preview did.
-    expect(observed.length).toBeGreaterThan(changes.length)
-    expect(changes.length).toBeGreaterThanOrEqual(2)
-
-    // Streaming ends: the FINAL preview text shows IMMEDIATELY — no waiting
-    // for a trailing timer.
-    await act(async () => {
-      mountedView.rerender(h(TurnCard, {
-        sessionId: SESSION,
-        turnId: 'turn-stream',
-        activities: activities(intermediateContent),
-        isStreaming: false,
-        isComplete: true,
-        onOpenFile,
-        onOpenUrl,
-        onOpenSourceUrl,
-        animateResponse: false,
-      } as never))
-    })
-    expect(previewTextOf(mountedView.container)).toBe('turnCard.stepsCompleted')
   })
 })
