@@ -1573,22 +1573,55 @@ function sharedHeadOf(rawName: string, args: string[]): ReturnType<typeof comman
 
 function skipXargsArgs(args: string[]): string[] {
   const valueFlags = new Set(['I', 'L', 'P', 'n', 's', 'S', 'E']);
+  // POO-425 (review r3c): GNU xargs long options that TAKE a separate value
+  // (the `=` spelling is handled by the self-contained check below).
+  const valueLongFlags = new Set(['--max-args', '--max-procs', '--max-lines', '--max-chars', '--size', '--arg-file', '--replace']);
   let i = 0;
   while (i < args.length) {
     const a = args[i] ?? '';
     if (a.startsWith('-') && a.length > 1) {
-      if (a.includes('=')) {
+      if (a === '--') {
+        // End-of-options marker: everything after it is the payload.
         i++;
         continue;
       }
-      // POO-425 (review r3-2 中-R1): only the EXACT flag token consumes the
-      // next word (`-I {}`). Attached-value spellings (`-I{}`, `-n1`, `-P4`,
+      if (a.includes('=')) {
+        // `--x=y` is lexically self-contained.
+        i++;
+        continue;
+      }
+      // POO-425 (review r3-2 中-R1): the EXACT flag token consumes the next
+      // word (`-I {}`). Attached-value spellings (`-I{}`, `-n1`, `-P4`,
       // `-s200`) are self-contained — the letter scan used to swallow the
       // next word too, which was usually the payload command (`xargs -I{}
       // rm -rf {}` lost its `rm`).
       if (a.length === 2 && valueFlags.has(a[1] ?? '') && i + 1 < args.length) {
         i += 2;
         continue;
+      }
+      // POO-425 (review r3c): a long option from the value table consumes
+      // the next word (`--max-args 1`); anything else long is unary.
+      if (valueLongFlags.has(a) && i + 1 < args.length) {
+        i += 2;
+        continue;
+      }
+      // POO-425 (review r3c): a CLUSTERED short-flag group whose LAST letter
+      // is a value flag and whose earlier letters are all no-value flags
+      // consumes the next word too (`-rn 1`, `-0n 1`, `-tn 1`, `-rI {}`,
+      // `-0P 4`, `-rs 200` — the value word is often followed by the payload
+      // command). Anything else stays self-contained: attached values
+      // (`-n1`, `-0I{}` — any non-letter suffix), earlier value letters
+      // (`-EI {}` parses as -E with an attached value), or a no-value last
+      // letter (`-0r`, `-tr`).
+      const cluster = /^-([0-9A-Za-z]{2,})$/.exec(a);
+      if (cluster) {
+        const letters = cluster[1] ?? '';
+        const last = letters.charAt(letters.length - 1);
+        const restAllNoValue = [...letters.slice(0, -1)].every((ch) => !valueFlags.has(ch));
+        if (valueFlags.has(last) && restAllNoValue && i + 1 < args.length) {
+          i += 2;
+          continue;
+        }
       }
       i++;
       continue;

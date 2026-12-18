@@ -1715,6 +1715,54 @@ describe('xargs attached value flags keep the payload (review r3-2 中-R1)', () 
     const { leaves } = commandLeavesForLocationMemory(`find ${MAIL_ROOT} -name '*.log' | xargs -I {} rm -rf {}`);
     expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
   });
+
+  // ----------------------------------------------------------
+  // review r3-2 中-R1 补（r3c）：簇合旗标 + 分开的值、长选项 + 分开的
+  // 值 — 值词后面紧跟的载荷命令（往往是 rm）必须保留在 leaves 里。
+  // ----------------------------------------------------------
+
+  it.each([
+    ['xargs -rn 1', `find ${MAIL_ROOT} -name '*.log' | xargs -rn 1 rm`],
+    ['xargs -0n 1', `find ${MAIL_ROOT} -name '*.log' | xargs -0n 1 rm`],
+    ['xargs -tn 1', `find ${MAIL_ROOT} -name '*.log' | xargs -tn 1 rm`],
+    ['xargs -rI {}', `find ${MAIL_ROOT} -name '*.log' | xargs -rI {} rm -rf {}`],
+    ['xargs -0I {}', `find ${MAIL_ROOT} -name '*.log' | xargs -0I {} rm -rf {}`],
+    ['xargs -0P 4', `find ${MAIL_ROOT} -name '*.log' | xargs -0P 4 rm`],
+    ['xargs -rs 200', `find ${MAIL_ROOT} -name '*.log' | xargs -rs 200 rm`],
+  ])('%s (cluster, separated value) keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it.each([
+    ['xargs --max-args 1', `find ${MAIL_ROOT} -name '*.log' | xargs --max-args 1 rm`],
+    ['xargs --max-procs 4', `find ${MAIL_ROOT} -name '*.log' | xargs --max-procs 4 rm`],
+    ['xargs --max-lines 1', `find ${MAIL_ROOT} -name '*.log' | xargs --max-lines 1 rm`],
+    ['xargs --max-chars 200', `find ${MAIL_ROOT} -name '*.log' | xargs --max-chars 200 rm`],
+    ['xargs --size 200', `find ${MAIL_ROOT} -name '*.log' | xargs --size 200 rm`],
+  ])('%s (long option, separated value) keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it.each([
+    // 既有已验证行为不回归：自含/无值形状的 rm 仍是载荷。
+    ['xargs -0r', `find ${MAIL_ROOT} -name '*.log' | xargs -0r rm`],
+    ['xargs -tr', `find ${MAIL_ROOT} -name '*.log' | xargs -tr rm`],
+    ['xargs -0I{}', `find ${MAIL_ROOT} -name '*.log' | xargs -0I{} rm -rf {}`],
+    ['xargs -d', `find ${MAIL_ROOT} -name '*.log' | xargs -0 -I{} rm -rf {}`],
+  ])('%s (self-contained shapes) keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it('long option with = stays self-contained (--max-args=1)', () => {
+    const { leaves } = commandLeavesForLocationMemory(`find ${MAIL_ROOT} -name '*.log' | xargs --max-args=1 rm`);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
 });
 
 // ============================================================
