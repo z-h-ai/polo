@@ -152,6 +152,36 @@ function isStackedActivityTool(activity: ActivityItem): boolean {
 }
 
 /**
+ * POO-421 B2: field equality for the pending follow-up projections. The items
+ * are plain records (primitive fields + the annotation's `meta` object, whose
+ * identity follows its untouched message object), so an element-wise compare
+ * decides whether a recomputed list is semantically the SAME list — equal
+ * means the previous array reference is handed downstream (identity guard for
+ * the inputProps memo chain during text-delta streaming).
+ */
+function samePendingFollowUpAnnotations(
+  a: PendingFollowUpAnnotation[],
+  b: PendingFollowUpAnnotation[],
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index++) {
+    const left = a[index]
+    const right = b[index]
+    if (left.messageId !== right.messageId
+      || left.annotationId !== right.annotationId
+      || left.note !== right.note
+      || left.selectedText !== right.selectedText
+      || left.createdAt !== right.createdAt
+      || left.color !== right.color
+      || left.meta !== right.meta) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
  * POO-196: the persisted @ project-asset snapshot on a user message. Read
  * structurally for the same reason as the session's productSpaceId: the
  * Message contract field is landing with the shared-layer work, and this read
@@ -757,19 +787,24 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // (its committed-scope authority) wins when provided, the structural read
   // backfills for direct mounts.
   const projectComposerMode = projectComposer ?? isProjectSession
+  // POO-421 B2: the mention search binds only the session's PROJECT ID — key
+  // the memo on that value instead of the `session` object, whose identity
+  // changes on every streamed text delta and would otherwise rebuild
+  // `projectAssetMention` (a dep of the inputProps memo below) per delta.
+  const sessionProjectIdForMention = session?.projectId
   const projectAssetMention = React.useMemo(() => (
-    isProjectSession && session && workspaceId && session.projectId
+    isProjectSession && sessionProjectIdForMention && workspaceId && sessionProductSpaceId
       ? {
         search: (q: string) => window.electronAPI.pcSearchAssets({
           workspaceId,
           productSpaceId: sessionProductSpaceId!,
-          projectId: session.projectId!,
+          projectId: sessionProjectIdForMention!,
           q,
           limit: 20,
         }),
       }
       : undefined
-  ), [isProjectSession, session, workspaceId, sessionProductSpaceId])
+  ), [isProjectSession, sessionProjectIdForMention, workspaceId, sessionProductSpaceId])
 
   // POO-306 D4: the project's callable-skill directory for the composer
   // ('+' menu / '$' panel / badge merge). Loaded ONLY for project sessions —
@@ -779,6 +814,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       ? { workspaceId, productSpaceId: sessionProductSpaceId!, projectId: session.projectId! }
       : null,
   )
+  // POO-421 B2: the hook returns a FRESH wrapper object per render; the
+  // composer consumes the fields, so destructure them once — the inputProps
+  // memo below can then depend on the individually-stable field identities
+  // (atom list, boolean, stable reload callback) instead of the wrapper.
+  const projectCallableSkillsList = projectCallableSkills.skills
+  const projectCallableSkillsLoadFailed = projectCallableSkills.loadFailed
+  const reloadProjectCallableSkills = projectCallableSkills.reload
 
   // POO-305 D1/D3: the project's prompt directory — feeds the `/` panel's
   // 「常用提示词」 group, the 「+」 fourth row and (later in this card) the
@@ -789,24 +831,35 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       ? { workspaceId, productSpaceId: sessionProductSpaceId!, projectId: session.projectId! }
       : null,
   )
+  const projectPromptTemplates = projectPrompts.prompts
+  const projectPromptsLoadFailed = projectPrompts.loadFailed
+  const reloadProjectPrompts = projectPrompts.reload
+
+  // POO-421 B2: the CURRENT session behind a ref, for the composer callbacks
+  // below — a `[session]` dep re-created them (and with them the inputProps
+  // memo) on every streamed text delta, while they only ever read fields that
+  // do not change during streaming. Same discipline as openUsedSkillSessionRef
+  // and followUpSendGateRef below (POO-416 review fix 2).
+  const composerSessionRef = React.useRef(session)
+  composerSessionRef.current = session
 
   // POO-403 U4: the composer's 「创建技能…」 tail row asks the shell (via
   // the guided-create bus) to open a new session prefilled with the system
   // skill-creator mention — it no longer opens the skills view.
   const handleCreateSkillInChat = useCallback(() => {
-    const projectId = (session as { projectId?: string } | null)?.projectId
+    const projectId = (composerSessionRef.current as { projectId?: string } | null)?.projectId
     if (!projectId) return
     publishGuidedCreateInChat({ projectId, kind: 'skill' })
-  }, [session])
+  }, [])
 
   // POO-403 U4: 「新建常用提示词…」 joins the same guided-create flow —
   // kind 'prompt' (the system skill-creator opens with the prompt opening
   // line); the prompts view's create dialog is no longer the entry.
   const handleCreatePromptInChat = useCallback(() => {
-    const projectId = (session as { projectId?: string } | null)?.projectId
+    const projectId = (composerSessionRef.current as { projectId?: string } | null)?.projectId
     if (!projectId) return
     publishGuidedCreateInChat({ projectId, kind: 'prompt' })
-  }, [session])
+  }, [])
 
   // POO-293: a「已使用技能」name opens the skill's detail in the project
   // skills view — the same renderer-local bus the draft cards use. The event
@@ -1479,7 +1532,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   const lastMessageId = lastMessage?.id
   const lastMessageRole = lastMessage?.role
 
-  const pendingFollowUpAnnotations = useMemo<PendingFollowUpAnnotation[]>(() => {
+  const pendingFollowUpAnnotationsComputed = useMemo<PendingFollowUpAnnotation[]>(() => {
     if (!session?.messages?.length) return []
 
     const pending: PendingFollowUpAnnotation[] = []
@@ -1507,6 +1560,23 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
     return pending.sort((a, b) => a.createdAt - b.createdAt)
   }, [session?.messages])
+  // POO-421 B2: keep the derived list's IDENTITY when its content did not
+  // change. Every streamed text delta rebuilds `session.messages` (the
+  // streaming message grows), which recomputes this list into a deep-equal
+  // but fresh array — that would cascade through `followUpInputItems` and
+  // into the `inputProps` memo and re-render the composer per delta. The
+  // annotation-bearing message objects keep their identity across deltas, so
+  // comparing the derived FIELDS decides precisely: equal fields → previous
+  // reference, any real change → new reference.
+  const pendingFollowUpAnnotationsRef = React.useRef<PendingFollowUpAnnotation[]>([])
+  const pendingFollowUpAnnotations = useMemo<PendingFollowUpAnnotation[]>(() => {
+    const previous = pendingFollowUpAnnotationsRef.current
+    if (samePendingFollowUpAnnotations(previous, pendingFollowUpAnnotationsComputed)) {
+      return previous
+    }
+    pendingFollowUpAnnotationsRef.current = pendingFollowUpAnnotationsComputed
+    return pendingFollowUpAnnotationsComputed
+  }, [pendingFollowUpAnnotationsComputed])
 
   const followUpInputItems = useMemo(() => {
     return pendingFollowUpAnnotations.map((followUp, idx) => ({
@@ -1693,7 +1763,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
   // Handle message submission from InputContainer
   // Backend handles interruption and queueing if currently processing
-  const handleSubmit = (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+  // POO-421 B2: stable identity — `session` is read through composerSessionRef
+  // (it only contributes the id here, which does not change during streaming),
+  // and the remaining deps are individually stable across text deltas, so the
+  // inputProps memo below holds through a pure streaming storm.
+  const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+    const session = composerSessionRef.current
     const hasBaseMessage = message.trim().length > 0
     const followUpSection = formatFollowUpSection(pendingFollowUpAnnotations, {
       includeTopSeparator: hasBaseMessage,
@@ -1709,7 +1784,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     // verbatim. Skill mentions were resolved upstream; the expanded body is
     // an ordinary message (it may itself point at skills).
     const expandedMessage = isProjectSession
-      ? expandPromptInvocation(normalizedMessage, projectPrompts.prompts)
+      ? expandPromptInvocation(normalizedMessage, projectPromptTemplates)
       : normalizedMessage
 
     // Force stick-to-bottom when user sends a message
@@ -1753,7 +1828,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       if (!isStickToBottomRef.current) return
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     })
-  }
+  }, [onSendMessage, isProjectSession, projectPromptTemplates, pendingFollowUpAnnotations])
 
   // POO-416 review fix 2 (props audit): same frozen-closure hazard as the
   // branch handler — a completed card's follow-up「保存并发送」kept the send
@@ -1788,7 +1863,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
   // Handle stop request from InputContainer
   // silent=true when redirecting (sending new message), silent=false when user clicks Stop button
-  const handleStop = (silent = false) => {
+  // POO-421 B2: stable identity — `session` comes from composerSessionRef and
+  // `t` is the only other dep; both stay put during pure text streaming.
+  const handleStop = useCallback((silent = false) => {
+    const session = composerSessionRef.current
     if (!session?.isProcessing) return
     window.electronAPI.cancelProcessing(session.id, silent).catch(error => {
       console.error('[ChatDisplay] Failed to cancel processing:', error)
@@ -1799,7 +1877,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         toast.error(t('toast.stopResponseFailed'))
       }
     })
-  }
+  }, [t])
 
   // Per-frame scroll compensation during input height animation
   // Only compensate when user is "stuck to bottom" - otherwise let them control their scroll position
@@ -1812,7 +1890,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   }, [])
 
   // Handle structured input responses (permissions, credentials, questions)
-  const handleStructuredResponse = (response: StructuredResponse): void | Promise<void> => {
+  // POO-421 B2: stable identity — the deps are the App-level request records
+  // and responder callbacks, which do not change during pure text streaming.
+  const handleStructuredResponse = useCallback((response: StructuredResponse): void | Promise<void> => {
     if ((response.type === 'permission' || response.type === 'admin_approval') && pendingPermission && onRespondToPermission) {
       if (response.type === 'permission') {
         const permResponse = response as PermissionResponse
@@ -1850,7 +1930,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       return onRespondToQuestion(pendingQuestion.sessionId, { action: 'cancel', requestId: response.requestId })
         .then(() => undefined)
     }
-  }
+  }, [pendingPermission, onRespondToPermission, pendingCredential, onRespondToCredential, pendingQuestion, onRespondToQuestion])
 
   // Build structured input state from pending requests (permissions take priority)
   const structuredInput: StructuredInputState | undefined = React.useMemo(() => {
@@ -1997,10 +2077,20 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     return map
   }, [allTurns])
 
+  // POO-421 B2: the follow-up click targets (turn index map, turn list,
+  // visible count) are rebuilt per streamed text delta (`allTurns` recomputes
+  // from the growing messages array). Mirror them in a ref so both click
+  // handlers keep ONE identity across the storm — same read-latest-through-ref
+  // discipline as POO-416's stable adapters, and the handlers still always
+  // act on the current turn layout at click time.
+  const followUpTargetsRef = React.useRef({ assistantTurnIndexByMessageId, allTurns, visibleTurnCount })
+  followUpTargetsRef.current = { assistantTurnIndexByMessageId, allTurns, visibleTurnCount }
+
   const scrollToFollowUpTurn = useCallback((item: {
     messageId: string
     annotationId: string
   }) => {
+    const { assistantTurnIndexByMessageId, allTurns, visibleTurnCount } = followUpTargetsRef.current
     const targetTurnIndex = assistantTurnIndexByMessageId.get(item.messageId)
     if (targetTurnIndex == null) return
 
@@ -2037,12 +2127,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         void scrollToTurn()
       })
     }
-  }, [assistantTurnIndexByMessageId, allTurns, visibleTurnCount])
+  }, [])
 
   const handleFollowUpChipClick = useCallback((item: {
     messageId: string
     annotationId: string
   }, anchor?: { x: number; y: number }) => {
+    const { assistantTurnIndexByMessageId, allTurns, visibleTurnCount } = followUpTargetsRef.current
     const targetTurnIndex = assistantTurnIndexByMessageId.get(item.messageId)
     if (targetTurnIndex != null) {
       const ensureVisibleCount = allTurns.length - targetTurnIndex
@@ -2060,7 +2151,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       anchorY: anchor?.y,
       nonce: followUpOpenNonceRef.current,
     })
-  }, [assistantTurnIndexByMessageId, allTurns, visibleTurnCount])
+  }, [])
 
   const handleFollowUpIndexClick = useCallback((item: {
     messageId: string
@@ -2068,6 +2159,150 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   }) => {
     scrollToFollowUpTurn(item)
   }, [scrollToFollowUpTurn])
+
+  // POO-421 B2 (rule 05): ONE stable `inputProps` object for the composer.
+  // Every session event rebuilds the ChatDisplay render, so a fresh literal
+  // here re-rendered the memoized ChatInputZone on EVERY streamed text delta
+  // (9ms of commit work each) even though nothing in the composer changed.
+  // The deps list is exhaustive (react-hooks rule verifies it); the
+  // per-session values flow in as primitives or identity-shared references
+  // (labels, enabledSourceSlugs, llmConnection survive a delta spread), and
+  // the callbacks above are identity-stable across pure text streaming — so
+  // processing start/end, attachment/draft/skill/plus-panel changes, goal
+  // mode, enabled sources and working-directory edits all still recompute
+  // this object and re-render the composer exactly as before.
+  const inputProps = useMemo(() => ({
+    placeholder,
+    projectComposer: projectComposerMode,
+    disabled: isInputDisabled,
+    isProcessing: session?.isProcessing,
+    onAnimatedHeightChange: handleAnimatedHeightChange,
+    onSubmit: handleSubmit,
+    submitGate,
+    gateNotice,
+    onStop: handleStop,
+    textareaRef,
+    currentModel,
+    enabledModes,
+    structuredInput,
+    onStructuredResponse: handleStructuredResponse,
+    inputValue,
+    onInputChange,
+    attachmentsValue,
+    onAttachmentsChange,
+    elementReferencesValue,
+    onElementReferencesChange,
+    projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
+    onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
+    projectAssetMention,
+    // POO-205 C7b (P1-5): committed-scope PROJECT sessions
+    // (enterprise space sessions and, POO-269 UI-2b, personal
+    // project sessions) get NO personal scope surfaces — empty
+    // source/skill lists (no @ menu entries) and no pickers
+    // (FreeFormInput hides them when the callbacks are absent).
+    // Personal project-less sessions are untouched.
+    sources: isCommittedScopeSession ? [] : sources,
+    enabledSourceSlugs: session?.enabledSourceSlugs,
+    onSourcesChange: isCommittedScopeSession ? undefined : onSourcesChange,
+    skills: isCommittedScopeSession ? [] : skills,
+    // POO-306 D4: the callable-skill directory rides the NEW props —
+    // it never enters the `skills`/`sources` mention surfaces above.
+    composerSkills: isProjectSession ? projectCallableSkillsList : undefined,
+    // POO-306 D4 prop slot, POO-403 U4 semantics: the tail row now
+    // GUIDES a skill creation in chat (guided-create bus), it does
+    // not open the skills view.
+    onCreateSkill: isProjectSession ? handleCreateSkillInChat : undefined,
+    composerSkillsStatus: isProjectSession && projectCallableSkillsLoadFailed
+      ? { loadFailed: true, retry: reloadProjectCallableSkills }
+      : undefined,
+    // POO-305 D3: the prompt directory rides the same new-props
+    // discipline as composerSkills above.
+    promptTemplates: isProjectSession ? projectPromptTemplates : undefined,
+    // POO-305 D1/P2-1: the prompt directory's failure face mirrors
+    // composerSkillsStatus above — 暂不可用 + 重试 in the 「+」
+    // fourth layer when the LATEST load failed.
+    composerPromptsStatus: isProjectSession && projectPromptsLoadFailed
+      ? { loadFailed: true, retry: reloadProjectPrompts }
+      : undefined,
+    // POO-403 U4: 「新建常用提示词…」 joins the guided-create flow
+    // (kind 'prompt') instead of the prompts view's create dialog.
+    onCreatePrompt: isProjectSession && session?.projectId
+      ? handleCreatePromptInChat
+      : undefined,
+    workspaceId,
+    workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,
+    onWorkingDirectoryChange: isCommittedScopeSession ? undefined : onWorkingDirectoryChange,
+    disableSend: disableSend || connectionUnavailable,
+    connectionUnavailable,
+    isEmptySession: session?.messages.length === 0,
+    currentConnection: session?.llmConnection,
+    contextStatus: {
+      isCompacting: session?.currentStatus?.statusType === 'compacting',
+      inputTokens: session?.tokenUsage?.inputTokens,
+      contextWindow: session?.tokenUsage?.contextWindow,
+    },
+    followUpItems: followUpInputItems,
+    onFollowUpClick: handleFollowUpChipClick,
+    onFollowUpIndexClick: handleFollowUpIndexClick,
+  }), [
+    placeholder,
+    projectComposerMode,
+    isInputDisabled,
+    session?.isProcessing,
+    handleAnimatedHeightChange,
+    handleSubmit,
+    submitGate,
+    gateNotice,
+    handleStop,
+    textareaRef,
+    currentModel,
+    enabledModes,
+    structuredInput,
+    handleStructuredResponse,
+    inputValue,
+    onInputChange,
+    attachmentsValue,
+    onAttachmentsChange,
+    elementReferencesValue,
+    onElementReferencesChange,
+    isProjectSession,
+    projectAssetRefsValue,
+    onProjectAssetRefsChange,
+    projectAssetMention,
+    isCommittedScopeSession,
+    sources,
+    session?.enabledSourceSlugs,
+    onSourcesChange,
+    skills,
+    projectCallableSkillsList,
+    handleCreateSkillInChat,
+    handleCreatePromptInChat,
+    projectCallableSkillsLoadFailed,
+    reloadProjectCallableSkills,
+    projectPromptTemplates,
+    projectPromptsLoadFailed,
+    reloadProjectPrompts,
+    session?.projectId,
+    workspaceId,
+    workingDirectory,
+    onWorkingDirectoryChange,
+    disableSend,
+    connectionUnavailable,
+    session?.messages.length,
+    session?.llmConnection,
+    session?.currentStatus?.statusType,
+    session?.tokenUsage?.inputTokens,
+    session?.tokenUsage?.contextWindow,
+    followUpInputItems,
+    handleFollowUpChipClick,
+    handleFollowUpIndexClick,
+  ])
+
+  // POO-421 B2: stable kill-task adapter for the memoized ChatInputZone — the
+  // inline arrow re-created it per render and defeated the memo.
+  const handleKillTask = useCallback((taskId: string) => {
+    killTask(taskId, backgroundTasks.find(t => t.id === taskId)?.type ?? 'shell')
+  }, [killTask, backgroundTasks])
 
   // Compute if we should skip scroll-to-bottom (when search is active on session switch)
   // At render time, prevSessionIdForScrollRef still has the OLD session ID, so we can detect the switch
@@ -2571,7 +2806,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             tasks={backgroundTasks}
             sessionId={session.id}
             sessionFolderPath={sessionFolderPath}
-            onKillTask={(taskId) => killTask(taskId, backgroundTasks.find(t => t.id === taskId)?.type ?? 'shell')}
+            onKillTask={handleKillTask}
             onInsertMessage={onInputChange}
             sessionLabels={session.labels}
             labels={labels}
@@ -2580,80 +2815,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             currentSessionStatus={session.sessionStatus || 'todo'}
             onSessionStatusChange={onSessionStatusChange}
             statusBanner={inputStatusBanner}
-            inputProps={{
-              placeholder,
-              projectComposer: projectComposerMode,
-              disabled: isInputDisabled,
-              isProcessing: session.isProcessing,
-              onAnimatedHeightChange: handleAnimatedHeightChange,
-              onSubmit: handleSubmit,
-              submitGate,
-              gateNotice,
-              onStop: handleStop,
-              textareaRef,
-              currentModel,
-              enabledModes,
-              structuredInput,
-              onStructuredResponse: handleStructuredResponse,
-              inputValue,
-              onInputChange,
-              attachmentsValue,
-              onAttachmentsChange,
-              elementReferencesValue,
-              onElementReferencesChange,
-              projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
-              onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
-              projectAssetMention,
-              // POO-205 C7b (P1-5): committed-scope PROJECT sessions
-              // (enterprise space sessions and, POO-269 UI-2b, personal
-              // project sessions) get NO personal scope surfaces — empty
-              // source/skill lists (no @ menu entries) and no pickers
-              // (FreeFormInput hides them when the callbacks are absent).
-              // Personal project-less sessions are untouched.
-              sources: isCommittedScopeSession ? [] : sources,
-              enabledSourceSlugs: session.enabledSourceSlugs,
-              onSourcesChange: isCommittedScopeSession ? undefined : onSourcesChange,
-              skills: isCommittedScopeSession ? [] : skills,
-              // POO-306 D4: the callable-skill directory rides the NEW props —
-              // it never enters the `skills`/`sources` mention surfaces above.
-              composerSkills: isProjectSession ? projectCallableSkills.skills : undefined,
-              // POO-306 D4 prop slot, POO-403 U4 semantics: the tail row now
-              // GUIDES a skill creation in chat (guided-create bus), it does
-              // not open the skills view.
-              onCreateSkill: isProjectSession ? handleCreateSkillInChat : undefined,
-              composerSkillsStatus: isProjectSession && projectCallableSkills.loadFailed
-                ? { loadFailed: true, retry: projectCallableSkills.reload }
-                : undefined,
-              // POO-305 D3: the prompt directory rides the same new-props
-              // discipline as composerSkills above.
-              promptTemplates: isProjectSession ? projectPrompts.prompts : undefined,
-              // POO-305 D1/P2-1: the prompt directory's failure face mirrors
-              // composerSkillsStatus above — 暂不可用 + 重试 in the 「+」
-              // fourth layer when the LATEST load failed.
-              composerPromptsStatus: isProjectSession && projectPrompts.loadFailed
-                ? { loadFailed: true, retry: projectPrompts.reload }
-                : undefined,
-              // POO-403 U4: 「新建常用提示词…」 joins the guided-create flow
-              // (kind 'prompt') instead of the prompts view's create dialog.
-              onCreatePrompt: isProjectSession && session.projectId
-                ? handleCreatePromptInChat
-                : undefined,
-              workspaceId,
-              workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,
-              onWorkingDirectoryChange: isCommittedScopeSession ? undefined : onWorkingDirectoryChange,
-              disableSend: disableSend || connectionUnavailable,
-              connectionUnavailable,
-              isEmptySession: session.messages.length === 0,
-              currentConnection: session.llmConnection,
-              contextStatus: {
-                isCompacting: session.currentStatus?.statusType === 'compacting',
-                inputTokens: session.tokenUsage?.inputTokens,
-                contextWindow: session.tokenUsage?.contextWindow,
-              },
-              followUpItems: followUpInputItems,
-              onFollowUpClick: handleFollowUpChipClick,
-              onFollowUpIndexClick: handleFollowUpIndexClick,
-            }}
+            inputProps={inputProps}
           />
           </div>
         </div>

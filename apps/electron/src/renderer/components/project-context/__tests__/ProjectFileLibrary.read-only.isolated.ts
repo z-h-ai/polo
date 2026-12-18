@@ -208,6 +208,9 @@ function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness 
         harness.listCapabilitiesCalls += 1
         return { ...harness.caps }
       },
+      // POO-385 F10: useBatchUpload subscribes on mount — this suite never
+      // drives batch uploads, so an unsubscribe-only stub suffices.
+      onPcUploadProgress: () => () => {},
       pcUploadFile: async () => {
         harness.uploadCalls += 1
         if (harness.uploadFailuresLeft > 0) {

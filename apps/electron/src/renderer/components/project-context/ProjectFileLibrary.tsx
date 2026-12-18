@@ -138,7 +138,12 @@ type LibraryDisplayMode =
   | 'facts-only'  // 事实
   | 'archived'    // the 已归档 toggle
 
-export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
+// POO-421 B2 (rule 06): memoized with the DEFAULT shallow comparison — the
+// ChatPage mounts re-render per streamed text delta (session atom), and the
+// library's props there are all stable between real changes (scope memo,
+// consumed-callbacks, ids), so pure text streaming no longer re-renders it.
+// The unmemoised base stays exported for render-count tests.
+export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -1711,3 +1716,6 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     </div>
   )
 }
+
+export const ProjectFileLibrary = React.memo(ProjectFileLibraryBase)
+ProjectFileLibrary.displayName = 'ProjectFileLibrary'

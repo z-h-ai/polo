@@ -1,4 +1,4 @@
-import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@polo-ai/shared/admin/member-circle-admission'
+import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@polo-ai/shared/admin/member-circle-admission-guard'
 import { getAppSdkBridge } from '../app-sdk-service'
 import {
   AdminClient,

@@ -18,13 +18,17 @@ import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-b
 import { useAdminEntries } from './hooks/useAdminEntries'
 import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
 import { clearAdminConsoleRejectionsForAccount, markAdminConsoleClickOrigin } from './lib/admin-console-session'
+import { loadErrorReporting } from './lib/error-reporting'
+import { scheduleIdleWork } from './lib/schedule-idle'
 import type { AdminConsoleTabKind } from '../shared/types'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
 import { defaultSessionOptions, mergeSessionOptions } from './hooks/useSessionOptions'
 import { generateMessageId } from '../shared/types'
 import { useEventProcessor } from './event-processor'
-import type { AgentEvent, Effect } from './event-processor'
+import { routeAgentEvent } from './event-processor/route-agent-event'
+import { useTextDeltaCoalescer } from './event-processor/useTextDeltaCoalescer'
+import type { AgentEvent, Effect, TextDeltaEvent } from './event-processor'
 import { AppShell } from '@/components/app-shell/AppShell'
 import { AppShellProvider, retainPermissionsAfterComplete, upsertPendingPermission, type AppShellContextType, type ChatAccessIssue, type ChatAccessStatus } from '@/context/AppShellContext'
 import { isManagedBillingIssue, refreshResultApplies, resolveBillingRefreshOutcome, type BillingLatchSourceLease } from '@/lib/billing-refresh'
@@ -737,6 +741,22 @@ export default function App() {
     }
   }, [isFullyReady, splashExiting])
 
+  // POO-420 A2: once the shell is fully ready (sessions included), load the
+  // renderer Sentry SDK on the first idle callback — the shared scheduler
+  // (lib/schedule-idle) the pinyin preload at the bottom of main.tsx uses too
+  // (round 2 B4 merged the two copies). Fire-and-forget: the facade
+  // idempotently memoizes the load (and C2's retry timer retries it after a
+  // failed attempt, so this idle call is best-effort), everything reported
+  // earlier replays once the SDK is up, and what reaches the wire is decided
+  // by the main process's transport gate — the "发送错误报告" toggle never
+  // gates sends from here.
+  useEffect(() => {
+    if (!isFullyReady) return
+    scheduleIdleWork(() => {
+      void loadErrorReporting()
+    })
+  }, [isFullyReady])
+
   // Handler for when splash exit animation completes
   const handleSplashExitComplete = useCallback(() => {
     setSplashHidden(true)
@@ -754,6 +774,28 @@ export default function App() {
     sessionOptionsRef.current = sessionOptions
   }, [sessionOptions])
 
+  // POO-421 B1: the per-session text-delta coalescer. Its applier routes into
+  // the event effect's `commitAgentEvent` through a ref (the commit function
+  // lives inside the event effect where handleEffects/handoffEventTypes are
+  // defined), so a merged delta goes through the EXACT same commit path as a
+  // non-deferred event. The instance survives re-renders; buffers land on
+  // unmount (flushAll).
+  // Review L2: the initial value THROWS — the event effect wires the ref
+  // before it registers onSessionEvent, so a silent no-op here would eat a
+  // whole buffer via landBuffer's delete-then-apply instead of exposing the
+  // unreachable path. (Placed above resetAccountScopedClientState because
+  // that teardown closes over dropAllTextDeltas — review L1.)
+  const commitTextDeltaRef = useRef<(event: TextDeltaEvent) => void>(() => {
+    throw new Error('commitTextDeltaRef applied before the event effect wired it')
+  })
+  const { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas, dropAll: dropAllTextDeltas } = useTextDeltaCoalescer(
+    (event) => commitTextDeltaRef.current(event),
+  )
+  // Event processor hook - handles all agent events through pure functions.
+  // (Placed above resetAccountScopedClientState because that teardown closes
+  // over clearLateDeltaTargets — same ordering constraint as dropAllTextDeltas.)
+  const { processAgentEvent, clearStreamingState, clearLateDeltaTargets } = useEventProcessor()
+
   /**
    * Clears every account-scoped renderer projection (P70-BOOT-03): session
    * atoms, the pending permission/credential/question prompts, per-session
@@ -768,6 +810,16 @@ export default function App() {
    * the reset, which must truly forget).
    */
   const resetAccountScopedClientState = useCallback(() => {
+    // POO-421 B1 (review L1): every session atom is about to be evicted with
+    // the account — DISCARD the pending text-delta buffers instead of
+    // flushing them: ~100 ms later a flush would land text onto deleted
+    // atoms, and commitAgentEvent seeing `null` would create an empty
+    // processing session and re-add its atom (a ghost session). Drop, not
+    // flush: this text belongs to the account that is leaving.
+    dropAllTextDeltas()
+    // POO-421: the late-delta targets are renderer-only pointers into the
+    // session atoms being evicted with the account — clear them all.
+    clearLateDeltaTargets()
     // A4 P3-4: initializeSessionsAtom already rewrites sessionMetaMapAtom and
     // sessionIdsAtom (and evicts stale atom-family entries) — the redundant
     // store.set pair that used to follow it is gone.
@@ -816,7 +868,9 @@ export default function App() {
       ?.catch(() => undefined)
   }, [
     applyPendingQuestions,
+    clearLateDeltaTargets,
     commitBillingLatch,
+    dropAllTextDeltas,
     initializeSessions,
     resetBillingLatchLease,
     setDefaultLlmConnectionSlug,
@@ -919,9 +973,6 @@ export default function App() {
     }
   }, [applyGoalProjection])
 
-  // Event processor hook - handles all agent events through pure functions
-  const { processAgentEvent, clearStreamingState } = useEventProcessor()
-
   const syncSessionOptionsFromSession = useCallback((session: Session) => {
     setSessionOptions(prev => {
       const next = new Map(prev)
@@ -971,6 +1022,10 @@ export default function App() {
             ? { ...fresh, messages: prevSession.messages }
             : fresh
 
+          // POO-421 B1: land pending text deltas BEFORE the fresh snapshot
+          // replaces the session — a deferred buffer landing AFTER the
+          // replace would append old-stream text onto the refreshed session.
+          flushTextDeltas(sessionId)
           clearStreamingState(sessionId)
           replaceLoadedSession(nextSession)
           syncSessionOptionsFromSession(nextSession)
@@ -989,7 +1044,7 @@ export default function App() {
       console.error(`[App] Failed to refresh session ${sessionId}:`, err)
       return 'failed'
     }
-  }, [clearStreamingState, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, store])
+  }, [clearStreamingState, flushTextDeltas, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, store])
 
   // POO-415: the ready effect and the space-context effect both load the
   // session list in the same commit — concurrent loads for the SAME space
@@ -1031,6 +1086,24 @@ export default function App() {
           // block latch — the same sweep must preserve billing-blocked drafts
           // so the restore prompt is reachable once the block lifts. Account
           // resets (resetAccountScopedClientState) deliberately omit the flag.
+          // POO-421 B1 (review L1): this is the whole-population rewrite of
+          // the LOADING path — account/space switches, but also a same-space
+          // in-window workspace switch and a plain load retry all re-enter
+          // here. The other two rewrites bypass this callback: the
+          // session_created fallback below and resetAccountScopedClientState.
+          // The `initializeSessions` right below replaces the
+          // in-memory session population WHOLESALE with the server list, and
+          // the pending text-delta buffers are a subset of exactly the
+          // sessions being replaced — so DISCARDING them first (drop, not
+          // flush) is correct in both directions: every surviving session is
+          // re-initialized from the server snapshot anyway, while flushing
+          // would land text onto atoms the new list evicts (and
+          // commitAgentEvent seeing `null` would re-create an empty
+          // processing session — a ghost in the shell).
+          dropAllTextDeltas()
+          // POO-421: the population rewrite replaces the transcript every
+          // target points into — clear all late-delta targets with it.
+          clearLateDeltaTargets()
           initializeSessions(loadedSessions, { keepBillingDrafts: true })
 
           // Hydrate pending agent questions from the snapshot — fill holes
@@ -1127,7 +1200,7 @@ export default function App() {
       setSessionLoadError(formatSessionLoadFailure(err))
       setSessionsLoaded(true)
     }
-  }, [initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
+  }, [clearLateDeltaTargets, dropAllTextDeltas, initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
 
   // POO-415: single-flight wrapper — see sessionsLoadInFlightRef above.
   const loadSessionsFromServer = useCallback(async () => {
@@ -2183,6 +2256,94 @@ export default function App() {
       }
     }
 
+    // POO-421 B1: ONE commit path for agent events — a non-deferred event and
+    // a merged text delta go through exactly this function, so the streaming/
+    // handoff vs idle branch decision (atom read, isProcessing) and the commit
+    // order (process → effects → background tasks → atom update) are shared.
+    const commitAgentEvent = (agentEvent: AgentEvent, sessionId: string, workspaceId: string) => {
+      // Check if session is currently streaming (atom is source of truth)
+      const atomSession = store.get(sessionAtomFamily(sessionId))
+      const isStreaming = atomSession?.isProcessing === true
+      const isHandoff = handoffEventTypes.has(agentEvent.type)
+
+      // During streaming OR for handoff events: use atom as source of truth
+      // This ensures all events during streaming see the complete state
+      if (isStreaming || isHandoff) {
+        const currentSession = atomSession ?? null
+
+        // Process the event
+        const { session: updatedSession, effects } = processAgentEvent(
+          agentEvent,
+          currentSession,
+          workspaceId
+        )
+
+        // Update atom directly (UI sees update immediately)
+        updateSessionDirect(sessionId, () => updatedSession)
+
+        // Handle side effects
+        handleEffects(effects, sessionId, agentEvent.type)
+
+        // Handle background task events
+        handleBackgroundTaskEvent(store, sessionId, agentEvent, agentEvent)
+
+        // For handoff events: notify on complete. (The metadata map needs no
+        // handoff-specific write: updateSessionDirect above commits metadata
+        // value-compared on EVERY event — POO-416 C1 — so the former
+        // handoff-only re-commit here was provably a no-op: same store, same
+        // updatedSession, deterministic extraction.)
+        if (isHandoff) {
+          // Show notification on complete (when window is not focused)
+          // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
+          if (agentEvent.type === 'complete' && !updatedSession.hidden) {
+            // Get the last assistant/plan message as preview
+            const lastMessage = updatedSession.messages.findLast(
+              m => (m.role === 'assistant' || m.role === 'plan') && !m.isIntermediate
+            )
+            // Strip markdown so OS notifications display clean plain text
+            const rawPreview = lastMessage?.content?.substring(0, 200) || undefined
+            const preview = rawPreview ? stripMarkdown(rawPreview).substring(0, 100) || undefined : undefined
+            showSessionNotification(updatedSession, preview)
+          }
+        }
+
+        return
+      }
+
+      // Not streaming: use per-session atoms directly (no sessionsAtom)
+      const currentSession = store.get(sessionAtomFamily(sessionId))
+
+      const { session: updatedSession, effects } = processAgentEvent(
+        agentEvent,
+        currentSession,
+        workspaceId
+      )
+
+      // Handle side effects
+      handleEffects(effects, sessionId, agentEvent.type)
+
+      // Handle background task events
+      handleBackgroundTaskEvent(store, sessionId, agentEvent, agentEvent)
+
+      // Update per-session atom. POO-416 C1: updateSessionAtom already commits
+      // the session's metadata into the map (value-compared), so the former
+      // duplicate direct write of the same metadata here is gone.
+      updateSessionDirect(sessionId, () => updatedSession)
+    }
+    // The coalescer's applier always commits through the LATEST effect
+    // instance (the effect re-registers per dep change; the coalescer
+    // instance survives).
+    commitTextDeltaRef.current = (event: TextDeltaEvent) => {
+      commitAgentEvent(event, event.sessionId, windowWorkspaceId ?? '')
+    }
+
+    // POO-421 B1 (review M1): the routing rules (delta→schedule /
+    // deleted→drop / other→flush-then-commit) live in the pure
+    // routeAgentEvent — unit-owned, see
+    // event-processor/__tests__/route-agent-event.isolated.ts. The port
+    // binds the stable coalescer methods for the effect's routing calls.
+    const coalescerPort = { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas }
+
     const cleanup = window.electronAPI.onSessionEvent((event: SessionEvent) => {
       if (!('sessionId' in event)) return
 
@@ -2194,6 +2355,13 @@ export default function App() {
         // SNAPSHOT LIFECYCLE: the guard scope opens BEFORE the fetch RPC and
         // closes after the payload has been applied synchronously.
         pendingQuestionGuardRef.current.beginSnapshot()
+        // P70-BOOT-03 epoch fence: captured before either fetch RPC — a
+        // receipt computed for an account session that has since ended
+        // (auth failure/logout/reset) is dropped below, same pattern as the
+        // loading path. Without it a stale list would overwrite the session
+        // table and dropAllTextDeltas would discard the new scope's pending
+        // text-delta buffers.
+        const capturedEpoch = accountSessionEpochRef.current
         window.electronAPI.getSessionMessages(sessionId)
           .then((createdSession: Session | null) => {
             if (createdSession) {
@@ -2207,7 +2375,22 @@ export default function App() {
               applyPendingQuestions(prev => syncPendingQuestionFromSession(prev, createdSession, pendingQuestionGuardRef.current))
               return
             }
-            return window.electronAPI.getSessions().then(initializeSessions)
+            return window.electronAPI.getSessions().then((sessions) => {
+              // Account session ended while a fetch was in flight: publish
+              // nothing for the superseded account.
+              if (accountSessionEpochRef.current !== capturedEpoch) return
+              // POO-421 B1 (review L1 consistency): this fallback is the
+              // third whole-population rewrite (alongside the snapshot apply
+              // and resetAccountScopedClientState) — initializeSessions
+              // replaces the in-memory population wholesale, so discard the
+              // pending text-delta buffers first: flushing could land text
+              // onto an evicted atom and ghost a session back into the shell.
+              dropAllTextDeltas()
+              // POO-421: the population rewrite replaces the transcript every
+              // target points into — clear all late-delta targets with it.
+              clearLateDeltaTargets()
+              initializeSessions(sessions)
+            })
           })
           .catch((error: unknown) => console.error('Failed to handle session_created event:', error))
           .finally(() => pendingQuestionGuardRef.current.endSnapshot())
@@ -2215,6 +2398,18 @@ export default function App() {
       }
 
       if (event.type === 'session_deleted') {
+        // POO-421 B1 (review M1): the deleted session's pending text-delta
+        // buffer is DISCARDED by the router (never landed into a removed
+        // atom — landing it would resurrect a ghost session). session_deleted
+        // is not an AgentEvent, so the commit sink is unreachable for it; the
+        // guard below would explode loudly if the router ever changed that.
+        routeAgentEvent(event, sessionId, coalescerPort, () => {
+          throw new Error('routeAgentEvent must never commit a session_deleted event')
+        })
+        // POO-421: the late-delta target is renderer-only state for the
+        // deleted session's transcript — it dies with the session here (the
+        // branch bypasses processAgentEvent, so nothing else clears it).
+        clearLateDeltaTargets(sessionId)
         // Deletion is a terminal state: the pending question (if any) expires —
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
@@ -2279,79 +2474,26 @@ export default function App() {
         }))
       }
 
-      // Check if session is currently streaming (atom is source of truth)
-      const atomSession = store.get(sessionAtomFamily(sessionId))
-      const isStreaming = atomSession?.isProcessing === true
-      const isHandoff = handoffEventTypes.has(event.type)
-
-      // During streaming OR for handoff events: use atom as source of truth
-      // This ensures all events during streaming see the complete state
-      if (isStreaming || isHandoff) {
-        const currentSession = atomSession ?? null
-
-        // Process the event
-        const { session: updatedSession, effects } = processAgentEvent(
-          agentEvent,
-          currentSession,
-          workspaceId
-        )
-
-        // Update atom directly (UI sees update immediately)
-        updateSessionDirect(sessionId, () => updatedSession)
-
-        // Handle side effects
-        handleEffects(effects, sessionId, event.type)
-
-        // Handle background task events
-        handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
-
-        // For handoff events: notify on complete. (The metadata map needs no
-        // handoff-specific write: updateSessionDirect above commits metadata
-        // value-compared on EVERY event — POO-416 C1 — so the former
-        // handoff-only re-commit here was provably a no-op: same store, same
-        // updatedSession, deterministic extraction.)
-        if (isHandoff) {
-          // Show notification on complete (when window is not focused)
-          // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
-          if (event.type === 'complete' && !updatedSession.hidden) {
-            // Get the last assistant/plan message as preview
-            const lastMessage = updatedSession.messages.findLast(
-              m => (m.role === 'assistant' || m.role === 'plan') && !m.isIntermediate
-            )
-            // Strip markdown so OS notifications display clean plain text
-            const rawPreview = lastMessage?.content?.substring(0, 200) || undefined
-            const preview = rawPreview ? stripMarkdown(rawPreview).substring(0, 100) || undefined : undefined
-            showSessionNotification(updatedSession, preview)
-          }
-        }
-
-        return
-      }
-
-      // Not streaming: use per-session atoms directly (no sessionsAtom)
-      const currentSession = store.get(sessionAtomFamily(sessionId))
-
-      const { session: updatedSession, effects } = processAgentEvent(
-        agentEvent,
-        currentSession,
-        workspaceId
-      )
-
-      // Handle side effects
-      handleEffects(effects, sessionId, event.type)
-
-      // Handle background task events
-      handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
-
-      // Update per-session atom. POO-416 C1: updateSessionAtom already commits
-      // the session's metadata into the map (value-compared), so the former
-      // duplicate direct write of the same metadata here is gone.
-      updateSessionDirect(sessionId, () => updatedSession)
+      // POO-421 B1 (rules 01–03, review M1): routeAgentEvent owns the
+      // delta/flush discipline — only `text_delta` coalesces (schedule
+      // applies the leading edge through commitAgentEvent and merges the
+      // STREAM_TEXT_COMMIT_MIN_INTERVAL_MS window into ONE landing); any
+      // OTHER event lands the session's pending deltas FIRST, so start /
+      // tool / status / complete / error / stop / handoff events keep their
+      // order relative to the text that preceded them. A failing flush is
+      // logged and swallowed (review L3): the triggering event — a
+      // complete/error a session cannot recover without — still commits.
+      routeAgentEvent(agentEvent, sessionId, coalescerPort, (routed) =>
+        commitAgentEvent(routed, sessionId, workspaceId))
     })
 
     return cleanup
   }, [
     processAgentEvent,
+    clearLateDeltaTargets,
+    scheduleTextDelta,
+    flushTextDeltas,
+    dropTextDeltas,
     trackSessionActivity,
     windowWorkspaceId,
     store,
@@ -2366,6 +2508,7 @@ export default function App() {
     reconcilePermissionModeState,
     applyGoalProjection,
     applyEventBillingBlockForSession,
+    dropAllTextDeltas,
   ])
 
   // Transport reconnect recovery — refresh session metadata plus active/processing

@@ -22,6 +22,21 @@ export interface StreamingState {
 export interface SessionState {
   session: Session
   streaming: StreamingState | null
+  /**
+   * POO-421: transient, renderer-only pointer to the assistant message a user
+   * Stop JUST finalized (set by `handleInterrupted` for the last assistant
+   * message it settles). The main process flushes its pending delta batch
+   * right AFTER the terminal `interrupted` + `complete` events, so the first
+   * straggler `text_delta` must append to THAT message instead of spawning a
+   * stray fragment card. `handleTextDelta` consumes it only within
+   * LATE_DELTA_WINDOW_MS and only on an exact message-id + turnId match.
+   * Transient renderer state only — never persisted, never transmitted.
+   */
+  lateDeltaTarget?: {
+    messageId: string
+    turnId: string | undefined
+    at: number
+  }
 }
 
 /**

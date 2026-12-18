@@ -162,6 +162,14 @@ interface CollapsibleContext {
 }
 
 /**
+ * POO-421 B3: the rehype pipeline is content-independent, so it lives at
+ * module level — a fresh array per render defeated the shallow memo below
+ * (the streaming branch re-parsed the whole text on EVERY render even when
+ * the displayed text had not changed).
+ */
+const REHYPE_PLUGINS = [rehypeKatex, rehypeRaw]
+
+/**
  * Create custom components based on render mode.
  *
  * @param firstMermaidCodeRef - Ref holding the code of the first mermaid block
@@ -781,7 +789,7 @@ export function Markdown({
     <div className={cn('markdown-content', className)}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
-        rehypePlugins={[rehypeKatex, rehypeRaw]}
+        rehypePlugins={REHYPE_PLUGINS}
         components={components}
         urlTransform={markdownUrlTransform}
       >
@@ -818,6 +826,19 @@ export const MemoizedMarkdown = React.memo(
   }
 )
 MemoizedMarkdown.displayName = 'MemoizedMarkdown'
+
+/**
+ * POO-421 B3: memoized `Markdown` with the DEFAULT shallow comparison.
+ *
+ * Unlike `MemoizedMarkdown` above (which deliberately ignores the callback
+ * props for the historical-turn use case), this wrapper never goes stale:
+ * when a caller hands down unstable callbacks the memo simply bails to the
+ * pre-memo behavior (re-render), it never skips a prop change. Callers that
+ * benefit (the streaming response card) pass stable callbacks, so unchanged
+ * props skip the whole re-parse of `children`.
+ */
+export const ShallowMemoMarkdown = React.memo(Markdown)
+ShallowMemoMarkdown.displayName = 'ShallowMemoMarkdown'
 
 // Re-export for convenience
 export { CodeBlock, InlineCode } from './CodeBlock'

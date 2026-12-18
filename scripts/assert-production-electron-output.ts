@@ -60,6 +60,9 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { PI_AGENT_IMAGE_WASM_FILE } from './build/pi-agent-server-staging.ts'
+// POO-420 A3: the expected lazy languages are derived from the canonical
+// registry, so adding a locale cannot ship without its chunk.
+import { LOCALE_REGISTRY } from '../packages/shared/src/i18n/registry.ts'
 
 if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
   throw new Error(
@@ -741,24 +744,40 @@ export function assertRendererFontLicensesAreStaged(
 export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
 
 /**
- * The first-screen static closure budget (POO-414 R6 / PERFR-05).
+ * The first-screen static closure budget (POO-414 R6 / PERFR-05, tightened by
+ * POO-420).
  *
- * Measured AFTER R1–R5 landed (electron:build renderer output, POO-414 branch,
- * 2026-12-17): 7,612,171 bytes of JS+CSS from the main entry's manifest import
- * closure. Re-measured after the review fix replaced the last lucide-react
- * namespace import (WorkbenchAccountMenu explicit icon map): 6,804,839 bytes
- * (15 files). ×1.05, rounded up to whole KB → 7,145,472; the card's target
- * line 7,864,320 is the upper bound, the smaller value wins → 7,145,472.
- * Baseline before the
- * card (v0.75.0, same build+measurement on 63431bc77, 2026-12-17):
- * 11,103,788 bytes = 10.59 MB; the perf card's 10.18 MB figure is the same
- * baseline measured 2026-12-14. URL-referenced assets (the ~800 KB of
- * Inter/JetBrains Mono/KaTeX fonts) sit outside the import graph and are NOT
- * counted. The budget catches a REGRESSION (a new static import dragging a
- * heavy module back into the startup path), not intentional changes: raising
- * it requires a re-measurement and a note in the perf card.
+ * POO-420 A3 re-measured after moving the seven UI language packs out of the
+ * main window's entry graph (electron:build renderer output, POO-420 branch,
+ * base dev@1fcbd5dd3 = v0.77.0, 2026-12-17): 4,585,921 bytes of JS+CSS
+ * (15 files). The A2 closure measured 6,717,322 bytes on the same tree, with
+ * all seven locale bundles (~2.0 MB of JSON literals) inlined in the entry
+ * chunk; after the registry split they load through per-language lazy chunks
+ * (asserted by the locale gates below). ×1.05, rounded up to whole KB →
+ * 4,815,872.
+ *
+ * Earlier history: POO-420 A2 (Sentry SDK behind the lazy `sentry-lazy`
+ * chunk): 6,717,322 bytes (15 files), ×1.05 rounded → 7,053,312 (the gate
+ * value until the A3 move); the A1/A2 baseline WITHOUT the SDK move measured
+ * 6,842,283 bytes with 108 `@sentry/*` sources across the closure chunk maps,
+ * zero after the move. The A2-era note claimed only the two SDK-carrying
+ * chunks changed (−124,928 bytes) and "nothing else moved" — off by 33 bytes
+ * (the totals differ by 124,961): `@polo-ai/shared/diagnostics/sanitize` left
+ * the closure with the SDK init and now lives behind `sentry-lazy` too
+ * (POO-420 round 2 B2). Before that, measured AFTER R1–R5 landed (POO-414
+ * branch, 2026-12-17): 7,612,171 bytes; after the review fix replaced the
+ * last lucide-react namespace import (WorkbenchAccountMenu explicit icon
+ * map): 6,804,839 bytes (15 files) → ×1.05 rounded → 7,145,472 (the gate
+ * value until POO-420). Baseline before that card (v0.75.0, same
+ * build+measurement on 63431bc77, 2026-12-17): 11,103,788 bytes = 10.59 MB;
+ * the perf card's 10.18 MB figure is the same baseline measured 2026-12-14.
+ * URL-referenced assets (the ~800 KB of Inter/JetBrains Mono/KaTeX fonts)
+ * sit outside the import graph and are NOT counted. The budget catches a
+ * REGRESSION (a new static import dragging a heavy module back into the
+ * startup path), not intentional changes: raising it requires a
+ * re-measurement and a note in the perf card.
  */
-export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 7_145_472
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 4_815_872
 
 interface ViteManifestNode {
   file?: string
@@ -833,6 +852,310 @@ export function assertFirstScreenStaticClosureWithinBudget(
   return { bytes, budget, files: files.length }
 }
 
+/**
+ * POO-420 A2 — the marker that must appear in NO first-screen closure source
+ * map's `sources` array: the `@sentry/*` packages moved behind the lazy
+ * `sentry-lazy` chunk, so any `node_modules/@sentry/` source in a closure
+ * chunk's map means a static import dragged the SDK back into the startup
+ * path (POO-420 round 2 B3: matched against the PARSED `sources` array, not
+ * the raw map text — a comment mentioning the marker, or `sourcesContent`
+ * quoting our own sources that mention it, must not trip the gate).
+ */
+export const SENTRY_SOURCE_MARKER = 'node_modules/@sentry/'
+
+/**
+ * The `sources` array of one chunk's source map, parsed (POO-420 round 2 B3).
+ * `null` means the map cannot prove anything: unreadable, not JSON, or
+ * without a `sources` array — the gates fail closed on that.
+ */
+function parseSourceMapSources(mapPath: string, readFile: (path: string) => string): string[] | null {
+  let map: string
+  try {
+    map = readFile(mapPath)
+  } catch {
+    return null
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(map)
+  } catch {
+    return null
+  }
+  const sources = (parsed as { sources?: unknown } | null)?.sources
+  return Array.isArray(sources) ? sources.filter((source): source is string => typeof source === 'string') : null
+}
+
+/** Whether one parsed map carries a marker in its `sources` array. */
+function mapSourcesContainMarker(sources: string[] | null, marker: string): boolean {
+  return sources?.some((source) => source.includes(marker)) ?? false
+}
+
+/**
+ * POO-420 A2 (rule 11) — every JS chunk of the first-screen STATIC closure
+ * must have a source map, and none of them may carry `@sentry/*` sources.
+ * Fail closed on a missing map (an unreadable map cannot prove the negative).
+ */
+export function assertFirstScreenClosureSourceMapsContainNoSentry(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { checked: string[] } {
+  const closureFiles = collectFirstScreenStaticClosureFiles(rendererDistDir)
+  const jsFiles = closureFiles.filter((file) => file.endsWith('.js'))
+  if (jsFiles.length === 0) {
+    throw new Error(
+      `First-screen closure carries no JS chunks under ${rendererDistDir} — the source-map assertion cannot run (POO-420 A2 gate).`,
+    )
+  }
+  const checked: string[] = []
+  const problems: string[] = []
+  for (const jsFile of jsFiles) {
+    const mapPath = `${jsFile}.map`
+    const sources = parseSourceMapSources(mapPath, readFile)
+    if (sources === null) {
+      problems.push(
+        `${mapPath}: sourcemap MISSING, UNPARSEABLE, or without a sources array for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the SDK stayed out of the closure (POO-420 A2).`,
+      )
+      continue
+    }
+    checked.push(mapPath)
+    if (mapSourcesContainMarker(sources, SENTRY_SOURCE_MARKER)) {
+      problems.push(
+        `${mapPath}: the first-screen closure's source map carries "@sentry/" sources ("${SENTRY_SOURCE_MARKER}" found) — a static import dragged the renderer Sentry SDK back into the startup path (POO-420 A2): it belongs behind lib/sentry-lazy.ts (dynamic import); find the static import and rebuild.`,
+      )
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `First-screen closure source maps FAILED (${jsFiles.length} JS chunk(s) under ${rendererDistDir}): ${problems.join(' | ')}`,
+    )
+  }
+  return { checked }
+}
+
+/**
+ * POO-420 A3 (rule 16) — markers that must appear in NO first-screen closure
+ * source map's `sources` array. The seven UI languages' message bundles moved
+ * out of the main window's entry graph (`registry.ts` now carries per-language
+ * dynamic-import loaders), and `messages-static` / `translate-static` are
+ * reachable only from the main process / server-core / CLI / secondary
+ * renderer entries.
+ *
+ * POO-420 round 2 C1 — this map scan is a SECONDARY, best-effort gate, and it
+ * is blind to the locale JSON itself: every shipped language pack is far over
+ * Vite's 10 kB JSON threshold, so the bundler emits it as a `JSON.parse(…)`
+ * virtual module with an EMPTY map `mappings`, and the JSON module appears in
+ * NO chunk map's `sources`/`sourcesContent`. The gate that really pins the
+ * rule is {@link assertLocaleLazyChunksOutsideFirstScreenClosure} (the Vite
+ * manifest must name one lazy chunk per registered language, outside the
+ * closure). What THIS gate can still see are the TypeScript modules a static
+ * import would drag in — a `messages-static` / `translate-static` source in a
+ * closure chunk's map — plus the (hypothetical, sub-threshold) `i18n/locales/`
+ * module paths. Matched against the PARSED `sources` array, not the raw map
+ * text (round 2 B3).
+ */
+export const LOCALE_SOURCE_MARKER = 'i18n/locales/'
+
+/** The static message modules the closure must never reach (round 2 C1). */
+export const LOCALE_STATIC_MODULE_MARKERS: readonly string[] = [
+  'i18n/messages-static',
+  'i18n/translate-static',
+]
+
+/**
+ * POO-420 A3 (rule 16) — every JS chunk of the first-screen STATIC closure
+ * must have a source map, and none of them may carry locale-pack sources.
+ * Secondary gate (see the marker comment above): the manifest-based lazy
+ * chunk assertion is the primary defense. Fail closed on a missing map (an
+ * unreadable map cannot prove the negative).
+ */
+export function assertFirstScreenClosureSourceMapsContainNoLocales(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { checked: string[] } {
+  const closureFiles = collectFirstScreenStaticClosureFiles(rendererDistDir)
+  const jsFiles = closureFiles.filter((file) => file.endsWith('.js'))
+  if (jsFiles.length === 0) {
+    throw new Error(
+      `First-screen closure carries no JS chunks under ${rendererDistDir} — the source-map assertion cannot run (POO-420 A3 gate).`,
+    )
+  }
+  const checked: string[] = []
+  const problems: string[] = []
+  for (const jsFile of jsFiles) {
+    const mapPath = `${jsFile}.map`
+    const sources = parseSourceMapSources(mapPath, readFile)
+    if (sources === null) {
+      problems.push(
+        `${mapPath}: sourcemap MISSING, UNPARSEABLE, or without a sources array for a first-screen closure chunk (build.sourcemap: true must stay on) — an unreadable map cannot prove that the language packs stayed out of the closure (POO-420 A3).`,
+      )
+      continue
+    }
+    checked.push(mapPath)
+    const marker = [LOCALE_SOURCE_MARKER, ...LOCALE_STATIC_MODULE_MARKERS].find((needle) =>
+      mapSourcesContainMarker(sources, needle),
+    )
+    if (marker !== undefined) {
+      problems.push(
+        `${mapPath}: the first-screen closure's source map carries a UI language pack ("${marker}" found) — a static import dragged locale data back into the startup path (POO-420 A3): registry.ts must only expose the per-language load() dynamic imports, and only main-process/server-core/CLI/secondary-renderer code may reach messages-static / translate-static; find the static import and rebuild.`,
+      )
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `First-screen closure source maps FAILED (${jsFiles.length} JS chunk(s) under ${rendererDistDir}): ${problems.join(' | ')}`,
+    )
+  }
+  return { checked }
+}
+
+/**
+ * POO-420 A3 (rule 16) — every registered language must have a LAZY chunk
+ * outside the first-screen closure. Located through the Vite manifest (the
+ * authoritative record of what the bundler emitted per module): each
+ * `i18n/locales/<code>.json` must appear as a manifest entry whose output
+ * file exists and is NOT part of the first-screen static closure.
+ *
+ * POO-420 round 2 C1: this is the PRIMARY locale gate — the one that really
+ * catches a regression. The source-map scan
+ * ({@link assertFirstScreenClosureSourceMapsContainNoLocales}) is blind to
+ * the locale JSON itself (over Vite's 10 kB JSON threshold the pack becomes a
+ * `JSON.parse(…)` virtual module with empty map `mappings`, appearing in no
+ * chunk map's `sources`), so a language chunk folded back INTO the closure
+ * would only show up HERE: the manifest entry's output file would be part of
+ * the closure. A language chunk missing entirely means a switch to that
+ * language shows English strings; a chunk folded INTO the closure means the
+ * pack is back on the startup path. This gate pins the positive for all
+ * `LOCALE_REGISTRY` codes, so adding a language cannot silently ship without
+ * its chunk.
+ */
+export function assertLocaleLazyChunksOutsideFirstScreenClosure(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { found: Record<string, string> } {
+  const manifestPath = join(rendererDistDir, VITE_MANIFEST_RELATIVE_PATH)
+  let manifest: Record<string, ViteManifestNode>
+  try {
+    manifest = JSON.parse(readFile(manifestPath)) as Record<string, ViteManifestNode>
+  } catch {
+    throw new Error(
+      `Vite manifest MISSING or unreadable: ${manifestPath} — the locale lazy-chunk assertion cannot run (vite.config.ts manifest: true); run the renderer build first (POO-420 A3 gate).`,
+    )
+  }
+  const closureFiles = new Set(collectFirstScreenStaticClosureFiles(rendererDistDir))
+  const found: Record<string, string> = {}
+  const problems: string[] = []
+  for (const code of Object.keys(LOCALE_REGISTRY)) {
+    const manifestKey = Object.keys(manifest).find((key) => key.endsWith(`${LOCALE_SOURCE_MARKER}${code}.json`))
+    const file = manifestKey ? manifest[manifestKey]?.file : undefined
+    if (!file) {
+      problems.push(
+        `no lazy renderer chunk for "${code}" ("${LOCALE_SOURCE_MARKER}${code}.json" is not a Vite manifest entry) — a switch to "${code}" would show English: registry.ts must keep the dynamic import for every LOCALE_REGISTRY language; rebuild the renderer (POO-420 A3).`,
+      )
+      continue
+    }
+    if (closureFiles.has(join(rendererDistDir, file))) {
+      problems.push(
+        `the "${code}" locale chunk (${file}) is part of the FIRST-SCREEN CLOSURE — a static import dragged the language pack back into the startup path (POO-420 A3): only main-process/server-core/CLI/secondary-renderer code may reach messages-static / translate-static; find the static import and rebuild.`,
+      )
+      continue
+    }
+    try {
+      if (readFile(join(rendererDistDir, file)).length === 0) throw new Error('empty')
+    } catch {
+      problems.push(
+        `the "${code}" locale chunk is MISSING or EMPTY from the build output (${join(rendererDistDir, file)} — manifest key "${manifestKey}") — stale or hand-edited output; rebuild the renderer (POO-420 A3).`,
+      )
+      continue
+    }
+    found[code] = file
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `Locale lazy chunk assertion FAILED (${Object.keys(LOCALE_REGISTRY).length} languages expected outside the first-screen closure under ${rendererDistDir}): ${problems.join(' | ')}`,
+    )
+  }
+  return { found }
+}
+
+/** POO-420 A1 — the id of the immediate first-frame placeholder in index.html. */
+export const FIRST_FRAME_PLACEHOLDER_ID = '_boot_splash'
+
+/**
+ * POO-420 A1 (rule 11) — the BUILT index.html must carry the first-frame
+ * placeholder (the old `#_loader` spinner started at opacity:0 and faded in
+ * 0.3s late, so the real first frame waited for React), and the placeholder's
+ * own style must paint immediately: no `opacity:0`, no `visibility:hidden`,
+ * no `display:none`, no `animation-delay`, and no `animation` shorthand
+ * (which can smuggle a delay: `animation: fade 0.4s 0.3s forwards`).
+ *
+ * POO-420 round 2 B3: the rules are checked across EVERY style source the
+ * page carries — every inline `<style>` block mentioning the placeholder
+ * (the old code took only the FIRST such block) and every linked stylesheet
+ * (the built `index-*.css`), not just the inline block. Patterns are
+ * case-insensitive.
+ */
+export function assertFirstFramePlaceholderInBuiltIndexHtml(
+  rendererDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { placeholderId: string } {
+  const htmlPath = join(rendererDistDir, 'index.html')
+  let html: string
+  try {
+    html = readFile(htmlPath)
+  } catch {
+    throw new Error(
+      `Built index.html is MISSING under ${rendererDistDir} — the placeholder assertion cannot run; build the renderer first (POO-420 A1 gate).`,
+    )
+  }
+  const placeholderId = FIRST_FRAME_PLACEHOLDER_ID
+  if (!html.includes(`id="${placeholderId}"`)) {
+    throw new Error(
+      `Built index.html carries no first-frame placeholder (no id="${placeholderId}" in ${htmlPath}) — the cold-start first frame would wait for the React splash again; keep the placeholder markup in apps/electron/src/renderer/index.html (POO-420 A1).`,
+    )
+  }
+  // Every CSS fragment that styles the placeholder: per-rule bodies from the
+  // inline blocks (each rule separately, so an unrelated rule sharing a block
+  // cannot trip the check) plus per-rule bodies from every linked stylesheet.
+  const placeholderRulePattern = new RegExp(`#${placeholderId}[^{}]*\\{[^}]*\\}`, 'g')
+  const inlineBlocks = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!)
+  const fragments: string[] = inlineBlocks.flatMap((block) => block.match(placeholderRulePattern) ?? [])
+  const stylesheetHrefs = [...html.matchAll(/<link[^>]*rel="stylesheet"[^>]*>/g)]
+    .map((match) => match[0]?.match(/href="([^"]*)"/)?.[1])
+    .filter((href): href is string => typeof href === 'string' && !/^(https?:)?\/\//.test(href) && !href.startsWith('data:'))
+  for (const href of stylesheetHrefs) {
+    const cssPath = join(rendererDistDir, decodeURIComponent(href.replace(/^\.\//, '')))
+    let css: string
+    try {
+      css = readFile(cssPath)
+    } catch {
+      throw new Error(
+        `Built index.html links a stylesheet that cannot be read (${cssPath}) — the placeholder's paint rules cannot be checked there (POO-420 A1 gate).`,
+      )
+    }
+    fragments.push(...(css.match(placeholderRulePattern) ?? []))
+  }
+  if (fragments.length === 0) {
+    throw new Error(
+      `Built index.html has the placeholder markup but no inline <style> block or linked stylesheet carries a "#${placeholderId}" rule — the placeholder cannot paint immediately (POO-420 A1).`,
+    )
+  }
+  const problems: string[] = []
+  const expectProblem = (pattern: RegExp, label: string): void => {
+    if (fragments.some((fragment) => pattern.test(fragment))) problems.push(label)
+  }
+  expectProblem(/opacity:\s*0(?:[;\s}]|$)/i, 'opacity:0 (the placeholder must be visible on first paint)')
+  expectProblem(/visibility:\s*hidden/i, 'visibility:hidden (the placeholder must be visible on first paint)')
+  expectProblem(/display:\s*none/i, 'display:none (the placeholder must be visible on first paint)')
+  expectProblem(/animation-delay/i, 'animation-delay (no delayed appearance)')
+  expectProblem(/animation\s*:/i, 'animation shorthand (a shorthand can smuggle a delay, e.g. "animation: fade 0.4s 0.3s forwards")')
+  if (problems.length > 0) {
+    throw new Error(
+      `First-frame placeholder style is delayed or hidden instead of immediate: ${problems.join('; ')} — in ${htmlPath} (POO-420 A1): the placeholder must paint with the document, like SplashScreen's rest state.`,
+    )
+  }
+  return { placeholderId }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -849,6 +1172,12 @@ function main(): number {
   console.log(
     `[assert-production-electron-output] ${htmlPages.files.length} built renderer page(s) self-contained: no Google Fonts origins, no localhost:8097.`,
   )
+  // POO-420 A1: the built index.html carries the immediate first-frame
+  // placeholder (no opacity:0, no animation-delay).
+  const placeholder = assertFirstFramePlaceholderInBuiltIndexHtml(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] First-frame placeholder "#${placeholder.placeholderId}" present in the built index.html and paints immediately: no opacity:0, no animation-delay (POO-420 A1).`,
+  )
   const fontLicenses = assertRendererFontLicensesAreStaged(rendererDistDir)
   console.log(
     `[assert-production-electron-output] OFL font license texts staged: ${fontLicenses.files.map((f) => f.split('/').pop()).join(', ')}.`,
@@ -856,6 +1185,22 @@ function main(): number {
   const closure = assertFirstScreenStaticClosureWithinBudget(rendererDistDir)
   console.log(
     `[assert-production-electron-output] First-screen static closure ${closure.bytes} bytes ≤ budget ${closure.budget} bytes (${closure.files} files).`,
+  )
+  // POO-420 A2: no @sentry/* source in the closure's source maps — the SDK
+  // stayed behind the lazy sentry-lazy chunk.
+  const closureMaps = assertFirstScreenClosureSourceMapsContainNoSentry(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] ${closureMaps.checked.length} first-screen closure source map(s) carry no @sentry sources (POO-420 A2).`,
+  )
+  // POO-420 A3: no locale pack in the closure's source maps, and one lazy
+  // chunk per registered language outside the closure.
+  const closureLocaleMaps = assertFirstScreenClosureSourceMapsContainNoLocales(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] ${closureLocaleMaps.checked.length} first-screen closure source map(s) carry no i18n/locales sources (POO-420 A3).`,
+  )
+  const localeChunks = assertLocaleLazyChunksOutsideFirstScreenClosure(rendererDistDir)
+  console.log(
+    `[assert-production-electron-output] ${Object.keys(localeChunks.found).length} locale lazy chunk(s) present outside the first-screen closure: ${Object.entries(localeChunks.found).map(([code, chunk]) => `${code}→${chunk.split('/').pop()}`).join(', ')} (POO-420 A3).`,
   )
   const mainDistDir = join(import.meta.dir, '..', MAIN_DIST_DIR)
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
