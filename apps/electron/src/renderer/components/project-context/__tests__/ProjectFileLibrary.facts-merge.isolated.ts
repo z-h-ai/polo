@@ -214,6 +214,9 @@ function makeHarness(overrides: Partial<MergeHarness> = {}): MergeHarness {
       // (canShare true). The read-only member face has its own suite
       // (ProjectFileLibrary.read-only.isolated.ts).
       pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } }),
+      // POO-385 F10: useBatchUpload subscribes on mount — this suite never
+      // drives batch uploads, so an unsubscribe-only stub suffices.
+      onPcUploadProgress: () => () => {},
       pcListAssets: async (input: Record<string, unknown>) => {
         harness.listAssetsCalls.push(input)
         if (input.view === 'trash') return { assets: [], canManage: false }
