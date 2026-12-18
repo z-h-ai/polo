@@ -562,12 +562,18 @@ async function runEarly(): Promise<void> {
   // scripted evaluation arms three sequential timers, so the uncaught error
   // fires before the rejection before the console.error, no matter how the
   // individual executeJavaScript calls would have been scheduled. Each
-  // capture queues (the chunk is held above) and triggers the SDK load.
+  // capture queues (the chunk is held above) and triggers the SDK load. The
+  // third timer sets a marker AFTER its console.error — the host below waits
+  // for that marker before releasing the chunk (review item 7), so all three
+  // captures are provably queued before the SDK load can complete.
   await evaluate(`
     (() => {
       setTimeout(() => { throw new Error(${JSON.stringify(`${EARLY_UNCAUGHT_MARKER} token=${EARLY_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`)}) }, 0)
       setTimeout(() => { Promise.reject(new Error(${JSON.stringify(`${EARLY_REJECTION_MARKER} password=${EARLY_REJECTION_SECRET}`)})) }, 40)
-      setTimeout(() => { console.error(${JSON.stringify(`${EARLY_CONSOLE_MARKER} token=${EARLY_CONSOLE_SECRET} password=${EARLY_REJECTION_SECRET}`)}) }, 80)
+      setTimeout(() => {
+        console.error(${JSON.stringify(`${EARLY_CONSOLE_MARKER} token=${EARLY_CONSOLE_SECRET} password=${EARLY_REJECTION_SECRET}`)})
+        window.__earlyE2eAllCapturesQueued = true
+      }, 80)
     })()
     true
   `)
@@ -576,6 +582,12 @@ async function runEarly(): Promise<void> {
   // park the chunk request within this bounded wait, the scenario lost its
   // "captured before the SDK load" premise and the run must fail.
   await waitFor('the Sentry chunk request to be held by the debugger', () => heldRequests.size > 0, 10_000)
+
+  // Review item 7: do not release on the hold alone — wait until the THIRD
+  // timer has fired (its console.error queued) so releasing can never race
+  // ahead of the last pre-load capture.
+  await waitFor('the third early timer to fire (all three captures queued)', () =>
+    evaluate<boolean>('window.__earlyE2eAllCapturesQueued === true'), 10_000)
 
   // Release the parked chunk requests so the load can complete and replay.
   if (debuggerAttached) {
