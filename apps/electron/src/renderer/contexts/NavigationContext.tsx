@@ -1858,23 +1858,29 @@ export function NavigationProvider({
   // CONTEXT VALUE
   // =========================================================================
 
+  // POO-416 C2: the context value is memoized so a re-render of the provider
+  // caused by UNRELATED state (e.g. the sessionMetaMapAtom updates it
+  // subscribes to at :233) keeps the same value identity, and every
+  // useNavigation() consumer skips its re-render. The dependency list carries
+  // ALL value members — any member that truly changes must produce a new
+  // value object (locked by the navigation-context-value identity test).
+  const navigationContextValue = useMemo(() => ({
+    navigate,
+    isReady,
+    navigationState,
+    canGoBack,
+    canGoForward,
+    goBack,
+    goForward,
+    updateRightSidebar,
+    toggleRightSidebar,
+    navigateToSource,
+    navigateToSession,
+    enterKnownProjectEmptyState,
+  }), [navigate, isReady, navigationState, canGoBack, canGoForward, goBack, goForward, updateRightSidebar, toggleRightSidebar, navigateToSource, navigateToSession, enterKnownProjectEmptyState])
+
   return (
-    <NavigationContext.Provider
-      value={{
-        navigate,
-        isReady,
-        navigationState,
-        canGoBack,
-        canGoForward,
-        goBack,
-        goForward,
-        updateRightSidebar,
-        toggleRightSidebar,
-        navigateToSource,
-        navigateToSession,
-        enterKnownProjectEmptyState,
-      }}
-    >
+    <NavigationContext.Provider value={navigationContextValue}>
       {children}
     </NavigationContext.Provider>
   )

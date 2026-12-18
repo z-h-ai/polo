@@ -82,7 +82,6 @@ import {
   applyGoalProjectionAtom,
   goalStartIntentForSession,
   sendFailureAtomFamily,
-  extractSessionMeta,
   windowWorkspaceIdAtom,
   type SessionMeta,
 } from '@/atoms/sessions'
@@ -2306,15 +2305,12 @@ export default function App() {
         // Handle background task events
         handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
 
-        // For handoff events, update metadata map for list display
-        // NOTE: No sessionsAtom to sync - atom and metadata are the source of truth
+        // For handoff events: notify on complete. (The metadata map needs no
+        // handoff-specific write: updateSessionDirect above commits metadata
+        // value-compared on EVERY event — POO-416 C1 — so the former
+        // handoff-only re-commit here was provably a no-op: same store, same
+        // updatedSession, deterministic extraction.)
         if (isHandoff) {
-          // Update metadata map
-          const metaMap = store.get(sessionMetaMapAtom)
-          const newMetaMap = new Map(metaMap)
-          newMetaMap.set(sessionId, extractSessionMeta(updatedSession))
-          store.set(sessionMetaMapAtom, newMetaMap)
-
           // Show notification on complete (when window is not focused)
           // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
           if (event.type === 'complete' && !updatedSession.hidden) {
@@ -2347,14 +2343,10 @@ export default function App() {
       // Handle background task events
       handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
 
-      // Update per-session atom
+      // Update per-session atom. POO-416 C1: updateSessionAtom already commits
+      // the session's metadata into the map (value-compared), so the former
+      // duplicate direct write of the same metadata here is gone.
       updateSessionDirect(sessionId, () => updatedSession)
-
-      // Update metadata map
-      const metaMap = store.get(sessionMetaMapAtom)
-      const newMetaMap = new Map(metaMap)
-      newMetaMap.set(sessionId, extractSessionMeta(updatedSession))
-      store.set(sessionMetaMapAtom, newMetaMap)
     })
 
     return cleanup
