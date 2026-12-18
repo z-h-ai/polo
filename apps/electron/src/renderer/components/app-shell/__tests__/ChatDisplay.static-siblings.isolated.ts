@@ -157,11 +157,18 @@ mock.module('@/components/app-shell/input', () => ({ ChatInputZone: ProbeInputZo
 const { TurnCard: RealTurnCard } = await import('../../../../../../../packages/ui/src/components/chat/TurnCard')
 const turnUtils = await import('../../../../../../../packages/ui/src/components/chat/turn-utils')
 const layout = await import('../../../../../../../packages/ui/src/lib/layout')
+// POO-420 moved InputErrorBoundary onto `@/lib/error-reporting`, whose load
+// path imports `loadChunkWithFreshUrl`/`pickChunkExport` from '@polo-ai/ui';
+// ChatDisplay pulls the composer's boundary in, so the mock must carry the
+// two helpers (real ones — LazyBoundary only depends on react/react-i18next/cn).
+const lazyBoundary = await import('../../../../../../../packages/ui/src/components/lazy/LazyBoundary')
 
 mock.module('@polo-ai/ui', () => ({
   ...turnUtils,
   ...layout,
   TurnCard: RealTurnCard,
+  loadChunkWithFreshUrl: lazyBoundary.loadChunkWithFreshUrl,
+  pickChunkExport: lazyBoundary.pickChunkExport,
   UserMessageBubble: ({ content }: any) => h('div', null, content),
   asRecord: (v: any) => v && typeof v === 'object' ? v : undefined,
   Spinner: noop, parseReadResult: noop, parseBashResult: noop, parseGrepResult: noop,

@@ -203,6 +203,8 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
     },
     // POO-421 B2: keyed per scope KEY (not the per-render scope object), so
     // the returned roster keeps ONE identity between real state changes —
-    // the panel element in ChatPage can memo on it.
-  }), [projected.loading, projected.errorKey, projected.totalActiveMembers, projected.viewerRole, projected.members, retry, scopeKey, search, visibleMembers])
+    // the panel element in ChatPage can memo on it. `query` is a dep because
+    // the raw text is returned verbatim (C10): even a whitespace-only edit
+    // must reach the controlled search box (and thus rebuild the object).
+  }), [projected.loading, projected.errorKey, projected.totalActiveMembers, projected.viewerRole, projected.members, query, retry, scopeKey, search, visibleMembers])
 }
