@@ -17,9 +17,9 @@
 #   - the watchdog sleeps in its own process group and the runner kills that
 #     group in the normal path too — no orphaned `sleep` left behind per
 #     completed file (a 362-file run used to leave ~152 of them)
-#   - INT/TERM take down the current bun group: setpgrp takes bun out of the
-#     foreground group, so Ctrl-C alone would kill the script and leave bun
-#     running
+#   - INT/TERM/HUP take down the current bun group: setpgrp takes bun out of
+#     the foreground group, so Ctrl-C alone would kill the script and leave
+#     bun running
 #   - a per-file summary prints at the end; any failure/timeout (bun OR the
 #     Windows powershell steps) → exit 1
 #
@@ -40,11 +40,11 @@ esac
 MARK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/poo417-isolated-watchdog.XXXXXX")"
 trap 'rm -rf "$MARK_DIR"' EXIT
 
-# Ctrl-C / TERM: bun runs in its own process group (setpgrp), so a signal to
-# the script's foreground group does not reach it — take the current groups
-# down here before exiting (TERM, brief grace, then KILL for the bun group so
-# TERM-ignoring grandchildren do not survive either). Guarded: empty outside a
-# running file.
+# Ctrl-C / TERM / SIGHUP: bun runs in its own process group (setpgrp), so a
+# signal to the script's foreground group does not reach it — take the current
+# groups down here before exiting (TERM, brief grace, then KILL for the bun
+# group so TERM-ignoring grandchildren do not survive either). Guarded: empty
+# outside a running file.
 current_pid=
 current_wpid=
 on_signal() {
@@ -58,6 +58,7 @@ on_signal() {
 }
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 total=0
 failed_files=()
@@ -76,10 +77,16 @@ run_one() {
   local test_file="$1"
   perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "$test_file" &
   local pid=$!
+  # Publish the pids to the signal handlers immediately: assigning them only
+  # after the barrier below leaves a ~ms window in which INT/TERM/HUP takes
+  # the script down while the handlers still see empty variables — bun (and
+  # the watchdog) would be left running, orphaned.
+  current_pid=$pid
   local mark="$MARK_DIR/t.$pid"
   perl -e 'setpgrp(0, 0); exec @ARGV' -- sh -c "$WATCHDOG_SH" \
     watchdog "$TIMEOUT_SECS" "$mark" "$pid" &
   local wpid=$!
+  current_wpid=$wpid
   # Barrier: the group kill below must never fire before the watchdog has
   # become its own group leader (a kill against a not-yet-existing group is
   # silently lost and the sleeper orphans). Busy-wait until the group exists
@@ -88,8 +95,6 @@ run_one() {
   until kill -0 -"$wpid" 2>/dev/null || ! kill -0 "$wpid" 2>/dev/null || [ "$n" -ge 100000 ]; do
     n=$((n + 1))
   done
-  current_pid=$pid
-  current_wpid=$wpid
   wait "$pid"
   local rc=$?
   current_pid=
