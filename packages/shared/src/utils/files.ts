@@ -537,6 +537,13 @@ export interface FileAttachment {
  * extraction shows the cannot-preview face). The raw converter error NEVER
  * crosses the wire — every failure maps onto a closed status set, and `ok`
  * text is already capped at the extractor's character limit.
+ *
+ * POO-413 review (N4): deliberately CLOSED. The caller-opted failure `reason`
+ * lives in the runner-LOCAL extension type
+ * (`LocalDocumentTextResult` in `document-text-runner.ts`), never here —
+ * this shape is re-exported toward the renderer (electron
+ * `src/shared/types.ts`), whose contract comment promises the raw error
+ * never crosses the wire.
  */
 export type ExtractDocumentTextResult =
   | { status: 'ok'; text: string; truncated: boolean }

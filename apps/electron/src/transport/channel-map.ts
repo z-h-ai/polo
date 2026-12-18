@@ -413,7 +413,7 @@ export const CHANNEL_MAP = {
   // POO-385: the upload engine — main-process streamed size+sha256 (prep),
   // the abort handle, and the throttled progress event stream.
   pcPrepareUpload: invokeCoded(RPC_CHANNELS.projectContext.PREPARE_UPLOAD),
-  pcCancelUpload: invoke(RPC_CHANNELS.projectContext.CANCEL_UPLOAD),
+  pcCancelUpload: invokeCoded(RPC_CHANNELS.projectContext.CANCEL_UPLOAD),
   onPcUploadProgress: listener(RPC_CHANNELS.projectContext.UPLOAD_PROGRESS),
   pcUpdateAsset: invokeCoded(RPC_CHANNELS.projectContext.UPDATE_ASSET),
   pcSetConfirmed: invokeCoded(RPC_CHANNELS.projectContext.SET_CONFIRMED),

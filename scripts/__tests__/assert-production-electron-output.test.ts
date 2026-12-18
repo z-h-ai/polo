@@ -22,18 +22,26 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  assertBootstrapEntryArtifact,
+  assertBootstrapEntryPoints,
   assertDocumentTextWorkerChunkInMainOutput,
   assertFirstScreenStaticClosureWithinBudget,
+  assertMainBundleBudgetAndMarkers,
   assertOfficePatchShapesInRendererOutput,
   assertPiAgentImageRuntimeInStagedOutput,
   assertRendererFontLicensesAreStaged,
   assertRendererHtmlFilesAreSelfContained,
+  BOOTSTRAP_ENTRY_MAX_BYTES,
+  BOOTSTRAP_ENTRY_POINT,
   collectFirstScreenStaticClosureFiles,
   collectRendererChunkFiles,
   DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
-  FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
+  extraMetadataMainOf,
   findPiAgentImageMarkerProblems,
+  FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES,
   FORBIDDEN_RENDERER_HTML_STRINGS,
+  MAIN_BUNDLE_MAX_BYTES,
+  MARKITDOWN_JS_MARKER,
   PI_AGENT_IMAGE_PATCH_FILE,
   RENDERER_FONT_LICENSE_FILES,
   RENDERER_FONT_LICENSES_RELATIVE_DIR,
@@ -259,15 +267,16 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     }
   })
 
-  it('passes on a chunk carrying the entry-unique marker beside a clean main.cjs', () => {
+  it('passes on a chunk carrying the entry-unique AND office-library markers beside a clean main.cjs', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
     try {
       const chunkPath = join(root, 'document-text-worker.cjs')
       // The minified REAL chunk keeps the entry's fail-loud literal (a string
-      // no minifier can drop) AND the `.parentPort` property access.
+      // no minifier can drop), the `.parentPort` property access, AND
+      // markitdown-js' own conversion literal (POO-413 review M2).
       writeFileSync(
         chunkPath,
-        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)")`,
+        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
       )
       writeFileSync(join(root, 'main.cjs'), '/* the main bundle never mentions the worker entry */')
       const result = assertDocumentTextWorkerChunkInMainOutput(root)
@@ -278,11 +287,30 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     }
   })
 
+  it('a chunk whose office-conversion library literal is gone fails (POO-413 review M2: stale rebuild without markitdown-js)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      // Entry marker present, office library NOT — the positive check must
+      // catch it (the negative direction of the M2 marker swap).
+      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      writeFileSync(join(root, 'main.cjs'), 'clean main bundle')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(
+        /no office-conversion library marker/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('the worker entry leaking INTO main.cjs turns the assertion red (reverse direction)', () => {
     const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
     try {
       const chunkPath = join(root, 'document-text-worker.cjs')
-      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      writeFileSync(
+        chunkPath,
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
+      )
       // Someone imported the worker entry into the main bundle: its parentPort
       // guard (and the marker literal) shipped inside main.cjs.
       writeFileSync(
@@ -300,7 +328,7 @@ describe('assert-production-electron-output (POO-318 document-text worker chunk)
     try {
       writeFileSync(
         join(root, 'document-text-worker.cjs'),
-        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`,
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}");var c=function(){return"${MARKITDOWN_JS_MARKER}"}`,
       )
       expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/Main bundle MISSING/)
     } finally {
@@ -529,6 +557,197 @@ describe('assert-production-electron-output (POO-399 pi agent image runtime)', (
       } finally {
         rmSync(root, { recursive: true, force: true })
       }
+    },
+  )
+})
+
+/**
+ * POO-413 (PERF-M4, review M2) — the main bundle budget (①), the
+ * office-library marker absence (②: markitdown-js' own literal, which
+ * survives minification — the old package-name marker lived only in esbuild
+ * banner comments and would idle on a minified build), and the bootstrap
+ * entry (③: artifact budget + BOTH entry points). One positive and one
+ * negative per assertion, on temp fixtures; the real built output is
+ * exercised when present (the full-build gate rides the electron:build tail
+ * via `--require-output`).
+ */
+describe('assert-production-electron-output (POO-413 main bundle budget + office-library marker)', () => {
+  it('① positive: a main.cjs under the budget without the marker passes, bytes returned', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-budget-ok-'))
+    try {
+      writeFileSync(join(root, 'main.cjs'), 'console.log("the office libraries live in the worker chunk now")')
+      const result = assertMainBundleBudgetAndMarkers(root)
+      expect(result.bytes).toBe('console.log("the office libraries live in the worker chunk now")'.length)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('① negative: a 40 MB fake main.cjs fails with the budget named (PERFM-07)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-budget-big-'))
+    try {
+      // 40 MB — above the 36 MB budget under either MB reading.
+      writeFileSync(join(root, 'main.cjs'), Buffer.alloc(40 * 1024 * 1024 + 123, 'x'))
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(
+        new RegExp(`over the size budget.*${String(MAIN_BUNDLE_MAX_BYTES)}`.replaceAll('(', '\\(').replaceAll(')', '\\)')),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('② positive: main.cjs content WITHOUT the office-library marker passes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-ok-'))
+    try {
+      writeFileSync(join(root, 'main.cjs'), 'const conversion = "on the worker thread"')
+      expect(() => assertMainBundleBudgetAndMarkers(root)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('② negative: a main.cjs carrying the markitdown-js literal fails (the library bundled back)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-marker-bad-'))
+    try {
+      // A minified bundle: the OLD package-name banner comment would be
+      // stripped here, but the library's own code literal cannot be.
+      writeFileSync(join(root, 'main.cjs'), `var u=function(){return"${MARKITDOWN_JS_MARKER}"}`)
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(
+        new RegExp(`office conversion library.*"${MARKITDOWN_JS_MARKER}"`),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when main.cjs is missing or empty (the negative cannot be skipped)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-budget-missing-'))
+    try {
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(/Main bundle MISSING/)
+      writeFileSync(join(root, 'main.cjs'), '')
+      expect(() => assertMainBundleBudgetAndMarkers(root)).toThrow(/Main bundle is EMPTY/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const realMainExists = existsSync(join(REPO_ROOT, 'apps/electron/dist/main.cjs'))
+
+  it.skipIf(!realMainExists)(
+    'the REAL built main.cjs passes the budget and marker assertions',
+    () => {
+      const result = assertMainBundleBudgetAndMarkers(join(REPO_ROOT, 'apps/electron/dist'))
+      expect(result.bytes).toBeLessThanOrEqual(MAIN_BUNDLE_MAX_BYTES)
+      expect(result.bytes).toBeGreaterThan(0)
+    },
+  )
+})
+
+describe('assert-production-electron-output (POO-413 bootstrap entry artifact + entry points)', () => {
+  it('③ positive: a small entry.cjs beside the output and BOTH entry points pass', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-ok-'))
+    const repo = mkdtempSync(join(tmpdir(), 'poo413-entry-ok-repo-'))
+    try {
+      const entrySource = 'require(require("path").join(__dirname,"main.cjs"))'
+      writeFileSync(join(root, 'entry.cjs'), entrySource)
+      const entry = assertBootstrapEntryArtifact(root)
+      expect(entry.bytes).toBe(entrySource.length)
+      expect(entry.path).toBe(join(root, 'entry.cjs'))
+
+      mkdirSync(join(repo, 'apps', 'electron'), { recursive: true })
+      writeFileSync(
+        join(repo, 'apps/electron/package.json'),
+        `${JSON.stringify({ name: '@polo-ai/electron', main: BOOTSTRAP_ENTRY_POINT }, null, 2)}\n`,
+      )
+      writeFileSync(
+        join(repo, 'apps/electron/electron-builder.yml'),
+        'appId: com.poloai.app\nextraMetadata:\n  # a comment the parser must skip\n  main: dist/entry.cjs\nmac:\n  category: public.app-category.productivity\n',
+      )
+      expect(() => assertBootstrapEntryPoints(repo)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: a MISSING entry.cjs fails closed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-missing-'))
+    try {
+      expect(() => assertBootstrapEntryArtifact(root)).toThrow(/Bootstrap entry MISSING/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: an entry over the 8 KB budget fails (the main bundle must not be inlined)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-big-'))
+    try {
+      writeFileSync(join(root, 'entry.cjs'), Buffer.alloc(BOOTSTRAP_ENTRY_MAX_BYTES + 1, 'x'))
+      expect(() => assertBootstrapEntryArtifact(root)).toThrow(/over its budget/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: an entry that no longer references main.cjs fails', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo413-entry-stale-'))
+    try {
+      writeFileSync(join(root, 'entry.cjs'), 'console.log("wrong chunk")')
+      expect(() => assertBootstrapEntryArtifact(root)).toThrow(/does not reference the main bundle/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: a package.json main pointing at the old main bundle fails', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'poo413-entry-pkg-'))
+    try {
+      mkdirSync(join(repo, 'apps', 'electron'), { recursive: true })
+      writeFileSync(
+        join(repo, 'apps/electron/package.json'),
+        `${JSON.stringify({ name: '@polo-ai/electron', main: 'dist/main.cjs' }, null, 2)}\n`,
+      )
+      writeFileSync(join(repo, 'apps/electron/electron-builder.yml'), 'extraMetadata:\n  main: dist/entry.cjs\n')
+      expect(() => assertBootstrapEntryPoints(repo)).toThrow(
+        /package\.json main is "dist\/main\.cjs", expected "dist\/entry\.cjs"/,
+      )
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('③ negative: an electron-builder.yml extraMetadata.main pointing elsewhere fails', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'poo413-entry-yml-'))
+    try {
+      mkdirSync(join(repo, 'apps', 'electron'), { recursive: true })
+      writeFileSync(
+        join(repo, 'apps/electron/package.json'),
+        `${JSON.stringify({ name: '@polo-ai/electron', main: BOOTSTRAP_ENTRY_POINT }, null, 2)}\n`,
+      )
+      writeFileSync(join(repo, 'apps/electron/electron-builder.yml'), 'extraMetadata:\n  main: dist/main.cjs\n')
+      expect(() => assertBootstrapEntryPoints(repo)).toThrow(/extraMetadata\.main is "dist\/main\.cjs"/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('extraMetadataMainOf parses the block, skips comments, stops at the next key', () => {
+    expect(extraMetadataMainOf('extraMetadata:\n  # note\n  main: dist/entry.cjs\nmac:\n  icon: x.icns\n')).toBe('dist/entry.cjs')
+    expect(extraMetadataMainOf('other:\n  key: v\n')).toBeNull()
+    expect(extraMetadataMainOf('extraMetadata:\n  files:\n    - dist/**/*\n')).toBeNull()
+  })
+
+  const realRepoFilesExist =
+    existsSync(join(REPO_ROOT, 'apps/electron/package.json')) &&
+    existsSync(join(REPO_ROOT, 'apps/electron/electron-builder.yml'))
+  const realEntryExists = existsSync(join(REPO_ROOT, 'apps/electron/dist/entry.cjs'))
+
+  it.skipIf(!realRepoFilesExist || !realEntryExists)(
+    'the REAL repo entry points and REAL built entry pass',
+    () => {
+      expect(() => assertBootstrapEntryPoints(REPO_ROOT)).not.toThrow()
+      const entry = assertBootstrapEntryArtifact(join(REPO_ROOT, 'apps/electron/dist'))
+      expect(entry.bytes).toBeLessThanOrEqual(BOOTSTRAP_ENTRY_MAX_BYTES)
     },
   )
 })

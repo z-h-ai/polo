@@ -508,6 +508,25 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // POO-413 (PERF-M1): the bootstrap entry builds as its own chunk next to
+  // main.cjs — it is what Electron actually loads (package.json `main`), and
+  // it requires main.cjs from its own directory after enabling the compile
+  // cache. Dev needs it just like production.
+  const entryCjsPath = join(DIST_DIR, "entry.cjs");
+  if (existsSync(entryCjsPath)) rmSync(entryCjsPath);
+  const entryResult = await runEsbuild(
+    "apps/electron/src/main/entry.ts",
+    "apps/electron/dist/entry.cjs",
+  );
+  if (!entryResult.success) {
+    console.error("❌ Bootstrap entry build failed:", entryResult.error);
+    process.exit(1);
+  }
+  if (!(await verifyJsFile(entryCjsPath)).valid) {
+    console.error("❌ entry.cjs is invalid");
+    process.exit(1);
+  }
+
   // Wait for files to stabilize (filesystem flush)
   console.log("⏳ Waiting for build files to stabilize...");
   const [mainStable, preloadStable, toolbarPreloadStable, overlayPreloadStable, fileTabPreloadStable] = await Promise.all([
@@ -611,6 +630,22 @@ async function main(): Promise<void> {
   await documentTextWorkerContext.watch();
   esbuildContexts.push(documentTextWorkerContext);
   console.log("👀 Watching document-text worker...");
+
+  // 2c. Bootstrap-entry watcher (POO-413) — separate chunk, separate watcher:
+  // an entry-source change rebuilds only the tiny bootstrap, never the whole
+  // main bundle.
+  const entryContext = await esbuild.context({
+    entryPoints: [join(ROOT_DIR, "apps/electron/src/main/entry.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: join(ROOT_DIR, "apps/electron/dist/entry.cjs"),
+    external: ["electron"],
+    logLevel: "info",
+  });
+  await entryContext.watch();
+  esbuildContexts.push(entryContext);
+  console.log("👀 Watching bootstrap entry...");
 
   // 3. Preload watcher (using esbuild watch API)
   const preloadContext = await esbuild.context({

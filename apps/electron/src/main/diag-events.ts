@@ -16,6 +16,7 @@
  */
 import { app } from 'electron'
 import { arch, platform, release } from 'os'
+import { isAbsolute, relative } from 'path'
 import type { EventSink } from '@polo-ai/server-core/transport'
 import { classifyAdminClientIdentity, setAdminClientIdentity } from '@polo-ai/shared/admin'
 import {
@@ -26,6 +27,7 @@ import {
   type DiagPrevRunExit,
 } from '@polo-ai/shared/diagnostics'
 import { RPC_CHANNELS, type UpdateInfo } from '../shared/types'
+import { consumeCompileCacheHandoff } from './compile-cache'
 
 let lastUpdateStage: string | null = null
 
@@ -41,6 +43,48 @@ export interface DiagRunStart {
  */
 export function initDiagEvents(): DiagRunStart {
   return startDiagRun(currentDiagAppInfo())
+}
+
+/**
+ * POO-413 review (L10): the diagnostic log must not carry an absolute cache
+ * directory (it contains the account name). A directory UNDER the user data
+ * directory is recorded relative to it (`node-compile-cache/<v8-tag>`,
+ * `instance-N/node-compile-cache/…`); anything else — or an unavailable data
+ * directory — drops the field entirely, leaving the status code to tell the
+ * outcome.
+ */
+function userDataRelativeDir(dir: string): string | undefined {
+  try {
+    const rel = relative(app.getPath('userData'), dir)
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined
+    return rel
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * POO-413 (PERF-M1): the bootstrap entry (dist/entry.cjs) enabled the V8
+ * compile cache BEFORE the main bundle could load — the outcome crossed the
+ * bundle boundary as an in-process handoff (see compile-cache.ts), because
+ * the diagnostic-log writer is only usable from here (after
+ * `initDiagEvents`) and cannot fit the entry's size budget. Consumes the
+ * handoff and writes the whitelisted `compile_cache_status` record — the
+ * status code, the data-directory-relative cache directory (L10) and, on a
+ * failure, the errno reason code only (never the raw message, N4) — never
+ * any other content.
+ */
+export function recordStartupCompileCacheStatus(): void {
+  const handoff = consumeCompileCacheHandoff()
+  if (!handoff) return
+  writeDiagEvent({
+    event: 'compile_cache_status',
+    status: handoff.status,
+    dir: handoff.dir === undefined ? undefined : userDataRelativeDir(handoff.dir),
+    // The handoff's reason is already a bare errno code; the key is omitted
+    // entirely when there is none, like `dir` above.
+    ...(handoff.reason === undefined ? {} : { reason: handoff.reason }),
+  })
 }
 
 /**

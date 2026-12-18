@@ -8,7 +8,12 @@
  *                        own project dir under ~/Polo/项目文件, user-selected
  *                        working directory, attachments, user-designated paths
  * - `personal-folders` — Desktop / Documents / Downloads and non-startup
- *                        /Volumes mounts → confirm card on first access
+ *                        /Volumes mounts → confirm card on first access,
+ *                        but ONLY in ask mode with a user present (POO-412);
+ *                        in the other modes an attended session passes
+ *                        through without a card, and unattended sessions
+ *                        are denied by the agent (the classifier itself
+ *                        stays mode-agnostic)
  * - `app-data`         — other apps' containers & cloud drives (macOS only)
  *                        → silent block
  * - `other-project-files` — ~/Polo/项目文件 outside the session's own project
@@ -64,14 +69,18 @@ const APP_DATA_LIBRARY_SUFFIXES = [
   'Library/Application Support/AddressBook',
 ] as const;
 
-/** Guidance text returned to the model (exact wording from the card Spec). */
+/**
+ * Guidance text returned to the model (POO-412: wording kept in sync with
+ * the system prompt — no "Polo asks the user once" promise; tests assert
+ * `blanketScan` and `unattended` verbatim).
+ */
 export const LOCAL_ACCESS_GUIDANCE = {
   blanketScan:
     'Blocked by Polo: this command would search the whole home directory ' +
     '(or a whole-disk or app-data location). Do not retry with another broad path. ' +
     "Look inside the session folder, the attached files, the working directory and the project's own files first. " +
-    'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads ' +
-    '(Polo asks the user once). Otherwise ask the user where the file is.',
+    'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads. ' +
+    'Otherwise ask the user where the file is.',
   appData: (path: string, operand?: string) =>
     `Blocked by Polo: "${path}" belongs to another app or a cloud drive container. ` +
     'Polo only reads it when the user explicitly provides it. Do not work around this. ' +
@@ -2025,28 +2034,431 @@ export function deriveLastCdTarget(command: string, ctx?: LocalAccessScopeContex
 }
 
 /**
+ * POO-412: ASCII punctuation after which a path spelling may start inside a
+ * whitespace token. Fullwidth punctuation and any non-ASCII character are
+ * boundaries too (see {@link isDesignationBoundaryChar}). ASCII `:` is
+ * deliberately absent — URLs (`https://…`) must not be split into
+ * `/`-leading fragments, and `file:/…` stays whole (a known limitation).
+ */
+const DESIGNATION_START_DELIMITERS = new Set([';', ',', '(', ')', '[', ']', '{', '}', '"', "'", '`']);
+
+/**
+ * POO-412 (review R1): whether a character can BEGIN a path spelling —
+ * checked on the candidate start BEFORE anything is sliced, so a 50k-char
+ * CJK token costs one O(n) scan instead of an O(n²) slice-and-test at every
+ * offset. Letters admit drive-letter spellings (`C:/…`); `isPathLikeToken`
+ * filters the false positives downstream.
+ */
+function canBeginAPath(ch: string): boolean {
+  return ch === '/' || ch === '~' || ch === '$' || ch === '%' || /^[A-Za-z]$/.test(ch);
+}
+
+/**
+ * POO-412 (review R1): whether a path may start right AFTER this character
+ * inside a whitespace token — after a delimiter punctuation character, or
+ * after any non-ASCII character (covers CJK glued directly onto a path,
+ * e.g. `帮我看~/Downloads/a.pdf`, with no punctuation at all).
+ */
+function isDesignationBoundaryChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code >= 128) return true;
+  return DESIGNATION_START_DELIMITERS.has(ch);
+}
+
+/**
+ * POO-412 (review R3): upper bound for ONE candidate slice. A real path
+ * spelling never exceeds PATH_MAX (4096 on Linux, 1024 on macOS). Under the
+ * one-path-run scan every start also advances the resume pointer past the
+ * consumed run (by the whole window when the run fills it), so a
+ * pathological token (`是/否` repeated thousands of times) costs
+ * O(window) per start and at most ~n/window starts instead of an O(n²)
+ * slice-and-test at every interior offset. Whole path-shaped tokens are
+ * exempt (a single candidate, already linear).
+ */
+const MAX_DESIGNATION_SLICE = 4096;
+
+/**
+ * POO-412 (review R4): fullwidth clause punctuation. Review R5 pinned its
+ * two roles inside {@link endOfPathRun}: a mark directly followed by a path
+ * start (`a.txt，~/Documents/b.txt`) — or met inside a run that has not
+ * seen an ASCII letter/digit yet (`是/否的问题，文件在…`) — SEPARATES and
+ * ends the path before it, while a mark whose glued prose continues a
+ * spelling belongs to the NAME (`移动硬盘：备份/…`, `会议纪要：第3版.docx`,
+ * `Backup。旧/…`).
+ */
+const DESIGNATION_CLAUSE_PUNCTUATION = new Set(['，', '。', '；', '：', '！', '？', '、']);
+
+/**
+ * POO-412 (review R4): ASCII brackets stay matched INSIDE a path run — they
+ * are filename characters (`~/a[1].pdf`, `a(1).pdf`, `{x}/y`). An UNMATCHED
+ * closing bracket belongs to the outer text closing around the path
+ * (`(~/Desktop/a.txt)`) and ends the run before it. Fullwidth brackets
+ * never participate: they are ordinary non-ASCII run characters.
+ */
+const DESIGNATION_OPEN_BRACKETS = new Set(['(', '[', '{']);
+const DESIGNATION_CLOSE_TO_OPEN: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+
+/**
+ * POO-412 (review R5): the three ASCII characters a path spelling may START
+ * with — `/…`, `~/…`, `$HOME/…`. Met directly after a clause mark inside a
+ * run, the mark is a separator, not part of the name.
+ */
+const DESIGNATION_PATH_START_CHARS = new Set(['/', '~', '$']);
+
+/** Whether `ch` (possibly past the end of the slice) can begin a spelling. */
+function isDesignationPathStartChar(ch: string | undefined): boolean {
+  return ch !== undefined && DESIGNATION_PATH_START_CHARS.has(ch);
+}
+
+/**
+ * POO-412 (review R5): a character that CONTINUES a path spelling once it
+ * has started — `/`, an ASCII letter/digit, `.`, `_` or `-`. Everything
+ * else is decided by the rules of {@link endOfPathRun} (clause punctuation,
+ * brackets, quotes) or is prose.
+ */
+const DESIGNATION_PATH_CONTINUATION = /[A-Za-z0-9/._-]/;
+
+/** Whether `ch` (possibly past the end of the slice) continues a spelling. */
+function isDesignationPathContinuation(ch: string | undefined): boolean {
+  return ch !== undefined && DESIGNATION_PATH_CONTINUATION.test(ch);
+}
+
+/**
+ * POO-412 (review R5): characters that may appear INSIDE a path name —
+ * continuations plus the home spellings (`~`, `$`) and the Windows/URL
+ * leftovers (`%`, `:`). {@link endOfPathRun} rule 2 uses this to tell a NEW
+ * `~`/`$` spelling from one glued onto a name.
+ */
+const DESIGNATION_NAME_CHARS = /[A-Za-z0-9/._~$%:-]/;
+
+/**
+ * ASCII letters and digits — the only characters that arm the prose cut of
+ * {@link endOfPathRun} (a run with none of them seen yet is natural
+ * language around a slash, `是/否的问题，…`).
+ */
+const DESIGNATION_ASCII_ALNUM = /[A-Za-z0-9]/;
+
+/**
+ * POO-412 (review R5): a text ending in an EXTENSION — a dot plus 1-8
+ * ASCII letters. When the text before a cut position ends like this the
+ * file name is already complete and whatever follows is prose
+ * (`~/Desktop/a.pdf的内容`).
+ */
+const DESIGNATION_FILE_EXTENSION = /\.[A-Za-z]{1,8}$/;
+
+/**
+ * POO-412 (review R5): skip the prose that starts at `s[i]` and return the
+ * index of the first character after it. Prose here means contiguous
+ * non-ASCII text that is not clause punctuation, plus any ASCII bracket
+ * group or quoted group directly glued to it (the way a Chinese sentence
+ * wraps a parenthetical or a quoted word). Reaching the end of `s` inside
+ * such a group (unclosed bracket, unclosed quote) consumes the rest.
+ */
+function skipProse(s: string, i: number): number {
+  for (;;) {
+    const ch = s[i] ?? '';
+    if (ch.charCodeAt(0) >= 128 && !DESIGNATION_CLAUSE_PUNCTUATION.has(ch)) {
+      i++;
+      continue;
+    }
+    if (DESIGNATION_OPEN_BRACKETS.has(ch)) {
+      let depth = 1;
+      i++;
+      while (i < s.length && depth > 0) {
+        const inner = s[i] ?? '';
+        if (DESIGNATION_OPEN_BRACKETS.has(inner)) {
+          depth++;
+        } else if (DESIGNATION_CLOSE_TO_OPEN[inner] !== undefined) {
+          depth--;
+        }
+        i++;
+      }
+      // An unclosed group swallows the remainder of the string.
+      if (depth > 0) return s.length;
+      continue;
+    }
+    if (DESIGNATION_CLOSE_TO_OPEN[ch] !== undefined) {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < s.length && s[i] !== quote) i++;
+      if (i >= s.length) return s.length;
+      i++;
+      continue;
+    }
+    return i;
+  }
+}
+
+/**
+ * POO-412 (review R4, R5): where does the ONE path run that STARTS at
+ * `slice[0]` end? Returns `[end, resumeAt)` — `end` is the exclusive index
+ * of the run (its clean prefix is `slice.slice(0, end)`), `resumeAt` the
+ * index where scanning for the NEXT path may continue (`slice.length` when
+ * the run swallowed the whole slice: no further start in this token).
+ *
+ * The scan walks the slice once and ends the run at PROSE, never inside a
+ * name. Per character:
+ * - ASCII letters/digits are name characters and arm the prose cut;
+ * - a `~`/`$` whose previous character is NOT a name character starts a NEW
+ *   path (`~` never sits mid-name in a real spelling: `…a.pdf~/Documents/…`,
+ *   `and(~/Documents/b.txt)`);
+ * - opening ASCII brackets are filename characters until matched;
+ * - a closing bracket that matches the innermost open one is part of the
+ *   name (`~/a[1].pdf`, `备份(旧)/x`); with nothing open it closes a group
+ *   opened BEFORE the path (`(~/Desktop/a.txt)and…`); mismatched with a
+ *   continuation character following, it stays inside the name (`a(1]/…`);
+ * - an ASCII quote stays inside a quoted name when a continuation character
+ *   follows (`~/Desktop/"a"/x.pdf` — the main loop strips it from the clean
+ *   prefix), otherwise it ends the run;
+ * - any other ASCII character is a name character;
+ * - clause punctuation ends the run when directly followed by a path start
+ *   (`a.txt，~/Documents/b.txt`) or when no ASCII letter/digit was seen yet
+ *   (`是/否的问题，文件在…`); otherwise {@link skipProse} skips the glued
+ *   prose and the mark is part of the name exactly when that prose
+ *   continues a spelling (`移动硬盘：备份/…`, `会议纪要：第3版.docx`);
+ * - a non-ASCII run preceded by a non-alphanumeric belongs to the name
+ *   (`/备份盘/`, `（终稿）`, `【紧急】`); preceded by an ASCII letter/digit
+ *   it is the PROSE CUT: an extension ending before the cut (`a.pdf的…`),
+ *   a following clause mark (`报告.pdf，谢谢`) or prose that does not
+ *   continue a spelling all end the run, while `Desktop旧/`, `备份(旧)/`,
+ *   `Backup盘/` continue the name.
+ *
+ * Reaching the slice end means the entire slice is one run.
+ *
+ * Returns `[end, resumeAt, endsAtQuoteOrEmptyBracket]`. The third flag is
+ * true ONLY for the two cuts that can leave a clean prefix ending in `/`
+ * right after a folder whose parent the user never spelled on its own: an
+ * ASCII quote with no path continuation after it, or a closing bracket with
+ * nothing left open (`~/Desktop/"报告.pdf"` → prefix `~/Desktop/`). The
+ * main loop skips registering that bare parent (POO-412 review); every
+ * other end reason reports false.
+ */
+function endOfPathRun(slice: string): [number, number, boolean] {
+  // Stack of currently open ASCII brackets inside the run, and whether an
+  // ASCII letter/digit has been seen so far (arms the prose cut).
+  const openBrackets: string[] = [];
+  let seenAlnum = false;
+  for (let j = 1; j < slice.length; j++) {
+    const ch = slice[j] ?? '';
+    const prev = slice[j - 1] ?? '';
+    // ASCII letters/digits: name characters.
+    if (DESIGNATION_ASCII_ALNUM.test(ch)) {
+      seenAlnum = true;
+      continue;
+    }
+    // A home spelling whose previous character is not a name character is
+    // the start of a NEW path — the run ends right before it.
+    if ((ch === '~' || ch === '$') && !DESIGNATION_NAME_CHARS.test(prev)) return [j, j, false];
+    if (DESIGNATION_OPEN_BRACKETS.has(ch)) {
+      openBrackets.push(ch);
+      continue;
+    }
+    const matchingOpen = DESIGNATION_CLOSE_TO_OPEN[ch];
+    if (matchingOpen !== undefined) {
+      // A bracket that closes the innermost open one is part of the name.
+      if (openBrackets[openBrackets.length - 1] === matchingOpen) {
+        openBrackets.pop();
+        continue;
+      }
+      // With nothing open it closes a group opened before this path — one
+      // of the two cuts flagged to the main loop: a folder spelling still
+      // open here (`(~/Desktop/)…`) leaves a clean prefix ending in `/`,
+      // i.e. exactly the bare parent folder.
+      if (openBrackets.length === 0) return [j, j + 1, true];
+      // Mismatched but a continuation follows: a name like `a(1]/…`.
+      if (isDesignationPathContinuation(slice[j + 1])) continue;
+      return [j, j + 1, false];
+    }
+    // An ASCII quote belongs to a quoted name when a continuation
+    // character follows; otherwise it ends the run before the quote — the
+    // other cut flagged to the main loop: a folder spelling still open here
+    // (`~/Desktop/"报告…`) leaves a clean prefix ending in `/`, i.e.
+    // exactly the bare parent folder.
+    if (ch === '"' || ch === "'" || ch === '`') {
+      if (isDesignationPathContinuation(slice[j + 1])) continue;
+      return [j, j + 1, true];
+    }
+    // Any other ASCII character is a name character.
+    if (ch.charCodeAt(0) < 128) continue;
+    if (DESIGNATION_CLAUSE_PUNCTUATION.has(ch)) {
+      // A mark directly before a spelling separates the sentence.
+      if (isDesignationPathStartChar(slice[j + 1])) return [j, j + 1, false];
+      // No letter/digit seen yet: natural language around a slash.
+      if (!seenAlnum) return [j, j + 1, false];
+      // The prose after the mark decides: when the text before the mark
+      // already ends in an extension, or the skipped prose does not
+      // continue a spelling, the mark separates the sentence.
+      const m = skipProse(slice, j + 1);
+      if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j)) || !isDesignationPathContinuation(slice[m])) return [j, m, false];
+      // `移动硬盘：备份/…` — the mark is part of the name.
+      j = m - 1;
+      continue;
+    }
+    // A contiguous non-ASCII run that is not clause punctuation. A cut
+    // position needs an ASCII letter/digit right before the run — CJK
+    // after a slash or punctuation inside a filename is never one.
+    let runEnd = j;
+    while (runEnd < slice.length) {
+      const runChar = slice[runEnd] ?? '';
+      if (runChar.charCodeAt(0) < 128 || DESIGNATION_CLAUSE_PUNCTUATION.has(runChar)) break;
+      runEnd++;
+    }
+    if (!DESIGNATION_ASCII_ALNUM.test(prev)) {
+      // `/备份盘/`, `（终稿）`, `【紧急】` — part of the name.
+      j = runEnd - 1;
+      continue;
+    }
+    // The cut: the file name is already complete (`a.pdf的内容`).
+    if (DESIGNATION_FILE_EXTENSION.test(slice.slice(0, j))) return [j, runEnd, false];
+    // A separator follows the prose run (`报告.pdf，谢谢`).
+    if (DESIGNATION_CLAUSE_PUNCTUATION.has(slice[runEnd] ?? '')) return [j, runEnd, false];
+    // Skip any bracket/quote groups glued to the prose run.
+    const m = skipProse(slice, runEnd);
+    if (!isDesignationPathContinuation(slice[m])) return [j, m, false];
+    // `Desktop旧/`, `备份(旧)/`, `Backup盘/` — part of the name.
+    j = m - 1;
+  }
+  return [slice.length, slice.length, false];
+}
+
+/**
  * POO-365 unit 2: extract the path-shaped words of a HUMAN-WRITTEN message
  * (rule 01 — "在人写的消息里贴出它的完整路径"). Purely lexical; the caller
  * feeds the result into a session {@link DesignationStore}. Only strict path
  * spellings count (`/…`, `~/…`, `$HOME/…`, `$USER/…`, `%USERPROFILE%…`,
  * drive letters) — natural-language mentions of a folder never match.
+ *
+ * POO-412 (review R4, R5): the scan is ONE PATH RUN AT A TIME. A run may
+ * begin (a) at the start of a whitespace token whose beginning is already a
+ * path spelling — that token (quote-stripped) is designated whole — or (b)
+ * mid-token after a boundary character ({@link isDesignationBoundaryChar})
+ * when the character there can begin a spelling ({@link canBeginAPath}).
+ * From its start the run extends to where {@link endOfPathRun} says the
+ * spelling ends — at PROSE, not inside the name: glued text after a
+ * completed extension (`a.pdf的内容，重点看第1章`) or a separator clause
+ * mark ends the run, CJK that continues a name (`备份(旧)/`, `Desktop旧/`)
+ * does not, and an earlier `中文/中文` fragment cannot swallow a later
+ * spelling (`是/否的问题，文件在~/Desktop/a.pdf`). NO new start is
+ * generated inside the consumed range (the resume pointer): one run yields
+ * at most two candidates — the whole run (inert when it carries glued
+ * prose) and its clean prefix (quotes stripped). Fullwidth brackets inside
+ * a filename are filename characters, so a pasted spelling like
+ * `~/Desktop/【紧急】报告.pdf` designates the FILE, and a volume-prefixed
+ * home spelling (`/Volumes/备份盘/Users/<user>/Desktop`) cannot
+ * re-designate `/Users/<user>/Desktop` as a second path.
+ *
+ * Accepted tradeoffs (conservative direction):
+ * - Two absolute spellings glued by a bare CJK conjunction with no space and
+ *   no punctuation (`/Users/me/a.pdf和/Users/me/b.pdf`) count as ONE run and
+ *   designate nothing usable — literally indistinguishable from a name like
+ *   `Backup盘/Users/me/Documents`. `~/` spellings are unaffected (the
+ *   conjunction is prose before the next run).
+ * - A path followed directly by CJK prose (`检查一下~/Desktop有没有多余文件`)
+ *   DOES designate `~/Desktop` — the user wrote that folder's spelling
+ *   verbatim, which is exactly what rule 01/17 mean by a designation.
+ *
+ * The home directory itself and any of its ancestors (`~`, `~/`, `$HOME`,
+ * `/Users`, `/`, …) are NEVER returned — such a spelling in a sentence would
+ * otherwise designate the whole home territory and silently disable the
+ * guard inside it. Concrete paths UNDER home keep designating. Attachments
+ * and the selected working directory enter the store through the user's
+ * explicit action elsewhere and are unaffected.
  */
 export function extractDesignatedPathTokens(text: string): string[] {
   try {
     if (!text || typeof text !== 'string') return [];
     const out: string[] = [];
     const seen = new Set<string>();
-    for (const rawToken of text.split(/\s+/)) {
-      // Trailing delimiters (ASCII and fullwidth) ride along when a message
-      // glues punctuation onto the path; the path itself ends before them.
-      const token = stripSurroundingQuotes(rawToken).replace(/[.,;:!?)\]}'"，。；！？、：）】」』》]+$/u, '');
-      if (!token || !isPathLikeToken(token)) continue;
+    // Trailing delimiters (ASCII and fullwidth) ride along when a message
+    // glues punctuation onto the path; the path itself ends before them.
+    // Review R2: closing curly quotes, the closing angle quote and the
+    // backtick strip too (opening marks are boundaries / pre-split already).
+    const trailing = /[.,;:!?)\]}'"`，。；！？、：）】」』》〉”’]+$/u;
+    const register = (candidate: string, requireDeep: boolean): void => {
+      const token = stripSurroundingQuotes(candidate).replace(trailing, '');
+      if (!token || !isPathLikeToken(token)) return;
+      // Review R3: cheap pre-filter for LONG candidates before the (more
+      // expensive) normalization — a 500+ character run without a single
+      // ASCII alphanumeric is prose around slashes (`是/否是/否…`), never a
+      // path spelling. Short candidates keep the exact checks below.
+      if (token.length > 512 && !/[A-Za-z0-9]/.test(token)) return;
       const norm = normalizeAccessPath(token);
-      if (!norm || !isAbsoluteLike(norm) || norm === '/') continue;
+      if (!norm || !isAbsoluteLike(norm) || norm === '/') return;
+      // Review O3: a drive root (`C:/`, `C:\`) designates an entire disk.
+      if (/^[A-Za-z]:\/$/.test(norm)) return;
+      // Review R1: a normalized candidate without a single ASCII
+      // alphanumeric (`/否` out of `是/否`) is natural language around a
+      // slash, not a path spelling.
+      if (!/[A-Za-z0-9]/.test(norm)) return;
+      // Review R1: a path may only START mid-token when the fragment is a
+      // real location — a root-level remainder cut out of prose (`/baz` out
+      // of a URL's `(bar)/baz`, `/否` out of `是/否`) designates nothing.
+      // A pasted whole spelling (`/tmp`) keeps designating.
+      if (requireDeep && norm.split('/').filter(Boolean).length < 2) return;
+      // POO-412: never designate a home root or anything ABOVE it —
+      // `isLocalPathWithin(homeRoot, norm)` is true exactly when `norm` is
+      // the home root itself or one of its ancestors.
+      if (homeRoots().some((h) => isLocalPathWithin(h, norm))) return;
       const key = foldPath(norm);
-      if (seen.has(key)) continue;
+      if (seen.has(key)) return;
       seen.add(key);
       out.push(norm);
+    };
+    for (const rawToken of text.split(/\s+/)) {
+      if (!rawToken) continue;
+      // Review R4: a whitespace token that BEGINS with a path spelling is
+      // ONE path run — fullwidth brackets/parentheses are legal filename
+      // characters (`~/Desktop/【紧急】报告.pdf`). Its first run works on the
+      // quote-stripped text; interior runs continue on the raw token.
+      const whole = stripSurroundingQuotes(rawToken);
+      const wholeIsPath = !!whole && isPathLikeToken(whole);
+      // Positions below `resume` sit inside a run an earlier start already
+      // consumed — this is what kills twin paths: one spelling never spawns
+      // a second candidate for its home-territory tail.
+      let resume = 0;
+      for (let i = 0; i < rawToken.length; i++) {
+        if (i < resume) continue;
+        const atWholeStart = i === 0 && wholeIsPath;
+        if (!atWholeStart && !(i > 0 && isDesignationBoundaryChar(rawToken[i - 1] ?? '') && canBeginAPath(rawToken[i] ?? ''))) continue;
+        const useWhole = atWholeStart && whole !== rawToken;
+        // The whole-token start slices the quote-stripped text; interior
+        // starts slice the raw token at their own offset. Either way the
+        // slice is windowed — a real spelling never exceeds PATH_MAX and
+        // the resume pointer skips what a window drops.
+        const base = useWhole ? whole : rawToken;
+        const sliceStart = useWhole ? 0 : i;
+        const slice = base.slice(sliceStart, Math.min(base.length, sliceStart + MAX_DESIGNATION_SLICE));
+        let [end, resumeAt, endsAtQuoteOrEmptyBracket] = endOfPathRun(slice);
+        // Review R5: a run that fills the window owns the rest of the
+        // token — the tail the window dropped is the inert remainder of
+        // the SAME run, so scanning must not resume inside it.
+        if (sliceStart + slice.length < base.length && end >= slice.length) {
+          resumeAt = base.length - sliceStart;
+        }
+        // The whole run is designated (a no-op when register's filters
+        // reject it); the clean prefix is the actual path spelling — with
+        // glued prose cut off (`~/Downloads/a.pdf的内容`) and ASCII quotes
+        // stripped out of a quoted name (`~/Desktop/"a"/x.pdf`).
+        register(slice, !atWholeStart);
+        const clean = slice.slice(0, end).replace(/["'`]/g, '');
+        // POO-412 review: ONLY when the run ended at an ASCII quote (no
+        // continuation followed) or at an empty-stack closing bracket can
+        // `clean` be just the folder spelling with its trailing `/`
+        // (`~/Desktop/"报告.pdf"` → `~/Desktop/`). Registering it would
+        // designate exactly the PARENT folder, which the user never spelled
+        // — fail-open — so the prefix is skipped in exactly that case.
+        // Every other end reason keeps it: a clause mark after the folder's
+        // `/` (`~/Desktop/，谢谢`) still names the folder the user wrote.
+        const cleanIsBareParent = endsAtQuoteOrEmptyBracket && clean.endsWith('/');
+        if (!cleanIsBareParent && (end < slice.length || clean !== slice.slice(0, end))) register(clean, !atWholeStart);
+        // `resume` stays in RAW-token coordinates: a quote-wrapped whole
+        // spelling sits at an offset inside the raw token.
+        resume = (useWhole ? rawToken.indexOf(whole) : i) + resumeAt;
+      }
     }
     return out;
   } catch (error) {

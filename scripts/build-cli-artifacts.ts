@@ -80,6 +80,32 @@ if (!serverBuild.success) {
   throw new AggregateError(serverBuild.logs, 'Headless server bundle build failed')
 }
 
+// POO-413 (PERF-M2): the document-text conversion worker must sit BESIDE
+// polo-server.js — the runner resolves the chunk via `__dirname` — so the
+// standalone server's attachment conversions (and file:extract-document-text)
+// run on the same worker pipeline as the electron app instead of falling back
+// to the in-thread converter. Same esbuild args as the electron main build's
+// worker chunk (scripts/electron-build-main.ts) so both hosts run the same
+// bytes; the chunk is NOT a manifest artifact (the manifest contract lists
+// the CLI/server bundles only).
+const serverWorkerOut = join(serverDir, 'document-text-worker.cjs')
+const workerBuild = Bun.spawnSync({
+  cmd: [
+    'bun', 'run', 'esbuild',
+    'packages/server-core/src/handlers/rpc/document-text-worker.ts',
+    '--bundle', '--platform=node', '--format=cjs', '--target=node20',
+    `--outfile=${serverWorkerOut}`,
+  ],
+  cwd: root,
+  stdout: 'pipe',
+  stderr: 'pipe',
+})
+if (workerBuild.exitCode !== 0) {
+  throw new Error(
+    `document-text worker chunk build failed: ${new TextDecoder().decode(workerBuild.stderr).trim()}`,
+  )
+}
+
 const cliPath = join(cliDir, 'polo-cli.js')
 const serverPath = join(serverDir, 'polo-server.js')
 const cliPackagePath = join(cliDir, 'package.json')
@@ -122,3 +148,4 @@ writeFileSync(join(cliDir, 'artifact-manifest.json'), `${JSON.stringify({
 
 console.log(`Built packaged Polo CLI: ${cliPath}`)
 console.log(`Built packaged Polo server: ${serverPath}`)
+console.log(`Built packaged document-text worker: ${serverWorkerOut}`)
