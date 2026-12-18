@@ -1580,7 +1580,8 @@ function clearAnnotationMarks(root: HTMLElement): void {
     codeNode.removeAttribute('data-ca-annotation-inline-code')
     codeNode.style.backgroundColor = ''
     // POO-417 U3: the shadow suppression rides the attribute (see the marker
-    // rules in the renderer index.css) — removing the attribute clears it.
+    // rules in ../annotations/block-markers.css) — removing the attribute
+    // clears it.
   })
 
   const marks = root.querySelectorAll('span[data-ca-annotation-id]')

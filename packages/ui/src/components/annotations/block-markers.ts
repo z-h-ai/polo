@@ -1,10 +1,11 @@
 import type { AnnotationV1 } from '@polo-ai/core'
 import { annotationColorToCss } from './annotation-style-tokens'
-
-// POO-417 U3: the marker ring is a fixed value, so it lives in the renderer's
-// CSS as an unlayered `[data-ca-block-annotated='true']` rule (the attribute
-// below toggles it) instead of an inline style the shadow rule flags. Only
-// the per-annotation background color stays inline.
+// POO-417 U3: the marker ring is a fixed value, so it lives in the sibling
+// block-markers.css as an unlayered `[data-ca-block-annotated='true']` rule
+// (the attribute below toggles it) instead of an inline style the shadow rule
+// flags. Only the per-annotation background color stays inline; the css
+// travels with every consumer of this module.
+import './block-markers.css'
 export function clearBlockAnnotationMarkers(root: HTMLElement): void {
   const blocks = root.querySelectorAll<HTMLElement>('[data-ca-block-annotated="true"]')
   blocks.forEach((block) => {
