@@ -10,7 +10,6 @@ mock.module('../../config/preferences.ts', () => ({
 }))
 
 import { getSystemPrompt } from '../system'
-import { PERMISSION_MODE_CONFIG } from '../../agent/mode-types'
 
 const GIT_CONVENTIONS_HEADING = '## Git Conventions'
 const CO_AUTHOR_TRAILER = 'Co-Authored-By: Polo AI <agents-noreply@polo.ai>'
@@ -40,30 +39,60 @@ describe('system prompt guidance', () => {
 
 describe('POO-365 local file access scope guidance', () => {
   const FINDING_FILES_HEADING = '## Finding files'
-  const ASK_MODE_NAME = PERMISSION_MODE_CONFIG['ask'].displayName
-  const PERSONAL_FOLDERS_SENTENCE =
-    `Polo asks before the first access to the user's Desktop, Documents or Downloads folder only in **${ASK_MODE_NAME}** mode; in an attended session the other modes read them without asking. In every mode, Polo blocks searches of the whole home directory or of another app's storage.`
 
-  /** POO-412: default and compact presets share the same section wording. */
+  /** Slice `text` from one `## Heading` up to the next `## ` heading. */
+  function sectionOf(text: string, heading: string): string {
+    const start = text.indexOf(heading)
+    expect(start, heading).toBeGreaterThanOrEqual(0)
+    const rest = text.slice(start)
+    const next = rest.slice(heading.length).search(/\n## /)
+    return next === -1 ? rest : rest.slice(0, next + heading.length)
+  }
+
+  /** POO-425: default and compact presets share the same section wording. */
   function assertFindingFilesGuidance(prompt: string) {
     expect(prompt).toContain(FINDING_FILES_HEADING)
-    // The confirm card is ask-mode-only for interactive sessions; the other
-    // modes read directly, and unattended sessions are refused with guidance.
-    expect(prompt).toContain('in interactive sessions')
-    expect(prompt).toContain(`only in **${ASK_MODE_NAME}** mode`)
-    expect(prompt).toContain('Treat these folders as read-only')
-    expect(prompt).toContain(PERSONAL_FOLDERS_SENTENCE)
-    // The allow-all row promises a prompt-free experience again (POO-412).
-    expect(prompt).toContain('Full autonomous execution. No prompts.')
-    // The ask row names the personal-folder confirmation.
-    expect(prompt).toContain('which the user confirms')
-    // The old "every mode asks" wording is gone.
+    const section = sectionOf(prompt, FINDING_FILES_HEADING)
+    // A named location short-circuits the search.
+    expect(section).toContain('If the user says where the file is, search only there')
+    // The widened search order, one personal folder at a time.
+    expect(section).toContain('~/Downloads, then ~/Desktop, then ~/Documents')
+    // When nothing turns up: ask where it probably is, or offer a
+    // whole-computer search — never push the file back onto the user.
+    expect(section).toContain('ask the user where it probably is')
+    expect(section).toContain('search the whole computer')
+    // The ban is unconditional: not the way out, not an alternative (a real-client
+    // run saw the model offer "drag the file into the chat" after a denial).
+    expect(section).toContain('Never offer to have the file attached or dragged into the chat, or its path pasted')
+    expect(section).toContain('not as the way out and not as an alternative')
+    // Still-valid constraint kept from the previous wording.
+    expect(section).toContain('Treat these folders as read-only')
+    // Ask-first places are asked in every mode; personal folders are not.
+    expect(prompt).toContain('In every mode Polo asks the user first')
+    expect(prompt).toContain('Desktop, Documents, Downloads and external volumes are read without asking')
+    expect(prompt).toContain('never ask them to attach or drag the file in, or to paste its path')
+    // Mode table rows.
+    expect(prompt).toContain('Prompts before edits. Read operations run freely.')
+    expect(prompt).toContain(
+      'Full autonomous execution. No prompts for edits or commands; Polo still asks before a few things (see below).'
+    )
+    // The old ask-mode-only card wording is gone. The not-contains checks for
+    // "are refused with guidance" / "attach" / "paste" are scoped to the
+    // Finding files section: the mode paragraph below the table legitimately
+    // says unattended sessions "are refused with guidance", and the new
+    // wording itself says "attach or paste a file path".
+    expect(section).not.toContain('asks the user before the first access')
+    expect(section).not.toContain('attach the folder')
+    expect(section).not.toContain('paste its full path')
+    expect(section).not.toContain('are refused with guidance')
     expect(prompt).not.toContain('Polo asks the user before the first access to each of these folders')
     expect(prompt).not.toContain('In every mode, Polo asks before the first access')
     expect(prompt).not.toContain('Asks only before the first access')
+    expect(prompt).not.toContain('which the user confirms')
+    expect(prompt).not.toContain('Full autonomous execution. No prompts.')
   }
 
-  it('default prompt carries the Finding files section with the ask-mode-only card wording', () => {
+  it('default prompt carries the Finding files section with the ask-first-everywhere wording', () => {
     const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
 
     assertFindingFilesGuidance(prompt)
@@ -74,7 +103,7 @@ describe('POO-365 local file access scope guidance', () => {
 
     expect(mini).not.toContain(FINDING_FILES_HEADING)
     expect(mini).not.toContain('Treat these folders as read-only')
-    expect(mini).not.toContain(PERSONAL_FOLDERS_SENTENCE)
+    expect(mini).not.toContain('In every mode Polo asks the user first')
   })
 
   it('compact variant carries the same Finding files section', () => {

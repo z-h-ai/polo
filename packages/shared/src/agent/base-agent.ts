@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
  */
 
 import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, dirname, basename, resolve, sep } from 'node:path';
 import { parseReadCommand } from './backend/read-patterns.ts';
 
@@ -62,8 +63,9 @@ import {
   DesignationStore,
   FolderMemory,
   deriveLastCdTarget,
-  extractDesignatedPathTokens,
 } from './core/local-access-scope.ts';
+import { prepareContext, defaultLooseAncestors, type PreparedDesignationContext } from './core/literal-designation.ts';
+import type { RememberedGrantScope } from './core/remembered-grants.ts';
 import type { InvocationSource } from '../protocol/dto.ts';
 import type { LocalAccessGuardInput } from './core/pre-tool-use.ts';
 import { PrerequisiteManager } from './core/prerequisite-manager.ts';
@@ -81,6 +83,15 @@ import { formatCanonicalSkillDiscovery, formatSkillHitHints } from './canonical-
 import { loadAllSkills, loadBundledSkills, loadEffectiveBundledSkills, GLOBAL_AGENT_SKILLS_DIR, PROJECT_AGENT_SKILLS_DIR } from '../skills/storage.ts';
 import { BUNDLED_CREATE_APP_SKILL_SLUG } from '../skills/bundled.ts';
 import { isGenerativeUiCanvasEnabled } from '../config/generative-ui.ts';
+
+// ============================================================
+// POO-425 literal-path designation (rule 10) — buffer limits
+// ============================================================
+
+/** How many of the user's own recent messages the designation consults. */
+const RECENT_USER_MESSAGE_LIMIT = 20;
+/** A single message longer than this is truncated before entering the buffer. */
+const RECENT_USER_MESSAGE_MAX_CHARS = 64 * 1024;
 
 // ============================================================
 // Mini Agent Configuration
@@ -371,6 +382,34 @@ export abstract class BaseAgent implements AgentBackend {
    */
   protected readonly designatedPaths = new DesignationStore();
   /**
+   * POO-425 (rule 10): the last ~20 user-authored messages, verbatim (each
+   * truncated at 64k chars). Fed ONLY from human-authored turns — the
+   * classifier consults these for the literal-path designation
+   * (「用户亲手给的」); no message parsing happens anywhere else. Cleared
+   * when the agent is destroyed (a rebuilt agent starts empty, same as the
+   * DesignationStore).
+   */
+  private recentUserMessages: string[] = [];
+  /**
+   * POO-425: the session-held designation cache (a `prepareContext` result).
+   * Passed back into the classifier on every call so message normalization
+   * is memoized across turns instead of re-run per tool call.
+   */
+  private designationCache: PreparedDesignationContext | null = null;
+  /**
+   * POO-425 (rule 05/06): which project/workspace persistent 「以后都不再
+   * 问」 grants belong to. Set by the SessionManager (derived from the
+   * managed session). Only attended sessions ever consult it; `null` = no
+   * persistent memory.
+   */
+  private rememberedGrantScope: RememberedGrantScope | null = null;
+  /**
+   * POO-425 (real-client e2e): location roots the user allowed with
+   * 「允许一次」 in the CURRENT human turn — 「允许一次」 covers the rest of
+   * the request. Cleared when the next human turn starts.
+   */
+  private turnRememberedFolders: string[] = [];
+  /**
    * POO-365: the invocation source bound to the turn that is actually
    * starting. `null` (= never set — bare test constructions) is treated as
    * internal: no designation collection, no folder card.
@@ -443,6 +482,24 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
+   * POO-425 (rule 05): bind the scope the persistent 「以后都不再问」 grants
+   * belong to (project = space+project, else workspace). Called by the
+   * SessionManager; `null` disables persistent memory.
+   */
+  setRememberedGrantScope(scope: RememberedGrantScope | null): void {
+    this.rememberedGrantScope = scope;
+  }
+
+  /**
+   * POO-425 (U6 cleanup): the bound persistent-grant scope for subclass use
+   * (`respondToPermission` → `applyPermissionDecision`), replacing the
+   * structural private-field read. `undefined` = no scope bound.
+   */
+  protected getRememberedGrantScope(): RememberedGrantScope | undefined {
+    return this.rememberedGrantScope ?? undefined;
+  }
+
+  /**
    * POO-365 (rule 01): whether the CURRENT turn is human-authored
    * (desktop / messaging / automation — automation prompts are human-written).
    * Internal and spawn_session-originated turns are not.
@@ -456,15 +513,68 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
-   * POO-365 (rule 01): register a human turn's explicit designations — the
-   * chat() message's path-shaped words and the attachments' original and
-   * session-copy locations (a folder attachment designates the whole
-   * folder). Never called for internal / spawn_session turns.
+   * POO-425 (rule 10): push a human-authored message into the ring buffer the
+   * literal-path designation consults. The raw `message` argument only —
+   * never the system-assembled effective message. Long messages are
+   * truncated; the buffer holds the last RECENT_USER_MESSAGE_LIMIT entries.
+   */
+  private noteRecentUserMessage(message: string): void {
+    if (!message) return;
+    const entry = message.length > RECENT_USER_MESSAGE_MAX_CHARS
+      ? message.slice(0, RECENT_USER_MESSAGE_MAX_CHARS)
+      : message;
+    this.recentUserMessages.push(entry);
+    if (this.recentUserMessages.length > RECENT_USER_MESSAGE_LIMIT) {
+      this.recentUserMessages.splice(0, this.recentUserMessages.length - RECENT_USER_MESSAGE_LIMIT);
+    }
+  }
+
+  /**
+   * POO-425: lazily build the session-held designation cache (a
+   * `prepareContext` result). The classifier passes it back on every call so
+   * message normalization is memoized across turns.
+   */
+  private ensureDesignationCache(): PreparedDesignationContext {
+    if (!this.designationCache) {
+      let home = '';
+      try {
+        home = homedir();
+      } catch {
+        home = '';
+      }
+      const platform: 'darwin' | 'win32' | 'linux' =
+        process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
+      let homeReal: string | undefined;
+      if (home) {
+        try {
+          const real = realpathSync(home);
+          if (real && real !== home) homeReal = real;
+        } catch {
+          homeReal = undefined;
+        }
+      }
+      this.designationCache = prepareContext(
+        { platform, home, ...(homeReal ? { homeReal } : {}), texts: [], structuralRoots: [] },
+        { looseAncestors: defaultLooseAncestors({ platform, home }) },
+      );
+    }
+    return this.designationCache;
+  }
+
+  /**
+   * POO-365 (rule 01) / POO-425 (rule 10): the human-turn hook. The message's
+   * literal paths are no longer tokenized — the message itself joins the
+   * recent-messages ring buffer and the classifier does the lexical
+   * containment check at tool-call time. Only the attachments' structured
+   * locations (original + session copy; a folder attachment designates the
+   * whole folder) join the designation store. Never called for internal /
+   * spawn_session turns.
    */
   protected collectTurnDesignations(message: string, attachments?: FileAttachment[]): void {
-    for (const token of extractDesignatedPathTokens(message)) {
-      this.designatedPaths.add(token);
-    }
+    // A new human turn starts: last turn's 「允许一次」 allowances end with it.
+    this.turnRememberedFolders = [];
+    this.noteRecentUserMessage(message);
+    this.ensureDesignationCache();
     for (const attachment of attachments ?? []) {
       const candidates = [attachment.path, attachment.storedPath];
       for (const candidate of candidates) {
@@ -495,25 +605,40 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
-   * POO-365: assemble the pipeline's scope context. `currentTurnUserMessage`
-   * is set only on HUMAN turns — the pipeline registers its path tokens as
-   * designations via the store sink before classifying.
+   * POO-425 (real-client e2e): 「允许一次」 on a location card — remember
+   * its roots for the rest of the current turn (see `turnRememberedFolders`).
+   */
+  protected rememberFoldersForTurn(folderKeys: readonly string[]): void {
+    for (const key of folderKeys) {
+      if (typeof key === 'string' && key.trim() && !this.turnRememberedFolders.includes(key)) {
+        this.turnRememberedFolders.push(key);
+      }
+    }
+  }
+
+  /**
+   * POO-365/POO-425: assemble the pipeline's scope context. The recent-user-
+   * message ring buffer and the designation cache feed the literal-path
+   * designation; the session folder memory and the persistent grant scope
+   * are attached ONLY when the session is attended (rule 06 — unattended
+   * sessions consult no memory at all).
    */
   protected buildLocalAccessGuardInput(): LocalAccessGuardInput {
     const humanTurn = this.isHumanAuthoredTurn();
+    const attended = this.allowLocalFolderAsking === true;
     return {
       sessionDir: this.resolveSessionDir(),
       projectLocalDir: this.localAccessProjectDir ?? undefined,
       designatedPaths: this.designatedPaths,
-      rememberedFolders: {
-        has: (folderKey: string) => this.permissionManager.isFolderRemembered(folderKey),
-      },
+      rememberedFolders: attended
+        ? { has: (folderKey: string) => this.permissionManager.isFolderRemembered(folderKey) }
+        : undefined,
       attachmentPaths: humanTurn ? this.currentTurnAttachmentPaths : [],
       lastCdTarget: this.sessionLastCdTarget,
-      currentTurnUserMessage: humanTurn ? (this.getCurrentTurnUserMessage() ?? undefined) : undefined,
-      addDesignatedPaths: (paths: string[]) => {
-        for (const p of paths) this.designatedPaths.add(p);
-      },
+      recentUserMessages: this.recentUserMessages.length > 0 ? [...this.recentUserMessages] : undefined,
+      designationCache: this.designationCache ?? undefined,
+      rememberedGrantScope: attended ? this.rememberedGrantScope : null,
+      turnRememberedFolders: attended && this.turnRememberedFolders.length > 0 ? [...this.turnRememberedFolders] : undefined,
       allowAskingUser: this.allowLocalFolderAsking,
     };
   }
@@ -1158,6 +1283,12 @@ ${formattedMessages}
     this.permissionManager.clearWhitelists();
     this.sourceManager.resetSeenSources();
     this.usageTracker.reset();
+    // POO-425 (rule 10): the designation inputs are session-lived — a rebuilt
+    // agent starts with an empty buffer and a fresh designation cache, same
+    // as the DesignationStore.
+    this.recentUserMessages = [];
+    this.turnRememberedFolders = [];
+    this.designationCache = null;
 
     // Disconnect MCP pool to avoid connection leaks
     if (this.config.mcpPool) {
@@ -1649,8 +1780,18 @@ ${formattedMessages}
 
   /**
    * Respond to a pending permission request.
+   *
+   * POO-425 (rule 14): implementations MUST forward the 4th `options`
+   * argument (the host-validated `persistent` flag rides there) into the
+   * shared `applyPermissionDecision` so both backends land answers
+   * identically.
    */
-  abstract respondToPermission(requestId: string, allowed: boolean, alwaysAllow?: boolean): void;
+  abstract respondToPermission(
+    requestId: string,
+    allowed: boolean,
+    alwaysAllow?: boolean,
+    options?: import('../protocol/dto.ts').PermissionResponseOptions,
+  ): void;
 
   /**
    * Run a simple text completion using the agent's auth infrastructure.

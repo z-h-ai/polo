@@ -589,6 +589,13 @@ export interface PermissionResponseOptions {
   browserActionDigest?: string;
   browserActionPhase?: "awaiting_authorization" | "invalidated_before_dispatch" | "dispatched_outcome_unknown";
   rememberForMinutes?: number
+  /**
+   * POO-425: 「以后都不再问」— persists the grant to the project-level
+   * remembered-grants store. Cross-version safe: only honored when the card
+   * actually offered the project level (`request.grant.project === true`);
+   * servers that predate this field ignore it (grant degrades to session).
+   */
+  persistent?: boolean
 }
 
 // Re-export for handler convenience
