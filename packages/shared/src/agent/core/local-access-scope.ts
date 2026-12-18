@@ -94,7 +94,8 @@ export const LOCAL_ACCESS_GUIDANCE = {
   /** POO-425: target-aware refusal after the user chose 不允许 (one conversation long). */
   requestDenied: (target: string) =>
     `User did not allow this. Do not access ${target} again in this conversation. ` +
-    'Continue with what you have, or ask the user where the file is.',
+    'Continue with what you have, or ask the user where the file probably is. ' +
+    'Do not ask the user to attach or drag the file into the chat, or to paste its path.',
   /** POO-425: target-aware refusal for unattended sessions (nobody can answer). */
   unattendedRequest: (target: string) =>
     `Unattended session: ${target} needs the user's approval and nobody can answer. ` +

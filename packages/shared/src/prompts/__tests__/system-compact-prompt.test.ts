@@ -256,6 +256,11 @@ describe('POO-425 Finding files guidance (shared by both variants)', () => {
     expect(compact).toContain('search the whole computer')
     expect(compact).toContain('In every mode Polo asks the user first')
     expect(compact).toContain('Desktop, Documents, Downloads and external volumes are read without asking')
+    // The ban is unconditional: not the way out, not an alternative, and it is
+    // repeated on the denial path.
+    expect(compact).toContain('Never offer to have the file attached or dragged into the chat, or its path pasted')
+    expect(compact).toContain('not as the way out and not as an alternative')
+    expect(compact).toContain('never ask them to attach or drag the file in, or to paste its path')
   })
 
   it('the Finding files section never pushes the file back onto the user', () => {

@@ -61,12 +61,16 @@ describe('POO-365 local file access scope guidance', () => {
     // whole-computer search — never push the file back onto the user.
     expect(section).toContain('ask the user where it probably is')
     expect(section).toContain('search the whole computer')
-    expect(section).toContain('Never tell the user to attach or paste a file path')
+    // The ban is unconditional: not the way out, not an alternative (a real-client
+    // run saw the model offer "drag the file into the chat" after a denial).
+    expect(section).toContain('Never offer to have the file attached or dragged into the chat, or its path pasted')
+    expect(section).toContain('not as the way out and not as an alternative')
     // Still-valid constraint kept from the previous wording.
     expect(section).toContain('Treat these folders as read-only')
     // Ask-first places are asked in every mode; personal folders are not.
     expect(prompt).toContain('In every mode Polo asks the user first')
     expect(prompt).toContain('Desktop, Documents, Downloads and external volumes are read without asking')
+    expect(prompt).toContain('never ask them to attach or drag the file in, or to paste its path')
     // Mode table rows.
     expect(prompt).toContain('Prompts before edits. Read operations run freely.')
     expect(prompt).toContain(

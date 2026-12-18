@@ -1211,7 +1211,8 @@ describe('LOCAL_ACCESS_GUIDANCE wording (POO-425)', () => {
   });
 
   it('denials point the model at asking WHERE the file is', () => {
-    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('ask the user where the file is');
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('ask the user where the file probably is');
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('Do not ask the user to attach or drag the file');
     expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('Do not access');
   });
 
