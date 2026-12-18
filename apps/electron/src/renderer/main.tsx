@@ -2,12 +2,14 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { Provider as JotaiProvider, useAtomValue } from 'jotai'
 import { MotionConfig } from 'motion/react'
+import { toast } from 'sonner'
 import App from './App'
 import { RootErrorBoundary } from './components/RootErrorBoundary'
-import { installEarlyErrorHooks } from './lib/error-reporting'
+import { captureException, installEarlyErrorHooks } from './lib/error-reporting'
 import { ThemeProvider } from './context/ThemeContext'
 import { windowWorkspaceIdAtom } from './atoms/sessions'
 import { Toaster } from '@/components/ui/sonner'
+import { loadChunkWithFreshUrl } from '@polo-ai/ui'
 import { setupI18nLazy } from '@polo-ai/shared/i18n'
 import { preloadPinyinMatcher } from '@polo-ai/shared/search'
 import { initReactI18next } from 'react-i18next'
@@ -37,7 +39,57 @@ if (!storedLanguage) {
   // eslint-disable-next-line polo-ai/no-localstorage -- persist the resolved default so restarts stay stable
   window.localStorage.setItem(STORED_LANGUAGE_KEY, 'zh-Hans')
 }
-const i18nReady = setupI18nLazy([initReactI18next], storedLanguage ?? 'zh-Hans')
+
+// POO-420 review item 6: the boot-time copy for the lazy-pack failure paths
+// is hardcoded bilingual BY CONSTRUCTION — the preferred language's pack just
+// failed to load, so a locale key could not be trusted to resolve it.
+const FELL_BACK_TO_ENGLISH_NOTICE = '界面语言包加载失败，已临时使用英文。The UI language pack failed to load. English is used for now.'
+const FATAL_PACK_FAILURE_ZH = '应用界面文件加载失败，应用文件可能已损坏，请重新安装 Polo。'
+const FATAL_PACK_FAILURE_EN = 'The application UI files failed to load and may be corrupted. Please reinstall Polo.'
+
+/** True when the initial language's pack failed and this session fell back to English. */
+let bootFellBackToEnglish = false
+
+const i18nReady = setupI18nLazy([initReactI18next], storedLanguage ?? 'zh-Hans', {
+  // Review item 6: every language read goes through the repo's chunk-recovery
+  // loader — a failed fetch only really re-fetches under a fresh url
+  // (Chromium caches failed module fetches by url for the page lifetime).
+  wrapLoad: (load) => loadChunkWithFreshUrl(load),
+  onInitialLanguageFailed: () => {
+    bootFellBackToEnglish = true
+  },
+})
+
+/**
+ * Review item 6 — the English fallback itself failed to load (an English
+ * boot with a broken en chunk, or both the initial language and English
+ * broken). Mounting would render a screen of raw keys, so the app is NOT
+ * mounted: the `#_boot_splash` placeholder is removed and a minimal bilingual
+ * error page is rendered into `#root` instead, and the failure is reported
+ * once through the error-reporting facade.
+ */
+function renderFatalI18nBootError(error: unknown): void {
+  console.error('[main] the UI language packs failed to load; the app is not mounted', error)
+  document.getElementById('_boot_splash')?.remove()
+  const root = document.getElementById('root')
+  if (root) {
+    root.textContent = ''
+    const page = document.createElement('div')
+    page.setAttribute(
+      'style',
+      'position:fixed;inset:0;z-index:var(--z-splash);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0.5rem;background:var(--background);color:var(--foreground);padding:2rem;text-align:center;font-family:system-ui,sans-serif;',
+    )
+    const zh = document.createElement('p')
+    zh.setAttribute('style', 'margin:0;font-size:14px;')
+    zh.textContent = FATAL_PACK_FAILURE_ZH
+    const en = document.createElement('p')
+    en.setAttribute('style', 'margin:0;font-size:14px;color:var(--foreground-60, #888);')
+    en.textContent = FATAL_PACK_FAILURE_EN
+    page.append(zh, en)
+    root.appendChild(page)
+  }
+  captureException(error, { tags: { errorSource: 'i18n-boot' } })
+}
 
 /**
  * Root component - loads workspace ID for theme context and renders App
@@ -55,9 +107,11 @@ function Root() {
   )
 }
 
-// Mount (and everything ordered after it) only once the initial language and
-// its English fallback are loaded — local-file chunks, millisecond-level,
+// Mount (and everything ordered after it) only once the initial language or
+// its English fallback is loaded — local-file chunks, millisecond-level,
 // with the A1 static placeholder on screen meanwhile. No keys ever render.
+// A rejected promise (review item 6: neither language loadable) mounts
+// nothing and renders the fatal bilingual page instead.
 void i18nReady.then(() => {
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
@@ -74,6 +128,13 @@ void i18nReady.then(() => {
     </React.StrictMode>
   )
 
+  // Review item 6: the session fell back to English at boot — one bilingual
+  // notice. sonner's Toaster mounts with the commit above and its store keeps
+  // toasts created in the same tick, so this shows right after the first frame.
+  if (bootFellBackToEnglish) {
+    toast.warning(FELL_BACK_TO_ENGLISH_NOTICE)
+  }
+
   // POO-414 R5: warm the pinyin matcher once startup settles, so CJK search
   // upgrades from substring matching to the pinyin tiers without a visible miss
   // window. Failure keeps substring mode; the search entries retry the preload
@@ -84,4 +145,6 @@ void i18nReady.then(() => {
   scheduleIdle(() => {
     void preloadPinyinMatcher().catch(() => {})
   })
+}, (error: unknown) => {
+  renderFatalI18nBootError(error)
 })

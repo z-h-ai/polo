@@ -10,7 +10,8 @@
 
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { LANGUAGES, type LanguageCode } from '@polo-ai/shared/i18n'
+import { toast } from 'sonner'
+import { LANGUAGES, clearFailedLanguageLoad, type LanguageCode } from '@polo-ai/shared/i18n'
 import type { ColumnDef } from '@tanstack/react-table'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -41,6 +42,9 @@ export const meta: DetailsPageMeta = {
   navigator: 'settings',
   slug: 'appearance',
 }
+
+/** POO-420 review item 6 — shown when a language pack fails to load on an explicit switch. */
+const LANGUAGE_SWITCH_FAILED_NOTICE = '界面语言包加载失败，语言未切换。The UI language pack failed to load. The language was not changed.'
 
 // ============================================
 // Tool Icons Table
@@ -100,6 +104,44 @@ const getToolIconColumns = (t: (key: string) => string): ColumnDef<ToolIconMappi
 export default function AppearanceSettingsPage() {
   const { t, i18n } = useTranslation()
   const toolIconColumns = useMemo(() => getToolIconColumns(t), [t])
+
+  // POO-420 review item 6 — explicit language switches are honest about
+  // failure and recoverable. The bilingual copy here is hardcoded BY
+  // CONSTRUCTION: the pack that just failed to load is the one the UI could
+  // otherwise resolve the message through.
+  const handleUiLanguageChange = useCallback((value: LanguageCode): void => {
+    const currentLanguage = (i18n.resolvedLanguage ?? i18n.language) as LanguageCode
+    // A previously failed (or previously loaded) language must re-read its
+    // chunk: clear i18next's permanent failed-load marker, then reloadResources
+    // drops the in-memory cache so the backend really reads again, through the
+    // injected fresh-url loader (a failed module fetch is cached by Chromium
+    // for the page lifetime; only a fresh url re-fetches).
+    clearFailedLanguageLoad(i18n, value)
+    void i18n.reloadResources([value]).catch(() => {})
+    i18n.changeLanguage(value, (err) => {
+      const loaded = i18n.hasResourceBundle(value, 'translation')
+      if (!err && loaded) {
+        // Success only: persist the explicit user choice and tell the main
+        // process (the renderer no longer uses i18next LanguageDetector
+        // auto-caching).
+        // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; read back at boot in main.tsx
+        window.localStorage.setItem('i18nextLng', value)
+        window.electronAPI?.changeLanguage?.(value)
+        return
+      }
+      // Failure: no preference write, no IPC. i18next moves `language` onto
+      // the failed code (its strings resolving as English) — switch back to
+      // the previous language from its in-memory bundle so the dropdown (and
+      // the whole UI) returns to the language the user had.
+      if ((i18n.resolvedLanguage ?? i18n.language) !== currentLanguage) {
+        i18n.changeLanguage(currentLanguage, () => {
+          toast.error(LANGUAGE_SWITCH_FAILED_NOTICE)
+        })
+        return
+      }
+      toast.error(LANGUAGE_SWITCH_FAILED_NOTICE)
+    })
+  }, [i18n])
 
   const {
     mode,
@@ -284,14 +326,7 @@ export default function AppearanceSettingsPage() {
                   <SettingsRow label={t("settings.appearance.language")}>
                     <SettingsMenuSelect
                       value={(i18n.resolvedLanguage ?? i18n.language) as LanguageCode}
-                      onValueChange={(value) => {
-                        i18n.changeLanguage(value)
-                        // Persist the explicit user choice — the renderer no
-                        // longer uses i18next LanguageDetector auto-caching.
-                        // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; read back at boot in main.tsx
-                        window.localStorage.setItem('i18nextLng', value)
-                        window.electronAPI?.changeLanguage?.(value)
-                      }}
+                      onValueChange={(value) => handleUiLanguageChange(value as LanguageCode)}
                       options={Object.entries(LANGUAGES).map(([code, config]) => ({
                         value: code,
                         label: config.nativeName,

@@ -1,50 +1,126 @@
 import type { InitOptions } from "i18next";
 import { i18n, type I18nInstance } from "./instance";
 import { LOCALE_REGISTRY, type LanguageCode } from "./registry";
-import { SUPPORTED_LANGUAGE_CODES } from "./languages";
+import { SUPPORTED_LANGUAGE_CODES, resolveSupportedLanguage } from "./languages";
+
+/** The flat message table one locale chunk resolves to. */
+export type LocaleChunkLoad = () => Promise<Record<string, string>>;
+
+/**
+ * POO-420 review item 6 — wraps a registry language loader with the repo's
+ * chunk-recovery loader. The renderer main window passes
+ * `loadChunkWithFreshUrl` from here: Chromium caches a FAILED module fetch by
+ * url for the document lifetime, so an explicit re-select of a previously
+ * failed language can only really re-fetch under a fresh `?retry=` url.
+ * `packages/shared` must not import `@polo-ai/ui`, hence the injection.
+ */
+export type LocaleChunkLoadWrapper = (load: LocaleChunkLoad) => LocaleChunkLoad;
+
+export interface SetupI18nLazyOptions {
+  /** See {@link LocaleChunkLoadWrapper}; production passes the fresh-url loader. */
+  wrapLoad?: LocaleChunkLoadWrapper;
+  /** Fires once when the INITIAL language's chunk failed and the session fell
+   * back to English (the English fallback itself intact). `main.tsx` surfaces
+   * the one-time bilingual notice from it. */
+  onInitialLanguageFailed?: (error: unknown) => void;
+  /** The bounded wait for one language chunk. Production default: 8 s (the
+   * lazy backend used to wait forever, which could stall boot past the A1
+   * splash on a wedged chunk). Test hook — keep production at the default. */
+  loadTimeoutMs?: number;
+}
+
+/** Production bound for one language chunk's load (review item 6). */
+export const LOCALE_CHUNK_LOAD_TIMEOUT_MS = 8_000;
+
+/** The namespace every UI message lives in (no `ns` option anywhere). */
+const DEFAULT_NAMESPACE = "translation";
 
 /**
  * The i18next backend that reads a language through the registry's lazy
  * `load()` thunk (one dynamic-import chunk per language, POO-420 A3 rule 12).
  * Callback-style (`read(lng, ns, cb)`), the shape i18next detects by arity.
  *
- * A failing language chunk is NEVER fatal (rule 14): the error goes to
- * i18next (which marks the language failed, keeps the fallback language's
+ * A failing language chunk is NEVER fatal by itself (rule 14): the error goes
+ * to i18next (which marks the language failed, keeps the fallback language's
  * strings and still resolves init / changeLanguage) and ONE diagnostic
  * console.warn is logged. i18next's own logging stays silent (`debug` off),
  * so this is the only warning a user ever sees. `t()` then falls back to the
  * English strings — never to raw keys while the English fallback itself is
  * intact, and never a thrown error or a blocked startup.
+ *
+ * Review item 6: each read is a BOUNDED wait — a hung chunk settles the read
+ * as a failure after {@link SetupI18nLazyOptions.loadTimeoutMs} (8 s), and a
+ * late result can never call `cb` twice.
  */
-const localeChunkBackend = {
-  type: "backend" as const,
-  read(
-    lng: string,
-    _ns: string,
-    cb: (err: unknown | null, data: Record<string, string> | null) => void,
-  ): void {
-    const entry = LOCALE_REGISTRY[lng as LanguageCode];
-    if (!entry) {
-      const error = new Error(`No locale registered for language "${lng}"`);
-      console.warn(`[i18n] language "${lng}" is not in the locale registry; falling back to English`, error);
-      cb(error, null);
-      return;
-    }
-    entry.load().then(
-      (messages) => cb(null, messages),
-      (error: unknown) => {
-        console.warn(
-          `[i18n] locale chunk for language "${lng}" failed to load; its strings fall back to English`,
-          error,
-        );
+function createLocaleChunkBackend(options: SetupI18nLazyOptions, loadErrors: Map<string, unknown>) {
+  const timeoutMs = options.loadTimeoutMs ?? LOCALE_CHUNK_LOAD_TIMEOUT_MS;
+  return {
+    type: "backend" as const,
+    read(
+      lng: string,
+      _ns: string,
+      cb: (err: unknown | null, data: Record<string, string> | null) => void,
+    ): void {
+      const entry = LOCALE_REGISTRY[lng as LanguageCode];
+      if (!entry) {
+        const error = new Error(`No locale registered for language "${lng}"`);
+        console.warn(`[i18n] language "${lng}" is not in the locale registry; falling back to English`, error);
         cb(error, null);
-      },
-    );
-  },
-};
+        return;
+      }
+      // Read `entry.load` at call time (tests swap it to arm failures) and let
+      // the injected wrapper add the fresh-url recovery on top.
+      const load: LocaleChunkLoad = options.wrapLoad
+        ? options.wrapLoad(() => entry.load())
+        : () => entry.load();
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (err: unknown | null, data: Record<string, string> | null): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cb(err, data);
+      };
+      timer = setTimeout(() => {
+        const error = new Error(`locale chunk for language "${lng}" did not settle within ${timeoutMs}ms`);
+        loadErrors.set(lng, error);
+        console.warn(`[i18n] locale chunk for language "${lng}" timed out; its strings fall back to English`, error);
+        finish(error, null);
+      }, timeoutMs);
+      load().then(
+        (messages) => finish(null, messages),
+        (error: unknown) => {
+          loadErrors.set(lng, error);
+          console.warn(
+            `[i18n] locale chunk for language "${lng}" failed to load; its strings fall back to English`,
+            error,
+          );
+          finish(error, null);
+        },
+      );
+    },
+  };
+}
 
 /** The POO-41 frozen product default (main.tsx persists it as the stored language). */
 export const DEFAULT_UI_LANGUAGE: LanguageCode = "zh-Hans";
+
+/**
+ * Review item 6 — clear i18next's failed-load marker for one language so the
+ * next `reloadResources([lng])` really re-reads its chunk. i18next records a
+ * failed backend read PERMANENTLY (`backendConnector.state["<lng>|<ns>"] = -1`)
+ * and skips it on every later load — INCLUDING reloads — so an explicit
+ * re-select of a previously failed language could never recover within the
+ * session. Call this immediately before `reloadResources([lng])`.
+ */
+export function clearFailedLanguageLoad(instance: I18nInstance, lng: string): void {
+  const connector = (instance.services as { backendConnector?: { state?: Record<string, number> } } | undefined)
+    ?.backendConnector;
+  const name = `${lng}|${DEFAULT_NAMESPACE}`;
+  if (connector?.state && (connector.state[name] ?? 0) < 0) {
+    delete connector.state[name];
+  }
+}
 
 // POO-420 A3 (rule 13): the lazy setup must be idempotent — concurrent and
 // repeated calls share ONE init. Memoized per instance so unit tests can run
@@ -57,22 +133,34 @@ const pendingInits = new WeakMap<I18nInstance, Promise<I18nInstance>>();
  * fallback (its `lng` option fixes the resolve hierarchy; `supportedLngs`
  * filters it), never all seven languages. Exported for unit tests; the app
  * goes through {@link setupI18nLazy}.
+ *
+ * Resolution contract (review item 6):
+ * - initial language failed, English fallback intact → RESOLVES (English
+ *   UI), `onInitialLanguageFailed` fires once, the stored preference is
+ *   untouched;
+ * - initial language intact, English fallback failed → RESOLVES (the seven
+ *   languages' keys are parity-checked; no visible impact), one warn;
+ * - BOTH failed → REJECTS: mounting would render a full screen of raw keys,
+ *   which must never happen. `main.tsx` catches this and renders the fatal
+ *   bilingual error page instead of the app.
  */
 export function setupI18nLazyOn(
   instance: I18nInstance,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   plugins: any[] = [],
   initialLanguage: string = DEFAULT_UI_LANGUAGE,
+  options: SetupI18nLazyOptions = {},
 ): Promise<I18nInstance> {
   const pending = pendingInits.get(instance);
   if (pending) return pending;
 
+  const loadErrors = new Map<string, unknown>();
   const init = (async () => {
     let withPlugins = instance;
     for (const plugin of plugins) {
       withPlugins = withPlugins.use(plugin);
     }
-    withPlugins.use(localeChunkBackend);
+    withPlugins.use(createLocaleChunkBackend(options, loadErrors));
     try {
       // Same options as the static setupI18n, except: the resources come from
       // the backend instead of being bundled inline, init stays asynchronous
@@ -90,6 +178,34 @@ export function setupI18nLazyOn(
       // reports per-language failures), so this only fires on a broken
       // i18next setup — still fail-open: the app mounts, strings fall back.
       console.warn("[i18n] lazy i18next init failed; falling back to English strings", error);
+    }
+    const initialKey = resolveSupportedLanguage(initialLanguage);
+    const initialLoaded = instance.hasResourceBundle(initialKey, DEFAULT_NAMESPACE);
+    const englishLoaded = instance.hasResourceBundle("en", DEFAULT_NAMESPACE);
+    if (!englishLoaded && !initialLoaded) {
+      // Nothing readable at all: a mounted app would be a wall of raw keys.
+      const error = new Error(
+        `[i18n] neither the initial language ("${initialKey}") nor the English fallback could be loaded; refusing to mount with raw keys`,
+      );
+      console.warn("[i18n] the UI language packs failed to load", error);
+      throw error;
+    }
+    if (!englishLoaded) {
+      // English alone failed under an intact initial language: invisible with
+      // parity-checked keys, but every missing key would surface raw — say so.
+      console.warn(
+        `[i18n] the English fallback chunk failed to load (initial language "${initialKey}" is intact); missing keys surface as raw keys`,
+        loadErrors.get("en"),
+      );
+    }
+    if (!initialLoaded) {
+      console.warn(
+        `[i18n] locale chunk for language "${initialKey}" failed to load; this session uses the English fallback`,
+        loadErrors.get(initialKey),
+      );
+      options.onInitialLanguageFailed?.(
+        loadErrors.get(initialKey) ?? new Error(`locale chunk for language "${initialKey}" failed to load`),
+      );
     }
     return instance;
   })();
@@ -109,6 +225,7 @@ export function setupI18nLazy(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   plugins: any[] = [],
   initialLanguage: string = DEFAULT_UI_LANGUAGE,
+  options: SetupI18nLazyOptions = {},
 ): Promise<I18nInstance> {
-  return setupI18nLazyOn(i18n, plugins, initialLanguage);
+  return setupI18nLazyOn(i18n, plugins, initialLanguage, options);
 }
