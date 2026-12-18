@@ -52,6 +52,14 @@ export interface DesignationOptions {
    * （`defaultLooseAncestors` 构造）。外接卷本身固定保持宽松，不在此列。
    */
   looseAncestors?: string[];
+  /**
+   * POO-425（Q1 裁决）：上级枚举的下限（「位置根」，归一化绝对路径）。严格高于它的
+   * 祖先一律不枚举——`app_folder` 目标传应用根、`other_project` 目标传项目目录后，
+   * 用户消息里提到清单父目录（`~/Library/Containers`、`~/Documents`、`~/Polo` …）
+   * 不再免问其下某个应用/项目。位置根本身仍算一级（提到应用根本身 → 其下文件免问）。
+   * 目标不在 floor 之下时 floor 被忽略（行为与不传一致）。
+   */
+  floor?: string;
 }
 
 /** `defaultLooseAncestors` 的入参形状。 */
@@ -279,6 +287,8 @@ export interface PreparedDesignationContext {
   roots: Pos[];
   /** 「上级后粘文字」仍算出现的上级（key 域），来自 opts.looseAncestors */
   lenient: string[];
+  /** POO-425（Q1）：上级枚举下限（位置根，key 域）；目标不在其下时为 null */
+  floor: string | null;
   /** 每条消息的 NFC 原文 */
   nfc: string[];
   /** 每条消息的 NFC + 折叠文本，查找在这里做 */
@@ -362,6 +372,14 @@ export function prepareContext(
     if (!lenient.includes(f.key)) lenient.push(f.key);
   }
 
+  // POO-425（Q1）：上级枚举下限。位置根本身不能是主目录或其上级（那等于放行整盘），
+  // 目标是否在它之下在枚举时判断——floor 不匹配时按不传处理。
+  let floor: string | null = null;
+  if (typeof resolved.floor === 'string' && resolved.floor) {
+    const n = normalizeLexical(resolved.floor, home);
+    if (n.absolute && !never.has(fold(n.path))) floor = fold(n.path);
+  }
+
   const nfc: string[] = [];
   const hay: string[] = [];
   for (const t of ctx?.texts ?? []) {
@@ -371,21 +389,25 @@ export function prepareContext(
     hay.push(fold === foldCase ? p.ci : p.nfc); // 直接用缓存里折叠好的结果，不重算
   }
 
-  return { [PREPARED]: true, ctx, opts: resolved, textMemo: memo, platform, win32, fold, home, homes, never, roots, lenient, nfc, hay };
+  return { [PREPARED]: true, ctx, opts: resolved, textMemo: memo, platform, win32, fold, home, homes, never, roots, lenient, floor, nfc, hay };
 }
 
 // ───────────────────────── 祖先与变体 ─────────────────────────
 
 /**
  * 从目标本身开始逐级向上：目标本身总是算一级；往上到（不含）主目录为止；主目录之外的目标向上到根下第二级为止。
+ * `floor`（POO-425 Q1，key 域）给定时，枚举到位置根为止——严格高于位置根的祖先不产出；
+ * 目标不在 floor 之下时 floor 不生效（行为与不传一致）。
  * 返回同长度的 [key, display]，display 保留目标里的原大小写。
  */
-function enumerateAncestors(target: Pos, never: Set<string>, max = 32): Pos[] {
+function enumerateAncestors(target: Pos, never: Set<string>, floor: string | null = null, max = 32): Pos[] {
   const out: Pos[] = [];
   let cur = target;
+  const floorApplies = floor !== null && (cur.key === floor || cur.key.startsWith(floor + '/'));
   for (let n = 0; n < max; n++) {
     if (never.has(cur.key)) break;
     out.push(cur);
+    if (floorApplies && cur.key === floor) break; // 位置根仍算一级；严格高于它的不再枚举
     const parentKey = parentOf(cur.key);
     if (parentKey === cur.key || depthOf(parentKey) < 2) break; // 盘根 / 根 / 根下第一级不再作为可匹配的上级
     cur = { key: parentKey, display: parentOf(cur.display) };
@@ -603,7 +625,7 @@ export function isDesignated(
     }
 
     // 3. 祖先枚举 → 变体 → 消息里字面查找（祖先从深到浅，消息从新到旧）
-    const ancestors = enumerateAncestors(target, env.never);
+    const ancestors = enumerateAncestors(target, env.never, env.floor);
     if (ancestors.length === 0) return none(NONE_REASONS.noAncestor);
     for (const ancestor of ancestors) {
       for (const v of variantsOf(ancestor, env)) {
