@@ -145,6 +145,43 @@ describe('handleTextDelta late delta after a settled turn (POO-421)', () => {
     expect(state.lateDeltaTarget).toBeUndefined()
   })
 
+  it('clock pin (review): the window is measured on the clock the stamping side uses — a straggler past the REAL stamp opens a NEW message', () => {
+    // The window-expiry case above OVERWRITES `at` by hand, so it cannot
+    // detect the two halves of the window drifting onto different clocks. If
+    // only the stamp in handleInterrupted fell back to `Date.now()`,
+    // `performance.now() - Date.now()` is always negative and the window
+    // would NEVER expire in production — with every overwrite-style test
+    // staying green. So this case lets the REAL handleInterrupted stamp the
+    // target and ages the monotonic clock from the value the stamping side
+    // actually observed.
+    let state = makeState([])
+    state = handleTextDelta(state, delta('Hello ', TURN_ID))
+    state = handleTextDelta(state, delta('world', TURN_ID))
+    state = handleInterrupted(state, userStop()).state
+    // Capture the monotonic clock right after the stamping side ran (the
+    // sequence is inlined, instead of reusing runRealStopSequence, so the
+    // capture lands between `interrupted` and `complete`).
+    const realBase = performance.now()
+    state = handleComplete(state, completeEvent()).state
+
+    // Age the clock past the window, offset from what the stamp observed —
+    // the stamp is `realBase' <= realBase`, so the delta is >= window + 1000.
+    const realPerformanceNow = globalThis.performance.now
+    globalThis.performance.now = () => realBase + LATE_DELTA_WINDOW_MS + 1000
+    try {
+      const next = handleTextDelta(state, delta('!', TURN_ID))
+
+      const assistants = next.session.messages.filter(m => m.role === 'assistant')
+      expect(assistants).toHaveLength(2)
+      expect((assistants[0] as any).content).toBe('Hello world')
+      expect((assistants[1] as any).content).toBe('!')
+      expect((assistants[1] as any).isStreaming).toBe(true)
+      expect(next.lateDeltaTarget).toBeUndefined()
+    } finally {
+      globalThis.performance.now = realPerformanceNow
+    }
+  })
+
   it('control: a delta with a different turnId inside the window still creates a new message', () => {
     const stateAfterStop = runRealStopSequence(TURN_ID)
 
