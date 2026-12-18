@@ -545,6 +545,17 @@ export function deleteSessionWithStorage(
 }
 
 /**
+ * POO-417 review note (comment only — no behavior change): unlike
+ * updateSessionMetadata above, the other header-writing paths in this file —
+ * clearSessionMessages below, updateSessionSdkId, and the pending-plan
+ * execution family further down — still persist through the record's OWN
+ * embedded `workspaceRootPath` (the persistence queue materializes there), so
+ * a record with a stale legacy header root re-materializes at the old root
+ * when written through them. updateSessionMetadata's addressed-root re-pin is
+ * the pattern to copy if any of these ever needs to honor a cross-root store
+ * address.
+ */
+/**
  * Clear messages from a session while preserving metadata.
  * Used for /clear command to reset conversation without creating a new session.
  * Also clears the SDK session ID to start a fresh Claude conversation.
