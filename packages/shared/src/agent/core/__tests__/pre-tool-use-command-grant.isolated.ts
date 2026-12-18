@@ -296,6 +296,89 @@ describe('bash card rememberability through the pipeline (real PermissionManager
     expect(result.grant?.project).toBe(true);
     expect(result.rememberKey?.pattern).toBe('git status');
   });
+
+  it('a wrapper spelled with a full path gets NO button and no wrapper key (review r2 高-1)', () => {
+    for (const command of [
+      '/usr/bin/env rm -rf ./build',
+      '/usr/bin/time rm -rf ./build',
+      '/usr/bin/nohup rm -rf ./build',
+      '/usr/bin/nice rm -rf ./build',
+      '/usr/bin/arch -arm64 rm -rf ./build',
+      '/usr/bin/caffeinate rm -rf ./build',
+      'arch -x86_64 /usr/bin/env rm -rf ./build',
+      '/usr/bin/time curl https://a.com',
+      '/USR/BIN/ENV rm -rf ./build',
+    ]) {
+      const result = bashCard(command);
+      expect(result.grant).toEqual({ session: false, project: false });
+      expect(result.rememberKey).toBeUndefined();
+    }
+  });
+
+  it('a path-form wrapper resolving to a safe tool remembers the REAL tool class', () => {
+    for (const command of ['/usr/bin/env npm test', '/usr/bin/time npm test']) {
+      const result = bashCard(command);
+      expect(result.grant?.session).toBe(true);
+      expect(result.grant?.project).toBe(true);
+      expect(result.rememberKey?.pattern).toBe('npm test');
+    }
+    const bash = bashCard('/usr/bin/env bash scripts/build.sh');
+    expect(bash.grant).toEqual({ session: false, project: false });
+    expect(bash.rememberKey).toBeUndefined();
+  });
+
+  it('shell keyword segments get NO button (review r2 中-1)', () => {
+    for (const command of [
+      'for f in ./cache/*; do rm -rf "$f"; done',
+      'if true; then rm -rf ./build; fi',
+      '! rm -rf x',
+      '{ rm -rf x; }',
+    ]) {
+      const result = bashCard(command);
+      expect(result.grant).toEqual({ session: false, project: false });
+      expect(result.rememberKey).toBeUndefined();
+    }
+  });
+
+  it('a negated harmless command remembers the real command (review r2 中-1)', () => {
+    const result = bashCard('! npm test');
+    expect(result.grant?.session).toBe(true);
+    expect(result.grant?.project).toBe(true);
+    expect(result.rememberKey?.pattern).toBe('npm test');
+  });
+
+  it('balanced $(…) substitutions keep the buttons on the exact whole command (review r2 低-1)', () => {
+    for (const command of ['git commit -m "$(cat VERSION)"', 'tar -czf backup-$(date +%F).tgz src']) {
+      const result = bashCard(command);
+      expect(result.grant?.session).toBe(true);
+      expect(result.grant?.project).toBe(true);
+    }
+  });
+
+  it('sudo options outside the sudo tables get NO button (review r2 低-2)', () => {
+    for (const command of ['sudo -a auth rm -rf ./build', 'sudo -e /etc/hosts']) {
+      const result = bashCard(command);
+      expect(result.grant).toEqual({ session: false, project: false });
+      expect(result.rememberKey).toBeUndefined();
+    }
+  });
+
+  it('a remember key longer than the store limit gets NO project button (review r2 低-5)', () => {
+    // Exact multi-segment key of 4200 chars — the store would silently refuse
+    // the write, so the card must not offer the project level at all.
+    const long = `cat a && cat ${'x'.repeat(4200)}`;
+    const result = bashCard(long);
+    expect(result.grant?.project).toBe(false);
+    expect(result.rememberKey).toBeUndefined();
+  });
+
+  it('a key at the store limit still gets the project button (review r2 低-5 boundary)', () => {
+    const boundary = `cat a && cat ${'x'.repeat(4096 - 'cat a && cat '.length)}`;
+    expect(boundary.length).toBe(4096);
+    const result = bashCard(boundary);
+    expect(result.grant?.project).toBe(true);
+    expect(result.rememberKey?.pattern).toBe(boundary);
+  });
 });
 
 // ============================================================

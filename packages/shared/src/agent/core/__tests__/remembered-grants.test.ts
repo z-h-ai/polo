@@ -62,10 +62,18 @@ describe('commandGrantKey', () => {
 
   it('keeps only the first word when the second word is a flag or missing', () => {
     expect(commandGrantKey('git')).toEqual({ pattern: 'git', match: 'prefix' });
-    expect(commandGrantKey('git -C /tmp status')).toEqual({ pattern: 'git', match: 'prefix' });
     expect(commandGrantKey('npm --version')).toEqual({ pattern: 'npm', match: 'prefix' });
     expect(commandGrantKey('ls -la')).toEqual({ pattern: 'ls', match: 'prefix' });
     expect(commandGrantKey('rm -rf ./build')).toEqual({ pattern: 'rm', match: 'prefix' });
+  });
+
+  it('skips git global options before taking the two-word class (review r2 中-5)', () => {
+    expect(commandGrantKey('git -C /tmp status')).toEqual({ pattern: 'git status', match: 'prefix' });
+    expect(commandGrantKey('git -C /p push origin main')).toEqual({ pattern: 'git push', match: 'prefix' });
+    expect(commandGrantKey('git --no-pager log')).toEqual({ pattern: 'git log', match: 'prefix' });
+    expect(commandGrantKey('git -c core.pager=cat log')).toEqual({ pattern: 'git log', match: 'prefix' });
+    // An option outside the global table is not resolvable — nothing rememberable.
+    expect(commandGrantKey('git -x status')).toEqual({ pattern: '', match: 'exact' });
   });
 
   it('covers every tool in the multi-subcommand table', () => {
@@ -293,5 +301,212 @@ describe('DESTRUCTIVE_COMMAND_RULES follow-ups (same class as reset --hard)', ()
     ]) {
       expect(commandRememberability(c).project).toBe(true);
     }
+  });
+});
+
+// ============================================================
+// POO-425 review r2 — 中-5: destructive two-word spelling variants
+// ============================================================
+
+describe('DESTRUCTIVE_COMMAND_RULES r2 中-5: spelling variants', () => {
+  const neither = (command: string) => {
+    const r = commandRememberability(command);
+    return r.session === false && r.project === false;
+  };
+
+  it('git push short option clusters and delete refspecs are destructive', () => {
+    for (const c of [
+      'git push -fv origin main',
+      'git push -df origin main',
+      'git push -fd origin main',
+      'git push origin :main',
+      'git push origin +:main',
+      'git push origin :refs/heads/feature',
+      'git push origin main:',
+    ]) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('git global options are skipped before the subcommand', () => {
+    for (const c of [
+      'git -C /p push --force origin main',
+      'git -c core.pager=cat push -f origin main',
+      'git --git-dir=/x push -f origin main',
+      'git --git-dir /x push -f origin main',
+      'git --work-tree=/x reset --hard',
+      'git --no-pager push --force origin main',
+      'git --bare push --force origin main',
+    ]) {
+      expect(neither(c)).toBe(true);
+    }
+    expect(neither('git -C /p checkout -- .')).toBe(true);
+    expect(neither('git -C /p stash clear')).toBe(true);
+  });
+
+  it('a short option outside the git global table is ambiguous', () => {
+    for (const c of ['git -x status', 'git -CQ /p status', 'git --exec-path status']) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('unknown / abbreviated long options on push/reset/clean are destructive', () => {
+    for (const c of [
+      'git push --prune origin',
+      'git push --force-with-lease=main:abc123 origin main',
+      'git push --forc origin main',
+      'git push --har origin main',
+      'git reset --har',
+      'git clean --forc -d',
+    ]) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('known harmless long options and plain forms stay rememberable', () => {
+    for (const c of [
+      'git push --dry-run origin main',
+      'git push --follow-tags',
+      'git push --verbose origin main',
+      'git push --quiet',
+      'git reset --soft HEAD~1',
+      'git reset --mixed HEAD~1',
+      'git clean --dry-run',
+      'git clean --quiet',
+      'git -C /p status',
+      'git -C /p push origin main',
+      'git --git-dir=/x log',
+      'git --paginate status',
+    ]) {
+      expect(commandRememberability(c).project).toBe(true);
+    }
+  });
+});
+
+// ============================================================
+// POO-425 review r2 — 中-6 / 低-11 / Q-B: no-persist words + new rules
+// ============================================================
+
+describe('NO_PERSIST_COMMAND_WORDS r2 additions (中-6 / 低-11 / Q-B)', () => {
+  it('contains cmd, source, dot, tee, truncate, shred, sqlite3, psql', () => {
+    for (const word of ['cmd', 'source', '.', 'tee', 'truncate', 'shred', 'sqlite3', 'psql']) {
+      expect(NO_PERSIST_COMMAND_WORDS.has(word)).toBe(true);
+    }
+  });
+
+  it('refuses remembering for these first words', () => {
+    for (const c of ['cmd /c dir', 'source ./scripts/build.sh', '. ./x.sh', 'tee /etc/hosts', 'truncate -s 0 x', 'shred f', 'sqlite3 db.sqlite', 'psql -c "select 1"']) {
+      const r = commandRememberability(c);
+      expect(r.session).toBe(false);
+      expect(r.project).toBe(false);
+    }
+  });
+});
+
+describe('DESTRUCTIVE_COMMAND_RULES r2 中-6/Q-B: publish / prune / gh classes', () => {
+  const neither = (command: string) => {
+    const r = commandRememberability(command);
+    return r.session === false && r.project === false;
+  };
+
+  it('npm publish / unpublish / deprecate are never rememberable', () => {
+    for (const c of ['npm publish', 'npm publish --dry-run', 'npm unpublish left-pad', 'npm deprecate left-pad msg']) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('kubectl delete / drain and docker rm / rmi are never rememberable', () => {
+    for (const c of ['kubectl delete pod x', 'kubectl drain node1', 'docker rm x', 'docker rmi y']) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('docker <group> prune is never rememberable', () => {
+    for (const c of [
+      'docker system prune -a',
+      'docker container prune',
+      'docker image prune',
+      'docker volume prune',
+      'docker network prune',
+      'docker builder prune',
+    ]) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('defaults write / delete are never rememberable', () => {
+    for (const c of ['defaults write com.apple.finder x y', 'defaults delete com.apple.finder x']) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('gh pr/issue/repo/release/gist/api destructive actions are never rememberable', () => {
+    for (const c of [
+      'gh pr merge 12',
+      'gh pr close 12',
+      'gh issue close 3',
+      'gh issue delete 3',
+      'gh issue edit 3',
+      'gh issue comment 3 -m x',
+      'gh issue create -t x',
+      'gh repo delete x --yes',
+      'gh repo edit x',
+      'gh release create v1',
+      'gh release delete v1',
+      'gh gist delete abc',
+      'gh api repos/a/b --method DELETE',
+    ]) {
+      expect(neither(c)).toBe(true);
+    }
+  });
+
+  it('harmless siblings of those classes stay rememberable', () => {
+    for (const c of [
+      'npm view left-pad',
+      'npm install left-pad',
+      'kubectl get pods',
+      'docker ps',
+      'docker system df',
+      'docker image ls',
+      'defaults read com.apple.finder',
+      'gh pr list',
+      'gh pr view 12',
+      'gh repo view',
+      'gh issue list',
+    ]) {
+      expect(commandRememberability(c).project).toBe(true);
+    }
+  });
+
+  it('the accepted scope stays untouched: rebase / worktree / tag -d / npx-class', () => {
+    for (const c of ['git rebase main', 'git worktree remove ../x', 'git tag -d v1', 'npx rimraf ./build', 'pnpm dlx rimraf ./build']) {
+      expect(commandRememberability(c).project).toBe(true);
+    }
+  });
+});
+
+// ============================================================
+// POO-425 review r2 — 低-1: balanced substitutions must not inherit trust
+// ============================================================
+
+describe('commandRememberability r2 低-1: substitution inner commands', () => {
+  it('balanced harmless substitutions are rememberable again', () => {
+    for (const c of ['git commit -m "$(cat VERSION)"', 'tar -czf backup-$(date +%F).tgz src', 'echo `date`']) {
+      expect(commandRememberability(c)).toEqual({ session: true, project: true });
+    }
+  });
+
+  it('a dangerous inner command kills the buttons (echo $(rm -rf x))', () => {
+    for (const c of ['echo $(rm -rf x)', 'echo `rm -rf x`', 'git commit -m "$(cat x && rm -rf y)"']) {
+      const r = commandRememberability(c);
+      expect(r.session).toBe(false);
+      expect(r.project).toBe(false);
+    }
+  });
+
+  it('quoted literal operators stay text (bash does not execute them)', () => {
+    // `&& rm -rf y` here is INSIDE the double quotes — a commit message, not
+    // a second command; the inner substitution `cat x` is harmless.
+    expect(commandRememberability('git commit -m "$(cat x) && rm -rf y"').project).toBe(true);
   });
 });

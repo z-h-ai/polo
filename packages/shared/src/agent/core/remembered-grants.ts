@@ -12,7 +12,7 @@
  */
 
 import { DANGEROUS_COMMANDS } from './permission-manager.ts';
-import { commandHead, commandHeads, splitCommandSegments } from './command-head.ts';
+import { commandHead, commandHeads, isWrapperWord, splitCommandSegments } from './command-head.ts';
 
 // ============================================================
 // TYPES
@@ -158,6 +158,17 @@ export function commandGrantKey(command: string): CommandGrantKey {
   // 去路径: basename after `/` or `\`, then lowercase (spec rule 04).
   const base = (head.word.split(/[\\/]/).pop() ?? head.word).toLowerCase();
   const secondWord = head.words[1];
+  // 中-5: `git -C /p status` keys `git status`, not the option-blocked `git` —
+  // the two-word class is taken AFTER the global option block. A form we
+  // cannot resolve (`git -x status`) matches nothing.
+  if (base === 'git') {
+    const git = gitSubcommand(head.words);
+    if (git.ambiguous) return { pattern: '', match: 'exact' };
+    if (git.sub !== undefined) {
+      return { pattern: `git ${git.sub}`, match: 'prefix' };
+    }
+    return { pattern: base, match: 'prefix' };
+  }
   if (
     MULTI_SUBCOMMAND_TOOLS.has(base)
     && typeof secondWord === 'string'
@@ -186,6 +197,10 @@ export const NO_PERSIST_COMMAND_WORDS: ReadonlySet<string> = new Set([
   'node', 'python', 'python3', 'perl', 'ruby', 'osascript',
   'powershell', 'pwsh', 'xargs', 'find',
   'parallel', 'expect', 'script',
+  // POO-425 review r2 中-6 / 低-11 / Q-B: Windows cmd; script interpreters
+  // like `sh`; overwrite-to-file and destructive-edit classes.
+  'cmd', 'source', '.',
+  'tee', 'truncate', 'shred', 'sqlite3', 'psql',
 ]);
 
 // ============================================================
@@ -210,26 +225,183 @@ interface DestructiveCommandRule {
   has(words: readonly string[]): boolean;
 }
 
-const GIT_PUSH_DESTRUCTIVE_FLAGS: ReadonlySet<string> = new Set([
-  '--force', '--force-with-lease', '-f', '--delete', '-d', '--all', '--mirror',
+// ============================================================
+// GIT GLOBAL OPTIONS (POO-425 review r2 中-5: the subcommand sits AFTER the
+// global option block — `git -C /p push --force` must hit the push rule and
+// key `git push`, `git -x …` is not resolvable at all)
+// ============================================================
+
+/** `git` global short options taking a separate value word (exact `-C` / `-c`). */
+const GIT_GLOBAL_VALUE_SHORT: ReadonlySet<string> = new Set(['C', 'c']);
+
+/** `git` global short flags. */
+const GIT_GLOBAL_SHORT_FLAGS: ReadonlySet<string> = new Set(['p']);
+
+/** `git` global long options that take `--name <value>` (two-token form). */
+const GIT_GLOBAL_VALUE_LONG: ReadonlySet<string> = new Set(['git-dir']);
+
+/** `git` global long options seen only as `--name=<value>`. */
+const GIT_GLOBAL_VALUE_LONG_EQ: ReadonlySet<string> = new Set(['work-tree', 'namespace', 'exec-path']);
+
+/** `git` global long flags. */
+const GIT_GLOBAL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  'no-pager', 'paginate', 'bare', 'literal-pathspecs', 'no-optional-locks', 'no-replace-objects',
 ]);
 
+interface GitSubcommand {
+  /** The subcommand word (`push`), `undefined` when none follows. */
+  sub: string | undefined;
+  /** The words after the subcommand. */
+  rest: readonly string[];
+  /** A `-`-token outside the global table — the form is not resolvable. */
+  ambiguous: boolean;
+}
+
+/**
+ * Skip the `git` global option block, then read the subcommand. Any option
+ * outside the documented global table (short or long, abbreviated or not) is
+ * ambiguous — the ask-again direction.
+ */
+function gitSubcommand(words: readonly string[]): GitSubcommand {
+  const n = words.length;
+  let i = 1;
+  while (i < n) {
+    const token = words[i]!;
+    if (!token.startsWith('-')) {
+      return { sub: token, rest: words.slice(i + 1), ambiguous: false };
+    }
+    if (token === '--') {
+      break;
+    }
+    if (token.startsWith('--')) {
+      const name = token.slice(2).split('=')[0] ?? '';
+      if (token.includes('=')) {
+        if (GIT_GLOBAL_VALUE_LONG.has(name) || GIT_GLOBAL_VALUE_LONG_EQ.has(name)) {
+          i++;
+          continue;
+        }
+        return { sub: undefined, rest: [], ambiguous: true };
+      }
+      if (GIT_GLOBAL_VALUE_LONG.has(name)) {
+        if (i + 1 >= n) return { sub: undefined, rest: [], ambiguous: true };
+        i += 2;
+        continue;
+      }
+      if (GIT_GLOBAL_LONG_FLAGS.has(name)) {
+        i++;
+        continue;
+      }
+      return { sub: undefined, rest: [], ambiguous: true };
+    }
+    // Short cluster: all-flag clusters skip; an exact value option eats the
+    // next word; anything else is outside the table.
+    const letters = token.slice(1);
+    if (letters.length > 0 && [...letters].every((ch) => GIT_GLOBAL_SHORT_FLAGS.has(ch))) {
+      i++;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_SHORT.has(letters)) {
+      if (i + 1 >= n) return { sub: undefined, rest: [], ambiguous: true };
+      i += 2;
+      continue;
+    }
+    return { sub: undefined, rest: [], ambiguous: true };
+  }
+  return { sub: undefined, rest: [], ambiguous: false };
+}
+
+// ============================================================
+// GIT SUBCOMMAND-OPTION TABLES (review r2 中-5: abbreviations like `--har`
+// really execute as `--hard`, so any long option outside the known-harmless
+// table counts destructive)
+// ============================================================
+
+const GIT_PUSH_DESTRUCTIVE_LONG: ReadonlySet<string> = new Set([
+  '--force', '--force-with-lease', '--prune', '--mirror', '--delete', '--all',
+]);
+
+const GIT_PUSH_HARMLESS_LONG: ReadonlySet<string> = new Set([
+  '--dry-run', '--follow-tags', '--porcelain', '--thin', '--atomic', '--no-atomic',
+  '--quiet', '--verbose', '--progress', '--no-verify', '--verify',
+  '--set-upstream', '--no-set-upstream', '--push-option', '--repo', '--receive-pack',
+  '--exec', '--tags', '--no-tags', '--signed', '--no-signed', '--force-if-includes',
+  '--ipv4', '--ipv6', '--recurse-submodules', '--no-recurse-submodules',
+]);
+
+const GIT_RESET_HARMLESS_LONG: ReadonlySet<string> = new Set([
+  '--soft', '--mixed', '--merge', '--keep', '--quiet', '--no-quiet', '--patch',
+  '--pathspec-from-file', '--pathspec-file-nul', '--recurse-submodules',
+  '--no-recurse-submodules', '--intent-to-add', '--no-intent-to-add', '--refresh',
+  '--no-refresh', '--output',
+]);
+
+const GIT_CLEAN_HARMLESS_LONG: ReadonlySet<string> = new Set([
+  '--dry-run', '--interactive', '--exclude', '--quiet',
+]);
+
+/** Long-option name with any `=value` stripped (`--push-option=x` → `--push-option`). */
+function longOptionName(word: string): string {
+  return word.split('=')[0] ?? word;
+}
+
+/** The push rule: flags, short clusters, long options and refspecs. */
+function gitPushDestructiveReason(rest: readonly string[]): string | undefined {
+  for (const word of rest) {
+    if (word === '--') continue;
+    if (word.startsWith('--')) {
+      const name = longOptionName(word);
+      if (GIT_PUSH_DESTRUCTIVE_LONG.has(name)) return 'git push with a destructive flag';
+      // Anything outside the harmless table — abbreviations (`--forc`),
+      // unknown options — may shorten to a destructive form.
+      if (!GIT_PUSH_HARMLESS_LONG.has(word) && !GIT_PUSH_HARMLESS_LONG.has(name)) {
+        return 'git push with an unrecognized long option';
+      }
+      continue;
+    }
+    if (word.startsWith('-')) {
+      // 中-5: a short cluster (`-fv`, `-df`) is destructive when it carries
+      // the f or d of --force/--delete.
+      const letters = word.slice(1).toLowerCase();
+      if ([...letters].some((ch) => ch === 'f' || ch === 'd')) {
+        return 'git push with a destructive flag';
+      }
+      continue;
+    }
+    // 中-5: delete refspecs — `:main`, `+:main` (also caught by `+`), and the
+    // `<src>:` colon-terminated form.
+    if (word.startsWith(':') || word.startsWith('+')) return 'git push of a delete/forced refspec';
+    if (word.endsWith(':') && word.length > 1) return 'git push of a delete/forced refspec';
+  }
+  return undefined;
+}
+
+function gitResetDestructiveReason(rest: readonly string[]): string | undefined {
+  for (const word of rest) {
+    if (word === '--' || !word.startsWith('--')) continue;
+    if (word === '--hard') return 'git reset --hard';
+    if (!GIT_RESET_HARMLESS_LONG.has(word) && !GIT_RESET_HARMLESS_LONG.has(longOptionName(word))) {
+      return 'git reset with an unrecognized long option';
+    }
+  }
+  return undefined;
+}
+
+function gitCleanDestructiveReason(rest: readonly string[]): string | undefined {
+  for (const word of rest) {
+    if (word === '--') continue;
+    if (word.startsWith('--')) {
+      if (word === '--force') return 'git clean with force flags';
+      if (!GIT_CLEAN_HARMLESS_LONG.has(word) && !GIT_CLEAN_HARMLESS_LONG.has(longOptionName(word))) {
+        return 'git clean with an unrecognized long option';
+      }
+      continue;
+    }
+    if (/^-[fdx]+$/.test(word)) return 'git clean with force flags';
+  }
+  return undefined;
+}
+
 const DESTRUCTIVE_COMMAND_RULES: readonly DestructiveCommandRule[] = [
-  {
-    head: ['git', 'push'],
-    reason: 'git push with a destructive flag or forced refspec',
-    has: (words) => words.some((word) => GIT_PUSH_DESTRUCTIVE_FLAGS.has(word) || word.startsWith('+')),
-  },
-  {
-    head: ['git', 'reset'],
-    reason: 'git reset --hard',
-    has: (words) => words.includes('--hard'),
-  },
-  {
-    head: ['git', 'clean'],
-    reason: 'git clean with force flags',
-    has: (words) => words.some((word) => /^-[fdx]+$/.test(word) || word === '--force'),
-  },
   {
     // Same damage class as `git reset --hard`: uncommitted work is gone and
     // the reflog does not bring it back (found while re-running the B1 probes).
@@ -257,13 +429,68 @@ const DESTRUCTIVE_COMMAND_RULES: readonly DestructiveCommandRule[] = [
     reason: 'git branch -D / --force deletes a branch',
     has: (words) => words.some((word) => word === '-D' || word === '--force' || /^-[a-z]*[dD][a-z]*$/.test(word) && word.includes('f')),
   },
+  // ------------------------------------------------------------
+  // POO-425 review r2 中-6/Q-B: same-class publish / delete / prune /
+  // overwrite actions — no remember button on any spelling of the class.
+  // ------------------------------------------------------------
+  { head: ['npm', 'publish'], reason: 'npm publish publishes a package', has: () => true },
+  { head: ['npm', 'unpublish'], reason: 'npm unpublish removes a published package', has: () => true },
+  { head: ['npm', 'deprecate'], reason: 'npm deprecate changes a published package', has: () => true },
+  { head: ['kubectl', 'delete'], reason: 'kubectl delete removes resources', has: () => true },
+  { head: ['kubectl', 'drain'], reason: 'kubectl drain evicts a node', has: () => true },
+  { head: ['docker', 'rm'], reason: 'docker rm removes containers', has: () => true },
+  { head: ['docker', 'rmi'], reason: 'docker rmi removes images', has: () => true },
+  { head: ['docker', 'system'], reason: 'docker system prune deletes unused data', has: (words) => words.some((word) => word.toLowerCase() === 'prune') },
+  { head: ['docker', 'container'], reason: 'docker container prune deletes stopped containers', has: (words) => words.some((word) => word.toLowerCase() === 'prune') },
+  { head: ['docker', 'image'], reason: 'docker image prune deletes dangling images', has: (words) => words.some((word) => word.toLowerCase() === 'prune') },
+  { head: ['docker', 'volume'], reason: 'docker volume prune deletes unused volumes', has: (words) => words.some((word) => word.toLowerCase() === 'prune') },
+  { head: ['docker', 'network'], reason: 'docker network prune deletes unused networks', has: (words) => words.some((word) => word.toLowerCase() === 'prune') },
+  { head: ['docker', 'builder'], reason: 'docker builder prune deletes build cache', has: (words) => words.some((word) => word.toLowerCase() === 'prune') },
+  { head: ['defaults', 'write'], reason: 'defaults write changes system preferences', has: () => true },
+  { head: ['defaults', 'delete'], reason: 'defaults delete removes system preferences', has: () => true },
+  ...['pr', 'issue', 'repo', 'release', 'gist', 'api'].map(
+    (group): DestructiveCommandRule => ({
+      head: ['gh', group],
+      reason: `gh ${group} mutation (merge/close/delete/edit/comment/create)`,
+      has: (words) => words.some((word) => GH_ACTION_WORDS.has(word.toLowerCase())),
+    }),
+  ),
 ];
 
-/** Why a command's real head carries destructive flags, or undefined. */
+const GH_ACTION_WORDS: ReadonlySet<string> = new Set(['merge', 'close', 'delete', 'edit', 'comment', 'create']);
+
+/**
+ * Why a command's real head carries destructive flags, or undefined. The git
+ * family resolves its subcommand AFTER skipping the global option block
+ * (review r2 中-5); an option outside that table makes the whole command
+ * unresolvable — which the rememberability gate refuses.
+ */
 function destructiveCommandReason(words: readonly string[]): string | undefined {
   if (words.length < 2) return undefined;
   const first = (words[0]!.split(/[\\/]/).pop() ?? words[0]!).toLowerCase();
   const second = words[1]!.toLowerCase();
+  if (first === 'git') {
+    const git = gitSubcommand(words);
+    if (git.ambiguous) return 'git command with an option outside the global table';
+    if (git.sub === undefined) return undefined;
+    switch (git.sub.toLowerCase()) {
+      case 'push':
+        return gitPushDestructiveReason(git.rest);
+      case 'reset':
+        return gitResetDestructiveReason(git.rest);
+      case 'clean':
+        return gitCleanDestructiveReason(git.rest);
+      default: {
+        const sub = git.sub.toLowerCase();
+        for (const rule of DESTRUCTIVE_COMMAND_RULES) {
+          if (rule.head[0] === 'git' && rule.head[1] === sub && rule.has(git.rest)) {
+            return rule.reason;
+          }
+        }
+        return undefined;
+      }
+    }
+  }
   for (const rule of DESTRUCTIVE_COMMAND_RULES) {
     if (first === rule.head[0] && second === rule.head[1] && rule.has(words.slice(2))) {
       return rule.reason;
@@ -295,15 +522,28 @@ export interface CommandRememberability {
  *    neither level (covers every dangerous-word class AND any dangerous
  *    segment of a multi-segment command — `ls && rm -rf x` remembers
  *    nothing);
- * c. any segment is a destructive two-word command (force push, hard reset,
+ * c. any segment's head is a WRAPPER word that survived the strip (an
+ *    unstripped spelling of `/usr/bin/env …`, review r2 高-1) → neither
+ *    level;
+ * d. any segment is a destructive two-word command (force push, hard reset,
  *    forced clean, `checkout --`, non-staged `restore`, `stash drop/clear`,
- *    `branch -D` — see `DESTRUCTIVE_COMMAND_RULES`) → neither level;
- *    plain `git push` / `git reset` / `git checkout <branch>` stay rememberable;
- * d. otherwise both levels may be offered.
+ *    `branch -D`, and the r2 publish/prune/gh classes — see
+ *    `DESTRUCTIVE_COMMAND_RULES`) → neither level; plain `git push` /
+ *    `git reset` / `git checkout <branch>` stay rememberable;
+ * e. the inner text of any balanced `$(…)` / backtick substitution fails
+ *    this same gate (`echo $(rm -rf x)`, review r2 低-1) → neither level;
+ * f. otherwise both levels may be offered.
  *
  * Purely lexical;认不准一律不给记忆按钮.
  */
 export function commandRememberability(command: string): CommandRememberability {
+  return rememberabilityOf(command, 0);
+}
+
+/** Recursion cap for substitution inner texts (低-1). Beyond it: refuse. */
+const MAX_SUBSTITUTION_DEPTH = 3;
+
+function rememberabilityOf(command: string, depth: number): CommandRememberability {
   const trimmed = command.trim();
   if (trimmed === '') {
     return { session: false, project: false, reason: 'empty command' };
@@ -321,9 +561,30 @@ export function commandRememberability(command: string): CommandRememberability 
     if (NO_PERSIST_COMMAND_WORDS.has(base)) {
       return { session: false, project: false, reason: `first word "${base}" never persists` };
     }
+    // 高-1: the head itself is a wrapper word that survived the strip — a
+    // spelling of `/usr/bin/env …` we failed to unwrap never remembers.
+    if (isWrapperWord(base)) {
+      return { session: false, project: false, reason: `wrapper word "${base}" is not a command class` };
+    }
     const destructive = destructiveCommandReason(head.words);
     if (destructive) {
       return { session: false, project: false, reason: destructive };
+    }
+  }
+  // 低-1: a balanced substitution no longer trips the head parser, so its
+  // inner command text passes the same gate itself.
+  if (depth < MAX_SUBSTITUTION_DEPTH) {
+    for (const segment of splitCommandSegments(trimmed)) {
+      for (const inner of commandHead(segment).subs) {
+        const innerResult = rememberabilityOf(inner, depth + 1);
+        if (!innerResult.session) {
+          return {
+            session: false,
+            project: false,
+            reason: `substitution "${inner}" is not rememberable`,
+          };
+        }
+      }
     }
   }
   return { session: true, project: true };

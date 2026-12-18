@@ -44,7 +44,13 @@ import {
 // ============================================================
 
 const FILE_VERSION = REMEMBERED_GRANT_SCOPE_KEY_VERSION;
-const PATTERN_MAX_LENGTH = 4096;
+
+/**
+ * POO-425 review r2 低-5: exported so the CARD can withhold the project
+ * level for a key this store would silently refuse — a click must never
+ * degrade to the session level without feedback.
+ */
+export const PATTERN_MAX_LENGTH = 4096;
 
 interface ScopeFileEntry {
   label: string;

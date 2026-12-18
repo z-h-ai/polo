@@ -314,29 +314,35 @@ export class PermissionManager {
    * (ambiguous, bare wrapper like `sudo -i`) or fails, the legacy
    * first-token regex is the fallback (unchanged behavior).
    *
+   * POO-425 review r2 高-1: the result is always the BASENAME of the head
+   * word — a path-spelled head (`/usr/bin/rm`, `/USR/BIN/ENV`) must hit the
+   * dangerous list and share the session whitelist key with its bare
+   * spelling. Case is preserved.
+   *
    * @param command - Full bash command
    * @returns Base command name
    */
   getBaseCommand(command: string): string {
     const trimmed = command.trim();
+    const basenameOf = (word: string): string => word.split(/[\\/]/).pop() ?? word;
     try {
       const segment = splitCommandSegments(trimmed)[0] ?? trimmed;
       const head = commandHead(segment);
       if (!head.ambiguous) {
         if (head.word !== undefined) {
-          return head.word;
+          return basenameOf(head.word);
         }
         // Deterministically headless (bare wrapper like `sudo -i` / `env`):
         // the wrapper word itself is the effective program, so keep the
         // FIRST RAW word — `sudo -i` must stay dangerous.
-        return trimmed.split(/\s+/)[0] ?? '';
+        return basenameOf(trimmed.split(/\s+/)[0] ?? '');
       }
     } catch {
       // Parser failure falls through to the legacy regex below.
     }
     // Ambiguous head: the legacy first-token fallback.
     const match = trimmed.match(/^(?:sudo\s+)?(\S+)/);
-    return match?.[1] ?? trimmed.split(/\s+/)[0] ?? '';
+    return basenameOf(match?.[1] ?? trimmed.split(/\s+/)[0] ?? '');
   }
 
   /**

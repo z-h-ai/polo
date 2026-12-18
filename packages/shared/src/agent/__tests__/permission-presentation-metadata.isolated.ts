@@ -423,11 +423,14 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         permissionManager.canRememberForSession({ promptType: 'file_write', toolName: 'Write', command: first!.command!, baseCommand }),
       ).toBe(false);
 
-      // Legacy respond branch (unchanged): writes the filepath base target
+      // Legacy respond branch (unchanged): writes a COMMAND target keyed from
+      // the file path treated as a command. POO-425 review r2 高-1: the key is
+      // the head word's BASENAME now (`file.txt`) — still a mismatch with the
+      // canonical toolName lookup, which is the point pinned here.
       const target = permissionManager.resolveLegacyAlwaysAllowTarget(baseCommand, first!.command!);
-      expect(target).toEqual({ kind: 'command', key: filePath });
+      expect(target).toEqual({ kind: 'command', key: 'file.txt' });
       permissionManager.whitelistCommand(target!.key);
-      expect(permissionManager.isCommandWhitelisted(filePath)).toBe(true);
+      expect(permissionManager.isCommandWhitelisted('file.txt')).toBe(true);
 
       // The canonical lookup still keys by toolName → still prompts
       expect(canonicalPrompt(permissionManager, 'Write', { file_path: filePath })?.promptType).toBe('file_write');
