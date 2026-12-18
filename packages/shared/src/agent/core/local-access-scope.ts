@@ -778,11 +778,14 @@ function designationLooseAncestors(ctx?: LocalAccessScopeContext): string[] {
  * `isOwnTerritory`/`storeHasDesignation` before this runs. Errors inside the
  * designation module resolve to "not designated" (ask again) on its own.
  *
- * POO-425 (Q1 ruling): `floor` truncates the ancestor chain at the location
- * root — for the two ask-tier kinds the caller passes `target.root`, so a
- * message naming a catalog parent (`~/Library/Containers`) or a personal
- * folder that hosts catalog entries (`~/Documents`) no longer exempts ONE
- * app / ONE project under it. Personal folders and non-ask tiers don't reach
+ * POO-425 (Q1 ruling, revised 2026-12-18): `floor` truncates the ancestor
+ * chain. The floor follows the NATURE of the location (see
+ * `designationFloor`): system-managed app data keeps the app root, so naming
+ * `~/Library` / `~/Library/Containers` / `~/Library/Application Support`
+ * never exempts ONE app under it, while chat-app folders INSIDE a personal
+ * folder take that personal folder as the floor — naming `~/Documents` frees
+ * exactly the entries under it (「~/Documents里面的企业微信文件」). Projects
+ * keep the project directory. Personal folders and non-ask tiers don't reach
  * this check at all; their behavior is unchanged.
  */
 function literalDesignated(p: string, ctx: LocalAccessScopeContext | undefined, floor?: string): boolean {
@@ -808,6 +811,28 @@ function literalDesignated(p: string, ctx: LocalAccessScopeContext | undefined, 
   // `isDesignated` re-prepares with default options otherwise, dropping
   // `looseAncestors` (and now `floor`) on the floor.
   return isDesignated(p, prepared, opts).designated;
+}
+
+/**
+ * POO-425 (Q1 ruling, revised): the designation floor by nature of the
+ * location —
+ * - app data under system-managed trees (`~/Library/…`, Windows
+ *   `%APPDATA%`/`%LOCALAPPDATA%`/`~/AppData/…`, Linux dotfiles): the app root
+ *   itself. Naming the catalog parent frees nothing beneath it.
+ * - ask-tier entries INSIDE a personal folder (`~/Documents/WXWork`,
+ *   Windows `Documents\WeChat Files` …): that personal folder root, so
+ *   naming `~/Documents` frees exactly the entries under it. Reuses the
+ *   classifier's own personal-folder match (`matchPersonalFolder`, incl.
+ *   non-startup volumes) — no second path table.
+ * - other projects: the project directory. H1's space / files-root targets
+ *   keep their own root (their ancestors stay unmatchable).
+ */
+function designationFloor(target: LocalAccessTarget, ctx?: LocalAccessScopeContext): string {
+  if (target.kind === 'app_folder') {
+    const personal = matchPersonalFolder(target.root, ctx);
+    if (personal) return personal.root;
+  }
+  return target.root;
 }
 
 /**
@@ -1056,12 +1081,14 @@ function classifyPathToken(
   // a path the user spelled in their own messages is 「用户亲手给的」. It is
   // skipped for whole-disk scan roots — a recursive sweep of a catalog
   // parent stays a computer search even when the user named that folder.
-  // POO-425 (Q1): the ancestor chain stops at the location root, so naming
-  // the catalog parent / hosting personal folder never exempts ONE app.
+  // POO-425 (Q1, revised): the ancestor chain stops at the designation floor
+  // — the app root under system-managed trees, the hosting personal folder
+  // for entries inside ~/Desktop|Documents|Downloads|volumes, the project
+  // directory for other projects (see `designationFloor`).
   if (
     !wholeDiskScan &&
     (location.target?.kind === 'app_folder' || location.target?.kind === 'other_project') &&
-    literalDesignated(base, ctx, location.target.root)
+    literalDesignated(base, ctx, designationFloor(location.target, ctx))
   ) {
     return allowedTarget(raw);
   }

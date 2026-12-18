@@ -157,26 +157,47 @@ describe('H2③: common recursive tools ask when they sweep the home territory',
 // pre-tool-use-checks isolated suite)
 // ============================================================
 
-describe('Q1: literal designation truncates at the location root', () => {
-  it('naming ~/Documents does NOT exempt the WeCom folder under it', () => {
-    // ~/Documents hosts the WXWork catalog entry — per the Q1 ruling the
-    // mention of the hosting personal folder must not free ONE app.
-    const ctx = baseContext({ recentUserMessages: ['~/Documents里面的企业微信文件'] });
-    const result = classifyBashCommand(`cat "${HOME}/Documents/WXWork/x"`, ctx);
-    expect(result.action).toBe('confirm');
-    expect(result.target?.kind).toBe('app_folder');
-    expect(result.target?.label).toBe('企业微信');
+describe('Q1: literal designation truncates at the designation floor', () => {
+  it('naming ~/Documents exempts the WeCom folder under it (floor = the personal folder)', () => {
+    // POO-425 (Q1, revised): entries INSIDE a personal folder take that
+    // folder as the floor — naming ~/Documents frees exactly what sits
+    // under it, glued prose included (loose ancestor).
+    for (const message of ['~/Documents里面的企业微信文件', '看一下 ~/Documents 里的文件']) {
+      const ctx = baseContext({ recentUserMessages: [message] });
+      expect(classifyBashCommand(`cat "${HOME}/Documents/WXWork/x"`, ctx).action).toBe('allow');
+    }
   });
 
-  it('naming ~/Library/Containers does NOT exempt one container', () => {
+  it('naming ~/Library/Containers does NOT exempt one container (floor = the app root)', () => {
     const ctx = baseContext({ recentUserMessages: ['看看 ~/Library/Containers 里哪个最占空间'] });
     const result = classifyBashCommand(`cat "${HOME}/Library/Containers/com.apple.mail/Data/x"`, ctx);
     expect(result.action).toBe('confirm');
     expect(result.target?.label).toBe('邮件');
   });
 
-  it('naming the project-files root does NOT exempt one project', () => {
+  it('naming ~/Library does NOT exempt Mail (system-managed tree keeps the app-root floor)', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看 ~/Library 里什么最占空间'] });
+    const result = classifyBashCommand(`cat "${HOME}/Library/Mail/V9/x"`, ctx);
+    expect(result.action).toBe('confirm');
+    expect(result.target?.label).toBe('邮件');
+  });
+
+  it('naming ~/Documents does NOT exempt ~/Library/Mail — the exemption stays inside that personal folder', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看 ~/Documents 里有什么'] });
+    const result = classifyBashCommand(`cat "${HOME}/Library/Mail/V9/x"`, ctx);
+    expect(result.action).toBe('confirm');
+    expect(result.target?.label).toBe('邮件');
+  });
+
+  it('naming the project-files root does NOT exempt one project (floor = the project directory)', () => {
     const ctx = baseContext({ recentUserMessages: [`看下 ${HOME}/Polo/项目文件 里的项目`] });
+    const result = classifyBashCommand(`cat "${HOME}/Polo/项目文件/其他空间/预算项目/notes.md"`, ctx);
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('other_project');
+  });
+
+  it('naming a space directory does NOT exempt one project either', () => {
+    const ctx = baseContext({ recentUserMessages: [`看下 ${HOME}/Polo/项目文件/其他空间 里的项目`] });
     const result = classifyBashCommand(`cat "${HOME}/Polo/项目文件/其他空间/预算项目/notes.md"`, ctx);
     expect(result.action).toBe('confirm');
     expect(result.target?.kind).toBe('other_project');
