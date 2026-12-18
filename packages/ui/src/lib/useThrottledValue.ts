@@ -49,8 +49,14 @@ export function useThrottledValue<T>(
       return
     }
 
-    // Nothing new to show (identical to what was last applied).
-    if (value === lastAppliedValueRef.current) return
+    // Nothing new to show (identical to what was last applied). On the FIRST
+    // active render the initial state display itself counts as the last
+    // change — record its time so the next chunk does not get a spurious
+    // leading edge 20 ms later.
+    if (value === lastAppliedValueRef.current) {
+      if (lastAppliedAtRef.current === 0) lastAppliedAtRef.current = Date.now()
+      return
+    }
 
     const now = Date.now()
     const elapsed = now - lastAppliedAtRef.current
