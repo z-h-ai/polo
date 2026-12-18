@@ -4,6 +4,7 @@
 // pin the static message graph into the main window's first-screen closure.
 export { setupI18n } from "./setupI18n";
 export { i18n, type I18nInstance } from "./instance";
+export { setupI18nLazy } from "./setupI18nLazy";
 export {
   SUPPORTED_LANGUAGE_CODES,
   LANGUAGES,
