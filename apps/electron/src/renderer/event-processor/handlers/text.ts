@@ -26,6 +26,12 @@ import {
  * restarting at 0 per agent instance, so an old settled answer can carry the
  * identical turnId as a new turn after a restart/rebuild. 5 s is far beyond
  * any real batch straggler while ending that aliasing risk.
+ *
+ * The window is measured on the MONOTONIC clock (`performance.now()`, both
+ * here and at the `interrupted` side that stamps the target — review item):
+ * a wall-clock correction jumping backward would stretch the window (and
+ * forward would cut it short), while `performance.now()` cannot jump. Same
+ * reasoning as the text-delta coalescer's injected `now`.
  */
 export const LATE_DELTA_WINDOW_MS = 5000
 
@@ -89,7 +95,7 @@ export function handleTextDelta(
     event.turnId !== undefined &&
     state.lateDeltaTarget !== undefined &&
     state.lateDeltaTarget.turnId === event.turnId &&
-    Date.now() - state.lateDeltaTarget.at <= LATE_DELTA_WINDOW_MS
+    performance.now() - state.lateDeltaTarget.at <= LATE_DELTA_WINDOW_MS
   ) {
     const targetIndex = session.messages.findIndex(
       m => m.id === state.lateDeltaTarget?.messageId
@@ -174,9 +180,18 @@ export function handleTextComplete(
       // This ensures reload order matches live order
       ...(event.timestamp ? { timestamp: event.timestamp } : {}),
     }, shouldUpdateTimestamp)
+    // POO-421 review: when the updated message IS the late-delta target and
+    // text_complete carries the authoritative main-process id (replacing the
+    // temporary renderer id above), rewrite the target to the new id — a kept
+    // target would point at a missing id and the ≤50 ms straggler would fall
+    // through to a fragment card.
+    let lateDeltaTarget = state.lateDeltaTarget
+    if (lateDeltaTarget !== undefined && event.messageId && lateDeltaTarget.messageId === existingMsg.id) {
+      lateDeltaTarget = { ...lateDeltaTarget, messageId: event.messageId }
+    }
     // Keep a pending late-delta target: a Stop's terminal sequence can include
     // a text_complete, and the ≤50 ms delta straggler may still follow it.
-    return { session: updatedSession, streaming: null, lateDeltaTarget: state.lateDeltaTarget }
+    return { session: updatedSession, streaming: null, lateDeltaTarget }
   }
 
   // Message not found - CREATE IT

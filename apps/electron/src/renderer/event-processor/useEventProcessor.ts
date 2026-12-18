@@ -64,6 +64,15 @@ interface UseEventProcessorResult {
   clearStreamingState: (sessionId: string) => void
 
   /**
+   * POO-421: clear the late-delta target for one session, or for ALL sessions
+   * when no id is given (account exit / space switch / whole-population
+   * rewrite). Used by the same teardown paths that drop the pending
+   * text-delta buffers — the target is renderer-only state that must never
+   * outlive the session it points into.
+   */
+  clearLateDeltaTargets: (sessionId?: string) => void
+
+  /**
    * Get current streaming state for a session (for debugging/testing)
    */
   getStreamingState: (sessionId: string) => StreamingState | null
@@ -144,9 +153,18 @@ export function useEventProcessor(): UseEventProcessorResult {
     return streamingStates.current.get(sessionId) ?? null
   }, [])
 
+  const clearLateDeltaTargets = useCallback((sessionId?: string) => {
+    if (sessionId === undefined) {
+      lateDeltaTargets.current.clear()
+    } else {
+      lateDeltaTargets.current.delete(sessionId)
+    }
+  }, [])
+
   return {
     processAgentEvent,
     clearStreamingState,
+    clearLateDeltaTargets,
     getStreamingState,
   }
 }

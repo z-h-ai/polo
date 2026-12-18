@@ -773,6 +773,10 @@ export default function App() {
   const { schedule: scheduleTextDelta, flush: flushTextDeltas, drop: dropTextDeltas, dropAll: dropAllTextDeltas } = useTextDeltaCoalescer(
     (event) => commitTextDeltaRef.current(event),
   )
+  // Event processor hook - handles all agent events through pure functions.
+  // (Placed above resetAccountScopedClientState because that teardown closes
+  // over clearLateDeltaTargets — same ordering constraint as dropAllTextDeltas.)
+  const { processAgentEvent, clearStreamingState, clearLateDeltaTargets } = useEventProcessor()
 
   /**
    * Clears every account-scoped renderer projection (P70-BOOT-03): session
@@ -795,6 +799,9 @@ export default function App() {
     // processing session and re-add its atom (a ghost session). Drop, not
     // flush: this text belongs to the account that is leaving.
     dropAllTextDeltas()
+    // POO-421: the late-delta targets are renderer-only pointers into the
+    // session atoms being evicted with the account — clear them all.
+    clearLateDeltaTargets()
     // A4 P3-4: initializeSessionsAtom already rewrites sessionMetaMapAtom and
     // sessionIdsAtom (and evicts stale atom-family entries) — the redundant
     // store.set pair that used to follow it is gone.
@@ -843,6 +850,7 @@ export default function App() {
       ?.catch(() => undefined)
   }, [
     applyPendingQuestions,
+    clearLateDeltaTargets,
     commitBillingLatch,
     dropAllTextDeltas,
     initializeSessions,
@@ -946,9 +954,6 @@ export default function App() {
       })
     }
   }, [applyGoalProjection])
-
-  // Event processor hook - handles all agent events through pure functions
-  const { processAgentEvent, clearStreamingState } = useEventProcessor()
 
   const syncSessionOptionsFromSession = useCallback((session: Session) => {
     setSessionOptions(prev => {
@@ -1078,6 +1083,9 @@ export default function App() {
           // commitAgentEvent seeing `null` would re-create an empty
           // processing session — a ghost in the shell).
           dropAllTextDeltas()
+          // POO-421: the population rewrite replaces the transcript every
+          // target points into — clear all late-delta targets with it.
+          clearLateDeltaTargets()
           initializeSessions(loadedSessions, { keepBillingDrafts: true })
 
           // Hydrate pending agent questions from the snapshot — fill holes
@@ -1174,7 +1182,7 @@ export default function App() {
       setSessionLoadError(formatSessionLoadFailure(err))
       setSessionsLoaded(true)
     }
-  }, [dropAllTextDeltas, initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
+  }, [clearLateDeltaTargets, dropAllTextDeltas, initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
 
   // POO-415: single-flight wrapper — see sessionsLoadInFlightRef above.
   const loadSessionsFromServer = useCallback(async () => {
@@ -2360,6 +2368,9 @@ export default function App() {
               // pending text-delta buffers first: flushing could land text
               // onto an evicted atom and ghost a session back into the shell.
               dropAllTextDeltas()
+              // POO-421: the population rewrite replaces the transcript every
+              // target points into — clear all late-delta targets with it.
+              clearLateDeltaTargets()
               initializeSessions(sessions)
             })
           })
@@ -2377,6 +2388,10 @@ export default function App() {
         routeAgentEvent(event, sessionId, coalescerPort, () => {
           throw new Error('routeAgentEvent must never commit a session_deleted event')
         })
+        // POO-421: the late-delta target is renderer-only state for the
+        // deleted session's transcript — it dies with the session here (the
+        // branch bypasses processAgentEvent, so nothing else clears it).
+        clearLateDeltaTargets(sessionId)
         // Deletion is a terminal state: the pending question (if any) expires —
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
@@ -2457,6 +2472,7 @@ export default function App() {
     return cleanup
   }, [
     processAgentEvent,
+    clearLateDeltaTargets,
     scheduleTextDelta,
     flushTextDeltas,
     dropTextDeltas,

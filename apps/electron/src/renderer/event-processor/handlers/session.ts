@@ -343,7 +343,11 @@ export function handleInterrupted(
       }
       // Clear pending state on assistant messages (transient streaming state)
       if (m.role === 'assistant' && m.isPending) {
-        lateDeltaTarget = { messageId: m.id, turnId: m.turnId, at: Date.now() }
+        // Monotonic clock (review): the window comparison in handleTextDelta
+        // uses the same clock — a wall-clock correction must not stretch or
+        // shrink the 5 s window (same reasoning as the coalescer's injected
+        // `now`).
+        lateDeltaTarget = { messageId: m.id, turnId: m.turnId, at: performance.now() }
         return { ...m, isPending: false, isStreaming: false }
       }
       return m
