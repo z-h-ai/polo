@@ -348,6 +348,16 @@ const visibleExpression = (selector: string): string => `(() => {
   return r.width > 0 && r.height > 0
 })()`
 
+/** 等元素可见（每 300ms 轮询 visibleExpression，超时返回 false）——首页可能仍在渲染，卡片晚几百毫秒出现。 */
+async function waitForVisible(main: CdpSession, selector: string, timeoutMs = 15_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (await evaluate<boolean>(main, visibleExpression(selector)).catch(() => false)) return true
+    if (Date.now() >= deadline) return false
+    await sleep(300)
+  }
+}
+
 /**
  * 把元素滚进视口再真实点击（clickSelector 不滚动；工作卡/创建按钮可能在折叠线以下，
  * center 落在视口外时 elementFromPoint 拿不到元素会一直「被遮挡」）。apps-refactor-upgrade
@@ -995,7 +1005,8 @@ async function stepHoverMenuPin(ctx: RunContext): Promise<boolean> {
     const projectId = ctx.projectId
     if (!projectId) return { passed: false, code: 'NO_PROJECT_ID' }
     const cardSelector = HOME_SELECTORS.projectCard(projectId)
-    if (!(await evaluate<boolean>(ctx.main, visibleExpression(cardSelector)).catch(() => false))) {
+    // 首页可能仍在渲染（真机卡片晚几百毫秒出现）：先等卡片可见至多 15s，查一次会秒判 MISSING。
+    if (!(await waitForVisible(ctx.main, cardSelector))) {
       return { passed: false, code: 'WORK_CARD_MISSING', project_id: projectId }
     }
     const menuTrigger = `${cardSelector} ${HOME_SELECTORS.cardMenu}`
@@ -1195,6 +1206,10 @@ async function stepIntentSettings(ctx: RunContext): Promise<boolean> {
     const projectId = ctx.projectId
     if (!projectId) return { passed: false, code: 'NO_PROJECT_ID' }
     const cardSelector = HOME_SELECTORS.projectCard(projectId)
+    // 同 stepHoverMenuPin：首页可能仍在渲染，先等验收项目卡可见（至多 15s）再进尝试循环。
+    if (!(await waitForVisible(ctx.main, cardSelector))) {
+      return { passed: false, code: 'WORK_CARD_MISSING', project_id: projectId }
+    }
 
     // 关闭逻辑抽成本地函数：成功收尾与重试前清残留共用（Esc 关闭，等对话框消失）。
     const closeSettingsDialog = async (): Promise<boolean> => {
