@@ -24,6 +24,12 @@ bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 907 --evidenc
 bun apps/electron/e2e/live-admin/login.ts --account enterprise --instance 907 --evidence-dir <目录>
 ```
 
+真链路浏览器登录（POO-430，对真实地址实例全自动：headless Chrome 先用账号档案的密码在同源页面 `POST /api/auth/login`（头 `x-client: organization-console`）拿到 `organization_session` cookie，再打开客户端「复制登录链接」给的 authorizeUrl 出 consent 卡并点批准/拒绝；不需要短信。`--admin-origin` 必须与 launch 的 `--admin-url` 同源；账号读 `~/.polo-acceptance/accounts.json` 的 `--account-role` 档案，密码不进日志与结果 JSON。短信验证码模式（`--sms-bearer`）已预留未实现）：
+
+```
+bun apps/electron/e2e/live-admin/browser-login-real.ts --instance 907 --evidence-dir <目录> --admin-origin https://staging.admin.z-h-ai.com --scenario approve --account-role enterprise
+```
+
 收尾（`--purge` 会删除实例目录，里面有登录后的凭据）：
 
 ```

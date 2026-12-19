@@ -109,7 +109,8 @@ export async function passThroughPreScreens(session: CdpSession): Promise<string
 }
 
 /** 等 120 秒：登录卡片消失且 adminGetStatus().loggedIn 为 true；错误框文字报 LOGIN_REJECTED。 */
-async function waitLoginOutcome(
+// browser-login-real.ts（POO-430 真链路 journey）复用同一等待。
+export async function waitLoginOutcome(
   session: CdpSession,
   timeoutMs: number,
 ): Promise<{ state: 'success' } | { state: 'error'; text: string }> {
@@ -133,7 +134,8 @@ async function waitLoginOutcome(
 }
 
 /** 判断最终落点：home / space-select / other。 */
-async function whichScreen(session: CdpSession): Promise<'home' | 'space-select' | 'other'> {
+// browser-login-real.ts（POO-430 真链路 journey）复用同一判定。
+export async function whichScreen(session: CdpSession): Promise<'home' | 'space-select' | 'other'> {
   const screen = await evaluate<string>(
     session,
     `(() => {
