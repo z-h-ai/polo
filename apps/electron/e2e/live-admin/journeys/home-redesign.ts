@@ -257,8 +257,11 @@ export function composeGreeting(greeting: string, name: string, language: string
 /**
  * 置顶次序判定（纯函数，PinOrderVerdict）：
  * - pin_passed：置顶后验收项目是网格第一张（sortProjectDirectory 置顶组排最前）；
- * - unpin_passed：取消置顶后首张卡回到置顶前的那张（验收项目本来就是第一张时只记录、
- *   不强判——次序没有可观察的变化）。
+ * - unpin_passed：取消置顶后网格首位 ∈ {置顶前首位, 被置顶项目} 二者之一（POO-430
+ *   Fix-C journey 修正——网格次序是访问序：被置顶项目若本就是最新访问的，取消置顶
+ *   后仍居首是 sortProjectDirectory 的正确行为，不是「没恢复」；只有首位既不是置顶
+ *   前首位、也不是被置顶项目才算恢复失败）。首项文字的 label flip（菜单文案回到
+ *   「置顶」）由 stepHoverMenuPin 另行断言。
  */
 export interface PinOrderVerdict {
   pin_passed: boolean
@@ -276,7 +279,7 @@ export function judgePinOrder(before: string[], pinned: string[], unpinned: stri
   const projectWasFirst = beforeFirst === projectId
   return {
     pin_passed: pinnedFirst === projectId,
-    unpin_passed: projectWasFirst ? unpinned.includes(projectId) : unpinnedFirst === beforeFirst,
+    unpin_passed: unpinnedFirst === beforeFirst || unpinnedFirst === projectId,
     before_first: beforeFirst,
     pinned_first: pinnedFirst,
     unpinned_first: unpinnedFirst,
@@ -1043,8 +1046,26 @@ async function stepHoverMenuPin(ctx: RunContext): Promise<boolean> {
       await goHome(ctx.main)
     }
     const unpinned = await readProjectGridOrder(ctx.main)
+    // POO-430 Fix-C journey 修正：取消置顶的「恢复」不再断言网格首位=置顶前首位——
+    // 网格是访问序，被置顶项目本就是最新访问的，取消置顶后仍居首是正确行为。改为
+    // 重开菜单断言首项文字回到「置顶」（label flip，真机已观测可用）；网格首位只要求
+    // ∈ {置顶前首位, 被置顶项目}，二者都不是才算恢复失败。
+    let pinItemLabelAfterUnpin: string | null = null
+    let pinLabelRestored: boolean | null = null
+    if (showsUnpin) {
+      await hoverSelector(ctx.main, cardSelector)
+      await clickSelectorWithScroll(ctx.main, menuTrigger)
+      await waitFor(ctx.main, '卡片菜单再次出现（取消置顶后）', 15_000, visibleExpression(HOME_SELECTORS.menuPin))
+      pinItemLabelAfterUnpin = await evaluate<string | null>(ctx.main, `(() => {
+        const el = document.querySelector(${JSON.stringify(HOME_SELECTORS.menuPin)})
+        return el ? ((el.textContent) || '').replace(/\\s+/g, ' ').trim() : null
+      })()`)
+      pinLabelRestored = pinItemLabelAfterUnpin === requireKey(ctx.bundle, 'home.card.menu.pin')
+      // 收起菜单（Radix DropdownMenu 的 Esc），不污染后续步骤的悬停/点击。
+      await pressEscape(ctx.main)
+    }
     const order = judgePinOrder(before, pinned, unpinned, projectId)
-    const passed = resumeVisible && itemsOk && countOk && order.pin_passed && order.unpin_passed && showsUnpin
+    const passed = resumeVisible && itemsOk && countOk && order.pin_passed && order.unpin_passed && showsUnpin && pinLabelRestored === true
     return {
       passed,
       code: passed ? undefined
@@ -1052,7 +1073,8 @@ async function stepHoverMenuPin(ctx: RunContext): Promise<boolean> {
           : !itemsOk ? 'MENU_ITEMS_MISMATCH'
             : !countOk ? 'MENU_ITEM_COUNT_WRONG'
               : !order.pin_passed ? 'PIN_DID_NOT_REORDER'
-                : !showsUnpin ? 'UNPIN_LABEL_MISSING' : 'UNPIN_DID_NOT_RESTORE',
+                : !showsUnpin ? 'UNPIN_LABEL_MISSING'
+                  : pinLabelRestored !== true ? 'UNPIN_LABEL_NOT_RESTORED' : 'UNPIN_DID_NOT_RESTORE',
       hover_screenshot: hoverShot,
       menu_screenshot: menuShot,
       resume_visible_on_hover: resumeVisible,
@@ -1061,6 +1083,11 @@ async function stepHoverMenuPin(ctx: RunContext): Promise<boolean> {
       menu_items_expected: expectedItems.map((item) => ({ testid: item.testid, text: requireKey(ctx.bundle, item.key) })),
       pin_order: order,
       pin_item_label_after_pin: pinItemTextNow,
+      pin_item_label_after_unpin: pinItemLabelAfterUnpin,
+      pin_label_restored: pinLabelRestored,
+      // 访问序语义说明：unpinned_first 落在 {before_first, 被置顶项目} 之外才判 FAIL
+      //（被置顶项目若本就是最新访问，取消置顶后保持首位是正确行为）。
+      note: `取消置顶恢复=菜单首项文字回到「置顶」+ 网格首位∈{before_first=${order.before_first}, 被置顶项目}；unpinned_first=${order.unpinned_first}`,
     }
   })
 }
@@ -1145,10 +1172,34 @@ async function stepIntentMembers(ctx: RunContext): Promise<boolean> {
       }
     })()`)
     let panelOk = false
-    try {
-      await waitFor(ctx.main, '成员面板出现', 45_000, visibleExpression(HOME_SELECTORS.membersPanel))
-      panelOk = true
-    } catch { panelOk = false }
+    // POO-430 Fix-C：peek 修复后落地重挂载也会恢复面板，45s 轮询应能等到——节奏改密
+    // （前 12s 每 500ms 一次，之后每 2s），每轮同时记录面板/composer/sidebar，失败读数
+    // 好归因（面板迟迟不开时能看到落地标记是否还在）。
+    const pollStart = Date.now()
+    const pollSamples: Array<{ t_ms: number; panel: boolean; composer: boolean; sidebar: boolean }> = []
+    {
+      const pollExpr = `(() => {
+        const el = document.querySelector(${JSON.stringify(HOME_SELECTORS.membersPanel)})
+        const r = el ? el.getBoundingClientRect() : null
+        return {
+          panel: Boolean(r && r.width > 0 && r.height > 0),
+          composer: Boolean(document.querySelector(${JSON.stringify(HOME_SELECTORS.composer)})),
+          sidebar: Boolean(document.querySelector('[data-testid^="project-tab-sidebar"]')),
+        }
+      })()`
+      const pollDeadline = pollStart + 45_000
+      while (Date.now() < pollDeadline) {
+        const markers = await evaluate<{ panel: boolean; composer: boolean; sidebar: boolean }>(ctx.main, pollExpr).catch(() => null)
+        if (markers !== null) {
+          pollSamples.push({ t_ms: Date.now() - pollStart, ...markers })
+          if (markers.panel) {
+            panelOk = true
+            break
+          }
+        }
+        await sleep(Date.now() - pollStart < 12_000 ? 500 : 2_000)
+      }
+    }
     await screenshotTo(ctx.main, stepDir, 'members-panel')
     let closedOk = false
     if (panelOk) {
@@ -1166,6 +1217,7 @@ async function stepIntentMembers(ctx: RunContext): Promise<boolean> {
       panel_closed: closedOk,
       landed_in_project_tab: landed,
       landing_markers: { ...landingMarkers, landed },
+      members_poll: { cadence: '前12s每500ms，之后每2s', samples: pollSamples },
       menu_items_seen: panelOk ? undefined : menuItemsSeen,
     }
   })
