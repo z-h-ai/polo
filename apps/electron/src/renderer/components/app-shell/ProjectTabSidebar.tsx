@@ -138,16 +138,19 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
     if (!settingsOpen) cancelDirtyConfirm()
   }, [settingsOpen, cancelDirtyConfirm])
   // POO-430 U3: the home card ⋯ menu's「重命名/项目设置」lands here. The menu
-  // enqueues { projectId, intent: 'settings', nonce } into the intent atom and
-  // enters the project; THIS sidebar is mounted only for the ACTIVE project
-  // tab (AppShell gates it on the projects-bus ref), so matching the intent's
-  // projectId against `project.projectId` is per-tab safe: the entered
-  // project's own sidebar consumes it and opens its settings dialog; another
-  // project's tab (and the members intent) never match, and consume leaves
-  // the atom untouched for the rightful consumer. When this tab is ALREADY
-  // open the effect fires in the same commit the enqueue is observed in; the
-  // nonce makes every enqueue a NEW intent object, so closing the dialog and
-  // clicking the menu again re-fires (no latch).
+  // enqueues { projectId, intent: 'settings', nonce, enqueuedAt } into the
+  // intent atom and enters the project; THIS sidebar is mounted only for the
+  // ACTIVE project tab (AppShell gates it on the projects-bus ref), so
+  // matching the intent's projectId against `project.projectId` is per-tab
+  // safe: the entered project's own sidebar consumes it and opens its
+  // settings dialog; another project's tab (and the members intent) never
+  // match, and consume leaves the atom untouched for the rightful consumer.
+  // When this tab is ALREADY open the effect fires in the same commit the
+  // enqueue is observed in; the nonce makes every enqueue a NEW intent
+  // object, so closing the dialog and clicking the menu again re-fires (no
+  // latch). POO-430 Fix-A (review): the consume drops a TTL-expired intent
+  // (cleared, no dialog) — an entry that landed with no consumer must never
+  // pop a panel on a later visit.
   const jotaiStore = useStore()
   const panelIntent = useAtomValue(projectPanelIntentAtom)
   useEffect(() => {

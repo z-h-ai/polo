@@ -8,6 +8,8 @@ import type {
   CatalogApp,
 } from '@polo-ai/shared/admin'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
+import { __resetHomeHiddenAppsForTests, hideHomeApp } from '@/lib/home-app-hidden'
+import { createHomeQuickAccessContextKey } from '@/lib/home-quick-access'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
 /**
@@ -341,8 +343,45 @@ async function expandAppsDirectory() {
   await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
 }
 
+/** POO-430 Fix-A: a SIGNED-OUT home — the catalog hook holds NO productSpace
+ * (the space catalog never arrived / no space joined), while the provider
+ * value only keeps the harness shape. HomePage reads the committed space
+ * through catalog.productSpace FIRST, so this is the dead-end (d) shape:
+ * no space directory at all, but device-local apps still on the device. */
+function signedOutHomeTree(): ReactElement {
+  const value = {
+    accountId: ACCOUNT_ID,
+    activeProductSpaceId: null,
+    activeProductSpace: null,
+    productSpaces: [],
+    allProductSpaces: [],
+    personalProductSpaceId: null,
+    productSpaceContextKey: null,
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: () => {},
+    onRetryFailedStops: () => {},
+    onRetryTargetLoad: () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: () => {},
+  }
+  return createElement(ProductSpaceProvider, {
+    value: value as never,
+    children: createElement(
+      I18nextProvider,
+      { i18n },
+      createElement(MemberCatalogProvider, null, createElement(HomePage)),
+    ),
+  }) as ReactElement
+}
+
 beforeEach(async () => {
   localStorage.clear()
+  __resetHomeHiddenAppsForTests()
   toastErrorSpy.mockClear()
   openApp.mockClear()
   storePublish.mockClear()
@@ -716,6 +755,106 @@ describe('U4 展开视图回归：确认对话框', () => {
     fireEvent.click(within(dialog).getByText(i18n.t('common.cancel')))
     await waitFor(() => {
       if (screen.queryByRole('dialog')) throw new Error('dialog not closed')
+    })
+  })
+})
+
+describe('POO-430 Fix-A（审查修复）— 默认视图四条死路的出口', () => {
+  it('(a) 全部应用被本机隐藏 →「全部应用」链接仍在，展开见恢复区且可恢复', async () => {
+    const app = workApp('hidden-1', 'Hidden App', 0)
+    // The device preference is seeded BEFORE the mount (the same context key
+    // the page derives from the committed space).
+    hideHomeApp(
+      createHomeQuickAccessContextKey(createProductSpaceContextKey(ACCOUNT_ID, ORG_ID)),
+      dirKeyFor(app),
+    )
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([app]))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
+
+    // The strip itself is empty (every row hidden), the honest strip-empty
+    // claim does NOT fire (the directory is ready, not verified-empty) — but
+    // the door to the restore section STAYS.
+    expect(screen.queryByTestId('home-apps-strip-item-hidden-1')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+    const openAll = await waitFor(() => screen.getByTestId('home-apps-open-all'))
+    fireEvent.click(openAll)
+
+    // The expanded view carries the in-page restore section.
+    const hiddenSection = await waitFor(() => screen.getByTestId('home-directory-hidden-section'))
+    expect(hiddenSection.textContent).toContain('Hidden App')
+    const restore = screen.getByTestId(`home-directory-hidden-restore-${dirKeyFor(app)}`)
+    fireEvent.click(restore)
+    // Restored → the row is back in the grid (the preference write re-derives).
+    await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
+    expect(screen.queryByTestId('home-directory-hidden-section')).toBeNull()
+  })
+
+  it('(b) 目录被整体拒绝（rejected）→ 链接在，展开见拒绝面 + 重试走 sync(true)', async () => {
+    // Every catalog row fails its source proof → the projection drops all
+    // rows (phase 'empty' + rejections) — the H1 reviewer contract's
+    // "rejected, NOT a vacuum" shape.
+    const syncSpy = jest.fn(async () => {})
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
+      workApp('rejected-1', 'Rejected App', 0, { catalogSources: [] }),
+    ]), { sync: syncSpy })
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
+
+    // No strip content, no strip-empty claim (a rejected directory never
+    // reads as verified-empty), but the link to the rejected face exists.
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-rejected-1')).toBeNull()
+    const openAll = await waitFor(() => screen.getByTestId('home-apps-open-all'))
+    fireEvent.click(openAll)
+
+    const rejected = await waitFor(() => screen.getByTestId('home-directory-rejected'))
+    expect(rejected.textContent).toContain(i18n.t('poo70.h3.home.rejectedTitle'))
+    expect(syncSpy).not.toHaveBeenCalled()
+    fireEvent.click(within(rejected).getByText(i18n.t('homeApps.actions.tryAgain')))
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledWith(true))
+  })
+
+  it('(c) 空目录 + 我的应用加载失败 → 链接在，展开见 myApps 错误面 + 重试', async () => {
+    myAppsList.mockImplementation(async () => {
+      throw new Error('myapps_service_unavailable')
+    })
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
+
+    // The directory is verifiably empty but the 我的应用 load FAILED — no
+    // strip-empty claim over a failed partition, and the door stays open.
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
+
+    // The expanded view carries the partition's own error face + retry.
+    const errorFace = await waitFor(() => screen.getByTestId('home-my-apps-error'))
+    expect(errorFace.textContent).toContain(i18n.t('poo205.myApps.loadFailed'))
+    const listCallsBefore = myAppsList.mock.calls.length
+    fireEvent.click(within(errorFace).getByText(i18n.t('homeApps.actions.tryAgain')))
+    await waitFor(() => expect(myAppsList.mock.calls.length).toBeGreaterThan(listCallsBefore))
+  })
+
+  it('(d) signed-out（productSpace=null）+ 本机应用 → strip 渲染「我的」分组、点击可打开', async () => {
+    installedApps = [{ id: 'gen-ui-app-signout', name: 'Signed Out Canvas' }]
+    appCatalogHook = signedOutCatalogHook()
+    render(signedOutHomeTree())
+    await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
+
+    // The strip is alive WITHOUT any space catalog: the「我的」group carries
+    // the device-local row (the POO-340 promise — signed-out homes keep
+    // their local re-open entry); the space group is naturally empty.
+    expect(screen.getByTestId('home-apps-strip-mine-label').textContent).toBe(i18n.t('home.apps.mineGroup'))
+    expect(screen.getByTestId('home-apps-strip-item-gen-ui-app-signout')).toBeTruthy()
+    expect(screen.getByTestId('home-apps-open-all')).toBeTruthy()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+
+    // The row opens through the SAME TabShell path.
+    fireEvent.click(screen.getByTestId('home-apps-strip-item-gen-ui-app-signout'))
+    await waitFor(() => {
+      expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-signout' }))
     })
   })
 })

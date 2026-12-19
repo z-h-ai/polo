@@ -459,6 +459,54 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
     expect(screen.queryByTestId('home-continue-card')).toBeNull()
   })
+
+  it('POO-430 Fix-A（审查修复）：会话列表晚于挂载到达 → 订阅生效，卡面从 0/还没有对话 更新为 上次…/1 个对话', async () => {
+    // The cold-start order the review pins: the home mounts (under the App
+    // splash) while the session meta map is still EMPTY; the list effect
+    // delivers the metas later. The former mount-time snapshot froze every
+    // card at 「0 个对话」/「还没有对话」 until the member left and came back —
+    // the subscribed index must move the SAME mount to the current facts.
+    installProjectDirectory([
+      projectSummary('pj-late', '迟到项目'),
+      projectSummary('pj-later', '垫底项目'),
+    ])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(2))
+
+    // Cold facts while the atom has not been fed: honest empty faces.
+    expect(screen.getByTestId('home-continue-last').textContent).toBe('还没有对话，进去说第一句就开始了')
+    expect(screen.getByTestId('home-continue-action').textContent).toBe('开始对话')
+    const lateCard = screen.getAllByTestId('home-project-card')
+      .find(candidate => candidate.getAttribute('data-product-space-id') === 'pj-late')!
+    expect(lateCard.querySelector('[data-testid="home-project-chats"]')?.textContent).toBe('0 个对话')
+    expect(lateCard.querySelector('[data-testid="home-project-last"]')).toBeNull()
+
+    // The session list arrives WITHOUT any remount — the write lands in the
+    // same mounted tree.
+    act(() => {
+      installSessions([
+        sessionMeta({
+          id: 's-late',
+          projectId: 'pj-late',
+          name: '迟到的会话',
+          preview: '迟到的会话',
+          lastFinalMessageId: 'm1',
+          lastMessageAt: Date.now() - 2 * HOUR_MS,
+        }),
+      ])
+    })
+    // The continue card flipped to the real conversation...
+    expect(screen.getByTestId('home-continue-last').textContent).toContain('上次')
+    expect(screen.getByTestId('home-continue-last').textContent).toContain('迟到的会话')
+    expect(screen.getByTestId('home-continue-action').textContent).toBe('继续对话')
+    // ...and the work card's count and 上次 row updated too.
+    expect(lateCard.querySelector('[data-testid="home-project-chats"]')?.textContent).toBe('1 个对话')
+    expect(lateCard.querySelector('[data-testid="home-project-last"]')?.textContent).toContain('迟到的会话')
+    // The untouched project stays honestly empty.
+    const laterCard = screen.getAllByTestId('home-project-card')
+      .find(candidate => candidate.getAttribute('data-product-space-id') === 'pj-later')!
+    expect(laterCard.querySelector('[data-testid="home-project-chats"]')?.textContent).toBe('0 个对话')
+  })
 })
 
 describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对话数 / 成员数）', () => {

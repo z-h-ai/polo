@@ -18,11 +18,19 @@
  * - `nonce` makes every enqueue a NEW object even for a repeated
  *   (projectId, intent) pair, so a subscriber's effect re-fires (a settings
  *   dialog opened and closed again from a second menu click must open again).
+ * - `enqueuedAt` stamps the enqueue instant; a consumer that observes an
+ *   intent older than `PROJECT_PANEL_INTENT_TTL_MS` drops it (consume clears
+ *   the atom, no action) — an intent whose entry landed with no mounted
+ *   consumer must not pop a panel on some LATER visit to that project.
  * - `consumeProjectPanelIntent` matches on projectId+intent: the matched read
  *   REMOVES the intent (exactly-once); a mismatch (another project, another
  *   panel, or null) leaves the atom untouched so the rightful consumer still
  *   sees it. The project tab that is ALREADY open is therefore the consumer
  *   of its own intent and a sibling tab never steals it.
+ * - `clearProjectPanelIntent` drops whatever is pending — the home caller
+ *   uses it when an entry aborted AFTER the intent was enqueued (the
+ *   enqueue rides the success path, and a null lightweight entry must not
+ *   leave a residue).
  */
 
 import { atom } from 'jotai'
@@ -41,7 +49,18 @@ export interface ProjectPanelIntent {
   /** Monotonic identity of THIS enqueue — a new nonce is a new event even
    * for the same (projectId, intent) pair (see the module header). */
   nonce: number
+  /** Epoch ms of the enqueue (POO-430 Fix-A): the TTL clock consumers drop
+   * stale intents against. */
+  enqueuedAt: number
 }
+
+/**
+ * How long an unconsumed intent stays actionable (POO-430 Fix-A review):
+ * the entry it rides lands within a second or two in practice; past ten
+ * seconds the consumer that was supposed to open the panel either never
+ * mounted or has long been torn down — the intent is residue, not signal.
+ */
+export const PROJECT_PANEL_INTENT_TTL_MS = 10_000
 
 /** The pending intent, or null when nothing is waiting. Default null. */
 export const projectPanelIntentAtom = atom<ProjectPanelIntent | null>(null)
@@ -55,14 +74,27 @@ export function enqueueProjectPanelIntent(
   intent: ProjectPanelIntentKind,
 ): void {
   projectPanelIntentNonce += 1
-  store.set(projectPanelIntentAtom, { projectId, intent, nonce: projectPanelIntentNonce })
+  store.set(projectPanelIntentAtom, {
+    projectId,
+    intent,
+    nonce: projectPanelIntentNonce,
+    enqueuedAt: Date.now(),
+  })
+}
+
+/** Drops any pending intent (an aborted entry must leave no residue). */
+export function clearProjectPanelIntent(store: JotaiStore): void {
+  store.set(projectPanelIntentAtom, null)
 }
 
 /**
  * The consumer side: when the pending intent matches BOTH the project this
  * surface is mounted for AND the panel it hosts, read it out and clear the
  * atom (returns true — the caller opens its panel). Any mismatch leaves the
- * atom untouched (returns false) so the rightful consumer still fires.
+ * atom untouched (returns false) so the rightful consumer still fires. A
+ * MATCHED but EXPIRED intent (older than PROJECT_PANEL_INTENT_TTL_MS —
+ * POO-430 Fix-A) is dropped: the atom is cleared and false is returned, so
+ * a stale intent never pops a panel and never lingers.
  */
 export function consumeProjectPanelIntent(
   store: JotaiStore,
@@ -74,5 +106,8 @@ export function consumeProjectPanelIntent(
     return false
   }
   store.set(projectPanelIntentAtom, null)
+  if (Date.now() - pending.enqueuedAt > PROJECT_PANEL_INTENT_TTL_MS) {
+    return false
+  }
   return true
 }

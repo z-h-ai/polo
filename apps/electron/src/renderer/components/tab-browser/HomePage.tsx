@@ -42,8 +42,8 @@ import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from 
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
-import { enqueueProjectPanelIntent } from '@/atoms/project-panel-intents'
-import { sessionMetaMapAtom } from '@/atoms/sessions'
+import { clearProjectPanelIntent, enqueueProjectPanelIntent } from '@/atoms/project-panel-intents'
+import { homeProjectSessionIndexAtom } from '@/atoms/home-session-index'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
@@ -389,15 +389,33 @@ export function formatHomeLastSessionLine(
 // ─── POO-430 U3 — the card ⋯ menu ───────────────────────────────────────────
 
 /**
+ * POO-430 Fix-A (review): the whole-card activation yields to a nested
+ * interactive element. Both project cards (continue + work) run this against
+ * `event.target` in their onClick/onKeyDown: a click or keypress on the ⋯
+ * menu, a menu item, the 继续/开始 button, or any link/form control belongs
+ * to THAT element — the card handler returns and the element's own
+ * activation (native button click, menu select) proceeds. Key events on
+ * nested controls are no longer preventDefault-ed, so they bubble to the
+ * window-level shortcuts (TabShell ⌘W/⌘T/⌘1-9, DismissibleLayer Escape).
+ */
+function cardActivationTargetsNestedControl(event: { target: unknown }): boolean {
+  const el = event.target as Element | null
+  return Boolean(el && el.closest('button, a, input, textarea, select, [role="menuitem"], [role="menu"]'))
+}
+
+/**
  * The hover/keyboard-revealed ⋯ menu of a home project card — the continue
  * card and every work card share this ONE component. Workbench-styled Radix
  * DropdownMenu (the HeaderMenu composition shape: trigger asChild +
  * WorkbenchMenuContent), floated over the card's top-right corner.
  *
- * The wrapper stops click AND keydown propagation: Radix's content portal
- * keeps the React parent chain, so a menu activation bubbles through the
- * React tree back into the card's own onClick/onKeyDown — without the fence
- * every menu item would ALSO enter the project.
+ * POO-430 Fix-A (review): no propagation fence. The cards' own
+ * onClick/onKeyDown discriminate the event target (any nested interactive
+ * element — menu items included — keeps the event; the card handler returns),
+ * so a menu activation no longer enters the project AND menu keyboard events
+ * bubble to the window-level shortcuts again (the former blanket
+ * stopPropagation blocked ⌘W/⌘T/⌘1-9 and Escape while the menu or trigger
+ * held focus).
  *
  * Menu contents:
  * - enterprise rows open with the non-interactive 「我在这个项目是{{role}}」
@@ -405,18 +423,21 @@ export function formatHomeLastSessionLine(
  *   role badge spoke; a personal row omits it);
  * - 置顶/取消置顶 writes through the U1 lib (pinProject/unpinProject) and the
  *   caller re-reads the pin order (the directory re-sorts, pins first);
- * - 重命名 and 项目设置 both enqueue the `settings` intent and enter the
- *   project through the plain card path — the project tab sidebar opens its
+ * - 重命名 and 项目设置 enter the project through the plain card path
+ *   carrying the `settings` panel intent — the project tab sidebar opens its
  *   existing settings dialog (POO-205 C8 R8: the sidebar gear is the one
  *   settings surface; the home card kept no dialog of its own);
- * - 成员 (enterprise only — a personal row has no roster) enqueues the
- *   `members` intent and enters; the ChatPage members panel consumes it.
+ * - 成员 (STRICTLY enterprise — the same gate the ChatPage consumer applies;
+ *   a null space kind cannot vouch for a roster and the intent would land
+ *   unconsumed) enters carrying the `members` intent; the ChatPage members
+ *   panel consumes it.
  */
 function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent }: {
   entry: ProjectDirectoryEntry
-  /** The ACTIVE space kind — the same gate the cards' member-count rows use
-   * (`'personal'` hides the member surfaces; null reads non-personal and the
-   * surfaces simply have nothing to show). */
+  /** The ACTIVE space kind. The member surfaces read it two ways: the role
+   * line shows for any non-personal kind, while the 成员 item — and the
+   * intent behind it — requires the VERIFIED enterprise kind (the ChatPage
+   * consumer gates on exactly that). */
   spaceKind: 'enterprise' | 'personal' | null
   pinned: boolean
   onTogglePin: (entry: ProjectDirectoryEntry) => void
@@ -424,12 +445,9 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
 }) {
   const { t } = useTranslation()
   const enterprise = spaceKind !== 'personal'
+  const membersAllowed = spaceKind === 'enterprise'
   return (
-    <div
-      className="absolute right-[10px] top-[10px] z-10"
-      onClick={event => event.stopPropagation()}
-      onKeyDown={event => event.stopPropagation()}
-    >
+    <div className="absolute right-[10px] top-[10px] z-10">
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button
@@ -475,7 +493,7 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
             <Settings2 className="size-[14px]" aria-hidden="true" />
             <span>{t('home.card.menu.settings')}</span>
           </StyledDropdownMenuItem>
-          {enterprise && (
+          {membersAllowed && (
             <StyledDropdownMenuItem
               data-testid="home-project-menu-members"
               onSelect={() => onPanelIntent(entry, 'members')}
@@ -1050,26 +1068,25 @@ export function HomePage({ onEnterProject }: {
     () => sortProjectDirectory(projectEntries, projectVisits, i18n.language, projectPins),
     [i18n.language, projectEntries, projectVisits, projectPins],
   )
-  // POO-430 U2: a SYNCHRONOUS snapshot of the session metas — the store read
-  // the U2 spec pins. The atom churns on every message and must never
-  // re-render the whole home (no subscription), and a not-yet-loaded map
-  // simply reads as "no sessions": the「上次」rows stay empty and the buttons
-  // read 开始 — the snapshot never blocks or fabricates.
-  const sessionMetaList = useMemo(
-    () => Array.from(jotaiStore.get(sessionMetaMapAtom).values()),
-    [jotaiStore],
-  )
-  // Per-project facts for the work cards and the continue card, from the ONE
-  // snapshot above: the most recent REAL conversation (the same selector the
-  // landing invariant uses) and the project-matched chats count. POO-430 U3
-  // (the U2 adjudication): hidden/archived sessions leave the count — ONE
-  // shared definition serves the continue card and every work card.
-  const sessionFactsFor = useMemo(() => {
-    return (projectId: string): { lastSession: ProjectLastSession | null; chatsCount: number } => ({
-      lastSession: resolveProjectLastSession(sessionMetaList, projectId),
-      chatsCount: countProjectVisibleSessions(sessionMetaList, projectId),
-    })
-  }, [sessionMetaList])
+  // POO-430 Fix-A (review): the session facts SUBSCRIBE through the derived
+  // per-project index (atoms/home-session-index.ts) instead of the U2
+  // mount-time snapshot — the home mounts under the App splash BEFORE the
+  // session list lands, and the frozen snapshot painted every card as
+  // 「0 个对话」/「还没有对话」 until the member left and came back. The index
+  // re-derives on every meta-map write (a message tick re-renders the home
+  // with current facts — the accepted trade), pre-groups per project so the
+  // per-card read is a bucket lookup, and keeps the not-yet-fed map reading
+  // as "no sessions" without latching. The resolvers stay in
+  // lib/project-last-session.ts — ONE shared definition serves the continue
+  // card and every work card.
+  const homeSessionIndex = useAtomValue(homeProjectSessionIndexAtom)
+  const sessionFactsFor = useCallback((projectId: string): { lastSession: ProjectLastSession | null; chatsCount: number } => {
+    const metas = homeSessionIndex.get(projectId) ?? []
+    return {
+      lastSession: resolveProjectLastSession(metas, projectId),
+      chatsCount: countProjectVisibleSessions(metas, projectId),
+    }
+  }, [homeSessionIndex])
   // POO-430 U2 — the「继续上次」card: the FIRST entry of the sorted directory
   // (pins first), with its most recent real conversation. Rendered between
   // the hero and the projects section whenever the sorted directory is
@@ -1177,7 +1194,7 @@ export function HomePage({ onEnterProject }: {
   // POO-205 C8 (R8): the home card's settings button is retired — the ONE
   // settings entry is the project tab sidebar's gear (ProjectTabSidebar), so
   // an edited project is re-read by the tab that is already open.
-  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry, options?: { targetSessionId?: string }) => {
+  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry, options?: { targetSessionId?: string; panelIntent?: 'settings' | 'members' }) => {
     if (onEnterProject) {
       onEnterProject(entry.id)
       return
@@ -1253,7 +1270,18 @@ export function HomePage({ onEnterProject }: {
           }
           break
         }
-        await enterProjectLightweight(accountId, {
+        // POO-430 Fix-A (review): the panel intent is enqueued ONLY here —
+        // every guard above passed and the entry is about to execute. The
+        // former "enqueue first, enter after" order left a residue whenever an
+        // entry aborted silently (no scope, in-flight guard, unmount, epoch
+        // change, version/personal-unsupported, a null lightweight entry): no
+        // consumer would ever see it, and the SAME session entering that
+        // project later popped a surprise panel. An enqueue past this point
+        // rides a live entry; the null/throw paths below clear it.
+        if (options?.panelIntent) {
+          enqueueProjectPanelIntent(jotaiStore, targetRow.id, options.panelIntent)
+        }
+        const enteredRef = await enterProjectLightweight(accountId, {
           id: targetRow.id,
           organizationProductSpaceId: targetRow.organizationProductSpaceId,
           name: targetRow.name,
@@ -1277,9 +1305,19 @@ export function HomePage({ onEnterProject }: {
         // plain card entries keep the stored-selection semantics.
         jotaiStore,
         options?.targetSessionId ? { targetSessionId: options.targetSessionId } : undefined)
+        // A null entry (the lightweight guard refused: account/space identity
+        // gap) aborted AFTER the enqueue — clear so no consumer ever opens a
+        // panel for an entry that never landed.
+        if (enteredRef === null && options?.panelIntent) {
+          clearProjectPanelIntent(jotaiStore)
+        }
       } catch {
         // Fail closed: keep rejection contained so card clicks never leak
         // unhandled rejections; the finally block restores idle UI state.
+        // The entry never landed — clear any intent enqueued for it.
+        if (options?.panelIntent) {
+          clearProjectPanelIntent(jotaiStore)
+        }
       } finally {
         if (enteringProjectRef.current?.token === enterToken) {
           enteringProjectRef.current = null
@@ -1308,16 +1346,19 @@ export function HomePage({ onEnterProject }: {
     }
     setProjectPinsVersion(version => version + 1)
   }, [projectPinnedIds, projectsAccountId])
-  // 重命名/项目设置/成员: enqueue the panel intent FIRST, then enter through
-  // the SAME plain path a card click takes (no targetSessionId — the stored
-  // selection lands). The intent survives the navigation in the atom; the
-  // entered project's own surface consumes it (ProjectTabSidebar for settings,
-  // ChatPage for members). When the project tab is ALREADY open its consumer
-  // is mounted and consumes the intent in the same pass it observes.
+  // 重命名/项目设置/成员: enter through the SAME plain path a card click
+  // takes (no targetSessionId — the stored selection lands), carrying the
+  // panel intent in options. POO-430 Fix-A (review): the intent is enqueued
+  // inside handleEnterProject ONLY once every guard passed, immediately
+  // before the lightweight entry (and cleared when the entry aborts) — the
+  // menu no longer enqueues on its own behalf. The intent survives the
+  // navigation in the atom; the entered project's own surface consumes it
+  // (ProjectTabSidebar for settings, ChatPage for members). When the project
+  // tab is ALREADY open its consumer is mounted and consumes the intent in
+  // the same pass it observes.
   const handleCardPanelIntent = useCallback((entry: ProjectDirectoryEntry, intent: 'settings' | 'members') => {
-    enqueueProjectPanelIntent(jotaiStore, entry.id, intent)
-    handleEnterProject(entry)
-  }, [handleEnterProject, jotaiStore])
+    handleEnterProject(entry, { panelIntent: intent })
+  }, [handleEnterProject])
 
   // ── POO-430 U5 (HOME2-07) — the three-step onboarding guide card ──────────
   // A one-shot FIRST-RUN surface: it rides between the continue card and the
@@ -1688,6 +1729,17 @@ export function HomePage({ onEnterProject }: {
   const hasAnyAppsForStrip = matchableEntries.length > 0
     || localApps.length > 0
     || myApps.state.apps.length > 0
+  // POO-430 Fix-A (review): the link is the COMPLETE directory's only door —
+  // it must also open when the strip is empty but the expanded view has
+  // something honest to show: a fully locally-hidden directory (its restore
+  // section), a rejected directory (its face + explicit retry), or a failed
+  // 我的应用 load (its error face + retry). Without this the default view had
+  // FOUR dead ends (all-hidden / rejected / empty+myApps-failed /
+  // productSpace-gap with local apps): no face, no entry, no way out.
+  const openAllReachable = hasAnyAppsForStrip
+    || hiddenVisibleEntries.length > 0
+    || directoryRejected
+    || !myAppsReady
 
   // POO-340 re-review: the space list's loading / failure faces render in TWO
   // spots — before the grid for the no-local case and after it (in the space
@@ -1923,8 +1975,10 @@ export function HomePage({ onEnterProject }: {
       FORCES the landing to the latest real conversation (one-shot target),
       or the project's own empty state when it has none. POO-430 U3: the
       hover/keyboard-revealed ⋯ menu rides the top-right corner (pin / rename
-      / settings / members) — the menu fence keeps its activations off the
-      whole-card entry. */}
+      / settings / members). POO-430 Fix-A (review): the whole-card
+      activation discriminates the target — a nested control's events stay
+      its own (no fence, no preventDefault hijack); only events the card
+      itself receives enter the project. */}
       {continueEntry && (
         <article
           data-testid="home-continue-card"
@@ -1933,12 +1987,15 @@ export function HomePage({ onEnterProject }: {
           tabIndex={0}
           aria-label={continueEntry.name}
           aria-busy={(continueCardEntering || undefined)}
-          onClick={() => { handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined) }}
+          onClick={event => {
+            if (cardActivationTargetsNestedControl(event)) return
+            handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+          }}
           onKeyDown={event => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault()
-              handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
-            }
+            if (event.key !== 'Enter' && event.key !== ' ') return
+            if (cardActivationTargetsNestedControl(event)) return
+            event.preventDefault()
+            handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
           }}
           className="group relative mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-[20px] border border-border bg-surface client-material-card p-[16px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent"
         >
@@ -1996,10 +2053,10 @@ export function HomePage({ onEnterProject }: {
               type="button"
               data-testid="home-continue-action"
               className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center whitespace-nowrap'}
-              onClick={event => {
-                // The card is the click target too — the button performs the
-                // same enter, just without bubbling a second activation.
-                event.stopPropagation()
+              onClick={() => {
+                // POO-430 Fix-A (review): no per-button stopPropagation — the
+                // card's target discrimination keeps this activation off the
+                // whole-card entry; the button performs the same enter.
                 handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
               }}
             >
@@ -2320,12 +2377,15 @@ export function HomePage({ onEnterProject }: {
                           tabIndex={0}
                           aria-label={entry.name}
                           aria-busy={cardEntering || undefined}
-                          onClick={() => handleEnterProject(entry)}
+                          onClick={event => {
+                            if (cardActivationTargetsNestedControl(event)) return
+                            handleEnterProject(entry)
+                          }}
                           onKeyDown={event => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault()
-                              handleEnterProject(entry)
-                            }
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            if (cardActivationTargetsNestedControl(event)) return
+                            event.preventDefault()
+                            handleEnterProject(entry)
                           }}
                           className={cardVisibilityClass(index) + ' group relative flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
                         >
@@ -2333,8 +2393,8 @@ export function HomePage({ onEnterProject }: {
                           (pin / rename / settings / members) — the same
                           component the continue card rides. The card's
                           existing hover chrome (lift / border / shadow) is
-                          untouched; the menu fence keeps menu activations off
-                          the whole-card entry. */}
+                          untouched; the card's target discrimination keeps
+                          menu activations off the whole-card entry. */}
                           <ProjectCardMenu
                             entry={entry}
                             spaceKind={spaceKind}
@@ -2425,14 +2485,17 @@ export function HomePage({ onEnterProject }: {
                               继续/开始 text button — the SAME forced landing a
                               continue-card click takes (targetSessionId when a
                               real conversation exists, plain entry when not).
-                              stopPropagation keeps it from double-firing the
-                              whole-card activation. */}
+                              POO-430 Fix-A (review): no per-button
+                              stopPropagation and no card-level keydown hijack —
+                              the card's target discrimination keeps this
+                              button's activations (click, native Enter/Space)
+                              off the whole-card path, and focused Enter/Space
+                              here activates THIS button with its target. */}
                               <button
                                 type="button"
                                 data-testid="home-project-resume"
                                 className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
-                                onClick={event => {
-                                  event.stopPropagation()
+                                onClick={() => {
                                   handleEnterProject(entry, entryFacts.lastSession
                                     ? { targetSessionId: entryFacts.lastSession.sessionId }
                                     : undefined)
@@ -2501,14 +2564,19 @@ export function HomePage({ onEnterProject }: {
 
       {/* ── POO-430 U4 — the apps region, default view ─────────────────────
       The「应用」icon strip: title + hint with the「全部应用」text link
-      (rendered ONLY while the directory holds any app — space app,
-      device-local or space-saved), then the horizontally scrollable icon
-      row (space apps first; a「我的」group with the device-local and
-      space-saved rows behind a vertical rule; personal spaces render the
-     「我的」group only). The honest strip-empty face replaces the merged
-      vacuum here; the merged component itself stays with the expanded
-      directory. POO-245 (HOME-UI-06): the former manage-skills header
-      entry stays hidden by product decision (2026-12-02). */}
+      (rendered whenever the expanded view has something to offer — any app,
+      the hidden-restore rows, a rejected directory or a failed 我的应用
+      load), then the horizontally scrollable icon row (space apps first; a
+     「我的」group with the device-local and space-saved rows behind a
+      vertical rule; personal spaces render the「我的」group only). The
+      honest strip-empty face replaces the merged vacuum here; the merged
+      component itself stays with the expanded directory. POO-245
+      (HOME-UI-06): the former manage-skills header entry stays hidden by
+      product decision (2026-12-02). POO-430 Fix-A (review): the strip no
+      longer dies with the space catalog — a signed-out home (no
+      productSpace) that still holds device-local or space-saved rows keeps
+      its strip and its re-open entry (the POO-340 promise); the space group
+      is naturally empty there. */}
       {!appsDirectoryExpanded && directoryBanners}
 
       {/* POO-430 U5: the shared phase faces render in the default view too —
@@ -2517,7 +2585,7 @@ export function HomePage({ onEnterProject }: {
       are never painted as 「还没有应用」 (P4). */}
       {!appsDirectoryExpanded && directoryPhaseFace}
 
-      {catalog.productSpace && !appsDirectoryExpanded && !directoryPhaseFace && (
+      {(catalog.productSpace || hasAnyAppsForStrip) && !appsDirectoryExpanded && !directoryPhaseFace && (
         <section className="mb-[36px]" data-testid="home-apps-strip">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
@@ -2534,7 +2602,7 @@ export function HomePage({ onEnterProject }: {
                 {t('home.apps.sectionHint')}
               </span>
             </div>
-            {hasAnyAppsForStrip && (
+            {openAllReachable && (
               <button
                 type="button"
                 data-testid="home-apps-open-all"

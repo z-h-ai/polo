@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it } from 'bun:test'
 import { getDefaultStore } from 'jotai'
 import {
+  PROJECT_PANEL_INTENT_TTL_MS,
+  clearProjectPanelIntent,
   consumeProjectPanelIntent,
   enqueueProjectPanelIntent,
   projectPanelIntentAtom,
+  type ProjectPanelIntent,
 } from '../project-panel-intents'
 
 /**
@@ -15,7 +18,11 @@ import {
  *   atom (exactly-once);
  * - a mismatched consume (another project, another panel, or an empty atom)
  *   returns false and leaves the atom untouched — the rightful consumer
- *   still sees the intent (a sibling project tab must never steal it).
+ *   still sees the intent (a sibling project tab must never steal it);
+ * - POO-430 Fix-A (review): every intent carries `enqueuedAt`, and a consume
+ *   of a TTL-expired intent DROPS it (atom cleared, false returned) — an
+ *   intent whose entry landed with no mounted consumer must never pop a
+ *   panel on some later visit to that project.
  */
 
 const store = getDefaultStore()
@@ -25,14 +32,18 @@ beforeEach(() => {
 })
 
 describe('projectPanelIntentAtom (POO-430 U3)', () => {
-  it('默认 null；enqueue 写入 {projectId, intent, nonce}', () => {
+  it('默认 null；enqueue 写入 {projectId, intent, nonce, enqueuedAt}', () => {
     expect(store.get(projectPanelIntentAtom)).toBeNull()
     enqueueProjectPanelIntent(store, 'pj-a', 'settings')
-    expect(store.get(projectPanelIntentAtom)).toEqual({
+    const pending = store.get(projectPanelIntentAtom)
+    expect(pending).toEqual({
       projectId: 'pj-a',
       intent: 'settings',
       nonce: expect.any(Number),
+      enqueuedAt: expect.any(Number),
     })
+    // The stamp is the enqueue instant (the TTL clock reads against it).
+    expect(Math.abs(pending!.enqueuedAt - Date.now())).toBeLessThan(1_000)
   })
 
   it('重复 enqueue 同一 (projectId, intent) 也产生新 nonce（消费端可重复触发）', () => {
@@ -78,5 +89,47 @@ describe('projectPanelIntentAtom (POO-430 U3)', () => {
     expect(store.get(projectPanelIntentAtom)).toBeNull()
     enqueueProjectPanelIntent(store, 'pj-a', 'members')
     expect(consumeProjectPanelIntent(store, 'pj-a', 'members')).toBe(true)
+  })
+})
+
+describe('POO-430 Fix-A（审查修复）— 意图 TTL（消费端丢弃过期残留）', () => {
+  /** Installs a pending intent stamped `ageMs` in the past. */
+  function installAgedIntent(ageMs: number): void {
+    const expired: ProjectPanelIntent = {
+      projectId: 'pj-stale',
+      intent: 'settings',
+      nonce: 1,
+      enqueuedAt: Date.now() - ageMs,
+    }
+    store.set(projectPanelIntentAtom, expired)
+  }
+
+  it('新鲜意图（TTL 内）照常消费', () => {
+    installAgedIntent(PROJECT_PANEL_INTENT_TTL_MS - 1_000)
+    expect(consumeProjectPanelIntent(store, 'pj-stale', 'settings')).toBe(true)
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+  })
+
+  it('过期意图（超过 10s）：consume 清 null 且返回 false，消费端不执行动作', () => {
+    installAgedIntent(PROJECT_PANEL_INTENT_TTL_MS + 1)
+    expect(consumeProjectPanelIntent(store, 'pj-stale', 'settings')).toBe(false)
+    // Dropped, not left pending: no later visit to the project pops a panel.
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+  })
+
+  it('过期意图对不匹配的消费者同样不残留（原样保留语义不变）', () => {
+    installAgedIntent(PROJECT_PANEL_INTENT_TTL_MS + 1)
+    expect(consumeProjectPanelIntent(store, 'pj-other', 'settings')).toBe(false)
+    expect(store.get(projectPanelIntentAtom)).not.toBeNull()
+  })
+
+  it('clearProjectPanelIntent 清空任意待处理意图（进入中止路径的清理）', () => {
+    enqueueProjectPanelIntent(store, 'pj-a', 'settings')
+    expect(store.get(projectPanelIntentAtom)).not.toBeNull()
+    clearProjectPanelIntent(store)
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    // Idempotent.
+    clearProjectPanelIntent(store)
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
   })
 })

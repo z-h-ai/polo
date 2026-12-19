@@ -530,16 +530,18 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     else membersPanelHost.openPanel()
   }
   // POO-430 U3: the home card ⋯ menu's「成员」lands here. The menu enqueues
-  // { projectId, intent: 'members', nonce } and enters the project; when THIS
-  // page is the entered project's conversation host (the tab was already
-  // open, or the menu entry just landed it) the intent is consumed here and
-  // the members panel opens. Matching runs against the SESSION-bound project
-  // (projectScope.projectId — the same project this page's roster and panel
-  // are scoped to): a background tab's ChatPage must never consume another
-  // project's intent even though the projects-bus active ref is global. The
-  // enterprise gate mirrors the panel host's own `enabled` — a personal
-  // space never receives the intent (the menu item is enterprise-only), and
-  // the consumer fails closed the same way regardless.
+  // { projectId, intent: 'members', nonce, enqueuedAt } and enters the
+  // project; when THIS page is the entered project's conversation host (the
+  // tab was already open, or the menu entry just landed it) the intent is
+  // consumed here and the members panel opens. Matching runs against the
+  // SESSION-bound project (projectScope.projectId — the same project this
+  // page's roster and panel are scoped to): a background tab's ChatPage must
+  // never consume another project's intent even though the projects-bus
+  // active ref is global. The enterprise gate mirrors the panel host's own
+  // `enabled` — a personal space never receives the intent (the menu item is
+  // enterprise-only), and the consumer fails closed the same way regardless.
+  // POO-430 Fix-A (review): the consume drops a TTL-expired intent (cleared,
+  // no panel) — residue from an entry that never found its consumer.
   const panelIntent = useAtomValue(projectPanelIntentAtom)
   React.useEffect(() => {
     if (!panelIntent) return

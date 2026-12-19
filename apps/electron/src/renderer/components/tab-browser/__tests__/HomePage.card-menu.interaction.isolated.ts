@@ -26,12 +26,16 @@ const { AppShellProvider: ShellProvider } = await import('@/context/AppShellCont
  *   no 成员;
  * - 置顶 writes the U1 pin record and the directory re-sorts (pins first);
  *   the label flips to 取消置顶 (and back);
- * - 重命名 and 项目设置 both enqueue the settings intent into
- *   projectPanelIntentAtom and enter the project PLAINLY (no targetSessionId);
- * - 成员 enqueues the members intent;
- * - a menu activation NEVER also fires the whole-card entry (the React-tree
- *   propagation fence), and the work-card resume button keeps its own
- *   stopPropagation.
+ * - POO-430 Fix-A (review): 重命名 and 项目设置 enter the project PLAINLY (no
+ *   targetSessionId) carrying the settings intent — enqueued INSIDE the enter
+ *   handler on the success path (an aborted entry clears it, an entry whose
+ *   lightweight guard refuses leaves NO residue);
+ * - 成员 carries the members intent (STRICTLY enterprise — a kindless space
+ *   hides the item, mirroring the ChatPage consumer gate);
+ * - a menu activation NEVER also fires the whole-card entry: no propagation
+ *   fence anymore — the cards' own onClick/onKeyDown DISCRIMINATE the target
+ *   (any nested button/menu control keeps its event), which also restores
+ *   window-level shortcuts while the menu holds focus.
  *
  * The Radix dropdown primitives are inert stand-ins (the established
  * interaction-harness trick) so menu items render in the DOM without portals;
@@ -98,8 +102,11 @@ const toastErrorSpy = jest.fn()
 const openApp = jest.fn()
 // The production entry path must be observable — override ONLY
 // enterProjectLightweight, keeping every other export of the real module.
+// The return is a widened `unknown`: the Fix-A intent tests resolve a LIVE
+// tab ref (the success path keeps the intent pending), the default stays
+// null (the abort path clears it).
 const enterProjectLightweightSpy = jest.fn(
-  async (..._args: unknown[]) => null,
+  async (..._args: unknown[]): Promise<unknown> => null,
 )
 
 let appCatalogHook: any
@@ -482,15 +489,20 @@ describe('POO-430 U3 — 置顶/取消置顶', () => {
 // Panel intents (settings / members) + enter
 // =============================================================================
 
-describe('POO-430 U3 — 重命名/项目设置/成员 的意图链路', () => {
-  it('重命名与项目设置都=enqueue settings intent + 普通进入（不带 targetSessionId）', async () => {
+describe('POO-430 U3 + Fix-A（审查修复）— 重命名/项目设置/成员 的意图链路', () => {
+  it('重命名与项目设置都=成功路径入队 settings intent + 普通进入（不带 targetSessionId）', async () => {
+    // Fix-A: the enqueue rides the SUCCESS path — the enter call resolves a
+    // live tab ref, so the intent stays pending for the consumer.
+    enterProjectLightweightSpy.mockImplementation(async () => ({ tabOpened: true }))
     installProjectDirectory([projectSummary('pj-menu', '菜单项目')])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
 
     fireEvent.click(workCard('pj-menu').querySelector('[data-testid="home-project-menu-rename"]')!)
-    expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-menu', intent: 'settings' })
     await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    // By the time the entry executed, the intent is already in the atom
+    // (enqueued immediately before the call — never before the guards).
+    expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-menu', intent: 'settings' })
     expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
     expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({ id: 'pj-menu' })
     expect(enterProjectLightweightSpy.mock.calls[0]?.[3]).toBeUndefined()
@@ -499,19 +511,61 @@ describe('POO-430 U3 — 重命名/项目设置/成员 的意图链路', () => {
     // must re-fire the consumer).
     const firstNonce = jotaiStore.get(projectPanelIntentAtom)?.nonce
     fireEvent.click(workCard('pj-menu').querySelector('[data-testid="home-project-menu-settings"]')!)
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
     expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-menu', intent: 'settings' })
     expect(jotaiStore.get(projectPanelIntentAtom)?.nonce).toBe((firstNonce ?? 0) + 1)
-    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
   })
 
-  it('成员=enqueue members intent（仅企业空间有该项；个人空间菜单无成员）', async () => {
+  it('POO-430 Fix-A：进入中止（lightweight entry 返回 null）→ 意图被清空，无残留', async () => {
+    // The DEFAULT spy returns null — an aborted entry. The review's core
+    // scenario: the old order enqueued BEFORE the entry, so an abort left
+    // the intent pending and the NEXT visit to that project popped a
+    // surprise panel. The success-path enqueue + null-abort clear leaves
+    // nothing behind.
+    installProjectDirectory([projectSummary('pj-abort', '中止项目')])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    fireEvent.click(workCard('pj-abort').querySelector('[data-testid="home-project-menu-rename"]')!)
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    // The atom ended null: no consumer ever sees the dead intent.
+    expect(jotaiStore.get(projectPanelIntentAtom)).toBeNull()
+  })
+
+  it('成员=成功路径入队 members intent（仅企业空间有该项；kindless 空间菜单无成员）', async () => {
+    enterProjectLightweightSpy.mockImplementation(async () => ({ tabOpened: true }))
     installProjectDirectory([projectSummary('pj-members', '成员项目')])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
 
     fireEvent.click(workCard('pj-members').querySelector('[data-testid="home-project-menu-members"]')!)
-    expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-members', intent: 'members' })
     await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-members', intent: 'members' })
+  })
+
+  it('POO-430 Fix-A：成员项门收紧为 spaceKind===\'enterprise\'（kindless 空间不再显示成员项）', async () => {
+    // A committed space whose kind cannot be verified (the catalog window
+    // before productSpace lands): the cards render, but the members item —
+    // and the intent behind it — must stay hidden, mirroring the ChatPage
+    // consumer's enterprise gate (an unconsumable intent is a residue).
+    pmListProjects.mockImplementation(async () => ({
+      contractVersion: 'poo205-contract-r1',
+      projects: [
+        projectSummary('pj-unknown', '未知空间项目', { organizationEnterpriseId: undefined }),
+      ],
+    }))
+    // The ACTIVE space rides the overrides (the first argument is the
+    // directory list): a committed space with NO kind — the catalog-window
+    // shape before productSpace's kind is verified.
+    render(homeTree([], { activeSpace: { id: CURRENT_ORG_ID, name: '未知空间', accessMode: 'active' } }))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    const card = workCard('pj-unknown')
+    expect(card.querySelector('[data-testid="home-project-menu-members"]')).toBeNull()
+    // The role line's own non-personal gate is untouched; the pin item and
+    // settings items stay.
+    expect(card.querySelector('[data-testid="home-project-menu-pin"]')).toBeTruthy()
+    expect(card.querySelector('[data-testid="home-project-menu-settings"]')).toBeTruthy()
   })
 
   it('菜单项点击不触发整卡进入：置顶点击零 enter；成员点击恰一次 enter（横卡同款不冒泡）', async () => {
@@ -554,6 +608,76 @@ describe('POO-430 U3 — 重命名/项目设置/成员 的意图链路', () => {
     await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
     expect(enterProjectLightweightSpy.mock.calls[1]?.[1]).toMatchObject({ id: 'pj-card' })
     expect(enterProjectLightweightSpy.mock.calls[1]?.[3]).toEqual({ targetSessionId: 's-card' })
+  })
+})
+
+// =============================================================================
+// POO-430 Fix-A (review) — keyboard target discrimination
+// =============================================================================
+
+describe('POO-430 Fix-A — 卡片键盘激活按 target 判别', () => {
+  it('键盘聚焦继续按钮按 Enter：整卡处理器不再劫持（无普通进入），按钮原生激活点击携带最近会话 target', async () => {
+    // In a real browser Enter on a focused button fires the button's OWN
+    // click (the activation default action) and THAT click carries the
+    // forced target. The OLD card-level keydown preventDefault-ed the event
+    // and ran a PLAIN enter instead — the target was lost. Happy-dom does
+    // not synthesize the default action, so the harness asserts both halves:
+    // the keydown itself enters nothing (the hijack is gone), and the
+    // activation click the browser would fire enters WITH the target.
+    installProjectDirectory([projectSummary('pj-keys', '键盘项目')])
+    installSessions([
+      sessionMeta({
+        id: 's-keys',
+        projectId: 'pj-keys',
+        name: '键盘会话',
+        preview: '键盘会话',
+        lastFinalMessageId: 'm1',
+        lastMessageAt: Date.now() - 3_600_000,
+      }),
+    ])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    const resume = workCard('pj-keys').querySelector('[data-testid="home-project-resume"]') as HTMLButtonElement
+    fireEvent.keyDown(resume, { key: 'Enter' })
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    // The native activation click (Enter/Space default action) — carries the
+    // most recent conversation target, NOT a plain entry.
+    fireEvent.click(resume)
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[3]).toEqual({ targetSessionId: 's-keys' })
+  })
+
+  it('菜单项上按 Enter 不触发整卡进入（键盘激活交给菜单自身）', async () => {
+    installProjectDirectory([projectSummary('pj-menu-keys', '菜单键盘项目')])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    // The OLD card keydown hijacked Enter/Space from ANY descendant — a
+    // keyboard walk into the menu fired a plain whole-card enter. With the
+    // target discrimination the keydown on the menu item (a button) belongs
+    // to the item.
+    fireEvent.keyDown(workCard('pj-menu-keys').querySelector('[data-testid="home-project-menu-pin"]')!, { key: 'Enter' })
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    // Space likewise.
+    fireEvent.keyDown(workCard('pj-menu-keys').querySelector('[data-testid="home-project-menu-settings"]')!, { key: ' ' })
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+  })
+
+  it('整卡自身仍响应 Enter/Space（target=卡片）', async () => {
+    installProjectDirectory([projectSummary('pj-card-keys', '整卡键盘项目')])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    fireEvent.keyDown(workCard('pj-card-keys'), { key: 'Enter' })
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[3]).toBeUndefined()
+
+    fireEvent.keyDown(workCard('pj-card-keys'), { key: ' ' })
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
+    expect(enterProjectLightweightSpy.mock.calls[1]?.[3]).toBeUndefined()
   })
 })
 
