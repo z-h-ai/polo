@@ -23,6 +23,9 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  * publish/delete route through explicit confirmations that stage nothing on
  * cancel. Real hooks, mocked transport — the same runtime-boundary posture as
  * HomePage.real-hook-runtime-boundary.test.ts.
+ * POO-430 U4: the partition is expanded-view content — the harness expands
+ * the directory (「全部应用」) before the assertions run; the default view's
+ * strip「我的」group is covered in HomePage.apps-strip.interaction.isolated.ts.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -275,6 +278,13 @@ async function renderHome(kind: 'enterprise' | 'personal' = 'enterprise') {
     },
   )
   render(tree)
+  // POO-430 U4: the partition renders inside the EXPANDED directory. The
+  // list rows themselves make the「全部应用」link exist — wait for the link,
+  // expand, then treat the partition as mounted.
+  await waitFor(() => {
+    if (!screen.getByTestId('home-apps-open-all')) throw new Error('open-all link not mounted')
+  })
+  fireEvent.click(screen.getByTestId('home-apps-open-all'))
   await waitFor(() => {
     if (!screen.getByTestId('home-my-apps')) throw new Error('my-apps partition not mounted')
   })

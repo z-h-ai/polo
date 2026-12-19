@@ -15,10 +15,14 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  * POO-205 C11 (R15/R16) — the Home IA re-order, the partition-merged vacuum
  * and the manage-skills entry, isolated from the other HomePage suites:
  *
- * - IA order: projects → pinned canvas → Apps (title → toolbar → grid,
- *   adjacent) → My apps — for BOTH space kinds.
- * - Empty-state merge: BOTH partitions verifiably empty → ONE vacuum face;
- *   partial vacua keep their own faces; a failing My apps read never merges.
+ * - IA order: projects → pinned canvas → Apps. POO-430 U4: the DEFAULT apps
+ *   view is the icon strip (项目区 → 应用标题 → 图标条); the complete
+ *   directory (title → toolbar → grid → My apps) expands in-home behind
+ *   「全部应用」 and keeps the C11 order inside it — for BOTH space kinds.
+ * - Empty-state merge: BOTH partitions verifiably empty → ONE vacuum face in
+ *   the expanded directory (the default view speaks through the strip-empty
+ *   face instead); partial vacua keep their own faces; a failing My apps
+ *   read never merges.
  * - R16 (POO-245 HOME-UI-06): the manage-skills entry is HIDDEN by product
  *   decision — the header renders the title only; ProductSpaceSkillsDialog
  *   stays unmounted on the page.
@@ -101,6 +105,7 @@ mock.module('sonner', () => ({
 }))
 
 const {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -331,6 +336,33 @@ function expectOrdered(indexes: number[]) {
   }
 }
 
+/**
+ * POO-430 U4: the complete directory (toolbar/grid/我的应用/merged faces)
+ * renders only in the EXPANDED apps view. Expansion needs the「全部应用」
+ * link, which exists only while the directory holds ANY app — the helpers
+ * below seed a temporary app to expand with, then (optionally) install the
+ * scenario under test by swapping the hook; the expansion is component
+ * state and survives the swap.
+ */
+
+/** Renders and expands the apps directory in place (seeded strip app). */
+async function renderExpandedHome(space: Record<string, unknown> = enterpriseSpace()) {
+  installedApps = [{ id: 'gen-ui-app-expand-seed', name: 'Expand Seed' }]
+  // POO-430 U5: the strip (and its「全部应用」link) only renders over a
+  // HEALTHY directory — loading/failed now paint the shared phase face
+  // instead. Seed a VERIFIED-EMPTY catalog OF THE MOUNTING SPACE so the
+  // directory is healthy at mount (the U4-era stub never syncs and reads as
+  // an endless loading); the scenario under test swaps the hook afterwards.
+  appCatalogHook = hookWithCatalog(enterpriseCatalogWith([], {
+    organizationId: (space as { id: string }).id,
+  }))
+  const view = render(homeTree(space))
+  await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+  fireEvent.click(screen.getByTestId('home-apps-open-all'))
+  await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+  return view
+}
+
 beforeEach(async () => {
   localStorage.clear()
   toastErrorSpy.mockClear()
@@ -381,15 +413,29 @@ beforeEach(async () => {
 
 afterEach(cleanup)
 
-describe('C11 IA 顺序 (R15)', () => {
-  it('enterprise: 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用（本机项在 myapps 网格首位）', async () => {
+describe('C11 IA 顺序 (R15 × POO-430 U4)', () => {
+  it('enterprise 默认视图: 项目区 < 应用标题 < 应用图标条（工具栏/网格/我的应用只在展开视图）；展开后: 工具栏 < 共享网格 < 我的应用（本机项在 myapps 网格首位）', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
-    render(homeTree(enterpriseSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
+    const view = render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
+    // Default view: the strip is the whole apps region — the directory
+    // surfaces stay expanded-view content.
     expectOrdered(testidOrder([
       'home-projects',
       'home-apps-title',
+      'home-apps-strip-item-shared-1',
+    ]))
+    expect(screen.queryByTestId('home-directory-toolbar')).toBeNull()
+    expect(screen.queryByTestId('home-directory-app')).toBeNull()
+    expect(screen.queryByTestId('home-my-apps')).toBeNull()
+
+    // Expand (全部应用): the complete directory keeps the C11 order.
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
+    await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
+    expectOrdered(testidOrder([
+      'home-projects',
+      'home-all-apps-title',
       'home-directory-toolbar',
       'home-directory-app',
       'home-my-apps',
@@ -410,9 +456,15 @@ describe('C11 IA 顺序 (R15)', () => {
     const localTile = screen.getByTestId('home-myapp-local-gen-ui-app-c11')
     expect(localTile).toBeTruthy()
     expect(localTile.closest('[data-testid="home-myapp-grid"]')).toBeTruthy()
+    // Collapsing back to the strip keeps the default view (and the expanded
+    // surfaces leave with it).
+    fireEvent.click(screen.getByTestId('home-apps-collapse'))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
+    expect(screen.queryByTestId('home-directory-toolbar')).toBeNull()
+    expect(view).toBeTruthy()
   })
 
-  it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
+  it('personal (POO-269 D12) 默认视图: hero < 项目区 < 应用标题 < 图标条（仅「我的」分组）；展开后 hero < 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       // The row must carry the PERSONAL space id — a row addressed to another
@@ -423,14 +475,26 @@ describe('C11 IA 顺序 (R15)', () => {
       }),
     ], { organizationId: PERSONAL_ID }))
     render(homeTree(personalSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-gen-ui-app-c11')).toBeTruthy())
     // POO-269 UI-2b (D12, Q1 定案 A): the personal home renders the projects
-    // section too — 区块顺序不变（我的项目 → 应用 → 我的应用）.
+    // section too. POO-430 U4: the personal strip carries ONLY the「我的」
+    // group (the space-app group is enterprise-only) — the strip item here
+    // is the device-local app.
     expect(screen.getByTestId('home-projects')).toBeTruthy()
+    expect(screen.queryByTestId('home-apps-strip-item-shared-1')).toBeNull()
     expectOrdered(testidOrder([
       'home-quick-access-section',
       'home-projects',
       'home-apps-title',
+      'home-apps-strip-item-gen-ui-app-c11',
+    ]))
+
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
+    await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
+    expectOrdered(testidOrder([
+      'home-quick-access-section',
+      'home-projects',
+      'home-all-apps-title',
       'home-directory-toolbar',
       'home-directory-app',
       'home-my-apps',
@@ -442,7 +506,7 @@ describe('C11 IA 顺序 (R15)', () => {
     expect(localTile.closest('[data-testid="home-myapp-grid"]')).toBeTruthy()
   })
 
-  it('我的应用分区行渲染在共享网格之后（工具栏 → 网格行 → myapp 行）', async () => {
+  it('我的应用分区行渲染在共享网格之后（展开视图：工具栏 → 网格行 → myapp 行）', async () => {
     // C12 (R14): the partition's rows come from the myapps:list wire — the
     // catalog holds only the shared row, the list supplies the member row.
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
@@ -454,6 +518,8 @@ describe('C11 IA 顺序 (R15)', () => {
       workApp('shared-1', 'Shared App', 0),
     ]))
     render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     await waitFor(() => expect(screen.getByTestId('home-myapp-card')).toBeTruthy())
     expectOrdered(testidOrder([
       'home-directory-toolbar',
@@ -464,26 +530,42 @@ describe('C11 IA 顺序 (R15)', () => {
   })
 })
 
-describe('C11 空态合并 (R15)', () => {
-  it('两类应用都空 → 只渲染一个合并空态（企业文案），我的应用空态被抑制', async () => {
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
-    render(homeTree(enterpriseSpace()))
+describe('C11 空态合并 (R15 × POO-430 U4)', () => {
+  it('两类应用都空 → 默认视图 stripEmpty；展开视图中只渲染一个合并空态（企业文案），我的应用空态被抑制', async () => {
+    const view = await renderExpandedHome()
+    // Swap the scenario in: BOTH partitions verifiably empty (the seed strip
+    // app leaves with the installedApps reset).
+    act(() => {
+      installedApps = []
+      appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+      view.rerender(homeTree(enterpriseSpace()))
+    })
+    // Expanded: the merged face keeps the merged copy.
     const face = await screen.findByTestId('home-directory-empty-enterprise')
     expect(face.textContent).toContain('and you have not saved any apps of your own')
     // 合并前的共享目录专属文案不得作为该空态出现。
     expect(face.textContent).not.toContain('They will appear here once an admin distributes them.')
     expect(screen.queryByTestId('home-my-apps-empty')).toBeNull()
     expect(screen.queryByTestId('home-directory-shared-empty')).toBeNull()
+    // Collapse back (the link is gone now — the directory holds no app; the
+    // collapse link itself stays): the strip-empty face speaks for BOTH
+    // partitions in the default view.
+    fireEvent.click(screen.getByTestId('home-apps-collapse'))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-directory-empty-enterprise')).toBeNull()
   })
 
   it('POO-340 (review 2d): 本机应用在场时合并空态绝不渲染 — 共享目录空、零空间行、一个本机应用', async () => {
     // bothPartitionsEmpty must be FALSE while a device-local tile exists: the
     // partition has real rows, so the merged vacuum text stays ABSENT (the
     // directory face degrades to its pre-merge copy) and the tile renders in
-    // the 我的应用 grid.
+    // the 我的应用 grid. U4: the strip carries the tile in the default view.
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-gen-ui-app-c11')).toBeTruthy())
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     const face = await screen.findByTestId('home-directory-empty-enterprise')
     expect(face.textContent).not.toContain('and you have not saved any apps of your own')
     expect(face.textContent).toContain('They will appear here once an admin distributes them.')
@@ -492,8 +574,12 @@ describe('C11 空态合并 (R15)', () => {
   })
 
   it('个人空间合并空态保留个人 face 与合并后的个人文案', async () => {
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([], { organizationId: PERSONAL_ID }))
-    render(homeTree(personalSpace()))
+    const view = await renderExpandedHome(personalSpace())
+    act(() => {
+      installedApps = []
+      appCatalogHook = hookWithCatalog(enterpriseCatalogWith([], { organizationId: PERSONAL_ID }))
+      view.rerender(homeTree(personalSpace()))
+    })
     const face = await screen.findByTestId('home-directory-empty-personal')
     // POO-340 review item 5: the merged personal copy no longer references
     // the retired "save to My apps" phrasing — it names the two card actions
@@ -520,6 +606,8 @@ describe('C11 空态合并 (R15)', () => {
       memberDirectoryApp(),
     ]), {}, { memberCatalogEntryIds: { 'my-entry': {} } })
     render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     await waitFor(() => expect(screen.getByTestId('home-myapp-card')).toBeTruthy())
     expect(screen.getByTestId('home-directory-shared-empty')).toBeTruthy()
     expect(screen.queryByTestId('home-directory-empty-enterprise')).toBeNull()
@@ -529,6 +617,8 @@ describe('C11 空态合并 (R15)', () => {
   it('仅我的应用为空而共享网格有行：分区保留自己的空态', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
     expect(screen.getByTestId('home-my-apps-empty')).toBeTruthy()
     expect(screen.queryByTestId('home-directory-empty-enterprise')).toBeNull()
@@ -539,10 +629,18 @@ describe('C11 空态合并 (R15)', () => {
     // A never-resolving myapps wire keeps the partition verifiably
     // NOT-empty-proof (loading=true → myAppsReady=false — the same branch
     // the error face takes), so the shared vacuum must keep the PRE-merge
-    // copy while the section shows its own loading face.
+    // copy while the section shows its own loading face. U4: the scenario
+    // mounts expanded (seeded strip app swapped for the empty catalog).
     myAppsList.mockImplementation(() => new Promise(() => {}))
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
-    render(homeTree(enterpriseSpace()))
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('expand-seed', 'Expand Seed', 0)]))
+    const view = render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
+    await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+    act(() => {
+      appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+      view.rerender(homeTree(enterpriseSpace()))
+    })
     await screen.findByTestId('home-my-apps-loading')
     const face = screen.getByTestId('home-directory-empty-enterprise')
     expect(face.textContent).toContain('They will appear here once an admin distributes them.')
@@ -612,11 +710,11 @@ describe('C11 R16 管理技能入口', () => {
 })
 
 describe('C11 设计系统统一', () => {
-  it('创建项目按钮对齐 client-workbench 主按钮规格（min-h-32 / text-14 / rounded-8）', async () => {
+  it('创建项目按钮对齐 client-workbench 主按钮规格（POO-430 U2 升至 min-h-38 / text-14 / rounded-8）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
     const create = await screen.findByTestId('home-project-create')
-    expect(create.className).toContain('min-h-[32px]')
+    expect(create.className).toContain('min-h-[38px]')
     expect(create.className).toContain('text-[14px]')
     expect(create.className).toContain('rounded-[8px]')
   })
