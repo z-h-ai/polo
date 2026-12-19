@@ -515,6 +515,30 @@ async function findProjectIdByName(main: CdpSession, projectName: string): Promi
   })()`)
 }
 
+/**
+ * 轮询等目录里按名出现项目：新建项目落进目录快照有 1–2s 延迟（POO-245
+ * 缓存直出 + 后台刷新），单次查会撞 PROJECT_NOT_IN_DIRECTORY 伪失败（真机
+ * elapsed 1s 实录，之前多轮通过只是时序运气）。每 500ms 查一次，至多 15s；
+ * 约三分之一窗口处仍未出现就重进首页一次触发目录刷新（现成手段），超时
+ * 返回 null，由调用方报 PROJECT_NOT_IN_DIRECTORY。
+ */
+async function waitForProjectInDirectory(main: CdpSession, projectName: string, timeoutMs = 15_000): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs
+  const refreshAt = Date.now() + Math.round(timeoutMs / 3)
+  let refreshed = false
+  for (;;) {
+    const found = await findProjectIdByName(main, projectName).catch(() => null)
+    if (found) return found
+    if (Date.now() >= deadline) return null
+    if (!refreshed && Date.now() >= refreshAt) {
+      refreshed = true
+      await goHome(main).catch(() => undefined)
+      continue
+    }
+    await sleep(500)
+  }
+}
+
 /** 首页读数快照（一次 evaluate 拿齐本旅程要的结构事实）。 */
 export interface HomeFactsReading {
   hero_text: string | null
@@ -820,12 +844,13 @@ async function stepCreateProject(ctx: RunContext): Promise<boolean> {
       composerSeen = false
     }
     if (!composerSeen) {
-      // 兜底：回首页按名找卡进项目（enterProject 同一条路）。
+      // 兜底：回首页按名找卡进项目（enterProject 同一条路）。新建项目落目录
+      // 快照有 1–2s 延迟（POO-245 缓存直出 + 后台刷新），轮询等它出现。
       await goHome(ctx.main)
-      const found = await findProjectIdByName(ctx.main, ctx.projectName)
+      const found = await waitForProjectInDirectory(ctx.main, ctx.projectName)
       if (!found) return { passed: false, code: 'PROJECT_NOT_IN_DIRECTORY', project_name: ctx.projectName }
       ctx.projectId = found
-      const clickable = await evaluate<boolean>(ctx.main, visibleExpression(HOME_SELECTORS.projectCard(found)))
+      const clickable = await waitForVisible(ctx.main, HOME_SELECTORS.projectCard(found))
       if (!clickable) return { passed: false, code: 'PROJECT_CARD_NOT_CLICKABLE', project_id: found }
       await clickSelectorWithScroll(ctx.main, HOME_SELECTORS.projectCard(found))
       await waitFor(ctx.main, '项目会话输入框（卡片进入）', 45_000, visibleExpression(HOME_SELECTORS.composer))
@@ -886,7 +911,9 @@ async function stepContinueCard(ctx: RunContext): Promise<boolean> {
   return runStep(ctx, 'continue-card', async (stepDir) => {
     await goHome(ctx.main)
     const facts = await readHomeFacts(ctx.main)
-    const projectId = await findProjectIdByName(ctx.main, ctx.projectName)
+    // 目录快照异步到位（POO-245 缓存直出 + 后台刷新 1–2s 延迟）：轮询等
+    // 验收项目出现在目录里，超时才判 PROJECT_NOT_IN_DIRECTORY。
+    const projectId = await waitForProjectInDirectory(ctx.main, ctx.projectName)
     ctx.projectId = projectId
     if (!projectId) {
       return { passed: false, code: 'PROJECT_NOT_IN_DIRECTORY', project_name: ctx.projectName, facts }
