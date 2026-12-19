@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Settings2 } from 'lucide-react'
+import { useAtomValue, useStore } from 'jotai'
+
+import { consumeProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -134,6 +137,25 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   useEffect(() => {
     if (!settingsOpen) cancelDirtyConfirm()
   }, [settingsOpen, cancelDirtyConfirm])
+  // POO-430 U3: the home card ⋯ menu's「重命名/项目设置」lands here. The menu
+  // enqueues { projectId, intent: 'settings', nonce } into the intent atom and
+  // enters the project; THIS sidebar is mounted only for the ACTIVE project
+  // tab (AppShell gates it on the projects-bus ref), so matching the intent's
+  // projectId against `project.projectId` is per-tab safe: the entered
+  // project's own sidebar consumes it and opens its settings dialog; another
+  // project's tab (and the members intent) never match, and consume leaves
+  // the atom untouched for the rightful consumer. When this tab is ALREADY
+  // open the effect fires in the same commit the enqueue is observed in; the
+  // nonce makes every enqueue a NEW intent object, so closing the dialog and
+  // clicking the menu again re-fires (no latch).
+  const jotaiStore = useStore()
+  const panelIntent = useAtomValue(projectPanelIntentAtom)
+  useEffect(() => {
+    if (!panelIntent) return
+    if (consumeProjectPanelIntent(jotaiStore, project.projectId, 'settings')) {
+      setSettingsOpen(true)
+    }
+  }, [jotaiStore, panelIntent, project.projectId])
   // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
   // onDirtyChange. Closing the dialog over a dirty draft asks 放弃未保存的修改.
   const [settingsDirty, setSettingsDirty] = useState(false)

@@ -2,7 +2,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, Plus, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
@@ -19,6 +19,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { DropdownMenu, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { StyledDropdownMenuItem, StyledDropdownMenuSeparator } from '@/components/ui/styled-dropdown'
+import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
 import { useMemberCatalog } from '@/context/MemberCatalogContext'
 import { useOptionalMemberCircles } from '@/context/MemberCircleResourceContext'
 import { useOptionalClientPage } from '@/context/ClientPageContext'
@@ -38,24 +41,27 @@ import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from 
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
+import { enqueueProjectPanelIntent } from '@/atoms/project-panel-intents'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
+  pinProject,
   readProjectDirectoryCache,
   readProjectPins,
   readProjectVisitOrder,
   rememberProjectDirectory,
   rememberProjectPurposes,
   sortProjectDirectory,
+  unpinProject,
   type ProjectDirectoryEntry,
   type ProjectPinRecord,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
-import { resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
+import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
 import { formatHomeRelativeTime } from '@/lib/relative-time'
 import { tileColorForName, tileInitialForName } from '@/lib/project-visuals'
 import { useTabShell } from '@/context/TabShellContext'
@@ -349,6 +355,110 @@ export function formatHomeLastSessionLine(
     ? formatHomeRelativeTime(lastSession.timestamp, now, translate, { locale })
     : ''
   return time ? `${head} · ${time}` : head
+}
+
+// ─── POO-430 U3 — the card ⋯ menu ───────────────────────────────────────────
+
+/**
+ * The hover/keyboard-revealed ⋯ menu of a home project card — the continue
+ * card and every work card share this ONE component. Workbench-styled Radix
+ * DropdownMenu (the HeaderMenu composition shape: trigger asChild +
+ * WorkbenchMenuContent), floated over the card's top-right corner.
+ *
+ * The wrapper stops click AND keydown propagation: Radix's content portal
+ * keeps the React parent chain, so a menu activation bubbles through the
+ * React tree back into the card's own onClick/onKeyDown — without the fence
+ * every menu item would ALSO enter the project.
+ *
+ * Menu contents:
+ * - enterprise rows open with the non-interactive 「我在这个项目是{{role}}」
+ *   line (the projectMembers.role.* word list — the same list the pre-U2
+ *   role badge spoke; a personal row omits it);
+ * - 置顶/取消置顶 writes through the U1 lib (pinProject/unpinProject) and the
+ *   caller re-reads the pin order (the directory re-sorts, pins first);
+ * - 重命名 and 项目设置 both enqueue the `settings` intent and enter the
+ *   project through the plain card path — the project tab sidebar opens its
+ *   existing settings dialog (POO-205 C8 R8: the sidebar gear is the one
+ *   settings surface; the home card kept no dialog of its own);
+ * - 成员 (enterprise only — a personal row has no roster) enqueues the
+ *   `members` intent and enters; the ChatPage members panel consumes it.
+ */
+function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent }: {
+  entry: ProjectDirectoryEntry
+  /** The ACTIVE space kind — the same gate the cards' member-count rows use
+   * (`'personal'` hides the member surfaces; null reads non-personal and the
+   * surfaces simply have nothing to show). */
+  spaceKind: 'enterprise' | 'personal' | null
+  pinned: boolean
+  onTogglePin: (entry: ProjectDirectoryEntry) => void
+  onPanelIntent: (entry: ProjectDirectoryEntry, intent: 'settings' | 'members') => void
+}) {
+  const { t } = useTranslation()
+  const enterprise = spaceKind !== 'personal'
+  return (
+    <div
+      className="absolute right-[10px] top-[10px] z-10"
+      onClick={event => event.stopPropagation()}
+      onKeyDown={event => event.stopPropagation()}
+    >
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            data-testid="home-project-menu"
+            aria-label={t('home.card.menu.more')}
+            aria-haspopup="menu"
+            className="grid size-[28px] place-items-center rounded-[8px] text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+          >
+            <MoreHorizontal className="size-[16px]" aria-hidden="true" />
+          </button>
+        </DropdownMenuTrigger>
+        <WorkbenchMenuContent align="end" sideOffset={6}>
+          {enterprise && (
+            <>
+              <DropdownMenuLabel
+                data-testid="home-project-menu-role"
+                className="px-[10px] py-[6px] text-[12px] font-normal text-muted-foreground"
+              >
+                {t('home.card.menu.roleMine', { role: t(`projectMembers.role.${entry.role}`) })}
+              </DropdownMenuLabel>
+              <StyledDropdownMenuSeparator />
+            </>
+          )}
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-pin"
+            onSelect={() => onTogglePin(entry)}
+          >
+            <Pin className="size-[14px]" aria-hidden="true" />
+            <span>{pinned ? t('home.card.menu.unpin') : t('home.card.menu.pin')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-rename"
+            onSelect={() => onPanelIntent(entry, 'settings')}
+          >
+            <Pencil className="size-[14px]" aria-hidden="true" />
+            <span>{t('home.card.menu.rename')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-settings"
+            onSelect={() => onPanelIntent(entry, 'settings')}
+          >
+            <Settings2 className="size-[14px]" aria-hidden="true" />
+            <span>{t('home.card.menu.settings')}</span>
+          </StyledDropdownMenuItem>
+          {enterprise && (
+            <StyledDropdownMenuItem
+              data-testid="home-project-menu-members"
+              onSelect={() => onPanelIntent(entry, 'members')}
+            >
+              <UserRoundPlus className="size-[14px]" aria-hidden="true" />
+              <span>{t('home.card.menu.members')}</span>
+            </StyledDropdownMenuItem>
+          )}
+        </WorkbenchMenuContent>
+      </DropdownMenu>
+    </div>
+  )
 }
 
 // ─── The page ────────────────────────────────────────────────────────────────
@@ -836,9 +946,19 @@ export function HomePage({ onEnterProject }: {
   )
   // POO-430 U1: the device pin order reorders the directory (a USER
   // preference only) — the continue card and the grid share the same order.
+  // POO-430 U3: a ⋯-menu pin/unpin writes through the lib and bumps
+  // `projectPinsVersion`, so the re-read below recomputes WITHOUT a remount —
+  // the same bump-and-reread state idiom `projectsReloadTick` uses for the
+  // wire directory.
+  const [projectPinsVersion, setProjectPinsVersion] = useState(0)
   const projectPins = useMemo<ProjectPinRecord[]>(
     () => (projectsAccountId ? readProjectPins(projectsAccountId) : []),
-    [projectsAccountId],
+    [projectPinsVersion, projectsAccountId],
+  )
+  // The pinned id set the card menus read for their 置顶/取消置顶 label.
+  const projectPinnedIds = useMemo(
+    () => new Set(projectPins.map(pin => pin.productSpaceId)),
+    [projectPins],
   )
   const sortedProjects = useMemo(
     () => sortProjectDirectory(projectEntries, projectVisits, i18n.language, projectPins),
@@ -855,14 +975,13 @@ export function HomePage({ onEnterProject }: {
   )
   // Per-project facts for the work cards and the continue card, from the ONE
   // snapshot above: the most recent REAL conversation (the same selector the
-  // landing invariant uses) and the plain project-matched chats count.
+  // landing invariant uses) and the project-matched chats count. POO-430 U3
+  // (the U2 adjudication): hidden/archived sessions leave the count — ONE
+  // shared definition serves the continue card and every work card.
   const sessionFactsFor = useMemo(() => {
     return (projectId: string): { lastSession: ProjectLastSession | null; chatsCount: number } => ({
       lastSession: resolveProjectLastSession(sessionMetaList, projectId),
-      chatsCount: sessionMetaList.reduce(
-        (count, meta) => (meta.projectId === projectId ? count + 1 : count),
-        0,
-      ),
+      chatsCount: countProjectVisibleSessions(sessionMetaList, projectId),
     })
   }, [sessionMetaList])
   // POO-430 U2 — the「继续上次」card: the FIRST entry of the sorted directory
@@ -1088,6 +1207,31 @@ export function HomePage({ onEnterProject }: {
       }
     })()
   }, [jotaiStore, onEnterProject, projectsAccountId, projectsOrgScope])
+
+  // POO-430 U3 — the ⋯ menu handlers, shared by the continue card and every
+  // work card.
+  // 置顶/取消置顶: the U1 lib write is the ONLY effect (a USER preference that
+  // reorders the cards); the version bump above re-reads the pin order and the
+  // sorted directory recomputes in the same commit.
+  const handleToggleProjectPin = useCallback((entry: ProjectDirectoryEntry) => {
+    if (!projectsAccountId) return
+    if (projectPinnedIds.has(entry.id)) {
+      unpinProject(projectsAccountId, entry.id)
+    } else {
+      pinProject(projectsAccountId, entry.id)
+    }
+    setProjectPinsVersion(version => version + 1)
+  }, [projectPinnedIds, projectsAccountId])
+  // 重命名/项目设置/成员: enqueue the panel intent FIRST, then enter through
+  // the SAME plain path a card click takes (no targetSessionId — the stored
+  // selection lands). The intent survives the navigation in the atom; the
+  // entered project's own surface consumes it (ProjectTabSidebar for settings,
+  // ChatPage for members). When the project tab is ALREADY open its consumer
+  // is mounted and consumes the intent in the same pass it observes.
+  const handleCardPanelIntent = useCallback((entry: ProjectDirectoryEntry, intent: 'settings' | 'members') => {
+    enqueueProjectPanelIntent(jotaiStore, entry.id, intent)
+    handleEnterProject(entry)
+  }, [handleEnterProject, jotaiStore])
 
   // H2 shared actions: open / prepare / permission feedback through the SAME
   // trusted flow, driven by the shared catalog instance.
@@ -1527,8 +1671,10 @@ export function HomePage({ onEnterProject }: {
       projects; the section query never affects it. Whole card activates
       (click / Enter / Space) exactly like the primary button — entering
       FORCES the landing to the latest real conversation (one-shot target),
-      or the project's own empty state when it has none. The U3 hover menu
-      (⋯) is deliberately NOT part of this unit. */}
+      or the project's own empty state when it has none. POO-430 U3: the
+      hover/keyboard-revealed ⋯ menu rides the top-right corner (pin / rename
+      / settings / members) — the menu fence keeps its activations off the
+      whole-card entry. */}
       {continueEntry && (
         <article
           data-testid="home-continue-card"
@@ -1544,8 +1690,15 @@ export function HomePage({ onEnterProject }: {
               handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
             }
           }}
-          className="mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-[20px] border border-border bg-surface client-material-card p-[16px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent"
+          className="group relative mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-[20px] border border-border bg-surface client-material-card p-[16px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent"
         >
+          <ProjectCardMenu
+            entry={continueEntry}
+            spaceKind={spaceKind}
+            pinned={projectPinnedIds.has(continueEntry.id)}
+            onTogglePin={handleToggleProjectPin}
+            onPanelIntent={handleCardPanelIntent}
+          />
           <div className="relative shrink-0" aria-hidden="true">
             {/* The 40px color tile — same hash+palette discipline as the
             app tiles (tileColorForName), the name's first character as the
@@ -1864,8 +2017,21 @@ export function HomePage({ onEnterProject }: {
                               handleEnterProject(entry)
                             }
                           }}
-                          className={cardVisibilityClass(index) + ' flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
+                          className={cardVisibilityClass(index) + ' group relative flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
                         >
+                          {/* POO-430 U3: the hover/keyboard-revealed ⋯ menu
+                          (pin / rename / settings / members) — the same
+                          component the continue card rides. The card's
+                          existing hover chrome (lift / border / shadow) is
+                          untouched; the menu fence keeps menu activations off
+                          the whole-card entry. */}
+                          <ProjectCardMenu
+                            entry={entry}
+                            spaceKind={spaceKind}
+                            pinned={projectPinnedIds.has(entry.id)}
+                            onTogglePin={handleToggleProjectPin}
+                            onPanelIntent={handleCardPanelIntent}
+                          />
                           {/* POO-430 U2 work card: the decorative bubble icon
                           becomes a 40px color tile (tileColorForName hash +
                           palette, the name's first character as the glyph,
@@ -1939,11 +2105,32 @@ export function HomePage({ onEnterProject }: {
                             <span data-testid="home-project-chats">
                               {t('home.card.chatsCount', { count: entryFacts.chatsCount })}
                             </span>
-                            {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
-                              <span className="whitespace-nowrap">
-                                {t('home.projects.memberCount', { count: entry.memberCount })}
-                              </span>
-                            )}
+                            <div className="flex min-w-0 items-center gap-[6px]">
+                              {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
+                                <span className="whitespace-nowrap">
+                                  {t('home.projects.memberCount', { count: entry.memberCount })}
+                                </span>
+                              )}
+                              {/* POO-430 U3: the hover/keyboard-revealed
+                              继续/开始 text button — the SAME forced landing a
+                              continue-card click takes (targetSessionId when a
+                              real conversation exists, plain entry when not).
+                              stopPropagation keeps it from double-firing the
+                              whole-card activation. */}
+                              <button
+                                type="button"
+                                data-testid="home-project-resume"
+                                className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+                                onClick={event => {
+                                  event.stopPropagation()
+                                  handleEnterProject(entry, entryFacts.lastSession
+                                    ? { targetSessionId: entryFacts.lastSession.sessionId }
+                                    : undefined)
+                                }}
+                              >
+                                {entryFacts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
+                              </button>
+                            </div>
                           </div>
                         </article>
                       )

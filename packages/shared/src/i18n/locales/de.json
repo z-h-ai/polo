@@ -1408,6 +1408,7 @@
   "home.card.chatsCount_one": "{{count}} Unterhaltung",
   "home.card.chatsCount_other": "{{count}} Unterhaltungen",
   "home.card.menu.members": "Mitglieder",
+  "home.card.menu.more": "Weitere Aktionen",
   "home.card.menu.pin": "Anheften",
   "home.card.menu.rename": "Umbenennen",
   "home.card.menu.roleMine": "Du bist in diesem Projekt {{role}}",

@@ -770,3 +770,74 @@ describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
     expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
   })
 })
+
+// =============================================================================
+// Part E — POO-430 U3: the home ⋯ menu's settings intent lands here. The menu
+// enqueues { projectId, intent: 'settings', nonce } into
+// projectPanelIntentAtom and enters the project; THIS sidebar (mounted only
+// for the active project tab) consumes the matching intent and opens its
+// settings dialog.
+// =============================================================================
+
+describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
+  it('匹配项目的 settings intent → 弹窗打开、原子被消费清空', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
+    const store = getDefaultStore()
+    store.set(projectPanelIntentAtom, null)
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    // The intent is consumed, not left pending.
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    store.set(projectPanelIntentAtom, null)
+  })
+
+  it('别的项目/别的意图的 intent 不被消费：弹窗不开、原子原样保留（正当的消费者仍能看到）', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
+    const store = getDefaultStore()
+    store.set(projectPanelIntentAtom, null)
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+
+    act(() => { enqueueProjectPanelIntent(store, 'pj-other', 'settings') })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(screen.queryByTestId('project-settings-view')).toBeNull()
+    expect(store.get(projectPanelIntentAtom)?.projectId).toBe('pj-other')
+
+    // A members intent for THIS project is likewise not this consumer's.
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'members') })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(screen.queryByTestId('project-settings-view')).toBeNull()
+    expect(store.get(projectPanelIntentAtom)?.intent).toBe('members')
+
+    // The matching settings intent still lands after both mismatches.
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    store.set(projectPanelIntentAtom, null)
+  })
+
+  it('弹窗关闭后再次 enqueue（新 nonce）→ 再次打开（nonce 让 effect 重复触发，不闩死）', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
+    const store = getDefaultStore()
+    store.set(projectPanelIntentAtom, null)
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    // Clean dialog closes straight away (POO-393 U4 path).
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    store.set(projectPanelIntentAtom, null)
+  })
+})

@@ -1414,6 +1414,7 @@
   "home.card.chatsCount_one": "{{count}} rozmowa",
   "home.card.chatsCount_other": "{{count}} rozmów",
   "home.card.menu.members": "Członkowie",
+  "home.card.menu.more": "Więcej czynności",
   "home.card.menu.pin": "Przypnij",
   "home.card.menu.rename": "Zmień nazwę",
   "home.card.menu.roleMine": "W tym projekcie jesteś {{role}}",

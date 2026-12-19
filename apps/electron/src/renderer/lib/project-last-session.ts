@@ -38,6 +38,26 @@ export interface ProjectLastSessionMeta {
 }
 
 /**
+ * The project's VISIBLE conversation count for the home cards (POO-430 U3 —
+ * the U2 adjudication): sessions hidden (`hidden === true`) or archived
+ * (`isArchived === true`) are not part of the member's working set and drop
+ * out of the count, the same hide faces the conversation lists speak. Pure —
+ * the continue card and every work card share this ONE definition.
+ */
+export function countProjectVisibleSessions(
+  metas: readonly ProjectLastSessionMeta[],
+  projectId: string,
+): number {
+  let count = 0
+  for (const meta of metas) {
+    if (meta.projectId !== projectId) continue
+    if (meta.hidden === true || meta.isArchived === true) continue
+    count += 1
+  }
+  return count
+}
+
+/**
  * The project's most recent real conversation as the home continue card, or
  * null when the project has none (empty project → the home shows the start
  * state instead). Never fabricates a session: whatever the shared selector

@@ -1408,6 +1408,7 @@
   "home.card.chatsCount_one": "{{count}} conversación",
   "home.card.chatsCount_other": "{{count}} conversaciones",
   "home.card.menu.members": "Miembros",
+  "home.card.menu.more": "Más acciones",
   "home.card.menu.pin": "Fijar",
   "home.card.menu.rename": "Renombrar",
   "home.card.menu.roleMine": "Eres {{role}} en este proyecto",

@@ -62,6 +62,7 @@ import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
+import { consumeProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
 import { getSessionTitle } from '@/utils/session'
 import { useShareSessionConfirm } from '@/hooks/useSessionConfirmDialogs'
@@ -528,6 +529,27 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     if (membersPanelHost.open) membersPanelHost.closePanel()
     else membersPanelHost.openPanel()
   }
+  // POO-430 U3: the home card ⋯ menu's「成员」lands here. The menu enqueues
+  // { projectId, intent: 'members', nonce } and enters the project; when THIS
+  // page is the entered project's conversation host (the tab was already
+  // open, or the menu entry just landed it) the intent is consumed here and
+  // the members panel opens. Matching runs against the SESSION-bound project
+  // (projectScope.projectId — the same project this page's roster and panel
+  // are scoped to): a background tab's ChatPage must never consume another
+  // project's intent even though the projects-bus active ref is global. The
+  // enterprise gate mirrors the panel host's own `enabled` — a personal
+  // space never receives the intent (the menu item is enterprise-only), and
+  // the consumer fails closed the same way regardless.
+  const panelIntent = useAtomValue(projectPanelIntentAtom)
+  React.useEffect(() => {
+    if (!panelIntent) return
+    if (activeProductSpace?.kind !== 'enterprise') return
+    if (!showProjectTabs || projectScope === null) return
+    if (projectScope.projectId !== panelIntent.projectId) return
+    if (consumeProjectPanelIntent(store, panelIntent.projectId, 'members')) {
+      membersPanelHost.openPanel()
+    }
+  }, [activeProductSpace?.kind, membersPanelHost.openPanel, panelIntent, projectScope, showProjectTabs, store])
   // POO-196 R3 D13.1 + UB2 U11: the entry-in-flight fence. The PRIMARY gate
   // is the composer's synchronous admission callback (submitGate below — it
   // refuses INSIDE FreeFormInput before the draft clears/annotation markers),
