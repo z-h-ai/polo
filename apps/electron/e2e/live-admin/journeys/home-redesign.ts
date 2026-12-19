@@ -4,8 +4,10 @@
 //        enterprise — hero 问候语 → 应用图标条默认视图/展开/收起 → 创建项目并发一条短消息 →
 //        继续上次横卡（出现/继续按钮/整卡点击都落最近会话）→ 工作卡悬停 ⋯ 菜单（置顶重排网格/
 //        取消置顶恢复）→ 项目设置与成员意图链 → 整页截图；
-//        personal — 个人首页（无成员显示、⋯ 无「成员」项）→ 种新用户状态验引导卡（step1 与关闭、
-//        重挂不出现）→ 个人应用条（只有「我的」分组或 stripEmpty）→ 整页截图。
+//        personal — 切到个人空间（账号菜单 → 切换空间 → 个人条目；弹确认框就点「停止并切换」；
+//        空间列表没有个人条目时按环境 skip，个人段断言按现状记录不判 FAIL）→ 个人首页（无成员
+//        显示、⋯ 无「成员」项）→ 种新用户状态验引导卡（step1 与关闭、重挂不出现）→ 个人应用条
+//        （只有「我的」分组或 stripEmpty）→ 整页截图。
 //
 // 用法（在仓库根，实例先用 launch.ts 起好、login.ts 登录好）：
 //   bun apps/electron/e2e/live-admin/journeys/home-redesign.ts run \
@@ -55,7 +57,7 @@ import {
   type SessionPointer,
   type ThreadReading,
 } from './apps-refactor-lib.ts'
-import { goHome } from './apps-refactor-space-lib.ts'
+import { goHome, SPACE_SELECTORS } from './apps-refactor-space-lib.ts'
 
 // ------------------------------------------------------------------ 常量与选择器
 
@@ -308,6 +310,9 @@ interface RunContext {
   projectName: string
   projectId: string | null
   sessionId: string | null
+  /** switch-personal-space 传给后续个人段步骤的跳过语义：空间列表没有个人条目（或已在个人
+   * 空间无需切换的环境例外）时置位——个人段其余步骤按企业空间现状记录、不判 FAIL。 */
+  personalSpaceSkip: { skipped: boolean; reason: string | null }
   persist: () => void
 }
 
@@ -494,14 +499,17 @@ async function reloadRenderer(main: CdpSession): Promise<void> {
 /**
  * 种「新用户」设备状态（引导卡判定面）：删 visit-count / visit-order（ veteram 种子会让
  * 有浏览记录的设备直接 3 → 引导卡永不出现，源码 project-directory.ts readProjectVisitCount）
- * 与 home-onboarding-guide（U1 一次性状态）。accountId 键拼法依赖页面状态，取不到就按前缀
- * 模糊清空（任务口径）。返回删除的键清单（证据）。
+ * 与 home-onboarding-guide（U1 一次性状态）。引导卡实际键带 craft- 前缀（lib/local-storage.ts
+ * KEYS 注册表 + buildKey 拼 PREFIX='craft-' → 'craft-home-onboarding-guide'），不带前缀的
+ * 原键名作兜底一并清。accountId 键拼法依赖页面状态，取不到就按前缀模糊清空（任务口径）。
+ * 返回删除的键清单（证据）。
  */
 const SEED_GUIDE_NEW_USER_EXPRESSION = `(() => {
   const prefixes = ['poo196.projects:visit-count:', 'poo196.projects:visit-order:']
+  const guideKeys = ['craft-home-onboarding-guide', 'home-onboarding-guide']
   const removed = []
   for (const key of Object.keys(window.localStorage)) {
-    if (key === 'home-onboarding-guide' || prefixes.some((p) => key.startsWith(p))) {
+    if (guideKeys.includes(key) || prefixes.some((p) => key.startsWith(p))) {
       window.localStorage.removeItem(key)
       removed.push(key)
     }
@@ -1586,10 +1594,282 @@ async function runEnterpriseSection(ctx: RunContext): Promise<void> {
 
 // ------------------------------------------------------------------ Section B（personal profile）
 
+/**
+ * 空间切换确认对话框选择器（apps/electron/src/renderer/components/product-space/
+ * ProductSpaceSwitchDialog.tsx 源码核实：dialog=:69 带 data-switch-phase 相位属性；
+ * confirm 相位的确认钮（destructive「停止并切换」）=:203；stopping/target-loading
+ * 相位是 disabled 的 busy 钮 =:221，事务提交后对话框卸载）。
+ */
+const SPACE_SWITCH_DIALOG = {
+  dialog: '[data-testid="product-space-switch-dialog"]',
+  confirmButton: '[data-testid="product-space-stop-and-switch"]',
+  busyButton: '[data-testid="product-space-switch-busy"]',
+} as const
+
+/** 空间条目读数（product-space-item 的结构化属性 + 文本，证据落盘用）。 */
+interface SpaceItemReading {
+  kind: string | null
+  name: string | null
+  active: string | null
+  text: string
+}
+
+interface SpaceMenuReading {
+  opened: boolean
+  already_open: boolean
+  items: SpaceItemReading[]
+}
+
+/**
+ * 开「账号菜单 → 切换空间」子菜单并列出全部空间条目，不点任何条目（点不点由 Node 侧
+ * 决定）。账号菜单是开关语义：子菜单已在就不再按账号按钮，否则会把菜单关掉；用页内
+ * 合成指针序列（pointermove → pointerdown → mousedown → pointerup → mouseup → click），
+ * 与 apps-refactor-space-lib switchProductSpace 同款——CDP 真实鼠标点条目只会收起菜单
+ * （终版构建验证过两遍的做法）。
+ */
+const SPACE_MENU_ITEMS_EXPRESSION = `(() => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const press = (el) => {
+    if (!el) return false
+    const o = { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, view: window }
+    el.dispatchEvent(new PointerEvent('pointermove', o))
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...o, buttons: 1 }))
+    el.dispatchEvent(new MouseEvent('mousedown', { ...o, buttons: 1 }))
+    el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 }))
+    el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }))
+    el.click()
+    return true
+  }
+  const readItems = () => Array.from(document.querySelectorAll('[data-testid="product-space-item"]')).map((el) => ({
+    kind: el.getAttribute('data-space-kind'),
+    name: el.getAttribute('data-space-name'),
+    active: el.getAttribute('data-active'),
+    text: ((el.textContent) || '').replace(/\\s+/g, ' ').trim(),
+  }))
+  if (document.querySelector('[data-testid="product-space-item"]')) {
+    return Promise.resolve({ opened: true, already_open: true, items: readItems() })
+  }
+  if (!press(document.querySelector('[data-testid="topbar-account"]'))) {
+    return Promise.resolve({ opened: false, already_open: false, items: [] })
+  }
+  return sleep(800).then(() => {
+    if (!press(document.querySelector('[data-testid="product-space-switcher"]'))) {
+      return { opened: false, already_open: false, items: [] }
+    }
+    return sleep(800).then(() => ({ opened: true, already_open: false, items: readItems() }))
+  })
+})()`
+
+/** 页内按 kind+name 点目标空间条目（子菜单若已被收起则重走开菜单序列再点）。 */
+const pressSpaceItemExpression = (kind: string, name: string): string => `(() => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const press = (el) => {
+    if (!el) return false
+    const o = { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, view: window }
+    el.dispatchEvent(new PointerEvent('pointermove', o))
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...o, buttons: 1 }))
+    el.dispatchEvent(new MouseEvent('mousedown', { ...o, buttons: 1 }))
+    el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 }))
+    el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }))
+    el.click()
+    return true
+  }
+  const wantKind = ${JSON.stringify(kind)}
+  const wantName = ${JSON.stringify(name)}
+  const findTarget = () => Array.from(document.querySelectorAll('[data-testid="product-space-item"]'))
+    .find((el) => el.getAttribute('data-space-kind') === wantKind
+      && el.getAttribute('data-space-name') === wantName
+      && el.getAttribute('data-active') !== 'true')
+  const target = findTarget()
+  if (target) {
+    press(target)
+    return sleep(400).then(() => ({ pressed: true, reason: null }))
+  }
+  if (!press(document.querySelector('[data-testid="topbar-account"]'))) {
+    return Promise.resolve({ pressed: false, reason: 'account-button-missing' })
+  }
+  return sleep(800).then(() => {
+    if (!press(document.querySelector('[data-testid="product-space-switcher"]'))) {
+      return { pressed: false, reason: 'switcher-missing' }
+    }
+    return sleep(800).then(() => {
+      const reopened = findTarget()
+      if (!reopened) return { pressed: false, reason: 'item-missing-after-reopen' }
+      press(reopened)
+      return sleep(400).then(() => ({ pressed: true, reason: null }))
+    })
+  })
+})()`
+
+const currentSpaceLabelExpression = `(() => {
+  const el = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
+  return el ? ((el.textContent) || '').replace(/\\s+/g, ' ').trim() : null
+})()`
+
+/**
+ * Section B 第一步：切到个人空间（真机首跑实证：personal 验收账号登录后默认落在企业
+ * 空间——⋯ 菜单含成员 4 项、无我的圈子、strip 有空间应用分组，personal 段断言全按
+ * 企业空间现状误判成 FAIL）。链路（源码核实）：topbar-account（TopBar.tsx:632）开账号
+ * 菜单 → product-space-switcher（ProductSpaceSwitcher.tsx:41）开子菜单 → product-space-item
+ * （:60，data-space-kind 结构化匹配个人条目，locale 无关）点它。无运行中执行时
+ * requestSwitch 直接提交事务（App.tsx:1476 注释），有执行时 ProductSpaceSwitchDialog 停在
+ * confirm 相位等用户——点确认钮 product-space-stop-and-switch（ProductSpaceSwitchDialog
+ * .tsx:203），等 stopping/target-loading（busy 钮 :221）走完、对话框卸载即提交。切换后
+ * 回首页等目录健康态就绪再交棒。空间列表没有个人条目时按口径 skip（skipped:true，原因
+ * 落盘）：个人段其余步骤按企业空间现状记录、不判 FAIL，journey 整体 ok 不因此为 false。
+ */
+async function stepSwitchPersonalSpace(ctx: RunContext): Promise<boolean> {
+  return runStep(ctx, 'switch-personal-space', async (stepDir) => {
+    await goHome(ctx.main)
+    const labelBefore = await evaluate<string | null>(ctx.main, currentSpaceLabelExpression).catch(() => null)
+    const listed = await evaluate<SpaceMenuReading>(ctx.main, SPACE_MENU_ITEMS_EXPRESSION)
+      .catch(() => ({ opened: false, already_open: false, items: [] as SpaceItemReading[] }))
+    const personal = listed.items.find((item) => item.kind === 'personal') ?? null
+    // 账号菜单/切换空间子菜单没开出（读不到任何条目）：真实交互失败，如实 FAIL——
+    // 不能用 skip 掩盖「菜单打不开」；留现场交人工。
+    if (!listed.opened) {
+      await pressEscape(ctx.main)
+      await screenshotTo(ctx.main, stepDir, 'space-menu-items').catch(() => undefined)
+      return {
+        passed: false,
+        code: 'SPACE_MENU_NOT_OPENED',
+        label_before: labelBefore,
+        space_items: listed.items,
+        note: '账号菜单 → 切换空间子菜单没开出任何 product-space-item（开关语义菜单用页内合成指针序列开；真实交互失败不算环境 skip）',
+      }
+    }
+    // 空间列表里没有个人条目：按口径 skip，不判 FAIL；个人段其余步骤按企业空间现状记录。
+    if (personal === null || listed.items.length === 0) {
+      const reason = `空间列表没有个人空间条目（items=${JSON.stringify(listed.items)}）——个人段断言按企业空间现状记录`
+      ctx.personalSpaceSkip = { skipped: true, reason }
+      await pressEscape(ctx.main)
+      await screenshotTo(ctx.main, stepDir, 'space-menu-items').catch(() => undefined)
+      return {
+        passed: true,
+        skipped: true,
+        code: undefined,
+        switched: false,
+        label_before: labelBefore,
+        space_items: listed.items,
+        note: `${reason}；不算 FAIL 的理由：验收账号在该环境没有可切换的个人空间，产品切换链路无从验起，个人段按现状记录`,
+      }
+    }
+    const personalName = personal.name ?? ''
+    // 已在个人空间：无需切换（视为达成，不重复点条目）。
+    if (labelBefore !== null && personalName !== '' && labelBefore === personalName) {
+      await pressEscape(ctx.main)
+      return {
+        passed: true,
+        skipped: false,
+        code: undefined,
+        switched: false,
+        already_on_target: true,
+        target_space_text: labelBefore,
+        label_before: labelBefore,
+        space_items: listed.items,
+        note: '当前空间已是个人空间，无需切换',
+      }
+    }
+    // 点个人条目 → 等确认框（有运行中执行时停在 confirm 相位）或直切提交。
+    const pressed = await evaluate<{ pressed: boolean; reason: string | null }>(
+      ctx.main,
+      pressSpaceItemExpression('personal', personalName),
+    ).catch(() => ({ pressed: false, reason: 'evaluate-failed' }))
+    if (!pressed.pressed) {
+      await pressEscape(ctx.main)
+      return {
+        passed: false,
+        code: 'SPACE_ITEM_NOT_PRESSED',
+        pressed_reason: pressed.reason,
+        label_before: labelBefore,
+        space_items: listed.items,
+      }
+    }
+    // 至多 8s：直切路径事务很快提交（标签变更）；有执行时对话框停在 confirm 相位。
+    let dialogPhase: string | null = null
+    const dialogDeadline = Date.now() + 8_000
+    while (Date.now() < dialogDeadline) {
+      const labelNow = await evaluate<string | null>(ctx.main, currentSpaceLabelExpression).catch(() => null)
+      if (labelNow !== null && labelNow === personalName) break
+      const dialogReading = await evaluate<{ present: boolean; phase: string | null }>(ctx.main, `(() => {
+        const el = document.querySelector(${JSON.stringify(SPACE_SWITCH_DIALOG.dialog)})
+        return { present: Boolean(el), phase: el ? el.getAttribute('data-switch-phase') : null }
+      })()`).catch(() => null)
+      if (dialogReading?.present) {
+        dialogPhase = dialogReading.phase
+        break
+      }
+      await sleep(500)
+    }
+    let confirmed = false
+    if (dialogPhase !== null) {
+      if (dialogPhase !== 'confirm') {
+        // 非 confirm 相位（stop-failed/target-failed/target-access-lost）是要人裁决的
+        // 失败面，如实 FAIL 留现场，不自动重试。
+        await screenshotTo(ctx.main, stepDir, 'switch-dialog-unexpected-phase').catch(() => undefined)
+        await pressEscape(ctx.main)
+        return {
+          passed: false,
+          code: 'SWITCH_DIALOG_UNEXPECTED_PHASE',
+          dialog_phase_seen: dialogPhase,
+          label_before: labelBefore,
+          space_items: listed.items,
+        }
+      }
+      await screenshotTo(ctx.main, stepDir, 'switch-confirm-dialog').catch(() => undefined)
+      await clickSelector(ctx.main, SPACE_SWITCH_DIALOG.confirmButton, 15_000)
+      confirmed = true
+      // stopping/target-loading（busy 钮）走完 → 事务提交 → 对话框卸载。
+      await waitFor(ctx.main, '切换确认对话框关闭（事务提交）', 90_000,
+        `!document.querySelector(${JSON.stringify(SPACE_SWITCH_DIALOG.dialog)})`, 800)
+    }
+    // 等当前空间标签变成个人空间（CurrentProductSpaceLabel 随提交重渲染；精确相等，
+    // 避免 includes 撞上企业名子串）。
+    const labelAfter = await waitFor<string | null>(ctx.main, '当前空间标签变成个人空间', 60_000, `(() => {
+      const el = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
+      if (!el) return null
+      const t = ((el.textContent) || '').replace(/\\s+/g, ' ').trim()
+      return t === ${JSON.stringify(personalName)} ? t : null
+    })()`, 800).catch(() => null)
+    const switched = labelAfter !== null
+    if (switched) {
+      // 切换后等首页就绪（goHome 等「我的应用」分区 / strip / 工具栏目录健康态）。
+      await goHome(ctx.main)
+    }
+    return {
+      passed: switched,
+      code: switched ? undefined
+        : (dialogPhase !== null && confirmed ? 'SWITCH_DIALOG_STUCK' : 'SWITCH_NOT_COMMITTED'),
+      switched,
+      already_on_target: false,
+      dialog_parked: dialogPhase !== null,
+      dialog_phase_seen: dialogPhase,
+      dialog_confirmed: confirmed,
+      target_space_text: labelAfter ?? personalName,
+      label_before: labelBefore,
+      space_items: listed.items,
+      note: switched
+        ? '切换链路：账号菜单 → 切换空间子菜单 → 个人条目（页内合成指针序列，CDP 真实鼠标点条目只会收起菜单）；确认框只在有运行中执行时出现'
+        : undefined,
+    }
+  })
+}
+
 async function stepPersonalHome(ctx: RunContext): Promise<boolean> {
   return runStep(ctx, 'personal-home', async (stepDir) => {
     await goHome(ctx.main)
     const facts = await readHomeFacts(ctx.main)
+    // switch-personal-space 已 skip（环境没有可切换的个人空间条目）：断言面按企业空间
+    // 现状记录、不判 FAIL——验收账号落企业空间是环境错位，不是首页产品缺陷。
+    if (ctx.personalSpaceSkip.skipped) {
+      return {
+        passed: true,
+        skipped: true,
+        code: undefined,
+        facts,
+        note: ctx.personalSpaceSkip.reason ?? '空间切换步已 skip：个人首页断言按现状记录，不判 FAIL',
+      }
+    }
     const hero = judgeHero(facts, ctx.bundle, new Date().getHours(), false)
     // 无成员显示：整页不出现「N 位成员」行（enterprise-only 渲染）。
     const memberSeen = await memberCountSeenOnPage(ctx.main, ctx.bundle)
@@ -1690,6 +1970,19 @@ async function stepPersonalApps(ctx: RunContext): Promise<boolean> {
   return runStep(ctx, 'personal-apps', async () => {
     await goHome(ctx.main)
     const facts = await readHomeFacts(ctx.main)
+    // switch-personal-space 已 skip：strip 现状（可能含空间应用分组）照实记录，不判 FAIL。
+    if (ctx.personalSpaceSkip.skipped) {
+      return {
+        passed: true,
+        skipped: true,
+        code: undefined,
+        strip_present: facts.strip_present,
+        strip_empty_present: facts.strip_empty_present,
+        mine_label_present: facts.strip_mine_label_present,
+        strip_item_count: facts.strip_item_count,
+        note: ctx.personalSpaceSkip.reason ?? '空间切换步已 skip：个人应用条断言按现状记录，不判 FAIL',
+      }
+    }
     // 个人空间 strip：只有「我的」分组（设备本机 + 空间保存行）；分区皆空 → stripEmpty 文案行。
     const emptyFace = facts.strip_empty_present
     const mineGroup = facts.strip_mine_label_present && facts.strip_item_count > 0
@@ -1716,6 +2009,7 @@ async function stepPersonalFullShot(ctx: RunContext): Promise<boolean> {
 }
 
 async function runPersonalSection(ctx: RunContext): Promise<void> {
+  await stepSwitchPersonalSpace(ctx)
   await stepPersonalHome(ctx)
   await stepGuideCard(ctx)
   await stepPersonalApps(ctx)
@@ -1776,6 +2070,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     projectName,
     projectId: null,
     sessionId: null,
+    personalSpaceSkip: { skipped: false, reason: null },
     persist: () => {
       summary.steps = { ...ctx.steps }
       summary.finished_at = new Date().toISOString()
