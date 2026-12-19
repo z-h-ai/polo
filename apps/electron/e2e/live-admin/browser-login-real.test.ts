@@ -1,10 +1,11 @@
 // POO-430：browser-login-real.ts 纯函数的形状钉子——剪贴板 authorizeUrl 校验
-// （同源 + /desktop-login 路径 + flow 参数）与 consent 账号标签的末四位断言。
-// 不起实例、不开 Chrome：只测 journey 用来决定「剪贴板文本认不认」的两个谓词。
+// （同源 + /desktop-login 路径 + flow 参数）与 consent 账号标签的处置（末四位断言；
+// 默认「非空即放行」，--strict-account-label 恢复严格断言）。
+// 不起实例、不开 Chrome：只测 journey 用来决策的三个纯函数。
 
 import { describe, expect, it } from 'bun:test'
 
-import { accountLabelMatchesIdentifier, clipboardAuthorizeUrl } from './browser-login-real.ts'
+import { accountLabelMatchesIdentifier, clipboardAuthorizeUrl, decideAccountLabel } from './browser-login-real.ts'
 
 const STAGING_ORIGIN = 'https://staging.admin.z-h-ai.com'
 
@@ -66,5 +67,28 @@ describe('accountLabelMatchesIdentifier（consent 账号标签末四位断言）
   it('identifier 不足四位时按全串比对', () => {
     expect(accountLabelMatchesIdentifier('ab', 'ab')).toBe(true)
     expect(accountLabelMatchesIdentifier('abc', 'ab')).toBe(false)
+  })
+})
+
+describe('decideAccountLabel（consent 账号标签处置：默认非空放行 / strict 拒）', () => {
+  it('末四位一致：两种模式都 pass，不附加字段', () => {
+    expect(decideAccountLabel('+86****5678', '+8613800005678', false)).toEqual({ action: 'pass' })
+    expect(decideAccountLabel('+86****5678', '+8613800005678', true)).toEqual({ action: 'pass' })
+  })
+
+  it('displayName 非空但末四位不匹配：默认 accept（记录标签），strict 仍拒', () => {
+    expect(decideAccountLabel('验收企业账号', '+8613800005678', false)).toEqual({
+      action: 'accept',
+      accountLabel: '验收企业账号',
+    })
+    expect(decideAccountLabel('验收企业账号', '+8613800005678', true)).toEqual({
+      action: 'fail',
+      reason: 'strict-mismatch',
+    })
+  })
+
+  it('空标签：默认与 strict 都拒（无法核对账号）', () => {
+    expect(decideAccountLabel('', '+8613800005678', false)).toEqual({ action: 'fail', reason: 'empty-label' })
+    expect(decideAccountLabel('', '+8613800005678', true)).toEqual({ action: 'fail', reason: 'empty-label' })
   })
 })

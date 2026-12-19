@@ -16,6 +16,10 @@
 //   bun apps/electron/e2e/live-admin/browser-login-real.ts --instance 931 --evidence-dir <目录> \
 //     --admin-origin https://staging.admin.z-h-ai.com --scenario approve --account-role enterprise
 //
+// consent 卡账号标签默认「非空即放行」：displayName 与档案 identifier 末四位不一致
+// 不再误报 ACCOUNT_LABEL_MISMATCH（结果 JSON 记 account_label_check=accepted-non-matching
+// 与 account_label，stderr 有提示）；--strict-account-label 恢复末四位严格断言。
+//
 // 短信验证码模式（--sms-bearer，polo-admin 仓 scripts/run-phone-auth-e2e.ts 起的
 // provider）只在参数层预留，尚未实现：给了参数直接报用法错误。
 
@@ -93,6 +97,9 @@ export type BrowserLoginRealResult =
       screenshots: string[]
       account_profile: string
       alertText?: string
+      /** consent 卡账号标签非空但末四位与 identifier 不一致、默认放行时记录（标签是 displayName，非机密）。 */
+      account_label?: string
+      account_label_check?: 'accepted-non-matching'
     }
   | {
       ok: false
@@ -131,6 +138,26 @@ export function accountLabelMatchesIdentifier(label: string, identifier: string)
   if (!label || !identifier) return false
   const suffix = identifier.slice(-4)
   return suffix.length > 0 && label.endsWith(suffix)
+}
+
+/** consent 卡账号标签的处置决定：pass 原样通过；accept 放行并记录标签；fail 终止 journey。 */
+export type AccountLabelDecision =
+  | { action: 'pass' }
+  | { action: 'accept'; accountLabel: string }
+  | { action: 'fail'; reason: 'empty-label' | 'strict-mismatch' }
+
+/**
+ * 账号标签的处置策略：
+ * - 标签与档案 identifier 末四位一致（accountLabelMatchesIdentifier）→ pass。
+ * - 标签非空但不一致 → 默认 accept（标签优先显示 displayName，真实验收账号设了
+ *   displayName 是常态；截图人工核验兜底，结果 JSON 记 accepted-non-matching）；
+ *   strictAccountLabel（--strict-account-label）时恢复旧断言，fail('strict-mismatch')。
+ * - 标签为空 → 两种模式都 fail('empty-label')，无法核对账号。
+ */
+export function decideAccountLabel(label: string, identifier: string, strictAccountLabel: boolean): AccountLabelDecision {
+  if (accountLabelMatchesIdentifier(label, identifier)) return { action: 'pass' }
+  if (!strictAccountLabel && label) return { action: 'accept', accountLabel: label }
+  return { action: 'fail', reason: strictAccountLabel && label ? 'strict-mismatch' : 'empty-label' }
 }
 
 // ------------------------------------------------------------------ headless Chrome
@@ -318,6 +345,8 @@ export interface BrowserLoginRealOptions {
   password: string
   /** 登录结果等待预算（approve）；缺省 5 分钟。 */
   timeoutMs?: number
+  /** consent 卡账号标签末四位严格断言（--strict-account-label）；缺省非空即放行。 */
+  strictAccountLabel?: boolean
   clientStderrPath?: string
 }
 
@@ -448,16 +477,31 @@ export async function runBrowserLoginReal(
   }
   await shoot(chrome, evidenceDir, 'browser-login-real-consent-card', shots)
 
-  // ---- 账号标识：consent 卡显示 displayName/打码手机号/username；断言末四位与档案一致。
+  // ---- 账号标识：consent 卡显示 displayName/打码手机号/username。默认「非空即放行」：
+  // displayName 与档案 identifier 末四位不一致是常态（真实验收账号设了 displayName），
+  // 放行并在结果 JSON 记录，stderr 提示人工核对截图；--strict-account-label 恢复旧的
+  // 末四位一致断言；标签为空两种模式都失败。
   const label = await evaluate<string>(
     chrome,
     `(() => { const el = document.querySelector(${JSON.stringify(CONSENT_SELECTORS.accountLabel)}); return el ? (el.textContent ?? '').trim() : '' })()`,
   ).catch(() => '')
-  if (!accountLabelMatchesIdentifier(label, options.identifier)) {
+  const labelDecision = decideAccountLabel(label, options.identifier, options.strictAccountLabel === true)
+  if (labelDecision.action === 'fail') {
     await shoot(chrome, evidenceDir, 'browser-login-real-account-label-mismatch', shots)
     return fail(
       'ACCOUNT_LABEL_MISMATCH',
-      `consent 卡账号标签（${redactSecrets(label) || '(空)'}）末四位与档案 identifier 不一致；标签优先显示 displayName，若该账号设置了 displayName 请人工核对后改用人工确认路径`,
+      labelDecision.reason === 'strict-mismatch'
+        ? `consent 卡账号标签（${redactSecrets(label) || '(空)'}）末四位与档案 identifier 不一致（--strict-account-label）；标签优先显示 displayName，若该账号设置了 displayName 请人工核对后改用人工确认路径`
+        : 'consent 卡账号标签为空，无法核对账号；看 browser-login-real-consent-card 截图人工确认',
+    )
+  }
+  const accountLabelNote: { account_label?: string; account_label_check?: 'accepted-non-matching' } =
+    labelDecision.action === 'accept'
+      ? { account_label: labelDecision.accountLabel, account_label_check: 'accepted-non-matching' }
+      : {}
+  if (labelDecision.action === 'accept') {
+    console.error(
+      `[live-admin] consent 卡账号标签「${redactSecrets(labelDecision.accountLabel)}」末四位与档案 identifier 不一致，默认放行（已记录进结果 JSON；--strict-account-label 可恢复严格断言）`,
     )
   }
 
@@ -491,7 +535,7 @@ export async function runBrowserLoginReal(
       await sleep(500)
     }
     await shoot(main, evidenceDir, 'browser-login-real-success', shots)
-    return { ok: true, scenario, screen, screenshots: shots, account_profile: options.accountProfile }
+    return { ok: true, scenario, screen, screenshots: shots, account_profile: options.accountProfile, ...accountLabelNote }
   }
 
   // deny：登录卡回到开始态并出现拒绝文案（客户端轮询感知 flow 被拒）。
@@ -503,7 +547,7 @@ export async function runBrowserLoginReal(
     })()`, 300)
     await shoot(main, evidenceDir, 'browser-login-real-denied', shots)
     await waitFor(main, '开始按钮回到登录卡', 10000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserStart)}) && !document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserWaiting)}))`, 300)
-    return { ok: true, scenario, screen: 'login-card', screenshots: shots, account_profile: options.accountProfile, alertText: text }
+    return { ok: true, scenario, screen: 'login-card', screenshots: shots, account_profile: options.accountProfile, alertText: text, ...accountLabelNote }
   } catch {
     await shoot(main, evidenceDir, 'browser-login-real-denied-missing', shots)
     return fail('DENIED_COPY_MISSING', `deny 后没有出现拒绝文案（锚：${DENIED_PATTERN}）；alert：${redactSecrets(await alertText(main)).slice(0, 200)}`)
@@ -540,6 +584,8 @@ async function main(): Promise<void> {
     if (accountRole !== 'enterprise' && accountRole !== 'personal') {
       throw new LiveAdminError('USAGE_ERROR', `--account-role 必须是 enterprise 或 personal，收到：${accountRole || '(缺省)'}`, 2)
     }
+    // 账号标签严格断言开关：默认「非空即放行」（displayName 账号不再误报 ACCOUNT_LABEL_MISMATCH）。
+    const strictAccountLabel = hasArg('--strict-account-label')
 
     const repoRoot = resolve(getArg('--repo-root') ?? resolve(import.meta.dir, '..', '..', '..', '..'))
 
@@ -628,6 +674,7 @@ async function main(): Promise<void> {
         identifier: account.identifier,
         password: account.password,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        strictAccountLabel,
         clientStderrPath,
       })
       writeFileSync(join(dir, `browser-login-real-${scenario}-result.json`), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
