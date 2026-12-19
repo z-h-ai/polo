@@ -65,13 +65,29 @@ describe('formatHomeRelativeTime', () => {
   })
 
   it('the older branch defaults to the locale month/day (zh-Hans renders 「M月D日」)', () => {
-    // Built from LOCAL date parts, so the expectation holds in any timezone.
-    const stamp = new Date(2026, 11, 3).getTime()
-    const expected = new Intl.DateTimeFormat('zh-Hans', { month: 'long', day: 'numeric' }).format(new Date(2026, 11, 3))
-    expect(formatHomeRelativeTime(stamp, NOW, t, { locale: 'zh-Hans' })).toBe(expected)
+    // NOW's year, Jan 3 — always in NOW's past (NOW = mid-January), so the
+    // same-year branch renders the bare month/day. Built from LOCAL date
+    // parts, so the expectation holds in any timezone.
+    const year = new Date(NOW).getFullYear()
+    const date = new Date(year, 0, 3)
+    const expected = new Intl.DateTimeFormat('zh-Hans', { month: 'long', day: 'numeric' }).format(date)
+    expect(formatHomeRelativeTime(date.getTime(), NOW, t, { locale: 'zh-Hans' })).toBe(expected)
     // The zh-Hans month/day format is the「M月D日」shape (verified on Node/Bun).
-    expect(new Intl.DateTimeFormat('zh-Hans', { month: 'long', day: 'numeric' }).format(new Date(2026, 11, 3)))
-      .toMatch(/^\d{1,2}月\d{1,2}日$/)
+    expect(expected).toMatch(/^\d{1,2}月\d{1,2}日$/)
+  })
+
+  it('POO-430 Fix-B: a cross-year stamp carries the year (a bare month/day would read as this year)', () => {
+    // The dispatch's pin: now = 2026-12-19, the stamp = last year's 12-20 →
+    // the year must ride along (「2025年12月20日」 under zh-Hans).
+    const now = new Date(2026, 11, 19).getTime()
+    const stamp = new Date(2025, 11, 20).getTime()
+    const expected = new Intl.DateTimeFormat('zh-Hans', { year: 'numeric', month: 'long', day: 'numeric' }).format(new Date(2025, 11, 20))
+    expect(formatHomeRelativeTime(stamp, now, t, { locale: 'zh-Hans' })).toBe(expected)
+    expect(expected).toContain('2025')
+    // A same-year stamp keeps the bare month/day (no year noise).
+    const thisYear = new Date(2026, 11, 3).getTime()
+    const expectedSame = new Intl.DateTimeFormat('zh-Hans', { month: 'long', day: 'numeric' }).format(new Date(2026, 11, 3))
+    expect(formatHomeRelativeTime(thisYear, now, t, { locale: 'zh-Hans' })).toBe(expectedSame)
   })
 
   it('a broken locale tag degrades to the default locale instead of throwing', () => {

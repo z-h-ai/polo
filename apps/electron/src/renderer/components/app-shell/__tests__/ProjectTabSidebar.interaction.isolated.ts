@@ -546,6 +546,42 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
 // without asking.
 // =============================================================================
 
+describe('ProjectSettingsView autoFocusName prop (POO-430 Fix-B, component-level)', () => {
+  it('autoFocusName=true：名称输入获得焦点；缺省（项目设置/gear 打开）不抢焦点', async () => {
+    const { ProjectSettingsView } = await import('@/components/projects/ProjectSettingsView')
+    const onSaved = mock(() => {})
+    const summary = {
+      id: SCOPE.projectId,
+      name: '华东区资料库',
+      purpose: '区域销售资料与口径',
+      instructions: INSTRUCTIONS_TEXT,
+      myRole: 'owner' as const,
+      memberCount: 2,
+      createdByAccountId: SCOPE.accountId,
+      organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+      organizationProductSpaceId: SCOPE.productSpaceId,
+      createdAt: '',
+      updatedAt: '',
+    }
+    const mount = (autoFocusName?: boolean) => {
+      const props: Record<string, unknown> = { project: summary, canManage: true, onSaved }
+      if (autoFocusName !== undefined) props.autoFocusName = autoFocusName
+      return render(createElement(I18nextProvider, { i18n }, createElement(ProjectSettingsView, props as never)))
+    }
+
+    // With the hint (the 重命名 entry): the name input OWNS the focus.
+    mount(true)
+    await waitFor(() => expect(screen.getByTestId('project-settings-name')).toBe(document.activeElement as HTMLElement))
+    cleanup()
+
+    // Without it (项目设置 / the gear): NO autofocus of ours — the input is
+    // rendered but the focus is left to the host dialog's own default.
+    mount(undefined)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    expect(screen.getByTestId('project-settings-name')).not.toBe(document.activeElement as HTMLElement)
+  })
+})
+
 describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
   async function openDirtyDialog() {
     const rendered = await renderSidebar()
@@ -816,6 +852,43 @@ describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
 
     // The matching settings intent still lands after both mismatches.
     act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    store.set(projectPanelIntentAtom, null)
+  })
+
+  it('POO-430 Fix-B：focus=name 的 intent（重命名）→ 弹窗打开且名称输入获得焦点', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
+    const store = getDefaultStore()
+    store.set(projectPanelIntentAtom, null)
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings', { focus: 'name' }) })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    // The name input OWNS the focus: the rename entry lands with the caret
+    // in the field it renames.
+    expect(screen.getByTestId('project-settings-name')).toBe(document.activeElement as HTMLElement)
+    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    store.set(projectPanelIntentAtom, null)
+  })
+
+  it('POO-430 Fix-B：不带 focus 的 intent（项目设置）→ 弹窗照常打开（Radix 默认初始焦点行为不变）', async () => {
+    // The PLAIN open's observable contract at this level: the dialog opens
+    // from the intent, the atom is consumed, and nothing of OURS moves the
+    // focus. (Radix's own initial focus lands on the first focusable field —
+    // the name input — on EVERY open, hint or not; the hint-driven focus is
+    // pinned component-level in the ProjectSettingsView case below.)
+    const { getDefaultStore } = await import('jotai')
+    const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
+    const store = getDefaultStore()
+    store.set(projectPanelIntentAtom, null)
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await new Promise(resolve => setTimeout(resolve, 200))
     await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
     expect(store.get(projectPanelIntentAtom)).toBeNull()
     store.set(projectPanelIntentAtom, null)

@@ -20,8 +20,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { DropdownMenu, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { StyledDropdownMenuItem, StyledDropdownMenuSeparator } from '@/components/ui/styled-dropdown'
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
 import { useMemberCatalog } from '@/context/MemberCatalogContext'
 import { useOptionalMemberCircles } from '@/context/MemberCircleResourceContext'
@@ -42,7 +42,7 @@ import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from 
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
-import { clearProjectPanelIntent, enqueueProjectPanelIntent } from '@/atoms/project-panel-intents'
+import { clearProjectPanelIntent, enqueueProjectPanelIntent, type ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
 import { homeProjectSessionIndexAtom } from '@/atoms/home-session-index'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
@@ -106,8 +106,9 @@ export { formatBytes }
  * POO-196 R3 / POO-70 H3 (P70-HOME-01/02/03) — the 首页 (Home) page.
  *
  * R3 (consensus P1) page order: hero → 「项目」区域 → fixed canvas →
- * 「应用」分区标题 + search/source/sort toolbar + app grid. The page title
- * key (`poo70.h3.home.title`) now reads 首页/Home; search, source and sort
+ * 「应用」分区标题 + search/source/sort toolbar + app grid (POO-430 U2: the
+ * static page title became the greeting hero and the old poo70.h3.home.title
+ * / lead keys were retired from the locales); search, source and sort
  * keep their APP-ONLY scope — the project section above carries its own
  * name search and never participates in the app filters.
  *
@@ -417,16 +418,18 @@ function cardActivationTargetsNestedControl(event: { target: unknown }): boolean
  * stopPropagation blocked ⌘W/⌘T/⌘1-9 and Escape while the menu or trigger
  * held focus).
  *
- * Menu contents:
- * - enterprise rows open with the non-interactive 「我在这个项目是{{role}}」
- *   line (the projectMembers.role.* word list — the same list the pre-U2
- *   role badge spoke; a personal row omits it);
+ * Menu contents (POO-430 Fix-B review adjudication: the「我在这个项目是
+ * {{role}}」header row is GONE — role display is deferred to the upcoming
+ * background member avatar card, and the composed sentence does not survive
+ * every locale's grammar; `home.card.menu.roleMine` was removed):
  * - 置顶/取消置顶 writes through the U1 lib (pinProject/unpinProject) and the
  *   caller re-reads the pin order (the directory re-sorts, pins first);
- * - 重命名 and 项目设置 enter the project through the plain card path
- *   carrying the `settings` panel intent — the project tab sidebar opens its
- *   existing settings dialog (POO-205 C8 R8: the sidebar gear is the one
- *   settings surface; the home card kept no dialog of its own);
+ * - 重命名 enters the project carrying the `settings` panel intent with
+ *   focus: 'name' (the sidebar's settings dialog opens with the name input
+ *   focused); 项目设置 carries the same intent WITHOUT the focus hint —
+ *   the project tab sidebar opens its existing settings dialog (POO-205
+ *   C8 R8: the sidebar gear is the one settings surface; the home card kept
+ *   no dialog of its own);
  * - 成员 (STRICTLY enterprise — the same gate the ChatPage consumer applies;
  *   a null space kind cannot vouch for a roster and the intent would land
  *   unconsumed) enters carrying the `members` intent; the ChatPage members
@@ -434,14 +437,13 @@ function cardActivationTargetsNestedControl(event: { target: unknown }): boolean
  */
 function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent }: {
   entry: ProjectDirectoryEntry
-  /** The ACTIVE space kind. The member surfaces read it two ways: the role
-   * line shows for any non-personal kind, while the 成员 item — and the
-   * intent behind it — requires the VERIFIED enterprise kind (the ChatPage
-   * consumer gates on exactly that). */
+  /** The ACTIVE space kind. The 成员 item — and the intent behind it —
+   * requires the VERIFIED enterprise kind (the ChatPage consumer gates on
+   * exactly that); a personal kind only omits the item. */
   spaceKind: 'enterprise' | 'personal' | null
   pinned: boolean
   onTogglePin: (entry: ProjectDirectoryEntry) => void
-  onPanelIntent: (entry: ProjectDirectoryEntry, intent: 'settings' | 'members') => void
+  onPanelIntent: (entry: ProjectDirectoryEntry, intent: 'settings' | 'members', options?: { focus?: ProjectPanelIntentFocus }) => void
 }) {
   const { t } = useTranslation()
   const enterprise = spaceKind !== 'personal'
@@ -461,17 +463,6 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
           </button>
         </DropdownMenuTrigger>
         <WorkbenchMenuContent align="end" sideOffset={6}>
-          {enterprise && (
-            <>
-              <DropdownMenuLabel
-                data-testid="home-project-menu-role"
-                className="px-[10px] py-[6px] text-[12px] font-normal text-muted-foreground"
-              >
-                {t('home.card.menu.roleMine', { role: t(`projectMembers.role.${entry.role}`) })}
-              </DropdownMenuLabel>
-              <StyledDropdownMenuSeparator />
-            </>
-          )}
           <StyledDropdownMenuItem
             data-testid="home-project-menu-pin"
             onSelect={() => onTogglePin(entry)}
@@ -481,7 +472,7 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
           </StyledDropdownMenuItem>
           <StyledDropdownMenuItem
             data-testid="home-project-menu-rename"
-            onSelect={() => onPanelIntent(entry, 'settings')}
+            onSelect={() => onPanelIntent(entry, 'settings', { focus: 'name' })}
           >
             <Pencil className="size-[14px]" aria-hidden="true" />
             <span>{t('home.card.menu.rename')}</span>
@@ -517,13 +508,21 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
  * name + description (the name alone when no description exists); the tile
  * chrome (iconUrl image, letter tile or glyph) is the caller's decision —
  * the strip only owns the shared shape.
+ *
+ * POO-430 Fix-B (review): `disabledTitle` present renders the unavailable
+ * look (aria-disabled, muted, default cursor) with the reason as the title.
+ * The CLICK PATH IS UNCHANGED — the strip never launches anything itself;
+ * the caller's open handler keeps its gate (the existing toast), so the
+ * disabled look is presentation over the same fail-closed behavior.
  */
-function HomeAppStripItem({ testId, name, description, tile, onOpen }: {
+function HomeAppStripItem({ testId, name, description, tile, onOpen, disabledTitle }: {
   testId: string
   name: string
   description?: string | null
   tile: ReactNode
   onOpen: () => void
+  /** Reason copy when the entry is not launchable; absent = normal look. */
+  disabledTitle?: string | null
 }) {
   return (
     <Tooltip>
@@ -531,7 +530,9 @@ function HomeAppStripItem({ testId, name, description, tile, onOpen }: {
         <button
           type="button"
           data-testid={testId}
-          className="group flex w-[76px] shrink-0 flex-col items-center gap-[6px] rounded-[10px] p-[4px] outline-none transition-colors duration-150 hover:bg-foreground-5 focus-visible:bg-foreground-5"
+          aria-disabled={disabledTitle ? true : undefined}
+          title={disabledTitle ?? undefined}
+          className={'group flex w-[76px] shrink-0 flex-col items-center gap-[6px] rounded-[10px] p-[4px] outline-none transition-colors duration-150 hover:bg-foreground-5 focus-visible:bg-foreground-5' + (disabledTitle ? ' cursor-default opacity-60' : '')}
           onClick={onOpen}
         >
           <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px]">
@@ -1068,6 +1069,16 @@ export function HomePage({ onEnterProject }: {
     () => sortProjectDirectory(projectEntries, projectVisits, i18n.language, projectPins),
     [i18n.language, projectEntries, projectVisits, projectPins],
   )
+  // POO-430 Fix-B (review): the「继续上次」card reads the visit-order LEADER —
+  // a pin is a USER display preference for the work-card grid, it must not
+  // monopolize "continue last" (a pinned month-old project is not what the
+  // member was last working on). Same sort discipline as the grid, WITHOUT
+  // the pin table (the `pins` parameter is optional — omitting it yields the
+  // pure visit-recency order).
+  const visitOrderedProjects = useMemo(
+    () => sortProjectDirectory(projectEntries, projectVisits, i18n.language),
+    [i18n.language, projectEntries, projectVisits],
+  )
   // POO-430 Fix-A (review): the session facts SUBSCRIBE through the derived
   // per-project index (atoms/home-session-index.ts) instead of the U2
   // mount-time snapshot — the home mounts under the App splash BEFORE the
@@ -1087,12 +1098,13 @@ export function HomePage({ onEnterProject }: {
       chatsCount: countProjectVisibleSessions(metas, projectId),
     }
   }, [homeSessionIndex])
-  // POO-430 U2 — the「继续上次」card: the FIRST entry of the sorted directory
-  // (pins first), with its most recent real conversation. Rendered between
-  // the hero and the projects section whenever the sorted directory is
-  // non-empty; the section query does not affect it (the card speaks for the
-  // directory, not the search-filtered view).
-  const continueEntry = sortedProjects.length > 0 ? sortedProjects[0]! : null
+  // POO-430 U2 — the「继续上次」card: the FIRST entry of the visit-ordered
+  // directory (Fix-B: pins re-order the GRID only, never this card), with
+  // its most recent real conversation. Rendered between the hero and the
+  // projects section whenever the directory is non-empty; the section query
+  // does not affect it (the card speaks for the directory, not the
+  // search-filtered view).
+  const continueEntry = visitOrderedProjects.length > 0 ? visitOrderedProjects[0]! : null
   const continueFacts = continueEntry ? sessionFactsFor(continueEntry.id) : null
   const continueLastSession = continueFacts?.lastSession ?? null
   const continueTargetSessionId = continueLastSession?.sessionId ?? undefined
@@ -1194,7 +1206,7 @@ export function HomePage({ onEnterProject }: {
   // POO-205 C8 (R8): the home card's settings button is retired — the ONE
   // settings entry is the project tab sidebar's gear (ProjectTabSidebar), so
   // an edited project is re-read by the tab that is already open.
-  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry, options?: { targetSessionId?: string; panelIntent?: 'settings' | 'members' }) => {
+  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry, options?: { targetSessionId?: string; panelIntent?: 'settings' | 'members'; panelIntentFocus?: ProjectPanelIntentFocus }) => {
     if (onEnterProject) {
       onEnterProject(entry.id)
       return
@@ -1279,7 +1291,7 @@ export function HomePage({ onEnterProject }: {
         // project later popped a surprise panel. An enqueue past this point
         // rides a live entry; the null/throw paths below clear it.
         if (options?.panelIntent) {
-          enqueueProjectPanelIntent(jotaiStore, targetRow.id, options.panelIntent)
+          enqueueProjectPanelIntent(jotaiStore, targetRow.id, options.panelIntent, options.panelIntentFocus ? { focus: options.panelIntentFocus } : undefined)
         }
         const enteredRef = await enterProjectLightweight(accountId, {
           id: targetRow.id,
@@ -1355,24 +1367,36 @@ export function HomePage({ onEnterProject }: {
   // navigation in the atom; the entered project's own surface consumes it
   // (ProjectTabSidebar for settings, ChatPage for members). When the project
   // tab is ALREADY open its consumer is mounted and consumes the intent in
-  // the same pass it observes.
-  const handleCardPanelIntent = useCallback((entry: ProjectDirectoryEntry, intent: 'settings' | 'members') => {
-    handleEnterProject(entry, { panelIntent: intent })
+  // the same pass it observes. POO-430 Fix-B (review): 重命名 rides the
+  // focus: 'name' hint (the settings dialog opens with the name input
+  // focused); 项目设置 carries no focus hint.
+  const handleCardPanelIntent = useCallback((entry: ProjectDirectoryEntry, intent: 'settings' | 'members', options?: { focus?: ProjectPanelIntentFocus }) => {
+    handleEnterProject(entry, {
+      panelIntent: intent,
+      ...(options?.focus ? { panelIntentFocus: options.focus } : {}),
+    })
   }, [handleEnterProject])
 
   // ── POO-430 U5 (HOME2-07) — the three-step onboarding guide card ──────────
   // A one-shot FIRST-RUN surface: it rides between the continue card and the
   // 项目 section while this device has seen FEWER than 3 committed project
   // entries AND the guide was neither closed nor acted on (U1 lib, device
-  // local — the same one-shot precedent as whatsNewLastSeenVersion). The
-  // reads are render-time and synchronous (cheap localStorage reads — the
-  // established home idiom), never blocking and never an async phase.
-  // `homeGuideHidden` is the presentation-only immediate-hide so the card
-  // vanishes in the SAME click that writes the one-shot state; the storage
-  // read alone would only hide it on the next mount.
+  // local — the same one-shot precedent as whatsNewLastSeenVersion).
+  // POO-430 Fix-B (review): the two localStorage reads are memoized per
+  // account (NOT read on every render — the pins idiom stays a version tick
+  // because pin/unpin must reorder live; the guide is one-shot, so a
+  // same-mount write only needs the presentation-only immediate-hide below).
+  // Accepted trade: within one mount the guide state is not re-read (a
+  // write from elsewhere in the app would only refresh on the next mount) —
+  // the card's own close/step clicks hide it in the same commit via
+  // `homeGuideHidden`.
   const [homeGuideHidden, setHomeGuideHidden] = useState(false)
-  const homeOnboardingState = readHomeOnboardingState()
-  const homeGuideVisitCount = projectsAccountId !== null ? readProjectVisitCount(projectsAccountId) : 0
+  const homeGuideState = useMemo(() => ({
+    onboardingState: readHomeOnboardingState(),
+    visitCount: projectsAccountId !== null ? readProjectVisitCount(projectsAccountId) : 0,
+  }), [projectsAccountId])
+  const homeOnboardingState = homeGuideState.onboardingState
+  const homeGuideVisitCount = homeGuideState.visitCount
   const homeGuideVisible = homeGuideVisitCount < 3
     && homeOnboardingState.closedAt === undefined
     && homeOnboardingState.actedAt === undefined
@@ -1382,18 +1406,24 @@ export function HomePage({ onEnterProject }: {
     markHomeOnboardingClosed()
     setHomeGuideHidden(true)
   }, [])
-  // Any step click records actedAt FIRST (the card disappears even when the
-  // follow-up is unavailable — the storage write is the effect every click
-  // must land), then performs the step:
+  // A step click records actedAt FIRST, then performs the step:
   // - step1 opens the SAME hosted create-project dialog the「创建项目」
   //   button drives (spaceContext.onOpenCreateProject — no second entry);
   // - step2/3 enter the directory's FIRST project through the SAME entry the
-  //   continue card performs (pins first, latest-conversation landing); an
-  //   empty directory degrades to the create dialog — a step never dead-ends.
+  //   continue card performs (visit-order leader, latest-conversation
+  //   landing); an empty directory degrades to the create dialog.
+  // POO-430 Fix-B (review): a step whose ONLY follow-up is the create dialog
+  // is conservative about actedAt — when the hosted create entry is absent
+  // (an isolated mount without the provider callback) the click is a no-op:
+  // no storage write, card stays, the member can try again later. A step
+  // that CAN act (the create dialog exists, or step2/3 with a directory to
+  // enter) always lands the write.
   const handleHomeGuideStep = useCallback((step: 1 | 2 | 3) => {
+    const degradeToCreate = step === 1 || !continueEntry
+    if (degradeToCreate && typeof spaceContext?.onOpenCreateProject !== 'function') return
     markHomeOnboardingActed()
     setHomeGuideHidden(true)
-    if (step === 1 || !continueEntry) {
+    if (degradeToCreate) {
       spaceContext?.onOpenCreateProject?.()
       return
     }
@@ -1489,6 +1519,22 @@ export function HomePage({ onEnterProject }: {
     }
     void memberActions.open(entry.app)
   }, [memberActions, phase, t])
+
+  // POO-430 Fix-B (review): the strip's unavailable look rides the SAME
+  // reasons the open gate above toasts (lib/home-app-directory launchBlocked
+  // facts + the phase): a non-ready directory names itself (offline keeps
+  // its own copy), a blocked row names the per-row reason (a work whose
+  // every circle source was lost reads the specific copy, matching the
+  // expanded grid's reason line). The click path stays the gated toast.
+  const stripUnavailableTitleFor = useCallback((entry: HomeAppDirectoryEntry): string | null => {
+    if (phase !== 'ready') {
+      return phase === 'offline' ? t('homeApps.organization.offlineWarning') : t('homeApps.errors.unavailable')
+    }
+    if (entry.launchBlocked) {
+      return hasOnlyLostCircleSources(entry) ? t('poo70.h3.home.sourceLostReason') : t('homeApps.errors.unavailable')
+    }
+    return null
+  }, [phase, t])
 
   // Local hide (本机隐藏): a display preference of THIS device — never an
   // uninstall, never an authorization change. The work leaves the grid and
@@ -1967,10 +2013,11 @@ export function HomePage({ onEnterProject }: {
       the description duplicated the hero lead above. The personal render below
       (circles card fallback) is the block's only remaining mount. */}
 
-      {/* POO-430 U2 — the「继续上次」card: the FIRST entry of the sorted
-      directory (pins first) with its most recent real conversation. Rendered
-      between the hero and the projects section only while the directory has
-      projects; the section query never affects it. Whole card activates
+      {/* POO-430 U2 — the「继续上次」card: the FIRST entry of the visit-ordered
+      directory (Fix-B: 置顶只重排网格，不垄断继续卡) with its most recent real
+      conversation. Rendered between the hero and the projects section only
+      while the directory has projects; the section query never affects it.
+      Whole card activates
       (click / Enter / Space) exactly like the primary button — entering
       FORCES the landing to the latest real conversation (one-shot target),
       or the project's own empty state when it has none. POO-430 U3: the
@@ -2590,8 +2637,8 @@ export function HomePage({ onEnterProject }: {
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
               {/* The strip header keeps the long-standing home-apps-title
-              marker; the old home.apps.title key is superseded by the
-              sectionTitle/sectionHint pair. */}
+              marker; the old home.apps.title key was retired (the
+              sectionTitle/sectionHint pair replaced it). */}
               <h2
                 className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
                 data-testid="home-apps-title"
@@ -2640,6 +2687,7 @@ export function HomePage({ onEnterProject }: {
                           {tileInitialForName(entry.app.name)}
                         </span>
                       )}
+                    disabledTitle={stripUnavailableTitleFor(entry)}
                     onOpen={() => handleOpenApp(entry)}
                   />
                 ))}
@@ -2654,7 +2702,15 @@ export function HomePage({ onEnterProject }: {
                     {/* The mine group keeps each row's OWN established face:
                     the device-local Shapes glyph tile and the space-saved
                     letter tile (both on the accent-soft ground their cards
-                    use), sized exactly like the space-app tiles. */}
+                    use), sized exactly like the space-app tiles. Fix-B: the
+                    letter tile uses the SHARED initial rule (CJK verbatim /
+                    Latin upper-cased) — a lowercase latin name no longer
+                    paints a lowercase tile while every other home tile paints
+                    upper. Device-local rows keep their glyph and their
+                    always-open behavior (a device fact, independent of the
+                    space catalog); the space-saved rows take the same
+                    unavailable look as the space group when the directory is
+                    not ready (their open gate toasts identically). */}
                     {localApps.map((app) => (
                       <HomeAppStripItem
                         key={`local-${app.id}`}
@@ -2675,9 +2731,12 @@ export function HomePage({ onEnterProject }: {
                         name={app.name}
                         tile={(
                           <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
-                            <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>
+                            <span className="text-[17px] font-semibold">{tileInitialForName(app.name)}</span>
                           </span>
                         )}
+                        disabledTitle={phase !== 'ready'
+                          ? (phase === 'offline' ? t('homeApps.organization.offlineWarning') : t('homeApps.errors.unavailable'))
+                          : null}
                         onOpen={() => { void handleOpenMyApp(app) }}
                       />
                     ))}

@@ -127,6 +127,25 @@ describe('readProjectVisitCount (POO-430 U1 onboarding trigger)', () => {
     expect(readProjectVisitCount('account-a')).toBe(3)
   })
 
+  it('POO-430 Fix-B: a VETERAN device (visit-order records, no count key) seeds at the guide threshold (3) — the first-run guide never shows to an existing user', () => {
+    // A device that entered projects BEFORE the U1 counter shipped: the
+    // visit-order records exist, the count key was never written. Seeding 3
+    // (the guide threshold) hides the guide; a genuinely fresh device has
+    // neither record and reads 0.
+    localStorage.setItem('poo196.projects:visit-order:account-vet', JSON.stringify({
+      'space-1': 1_000,
+      'space-2': 2_000,
+    }))
+    expect(localStorage.getItem('poo196.projects:visit-count:account-vet')).toBeNull()
+    expect(readProjectVisitCount('account-vet')).toBe(3)
+  })
+
+  it('POO-430 Fix-B: a fresh device (neither record) still reads 0 — the guide trigger is untouched', () => {
+    expect(localStorage.getItem('poo196.projects:visit-order:account-fresh')).toBeNull()
+    expect(localStorage.getItem('poo196.projects:visit-count:account-fresh')).toBeNull()
+    expect(readProjectVisitCount('account-fresh')).toBe(0)
+  })
+
   it('failed entries are never counted (empty ids short-circuit before the increment)', () => {
     recordProjectVisit('', 'space-1')
     recordProjectVisit('account-a', '')

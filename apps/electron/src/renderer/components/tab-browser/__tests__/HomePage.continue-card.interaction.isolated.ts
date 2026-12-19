@@ -8,9 +8,11 @@ import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import {
   __resetProjectDirectoryCacheForTests,
   __resetProjectVisitsForTests,
+  pinProject,
+  recordProjectVisit,
 } from '@/lib/project-directory'
 import { tileColorForName } from '@/lib/project-visuals'
-import { greetingKeyForHour } from '@/lib/home-greeting'
+import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
@@ -22,9 +24,10 @@ const { AppShellProvider: ShellProvider } = await import('@/context/AppShellCont
  * - the hero greets by the LOCAL time-of-day (pure segmentation +
  *   the account display name from the App shell) — the static 首页 title and
  *   the space lead are gone;
- * - the continue card rides the FIRST entry of the sorted directory (pins
- *   first) and shows its most recent REAL conversation (or the honest empty
- *   line), with the member-count fallback for enterprise rows;
+ * - the continue card rides the VISIT-ORDER leader of the directory (Fix-B:
+ *   pins re-order the work-card grid only — a display preference must not
+ *   monopolize 「继续上次」) and shows its most recent REAL conversation (or
+ *   the honest empty line), with the member-count fallback for enterprise rows;
  * - entering from the card FORCES the landing to that conversation — the
  *   enter call carries { targetSessionId } (consumed one-shot by the landing
  *   invariant); an empty project enters plainly (no target);
@@ -317,6 +320,17 @@ function homeTreeWithAccount(
   }) as ReactElement
 }
 
+describe('formatHomeGreetingName 分隔符（纯函数，POO-430 Fix-B：ja 用顿号）', () => {
+  it('zh-Hans「，」、ja「、」、其余语言 ", "；空名退化为裸问候', () => {
+    expect(formatHomeGreetingName('早上好', '张小明', 'zh-Hans')).toBe('早上好，张小明')
+    expect(formatHomeGreetingName('Good morning', 'Alice', 'zh')).toBe('Good morning，Alice')
+    expect(formatHomeGreetingName('おはよう', 'アリス', 'ja-JP')).toBe('おはよう、アリス')
+    expect(formatHomeGreetingName('Good morning', 'Alice', 'en')).toBe('Good morning, Alice')
+    expect(formatHomeGreetingName('Guten Morgen', 'Alice', 'de-DE')).toBe('Guten Morgen, Alice')
+    expect(formatHomeGreetingName('Good morning', '', 'en')).toBe('Good morning')
+  })
+})
+
 describe('问候语分段 greetingKeyForHour（纯函数）', () => {
   it('hour<12 早上；12–17 下午；≥18 晚上（边界逐点钉住）', () => {
     expect(greetingKeyForHour(0)).toBe('home.greeting.morning')
@@ -582,6 +596,27 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     expect(dot?.className).toContain('bg-accent')
     expect(dot?.className).toContain('ring-surface')
     expect(cardOther.querySelector('[data-testid="home-project-current"]')).toBeNull()
+  })
+})
+
+describe('POO-430 Fix-B — 继续卡与置顶解耦', () => {
+  it('POO-430 Fix-B（审查修复）：置顶旧项目垄断不了「继续上次」——网格首位=置顶项，继续卡=访问序最新者', async () => {
+    // pj-recent entered a day ago (the visit-order leader); pj-old was never
+    // visited but IS pinned. The pin is a USER display preference: it leads
+    // the work-card grid, and it must NOT capture the continue card.
+    recordProjectVisit(ACCOUNT_ID, 'pj-recent', Date.now() - DAY_MS)
+    pinProject(ACCOUNT_ID, 'pj-old')
+    installProjectDirectory([
+      projectSummary('pj-old', '甲项目'),
+      projectSummary('pj-recent', '乙项目'),
+    ])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(2))
+
+    // Grid: pinned first (unchanged U1 semantics).
+    expect(screen.getAllByTestId('home-project-card')[0]?.getAttribute('data-product-space-id')).toBe('pj-old')
+    // Continue card: the visit-order leader, NOT the pin.
+    expect(screen.getByTestId('home-continue-card').getAttribute('data-product-space-id')).toBe('pj-recent')
   })
 })
 

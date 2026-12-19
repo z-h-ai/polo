@@ -153,10 +153,20 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   // pop a panel on a later visit.
   const jotaiStore = useStore()
   const panelIntent = useAtomValue(projectPanelIntentAtom)
+  // POO-430 Fix-B (review): the「重命名」menu item's settings intent carries
+  // focus: 'name' — read off the intent BEFORE the consume (the consume
+  // clears the atom) and handed to the view as autoFocusName. The gear's
+  // own open path resets the hint, so a later plain 项目设置 never inherits
+  // a rename focus.
+  const [settingsFocusName, setSettingsFocusName] = useState(false)
   useEffect(() => {
     if (!panelIntent) return
-    if (consumeProjectPanelIntent(jotaiStore, project.projectId, 'settings')) {
-      setSettingsOpen(true)
+    if (panelIntent.projectId === project.projectId && panelIntent.intent === 'settings') {
+      const focus = panelIntent.focus
+      if (consumeProjectPanelIntent(jotaiStore, project.projectId, 'settings')) {
+        setSettingsFocusName(focus === 'name')
+        setSettingsOpen(true)
+      }
     }
   }, [jotaiStore, panelIntent, project.projectId])
   // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
@@ -306,7 +316,10 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             data-testid="project-tab-settings"
             aria-label={t('projectTab.openSettings')}
             aria-haspopup="dialog"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsFocusName(false)
+              setSettingsOpen(true)
+            }}
             className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Settings2 className="size-3.5" aria-hidden="true" />
@@ -345,6 +358,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             onSaved={handleSaved}
             onDirtyChange={handleSettingsDirtyChange}
             onSavingChange={handleSettingsSavingChange}
+            autoFocusName={settingsFocusName}
           />
         </DialogContent>
       </Dialog>

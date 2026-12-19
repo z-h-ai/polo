@@ -8,8 +8,9 @@
  *
  * The greeting composes with the account display name as
  * 「{greeting}，{name}」 — the CJK fullwidth comma for the zh family, the
- * ASCII comma+space for every other locale (a fullwidth comma in
- * "Good morning，Alice" is a rendering bug, not style).
+ * CJK comma (、) for Japanese, and the ASCII comma+space for every other
+ * locale (a fullwidth comma in "Good morning，Alice" is a rendering bug,
+ * not style; a Chinese comma in "おはよう，Alice" misreads the same way).
  */
 
 export type HomeGreetingKey =
@@ -29,11 +30,14 @@ export function greetingKeyForHour(hour: number): HomeGreetingKey {
 }
 
 /**
- * 「{greeting}，{name}」 with the separator the language actually uses. An
- * empty name degrades to the bare greeting (a signed-out or nameless account
- * never renders a dangling comma).
+ * 「{greeting}，{name}」 with the separator the language actually uses:
+ * zh「，」、ja「、」、every other locale ", ". An empty name degrades to the
+ * bare greeting (a signed-out or nameless account never renders a dangling
+ * comma).
  */
 export function formatHomeGreetingName(greeting: string, name: string, language: string): string {
   if (!name) return greeting
-  return `${greeting}${language.toLowerCase().startsWith('zh') ? '，' : ', '}${name}`
+  const normalized = language.toLowerCase()
+  const separator = normalized.startsWith('zh') ? '，' : normalized.startsWith('ja') ? '、' : ', '
+  return `${greeting}${separator}${name}`
 }

@@ -41,11 +41,22 @@ type JotaiStore = ReturnType<typeof useStore>
 /** The panel a home-card menu item wants opened inside the entered project. */
 export type ProjectPanelIntentKind = 'settings' | 'members'
 
+/**
+ * POO-430 Fix-B (review): the settings panel's optional focus hint. 'name'
+ * = the「重命名」menu item — the settings dialog opens with the NAME input
+ * focused; absent = plain「项目设置」— no autofocus. Members never carries a
+ * focus hint.
+ */
+export type ProjectPanelIntentFocus = 'name'
+
 export interface ProjectPanelIntent {
   /** The PROJECT id (the POO-205 entity — the same id the directory cards,
    * the active-project bus ref and the session binding all carry). */
   projectId: string
   intent: ProjectPanelIntentKind
+  /** POO-430 Fix-B: where the opened settings dialog should put the focus
+   * ('name' = the name input); absent = no autofocus. */
+  focus?: ProjectPanelIntentFocus
   /** Monotonic identity of THIS enqueue — a new nonce is a new event even
    * for the same (projectId, intent) pair (see the module header). */
   nonce: number
@@ -67,16 +78,19 @@ export const projectPanelIntentAtom = atom<ProjectPanelIntent | null>(null)
 
 let projectPanelIntentNonce = 0
 
-/** Enqueues one intent (the last click wins). Call, then enter the project. */
+/** Enqueues one intent (the last click wins). Call, then enter the project.
+ * POO-430 Fix-B: `options.focus` rides along ('name' for 重命名). */
 export function enqueueProjectPanelIntent(
   store: JotaiStore,
   projectId: string,
   intent: ProjectPanelIntentKind,
+  options?: { focus?: ProjectPanelIntentFocus },
 ): void {
   projectPanelIntentNonce += 1
   store.set(projectPanelIntentAtom, {
     projectId,
     intent,
+    ...(options?.focus ? { focus: options.focus } : {}),
     nonce: projectPanelIntentNonce,
     enqueuedAt: Date.now(),
   })

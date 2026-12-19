@@ -432,6 +432,15 @@ export function readProjectPins(accountId: string): ProjectPinRecord[] {
 // corrupted or unavailable store reads as 0.
 
 const PROJECT_VISIT_COUNT_PREFIX = 'poo196.projects:visit-count:'
+/**
+ * POO-430 Fix-B (review): the count key only exists for entries recorded
+ * SINCE the U1 counter shipped. A device that already carries visit-ORDER
+ * records but no count key is a VETERAN device (it entered projects before
+ * the counter existed) — its count seeds at the guide threshold (3) so the
+ * first-run guide never shows to an existing user. A genuinely fresh device
+ * has neither record and reads 0.
+ */
+const PROJECT_VISIT_COUNT_VETERAN_SEED = 3
 
 function visitCountStorageKey(accountId: string): string {
   return PROJECT_VISIT_COUNT_PREFIX + accountId
@@ -453,12 +462,29 @@ function loadVisitCount(accountId: string): number {
 
 /**
  * How many committed project entries happened on this device for `accountId`
- * (onboarding-trigger telemetry only — see the module header). Unknown or
- * corrupted values read as 0.
+ * (onboarding-trigger telemetry only — see the module header). A corrupted
+ * value reads as 0. POO-430 Fix-B: a MISSING count key over a device that
+ * already has visit-order records seeds at the guide threshold (the veteran
+ * seeding above) — an existing user is never mistaken for a first-run one.
  */
 export function readProjectVisitCount(accountId: string): number {
   if (!accountId) return 0
-  return loadVisitCount(accountId)
+  try {
+    const raw = window.localStorage.getItem(visitCountStorageKey(accountId))
+    if (raw !== null) {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed === 'number' && Number.isFinite(parsed) && parsed >= 0) {
+        return Math.floor(parsed)
+      }
+      return 0
+    }
+  } catch {
+    // A corrupted store reads as 0 — the next entry restarts the count.
+    return 0
+  }
+  // No count key: a veteran device (visit-order records predate the counter)
+  // seeds at the guide threshold; a fresh device stays at 0.
+  return loadVisits(accountId).size > 0 ? PROJECT_VISIT_COUNT_VETERAN_SEED : 0
 }
 
 function incrementVisitCount(accountId: string): void {

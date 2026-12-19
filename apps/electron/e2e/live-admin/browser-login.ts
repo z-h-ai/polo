@@ -45,7 +45,9 @@ const SELECTORS = {
   browserCopyLink: '[data-testid="admin-browser-login-copy-link"]',
   browserCancel: '[data-testid="admin-browser-login-cancel"]',
   errorAlert: '[data-testid="admin-login-step"] [role="alert"]',
-  homeAppsTitle: '[data-testid="home-apps-title"]',
+  // POO-430 Fix-B：home-apps-title 在 loading/失败相位被相位面抑制（U5），
+  // 「已登录落点」判定改用始终渲染的首页根节点 home-apps-hub（相位无关）。
+  homeHub: '[data-testid="home-apps-hub"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
 } as const
 
@@ -101,7 +103,7 @@ export async function runBrowserLogin(
   // 已在主页就不必登录（幂等入口）。
   const already = await evaluate<boolean>(
     main,
-    `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(SELECTORS.spaceSelectScreen)}))`,
+    `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeHub)}) || document.querySelector(${JSON.stringify(SELECTORS.spaceSelectScreen)}))`,
   ).catch(() => false)
   if (already && scenario === 'approve') {
     return { ok: true, scenario, screen: 'home', loggedIn: true, screenshots: shots }
@@ -276,7 +278,7 @@ export async function runBrowserLogin(
     const settleDeadline = Date.now() + 30000
     while (Date.now() < settleDeadline) {
       screen = await evaluate<'home' | 'space-select' | 'other'>(main, `(() => {
-        if (document.querySelector(${JSON.stringify(SELECTORS.homeAppsTitle)})) return 'home';
+        if (document.querySelector(${JSON.stringify(SELECTORS.homeHub)})) return 'home';
         if (document.querySelector(${JSON.stringify(SELECTORS.spaceSelectScreen)})) return 'space-select';
         return 'other';
       })()`).catch(() => 'other')

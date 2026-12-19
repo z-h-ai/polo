@@ -812,7 +812,8 @@ async function pollFor<T>(probe: () => Promise<T | null>, timeoutMs: number, int
 
 async function detectScreen(session: CdpSession): Promise<'home' | 'space-select' | null> {
   const which = await evaluate<string>(session, `(() => {
-    if (document.querySelector('[data-testid="home-apps-title"]')) return 'home';
+    // POO-430 Fix-B：home-apps-title 相位面下不渲染，落点判定改首页根节点。
+    if (document.querySelector('[data-testid="home-apps-hub"]')) return 'home';
     if (document.querySelector('[data-testid="product-space-select-screen"]')) return 'space-select';
     return '';
   })()`).catch(() => '')

@@ -103,7 +103,7 @@ mock.module('@/components/projects/enter-project', () => ({
   enterProjectLightweight: (...args: unknown[]) => enterProjectLightweightSpy(...(args as [])),
 }))
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { HomePage } = await import('../HomePage')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 const jotaiStore = getDefaultStore()
@@ -157,7 +157,7 @@ function enterpriseSpace() {
   }
 }
 
-function homeTree(activeSpace: Record<string, unknown> = enterpriseSpace()): ReactElement {
+function homeTree(activeSpace: Record<string, unknown> = enterpriseSpace(), options: { withoutCreateEntry?: boolean } = {}): ReactElement {
   const value = {
     accountId: ACCOUNT_ID,
     activeProductSpaceId: activeSpace.id as string,
@@ -170,7 +170,10 @@ function homeTree(activeSpace: Record<string, unknown> = enterpriseSpace()): Rea
     pendingSwitch: null,
     onSelectProductSpace: () => {},
     onRequestSwitch: async () => {},
-    onOpenCreateProject: onOpenCreateProjectSpy,
+    // POO-430 Fix-B: the conservative-acted test mounts WITHOUT the hosted
+    // create entry (an isolated host that provides no dialog callback — the
+    // key is omitted, exactly the surface HomePage guards on).
+    ...(options.withoutCreateEntry ? {} : { onOpenCreateProject: onOpenCreateProjectSpy }),
     onConfirmStopAndSwitch: () => {},
     onRetryFailedStops: () => {},
     onRetryTargetLoad: () => {},
@@ -191,8 +194,8 @@ function homeTree(activeSpace: Record<string, unknown> = enterpriseSpace()): Rea
 
 /** Mounts and waits for the projects section to settle (the guide card
  * itself renders synchronously on the first commit). */
-async function mountHome(activeSpace?: Record<string, unknown>) {
-  render(homeTree(activeSpace))
+async function mountHome(activeSpace?: Record<string, unknown>, options?: { withoutCreateEntry?: boolean }) {
+  render(homeTree(activeSpace, options))
   // A stable marker for the settled first commit: the hero section exists
   // from the first render; the projects section header rides the space
   // context and never disappears afterwards.
@@ -326,6 +329,20 @@ describe('POO-430 U5 — 三步上手卡：步骤点击', () => {
     expect(typeof acted).toBe('number')
     expect(screen.queryByTestId('home-guide-card')).toBeNull()
     // Entering is NOT part of step1.
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+  })
+
+  it('POO-430 Fix-B（审查修复）：无创建入口时 step1 点击不落 actedAt、卡片保留（保守记 acted）', async () => {
+    // The host provides no onOpenCreateProject: the step's only follow-up is
+    // unavailable, so the click is a NO-OP — no one-shot write (the member
+    // can be re-prompted later), the card stays.
+    await mountHome(enterpriseSpace(), { withoutCreateEntry: true })
+    expect(screen.getByTestId('home-guide-card')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('home-guide-step-1'))
+    // Let any (wrong) write + re-render settle.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    expect(readHomeOnboardingState()).toEqual({})
+    expect(screen.getByTestId('home-guide-card')).toBeTruthy()
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
   })
 

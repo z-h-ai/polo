@@ -1,8 +1,9 @@
 /**
  * POO-430 U1 — relative time for the redesigned home (continue card, activity
  * hints). Buckets: 刚刚 → N 分钟前 → N 小时前 → N 天前 → an absolute
- *「M月D日」date (via the current locale's month/day format — zh-Hans renders
- *「12月3日」).
+ * date (via the current locale's month/day format — zh-Hans renders
+ *「12月3日」; POO-430 Fix-B: a stamp from a DIFFERENT year carries the year
+ * too —「2025年12月20日」 — a bare month/day would read as this year).
  *
  * Why a NEW util instead of reuse (grep'd renderer, 2026-12):
  * - utils/session.ts:194 `shortTimeLocale` — date-fns formatDistanceToNowStrict
@@ -17,8 +18,9 @@
  * parameters, so tests pin behavior without i18next or Date.now.
  *
  * Beyond N days (7, one week — beyond it "N 天前" reads worse than a date)
- * the formatter falls back to an absolute month/day. Clock skew (future
- * timestamps, NaN) clamps to justNow — fail-safe, never "Invalid Date".
+ * the formatter falls back to an absolute month/day (plus the year when the
+ * stamp is not in `now`'s year). Clock skew (future timestamps, NaN) clamps
+ * to justNow — fail-safe, never "Invalid Date".
  */
 
 export type HomeRelativeTime =
@@ -67,8 +69,9 @@ const KEY_BY_KIND: Record<Exclude<HomeRelativeTime['kind'], 'older'>, string> = 
 /**
  * Formats `timestamp` against `now` using the home.time.* keys (spec item 6):
  * justNow → minutesAgo → hoursAgo → daysAgo → locale month/day (「M月D日」
- * under zh-Hans). `translate` is the injected i18next-style lookup so this
- * stays pure; the older branch defaults to Intl month/day for `options.locale`.
+ * under zh-Hans; the year joins when the stamp is in another year).
+ * `translate` is the injected i18next-style lookup so this stays pure; the
+ * older branch defaults to Intl month/day for `options.locale`.
  */
 export function formatHomeRelativeTime(
   timestamp: number,
@@ -80,11 +83,18 @@ export function formatHomeRelativeTime(
   if (resolved.kind === 'older') {
     const date = new Date(timestamp)
     if (options.formatDate) return options.formatDate(date)
+    // POO-430 Fix-B (review): a month/day alone reads as THIS year — a
+    // cross-year stamp would lie (「12月20日」 in 2026 for a 2025 date). The
+    // year rides along whenever it differs from `now`'s.
+    const sameYear = date.getFullYear() === new Date(now).getFullYear()
+    const formatOptions: Intl.DateTimeFormatOptions = sameYear
+      ? { month: 'long', day: 'numeric' }
+      : { year: 'numeric', month: 'long', day: 'numeric' }
     try {
-      return new Intl.DateTimeFormat(options.locale, { month: 'long', day: 'numeric' }).format(date)
+      return new Intl.DateTimeFormat(options.locale, formatOptions).format(date)
     } catch {
       // A rejected locale (RangeError) degrades to the default locale.
-      return new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric' }).format(date)
+      return new Intl.DateTimeFormat(undefined, formatOptions).format(date)
     }
   }
   return resolved.kind === 'justNow'

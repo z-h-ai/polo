@@ -11,6 +11,7 @@
  */
 
 import { selectProjectSessionByProjectId } from '@/components/projects/enter-project'
+import { getSessionTitle } from '@/utils/session'
 
 export interface ProjectLastSession {
   sessionId: string
@@ -62,6 +63,12 @@ export function countProjectVisibleSessions(
  * null when the project has none (empty project → the home shows the start
  * state instead). Never fabricates a session: whatever the shared selector
  * skips stays skipped here.
+ *
+ * POO-430 Fix-B (review): the title is the repo's ONE session-title rule
+ * (utils/session.ts getSessionTitle — truthiness name → sanitized/truncated
+ * preview → the localized default title), not a bare `name ?? preview`.
+ * The old nullish chain left an EMPTY-string name riding alone (「上次 」)
+ * and an unsanitized preview; the shared rule handles both.
  */
 export function resolveProjectLastSession(
   metas: readonly ProjectLastSessionMeta[],
@@ -73,7 +80,7 @@ export function resolveProjectLastSession(
   if (!meta) return null
   return {
     sessionId: selected.sessionId,
-    title: meta.name ?? meta.preview ?? '',
+    title: getSessionTitle({ name: meta.name ?? undefined, preview: meta.preview ?? undefined }),
     timestamp: meta.lastMessageAt ?? meta.createdAt ?? null,
   }
 }

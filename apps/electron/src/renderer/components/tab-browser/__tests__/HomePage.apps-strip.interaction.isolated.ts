@@ -690,6 +690,79 @@ describe('POO-430 U5 — 默认视图：目录 loading/失败面可达（P4）',
   })
 })
 
+describe('POO-430 Fix-B（审查修复）— strip 不可用观感 + 「我的」首字母一致', () => {
+  it('blocked 应用条目带 aria-disabled=true、title=现有不可用原因文案与禁用观感；点击仍走现有 toast 门（不 launch）', async () => {
+    // availability 'unavailable' → the directory row launchBlocked (the same
+    // lib/home-app-directory fact the expanded grid's reason line reads).
+    const blocked = workApp('blocked-strip-1', 'Blocked App', 0, { availability: 'unavailable' })
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([blocked]))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-blocked-strip-1')).toBeTruthy())
+
+    const item = screen.getByTestId('home-apps-strip-item-blocked-strip-1')
+    expect(item.getAttribute('aria-disabled')).toBe('true')
+    expect(item.getAttribute('title')).toBe(i18n.t('homeApps.errors.unavailable'))
+    expect(item.className).toContain('opacity-60')
+    expect(item.className).toContain('cursor-default')
+
+    // The click path is UNCHANGED: the open handler's gate still toasts and
+    // never launches (no resolve-launch call).
+    fireEvent.click(item)
+    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
+    expect(resolveLaunchSpy).not.toHaveBeenCalled()
+  })
+
+  it('非 ready 相位：空间行与空间保存行同样禁用观感（title=offline 文案），本机行不受相位约束（POO-340 承诺）', async () => {
+    const app = workApp('offline-strip-2', 'Offline App', 0)
+    myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
+      contractVersion: MYAPPS_CONTRACT,
+      productSpaceId: scope.productSpaceId,
+      apps: [myAppRow('app-offline-strip', 'Saved App')],
+    }))
+    installedApps = [{ id: 'gen-ui-app-local-phase', name: 'Local Canvas' }]
+    appCatalogHook = hookWithCatalog(
+      enterpriseCatalogWith([app]),
+      {},
+      { accessMode: 'offline' },
+    )
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-directory-offline-banner')).toBeTruthy())
+
+    const offlineTitle = i18n.t('homeApps.organization.offlineWarning')
+    const spaceItem = screen.getByTestId('home-apps-strip-item-offline-strip-2')
+    expect(spaceItem.getAttribute('aria-disabled')).toBe('true')
+    expect(spaceItem.getAttribute('title')).toBe(offlineTitle)
+    // The space-saved row loads asynchronously (myapps:list) — wait for it.
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-offline-strip')).toBeTruthy())
+    const savedItem = screen.getByTestId('home-apps-strip-item-app-offline-strip')
+    expect(savedItem.getAttribute('aria-disabled')).toBe('true')
+    expect(savedItem.getAttribute('title')).toBe(offlineTitle)
+    // The device-local row stays plainly openable: a device fact independent
+    // of the space catalog (the POO-340 signed-out promise).
+    const localItem = screen.getByTestId('home-apps-strip-item-gen-ui-app-local-phase')
+    expect(localItem.getAttribute('aria-disabled')).toBeNull()
+    expect(localItem.getAttribute('title')).toBeNull()
+
+    fireEvent.click(spaceItem)
+    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
+  })
+
+  it('「我的」分组首字母走共享 tileInitialForName 规则（小写拉丁名得到大写 tile）', async () => {
+    myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
+      contractVersion: MYAPPS_CONTRACT,
+      productSpaceId: scope.productSpaceId,
+      apps: [myAppRow('app-lower', 'notes app')],
+    }))
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-lower')).toBeTruthy())
+    // The strip item's tile: the accent-soft span wrapping the letter span.
+    const letter = screen.getByTestId('home-apps-strip-item-app-lower')
+      .querySelector('.text-\\[17px\\]')
+    expect(letter?.textContent).toBe('N')
+  })
+})
+
 describe('U4 展开视图回归：确认对话框', () => {
   it('发布/删除确认对话框在展开态可开（取消不落地）', async () => {
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({

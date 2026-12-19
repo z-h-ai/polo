@@ -41,7 +41,7 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  * so the footer stays visible while the body scrolls.
  */
 
-export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange, onSavingChange }: {
+export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange, onSavingChange, autoFocusName }: {
   /** POO-269: a wire summary of either shape — the r1/r3 enterprise summary
    * or the r2 personal one (the view reads only the shared fields).
    * POL-379 (POO-358): an r3 summary carries `fileEditPolicy`; an r1 one has
@@ -66,6 +66,11 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
    * so the window cannot vanish under a pending write. Behavior-neutral when
    * unset. */
   onSavingChange?: (saving: boolean) => void
+  /** POO-430 Fix-B (review): focus the NAME input on mount — the home card
+   * ⋯ menu's「重命名」opens the dialog through this hint (项目设置 leaves
+   * the focus alone). A member (read-only face) simply has no input to
+   * focus — the hint is inert there. */
+  autoFocusName?: boolean
 }) {
   const { t } = useTranslation()
   const space = useProductSpaceContext()
@@ -112,6 +117,16 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
   // The sidebar additionally freezes every close path while saving
   // (onSavingChange), so the normal flow never unmounts mid-flight at all.
   const generationRef = useRef(0)
+
+  // POO-430 Fix-B (review): the「重命名」entry lands with the caret in the
+  // name field. The view remounts fresh for every dialog open (Radix
+  // unmounts the content), so a mount-time effect is the whole mechanism;
+  // a no-focus open never runs it. The ref stays null on the read-only
+  // member face — no input, no focus, no crash.
+  const nameInputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (autoFocusName) nameInputRef.current?.focus()
+  }, [autoFocusName])
 
   // A different project's settings must never inherit this form's draft.
   useEffect(() => {
@@ -248,6 +263,7 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
             <CharCounter value={name.length} max={PROJECT_NAME_MAX_CHARS} testId="project-settings-name-count" />
           </span>
           <Input
+            ref={nameInputRef}
             data-testid="project-settings-name"
             value={name}
             maxLength={PROJECT_NAME_MAX_CHARS}

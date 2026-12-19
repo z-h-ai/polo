@@ -21,9 +21,12 @@ const { AppShellProvider: ShellProvider } = await import('@/context/AppShellCont
  *
  * - the ⋯ trigger and the 继续/开始 text button are hover/keyboard-revealed
  *   (group-hover / group-focus-within) — the card's own hover chrome is kept;
- * - the ⋯ menu content: an enterprise row opens with the roleMine line and
- *   carries 置顶/重命名/项目设置/成员; a personal row carries no role line and
- *   no 成员;
+ * - the ⋯ menu content: both space kinds carry 置顶/重命名/项目设置; the
+ *   former roleMine header line (「我在这个项目是{{role}}」) is GONE —
+ *   POO-430 Fix-B adjudication: role display defers to the upcoming
+ *   background member avatar card and the composed sentence does not survive
+ *   every locale's grammar; an enterprise row additionally carries 成员,
+ *   a personal row does not;
  * - 置顶 writes the U1 pin record and the directory re-sorts (pins first);
  *   the label flips to 取消置顶 (and back);
  * - POO-430 Fix-A (review): 重命名 and 项目设置 enter the project PLAINLY (no
@@ -400,20 +403,23 @@ describe('POO-430 U3 — 悬停显隐（⋯ 与 继续/开始 按钮）', () => 
 // =============================================================================
 
 describe('POO-430 U3 — ⋯ 菜单内容', () => {
-  it('企业空间：roleMine 头行（projectMembers.role.* 词表）+ 置顶/重命名/项目设置/成员，菜单项都有可见文字', async () => {
+  it('企业空间：无 roleMine 头行（Fix-B 移除），置顶/重命名/项目设置/成员都在且菜单项都有可见文字', async () => {
     installProjectDirectory([projectSummary('pj-owner', '负责项目', { myRole: 'owner' })])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
 
     const card = workCard('pj-owner')
-    expect(card.querySelector('[data-testid="home-project-menu-role"]')?.textContent).toBe('我在这个项目是负责人')
+    // The roleMine header line is gone (POO-430 Fix-B): no menu-role label
+    // in either space kind — the menu opens straight on the items.
+    expect(card.querySelector('[data-testid="home-project-menu-role"]')).toBeNull()
+    expect(card.textContent).not.toContain('我在这个项目是')
     expect(card.querySelector('[data-testid="home-project-menu-pin"]')?.textContent).toBe('置顶')
     expect(card.querySelector('[data-testid="home-project-menu-rename"]')?.textContent).toBe('重命名')
     expect(card.querySelector('[data-testid="home-project-menu-settings"]')?.textContent).toBe('项目设置')
     expect(card.querySelector('[data-testid="home-project-menu-members"]')?.textContent).toBe('成员')
   })
 
-  it('个人空间：无 roleMine 头行、无成员项，置顶/重命名/项目设置照常', async () => {
+  it('个人空间：同样无 roleMine 头行、无成员项，置顶/重命名/项目设置照常', async () => {
     pmListProjects.mockImplementation(async () => ({
       contractVersion: 'poo205-contract-r1',
       projects: [
@@ -425,6 +431,7 @@ describe('POO-430 U3 — ⋯ 菜单内容', () => {
 
     const card = workCard('pj-p')
     expect(card.querySelector('[data-testid="home-project-menu-role"]')).toBeNull()
+    expect(card.textContent).not.toContain('我在这个项目是')
     expect(card.querySelector('[data-testid="home-project-menu-members"]')).toBeNull()
     expect(card.querySelector('[data-testid="home-project-menu-pin"]')?.textContent).toBe('置顶')
     expect(card.querySelector('[data-testid="home-project-menu-rename"]')?.textContent).toBe('重命名')
@@ -455,10 +462,12 @@ describe('POO-430 U3 — 置顶/取消置顶', () => {
     const stored = JSON.parse(localStorage.getItem(PIN_STORAGE_KEY) ?? '{}') as Record<string, number>
     expect(Object.keys(stored)).toContain('pj-a')
 
-    // …and the directory re-sorted WITHOUT a remount: A leads the grid AND
-    // the continue card (the sorted directory's first entry).
+    // …and the directory re-sorted WITHOUT a remount: A leads the grid.
+    // POO-430 Fix-B: the pin re-orders the GRID only — the continue card
+    // stays on the visit-order leader (pj-b), a pin must not monopolize
+    // 「继续上次」.
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')[0]?.getAttribute('data-product-space-id')).toBe('pj-a'))
-    expect(screen.getByTestId('home-continue-card').getAttribute('data-product-space-id')).toBe('pj-a')
+    expect(screen.getByTestId('home-continue-card').getAttribute('data-product-space-id')).toBe('pj-b')
 
     // The menu label flipped on the pinned card.
     expect(workCard('pj-a').querySelector('[data-testid="home-project-menu-pin"]')?.textContent).toBe('取消置顶')
@@ -502,7 +511,9 @@ describe('POO-430 U3 + Fix-A（审查修复）— 重命名/项目设置/成员 
     await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
     // By the time the entry executed, the intent is already in the atom
     // (enqueued immediately before the call — never before the guards).
-    expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-menu', intent: 'settings' })
+    // POO-430 Fix-B: 重命名's intent carries focus: 'name' — the sidebar's
+    // settings dialog opens with the name input focused.
+    expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-menu', intent: 'settings', focus: 'name' })
     expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
     expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({ id: 'pj-menu' })
     expect(enterProjectLightweightSpy.mock.calls[0]?.[3]).toBeUndefined()
@@ -512,7 +523,10 @@ describe('POO-430 U3 + Fix-A（审查修复）— 重命名/项目设置/成员 
     const firstNonce = jotaiStore.get(projectPanelIntentAtom)?.nonce
     fireEvent.click(workCard('pj-menu').querySelector('[data-testid="home-project-menu-settings"]')!)
     await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
+    // 项目设置: same intent WITHOUT the focus hint — a plain settings open
+    // never steals the focus (Fix-B).
     expect(jotaiStore.get(projectPanelIntentAtom)).toMatchObject({ projectId: 'pj-menu', intent: 'settings' })
+    expect(jotaiStore.get(projectPanelIntentAtom)?.focus).toBeUndefined()
     expect(jotaiStore.get(projectPanelIntentAtom)?.nonce).toBe((firstNonce ?? 0) + 1)
   })
 
