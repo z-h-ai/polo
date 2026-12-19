@@ -5,6 +5,7 @@ import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { AppCatalogCacheEntry, CatalogApp } from '@polo-ai/shared/admin'
 import { BUILTIN_APP_DEFINITIONS } from '../../../../shared/tab-browser-types'
+import type { AppDefinition } from '../../../../shared/tab-browser-types'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
@@ -23,6 +24,8 @@ setupI18n()
  * on top of the H1 `selectHomeAppDirectory` projection: pure search/filter/
  * sort over fields that actually exist, the per-context usage records, and
  * the N1 circles navigation handoff.
+ * POO-430 U4: the complete directory renders inside the EXPANDED apps view —
+ * the page-level suites below expand (「全部应用」) after mount.
  */
 
 const openApp = jest.fn()
@@ -32,6 +35,20 @@ const storePublish = jest.fn((_live: unknown, _lease: number, accountId: string,
 }))
 
 let appCatalogHook: any
+
+// Mutable so the uncached-failure scenario can seed a temporary device-local
+// app (the「全部应用」link needs SOME app to exist) and the rest keep the
+// BUILTIN (empty-local) baseline.
+let installedApps: AppDefinition[] = [...BUILTIN_APP_DEFINITIONS]
+
+const EXPAND_SEED_APP: AppDefinition = {
+  id: 'gen-ui-app-expand-seed',
+  name: 'Expand Seed',
+  url: 'https://expand-seed.example',
+  type: 'webapp',
+  createdAt: 1,
+  order: 0,
+}
 
 function signedOutCatalogHook() {
   return {
@@ -75,7 +92,7 @@ appCatalogHook = signedOutCatalogHook()
 
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
-    installedApps: [...BUILTIN_APP_DEFINITIONS],
+    installedApps,
     openApp,
     removeApp: async () => {},
   }),
@@ -107,6 +124,14 @@ const {
   waitFor,
   within,
 } = await import('@testing-library/react')
+
+/** POO-430 U4: flips the home into the expanded apps directory (the
+ *「全部应用」link must exist — the caller ensures some app is present). */
+async function expandAppsDirectory() {
+  await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+  fireEvent.click(screen.getByTestId('home-apps-open-all'))
+  await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+}
 const {
   HomePage,
   collectHomeAppSourceOptions,
@@ -195,6 +220,7 @@ beforeEach(async () => {
   openApp.mockClear()
   storePublish.mockClear()
   appCatalogHook = signedOutCatalogHook()
+  installedApps = [...BUILTIN_APP_DEFINITIONS]
   __resetHomeAppUsageForTests()
   __resetHomeHiddenAppsForTests()
   stubCatalogEntries = []
@@ -594,7 +620,19 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
         circles: [circle], memberships: [member],
       }
       stubCatalogEntries = [{ kind: 'app', catalogEntryId: 'r4-current', artifactInstanceId: 'artifact-r4-current', version: { versionId: 'r4-version', version: '1.0.0' }, name: 'Current App', description: '', availability: 'available', deliveryMode: 'remote_url', remoteUrl: 'https://current.example.com', sources: [{ kind: 'creator_circle', circleId: CURRENT_CIRCLE_ID, name: 'Current Circle' }] }]
-      render(createElement(MemberCircleResourceProvider, { resource: resource as unknown as import('@/context/MemberCircleResourceContext').MemberCirclesResource, children: personalHomeTree() }))
+      // POO-430 U4: the personal strip carries only the「我的」group (empty
+      // here) — seed a device-local app so「全部应用」exists, expand, then
+      // drop the seed again so the assertion below sees the ONE grid card's
+      // Open button.
+      installedApps = [{ ...EXPAND_SEED_APP }]
+      const view = render(createElement(MemberCircleResourceProvider, { resource: resource as unknown as import('@/context/MemberCircleResourceContext').MemberCirclesResource, children: personalHomeTree() }))
+      await expandAppsDirectory()
+      // A FRESH element on rerender (React bails out on an identical element
+      // object) so the dropped seed actually unmounts its tile.
+      act(() => {
+        installedApps = [...BUILTIN_APP_DEFINITIONS]
+        view.rerender(createElement(MemberCircleResourceProvider, { resource: resource as unknown as import('@/context/MemberCircleResourceContext').MemberCirclesResource, children: personalHomeTree() }))
+      })
       await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1))
       expect((screen.getByRole('button', { name: i18n.t('common.open') }) as HTMLButtonElement).disabled).toBe(state !== 'entitled')
       expect(openApp).not.toHaveBeenCalled()
@@ -611,7 +649,12 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
       if (fail) return { success: false as const, errorCode: 'SERVER_ERROR', status: 503, message: 'unavailable' }
       return getCatalog(...args)
     }) as typeof getCatalog
+    // POO-430 U4: an UNCACHED failure holds no app — the「全部应用」link (and
+    // with it the load-failed face) exists only after seeding a device-local
+    // app and expanding.
+    installedApps = [{ ...EXPAND_SEED_APP }]
     render(personalHomeTree())
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy())
     expect(screen.queryByTestId('home-directory-offline-banner')).toBeNull()
     // POO-269 D18 (UI-3): a personal home now also carries the PROJECTS
@@ -685,6 +728,8 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
         ),
       },
     ))
+    // POO-430 U4: the blocked row renders in the expanded directory.
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
     })
@@ -746,6 +791,8 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
       },
     )
     const view = render(tree)
+    // POO-430 U4: the rows render in the expanded directory.
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
     })
@@ -769,6 +816,8 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
     const [record] = [...records.values()]
     expect(record?.openCount).toBe(1)
     render(tree)
+    // U4: expand again after the remount (the strip is the default view).
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app').map(card => card.querySelector('h3')?.textContent))
         .toEqual(['Usage App', 'Alpha App'])

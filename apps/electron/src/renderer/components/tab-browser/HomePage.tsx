@@ -1,9 +1,10 @@
 import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
 import type { TFunction } from 'i18next'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@polo-ai/ui'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
 import { useTranslation } from 'react-i18next'
@@ -121,6 +122,18 @@ export { formatBytes }
  * page: the single `useAppCatalog` instance now lives in the App-level
  * `MemberCatalogProvider` (lifted by this card next to ClientPageProvider)
  * and is consumed here through `useMemberCatalog()`.
+ *
+ * POO-430 U4: the apps region splits into TWO in-home views. The DEFAULT
+ * view is the icon strip — the「应用」title + hint with the「全部应用」
+ * text link (only while ANY app exists), a horizontally scrollable icon
+ * row (space apps first; a「我的」group with the device-local and
+ * space-saved rows last; hover tooltips name the app) and the honest
+ * strip-empty face when BOTH partitions are verifiably empty. The
+ * COMPLETE directory — toolbar, the denied/offline/stale banners, the
+ * shared grid with its restore/vacuum faces, the「我的应用」partition and
+ * the confirm dialogs — expands in place behind「全部应用」and collapses
+ * back WITHOUT resetting the search/filter state (the strip keeps reading
+ * the full, unfiltered directory).
  *
  * State contract (P70-HOME-03): loading / vacuum / error / denied / offline /
  * ready come from the H1 `phase`. Per the H1 reviewer contract the phase is
@@ -461,6 +474,48 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
   )
 }
 
+// ─── POO-430 U4 — the default-view icon strip ───────────────────────────────
+
+/**
+ * One icon-strip entry (space app, device-local app or space-saved row):
+ * a 42px icon tile over a two-line clamped name, the whole button opening
+ * the app through the caller's existing action. A Radix Tooltip floats the
+ * name + description (the name alone when no description exists); the tile
+ * chrome (iconUrl image, letter tile or glyph) is the caller's decision —
+ * the strip only owns the shared shape.
+ */
+function HomeAppStripItem({ testId, name, description, tile, onOpen }: {
+  testId: string
+  name: string
+  description?: string | null
+  tile: ReactNode
+  onOpen: () => void
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          data-testid={testId}
+          className="group flex w-[76px] shrink-0 flex-col items-center gap-[6px] rounded-[10px] p-[4px] outline-none transition-colors duration-150 hover:bg-foreground-5 focus-visible:bg-foreground-5"
+          onClick={onOpen}
+        >
+          <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px]">
+            {tile}
+          </span>
+          <span className="line-clamp-2 w-full text-center text-[12px] leading-[1.4] text-foreground-70">
+            {name}
+          </span>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" className="max-w-[240px]">
+        <p className="m-0 font-medium">{name}</p>
+        {description ? <p className="m-0 mt-[2px] opacity-80">{description}</p> : null}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
 // ─── The page ────────────────────────────────────────────────────────────────
 
 export function HomePage({ onEnterProject }: {
@@ -526,6 +581,13 @@ export function HomePage({ onEnterProject }: {
   // Local hide/restore updates the current directory immediately; usage
   // ranking stays fixed until the member returns to Home.
   const [hiddenVersion, setHiddenVersion] = useState(0)
+  // POO-430 U4: the apps region's view state — the DEFAULT view is the icon
+  // strip; the complete directory (toolbar/grid/我的应用 partition) expands
+  // in-home behind the「全部应用」link. Local and transient (not persisted —
+  // every mount lands on the strip), and toggling NEVER resets the
+  // search/filter state (the strip reads the full unfiltered directory; the
+  // expanded toolbar keeps its query).
+  const [appsDirectoryExpanded, setAppsDirectoryExpanded] = useState(false)
 
   const activeProductSpace = catalog.productSpace?.activeProductSpace
   const spaceKind = activeProductSpace?.kind ?? null
@@ -1292,6 +1354,15 @@ export function HomePage({ onEnterProject }: {
     // the stored records; returning to Home mounts a fresh directory order.
     [filteredEntries, sortMode, usage],
   )
+  // POO-430 U4: the strip reads the FULL directory (hidden rows excluded via
+  // `matchableEntries`) WITHOUT the toolbar's query/source filters — a
+  // leftover search from the expanded view must never shrink the default
+  // view's icons. Same sort discipline as the grid (usage ranks, name
+  // fallback) so the two views tell one consistent order.
+  const stripSpaceEntries = useMemo(
+    () => sortHomeAppDirectory(matchableEntries, sortMode, usage),
+    [matchableEntries, sortMode, usage],
+  )
 
   // Open handler: the fail-closed gate demanded by the H1 reviewer contract.
   // A cached row NEVER carries launch authority: offline/denied/error phases
@@ -1543,6 +1614,16 @@ export function HomePage({ onEnterProject }: {
   // local list keeps the page out of the merged vacuum.
   const bothPartitionsEmpty = directoryEmpty && !directoryRejected
     && myAppsReady && myApps.state.apps.length === 0 && localApps.length === 0
+  // POO-430 U4: the「全部应用」link renders only while the directory holds
+  // ANY app (space app, device-local or space-saved) — an empty strip speaks
+  // through the strip-empty face and needs no directory to expand into. The
+  // strip-empty face is the default-view twin of the merged vacuum below:
+  // the same verified-empty contract (an honest claim only, never over a
+  // loading/failed/rejected partition), with the merged component itself
+  // kept for the expanded view.
+  const hasAnyAppsForStrip = matchableEntries.length > 0
+    || localApps.length > 0
+    || myApps.state.apps.length > 0
 
   // POO-340 re-review: the space list's loading / failure faces render in TWO
   // spots — before the grid for the no-local case and after it (in the space
@@ -1582,6 +1663,68 @@ export function HomePage({ onEnterProject }: {
       </div>
     )
   }
+
+  // POO-430 U4: the app-directory state banners (denied / offline / the
+  // stale-catalog refresh warning) render in BOTH views — above the icon
+  // strip in the default view, between the toolbar and the grid in the
+  // expanded directory, exactly where they sat pre-U4.
+  const directoryBanners = (
+    <>
+      {phase === 'denied' && (
+        <div
+          className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+          data-testid="home-restricted-banner"
+        >
+          <span>{t('homeApps.organization.accessError')}</span>
+          <button
+            type="button"
+            data-testid="home-directory-denied-retry"
+            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+            disabled={catalog.state.refreshing}
+            onClick={() => { void catalog.sync(true) }}
+          >
+            {t('homeApps.actions.tryAgain')}
+          </button>
+        </div>
+      )}
+      {phase === 'offline' && (
+        <div
+          className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          data-testid="home-directory-offline-banner"
+        >
+          <span>{t('homeApps.organization.offlineWarning')}</span>
+          <button
+            type="button"
+            data-testid="home-directory-offline-retry"
+            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+            disabled={catalog.state.refreshing}
+            onClick={() => { void catalog.sync(true) }}
+          >
+            {t('homeApps.actions.tryAgain')}
+          </button>
+        </div>
+      )}
+      {phase === 'error' && hasCachedCatalog && (
+        /* P70-HOME-03: a failed refresh over the retained cache must never
+        silently blank the directory — the stale-catalog banner explains the
+        state and carries the explicit retry. */
+        <div
+          className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          data-testid="home-directory-stale-banner"
+        >
+          <span>{t('homeApps.organization.refreshWarning')}</span>
+          <button
+            type="button"
+            data-testid="home-directory-stale-retry"
+            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            onClick={() => { void catalog.sync(true) }}
+          >
+            {t('homeApps.actions.tryAgain')}
+          </button>
+        </div>
+      )}
+    </>
+  )
 
   return (
     // Frozen POO-41 `.main` mirror: the centered 1260px column with the
@@ -2189,28 +2332,153 @@ export function HomePage({ onEnterProject }: {
       read from the tab shell (a local fact, independent of the catalog
       phases). */}
 
-      {/* POO-196 R3 (P1): the「应用」分区标题 marks the app region so the
-      project section above and the app toolbar below have clearly scoped
-      labels — search/source/sort keep applying to Apps ONLY. POO-245
-      (HOME-UI-06): the former manage-skills header entry is hidden by
-      product decision (2026-12-02) — the ProductSpaceSkillsDialog component
-      stays, waiting to be re-wired after a redesign. */}
-      {catalog.productSpace && (
+      {/* ── POO-430 U4 — the apps region, default view ─────────────────────
+      The「应用」icon strip: title + hint with the「全部应用」text link
+      (rendered ONLY while the directory holds any app — space app,
+      device-local or space-saved), then the horizontally scrollable icon
+      row (space apps first; a「我的」group with the device-local and
+      space-saved rows behind a vertical rule; personal spaces render the
+     「我的」group only). The honest strip-empty face replaces the merged
+      vacuum here; the merged component itself stays with the expanded
+      directory. POO-245 (HOME-UI-06): the former manage-skills header
+      entry stays hidden by product decision (2026-12-02). */}
+      {!appsDirectoryExpanded && directoryBanners}
+
+      {catalog.productSpace && !appsDirectoryExpanded && (
+        <section className="mb-[36px]" data-testid="home-apps-strip">
+          <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
+              {/* The strip header keeps the long-standing home-apps-title
+              marker; the old home.apps.title key is superseded by the
+              sectionTitle/sectionHint pair. */}
+              <h2
+                className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
+                data-testid="home-apps-title"
+              >
+                {t('home.apps.sectionTitle')}
+              </h2>
+              <span className="text-[12px] leading-[1.5] text-foreground-60">
+                {t('home.apps.sectionHint')}
+              </span>
+            </div>
+            {hasAnyAppsForStrip && (
+              <button
+                type="button"
+                data-testid="home-apps-open-all"
+                className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+                onClick={() => setAppsDirectoryExpanded(true)}
+              >
+                {t('home.apps.openAll')}
+                <ChevronRight className="size-[14px]" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          {bothPartitionsEmpty ? (
+            /* The verified-empty claim (never over a loading/failed/
+            rejected partition, never with a banner active — those phases
+            are mutually exclusive with the empty phase this reads). */
+            <p
+              className="m-0 rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
+              data-testid="home-apps-strip-empty"
+            >
+              {t('home.apps.stripEmpty')}
+            </p>
+          ) : hasAnyAppsForStrip && (
+            <TooltipProvider delayDuration={300}>
+              <div className="-mx-[4px] flex items-start gap-[8px] overflow-x-auto px-[4px] pb-[4px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {spaceKind !== 'personal' && stripSpaceEntries.map((entry) => (
+                  <HomeAppStripItem
+                    key={entry.identityKey}
+                    testId={`home-apps-strip-item-${entry.app.id}`}
+                    name={entry.app.name}
+                    description={entry.app.description}
+                    tile={entry.app.iconUrl
+                      ? <img src={entry.app.iconUrl} alt="" className="size-full object-cover" />
+                      : (
+                        <span className={'grid size-full place-items-center text-[17px] font-semibold text-white ' + tileColorForName(entry.app.name)}>
+                          {tileInitialForName(entry.app.name)}
+                        </span>
+                      )}
+                    onOpen={() => handleOpenApp(entry)}
+                  />
+                ))}
+                {(localApps.length > 0 || myApps.state.apps.length > 0) && (
+                  <div className="flex shrink-0 items-start gap-[8px] border-l border-border pl-[12px]">
+                    <span
+                      className="whitespace-nowrap pt-[14px] text-[12px] leading-[1.4] text-muted-foreground"
+                      data-testid="home-apps-strip-mine-label"
+                    >
+                      {t('home.apps.mineGroup')}
+                    </span>
+                    {/* The mine group keeps each row's OWN established face:
+                    the device-local Shapes glyph tile and the space-saved
+                    letter tile (both on the accent-soft ground their cards
+                    use), sized exactly like the space-app tiles. */}
+                    {localApps.map((app) => (
+                      <HomeAppStripItem
+                        key={`local-${app.id}`}
+                        testId={`home-apps-strip-item-${app.id}`}
+                        name={pinnedCanvasAppLabel(app, t)}
+                        tile={(
+                          <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
+                            <Shapes className="size-[18px]" aria-hidden="true" />
+                          </span>
+                        )}
+                        onOpen={() => openApp(app)}
+                      />
+                    ))}
+                    {myApps.state.apps.map((app) => (
+                      <HomeAppStripItem
+                        key={app.appId}
+                        testId={`home-apps-strip-item-${app.appId}`}
+                        name={app.name}
+                        tile={(
+                          <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
+                            <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>
+                          </span>
+                        )}
+                        onOpen={() => { void handleOpenMyApp(app) }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </TooltipProvider>
+          )}
+        </section>
+      )}
+
+      {/* ── POO-430 U4 — the apps region, expanded in-home directory ──────
+      The complete directory view behind「全部应用」: header (collapse link
+      back to the strip) → toolbar → banners → shared grid with its
+      restore/vacuum faces → 「我的应用」 partition → confirm dialogs.
+      Everything below keeps its pre-U4 JSX and semantics verbatim; the
+      expansion never resets the search/filter state. */}
+      {catalog.productSpace && appsDirectoryExpanded && (
         <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
           <h2
             className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
-            data-testid="home-apps-title"
+            data-testid="home-all-apps-title"
           >
-            {t('home.apps.title')}
+            {t('home.allApps.title')}
           </h2>
+          <button
+            type="button"
+            data-testid="home-apps-collapse"
+            className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+            onClick={() => setAppsDirectoryExpanded(false)}
+          >
+            {t('home.apps.collapseAll')}
+          </button>
         </div>
       )}
 
       {/* Prototype `.r14-toolbar`: search + source filter + sort. Hidden when
       the directory cannot be verified AND nothing cached is retained (a
       refresh failure over a retained cache keeps the toolbar usable over the
-      stale rows), matching the prototype LOAD-FAIL state. */}
-      {catalog.productSpace && (phase !== 'error' || hasCachedCatalog) && (
+      stale rows), matching the prototype LOAD-FAIL state. U4: expanded-view
+      only — the strip above reads the full unfiltered directory. */}
+      {catalog.productSpace && appsDirectoryExpanded && (phase !== 'error' || hasCachedCatalog) && (
         <div
           className="mb-[24px] flex flex-wrap items-end gap-[16px]"
           data-testid="home-directory-toolbar"
@@ -2253,60 +2521,9 @@ export function HomePage({ onEnterProject }: {
         </div>
       )}
 
-      {phase === 'denied' && (
-        <div
-          className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
-          data-testid="home-restricted-banner"
-        >
-          <span>{t('homeApps.organization.accessError')}</span>
-          <button
-            type="button"
-            data-testid="home-directory-denied-retry"
-            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
-            disabled={catalog.state.refreshing}
-            onClick={() => { void catalog.sync(true) }}
-          >
-            {t('homeApps.actions.tryAgain')}
-          </button>
-        </div>
-      )}
-      {phase === 'offline' && (
-        <div
-          className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
-          data-testid="home-directory-offline-banner"
-        >
-          <span>{t('homeApps.organization.offlineWarning')}</span>
-          <button
-            type="button"
-            data-testid="home-directory-offline-retry"
-            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
-            disabled={catalog.state.refreshing}
-            onClick={() => { void catalog.sync(true) }}
-          >
-            {t('homeApps.actions.tryAgain')}
-          </button>
-        </div>
-      )}
-      {phase === 'error' && hasCachedCatalog && (
-        /* P70-HOME-03: a failed refresh over the retained cache must never
-        silently blank the directory — the stale-catalog banner explains the
-        state and carries the explicit retry. */
-        <div
-          className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
-          data-testid="home-directory-stale-banner"
-        >
-          <span>{t('homeApps.organization.refreshWarning')}</span>
-          <button
-            type="button"
-            data-testid="home-directory-stale-retry"
-            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
-            onClick={() => { void catalog.sync(true) }}
-          >
-            {t('homeApps.actions.tryAgain')}
-          </button>
-        </div>
-      )}
+      {appsDirectoryExpanded && directoryBanners}
 
+      {appsDirectoryExpanded && (
       <section>
         <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
           {/* POO-205 Catalog v2: no built-in cards here anymore — the Polo
@@ -2569,6 +2786,7 @@ export function HomePage({ onEnterProject }: {
           </div>
         )}
       </section>
+      )}
 
       {/* POO-205 (Q7/Q11) 「我的应用」分区 — AFTER the shared directory
       (C11/R15 IA order): the partition sits AFTER the shared app grid so
@@ -2583,8 +2801,11 @@ export function HomePage({ onEnterProject }: {
       in personal AND enterprise spaces alike; only the publish entry stays
       enterprise-only. POO-340 visibility: the partition renders when the
       member is signed in to a space OR at least one device-local app
-      exists (signed-out homes keep their local re-open entry). */}
-      {(myApps.scope || localApps.length > 0) && (
+      exists (signed-out homes keep their local re-open entry).
+      POO-430 U4: the partition is EXPANDED-view content — the default
+      view's strip carries the same rows as its「我的」group (title and
+      count badge stay here). */}
+      {appsDirectoryExpanded && (myApps.scope || localApps.length > 0) && (
         <section className="mb-[36px]" data-testid="home-my-apps">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <div className="flex min-w-0 items-center gap-[10px]">

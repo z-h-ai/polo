@@ -11,6 +11,7 @@ import type {
 import { createLocalAppScopeKey } from '@polo-ai/shared/protocol'
 import {
   BUILTIN_APP_DEFINITIONS,
+  type AppDefinition,
 } from '../../../../shared/tab-browser-types'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
@@ -225,6 +226,48 @@ function viewRerender() {
   homeRerender(homeTree())
 }
 
+// ── POO-430 U4 mount posture ────────────────────────────────────────────────
+// The complete directory (toolbar, grid, hide/restore, faces, partition)
+// renders inside the EXPANDED apps view. Most suites below expand right
+// after mount; scenarios whose directory holds NO app at all (vacuums,
+// uncached failure, full rejection) can never grow the「全部应用」link —
+// they seed a temporary device-local app to expand with and then restore
+// the BUILTIN list (the expansion is component state and survives the swap).
+
+const EXPAND_SEED_APP: AppDefinition = {
+  id: 'gen-ui-app-expand-seed',
+  name: 'Expand Seed',
+  url: 'https://expand-seed.example',
+  type: 'webapp',
+  createdAt: 1,
+  order: 0,
+}
+
+async function expandAppsDirectory() {
+  await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+  fireEvent.click(screen.getByTestId('home-apps-open-all'))
+  await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+}
+
+/** Mounts Home with a seeded strip app (over a committed but EMPTY catalog),
+ * expands, then swaps in `scenario` (restoring the BUILTIN installedApps
+ * unless told to keep the seed). */
+async function renderExpandedForScenario(
+  scenario: () => void,
+  options: { keepSeed?: boolean } = {},
+) {
+  installedApps = [{ ...EXPAND_SEED_APP }]
+  appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+  const view = renderHome()
+  await expandAppsDirectory()
+  act(() => {
+    installedApps = options.keepSeed ? [{ ...EXPAND_SEED_APP }] : [...BUILTIN_APP_DEFINITIONS]
+    scenario()
+    viewRerender()
+  })
+  return view
+}
+
 function enterpriseCatalogWith(
   apps: CatalogApp[],
   overrides: Partial<AppCatalogCacheEntry> = {},
@@ -391,11 +434,13 @@ function directoryUninstallButton(identityKey: string): HTMLElement {
 
 describe('HomePage complete directory (POO-70 H3)', () => {
   it('POO-205 Catalog v2: renders no built-in cards — no Polo assistant, no knowledge base', async () => {
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
-    renderHome()
-    await act(async () => {})
+    // U4: the partition is expanded-view content — the seeded strip app makes
+    //「全部应用」exist, then the scenario restores the empty directory.
+    await renderExpandedForScenario(() => {
+      appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+    })
 
-    expect(screen.getByTestId('home-apps-title')).toBeTruthy()
+    expect(screen.getByTestId('home-all-apps-title')).toBeTruthy()
     expect(screen.queryByTestId('home-quick-entry-polo')).toBeNull()
     expect(screen.queryByTestId('home-quick-entry-knowledge-base')).toBeNull()
     // The 我的应用 partition is present with its own vacuum (the myapps RPC
@@ -420,6 +465,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
 
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(7)
     })
@@ -442,6 +488,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     ]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
     })
@@ -482,6 +529,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     ]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(3)
     })
@@ -509,6 +557,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const resolveLaunch = jest.fn(async () => resolvedLaunch(apps[2]!))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps), { resolveLaunch })
     const visit = renderHome()
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(3)
     })
@@ -529,6 +578,8 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.getAllByTestId('home-directory-app')[0]?.textContent).toContain('alpha App')
     visit.unmount()
     renderHome()
+    // U4: a remount lands on the strip — expand again before reading the grid.
+    await expandAppsDirectory()
     await waitFor(() => {
       const cards = screen.getAllByTestId('home-directory-app')
       if (!cards[0]?.textContent?.includes('Bravo App')) {
@@ -589,6 +640,11 @@ describe('HomePage complete directory (POO-70 H3)', () => {
   })
 
   it('P70-HOME-03: keeps the app region visible while the current Catalog is loading or failed, retry stays explicit', async () => {
+    // U4: the strip header (home-apps-title) proves the app region stays
+    // alive in the DEFAULT view; the loading/retry faces live in the
+    // expanded directory — the seeded strip app makes the link exist over an
+    // app-less phase.
+    installedApps = [{ ...EXPAND_SEED_APP }]
     appCatalogHook = hookWithCatalog(
       enterpriseCatalogWith([]),
       {},
@@ -597,6 +653,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const loading = renderHome()
     await act(async () => {})
     expect(screen.getByTestId('home-apps-title')).toBeTruthy()
+    await expandAppsDirectory()
     expect(screen.getByTestId('home-directory-loading')).toBeTruthy()
     loading.unmount()
 
@@ -609,6 +666,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     renderHome()
     await act(async () => {})
     expect(screen.getByTestId('home-apps-title')).toBeTruthy()
+    await expandAppsDirectory()
     expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy()
     expect(screen.getByText('Could not load the Apps of this space')).toBeTruthy()
 
@@ -619,6 +677,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
   })
 
   it('P70-HOME-03: an honest personal vacuum and an explicit enterprise no-distribution vacuum', async () => {
+    // U4: the vacuum faces live in the expanded directory; the seeded strip
+    // app grows the「全部应用」link over an app-less directory.
+    installedApps = [{ ...EXPAND_SEED_APP }]
     const personalHook = hookWithCatalog(enterpriseCatalogWith([]))
     personalHook.productSpace.activeProductSpace = {
       id: 'organization-a',
@@ -627,23 +688,25 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     }
     appCatalogHook = personalHook
     const personalView = renderHome()
-    await act(async () => {})
+    await expandAppsDirectory()
     expect(screen.getByTestId('home-directory-empty-personal')).toBeTruthy()
     expect(screen.queryByTestId('home-directory-empty-enterprise')).toBeNull()
     personalView.unmount()
 
     // Enterprise vacuum: "not distributed yet" — never the personal copy.
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
-    renderHome()
-    await act(async () => {})
+    const enterpriseView = renderHome()
+    await expandAppsDirectory()
     expect(screen.getByTestId('home-directory-empty-enterprise')).toBeTruthy()
     expect(screen.queryByTestId('home-directory-empty-personal')).toBeNull()
+    enterpriseView.unmount()
   })
 
   it('P70-HOME-03: a fully-rejected directory is NOT a vacuum — the rejection feedback shows with an explicit retry', async () => {
     // All rows refused consumer-side: a PERSONAL space whose only entry
     // carries an enterprise_import source (space-kind mismatch) is refused
     // wholesale — the entries stay empty while the rejection is recorded.
+    // U4: the rejection face renders in the expanded directory (seeded link).
     const refusedApp = workApp('rej-1', 'Refused App', 0, {
       catalogSources: [{ kind: 'enterprise_import', name: 'Foreign Org' }],
     })
@@ -654,8 +717,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       name: 'My Space',
     }
     appCatalogHook = personalHook
+    installedApps = [{ ...EXPAND_SEED_APP }]
     renderHome()
-    await act(async () => {})
+    await expandAppsDirectory()
     expect(screen.getByTestId('home-directory-rejected')).toBeTruthy()
     expect(screen.queryByTestId('home-directory-empty-personal')).toBeNull()
     expect(screen.queryByTestId('home-directory-empty-enterprise')).toBeNull()
@@ -671,6 +735,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       { accessMode: 'offline' },
     )
     renderHome()
+    // U4: the cached row renders in the expanded directory (the strip also
+    // lists it in the default view).
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getByTestId('home-directory-offline-banner')).toBeTruthy()
     })
@@ -701,6 +768,8 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       { errorCode: 'NETWORK_ERROR' },
     )
     renderHome()
+    // U4: the retained rows render in the expanded directory.
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getByTestId('home-directory-stale-banner')).toBeTruthy()
     })
@@ -737,6 +806,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     ]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(7)
     })
@@ -761,6 +831,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const app = workApp('f082-report', 'Report Builder', 0)
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([app]))
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1))
     const search = screen.getByTestId('home-directory-search')
     fireEvent.change(search, { target: { value: 'Report Builder' } })
@@ -777,6 +848,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const otherApp = workApp('f082-other-source', 'Other Source App', 1)
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([app, otherApp]))
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2))
     const source = screen.getByTestId('home-directory-source')
     await chooseOption(source, 'catalog:all')
@@ -792,6 +864,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const appB = workApp('hide-b', 'Hideable App B', 1)
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([appA, appB]))
     renderHome()
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
     })
@@ -873,6 +946,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([app]), { resolveLaunch })
 
     renderHome()
+    await expandAppsDirectory()
     fireEvent.click(directoryCard(dirKeyFor(app)))
 
     await waitFor(() => {
@@ -911,6 +985,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     )
 
     renderHome()
+    await expandAppsDirectory()
     fireEvent.click(directoryCard(dirKeyFor(app)))
 
     await waitFor(() => {
@@ -960,6 +1035,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     )
 
     renderHome()
+    // U4: the tombstone card renders in the expanded directory (the strip
+    // lists it in the default view).
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getByText('Removed App')).toBeTruthy()
     })
@@ -1022,6 +1100,11 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       name: 'My Space',
     }
     appCatalogHook = personalHook
+    // U4: a personal strip carries ONLY the「我的」group (no space apps), and
+    // this scenario has none — the seeded device-local app grows the
+    //「全部应用」link so the expanded directory can mount; the tile is
+    // irrelevant to the lost/dual-source assertions below.
+    installedApps = [{ ...EXPAND_SEED_APP }]
 
     // C2 relations: circle-b is LEFT (expired) — its authorization is lost.
     const { MemberCircleResourceProvider } = await import('@/context/MemberCircleResourceContext')
@@ -1074,6 +1157,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       },
     ))
 
+    // U4: the row renders in the expanded directory (a personal strip has no
+    // space-app group) — expand first via the seeded「全部应用」link.
+    await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getByText('乙独占看板')).toBeTruthy()
     })
@@ -1097,6 +1183,9 @@ describe('HomePage A→B ProductSpace isolation (R39)', () => {
     const appA = workApp('ctx-a-app', 'Scope A App', 0)
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([appA]))
     const view = renderHome()
+    // U4: the source line lives in the expanded grid (the strip shows the
+    // name only).
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByText('Scope A App')).toBeTruthy())
     expect(screen.getByTestId('home-app-hub').textContent).toContain('Scope A App Source')
 
@@ -1157,6 +1246,7 @@ describe('HomePage A→B ProductSpace isolation (R39)', () => {
     const resolveLaunch = jest.fn(async () => resolvedLaunch(appA))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([appA]), { resolveLaunch })
     const view = renderHome()
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByText('Usage A App')).toBeTruthy())
 
     // Open A's app: the record lands in A's context store only.

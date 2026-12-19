@@ -236,23 +236,29 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
     )
 
     render(tree)
-    // Home rendered on the production hook (POO-205: the app region title +
-    // the 我的应用 partition mount instead of the retired Polo assistant card).
+    // Home rendered on the production hook (POO-205: the app region title —
+    // since POO-430 U4 the strip header — mounts instead of the retired Polo
+    // assistant card; the 我的应用 partition is expanded-view content and is
+    // asserted after the catalog hydration + expansion below).
     await waitFor(() => {
       if (!screen.getByTestId('home-apps-title')) throw new Error('Home not mounted')
-      if (!screen.getByTestId('home-my-apps')) throw new Error('my-apps partition not mounted')
     })
     // Zero runtime-status IPC so far (mount + activation).
     expectRuntimeBoundaryIntact()
 
     // Explicit CATALOG barrier: release the gated real productSpaceGetCatalog
     // response and wait until the production hook hydrated the page — since
-    // H3 the home IS the complete directory, so the hydrated row renders
-    // directly on the page.
+    // H3 the home IS the complete directory; POO-430 U4 mounts it expanded
+    // (「全部应用」appears once the hydrated row exists).
     releaseCatalog!(rawCatalogResponse())
+    await waitFor(() => {
+      if (!screen.getByTestId('home-apps-open-all')) throw new Error('open-all link pending')
+    })
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     await waitFor(() => {
       if (!screen.getByTestId('home-directory-app')) throw new Error('catalog not hydrated')
     })
+    if (!screen.getByTestId('home-my-apps')) throw new Error('my-apps partition not mounted')
     expectRuntimeBoundaryIntact()
 
     // The directory row's identity comes from the REAL mapper's stable UI

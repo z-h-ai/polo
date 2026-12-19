@@ -55,15 +55,23 @@ let pmEnsureDefaultProject: jest.Mock
 // seams stand in here (the entry is never expected to fire in this suite).
 const enterKnownProjectEmptyState = jest.fn(async () => true)
 
+// POO-430 U4: mutable so the personal-subtitle test can seed a temporary
+// device-local app (an app-less directory grows no「全部应用」link to expand
+// the 我的应用 partition with).
+let installedAppsForTest: Array<Record<string, unknown>> = []
+function setInstalledAppsForTest(apps: Array<Record<string, unknown>>): void {
+  installedAppsForTest = apps
+}
+
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
-    installedApps: [],
+    installedApps: installedAppsForTest,
     openApp,
     removeApp: async () => {},
     isReady: true,
   }),
   useOptionalTabShell: () => ({
-    installedApps: [],
+    installedApps: installedAppsForTest,
     openApp,
     removeApp: async () => {},
     isReady: true,
@@ -1641,6 +1649,10 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
       productSpaceId: scope.productSpaceId,
       apps: [],
     })
+    // POO-430 U4: the 我的应用 partition is expanded-view content — seed a
+    // device-local app so「全部应用」exists, then expand (the personal
+    // directory itself is empty, so the seed is the only app on this home).
+    setInstalledAppsForTest([{ id: 'gen-ui-app-expand-seed', name: 'Expand Seed' }])
     render(personalHomeWithShell())
     await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
 
@@ -1653,6 +1665,8 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     // POO-430 U2: the hero lead is GONE — the greeting h1 replaced it.
     expect(screen.getByTestId('home-quick-access-section').textContent).not.toContain('把资料放进项目，随时开聊。')
     // 「我的应用」副标题（个人不带发布分句）。
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     await waitFor(() => expect(screen.getByTestId('home-my-apps')).toBeTruthy())
     expect(screen.getByTestId('home-my-apps').textContent).toContain('你在对话里做出来的应用。')
     expect(screen.getByTestId('home-my-apps').textContent).not.toContain('发布后空间成员可见')
