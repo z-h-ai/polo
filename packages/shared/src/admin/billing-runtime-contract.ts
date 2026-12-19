@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/billing/runtime-contract.ts
-// Source SHA-256: 9e8d04876a846689431ea3448fb514226f45374c28c0f5a09c59714e9ae73999
+// Source SHA-256: 60d59b1b91381b4c74047f0f8166af9afeb10af59007aaa19b9629e889deead8
 // Run backend scripts/sync-billing-runtime-contract.mjs --client <checkout>; do not edit.
 
 // Authority for the deployed billing runtime HTTP boundary. Client copies are
@@ -146,6 +146,9 @@ export const billingAssistantPreparationResponseSchema = billingRuntimeAdmission
   runId: billingExternalIdSchema,
 }).strict();
 // This describes only this attempt. It is NOT evidence that no earlier run exists.
+// Contract documentation plus a unit-test `safeParse` shape only: the prepare
+// route hand-assembles the refusal receipt into `details.assistantPreparation`
+// (`errorJson`) and never parses a response through this schema.
 export const billingAssistantStartRejectionSchema = z.object({
   runId: billingExternalIdSchema,
   requestId: billingExternalIdSchema,
