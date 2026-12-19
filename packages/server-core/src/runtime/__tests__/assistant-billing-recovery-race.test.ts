@@ -64,12 +64,13 @@ const admittedRequest = (requestId: string, runId?: string) => ({ request: { req
 test('a settle that fails after the response ended keeps the exact receipt and a restart settles it once', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'polo-billing-settle-fail-'))
   const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', accountId: randomUUID(), productSpaceId: randomUUID(), adminOrigin: 'https://fixture.invalid' }
-  let settles = 0, inspections = 0, finishes = 0
+  let settles = 0, reports = 0, inspections = 0, finishes = 0
   try {
     const transport: AssistantBillingTransport = {
       capabilities: async () => ({ preparation: false, recovery: false, settlement: true }),
       start: async () => {},
       admit: async (_scope, _runId, admission) => admittedRequest(admission.requestId),
+      report: async () => { reports += 1; throw new Error('the advertised contract settles instead') },
       settle: async () => { settles += 1; if (settles === 1) throw new Error('channel dropped after the response ended'); return { settlement: 'confirmed' } },
       inspect: async () => { inspections += 1; return { settlement: 'confirmed' } },
       finish: async () => { finishes += 1 },
@@ -90,6 +91,7 @@ test('a settle that fails after the response ended keeps the exact receipt and a
     // no re-inspection of a receipt it can settle directly, no legacy finish.
     await new AssistantBillingCoordinator(outbox, () => transport).recover(scope.accountId, scope.adminOrigin)
     expect(settles).toBe(2)
+    expect(reports).toBe(0)
     expect(inspections).toBe(0)
     expect(finishes).toBe(0)
     expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
@@ -105,7 +107,7 @@ test('a restart settles a legacy root entry and a deferred admitted entry in pla
   const admittedDir = join(root, 'admitted')
   const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', accountId: randomUUID(), productSpaceId: randomUUID(), adminOrigin: 'https://fixture.invalid' }
   const facts = factsOf()
-  let settles = 0
+  let settles = 0, reports = 0
   const settledRunIds: string[] = []
   try {
     const outbox = new BillingOutbox<AssistantBillingJournalScope>(root)
@@ -119,6 +121,7 @@ test('a restart settles a legacy root entry and a deferred admitted entry in pla
       prepare: async (_scope, runId, input) => admittedRequest(input.requestId, runId),
       start: async () => {},
       admit: async () => { throw new Error('the advertised contract prepares instead') },
+      report: async () => { reports += 1; throw new Error('the advertised contract settles instead') },
       settle: async (_scope, runId) => { settles += 1; settledRunIds.push(runId); return { settlement: 'confirmed' } },
       inspect: async () => { throw new Error('no admission-phase entry may remain') },
       finish: async () => { throw new Error('a settled contract never pays the legacy finish') },
@@ -133,6 +136,7 @@ test('a restart settles a legacy root entry and a deferred admitted entry in pla
     // A restart (a fresh coordinator with empty live state) settles both once.
     await new AssistantBillingCoordinator(outbox, () => transport, Date.now, Math.random, admitted).recover(scope.accountId, scope.adminOrigin)
     expect(settles).toBe(2)
+    expect(reports).toBe(0)
     expect(settledRunIds.slice().sort()).toEqual([legacyRunId, lease.runId].sort())
     expect(journalFiles(root)).toHaveLength(0)
     expect(journalFiles(admittedDir)).toHaveLength(0)
