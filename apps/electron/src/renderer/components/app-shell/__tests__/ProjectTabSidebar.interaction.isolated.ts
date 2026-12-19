@@ -808,15 +808,17 @@ describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
 })
 
 // =============================================================================
-// Part E — POO-430 U3: the home ⋯ menu's settings intent lands here. The menu
-// enqueues { projectId, intent: 'settings', nonce } into
+// Part E — POO-430 U3 + Fix-C: the home ⋯ menu's settings intent lands here.
+// The menu enqueues { projectId, intent: 'settings', nonce } into
 // projectPanelIntentAtom and enters the project; THIS sidebar (mounted only
-// for the active project tab) consumes the matching intent and opens its
-// settings dialog.
+// for the active project tab) PEEKS the matching intent (no clear — Fix-C)
+// and opens its settings dialog. Because the atom survives the peek, the
+// landing remount re-runs the effect and the dialog is RESTORED — the
+// consume-on-read design lost it (POO-430 live journey race).
 // =============================================================================
 
-describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
-  it('匹配项目的 settings intent → 弹窗打开、原子被消费清空', async () => {
+describe('ProjectTabSidebar settings intent peek (POO-430 U3 / Fix-C)', () => {
+  it('匹配项目的 settings intent → 弹窗打开、原子保留（peek 不清空，落地重挂载可恢复）', async () => {
     const { getDefaultStore } = await import('jotai')
     const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
     const store = getDefaultStore()
@@ -826,12 +828,13 @@ describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
 
     act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
     await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
-    // The intent is consumed, not left pending.
-    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    // POO-430 Fix-C: the intent STAYS pending — the TTL clock, not the
+    // consumer, retires it.
+    expect(store.get(projectPanelIntentAtom)).toMatchObject({ projectId: SCOPE.projectId, intent: 'settings' })
     store.set(projectPanelIntentAtom, null)
   })
 
-  it('别的项目/别的意图的 intent 不被消费：弹窗不开、原子原样保留（正当的消费者仍能看到）', async () => {
+  it('别的项目/别的意图的 intent 不被 peek：弹窗不开、原子原样保留（正当的消费者仍能看到）', async () => {
     const { getDefaultStore } = await import('jotai')
     const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
     const store = getDefaultStore()
@@ -853,7 +856,7 @@ describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
     // The matching settings intent still lands after both mismatches.
     act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
     await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
-    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    expect(store.get(projectPanelIntentAtom)).toMatchObject({ projectId: SCOPE.projectId, intent: 'settings' })
     store.set(projectPanelIntentAtom, null)
   })
 
@@ -870,16 +873,17 @@ describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
     // The name input OWNS the focus: the rename entry lands with the caret
     // in the field it renames.
     expect(screen.getByTestId('project-settings-name')).toBe(document.activeElement as HTMLElement)
-    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    expect(store.get(projectPanelIntentAtom)).toMatchObject({ projectId: SCOPE.projectId, intent: 'settings', focus: 'name' })
     store.set(projectPanelIntentAtom, null)
   })
 
   it('POO-430 Fix-B：不带 focus 的 intent（项目设置）→ 弹窗照常打开（Radix 默认初始焦点行为不变）', async () => {
     // The PLAIN open's observable contract at this level: the dialog opens
-    // from the intent, the atom is consumed, and nothing of OURS moves the
-    // focus. (Radix's own initial focus lands on the first focusable field —
-    // the name input — on EVERY open, hint or not; the hint-driven focus is
-    // pinned component-level in the ProjectSettingsView case below.)
+    // from the intent, the atom keeps the focus-less intent pending, and
+    // nothing of OURS moves the focus. (Radix's own initial focus lands on
+    // the first focusable field — the name input — on EVERY open, hint or
+    // not; the hint-driven focus is pinned component-level in the
+    // ProjectSettingsView case below.)
     const { getDefaultStore } = await import('jotai')
     const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
     const store = getDefaultStore()
@@ -890,7 +894,7 @@ describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
     act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
     await new Promise(resolve => setTimeout(resolve, 200))
     await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
-    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    expect(store.get(projectPanelIntentAtom)?.focus).toBeUndefined()
     store.set(projectPanelIntentAtom, null)
   })
 
@@ -910,7 +914,36 @@ describe('ProjectTabSidebar settings intent consumption (POO-430 U3)', () => {
 
     act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
     await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
-    expect(store.get(projectPanelIntentAtom)).toBeNull()
+    expect(store.get(projectPanelIntentAtom)).toMatchObject({ projectId: SCOPE.projectId, intent: 'settings' })
+    store.set(projectPanelIntentAtom, null)
+  })
+
+  it('POO-430 Fix-C：卸载重挂后同一 intent 再 peek 命中 → 弹窗恢复打开（落地重挂载不再丢面板）', async () => {
+    // The Fix-C core at the component level: the first mount peeks + opens;
+    // a REMOUNT (the landing re-render that used to lose a consumed panel
+    // state) re-peeks the still-pending atom and restores the dialog. The
+    // atom is never cleared by the consumer — only the 10s TTL clock or an
+    // explicit clear retires it.
+    const { getDefaultStore } = await import('jotai')
+    const { enqueueProjectPanelIntent, projectPanelIntentAtom } = await import('@/atoms/project-panel-intents')
+    const store = getDefaultStore()
+    store.set(projectPanelIntentAtom, null)
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+
+    act(() => { enqueueProjectPanelIntent(store, SCOPE.projectId, 'settings') })
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+
+    // Tear the sidebar down (the landing remount's unmount) and mount a
+    // fresh one against the SAME store — the intent is still pending.
+    cleanup()
+    expect(screen.queryByTestId('project-settings-view')).toBeNull()
+    expect(store.get(projectPanelIntentAtom)).toMatchObject({ projectId: SCOPE.projectId, intent: 'settings' })
+
+    await renderSidebar()
+    await waitFor(() => expect(screen.getByTestId('project-tab-name').textContent).toBe('华东区资料库'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    expect(store.get(projectPanelIntentAtom)).toMatchObject({ projectId: SCOPE.projectId, intent: 'settings' })
     store.set(projectPanelIntentAtom, null)
   })
 })
