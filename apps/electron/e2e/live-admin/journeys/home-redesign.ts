@@ -934,7 +934,7 @@ async function stepSendFirstMessage(ctx: RunContext): Promise<boolean> {
 async function stepContinueCard(ctx: RunContext): Promise<boolean> {
   return runStep(ctx, 'continue-card', async (stepDir) => {
     await goHome(ctx.main)
-    const facts = await readHomeFacts(ctx.main)
+    let facts = await readHomeFacts(ctx.main)
     // 目录快照异步到位（POO-245 缓存直出 + 后台刷新 1–2s 延迟）：轮询等
     // 验收项目出现在目录里，超时才判 PROJECT_NOT_IN_DIRECTORY。
     const projectId = await waitForProjectInDirectory(ctx.main, ctx.projectName)
@@ -951,11 +951,31 @@ async function stepContinueCard(ctx: RunContext): Promise<boolean> {
     if (!cardPresent) {
       return { passed: false, code: 'CONTINUE_CARD_MISSING_OR_OTHER_PROJECT', project_id: projectId, continue_card_id: facts.continue_card_id, facts }
     }
+    // 横卡项目名滞后（真机实证：建项目后 2s 读到刷新前的旧项目 CONTINUE_NAME_MISMATCH，
+    // 稍后横卡自行跟上——缓存直出的目录快照滞后 1–2s，单次读断言太早）：轮询读横卡
+    // 项目名，每 500ms 一次至多 15s；在约 5s 与 10s 处各回首页刷新一次（goHome 点
+    // topbar-home-tab + 等 800ms，同 waitForWorkCardWithRefresh 做法）。名字对上（名字
+    // 元素首次渲染出目标项目）即继续其余断言；15s 仍不匹配才 FAIL，结果 JSON 记最终
+    // 读到的名字。
+    const nameDeadline = Date.now() + 15_000
+    const nameRefreshAt = [Date.now() + 5_000, Date.now() + 10_000]
+    let nameRefreshed = 0
+    let nameOk = facts.continue_name === ctx.projectName
+    while (!nameOk && Date.now() < nameDeadline) {
+      if (nameRefreshed < nameRefreshAt.length && Date.now() >= nameRefreshAt[nameRefreshed]) {
+        nameRefreshed++
+        await goHome(ctx.main).catch(() => undefined)
+        await sleep(800)
+      } else {
+        await sleep(500)
+      }
+      facts = await readHomeFacts(ctx.main)
+      nameOk = facts.continue_name === ctx.projectName
+    }
     const kickerExpected = requireKey(ctx.bundle, 'home.continue.kicker')
     const lastPrefix = requireKey(ctx.bundle, 'home.continue.lastPrefix')
     const kickerOk = facts.continue_kicker === kickerExpected
     const lastOk = (facts.continue_last_text ?? '').startsWith(lastPrefix)
-    const nameOk = facts.continue_name === ctx.projectName
     // 成员数行只在 directory 知道 >1 位成员时渲染（产品规则：单人项目「1 位成员」不渲染）；
     // 新建项目通常只有自己 → 记录事实不强判，报告注明。
     const memberText = facts.continue_member_text
