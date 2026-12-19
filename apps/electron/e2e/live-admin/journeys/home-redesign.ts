@@ -63,8 +63,18 @@ const LOG_PREFIX = '[home-redesign-journey]'
 const STAGING_HOSTNAME = 'staging.admin.z-h-ai.com'
 const STEP_SCHEMA_VERSION = 1
 
-/** 发进新项目会话的短消息（等回复完成；会话标题通常取首条消息，继续卡「上次」行可对上）。 */
-const ACCEPTANCE_MESSAGE = '验收：首页继续卡'
+/**
+ * 发进新项目会话的首条消息（按 locale 语言选择；等回复完成，会话标题通常取首条消息）。
+ * 自包含、一句话能答完、明令不追问不调工具——真机首跑（staging 模型）把任务型文案
+ * 「验收：首页继续卡」当成任务，反问了一张交互问题卡，轮次停在等人回答、永不结束，
+ * 被误判 TURN_TIMEOUT；自包含问句从源头避免。
+ */
+export function acceptanceMessage(language: string): string {
+  const base = language.toLowerCase().split('-')[0] ?? ''
+  return base === 'zh'
+    ? '请直接用一句话回答：1+1 等于几？不要提问、不要调用任何工具。'
+    : 'Answer with a single short sentence: what is 1+1? Do not ask any questions and do not call any tools.'
+}
 
 /** 创建的验收项目名（默认带时间戳，保证目录里唯一、断言可按名定位）。 */
 function defaultProjectName(now = new Date()): string {
@@ -76,7 +86,7 @@ function defaultProjectName(now = new Date()): string {
 export const HOME_SELECTORS = {
   /** 页面根（整页截图与「成员行不存在」扫描的范围）。 */
   homeHub: '[data-testid="home-app-hub"]',
-  /** hero 问候语（POO-430 U2 起同时是页面唯一 h1）。 */
+  /** hero 问候语（页面合法地有多个 h1——侧栏「所有会话」、顶栏空间名都是 h1；hero 只是其一）。 */
   heroTitle: '[data-testid="home-directory-title"]',
   heroSection: '[data-testid="home-quick-access-section"]',
   /** 个人空间的圈子入口（个人口吻的结构信号，enterprise 不渲染）。 */
@@ -555,6 +565,23 @@ async function readHomeFacts(main: CdpSession): Promise<HomeFactsReading> {
   return evaluate<HomeFactsReading>(main, HOME_FACTS_EXPRESSION)
 }
 
+/**
+ * 超时轮次的「交互问卡」读数（真机首跑伪缺陷的证据面）：模型反问等人回答时，聊天区会有
+ * 问题卡（testid 含 question，或 dialog 角色的容器）且文字带问号。只读数不点击；命中即把
+ * TURN_TIMEOUT 改记 ended_by_question（不算 PASS 也不算超时失败）。
+ */
+async function detectQuestionCard(main: CdpSession): Promise<{ seen: boolean; texts: string[] }> {
+  return evaluate<{ seen: boolean; texts: string[] }>(main, `(() => {
+    const nodes = Array.from(document.querySelectorAll('[data-testid*="question"], [role="dialog"]'))
+    const texts = []
+    for (const el of nodes) {
+      const t = ((el.textContent) || '').replace(/\\s+/g, ' ').trim()
+      if (t.length > 0 && t.length <= 2000 && /[?？]/.test(t)) texts.push(t.slice(0, 300))
+    }
+    return { seen: texts.length > 0, texts: texts.slice(0, 5) }
+  })()`)
+}
+
 /** 页面上是否出现了「成员数」行（按 locale 计数模板匹配整个首页文字）。 */
 async function memberCountSeenOnPage(main: CdpSession, bundle: LocaleBundle): Promise<boolean> {
   const pattern = localeCountPattern(bundle, 'home.projects.memberCount')
@@ -640,31 +667,39 @@ export interface HeroVerdict {
 }
 
 /**
- * hero 断言（结构 + locale 词，不硬编码中文）：
- * - 页面恰好一个 h1，文本以当前时段的问候语词开头（locale 读取）；
- * - 不是旧静态标题（h1 文本 ≠ 旧标题「首页」——按 locale poo70 旧键已退役，结构上等价于
- *   「h1 必须以问候语开头」，旧标题自然判否）；
- * - 问候语后带非空账号名（composeGreeting 同构）；
+ * 旧静态首页大标题的文案值（poo70 旧键已从 locale 注册表退役，读不到；按语言给值：
+ * zh「首页」、其余「Home」）。只用于 h1 完整文本精确相等判「旧标题在场」——别的项目
+ * Tab 标题（如「首页卡顿问题验收」）虽含「首页」子串，完整文本不同，不算在场。
+ */
+function legacyHomeTitle(language: string): string {
+  return language.toLowerCase().startsWith('zh') ? '首页' : 'Home'
+}
+
+/**
+ * hero 断言（结构 + locale 词，不硬编码中文；旧标题值除外，见 legacyHomeTitle）：
+ * - 页面合法地有多个 h1（侧栏「所有会话」、顶栏空间名、hero 问候语）：存在至少一个 h1
+ *   以当前时段的问候语词开头（locale 读取）且问候语后带非空账号名（composeGreeting 同构）
+ *   即成立；不要求 h1 唯一（真机首跑 hero_text 正确却因多 h1 误判 H1_NOT_UNIQUE）；
+ * - 旧标题判定只按 h1 完整文本精确相等（子串撞上不算）；
  * - 企业首页 hero 容器无 <p>（旧导语已退役；个人首页容器含圈子入口的 p，只记录不强判）。
  */
 function judgeHero(facts: HomeFactsReading, bundle: LocaleBundle, hour: number, expectLeadAbsent: boolean): HeroVerdict {
   const greetingWord = requireKey(bundle, greetingKeyForHour(hour))
   const heroText = facts.hero_text
-  const h1Count = facts.h1_texts.length
+  const h1Texts = facts.h1_texts
+  const h1Count = h1Texts.length
   if (heroText === null) {
     return { passed: false, code: 'HERO_TITLE_MISSING', greeting_word: greetingWord, hero_text: null, name_part: null, h1_count: h1Count, old_title_absent: false, lead_absent: null }
   }
-  if (h1Count !== 1) {
-    return { passed: false, code: 'H1_NOT_UNIQUE', greeting_word: greetingWord, hero_text: heroText, name_part: null, h1_count: h1Count, old_title_absent: false, lead_absent: null }
+  const greetedH1 = h1Texts.find((t) => t.startsWith(greetingWord)
+    && t.slice(greetingWord.length).replace(/^[，、,]\s*/, '').length > 0) ?? null
+  if (greetedH1 === null) {
+    const code = h1Texts.some((t) => t.startsWith(greetingWord)) ? 'HERO_NAME_MISSING' : 'HERO_NOT_GREETING'
+    return { passed: false, code, greeting_word: greetingWord, hero_text: heroText, name_part: null, h1_count: h1Count, old_title_absent: false, lead_absent: null }
   }
-  if (!heroText.startsWith(greetingWord)) {
-    return { passed: false, code: 'HERO_NOT_GREETING', greeting_word: greetingWord, hero_text: heroText, name_part: null, h1_count: h1Count, old_title_absent: false, lead_absent: null }
-  }
-  const oldTitleAbsent = heroText !== '首页'
-  const rest = heroText.slice(greetingWord.length).replace(/^[，、,]\s*/, '')
-  if (rest.length === 0) {
-    return { passed: false, code: 'HERO_NAME_MISSING', greeting_word: greetingWord, hero_text: heroText, name_part: null, h1_count: h1Count, old_title_absent: oldTitleAbsent, lead_absent: null }
-  }
+  const namePart = greetedH1.slice(greetingWord.length).replace(/^[，、,]\s*/, '')
+  const legacyTitle = legacyHomeTitle(bundle.language)
+  const oldTitleAbsent = !h1Texts.some((t) => t === legacyTitle)
   const leadAbsent = expectLeadAbsent ? !facts.hero_has_paragraph : null
   const passed = oldTitleAbsent && (leadAbsent === null || leadAbsent)
   return {
@@ -672,7 +707,7 @@ function judgeHero(facts: HomeFactsReading, bundle: LocaleBundle, hour: number, 
     code: passed ? null : (!oldTitleAbsent ? 'OLD_TITLE_PRESENT' : 'OLD_LEAD_PRESENT'),
     greeting_word: greetingWord,
     hero_text: heroText,
-    name_part: rest,
+    name_part: namePart,
     h1_count: h1Count,
     old_title_absent: oldTitleAbsent,
     lead_absent: leadAbsent,
@@ -691,7 +726,7 @@ async function stepHeroGreeting(ctx: RunContext): Promise<boolean> {
       code: verdict.code ?? undefined,
       verdict,
       facts,
-      note: 'hero = 问候语 + 账号名（POO-430 U2）；旧「首页」大标题与导语按 h1 结构判否',
+      note: 'hero = 任一 h1 以问候语开头 + 非空名字（页面多 h1 合法）；旧标题按 h1 完整文本相等判否',
     }
   })
 }
@@ -708,7 +743,10 @@ async function stepAppsStripToggle(ctx: RunContext): Promise<boolean> {
     let myAppsPresentExpanded: boolean | null = null
     const openAllPresent = await evaluate<boolean>(ctx.main, visibleExpression(HOME_SELECTORS.appsOpenAll)).catch(() => false)
     if (openAllPresent) {
-      await clickSelector(ctx.main, HOME_SELECTORS.appsOpenAll, 15_000)
+      // 「全部应用」在应用条尾部、可能在 HomePage 内层滚动容器折叠线以下：走 scrollIntoView
+      // 点击辅助（evaluate 内执行，滚所有可滚祖先；clickSelector 不滚动、被遮挡会放弃点击，
+      // 真机首跑踩过）。收起钮同理。
+      await clickSelectorWithScroll(ctx.main, HOME_SELECTORS.appsOpenAll, 15_000)
       await waitFor(ctx.main, '展开视图（工具栏 + 全部应用标题）出现', 20_000, `(() => {
         return Boolean(document.querySelector(${JSON.stringify(HOME_SELECTORS.directoryToolbar)}))
           && Boolean(document.querySelector(${JSON.stringify(HOME_SELECTORS.allAppsTitle)}))
@@ -718,7 +756,7 @@ async function stepAppsStripToggle(ctx: RunContext): Promise<boolean> {
       // 「我的应用」分区是展开视图内容，但双分区皆空的合并空态可能不渲染——记录不强判。
       myAppsPresentExpanded = expanded.my_apps_present
       await screenshotTo(ctx.main, stepDir, 'expanded')
-      await clickSelector(ctx.main, HOME_SELECTORS.appsCollapse, 15_000)
+      await clickSelectorWithScroll(ctx.main, HOME_SELECTORS.appsCollapse, 15_000)
       await waitFor(ctx.main, '收起后回到 strip（工具栏消失）', 20_000, `(() => {
         return Boolean(document.querySelector(${JSON.stringify(HOME_SELECTORS.appsStrip)}))
           && !document.querySelector(${JSON.stringify(HOME_SELECTORS.directoryToolbar)})
@@ -792,28 +830,41 @@ async function stepCreateProject(ctx: RunContext): Promise<boolean> {
 
 async function stepSendFirstMessage(ctx: RunContext): Promise<boolean> {
   return runStep(ctx, 'send-first-message', async (stepDir) => {
+    const message = acceptanceMessage(ctx.bundle.language)
     const before = await readThread(ctx.main)
-    await typeComposer(ctx.main, ACCEPTANCE_MESSAGE)
+    await typeComposer(ctx.main, message)
     await screenshotTo(ctx.main, stepDir, 'typed')
     await sendMessage(ctx.main)
     const turn = await waitTurnEnd(ctx.main, { timeoutMs: ctx.turnTimeoutMs })
     const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning, before })
     const sessionId = await currentSessionId(ctx.main)
     const sentOk = turn.reading.userMessages > before.userMessages
+    // 超时且确实开跑过：先看是不是模型反问的交互问卡（轮次等人回答、永不结束）——真机
+    // 首跑踩过，属伪缺陷：记 ended_by_question，不算 PASS 也不算 TURN_TIMEOUT；会话真实
+    // 存在，后续步骤继续。
+    const questionCard = turn.timedOut && turn.sawRunning
+      ? await detectQuestionCard(ctx.main)
+      : null
+    const endedByQuestion = questionCard?.seen === true
     const passed = !turn.timedOut && !failed && sentOk && sessionId !== null
     ctx.sessionId = sessionId
     await screenshotTo(ctx.main, stepDir, 'turn-end')
     return {
       passed,
-      code: turn.timedOut ? 'TURN_TIMEOUT' : failed ? 'TURN_FAILED' : !sentOk ? 'MESSAGE_NOT_SENT' : sessionId === null ? 'SESSION_ID_UNREADABLE' : undefined,
-      message: ACCEPTANCE_MESSAGE,
+      code: endedByQuestion ? 'ENDED_BY_QUESTION'
+        : turn.timedOut ? 'TURN_TIMEOUT' : failed ? 'TURN_FAILED' : !sentOk ? 'MESSAGE_NOT_SENT' : sessionId === null ? 'SESSION_ID_UNREADABLE' : undefined,
+      message,
       session_id: sessionId,
       saw_running: turn.sawRunning,
       timed_out: turn.timedOut,
+      ended_by_question: endedByQuestion,
+      question_card_texts: questionCard?.texts,
       turn_failed: failed,
       user_messages: turn.reading.userMessages,
       chat_pane_ok: turn.reading.chat_pane_ok === true,
-      note: '真实模型轮次只发一次、失败不重试（与 apps-refactor 纪律一致）',
+      note: endedByQuestion
+        ? '轮次停在模型反问的交互问卡（等人回答）：不算通过也不算超时失败；会话真实存在，后续步骤继续'
+        : '真实模型轮次只发一次、失败不重试（与 apps-refactor 纪律一致）',
     }
   })
 }
@@ -844,6 +895,7 @@ async function stepContinueCard(ctx: RunContext): Promise<boolean> {
     // 成员数行只在 directory 知道 >1 位成员时渲染（产品规则：单人项目「1 位成员」不渲染）；
     // 新建项目通常只有自己 → 记录事实不强判，报告注明。
     const memberText = facts.continue_member_text
+    const message = acceptanceMessage(ctx.bundle.language)
     const actionResume = facts.continue_action_text === requireKey(ctx.bundle, 'home.continue.resume')
     const actionStart = facts.continue_action_text === requireKey(ctx.bundle, 'home.continue.start')
     const shot = await screenshotNamed(ctx, 'home-redesign-01-continue.png')
@@ -859,7 +911,7 @@ async function stepContinueCard(ctx: RunContext): Promise<boolean> {
       kicker_observed: facts.continue_kicker,
       last_prefix_expected: lastPrefix,
       last_line_observed: facts.continue_last_text,
-      last_line_matches_message: (facts.continue_last_text ?? '').includes(ACCEPTANCE_MESSAGE.slice(0, 6)),
+      last_line_matches_message: (facts.continue_last_text ?? '').includes(message.slice(0, 6)),
       project_name_observed: facts.continue_name,
       member_count_line: memberText,
       action_text_observed: facts.continue_action_text,
@@ -882,11 +934,12 @@ async function assertLandedInSession(ctx: RunContext): Promise<{ passed: boolean
     routeHit = true
   } catch { routeHit = false }
   const reading: ThreadReading = await readThread(ctx.main)
+  const message = acceptanceMessage(ctx.bundle.language)
   const needleSeen = reading.chat_pane_ok === false
     ? null
-    : reading.userMessageHeads.some((head) => head.includes(ACCEPTANCE_MESSAGE))
-      || reading.lastTurnUserText.includes(ACCEPTANCE_MESSAGE)
-      || reading.text.includes(ACCEPTANCE_MESSAGE)
+    : reading.userMessageHeads.some((head) => head.includes(message))
+      || reading.lastTurnUserText.includes(message)
+      || reading.text.includes(message)
   const passed = routeHit && needleSeen !== false
   return {
     passed,
@@ -1067,7 +1120,30 @@ async function stepIntentMembers(ctx: RunContext): Promise<boolean> {
     await hoverSelector(ctx.main, cardSelector)
     await clickSelectorWithScroll(ctx.main, `${cardSelector} ${HOME_SELECTORS.cardMenu}`)
     await waitFor(ctx.main, '卡片菜单出现（成员）', 15_000, visibleExpression(HOME_SELECTORS.menuMembers))
+    // 菜单项读数（诊断面）：点「成员」前取，面板没开时随结果落盘（看「成员」项在不在、菜单开了几项）。
+    const menuItemsSeen = await evaluate<Array<{ testid: string | null; text: string }>>(ctx.main, `(() => {
+      return Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"]')).map((el) => ({
+        testid: el.getAttribute('data-testid'),
+        text: ((el.textContent) || '').replace(/\\s+/g, ' ').trim(),
+      }))
+    })()`)
     await clickSelector(ctx.main, HOME_SELECTORS.menuMembers, 15_000)
+    // 落地先行：意图先进项目 Tab（侧栏或输入框任一出现，最多 20s），再轮询成员面板 45s——
+    // 真机首跑面板迟迟不挂，先确认意图链落了地，失败读数也好归因。
+    let landed = false
+    try {
+      await waitFor(ctx.main, '成员意图落地（项目 Tab 侧栏或输入框出现）', 20_000, `(() => {
+        return Boolean(document.querySelector('[data-testid^="project-tab-sidebar"]'))
+          || Boolean(document.querySelector(${JSON.stringify(HOME_SELECTORS.composer)}))
+      })()`, 500)
+      landed = true
+    } catch { landed = false }
+    const landingMarkers = await evaluate<{ sidebar_present: boolean; composer_present: boolean }>(ctx.main, `(() => {
+      return {
+        sidebar_present: Boolean(document.querySelector('[data-testid^="project-tab-sidebar"]')),
+        composer_present: Boolean(document.querySelector(${JSON.stringify(HOME_SELECTORS.composer)})),
+      }
+    })()`)
     let panelOk = false
     try {
       await waitFor(ctx.main, '成员面板出现', 45_000, visibleExpression(HOME_SELECTORS.membersPanel))
@@ -1088,6 +1164,9 @@ async function stepIntentMembers(ctx: RunContext): Promise<boolean> {
       code: passed ? undefined : (!panelOk ? 'MEMBERS_PANEL_NOT_OPENED' : 'MEMBERS_PANEL_NOT_CLOSED'),
       panel_opened: panelOk,
       panel_closed: closedOk,
+      landed_in_project_tab: landed,
+      landing_markers: { ...landingMarkers, landed },
+      menu_items_seen: panelOk ? undefined : menuItemsSeen,
     }
   })
 }
