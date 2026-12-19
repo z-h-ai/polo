@@ -108,12 +108,15 @@ function persistVisits(accountId: string, records: Map<string, number>): void {
  * Records one committed entry into `productSpaceId` for `accountId`.
  * Device-local sort preference only — callers must invoke this ONLY after the
  * project was actually entered (a failed entry must not reorder the cards).
+ * POO-430 U1: the success path also bumps the per-account visit count (the
+ * home onboarding trigger — a best-effort counter, see the module header).
  */
 export function recordProjectVisit(accountId: string, productSpaceId: string, now = Date.now()): void {
   if (!accountId || !productSpaceId) return
   const records = loadVisits(accountId)
   records.set(productSpaceId, Math.max(now, 0))
   persistVisits(accountId, records)
+  incrementVisitCount(accountId)
 }
 
 /**
@@ -130,7 +133,7 @@ export function readProjectVisitOrder(accountId: string): ProjectVisitRecord[] {
       || (left.productSpaceId < right.productSpaceId ? -1 : left.productSpaceId > right.productSpaceId ? 1 : 0))
 }
 
-/** Test-only: drop every per-account visit record. */
+/** Test-only: drop every per-account visit record (POO-430 U1: pins too). */
 // ── P12-5 purpose cache ──────────────────────────────────────────────────────
 // The D6 r3 negotiation carries each project's introduction (Enterprise
 // purpose). HomePage caches what it fetched here so the session-creation
@@ -163,6 +166,7 @@ export function readProjectPurpose(accountId: string, productSpaceId: string): s
 export function __resetProjectVisitsForTests(): void {
   projectPurposesByAccount.clear()
   projectVisitsByAccount.clear()
+  projectPinsByAccount.clear()
 }
 
 // ── POO-245 HOME-UI-02…05 directory cache ────────────────────────────────────
@@ -272,16 +276,25 @@ export function __resetProjectDirectoryCacheForTests(accountId?: string, product
 }
 
 /**
- * The P3 home directory order: visited projects first by recency (stable id
- * breaks ties), then never-visited projects by the CURRENT locale's name
- * comparison, then by id. Pure — no localStorage access, no i18next call —
- * so the HomePage grid stays a deterministic function of its inputs.
+ * The P3 home directory order: pinned projects first (POO-430 U1 — a pin is
+ * a USER PREFERENCE that only reorders the cards), then visited projects by
+ * recency (stable id breaks ties), then never-visited projects by the
+ * CURRENT locale's name comparison, then by id. Within the pinned group —
+ * and the unpinned one — the original rules apply unchanged. Pure — no
+ * localStorage access, no i18next call — so the HomePage grid stays a
+ * deterministic function of its inputs (the pin table is passed in by the
+ * caller, read via readProjectPins).
  */
 export function sortProjectDirectory<T extends { id: string; name: string }>(
   entries: readonly T[],
   visits: readonly ProjectVisitRecord[],
   locale?: string,
+  pins?: readonly ProjectPinRecord[],
 ): T[] {
+  const pinnedIds = new Set<string>()
+  if (pins) {
+    for (const pin of pins) pinnedIds.add(pin.productSpaceId)
+  }
   const enteredAt = new Map<string, number>()
   for (const visit of visits) enteredAt.set(visit.productSpaceId, visit.lastEnteredAt)
   let collator: Intl.Collator | null = null
@@ -297,6 +310,9 @@ export function sortProjectDirectory<T extends { id: string; name: string }>(
     return byName || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
   }
   return [...entries].sort((left, right) => {
+    const leftPinned = pinnedIds.has(left.id)
+    const rightPinned = pinnedIds.has(right.id)
+    if (leftPinned !== rightPinned) return leftPinned ? -1 : 1
     const leftAt = enteredAt.get(left.id)
     const rightAt = enteredAt.get(right.id)
     if (leftAt !== undefined && rightAt !== undefined) {
@@ -306,4 +322,178 @@ export function sortProjectDirectory<T extends { id: string; name: string }>(
     if (rightAt !== undefined) return 1
     return compareNames(left, right)
   })
+}
+
+// ── POO-430 U1 pin order ─────────────────────────────────────────────────────
+// Pins are a USER PREFERENCE that only reorders the home directory — per the
+// module header they are never an authorization, membership or activity fact.
+// Style mirrors the visit records above: per-account key, bounded record set,
+// in-memory cache, best-effort persistence that fails closed.
+
+export interface ProjectPinRecord {
+  productSpaceId: string
+  /** Epoch ms of the moment the user pinned the project on this device. */
+  pinnedAt: number
+}
+
+const PROJECT_PIN_STORAGE_PREFIX = 'poo196.projects:pin-order:'
+const PROJECT_PIN_MAX_ENTRIES = 200
+const projectPinsByAccount = new Map<string, Map<string, number>>()
+
+function pinStorageKey(accountId: string): string {
+  return PROJECT_PIN_STORAGE_PREFIX + accountId
+}
+
+function loadPins(accountId: string): Map<string, number> {
+  const cached = projectPinsByAccount.get(accountId)
+  if (cached) return cached
+  const records = new Map<string, number>()
+  try {
+    const raw = window.localStorage.getItem(pinStorageKey(accountId))
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') {
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!key) continue
+          if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+            records.set(key, value)
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail closed to an empty pin set — never block the directory.
+  }
+  projectPinsByAccount.set(accountId, records)
+  return records
+}
+
+function persistPins(accountId: string, records: Map<string, number>): void {
+  try {
+    // Bound the record set: evict the OLDEST pin first.
+    while (records.size > PROJECT_PIN_MAX_ENTRIES) {
+      let oldestKey: string | null = null
+      let oldestAt = Infinity
+      for (const [key, at] of records) {
+        if (at < oldestAt) {
+          oldestAt = at
+          oldestKey = key
+        }
+      }
+      if (oldestKey === null) break
+      records.delete(oldestKey)
+    }
+    const payload: Record<string, number> = {}
+    for (const [key, at] of records) payload[key] = at
+    window.localStorage.setItem(pinStorageKey(accountId), JSON.stringify(payload))
+  } catch {
+    // Persistence is best-effort: the in-memory pins keep the session order.
+  }
+}
+
+/**
+ * Marks `productSpaceId` pinned for `accountId` (user preference only). A
+ * re-pin refreshes the pin moment; the directory order is updated on the
+ * next read (callers re-read via readProjectPins).
+ */
+export function pinProject(accountId: string, productSpaceId: string, now = Date.now()): void {
+  if (!accountId || !productSpaceId) return
+  const records = loadPins(accountId)
+  records.set(productSpaceId, Math.max(now, 0))
+  persistPins(accountId, records)
+}
+
+/** Drops the pin for `productSpaceId` (a no-op when it was never pinned). */
+export function unpinProject(accountId: string, productSpaceId: string): void {
+  if (!accountId || !productSpaceId) return
+  const records = loadPins(accountId)
+  if (!records.delete(productSpaceId)) return
+  persistPins(accountId, records)
+}
+
+/**
+ * The account's pin records, most recently pinned first. Equal timestamps
+ * order by stable productSpaceId (code point ascending) — same discipline as
+ * readProjectVisitOrder.
+ */
+export function readProjectPins(accountId: string): ProjectPinRecord[] {
+  if (!accountId) return []
+  return [...loadPins(accountId).entries()]
+    .map(([productSpaceId, pinnedAt]) => ({ productSpaceId, pinnedAt }))
+    .sort((left, right) =>
+      right.pinnedAt - left.pinnedAt
+      || (left.productSpaceId < right.productSpaceId ? -1 : left.productSpaceId > right.productSpaceId ? 1 : 0))
+}
+
+// ── POO-430 U1 visit count ───────────────────────────────────────────────────
+// Counts committed project entries on this device per account — ONLY a
+// trigger for the home onboarding/guide surface, never an authorization or
+// activity fact (see the module header). A single best-effort number; a
+// corrupted or unavailable store reads as 0.
+
+const PROJECT_VISIT_COUNT_PREFIX = 'poo196.projects:visit-count:'
+/**
+ * POO-430 Fix-B (review): the count key only exists for entries recorded
+ * SINCE the U1 counter shipped. A device that already carries visit-ORDER
+ * records but no count key is a VETERAN device (it entered projects before
+ * the counter existed) — its count seeds at the guide threshold (3) so the
+ * first-run guide never shows to an existing user. A genuinely fresh device
+ * has neither record and reads 0.
+ */
+const PROJECT_VISIT_COUNT_VETERAN_SEED = 3
+
+function visitCountStorageKey(accountId: string): string {
+  return PROJECT_VISIT_COUNT_PREFIX + accountId
+}
+
+function loadVisitCount(accountId: string): number {
+  try {
+    const raw = window.localStorage.getItem(visitCountStorageKey(accountId))
+    if (!raw) return 0
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed === 'number' && Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed)
+    }
+    return 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * How many committed project entries happened on this device for `accountId`
+ * (onboarding-trigger telemetry only — see the module header). A corrupted
+ * value reads as 0. POO-430 Fix-B: a MISSING count key over a device that
+ * already has visit-order records seeds at the guide threshold (the veteran
+ * seeding above) — an existing user is never mistaken for a first-run one.
+ */
+export function readProjectVisitCount(accountId: string): number {
+  if (!accountId) return 0
+  try {
+    const raw = window.localStorage.getItem(visitCountStorageKey(accountId))
+    if (raw !== null) {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed === 'number' && Number.isFinite(parsed) && parsed >= 0) {
+        return Math.floor(parsed)
+      }
+      return 0
+    }
+  } catch {
+    // A corrupted store reads as 0 — the next entry restarts the count.
+    return 0
+  }
+  // No count key: a veteran device (visit-order records predate the counter)
+  // seeds at the guide threshold; a fresh device stays at 0.
+  return loadVisits(accountId).size > 0 ? PROJECT_VISIT_COUNT_VETERAN_SEED : 0
+}
+
+function incrementVisitCount(accountId: string): void {
+  try {
+    window.localStorage.setItem(
+      visitCountStorageKey(accountId),
+      JSON.stringify(loadVisitCount(accountId) + 1),
+    )
+  } catch {
+    // Persistence is best-effort: a lost count only delays the guide trigger.
+  }
 }

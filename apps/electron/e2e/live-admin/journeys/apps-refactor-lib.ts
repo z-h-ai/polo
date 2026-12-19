@@ -136,6 +136,12 @@ export const SELECTORS = {
   homeDirectoryTitle: '[data-testid="home-directory-title"]',
   /** 应用分区标题（改名后的目录标题「空间应用」；home-directory-title 是页面 h1「首页」）。 */
   homeAppsTitle: '[data-testid="home-apps-title"]',
+  /** POO-430 Fix-B：目录健康态标记——默认视图 strip 分区 / 展开视图工具栏与
+   * 「全部应用」标题。U5 起 loading/失败相位下相位面抑制整个默认视图
+   * （home-apps-title 随之缺席），等待目录健康须等这些标记之一。 */
+  homeAppsStrip: '[data-testid="home-apps-strip"]',
+  homeDirectoryToolbar: '[data-testid="home-directory-toolbar"]',
+  homeAllAppsTitle: '[data-testid="home-all-apps-title"]',
   homeMyApps: '[data-testid="home-my-apps"]',
   homeMyAppsTitle: '[data-testid="home-my-apps-title"]',
   homeMyAppCard: '[data-testid="home-myapp-card"]',
@@ -2834,8 +2840,10 @@ export async function setToggle(main: CdpSession, labelMatcherSource: string, wa
 export async function openHome(main: CdpSession, timeoutMs = 30_000): Promise<void> {
   await closeSettings(main)
   await clickSelector(main, SELECTORS.homeTab, 15_000)
-  // 改名后界面的应用分区标题（home-apps-title=「空间应用」）；顺带接受「我的应用」分区。
-  await waitFor(main, '首页分区出现', timeoutMs, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(SELECTORS.homeMyApps)}))`)
+  // POO-430 Fix-B：等待标记从 home-apps-title 改为目录健康态（默认视图
+  // strip 分区、展开视图工具栏/「全部应用」标题，顺带保留「我的应用」分区）——
+  // U5 起 loading/失败相位下相位面抑制默认视图，标题标记会缺席。
+  await waitFor(main, '首页分区出现（目录健康态）', timeoutMs, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeAppsStrip)}) || document.querySelector(${JSON.stringify(SELECTORS.homeDirectoryToolbar)}) || document.querySelector(${JSON.stringify(SELECTORS.homeAllAppsTitle)}) || document.querySelector(${JSON.stringify(SELECTORS.homeMyApps)}))`)
   await sleep(800)
 }
 

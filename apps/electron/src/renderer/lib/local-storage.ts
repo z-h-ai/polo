@@ -60,6 +60,10 @@ export const KEYS = {
   // What's New
   whatsNewLastSeenVersion: 'whats-new-last-seen-version',
 
+  // Home onboarding guide (POO-430 U1) — one-shot dismissal/ack state, see
+  // lib/home-onboarding.ts (same pattern as whatsNewLastSeenVersion above)
+  homeOnboardingGuide: 'home-onboarding-guide',
+
   // Workspace navigation state (workspace-scoped via suffix = workspaceSlug)
   // Stores the full URL search string so switching back restores panels/focus/sidebar
   workspaceUrl: 'workspace-url',

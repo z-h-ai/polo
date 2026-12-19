@@ -309,6 +309,18 @@ function testidOrder(testids: string[]): number[] {
   })
 }
 
+/**
+ * POO-430 U4: the merged 我的应用 grid renders inside the EXPANDED apps
+ * directory — expand through the strip's「全部应用」link (it exists whenever
+ * the strip holds any app; the seeded device-local tile makes it exist in
+ * every scenario below).
+ */
+async function expandAppsDirectory() {
+  await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+  fireEvent.click(screen.getByTestId('home-apps-open-all'))
+  await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+}
+
 beforeEach(async () => {
   localStorage.clear()
   openApp.mockClear()
@@ -369,6 +381,7 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
       apps: [myAppRow('app-1', 'Report')],
     }))
     render(homeTree(enterpriseSpace()))
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
     await waitFor(() => expect(screen.getByTestId('home-myapp-card')).toBeTruthy())
 
@@ -403,6 +416,7 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
   it('open and remove delegate to the TabShell paths (openApp / removeApp)', async () => {
     installedApps = [{ ...LOCAL_APP }]
     render(homeTree(enterpriseSpace()))
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
 
     fireEvent.click(screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1'))
@@ -420,6 +434,7 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     appShellAvailable = false
     installedApps = [{ ...LOCAL_APP }]
     render(nullSpaceHomeTree())
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
 
     expect(screen.getByTestId('home-my-apps')).toBeTruthy()
@@ -447,6 +462,11 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     // Give the page a tick to settle its phases.
     await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
     expect(screen.queryByTestId('home-my-apps')).toBeNull()
+    // U4: the partition is expanded-view content — even inside the expanded
+    // directory (the shared row makes「全部应用」exist) a signed-out home
+    // with no device-local apps keeps it hidden.
+    await expandAppsDirectory()
+    expect(screen.queryByTestId('home-my-apps')).toBeNull()
   })
 
   it('space list FAILS with a device-local app: the tile still renders and opens, the failure face + retry show', async () => {
@@ -455,6 +475,7 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
       throw new Error('myapps_service_unavailable')
     })
     render(homeTree(enterpriseSpace()))
+    await expandAppsDirectory()
     // The device-local tile SURVIVES the space list's failure (review 2b)…
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
     await waitFor(() => expect(screen.getByTestId('home-my-apps-error')).toBeTruthy())
@@ -492,6 +513,7 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     installedApps = [{ ...LOCAL_APP }]
     myAppsList.mockImplementation(() => new Promise(() => {}))
     render(homeTree(enterpriseSpace()))
+    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
     // The loading face belongs to the space rows; the tile renders WITH it,
     // never hidden behind it (review 2c).

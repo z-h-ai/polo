@@ -2145,6 +2145,10 @@ const T = {
   homeProjectEnterError: '[data-testid="home-project-enter-error"]',
   homeProjectEnterRetry: '[data-testid="home-project-enter-retry"]',
   homeProjectEnterLabel: '[data-testid="home-project-enter-label"]',
+  // POO-430 U2 卡片新结构：40px 首字母 tile + 常驻对话数脚注（旧对话气泡 /
+  // 「进入项目」标签均已移除；enter-label 选择器保留供 count=0 断言）。
+  homeProjectTile: '[data-testid="home-project-tile"]',
+  homeProjectChats: '[data-testid="home-project-chats"]',
   projectEntryHistoryError: '[data-testid="project-entry-history-error"]',
   projectEntryRetry: '[data-testid="project-entry-retry"]',
   projectEntrySendNotice: '[data-testid="project-entry-send-notice"]',
@@ -2160,6 +2164,9 @@ const T = {
   composerHelp: '[data-testid="project-composer-help"]',
   composerHelpContent: '[data-testid="project-composer-help-content"]',
   homeAppsTitle: '[data-testid="home-apps-title"]',
+  // POO-430 Fix-B：默认视图 strip 分区（健康态标记——loading/失败相位下分区
+  // 整体被相位面抑制，标题随之缺席；等待目录健康改为等这个分区）。
+  homeAppsStrip: '[data-testid="home-apps-strip"]',
   // POO-245 H45 (HOME-UI-06/07): the app-grid fixture cards, the manage-skills
   // header entry and the「我的应用」partition card.
   homeAppsManageSkills: '[data-testid="home-apps-manage-skills"]',
@@ -5272,17 +5279,23 @@ async function scenarioR3HomeProjectDirectory() {
         && title.className.includes('font-semibold')
     })()`))
 
-  // U14: 项目区标题/说明换新键（旧→新映射：项目 → 我们的项目）。
+  // U14: 项目区标题/提示换新键（POO-430 Fix-B 旧→新映射：说明行
+  // home.projects.description 已删除，改查常驻提示 home.projects.sectionHint，
+  // 标题旁的同一行 span；e2e 跑什么语言就断言什么语言的真实输出）。
   const projectsTitleCopy = (await i18nText('home.projects.title')).trim()
-  const projectsDescCopy = (await i18nText('home.projects.description')).trim()
+  const projectsHintCopy = (await i18nText('home.projects.sectionHint')).trim()
   const projectsSectionText = await js<string>(`document.querySelector('${T.homeProjects}')?.textContent ?? ''`)
-  check('[R3-01][U14] 项目区标题=「我们的项目」+ 新说明', projectsSectionText.includes(projectsTitleCopy) && projectsSectionText.includes(projectsDescCopy),
-    { projectsTitleCopy, projectsDescCopy })
+  check('[R3-01][U14] 项目区标题=「我们的项目」+ 常驻提示', projectsSectionText.includes(projectsTitleCopy) && projectsSectionText.includes(projectsHintCopy),
+    { projectsTitleCopy, projectsHintCopy })
 
-  // U14: 卡片层级——每张卡名称前对话气泡 + 右下共用 U3「进入项目」标签。
-  const bubbleCount = await js<number>(`Array.from(document.querySelectorAll('${T.homeProjectCard} h3 svg')).length`)
+  // U14: 卡片层级（POO-430 Fix-B 旧→新映射：对话气泡与右下共用「进入项目」
+  // 标签已移除——整卡即唯一激活目标；每张卡带 40px 首字母 tile，脚注常驻
+  // 对话数）。
+  const tileCount = await js<number>(`window.__poo196.count('${T.homeProjectTile}')`)
+  const chatsCountRows = await js<number>(`window.__poo196.count('${T.homeProjectChats}')`)
   const enterLabelCount = await js<number>(`window.__poo196.count('${T.homeProjectEnterLabel}')`)
-  check('[R3-01][U14] 六张卡都带对话气泡图标+「进入项目」标签', bubbleCount === 6 && enterLabelCount === 6, { bubbleCount, enterLabelCount })
+  check('[R3-01][U14] 六张卡都带首字母 tile + 脚注对话数，无「进入项目」标签', tileCount === 6 && chatsCountRows === 6 && enterLabelCount === 0,
+    { tileCount, chatsCountRows, enterLabelCount })
   // U14: frozen POO-41 卡片语言保持——圆角/材质/hover 抬升/grid 断点逐字未动。
   check('[R3-01][U14] frozen 卡片样式保持（rounded-20/材质/hover/grid 断点）',
     await js<boolean>(`(() => {
@@ -6034,10 +6047,15 @@ async function scenarioR3DirectEntryAndRecentSession() {
   await js<boolean>('window.__poo196Space.setActiveSpace("ps-apollo")')
   await js<boolean>('window.__poo196.showHome()')
   await until(async () => (await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)) > 0, 12000)
-  const enterLabelCopy = (await i18nText('home.projects.enter')).trim()
-  check('[R3-05][U3] 每张卡右下可见「进入项目」标签（非嵌套，卡片仍是唯一激活目标）',
-    (await js<number>(`window.__poo196.count('${T.homeProjectEnterLabel}')`)) === 6
-    && ((await js<string>(`document.querySelector('${T.homeProjectEnterLabel}')?.textContent ?? ''`)).includes(enterLabelCopy.slice(0, 2))))
+  // POO-430 Fix-B 旧→新映射：右下共用「进入项目」标签已移除——卡片仍是唯一
+  // 激活目标（hover 按钮 home-project-resume 才是嵌套控件）；断言改为新结构
+  // 契约：无 enter-label、每卡脚注对话数、整卡 role=button 可激活。
+  const resumeCount = await js<number>(`window.__poo196.count('[data-testid="home-project-resume"]')`)
+  check('[R3-05][U3] 卡片新结构：无「进入项目」标签（整卡即激活目标），脚注对话数×6，hover 继续/开始按钮×6',
+    (await js<number>(`window.__poo196.count('${T.homeProjectEnterLabel}')`)) === 0
+    && (await js<number>(`window.__poo196.count('${T.homeProjectChats}')`)) === 6
+    && resumeCount === 6
+    && (await js<string>(`document.querySelector('${T.homeProjectCard}')?.getAttribute('role') ?? ''`)) === 'button')
 
   await js<boolean>('window.__poo196Space.setHoldSwitch(true)')
   await js<boolean>(`window.__poo196.click('[data-testid="home-project-card"][data-product-space-id="${R3_PROJECT_BETA_ID}"]')`)
@@ -6965,7 +6983,10 @@ async function scenarioH45ColdLoadSkeleton() {
 }
 
 /** H45-06 管理技能入口隐藏（HOME-UI-06）：夹具目录 4 卡 ready 后，
- * after：home-apps-manage-skills===0 且 home-apps-title===1。 */
+ * after：home-apps-manage-skills===0 且 home-apps-title===1。POO-430 Fix-B：
+ * 等待标记从 home-apps-title 改为 strip 分区 home-apps-strip——U5 起
+ * loading/失败相位下相位面抑制整个 strip（标题随之缺席），分区出现即目录
+ * 健康态；标题断言本身不变（分区与标题同现）。 */
 async function scenarioH45ManageSkillsEntryHidden() {
   const obs: H45Observation[] = []
   const failedIds: string[] = []
@@ -6973,7 +6994,7 @@ async function scenarioH45ManageSkillsEntryHidden() {
   const shots: string[] = []
   await h45Preamble()
   await enterHomeMode()
-  await until(() => js<boolean>(`window.__poo196.q('${T.homeAppsTitle}')`), 8000)
+  await until(() => js<boolean>(`window.__poo196.q('${T.homeAppsStrip}')`), 8000)
   await js<boolean>('window.__poo196.setHomeCatalog("apps")')
   const cardsReady = await probeUntil(async () => (await js<number>(`window.__poo196.count('${T.homeDirectoryApp}')`)) >= 4, 8000)
   const appCards = await js<number>(`window.__poo196.count('${T.homeDirectoryApp}')`)

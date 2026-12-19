@@ -320,11 +320,16 @@ describe('restricted offline App to HomePage start flow', () => {
       createElement(AppHomeHarness),
     ))
 
-    // H3 home: the complete directory renders directly on the page — the
-    // offline App row stays visible with the offline banner, and opening it
-    // fails closed BEFORE any launch authority is asked.
+    // H3 home: the offline App row stays visible with the offline banner —
+    // POO-430 U4: the row renders in the EXPANDED directory (the offline
+    // banner already shows above the default strip; the cached row makes
+    // 「全部应用」exist), and opening it fails closed BEFORE any launch
+    // authority is asked.
     await waitFor(() => {
       expect(screen.getByTestId('home-directory-offline-banner')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
+    await waitFor(() => {
       expect(screen.getByTestId('home-directory-app')).toBeTruthy()
       expect(screen.getByText('Offline App')).toBeTruthy()
       expect(screen.getByText(/You are offline/)).toBeTruthy()

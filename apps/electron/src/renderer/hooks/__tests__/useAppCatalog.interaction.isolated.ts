@@ -2165,7 +2165,8 @@ describe('raw Catalog payload drives the production Home open/uninstall paths', 
 
     // H3 mount contract: HomePage consumes the catalog through the App-level
     // MemberCatalogProvider, which here runs its own instance of the REAL
-    // hook under test.
+    // hook under test (the committed space comes from the mocked
+    // useOptionalProductSpaceContext above).
     const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
     const view = react.render(createElement(
       I18nextProvider,
@@ -2174,12 +2175,21 @@ describe('raw Catalog payload drives the production Home open/uninstall paths', 
     ))
     // The REAL hook syncs on mount; wait for the mapped catalog.
     // POO-205 Catalog v2: the fixed Polo card is retired from Home — the
-    // 我的应用 partition is the always-present mount marker instead.
+    // strip header is the always-present mount marker instead. POO-430 U4:
+    // the complete directory (rows + 我的应用 partition) renders inside the
+    // EXPANDED view — expand once the hydrated row grows the「全部应用」
+    // link.
+    await waitFor(() => {
+      expect(within(view.container).getByTestId('home-apps-title')).toBeTruthy()
+    })
+    await waitFor(() => {
+      if (within(view.container).queryByTestId('home-apps-open-all')) return true
+      throw new Error('open-all link pending')
+    })
+    react.fireEvent.click(within(view.container).getByTestId('home-apps-open-all'))
     await waitFor(() => {
       expect(within(view.container).getByTestId('home-my-apps')).toBeTruthy()
     })
-    // H3: the home IS the complete directory — the mapped rows render
-    // directly, with their REAL production identity keys.
     await waitFor(() => {
       if (view.container.querySelectorAll('[data-testid="home-directory-app"]').length >= 2) {
         return true

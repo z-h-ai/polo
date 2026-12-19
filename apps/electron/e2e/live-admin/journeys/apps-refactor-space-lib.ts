@@ -95,6 +95,10 @@ export const SPACE_SELECTORS = {
   spaceItem: '[data-testid="product-space-item"]',
   spaceCurrentLabel: '[data-testid="product-space-current-label"]',
   homeAppsTitle: '[data-testid="home-apps-title"]',
+  // POO-430 Fix-B：目录健康态标记（默认视图 strip 分区 / 展开视图工具栏）。
+  // loading/失败相位下相位面抑制默认视图，home-apps-title 缺席。
+  homeAppsStrip: '[data-testid="home-apps-strip"]',
+  homeDirectoryToolbar: '[data-testid="home-directory-toolbar"]',
   homeMyApps: '[data-testid="home-my-apps"]',
   homeMyAppsTitle: '[data-testid="home-my-apps-title"]',
   homeMyAppsCount: '[data-testid="home-my-apps-count"]',
@@ -1446,8 +1450,13 @@ export async function goHome(main: CdpSession, timeoutMs = 45_000): Promise<void
       await sleep(1500)
     }
   }
-  await waitFor(main, '首页「我的应用」分区或目录标题', timeoutMs, `(() => {
+  await waitFor(main, '首页「我的应用」分区或目录健康态', timeoutMs, `(() => {
+    // POO-430 Fix-B：就绪标记改为目录健康态（「我的应用」分区 / 默认视图
+    // strip 分区 / 展开视图工具栏）；home-apps-title 在 loading/失败相位下
+    // 不再渲染，只作旧读数兜底保留。
     const ready = Boolean(document.querySelector(${JSON.stringify(SPACE_SELECTORS.homeMyApps)}))
+      || Boolean(document.querySelector(${JSON.stringify(SPACE_SELECTORS.homeAppsStrip)}))
+      || Boolean(document.querySelector(${JSON.stringify(SPACE_SELECTORS.homeDirectoryToolbar)}))
       || Boolean(document.querySelector(${JSON.stringify(SPACE_SELECTORS.homeAppsTitle)}))
     const splash = Boolean(document.querySelector('.z-splash'))
     return ready && !splash
