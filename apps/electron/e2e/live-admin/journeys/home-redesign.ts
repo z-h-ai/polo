@@ -359,6 +359,30 @@ async function waitForVisible(main: CdpSession, selector: string, timeoutMs = 15
 }
 
 /**
+ * 等验收工作卡可见，等待中带「回首页」刷新触发（POO-430 真机实证：目录事实已就绪
+ * 但首页网格渲染滞后 >15s，需一次回首页刷新才跟上）。每 400ms 轮询可见性，至多 20s；
+ * 在约 1/3 与 2/3 窗口处各做一次 goHome 触发（与 waitForProjectInDirectory 同款：
+ * goHome 点 topbar-home-tab 并等首页就绪，就绪后继续轮询可见性）。超时返回 false，
+ * 由调用方报 WORK_CARD_MISSING。
+ */
+async function waitForWorkCardWithRefresh(ctx: RunContext, selector: string, timeoutMs = 20_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  const refreshAt = [Date.now() + Math.round(timeoutMs / 3), Date.now() + Math.round((timeoutMs * 2) / 3)]
+  let refreshed = 0
+  for (;;) {
+    if (await evaluate<boolean>(ctx.main, visibleExpression(selector)).catch(() => false)) return true
+    if (Date.now() >= deadline) return false
+    if (refreshed < refreshAt.length && Date.now() >= refreshAt[refreshed]) {
+      refreshed++
+      await goHome(ctx.main).catch(() => undefined)
+      await sleep(800)
+      continue
+    }
+    await sleep(400)
+  }
+}
+
+/**
  * 把元素滚进视口再真实点击（clickSelector 不滚动；工作卡/创建按钮可能在折叠线以下，
  * center 落在视口外时 elementFromPoint 拿不到元素会一直「被遮挡」）。apps-refactor-upgrade
  * 的 clickRectWithScroll 同款做法，并带轮询（卡片可能还在挂载，等它出现）。
@@ -1032,8 +1056,8 @@ async function stepHoverMenuPin(ctx: RunContext): Promise<boolean> {
     const projectId = ctx.projectId
     if (!projectId) return { passed: false, code: 'NO_PROJECT_ID' }
     const cardSelector = HOME_SELECTORS.projectCard(projectId)
-    // 首页可能仍在渲染（真机卡片晚几百毫秒出现）：先等卡片可见至多 15s，查一次会秒判 MISSING。
-    if (!(await waitForVisible(ctx.main, cardSelector))) {
+    // 首页网格渲染可能滞后（真机实证 >15s，需回首页刷新才跟上）：带刷新触发等卡片可见至多 20s。
+    if (!(await waitForWorkCardWithRefresh(ctx, cardSelector))) {
       return { passed: false, code: 'WORK_CARD_MISSING', project_id: projectId }
     }
     const menuTrigger = `${cardSelector} ${HOME_SELECTORS.cardMenu}`
@@ -1233,8 +1257,8 @@ async function stepIntentSettings(ctx: RunContext): Promise<boolean> {
     const projectId = ctx.projectId
     if (!projectId) return { passed: false, code: 'NO_PROJECT_ID' }
     const cardSelector = HOME_SELECTORS.projectCard(projectId)
-    // 同 stepHoverMenuPin：首页可能仍在渲染，先等验收项目卡可见（至多 15s）再进尝试循环。
-    if (!(await waitForVisible(ctx.main, cardSelector))) {
+    // 同 stepHoverMenuPin：首页网格渲染可能滞后，带刷新触发等验收项目卡可见（至多 20s）再进尝试循环。
+    if (!(await waitForWorkCardWithRefresh(ctx, cardSelector))) {
       return { passed: false, code: 'WORK_CARD_MISSING', project_id: projectId }
     }
 
