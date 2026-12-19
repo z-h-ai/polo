@@ -178,6 +178,23 @@ describe('assistant billing capability cache', () => {
     expect(log[1]![1]).not.toBe(log[0]![1])
   })
 
+  // POO-409 W9: the key spans all three identity dimensions, so one deployment
+  // or one product space can never serve another identity's answer.
+  test('the cache key spans origin, account and product space', async () => {
+    const log: string[][] = []
+    const read = createAssistantBillingCapabilityCache(capabilitiesProbeLog(log), { now: () => 1_000 })
+    const otherSpace = { ...scope, productSpaceId: randomUUID() }
+    const otherOrigin = { ...scope, adminOrigin: 'https://other.example' }
+    await read(scope); await read(otherSpace); await read(otherOrigin)
+    expect(log).toHaveLength(3)
+    expect(new Set(log.map(row => row.join('|')))).toHaveLength(3)
+    expect(log[0]![2]).not.toBe(log[1]![2])
+    expect(log[0]![0]).not.toBe(log[2]![0])
+    // Re-reading each of them inside the same window probes no further.
+    await read(scope); await read(otherSpace); await read(otherOrigin)
+    expect(log).toHaveLength(3)
+  })
+
   test('a failed probe is not cached and concurrent probes share one flight', async () => {
     let calls = 0
     const read = createAssistantBillingCapabilityCache(async () => {
