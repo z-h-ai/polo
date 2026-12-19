@@ -612,11 +612,11 @@ describe('C11 R16 管理技能入口', () => {
 })
 
 describe('C11 设计系统统一', () => {
-  it('创建项目按钮对齐 client-workbench 主按钮规格（min-h-32 / text-14 / rounded-8）', async () => {
+  it('创建项目按钮对齐 client-workbench 主按钮规格（POO-430 U2 升至 min-h-38 / text-14 / rounded-8）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
     const create = await screen.findByTestId('home-project-create')
-    expect(create.className).toContain('min-h-[32px]')
+    expect(create.className).toContain('min-h-[38px]')
     expect(create.className).toContain('text-[14px]')
     expect(create.className).toContain('rounded-[8px]')
   })

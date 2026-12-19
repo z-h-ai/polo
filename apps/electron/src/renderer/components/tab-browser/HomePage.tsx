@@ -2,7 +2,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MessageSquare, Plus, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, Plus, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
@@ -38,19 +38,26 @@ import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from 
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
+import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
   readProjectDirectoryCache,
+  readProjectPins,
   readProjectVisitOrder,
   rememberProjectDirectory,
   rememberProjectPurposes,
   sortProjectDirectory,
   type ProjectDirectoryEntry,
+  type ProjectPinRecord,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
+import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
+import { resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
+import { formatHomeRelativeTime } from '@/lib/relative-time'
+import { tileColorForName, tileInitialForName } from '@/lib/project-visuals'
 import { useTabShell } from '@/context/TabShellContext'
 import {
   catalogStateMessage,
@@ -322,6 +329,28 @@ export function projectDirectoryMatchesQuery(
   return entry.name.toLocaleLowerCase().includes(normalizedQuery)
 }
 
+/**
+ * POO-430 U2 — the「上次」line shared by the continue card and every work
+ * card: 「{lastPrefix} {title} · {relative time}」. A session without a
+ * usable timestamp renders the title only (a fabricated 「刚刚」 would be a
+ * lie); an empty title degrades to the bare prefix. Pure — clock and
+ * translator are parameters.
+ */
+export function formatHomeLastSessionLine(
+  lastSession: ProjectLastSession,
+  now: number,
+  translate: (key: string, values?: Record<string, unknown>) => string,
+  locale?: string,
+): string {
+  const head = lastSession.title
+    ? `${translate('home.continue.lastPrefix')} ${lastSession.title}`
+    : translate('home.continue.lastPrefix')
+  const time = lastSession.timestamp !== null
+    ? formatHomeRelativeTime(lastSession.timestamp, now, translate, { locale })
+    : ''
+  return time ? `${head} · ${time}` : head
+}
+
 // ─── The page ────────────────────────────────────────────────────────────────
 
 export function HomePage({ onEnterProject }: {
@@ -359,7 +388,11 @@ export function HomePage({ onEnterProject }: {
   // through the App shell's existing settings navigation ONLY when the host
   // provides it (the AppShell context owner). Without it the face keeps just
   // the expandable local guide — never a dead navigation button.
-  const settingsNavigationAvailable = useOptionalAppShellContext() !== null
+  // POO-430 U2: the same context also carries the signed-in account identity
+  // (currentAdminUser) the hero greeting addresses the member by — the same
+  // source the TopBar account menu reads.
+  const appShellContext = useOptionalAppShellContext()
+  const settingsNavigationAvailable = appShellContext !== null
   // POO-205 C9 (R12): the reconciliation needs the jotai store (tab atoms)
   // and the workspace scope (the per-project last-selected cleanup). Read
   // once at the top; the successful directory read below is the authority.
@@ -801,10 +834,46 @@ export function HomePage({ onEnterProject }: {
     () => (projectsAccountId ? readProjectVisitOrder(projectsAccountId) : []),
     [projectsAccountId],
   )
-  const sortedProjects = useMemo(
-    () => sortProjectDirectory(projectEntries, projectVisits, i18n.language),
-    [i18n.language, projectEntries, projectVisits],
+  // POO-430 U1: the device pin order reorders the directory (a USER
+  // preference only) — the continue card and the grid share the same order.
+  const projectPins = useMemo<ProjectPinRecord[]>(
+    () => (projectsAccountId ? readProjectPins(projectsAccountId) : []),
+    [projectsAccountId],
   )
+  const sortedProjects = useMemo(
+    () => sortProjectDirectory(projectEntries, projectVisits, i18n.language, projectPins),
+    [i18n.language, projectEntries, projectVisits, projectPins],
+  )
+  // POO-430 U2: a SYNCHRONOUS snapshot of the session metas — the store read
+  // the U2 spec pins. The atom churns on every message and must never
+  // re-render the whole home (no subscription), and a not-yet-loaded map
+  // simply reads as "no sessions": the「上次」rows stay empty and the buttons
+  // read 开始 — the snapshot never blocks or fabricates.
+  const sessionMetaList = useMemo(
+    () => Array.from(jotaiStore.get(sessionMetaMapAtom).values()),
+    [jotaiStore],
+  )
+  // Per-project facts for the work cards and the continue card, from the ONE
+  // snapshot above: the most recent REAL conversation (the same selector the
+  // landing invariant uses) and the plain project-matched chats count.
+  const sessionFactsFor = useMemo(() => {
+    return (projectId: string): { lastSession: ProjectLastSession | null; chatsCount: number } => ({
+      lastSession: resolveProjectLastSession(sessionMetaList, projectId),
+      chatsCount: sessionMetaList.reduce(
+        (count, meta) => (meta.projectId === projectId ? count + 1 : count),
+        0,
+      ),
+    })
+  }, [sessionMetaList])
+  // POO-430 U2 — the「继续上次」card: the FIRST entry of the sorted directory
+  // (pins first), with its most recent real conversation. Rendered between
+  // the hero and the projects section whenever the sorted directory is
+  // non-empty; the section query does not affect it (the card speaks for the
+  // directory, not the search-filtered view).
+  const continueEntry = sortedProjects.length > 0 ? sortedProjects[0]! : null
+  const continueFacts = continueEntry ? sessionFactsFor(continueEntry.id) : null
+  const continueLastSession = continueFacts?.lastSession ?? null
+  const continueTargetSessionId = continueLastSession?.sessionId ?? undefined
   // POO-240 (U5 real-Electron evidence): a Home mounted after the default
   // project was created painted the CACHED empty directory as 「还没有项目」
   // for the frames before its own wire read returned — the entry decision had
@@ -884,13 +953,26 @@ export function HomePage({ onEnterProject }: {
    * The host-provided override (isolated test mounts) keeps its shape.
    */
   const [enteringProject, setEnteringProject] = useState<{ scopeKey: string; projectId: string } | null>(null)
+  // POO-430 U2 — the continue card's derived faces (read at render time,
+  // same rules as the grid cards below): the「已打开」dot rides the ENTERED
+  // project (the active-project bus), the busy face is the TARGET card only,
+  // and the relative-time clock is captured once per render so every「上次」
+  // row on the page reads the same instant.
+  const continueNow = Date.now()
+  const continueIsCurrent = continueEntry !== null
+    && projectsOrgScope !== null
+    && getActiveProjectFor(projectsAccountId ?? '', projectsOrgScope.productSpaceId)?.projectId === continueEntry.id
+  const continueCardEntering = continueEntry !== null
+    && enteringProject !== null
+    && enteringProject.scopeKey === projectsScopeKey
+    && enteringProject.projectId === continueEntry.id
   // React state is presentation only: two clicks can arrive before re-render
   // (mirroring useMemberAppActions' inFlight ref guard).
   const enteringProjectRef = useRef<{ token: symbol; projectId: string; scopeKey: string } | null>(null)
   // POO-205 C8 (R8): the home card's settings button is retired — the ONE
   // settings entry is the project tab sidebar's gear (ProjectTabSidebar), so
   // an edited project is re-read by the tab that is already open.
-  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry) => {
+  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry, options?: { targetSessionId?: string }) => {
     if (onEnterProject) {
       onEnterProject(entry.id)
       return
@@ -984,7 +1066,12 @@ export function HomePage({ onEnterProject }: {
             ? { fileEditPolicy: targetRow.fileEditPolicy }
             : {}),
           myRole: targetRow.role,
-        }, jotaiStore)
+        },
+        // POO-430 U2: the continue card forces the landing to the most recent
+        // real conversation (one-shot, consumed by the landing invariant);
+        // plain card entries keep the stored-selection semantics.
+        jotaiStore,
+        options?.targetSessionId ? { targetSessionId: options.targetSessionId } : undefined)
       } catch {
         // Fail closed: keep rejection contained so card clicks never leak
         // unhandled rejections; the finally block restores idle UI state.
@@ -1370,11 +1457,13 @@ export function HomePage({ onEnterProject }: {
         className={clientWorkbenchFocusClassName + " mx-auto w-full max-w-[1260px] px-[18px] pb-[50px] pt-[30px] text-[15px] text-foreground min-[761px]:px-[26px] min-[761px]:pb-[58px] min-[761px]:pt-[36px] min-[1081px]:px-[44px] min-[1081px]:pb-[72px] min-[1081px]:pt-[46px]"}
       data-testid="home-app-hub"
     >
-      {/* Prototype `.r14-home .home-hero`: 首页 title + space lead at
-      left, the personal circles context link bottom-aligned at desktop and
-      stacked full-width under the text at ≤760px. Enterprise homes never mix
-      in the circles entry (P70-HOME-02). The test id is the long-standing
-      HOME-SURFACE marker (see the note above). */}
+      {/* Prototype `.r14-home .home-hero`: the time-of-day greeting + the
+      account display name at left (POO-430 U2 — replaces the static 首页
+      title + space lead; the lead keys stay in the locales), the personal
+      circles context link bottom-aligned at desktop and stacked full-width
+      under the text at ≤760px. Enterprise homes never mix in the circles
+      entry (P70-HOME-02). The test id is the long-standing HOME-SURFACE
+      marker (see the note above). */}
       <div
         className="flex flex-col items-start justify-between mb-[32px] gap-[16px] min-[761px]:flex-row min-[761px]:items-center min-[851px]:gap-[28px]"
         data-testid="home-quick-access-section"
@@ -1384,15 +1473,14 @@ export function HomePage({ onEnterProject }: {
             data-testid="home-directory-title"
             className="m-0 text-[clamp(30px,3vw,38px)] font-[750] leading-[1.08] tracking-[-0.055em]"
           >
-            {t('poo70.h3.home.title')}
+            {formatHomeGreetingName(
+              t(greetingKeyForHour(new Date().getHours())),
+              appShellContext?.currentAdminUser?.displayName
+                || appShellContext?.currentAdminUser?.username
+                || '',
+              i18n.language,
+            )}
           </h1>
-          {catalog.productSpace && (
-            <p className="mt-[13px] max-w-[690px] text-[15px] leading-[1.65] text-foreground-60">
-              {spaceKind === 'enterprise'
-                ? t('poo70.h3.home.leadEnterprise')
-                : t('poo70.h3.home.leadPersonal')}
-            </p>
-          )}
         </div>
         {catalog.productSpace && spaceKind === 'personal' && (
           <button
@@ -1433,6 +1521,91 @@ export function HomePage({ onEnterProject }: {
       the description duplicated the hero lead above. The personal render below
       (circles card fallback) is the block's only remaining mount. */}
 
+      {/* POO-430 U2 — the「继续上次」card: the FIRST entry of the sorted
+      directory (pins first) with its most recent real conversation. Rendered
+      between the hero and the projects section only while the directory has
+      projects; the section query never affects it. Whole card activates
+      (click / Enter / Space) exactly like the primary button — entering
+      FORCES the landing to the latest real conversation (one-shot target),
+      or the project's own empty state when it has none. The U3 hover menu
+      (⋯) is deliberately NOT part of this unit. */}
+      {continueEntry && (
+        <article
+          data-testid="home-continue-card"
+          data-product-space-id={continueEntry.id}
+          role="button"
+          tabIndex={0}
+          aria-label={continueEntry.name}
+          aria-busy={(continueCardEntering || undefined)}
+          onClick={() => { handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined) }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+            }
+          }}
+          className="mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-[20px] border border-border bg-surface client-material-card p-[16px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent"
+        >
+          <div className="relative shrink-0" aria-hidden="true">
+            {/* The 40px color tile — same hash+palette discipline as the
+            app tiles (tileColorForName), the name's first character as the
+            glyph. The「已打开」dot rides the tile corner (8px accent +
+            surface outline). */}
+            <div
+              data-testid="home-continue-tile"
+              className={'grid size-[40px] place-items-center rounded-[10px] text-[16px] font-semibold text-white ' + tileColorForName(continueEntry.name)}
+            >
+              {tileInitialForName(continueEntry.name)}
+            </div>
+            {continueIsCurrent && (
+              <span
+                data-testid="home-project-current"
+                className="absolute -right-[3px] -top-[3px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
+              />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="m-0 text-[12px] font-semibold leading-[1.5] text-accent">
+              {t('home.continue.kicker')}
+            </p>
+            <p className="m-0 mt-[2px] truncate text-[16px] font-bold leading-[1.35]">
+              {continueEntry.name}
+            </p>
+            <p
+              data-testid="home-continue-last"
+              className="m-0 mt-[2px] truncate text-[12px] leading-[1.5] text-muted-foreground"
+            >
+              {continueLastSession
+                ? formatHomeLastSessionLine(continueLastSession, continueNow, t, i18n.language)
+                : t('home.continue.empty')}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-[12px]">
+            {/* The member fallback (enterprise rows only, and only when the
+            directory actually knows a >1 count — a lone member learns nothing
+            from 「1 位成员」). */}
+            {spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
+              <span className="whitespace-nowrap text-[12px] text-muted-foreground">
+                {t('home.projects.memberCount', { count: continueEntry.memberCount })}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="home-continue-action"
+              className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center whitespace-nowrap'}
+              onClick={event => {
+                // The card is the click target too — the button performs the
+                // same enter, just without bubbling a second activation.
+                event.stopPropagation()
+                handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+              }}
+            >
+              {continueLastSession ? t('home.continue.resume') : t('home.continue.start')}
+            </button>
+          </div>
+        </article>
+      )}
+
       {/* POO-196 R3 (P1/P2): the「项目」区域 — always present between the hero
       and the fixed canvas on committed homes. POO-205 C11 (R15) scoped it to
       ENTERPRISE spaces; POO-269 UI-2b (D12) renders it on personal homes too
@@ -1450,16 +1623,22 @@ export function HomePage({ onEnterProject }: {
         <section data-testid="home-projects" className="mb-[36px]">
           <div className="mb-[16px] flex flex-wrap items-end justify-between gap-[12px]">
             <div className="min-w-0">
-              <h2 className="m-0 text-[20px] font-[720] tracking-[-0.03em]">
-                {spaceKind === 'personal'
-                  ? t('home.projects.titlePersonal')
-                  : t('home.projects.title')}
-              </h2>
-              {spaceKind !== 'personal' && (
-                <p className="m-0 mt-[6px] text-[13px] leading-[1.5] text-foreground-60">
-                  {t('home.projects.description')}
-                </p>
-              )}
+              {/* POO-430 U2: the title keeps its two-way split, and the former
+              enterprise-only description line becomes the ONE section hint
+              beside the title for BOTH space kinds. */}
+              <div className="flex flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
+                <h2 className="m-0 text-[20px] font-[720] tracking-[-0.03em]">
+                  {spaceKind === 'personal'
+                    ? t('home.projects.titlePersonal')
+                    : t('home.projects.title')}
+                </h2>
+                <span
+                  className="text-[12px] leading-[1.5] text-foreground-60"
+                  data-testid="home-projects-hint"
+                >
+                  {t('home.projects.sectionHint')}
+                </span>
+              </div>
             </div>
             {/* U9: the project name search is RESIDENT — every loaded
             directory (including the verified-empty one) offers it, fully
@@ -1498,8 +1677,10 @@ export function HomePage({ onEnterProject }: {
                 && projectsState.reason === 'personal-unsupported'
                 && !defaultProjectEntryPending) && (
               /* C11 (R15): aligned with the client-workbench primary-button
-              spec (min-h-[32px] / text-[14px] / rounded-[8px]) instead of the
-              former hand-written 12px face. */
+              spec (text-[14px] / rounded-[8px]) — POO-430 U2 raises the
+              height to min-h-[38px] (the shared constant keeps its own 32px;
+              the appended utility wins, same idiom ProductSpaceSelectScreen
+              uses for its 40px face). */
               <button
                 type="button"
                 data-testid="home-project-create"
@@ -1508,7 +1689,7 @@ export function HomePage({ onEnterProject }: {
                 `svg{display:block}` would otherwise push the + icon onto its
                 own line. The shared constant stays untouched (a dozen <Button>
                 consumers rely on it as-is). */
-                className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center shrink-0 whitespace-nowrap'}
+                className={clientWorkbenchPrimaryClassName + ' inline-flex min-h-[38px] items-center justify-center shrink-0 whitespace-nowrap'}
                 onClick={() => spaceContext.onOpenCreateProject?.()}
               >
                 <Plus className="size-[14px]" aria-hidden="true" />
@@ -1640,12 +1821,13 @@ export function HomePage({ onEnterProject }: {
               ) : sortedProjects.length === 0 ? (
                 /* P4: the single verified-empty state — the header's create
                 button above is the ONE primary action; no second same-weight
-                button inside the dashed card. */
+                button inside the dashed card. POO-430 U2: the copy now
+                POINTS at the create entry (home.projects.emptyPointer). */
                 <div
                   className="rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
                   data-testid="home-project-empty"
                 >
-                  {t('home.projects.empty')}
+                  {t('home.projects.emptyPointer')}
                 </div>
               ) : (
                 <>
@@ -1656,6 +1838,9 @@ export function HomePage({ onEnterProject }: {
                       // space id matches — projects are no longer spaces.
                       const isCurrent = projectsOrgScope !== null
                         && getActiveProjectFor(projectsAccountId ?? '', projectsOrgScope.productSpaceId)?.projectId === entry.id
+                      // POO-430 U2: this card's session facts from the ONE
+                      // snapshot (the「上次」row and the chats count).
+                      const entryFacts = sessionFactsFor(entry.id)
                       // Lightweight entry is a quick local navigation: only
                       // the TARGET card shows the busy face; a failed history
                       // read still lands the project home (never a dead card),
@@ -1681,31 +1866,45 @@ export function HomePage({ onEnterProject }: {
                           }}
                           className={cardVisibilityClass(index) + ' flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
                         >
-                          <div className="flex items-start justify-between gap-[8px]">
-                            {/* U14 card hierarchy: the conversation bubble
-                            marks the card as a CHAT project at the name level
-                            only — the frozen card chrome (radius / material /
-                            hover lift / grid) is untouched. The icon is
-                            decorative; the card's aria-label stays the pure
-                            project name. */}
-                            <h3 className="m-0 flex min-w-0 items-start gap-[6px] text-[15px] font-bold leading-[1.35]">
-                              <MessageSquare className="mt-[2px] size-[15px] shrink-0 text-accent" aria-hidden="true" />
-                              <span className="line-clamp-2 min-w-0">{entry.name}</span>
-                            </h3>
-                            {isCurrent && (
-                              <span
-                                data-testid="home-project-current"
-                                className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-accent"
+                          {/* POO-430 U2 work card: the decorative bubble icon
+                          becomes a 40px color tile (tileColorForName hash +
+                          palette, the name's first character as the glyph,
+                          CJK verbatim / Latin upper-cased); the「已打开」
+                          chip becomes an 8px accent dot on the tile corner.
+                          The card's aria-label stays the pure project name;
+                          the frozen card chrome (radius / material / hover
+                          lift / grid) is untouched. */}
+                          <div className="flex items-start gap-[10px]">
+                            <div className="relative shrink-0" aria-hidden="true">
+                              <div
+                                data-testid="home-project-tile"
+                                className={'grid size-[40px] place-items-center rounded-[10px] text-[16px] font-semibold text-white ' + tileColorForName(entry.name)}
                               >
-                                {t('home.projects.current')}
-                              </span>
-                            )}
+                                {tileInitialForName(entry.name)}
+                              </div>
+                              {isCurrent && (
+                                <span
+                                  data-testid="home-project-current"
+                                  className="absolute -right-[3px] -top-[3px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <h3 className="m-0 line-clamp-2 text-[15px] font-bold leading-[1.35]">
+                                {entry.name}
+                              </h3>
+                              {/* The purpose line: whatever the directory
+                              carries (one line, truncated); an equal-height
+                              placeholder keeps every card's rows aligned when
+                              the background introduction is absent (Q5). */}
+                              <p
+                                data-testid="home-project-purpose"
+                                className="m-0 mt-[2px] min-h-[18px] truncate text-[12px] leading-[1.5] text-muted-foreground"
+                              >
+                                {entry.purpose ?? ''}
+                              </p>
+                            </div>
                           </div>
-                          {entry.purpose && (
-                            <p className="m-0 truncate text-[12px] leading-[1.5] text-muted-foreground">
-                              {entry.purpose}
-                            </p>
-                          )}
                           {cardEntering && (
                             <div
                               data-testid="home-project-entering"
@@ -1715,39 +1914,36 @@ export function HomePage({ onEnterProject }: {
                               <span>{t('home.projects.entering')}</span>
                             </div>
                           )}
-                          <div className="mt-auto flex flex-wrap items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
-                            {/* POO-269 UI-2b (D12): the personal project cards
-                            carry NO role badge and NO member count — the two
-                            chips render for enterprise spaces only.
-                            POO-358 (POL-379): the badge reads the PROJECT
-                            word list (projectMembers.role.*) — the old
-                            productSpace.role.* chips showed an enterprise
-                            owner as 「所有者」, a name the project surface
-                            never uses. */}
-                            {spaceKind !== 'personal' && (
-                              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
-                                {t(`projectMembers.role.${entry.role}`)}
-                              </span>
-                            )}
-                            {/* P4: member count shows only when the data
-                            source actually knows it. */}
+                          {/* The「上次」row renders ONLY when the project has a
+                          real conversation (the same selector the landing
+                          invariant uses) — no fabricated history. */}
+                          {entryFacts.lastSession && (
+                            <p
+                              data-testid="home-project-last"
+                              className="m-0 truncate text-[11px] leading-[1.5] text-muted-foreground"
+                            >
+                              {formatHomeLastSessionLine(entryFacts.lastSession, continueNow, t, i18n.language)}
+                            </p>
+                          )}
+                          <div className="mt-auto flex items-center justify-between gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
+                            {/* POO-430 U2: chats count ALWAYS renders (a
+                            verified 0 tells the member the project is empty
+                            just as honestly as a positive count tells them it
+                            is not). POO-269 UI-2b (D12) still holds: the
+                            member count renders for enterprise spaces only,
+                            and only when the source knows it (P4). The U2
+                            rewrite REMOVED the role badge and the constant
+                            「进入项目」 label — the whole card is the single
+                            activation target; the role returns only with the
+                            U3 hover menu. */}
+                            <span data-testid="home-project-chats">
+                              {t('home.card.chatsCount', { count: entryFacts.chatsCount })}
+                            </span>
                             {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
                               <span className="whitespace-nowrap">
                                 {t('home.projects.memberCount', { count: entry.memberCount })}
                               </span>
                             )}
-                            {/* U3: the visible「进入项目」label rides bottom-
-                            right. It is a NON-nested marker (the card itself
-                            stays the single activation target — Enter/Space
-                            activate it), shared verbatim by the U14 identity
-                            work; never a second interactive element. */}
-                            <span
-                              data-testid="home-project-enter-label"
-                              className="ml-auto inline-flex shrink-0 items-center gap-[2px] whitespace-nowrap text-[12px] font-semibold leading-[1.6] text-accent"
-                            >
-                              {t('home.projects.enter')}
-                              <ChevronRight className="size-[12px]" aria-hidden="true" />
-                            </span>
                           </div>
                         </article>
                       )
@@ -1773,17 +1969,22 @@ export function HomePage({ onEnterProject }: {
                       </div>
                     ) : (
                       projectsOverflow && (
-                        /* P3: expand in place — the button's own visibility
+                        /* P3: expand in place — the control's own visibility
                         tracks the current breakpoint (2×columns), so a wide
-                        window that already shows every card shows no control. */
+                        window that already shows every card shows no control.
+                        POO-430 U2: the former bordered「查看全部（N）」button
+                        is now an accent text link 「全部 N 个 ›」; the collapse
+                        semantics and the active-query suspension are
+                        unchanged. */
                         <div className={expandRowClass + ' mt-[12px]'}>
                           <button
                             type="button"
                             data-testid="home-project-expand"
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                            className="inline-flex min-h-[30px] items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
                             onClick={() => setProjectsExpanded(true)}
                           >
-                            {t('home.projects.showAll', { count: sortedProjects.length })}
+                            {t('home.projects.showAllLink', { count: sortedProjects.length })}
+                            <ChevronRight className="size-[14px]" aria-hidden="true" />
                           </button>
                         </div>
                       )

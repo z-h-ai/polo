@@ -12,6 +12,7 @@ import {
   rememberProjectDirectory,
   type ProjectDirectoryEntry,
 } from '@/lib/project-directory'
+import { tileColorForName } from '@/lib/project-visuals'
 import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 const { AppShellProvider: ShellProvider } = await import('@/context/AppShellContext')
@@ -328,8 +329,9 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     }))
     // The verified-empty state keeps a single primary action: exactly ONE
     // create entry on the whole page surface, and no second create button
-    // inside the dashed card.
-    await waitFor(() => expect(screen.getByTestId('home-project-empty').textContent).toBe('还没有项目'))
+    // inside the dashed card. POO-430 U2: the copy points AT that entry
+    // (home.projects.emptyPointer).
+    await waitFor(() => expect(screen.getByTestId('home-project-empty').textContent).toBe('还没有项目，点右上角「创建项目」开始'))
     expect(screen.getAllByTestId('home-project-create')).toHaveLength(1)
     expect(screen.getByTestId('home-project-create').textContent).toContain('创建项目')
     expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
@@ -348,13 +350,17 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const cardA = card('pj-a')
     expect(cardA.getAttribute('data-product-space-id')).toBe('pj-a')
     expect(cardA.textContent).toContain('华东区资料库')
-    // POO-358: the badge reads the PROJECT word list (projectMembers.role.*),
-    // member count only when the source knows it (P4).
-    expect(cardA.textContent).toContain('管理员')
+    // POO-430 U2: the role badge is GONE from the card face (it returns only
+    // with the U3 hover menu) — the equivalent face facts are the name tile,
+    // the chats count and the member count (P4: only when the source knows
+    // it).
+    expect(cardA.textContent).not.toContain('管理员')
     expect(cardA.textContent).not.toContain('所有者')
+    expect(cardA.querySelector('[data-testid="home-project-tile"]')?.textContent).toBe('华')
+    expect(cardA.querySelector('[data-testid="home-project-chats"]')?.textContent).toContain('个对话')
     expect(cardA.textContent).toContain('5 位成员')
-    expect(card('pj-b').textContent).toContain('成员')
-    // The badge marks the ENTERED project (active-project bus) — none yet.
+    expect(card('pj-b').textContent).toContain('位成员')
+    // The dot marks the ENTERED project (active-project bus) — none yet.
     expect(screen.queryByTestId('home-project-current')).toBeNull()
   })
 
@@ -393,7 +399,8 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(7))
 
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
-    expect(screen.getByTestId('home-project-expand').textContent).toBe('查看全部（7）')
+    // POO-430 U2: the overflow control is the accent text link「全部 N 个 ›」.
+    expect(screen.getByTestId('home-project-expand').textContent).toBe('全部 7 个')
     // First two cards always visible; overflow hides via the grid's
     // responsive classes (index 2-4 only below 761px; index 5+ only ≥1081px).
     expect(card('pj-0').className).not.toContain('hidden')
@@ -528,7 +535,10 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
 describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
   // POO-205 C8 (R8): the ONE settings entry is the project tab sidebar's
   // gear — the home card keeps a SINGLE action (enter), even for an owner.
-  it('R8: a manager project card has NO settings button — the card actions are role badge, count and the「进入项目」label only', async () => {
+  // POO-430 U2: the visible role badge AND the constant「进入项目」label are
+  // retired too — the whole card stays the single activation target (the
+  // role returns only with the U3 hover menu tooltip).
+  it('R8: a manager project card has NO settings button, NO role badge and NO enter label — the tile + name + counts carry the face', async () => {
     installProjectDirectory([
       projectSummary('pj-owner', '华东区资料库', { myRole: 'manager' }),
     ])
@@ -536,12 +546,14 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
     expect(screen.queryByTestId('home-project-settings')).toBeNull()
     expect(screen.queryByTestId('home-project-settings-dialog')).toBeNull()
-    expect(card('pj-owner').textContent).toContain('管理员')
+    expect(card('pj-owner').textContent).not.toContain('管理员')
     expect(card('pj-owner').textContent).not.toContain('所有者')
-    expect(card('pj-owner').textContent).toContain('进入项目')
+    expect(screen.queryByTestId('home-project-enter-label')).toBeNull()
+    // The tile is the new visual anchor of the card face.
+    expect(card('pj-owner').querySelector('[data-testid="home-project-tile"]')?.textContent).toBe('华')
   })
 
-  it('U14: project cards gain the conversation bubble at the name level and keep the「进入项目」label, role badge, 「当前」marker and the FROZEN card chrome', async () => {
+  it('U14→U2: project cards carry the 40px name tile (initial + tile color), the「已打开」dot on the tile corner and the FROZEN card chrome', async () => {
     installProjectDirectory([
       projectSummary('pj-entered', '已进入的项目', { myRole: 'owner' }),
       projectSummary('pj-other', '华东区资料库'),
@@ -558,26 +570,37 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(2))
 
-    // New section copy (项目 → 我们的项目 + U14 说明).
+    // POO-430 U2 section copy: the title stays 我们的项目, the description
+    // line becomes the shared section hint beside the title.
     expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
-    expect(screen.getByTestId('home-projects').textContent).toContain('和同事一起看资料、聊工作。')
+    expect(screen.getByTestId('home-projects').textContent).toContain('资料和对话都在这里')
+    expect(screen.getByTestId('home-projects').textContent).not.toContain('和同事一起看资料、聊工作。')
+    expect(screen.getByTestId('home-projects-hint').textContent).toBe('资料和对话都在这里')
 
+    const expectedNames: Record<string, string> = {
+      'pj-entered': '已进入的项目',
+      'pj-other': '华东区资料库',
+    }
     for (const id of ['pj-entered', 'pj-other']) {
       const cardElement = card(id)
-      const nameHeading = cardElement.querySelector('h3')
-      expect(nameHeading?.querySelector('svg')).toBeTruthy()
-      expect(cardElement.querySelector('[data-testid="home-project-enter-label"]')?.textContent).toContain('进入项目')
+      const name = expectedNames[id]!
+      // The tile: first character glyph, deterministic tile color, decorative.
+      const tile = cardElement.querySelector('[data-testid="home-project-tile"]')
+      expect(tile?.textContent).toBe(name[0])
+      expect(tile?.className).toContain(tileColorForName(name))
+      // The「进入项目」label is retired (U3 replaces it with the hover menu).
+      expect(cardElement.querySelector('[data-testid="home-project-enter-label"]')).toBeNull()
       // Frozen POO-41 card language untouched: radius / material / hover
       // lift / outline.
       expect(cardElement.className).toContain('rounded-[20px]')
       expect(cardElement.className).toContain('client-material-card')
       expect(cardElement.className).toContain('hover:-translate-y-[1px]')
       expect(cardElement.className).toContain('hover:shadow-middle')
-      const nameText = cardElement.querySelector('h3 span')?.textContent ?? ''
-      expect(nameText.length).toBeGreaterThan(0)
+      const nameText = cardElement.querySelector('h3')?.textContent ?? ''
+      expect(nameText).toBe(name)
       expect(cardElement.getAttribute('aria-label')).toBe(nameText)
     }
-    // The「当前」badge rides the ENTERED project only.
+    // The「已打开」dot rides the ENTERED project only (tile corner dot now).
     expect(card('pj-entered').querySelector('[data-testid="home-project-current"]')).toBeTruthy()
     expect(card('pj-other').querySelector('[data-testid="home-project-current"]')).toBeNull()
 
@@ -1621,13 +1644,14 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     render(personalHomeWithShell())
     await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
 
-    // 区标题（Q5 定案 A：标题下的说明行仅企业）。
+    // 区标题（POO-430 U2：标题旁共享说明行，两种空间都显示）。
     const section = screen.getByTestId('home-projects')
     expect(section.textContent).toContain('我的项目')
     expect(section.textContent).not.toContain('我们的项目')
     expect(section.textContent).not.toContain('和同事一起看资料、聊工作。')
-    // 导语（Q4 定案 A）。
-    expect(screen.getByTestId('home-quick-access-section').textContent).toContain('把资料放进项目，随时开聊。')
+    expect(screen.getByTestId('home-projects-hint').textContent).toBe('资料和对话都在这里')
+    // POO-430 U2: the hero lead is GONE — the greeting h1 replaced it.
+    expect(screen.getByTestId('home-quick-access-section').textContent).not.toContain('把资料放进项目，随时开聊。')
     // 「我的应用」副标题（个人不带发布分句）。
     await waitFor(() => expect(screen.getByTestId('home-my-apps')).toBeTruthy())
     expect(screen.getByTestId('home-my-apps').textContent).toContain('你在对话里做出来的应用。')
@@ -1645,18 +1669,22 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     render(homeTree([], undefined, { activeSpace: personalSpace() }))
     await waitFor(() => expect(card('pj-p1').textContent).toContain('竞品定价调研'))
 
-    // 个人卡片：无角色徽标、无人数（memberCount 数据在，但 UI 不显示）。
+    // 个人卡片：无角色徽标、无人数（memberCount 数据在，但 UI 不显示）；
+    // POO-430 U2 起角色徽标整个下卡（U3 菜单才回归），对话数始终显示。
     expect(card('pj-p1').textContent).not.toContain('所有者')
     expect(card('pj-p1').textContent).not.toContain('位成员')
+    expect(card('pj-p1').textContent).toContain('0 个对话')
     cleanup()
 
-    // 企业同夹具对照（目录换回企业夹具）。
+    // 企业同夹具对照（目录换回企业夹具）：人数保持生产形态，说明行换共享
+    // 区块提示。
     installProjectDirectory([projectSummary('pj-e1', '华东区销售资料库', { myRole: 'manager' })])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(card('pj-e1').textContent).toContain('华东区销售资料库'))
     expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
-    expect(screen.getByTestId('home-projects').textContent).toContain('和同事一起看资料、聊工作。')
-    expect(card('pj-e1').textContent).toContain('管理员')
+    expect(screen.getByTestId('home-projects').textContent).toContain('资料和对话都在这里')
+    expect(screen.getByTestId('home-projects').textContent).not.toContain('和同事一起看资料、聊工作。')
+    expect(card('pj-e1').textContent).not.toContain('管理员')
     expect(card('pj-e1').textContent).not.toContain('所有者')
     expect(card('pj-e1').textContent).toContain('2 位成员')
   })

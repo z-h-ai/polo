@@ -31,3 +31,14 @@ export function tileColorForName(name: string): string {
   }
   return FALLBACK_COLORS[hash % FALLBACK_COLORS.length]
 }
+
+/**
+ * POO-430 U2 — the glyph a home project tile carries: the name's FIRST
+ * character, CJK kept verbatim, Latin upper-cased. A blank/empty name yields
+ * an empty glyph (the tile keeps its color; the directory never lists a
+ * nameless project anyway). Pure.
+ */
+export function tileInitialForName(name: string): string {
+  const first = [...name.trim()][0] ?? ''
+  return first.toLocaleUpperCase()
+}
