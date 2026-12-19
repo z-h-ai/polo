@@ -348,6 +348,14 @@ function expectOrdered(indexes: number[]) {
 /** Renders and expands the apps directory in place (seeded strip app). */
 async function renderExpandedHome(space: Record<string, unknown> = enterpriseSpace()) {
   installedApps = [{ id: 'gen-ui-app-expand-seed', name: 'Expand Seed' }]
+  // POO-430 U5: the strip (and its「全部应用」link) only renders over a
+  // HEALTHY directory — loading/failed now paint the shared phase face
+  // instead. Seed a VERIFIED-EMPTY catalog OF THE MOUNTING SPACE so the
+  // directory is healthy at mount (the U4-era stub never syncs and reads as
+  // an endless loading); the scenario under test swaps the hook afterwards.
+  appCatalogHook = hookWithCatalog(enterpriseCatalogWith([], {
+    organizationId: (space as { id: string }).id,
+  }))
   const view = render(homeTree(space))
   await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
   fireEvent.click(screen.getByTestId('home-apps-open-all'))

@@ -2,7 +2,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus } from 'lucide-react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus, X } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@polo-ai/ui'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
@@ -52,6 +52,7 @@ import {
   pinProject,
   readProjectDirectoryCache,
   readProjectPins,
+  readProjectVisitCount,
   readProjectVisitOrder,
   rememberProjectDirectory,
   rememberProjectPurposes,
@@ -61,6 +62,11 @@ import {
   type ProjectPinRecord,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
+import {
+  markHomeOnboardingActed,
+  markHomeOnboardingClosed,
+  readHomeOnboardingState,
+} from '@/lib/home-onboarding'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
 import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
 import { formatHomeRelativeTime } from '@/lib/relative-time'
@@ -134,6 +140,16 @@ export { formatBytes }
  * the confirm dialogs — expands in place behind「全部应用」and collapses
  * back WITHOUT resetting the search/filter state (the strip keeps reading
  * the full, unfiltered directory).
+ *
+ * POO-430 U5: two additions. (1) HOME2-07 — the one-shot three-step
+ * onboarding guide card between the continue card and the 项目 section,
+ * shown while the device has seen <3 committed project entries and the U1
+ * one-shot state is untouched; every step acks first (actedAt) then opens
+ * the create dialog or enters the directory's first project. (2) The
+ * directory loading tile and the load-failed retry tile became the SHARED
+ * `directoryPhaseFace` rendered in BOTH apps views — in the default view
+ * they sit above the strip and SUPPRESS it (loading/failed are never
+ * painted as the strip-empty claim, P4).
  *
  * State contract (P70-HOME-03): loading / vacuum / error / denied / offline /
  * ready come from the H1 `phase`. Per the H1 reviewer contract the phase is
@@ -517,6 +533,14 @@ function HomeAppStripItem({ testId, name, description, tile, onOpen }: {
 }
 
 // ─── The page ────────────────────────────────────────────────────────────────
+
+/** POO-430 U5 (HOME2-07): the guide card's three steps — literal i18n keys
+ * (the typed t() surface), the ordinal IS the step number the click acts on. */
+const HOME_GUIDE_STEPS = [
+  { step: 1, titleKey: 'home.guide.step1.title', descKey: 'home.guide.step1.desc' },
+  { step: 2, titleKey: 'home.guide.step2.title', descKey: 'home.guide.step2.desc' },
+  { step: 3, titleKey: 'home.guide.step3.title', descKey: 'home.guide.step3.desc' },
+] as const
 
 export function HomePage({ onEnterProject }: {
   /**
@@ -1295,6 +1319,46 @@ export function HomePage({ onEnterProject }: {
     handleEnterProject(entry)
   }, [handleEnterProject, jotaiStore])
 
+  // ── POO-430 U5 (HOME2-07) — the three-step onboarding guide card ──────────
+  // A one-shot FIRST-RUN surface: it rides between the continue card and the
+  // 项目 section while this device has seen FEWER than 3 committed project
+  // entries AND the guide was neither closed nor acted on (U1 lib, device
+  // local — the same one-shot precedent as whatsNewLastSeenVersion). The
+  // reads are render-time and synchronous (cheap localStorage reads — the
+  // established home idiom), never blocking and never an async phase.
+  // `homeGuideHidden` is the presentation-only immediate-hide so the card
+  // vanishes in the SAME click that writes the one-shot state; the storage
+  // read alone would only hide it on the next mount.
+  const [homeGuideHidden, setHomeGuideHidden] = useState(false)
+  const homeOnboardingState = readHomeOnboardingState()
+  const homeGuideVisitCount = projectsAccountId !== null ? readProjectVisitCount(projectsAccountId) : 0
+  const homeGuideVisible = homeGuideVisitCount < 3
+    && homeOnboardingState.closedAt === undefined
+    && homeOnboardingState.actedAt === undefined
+    && !homeGuideHidden
+  // Close = one-shot dismissal WITHOUT any follow-up action.
+  const handleHomeGuideClose = useCallback(() => {
+    markHomeOnboardingClosed()
+    setHomeGuideHidden(true)
+  }, [])
+  // Any step click records actedAt FIRST (the card disappears even when the
+  // follow-up is unavailable — the storage write is the effect every click
+  // must land), then performs the step:
+  // - step1 opens the SAME hosted create-project dialog the「创建项目」
+  //   button drives (spaceContext.onOpenCreateProject — no second entry);
+  // - step2/3 enter the directory's FIRST project through the SAME entry the
+  //   continue card performs (pins first, latest-conversation landing); an
+  //   empty directory degrades to the create dialog — a step never dead-ends.
+  const handleHomeGuideStep = useCallback((step: 1 | 2 | 3) => {
+    markHomeOnboardingActed()
+    setHomeGuideHidden(true)
+    if (step === 1 || !continueEntry) {
+      spaceContext?.onOpenCreateProject?.()
+      return
+    }
+    handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+  }, [continueEntry, continueTargetSessionId, handleEnterProject, spaceContext])
+
   // H2 shared actions: open / prepare / permission feedback through the SAME
   // trusted flow, driven by the shared catalog instance.
   const memberActions = useMemberAppActions({
@@ -1726,6 +1790,49 @@ export function HomePage({ onEnterProject }: {
     </>
   )
 
+  // POO-430 U5 — the directory's honest PHASE faces, shared by BOTH apps
+  // views: a first load keeps the loading tile and a failure with NO cache
+  // keeps the explicit retry tile (P4: 绝不把 loading/error 画成空态). U4
+  // confined both tiles to the expanded grid, so the DEFAULT view had no
+  // honest face (no「全部应用」link over an empty strip, and a failed first
+  // read degraded into silence below the header). Now both tiles render in
+  // the default view too — same layer as the banners, BEFORE the strip — and
+  // a phase face active in the default view SUPPRESSES the strip entirely
+  // (header included): an unverified directory must neither claim emptiness
+  // nor invite expansion. Null when the directory phase is neither of the
+  // two (ready/empty/denied/offline/error-over-cache keep their own faces).
+  const directoryPhaseFace = (phase === 'loading' && !hasCachedCatalog)
+    ? (
+        <div
+          className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
+          data-testid="home-directory-loading"
+        >
+          <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+        </div>
+      )
+    : ((phase === 'error' && !hasCachedCatalog)
+      ? (
+          <div
+            className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
+            data-testid="home-directory-load-failed"
+          >
+            <CloudOff className="mb-2 size-5 text-muted-foreground" />
+            <p className="text-sm font-medium">{t('homeApps.allApps.loadFailed')}</p>
+            <p className="mt-1 max-w-md text-xs text-muted-foreground">
+              {catalogStateMessage(t, catalog.state.errorCode, 'error', spaceKind)}
+            </p>
+            {/* Explicit retry only — a failure never auto-executes. */}
+            <button
+              type="button"
+              className="mt-3 inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              onClick={() => { void catalog.sync(true) }}
+            >
+              {t('homeApps.actions.tryAgain')}
+            </button>
+          </div>
+        )
+      : null)
+
   return (
     // Frozen POO-41 `.main` mirror: the centered 1260px column with the
     // breakpoint paddings INSIDE it, content-sized exactly like the frozen
@@ -1900,6 +2007,66 @@ export function HomePage({ onEnterProject }: {
             </button>
           </div>
         </article>
+      )}
+
+      {/* POO-430 U5 (HOME2-07) — the three-step onboarding guide card.
+      Position: after the continue card, BEFORE the 项目 section (when no
+      continue card exists it sits directly under the hero). One horizontal
+      card: title (bold) + hint (muted) at left, the one-shot close (X) at
+      right, and the three steps below in the home's established responsive
+      columns (1 → 2 → 3). EVERY step is one whole clickable surface that
+      acks (actedAt) first and then performs the step — see
+      handleHomeGuideStep. Enterprise and personal homes render the SAME
+      card (no space-kind gate): the display condition is purely the device
+      visit count + the U1 one-shot state. */}
+      {homeGuideVisible && (
+        <section
+          data-testid="home-guide-card"
+          className="mb-[32px] rounded-[20px] border border-border bg-surface p-[16px] shadow-xs client-material-card"
+        >
+          <div className="flex items-start justify-between gap-[12px]">
+            <div className="min-w-0">
+              <p className="m-0 text-[16px] font-bold leading-[1.35] tracking-[-0.01em]">
+                {t('home.guide.title')}
+              </p>
+              <p className="m-0 mt-[2px] text-[12px] leading-[1.5] text-muted-foreground">
+                {t('home.guide.hint')}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="home-guide-close"
+              aria-label={t('home.guide.close')}
+              onClick={handleHomeGuideClose}
+              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-foreground-40 outline-none transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:border-accent"
+            >
+              <X className="size-[14px]" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="mt-[14px] grid grid-cols-1 gap-[10px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
+            {HOME_GUIDE_STEPS.map(guideStep => (
+              <button
+                key={guideStep.step}
+                type="button"
+                data-testid={`home-guide-step-${guideStep.step}`}
+                onClick={() => handleHomeGuideStep(guideStep.step)}
+                className="flex items-start gap-[10px] rounded-[12px] border border-border bg-transparent px-[12px] py-[10px] text-left outline-none transition-colors hover:bg-foreground-5 focus-visible:border-accent"
+              >
+                <span className="grid size-[22px] shrink-0 place-items-center rounded-full bg-[var(--accent-soft)] text-[12px] font-semibold leading-none text-accent">
+                  {guideStep.step}
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-[14px] font-semibold leading-[1.4]">
+                    {t(guideStep.titleKey)}
+                  </span>
+                  <span className="mt-[2px] block text-[12px] leading-[1.5] text-muted-foreground">
+                    {t(guideStep.descKey)}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* POO-196 R3 (P1/P2): the「项目」区域 — always present between the hero
@@ -2344,7 +2511,13 @@ export function HomePage({ onEnterProject }: {
       entry stays hidden by product decision (2026-12-02). */}
       {!appsDirectoryExpanded && directoryBanners}
 
-      {catalog.productSpace && !appsDirectoryExpanded && (
+      {/* POO-430 U5: the shared phase faces render in the default view too —
+      same layer as the banners, BEFORE the strip. While a face is up the
+      strip (and its empty claim) stays out entirely: loading and load-failed
+      are never painted as 「还没有应用」 (P4). */}
+      {!appsDirectoryExpanded && directoryPhaseFace}
+
+      {catalog.productSpace && !appsDirectoryExpanded && !directoryPhaseFace && (
         <section className="mb-[36px]" data-testid="home-apps-strip">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
@@ -2530,33 +2703,11 @@ export function HomePage({ onEnterProject }: {
           assistant is a base capability (opened from chat) and the enterprise
           knowledge base retired into the project shared-file area. The grid
           renders ONLY catalog rows (shared apps/skills). */}
-          {phase === 'loading' && !catalog.state.catalog ? (
-            <div
-              className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
-              data-testid="home-directory-loading"
-            >
-              <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
-            </div>
-          ) : phase === 'error' && !catalog.state.catalog ? (
-            <div
-              className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
-              data-testid="home-directory-load-failed"
-            >
-              <CloudOff className="mb-2 size-5 text-muted-foreground" />
-              <p className="text-sm font-medium">{t('homeApps.allApps.loadFailed')}</p>
-              <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                {catalogStateMessage(t, catalog.state.errorCode, 'error', spaceKind)}
-              </p>
-              {/* Explicit retry only — a failure never auto-executes. */}
-              <button
-                type="button"
-                className="mt-3 inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
-                onClick={() => { void catalog.sync(true) }}
-              >
-                {t('homeApps.actions.tryAgain')}
-              </button>
-            </div>
-          ) : (
+          {/* POO-430 U5: the loading/load-failed tiles are the SHARED
+          `directoryPhaseFace` now (same JSX and testids as before — only the
+          owner changed). The expanded grid keeps its original spot for them;
+          the default view renders the same element above the strip. */}
+          {directoryPhaseFace ?? (
             <>
               {showDirectoryRows && visibleEntries.map((entry) => {
                 // POO-70 visual review R1 F2: a work whose every recorded

@@ -236,12 +236,14 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
     )
 
     render(tree)
-    // Home rendered on the production hook (POO-205: the app region title —
-    // since POO-430 U4 the strip header — mounts instead of the retired Polo
-    // assistant card; the 我的应用 partition is expanded-view content and is
+    // Home rendered on the production hook (POO-205: the app region mounts
+    // instead of the retired Polo assistant card; POO-430 U5: while the
+    // gated catalog read is still in flight the app region's face is the
+    // SHARED loading tile — the strip header stays out over an unverified
+    // directory — and the 我的应用 partition is expanded-view content,
     // asserted after the catalog hydration + expansion below).
     await waitFor(() => {
-      if (!screen.getByTestId('home-apps-title')) throw new Error('Home not mounted')
+      if (!screen.getByTestId('home-directory-loading')) throw new Error('Home not mounted')
     })
     // Zero runtime-status IPC so far (mount + activation).
     expectRuntimeBoundaryIntact()

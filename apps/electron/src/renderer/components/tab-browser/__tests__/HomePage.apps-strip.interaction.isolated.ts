@@ -27,6 +27,11 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  *   view for BOTH space kinds, and never renders while a directory banner is
  *   active.
  * - A personal strip carries ONLY the「我的」group.
+ * - POO-430 U5: the directory loading tile and the load-failed retry tile
+ *   are reachable in the DEFAULT view (above the strip, which stays out
+ *   entirely — an unverified directory never reads as strip-empty), and the
+ *   expanded grid keeps its pre-U4 faces when a failed directory is expanded
+ *   over an existing myApps partition.
  * - Expanded-view regression: the publish/delete/uninstall confirm dialogs
  *   still open there (the confirm FLOWS stay covered by myapps-partition /
  *   round2).
@@ -577,6 +582,72 @@ describe('U4 默认视图：应用图标条', () => {
     expect(screen.queryByTestId('home-apps-strip-item-shared-1')).toBeNull()
     // The directory still exists →「全部应用」shows.
     expect(screen.getByTestId('home-apps-open-all')).toBeTruthy()
+  })
+})
+
+describe('POO-430 U5 — 默认视图：目录 loading/失败面可达（P4）', () => {
+  it('目录 loading：显示 loading 瓦片，不渲染 strip 与 stripEmpty', async () => {
+    appCatalogHook = hookWithCatalog(
+      enterpriseCatalogWith([]),
+      {},
+      { catalog: null, loading: true },
+    )
+    render(homeTree(enterpriseSpace()))
+
+    // The honest loading face is REACHABLE in the default view now (U4 kept
+    // it in the expanded grid only).
+    await waitFor(() => expect(screen.getByTestId('home-directory-loading')).toBeTruthy())
+    // No strip at all (header included) and certainly no empty claim — a
+    // loading directory must never read as 「还没有应用」.
+    expect(screen.queryByTestId('home-apps-strip')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+    expect(screen.queryByTestId('home-apps-open-all')).toBeNull()
+  })
+
+  it('目录失败（无缓存）：失败瓦片与重试可达，不渲染 strip 与 stripEmpty；重试走 catalog.sync(true)', async () => {
+    const syncSpy = jest.fn(async () => {})
+    appCatalogHook = hookWithCatalog(
+      enterpriseCatalogWith([]),
+      { sync: syncSpy },
+      { catalog: null, loading: false, errorCode: 'request_failed' },
+    )
+    render(homeTree(enterpriseSpace()))
+
+    const failed = await waitFor(() => screen.getByTestId('home-directory-load-failed'))
+    expect(failed.textContent).toContain(i18n.t('homeApps.allApps.loadFailed'))
+    // The retry button is reachable and drives the SAME explicit sync(true)
+    // — a failure never auto-executes.
+    const retry = within(failed).getByText(i18n.t('homeApps.actions.tryAgain'))
+    fireEvent.click(retry)
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledWith(true))
+    // No strip (no「全部应用」link over an unverified directory) and no
+    // empty claim over a failure.
+    expect(screen.queryByTestId('home-apps-strip')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
+  })
+
+  it('展开视图回归：先展开再目录失败（模拟 scope 切换的 uncached 失败）时，失败瓦片仍在展开网格原位置', async () => {
+    // Production-reachable path for an expanded grid face: the user expands
+    // while healthy, then the directory degrades to an UNCACHED failure (the
+    // scope-switch reset does exactly this: catalog→null + error). The
+    // expanded grid keeps its pre-U4 load-failed tile in place.
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
+    const view = render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
+    await expandAppsDirectory()
+
+    // The directory dies with NO cache while expanded.
+    appCatalogHook = hookWithCatalog(
+      enterpriseCatalogWith([]),
+      {},
+      { catalog: null, loading: false, errorCode: 'request_failed' },
+    )
+    // A FRESH element on rerender (React bails out on an identical element
+    // object) so the swapped hook actually re-projects.
+    view.rerender(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy())
+    // The expanded chrome around the face stays mounted.
+    expect(screen.getByTestId('home-all-apps-title')).toBeTruthy()
   })
 })
 

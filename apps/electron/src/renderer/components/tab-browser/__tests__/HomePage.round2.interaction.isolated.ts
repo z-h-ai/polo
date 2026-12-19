@@ -640,21 +640,21 @@ describe('HomePage complete directory (POO-70 H3)', () => {
   })
 
   it('P70-HOME-03: keeps the app region visible while the current Catalog is loading or failed, retry stays explicit', async () => {
-    // U4: the strip header (home-apps-title) proves the app region stays
-    // alive in the DEFAULT view; the loading/retry faces live in the
-    // expanded directory — the seeded strip app makes the link exist over an
-    // app-less phase.
-    installedApps = [{ ...EXPAND_SEED_APP }]
+    // POO-430 U5 supersedes the U4 posture: the loading/retry faces are the
+    // SHARED directoryPhaseFace and render DIRECTLY in the default view —
+    // over an unverified directory the strip (header and「全部应用」included)
+    // stays out entirely, so the honest face itself is the app region's
+    // alive proof. No seed app and no expansion needed anymore.
     appCatalogHook = hookWithCatalog(
       enterpriseCatalogWith([]),
       {},
       { catalog: null, loading: true },
     )
     const loading = renderHome()
-    await act(async () => {})
-    expect(screen.getByTestId('home-apps-title')).toBeTruthy()
-    await expandAppsDirectory()
-    expect(screen.getByTestId('home-directory-loading')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('home-directory-loading')).toBeTruthy())
+    // Loading is never painted as an empty claim nor as a strip header.
+    expect(screen.queryByTestId('home-apps-strip')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
     loading.unmount()
 
     const sync = jest.fn(async () => {})
@@ -664,10 +664,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       { catalog: null, loading: false, errorCode: 'NETWORK_ERROR' },
     )
     renderHome()
-    await act(async () => {})
-    expect(screen.getByTestId('home-apps-title')).toBeTruthy()
-    await expandAppsDirectory()
-    expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy())
+    expect(screen.queryByTestId('home-apps-strip')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
     expect(screen.getByText('Could not load the Apps of this space')).toBeTruthy()
 
     // The retry is a click, never an auto-execution.

@@ -649,13 +649,13 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
       if (fail) return { success: false as const, errorCode: 'SERVER_ERROR', status: 503, message: 'unavailable' }
       return getCatalog(...args)
     }) as typeof getCatalog
-    // POO-430 U4: an UNCACHED failure holds no app — the「全部应用」link (and
-    // with it the load-failed face) exists only after seeding a device-local
-    // app and expanding.
-    installedApps = [{ ...EXPAND_SEED_APP }]
+    // POO-430 U5 supersedes the U4 posture: an UNCACHED failure paints the
+    // SHARED load-failed face directly in the DEFAULT view (the strip stays
+    // out over an unverified directory) — no seed app, no expansion.
     render(personalHomeTree())
-    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy())
+    expect(screen.queryByTestId('home-apps-strip')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
     expect(screen.queryByTestId('home-directory-offline-banner')).toBeNull()
     // POO-269 D18 (UI-3): a personal home now also carries the PROJECTS
     // section with its own「重试」 — scope this query to the app-directory

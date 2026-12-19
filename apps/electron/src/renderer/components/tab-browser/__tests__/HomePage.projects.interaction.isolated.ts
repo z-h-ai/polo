@@ -1653,6 +1653,25 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     // device-local app so「全部应用」exists, then expand (the personal
     // directory itself is empty, so the seed is the only app on this home).
     setInstalledAppsForTest([{ id: 'gen-ui-app-expand-seed', name: 'Expand Seed' }])
+    // POO-430 U5: the strip (and its「全部应用」link) only renders over a
+    // HEALTHY directory — loading/failed paint the shared phase face instead.
+    // Seed a verified-EMPTY catalog OF THE PERSONAL SPACE so the mount is
+    // healthy (the U4-era stub never syncs and reads as an endless loading).
+    appCatalogHook = {
+      ...appCatalogHook,
+      state: {
+        ...appCatalogHook.state,
+        accessMode: 'online',
+        catalog: {
+          accountId: ACCOUNT_ID,
+          organizationId: PERSONAL_ID,
+          appConfigVersion: 'v1',
+          authorizationStatus: 'authorized',
+          apps: [],
+          syncedAt: 1,
+        },
+      },
+    }
     render(personalHomeWithShell())
     await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
 
