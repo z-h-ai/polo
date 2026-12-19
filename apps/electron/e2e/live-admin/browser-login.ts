@@ -46,8 +46,8 @@ const SELECTORS = {
   browserCancel: '[data-testid="admin-browser-login-cancel"]',
   errorAlert: '[data-testid="admin-login-step"] [role="alert"]',
   // POO-430 Fix-B：home-apps-title 在 loading/失败相位被相位面抑制（U5），
-  // 「已登录落点」判定改用始终渲染的首页根节点 home-apps-hub（相位无关）。
-  homeHub: '[data-testid="home-apps-hub"]',
+  // 「已登录落点」判定改用始终渲染的首页根节点 home-app-hub（相位无关）。
+  homeHub: '[data-testid="home-app-hub"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
 } as const
 

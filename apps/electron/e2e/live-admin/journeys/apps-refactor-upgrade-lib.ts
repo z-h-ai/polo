@@ -116,8 +116,8 @@ export const UPGRADE_ENV = {
 export const UPGRADE_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
   // POO-430 Fix-B：home-apps-title 在 loading/失败相位被相位面抑制（U5），
-  // 落点判定改用始终渲染的首页根节点 home-apps-hub（相位无关）。
-  homeHub: '[data-testid="home-apps-hub"]',
+  // 落点判定改用始终渲染的首页根节点 home-app-hub（相位无关）。
+  homeHub: '[data-testid="home-app-hub"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
   homeMyAppsCount: '[data-testid="home-my-apps-count"]',
   homeMyAppCard: '[data-testid="home-myapp-card"]',
