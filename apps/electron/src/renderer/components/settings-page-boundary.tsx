@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+import { captureException, reactErrorBoundaryMechanism } from '../lib/error-reporting'
 import { Button } from '@/components/ui/button'
 
 interface SettingsPageBoundaryProps {
@@ -29,8 +30,16 @@ export class SettingsPageBoundary extends React.Component<SettingsPageBoundaryPr
     return { error }
   }
 
-  componentDidCatch(error: Error) {
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('[SettingsPageBoundary] settings page failed to load:', error)
+    // POO-391 review-C M2: a settings-page crash was only ever console.error'd
+    // — report it like RootErrorBoundary does, with the boundary mechanism,
+    // an errorSource tag and React's component stack.
+    captureException(error, {
+      mechanism: reactErrorBoundaryMechanism(),
+      tags: { errorSource: 'settings-page' },
+      componentStack: info.componentStack,
+    })
   }
 
   private retry = () => {

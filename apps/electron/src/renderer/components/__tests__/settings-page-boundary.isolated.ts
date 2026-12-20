@@ -97,6 +97,19 @@ describe('SettingsPageBoundary (POO-391 review-C M1/M2)', () => {
     expect(reloadCalls).toHaveLength(1)
   })
 
+  it('captures the crash through the facade with mechanism, errorSource tag and component stack', () => {
+    render(h(SettingsPageBoundary, null, h(Thrower)))
+
+    expect(captureCalls).toHaveLength(1)
+    const { error, hints } = captureCalls[0]!
+    expect((error as Error).message).toBe('lazy settings chunk exploded')
+    expect(hints).toEqual({
+      mechanism: { handled: true, type: 'auto.function.react.error_boundary' },
+      tags: { errorSource: 'settings-page' },
+      componentStack: expect.stringContaining('Thrower'),
+    })
+  })
+
   it('stays transparent while the tree is healthy and captures nothing', () => {
     render(h(SettingsPageBoundary, null, h('p', null, 'healthy settings page')))
     expect(screen.getByText('healthy settings page')).toBeTruthy()
