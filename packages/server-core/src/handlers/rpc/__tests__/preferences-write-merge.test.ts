@@ -166,6 +166,20 @@ describe('preferences.WRITE merge semantics (POO-391 review-A H2)', () => {
     expect(result.error).toBeTruthy()
   })
 
+  it('a CORRUPT stored file refuses the merge write instead of replacing it (review-C)', async () => {
+    // loadPreferences() alone would swallow this as {} and let the merge
+    // degrade into a whole-file replacement of the garbage — the handler must
+    // fail the write and leave the file untouched instead.
+    writeFileSync(preferencesPath, '{ this is not json at all', 'utf-8')
+
+    const result = await write({ name: '王工', updatedAt: 42 })
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('unreadable or corrupt')
+
+    // The corrupt file was NOT overwritten with the merged object.
+    expect(readFileSync(preferencesPath, 'utf-8')).toBe('{ this is not json at all')
+  })
+
   /** Call the handler with a RAW string payload (bypassing write()'s JSON.stringify). */
   async function handlerFails(raw: string): Promise<{ success: boolean; error?: string }> {
     const handler = server.handlers.get(RPC_CHANNELS.preferences.WRITE)
