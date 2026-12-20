@@ -17373,6 +17373,19 @@ export class SessionManager implements ISessionManager {
         }, workspaceId)
         break
 
+      case 'thinking_activity':
+        // POO-436: content-free thinking-progress signal (phase + turnId only
+        // — the Pi adapter never attaches thinking text). Forwarded to the
+        // live renderer ONLY: no message is created, nothing is persisted to
+        // session.jsonl (same discipline as tool_input_delta).
+        emit({
+          type: 'thinking_activity',
+          sessionId,
+          phase: event.phase,
+          turnId: event.turnId,
+        }, workspaceId)
+        break
+
       case 'info': {
         const isCompactionComplete = event.message.startsWith('Compacted')
         const infoTimestamp = this.monotonic()

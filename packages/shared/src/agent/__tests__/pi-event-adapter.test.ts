@@ -259,6 +259,188 @@ describe('PiEventAdapter', () => {
   });
 
   // ============================================================
+  // Thinking activity (POO-436) — content-free progress events
+  // ============================================================
+
+  describe('thinking activity (POO-436)', () => {
+    const SECRET_THINKING = 'CLASSIFIED-THINKING-TEXT';
+
+    it('should emit thinking_activity start on thinking_start', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      const events = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toEqual({
+        type: 'thinking_activity',
+        phase: 'start',
+        turnId: 'pi-turn-1',
+      });
+    });
+
+    it('should emit NOTHING for thinking_delta and never leak its text', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const events = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_delta', delta: SECRET_THINKING },
+      } as any));
+
+      expect(events).toHaveLength(0);
+    });
+
+    it('should emit exactly one end per stretch on thinking_end', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      // thinking_end carries the accumulated thinking content — the adapter
+      // must close the stretch without forwarding any of it.
+      const events = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_end', content: SECRET_THINKING },
+      } as any));
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
+      expect(JSON.stringify(events)).not.toContain(SECRET_THINKING);
+
+      // A duplicate thinking_end (provider quirk) must not emit a second end.
+      const duplicates = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_end', content: SECRET_THINKING },
+      } as any));
+      expect(duplicates).toHaveLength(0);
+    });
+
+    it('should close the stretch on text_start even without thinking_end', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const events = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'text_start' },
+      } as any));
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
+    });
+
+    it('should close the stretch on message_end with stopReason aborted', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const events = collect(adapter.adaptEvent({
+        type: 'message_end',
+        message: { role: 'assistant', stopReason: 'aborted', content: '' },
+      } as any));
+
+      expect(events.some(e => e.type === 'thinking_activity' && e.phase === 'end')).toBe(true);
+    });
+
+    it('should close the stretch on message_end with stopReason error', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const events = collect(adapter.adaptEvent({
+        type: 'message_end',
+        message: { role: 'assistant', stopReason: 'error', errorMessage: 'provider blew up' },
+      } as any));
+
+      expect(events.some(e => e.type === 'thinking_activity' && e.phase === 'end')).toBe(true);
+    });
+
+    it('should close the stretch on agent_end', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const events = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
+
+      expect(events.some(e => e.type === 'thinking_activity' && e.phase === 'end')).toBe(true);
+    });
+
+    it('should time each stretch on its own within one turn', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      const first = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_end', content: SECRET_THINKING },
+      } as any));
+      const second = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const secondEnd = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_end', content: SECRET_THINKING },
+      } as any));
+
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
+      expect(second).toHaveLength(1);
+      expect(second[0]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
+      expect(secondEnd).toHaveLength(1);
+      expect(secondEnd[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
+    });
+
+    it('should emit no events for a thinking stretch closed before a new turn starts', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      // New turn: stale stretch is reset silently (no end emitted into the
+      // new turn), and the fresh turn behaves normally.
+      adapter.startTurn();
+      const events = collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      expect(events).toHaveLength(0);
+      const stretch = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      expect(stretch).toHaveLength(1);
+    });
+
+    it('should never carry a text-bearing field on thinking_activity events', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_delta', delta: SECRET_THINKING },
+      } as any));
+      const events = collect(adapter.adaptEvent({
+        type: 'message_end',
+        message: { role: 'assistant', stopReason: 'aborted', content: '' },
+      } as any));
+
+      for (const event of events.filter(e => e.type === 'thinking_activity')) {
+        expect(Object.keys(event).sort()).toEqual(['phase', 'turnId', 'type']);
+      }
+      expect(JSON.stringify(events)).not.toContain(SECRET_THINKING);
+    });
+  });
+
+  // ============================================================
   // Intermediate vs final text classification
   // ============================================================
 
