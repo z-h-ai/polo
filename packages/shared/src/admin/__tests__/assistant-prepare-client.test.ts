@@ -81,6 +81,18 @@ describe('assistant billing capabilities', () => {
     const client = new AdminClient('https://admin.example.com');
     expect(await client.getAssistantBillingCapabilities()).toEqual({ preparation: false, recovery: false, settlement: false });
   });
+
+  // POO-409 review N1: only the EXACT supported version speaks this client's
+  // contract — a future version must resolve to false, never be called with
+  // v1 request bodies.
+  it('treats only the exact supported version as advertised (a future 2 resolves to false)', async () => {
+    mockJsonFetch({ assistantPreparationVersion: 2, assistantSettlementVersion: 2 });
+    const client = new AdminClient('https://admin.example.com');
+    expect(await client.getAssistantBillingCapabilities()).toEqual({ preparation: false, recovery: false, settlement: false });
+    mockJsonFetch({ assistantPreparationVersion: 1.5 });
+    const client2 = new AdminClient('https://admin.example.com');
+    expect(await client2.getAssistantBillingCapabilities()).toEqual({ preparation: false, recovery: false, settlement: false });
+  });
 });
 
 describe('prepareAssistantRequest', () => {

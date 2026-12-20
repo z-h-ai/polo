@@ -1109,9 +1109,10 @@ export class AdminClient {
    * POO-409 W1 (POO-194 route A): read the assistant billing capability
    * versions off the same PUBLIC config endpoint. Interface discovery only —
    * it is never an authorization grant, so it carries no access token and can
-   * never trip the 401 refresh boundary. A missing or non-positive version
-   * means the deployment predates that contract: the client keeps the legacy
-   * behaviour instead of guessing an upgrade.
+   * never trip the 401 refresh boundary. A version OTHER than the exact
+   * supported contract version (POO-409 review N1: a future `2` included)
+   * means this client cannot speak that deployment's contract: it keeps the
+   * legacy behaviour instead of guessing an upgrade or downgrade.
    */
   async getAssistantBillingCapabilities(): Promise<AssistantBillingCapabilities> {
     const response = await this.request<AdminAuthConfig>('/api/auth/config', {
@@ -1120,7 +1121,7 @@ export class AdminClient {
     const record = response as unknown as Record<string, unknown>;
     const version = (key: string): boolean => {
       const value = record[key];
-      return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 1;
+      return value === 1;
     };
     return {
       preparation: version('assistantPreparationVersion'),
