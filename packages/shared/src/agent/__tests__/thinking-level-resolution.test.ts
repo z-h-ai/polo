@@ -9,6 +9,7 @@ import {
   parseThinkingPolicy,
   resolveEffectiveThinkingLevel,
   THINKING_LEVEL_IDS,
+  type ThinkingPolicy,
 } from '../thinking-levels.ts'
 
 describe('POO-435 built-in default', () => {
@@ -47,7 +48,7 @@ describe('detectThinkingFamily', () => {
 })
 
 describe('parseThinkingPolicy', () => {
-  const valid = {
+  const valid: ThinkingPolicy = {
     version: 1,
     defaultLevel: 'max',
     models: { 'deepseek-flash': 'xhigh' },
