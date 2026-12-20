@@ -104,8 +104,13 @@ function SettingsTabContentInner() {
   const initialIsCompactRef = useRef(isCompact)
   useLayoutEffect(() => {
     setDrilled(initialIsCompactRef.current)
-    return () => { setDrilled(false) }
-  }, [setDrilled])
+    return () => {
+      setDrilled(false)
+      // POO-391 review-A M2: the tab closing/unmounting is a leave the guard
+      // never sees — drop it so no stale guard survives the surface.
+      store.set(settingsLeaveGuardAtom, null)
+    }
+  }, [setDrilled, store])
 
   // POO-121 fail-closed: pages hidden from every navigator never render here
   // either — same single source as MainContentPanel.
@@ -118,8 +123,14 @@ function SettingsTabContentInner() {
     // switch) after the user confirms. Null guard → switch proceeds verbatim.
     const guard = store.get(settingsLeaveGuardAtom)
     if (guard) {
-      guard({ kind: 'subpage', subpage: next })
-      return
+      // Host-side backstop (POO-391 review-A M2): a throwing guard must not
+      // wedge category switching — drop the guard and switch as if unheld.
+      try {
+        guard({ kind: 'subpage', subpage: next })
+        return
+      } catch {
+        store.set(settingsLeaveGuardAtom, null)
+      }
     }
     // POO-103: assistant-scope categories live in the assistant tab (their
     // pages consume workspace-scoped providers) — hand off instead of pointing
@@ -151,8 +162,14 @@ function SettingsTabContentInner() {
               // guard owns the replay (settingsTabDrilledAtom → false).
               const guard = store.get(settingsLeaveGuardAtom)
               if (guard) {
-                guard({ kind: 'back', subpage: page })
-                return
+                // Host-side backstop (POO-391 review-A M2): a throwing guard
+                // must not wedge 返回 — drop it and un-drill as if unheld.
+                try {
+                  guard({ kind: 'back', subpage: page })
+                  return
+                } catch {
+                  store.set(settingsLeaveGuardAtom, null)
+                }
               }
               setDrilled(false)
             }}
