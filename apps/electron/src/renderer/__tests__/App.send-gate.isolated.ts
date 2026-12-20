@@ -8,6 +8,17 @@
  * the account-disabled copy; any other rejection or an offline-shaped answer
  * sends normally and keeps the bubble.
  *
+ * POO-438: the check is now STARTED in parallel with the send preparation
+ * (before the optimistic bubble) instead of serially between the bubble and
+ * the send. The safety property is unchanged and re-pinned: delivery still
+ * waits for the verdict, so a disabled account's message is never handed to
+ * the model, the bubble rollback and admin-login takeover are unchanged, and
+ * the attachment path keeps its serial order. The new parallel-order cases
+ * prove the overlap: the validate RPC is issued BEFORE the optimistic bubble
+ * exists, the bubble lands while the check is still in flight (the UI never
+ * freezes behind it), and delivery fires the moment a healthy verdict lands
+ * — with no second account round trip.
+ *
  * The ChatPage subtree is replaced by a shim (the established App.isolated
  * mock style): the shim reads onSendMessage off the REAL AppShellContext and
  * fires it on click, so everything above the page — the shell context value,
@@ -624,5 +635,65 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     // going away wholesale — no send, no crash, login takeover.
     await expectDisabledLoginTakeover()
     expect(getDefaultStore().get(sessionAtomFamily(FIXTURE_SESSION_ID))).toBeNull()
+  })
+
+  // POO-438: the parallel-start contract. The validate RPC must be ISSUED
+  // before the optimistic bubble exists (the check overlaps the send
+  // preparation), the bubble must land while the check is unresolved (the
+  // UI never freezes behind the round trip), and delivery must stay gated on
+  // the verdict in both directions.
+  describe('POO-438: the plain-text check starts in parallel with the send preparation', () => {
+    interface DeferredValidate {
+      promise: Promise<unknown>
+      resolve: (value: unknown) => void
+    }
+
+    function deferredValidate(): DeferredValidate {
+      let resolve!: (value: unknown) => void
+      const promise = new Promise<unknown>(res => { resolve = res })
+      return { promise, resolve }
+    }
+
+    it('the validate RPC is issued BEFORE the optimistic bubble exists, and the bubble lands while the check is in flight', async () => {
+      await mountToSessionShim()
+      const gate = deferredValidate()
+      let bubbleCountAtValidateIssue: number | null = null
+      sendPathValidateOverride = async () => {
+        // Read synchronously at ISSUE time: under the old serial order the
+        // bubble was already on screen here; the parallel start must find the
+        // pre-send state.
+        bubbleCountAtValidateIssue = sessionState().messages.length
+        return gate.promise
+      }
+
+      await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send')) })
+      // The click handler runs synchronously up to the verdict await: the
+      // check is in flight and the bubble is up while the deferred is still
+      // pending — the UI did not freeze behind the round trip.
+      expect(adminValidateCalls).toBe(1)
+      expect(bubbleCountAtValidateIssue).toBe(0)
+      expect(sessionState().messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
+      expect(sendCalls).toHaveLength(0)
+
+      await act(async () => { gate.resolve({ loggedIn: true, user: FIXTURE_USER }) })
+      await waitFor(() => expect(sendCalls).toHaveLength(1))
+      // Exactly one account round trip for the whole send.
+      expect(adminValidateCalls).toBe(1)
+      expect(sessionState().messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
+    })
+
+    it('a disabled verdict that lands while the bubble is on screen still rolls the bubble back and enters the login takeover without a send', async () => {
+      await mountToSessionShim()
+      const gate = deferredValidate()
+      sendPathValidateOverride = () => gate.promise
+
+      await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send')) })
+      // The optimistic bubble is on screen while the check is unresolved.
+      expect(sessionState().messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
+      expect(sendCalls).toHaveLength(0)
+
+      await act(async () => { gate.resolve({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' }) })
+      await expectDisabledLoginTakeover()
+    })
   })
 })
