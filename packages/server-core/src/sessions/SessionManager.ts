@@ -208,7 +208,7 @@ import {
   type SessionStorage,
 } from '@polo-ai/shared/sessions'
 import { relocateProjectSessionArtifacts } from './session-store-relocation'
-import { PendingShareRevokeQueue, isTerminalRevokeStatus } from './pending-share-revokes'
+import { PendingShareRevokeQueue } from './pending-share-revokes'
 import { getViewerUrl } from '@polo-ai/shared/branding'
 import {
   listPersonalHistoryMigrationCandidates,
@@ -10456,8 +10456,9 @@ export class SessionManager implements ISessionManager {
   /**
    * Invariant P pre-declaration gate: persist the pending-revoke record for
    * a shared session BEFORE the deletion is declared. Only a settled revoke
-   * (2xx / 404) may proceed without the record; anything else throws while
-   * the session is still fully alive.
+   * may proceed without the record — 2xx, or a DELETE 404 CONFIRMED by the
+   * queue's read-back GET (runRevokeRound; a bare 404 is never trusted).
+   * Anything else throws while the session is still fully alive.
    */
   private async ensureShareRevokeSurvivesDeletion(managed: ManagedSession): Promise<void> {
     const shareId = managed.sharedId
@@ -10472,13 +10473,15 @@ export class SessionManager implements ISessionManager {
         persistError instanceof Error ? persistError.message : persistError,
       )
     }
-    const { status } = await queue.attemptDirectRevoke(shareId, managed.sharedWriteToken ?? null)
-    if (status !== null && isTerminalRevokeStatus(status)) {
+    // Same round decision as the queue (settled = 2xx, or 404 confirmed by
+    // read-back) — a gateway's bare 404 must not settle a public link.
+    const { settled, status } = await queue.attemptDirectRevoke(shareId, managed.sharedWriteToken ?? null)
+    if (settled) {
       sessionLog.info(`Immediate share revoke settled before deletion of session ${managed.id}: shareId=${shareId} status=${status}`)
       return
     }
     throw new Error(
-      `Cannot delete session ${managed.id}: its public share (${shareId}) could not be queued for revocation — persist failed and the immediate revoke did not settle (status ${status ?? 'network-error'}). The session was kept.`
+      `Cannot delete session ${managed.id}: its public share (${shareId}) could not be queued for revocation — persist failed and the immediate revoke did not settle (status ${status ?? 'network-error'}${status === 404 ? ', unconfirmed by read-back' : ''}). The session was kept.`
     )
   }
 

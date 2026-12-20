@@ -241,7 +241,12 @@ export async function deletePendingShareRevokeRecord(root: string, shareId: stri
 // Classification helpers
 // ============================================================
 
-/** 2xx (confirmed revoked) and 404 (share already gone) terminate a record. */
+/**
+ * Raw-response classification: 2xx (confirmed revoked) and 404 (share gone)
+ * are the service-level terminal responses. NOTE: a DELETE 404 alone does NOT
+ * settle a revoke — runRevokeRound additionally requires a confirming 404
+ * read-back; callers must decide via `settled`, not this predicate.
+ */
 export function isTerminalRevokeStatus(status: number): boolean {
   return (status >= 200 && status < 300) || status === 404
 }
@@ -310,12 +315,32 @@ export class PendingShareRevokeQueue {
   }
 
   /**
-   * One DELETE against the share service — used by deleteSession's
-   * persist-failure fallback (revoke once immediately). No record is read or
-   * written; the caller decides terminality via isTerminalRevokeStatus.
+   * THE one revoke-round decision, shared by the queue's retry passes AND
+   * deleteSession's direct-revoke fallback: a 2xx settles; a DELETE 404 is
+   * NOT trusted on its own — gateways and deploy windows can 404 a DELETE
+   * while the share is still being served, so a read-back GET /s/api/:id must
+   * also report 404. GET 200 (share still active) or a failed read-back leave
+   * the round unsettled.
    */
-  async attemptDirectRevoke(shareId: string, writeToken: string | null): Promise<{ status: number | null }> {
-    return this.sendRevoke(shareId, writeToken)
+  private async runRevokeRound(shareId: string, writeToken: string | null): Promise<{ settled: boolean; status: number | null }> {
+    const { status } = await this.sendRevoke(shareId, writeToken)
+    if (status !== null && status >= 200 && status < 300) return { settled: true, status }
+    if (status === 404) {
+      const presence = await this.sendSharePresenceCheck(shareId)
+      if (presence.status === 404) return { settled: true, status: 404 }
+      return { settled: false, status: 404 }
+    }
+    return { settled: false, status }
+  }
+
+  /**
+   * One immediate revoke for deleteSession's persist-failure fallback — the
+   * SAME round decision as the queue (runRevokeRound, including the 404
+   * read-back confirmation). No record is read or written; the caller decides
+   * on `settled` and must NOT re-derive terminality from the raw status.
+   */
+  async attemptDirectRevoke(shareId: string, writeToken: string | null): Promise<{ settled: boolean; status: number | null }> {
+    return this.runRevokeRound(shareId, writeToken)
   }
 
   /**
@@ -424,29 +449,12 @@ export class PendingShareRevokeQueue {
       return
     }
 
-    const { status } = await this.sendRevoke(record.shareId, record.writeToken)
+    const { settled, status } = await this.runRevokeRound(record.shareId, record.writeToken)
     const attempts = record.attempts + 1
 
-    if (status !== null && status >= 200 && status < 300) {
+    if (settled) {
       await deletePendingShareRevokeRecord(root, record.shareId)
-      this.log.info(`Share revoke settled (confirmed): shareId=${record.shareId} status=${status}`)
-      return
-    }
-
-    // 404 no longer trusts a single response: gateways and deploy windows can
-    // 404 a DELETE while the share is still being served. Confirm with a
-    // read-back before declaring the share gone — GET 404 terminates; GET 200
-    // (share still active) and GET failures (unknown) both keep the record
-    // for the next round.
-    if (status === 404) {
-      const presence = await this.sendSharePresenceCheck(record.shareId)
-      if (presence.status === 404) {
-        await deletePendingShareRevokeRecord(root, record.shareId)
-        this.log.info(`Share revoke settled (share already gone, confirmed by read-back): shareId=${record.shareId} status=404`)
-        return
-      }
-      await this.persistRetry(root, record, { attempts, unauthorized: 0, lastStatus: 404 }, nowMs)
-      this.warnFailureStatusChange(record, 404, attempts)
+      this.log.info(`Share revoke settled (${status === 404 ? 'share already gone, confirmed by read-back' : 'confirmed'}): shareId=${record.shareId} status=${status}`)
       return
     }
 
@@ -462,8 +470,9 @@ export class PendingShareRevokeQueue {
       return
     }
 
-    // 429 / 408 / 5xx / network error / timeout — retryable. A non-401
-    // failure resets the consecutive-401 counter.
+    // 404 with an unconfirming read-back (GET 200 = share still served, or
+    // GET failed = unknown), plus 429 / 408 / 5xx / network error / timeout —
+    // retryable. A non-401 failure resets the consecutive-401 counter.
     await this.persistRetry(root, record, { attempts, unauthorized: 0, lastStatus: status }, nowMs)
     this.warnFailureStatusChange(record, status, attempts)
   }

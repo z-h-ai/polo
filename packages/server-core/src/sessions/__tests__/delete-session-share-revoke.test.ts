@@ -34,6 +34,11 @@ import { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvi
 //       session stays listed, file + token intact, no tombstone record
 //   (f) persist failure + online → immediate revoke settles it, delete
 //       proceeds, no residual record
+//   (g) persist failure + DELETE lies 404 while GET read-back returns 200 →
+//       the immediate revoke does NOT settle (queue's runRevokeRound shared
+//       by the fallback) → deletion refuses, session + token stay
+//   (h) persist failure + DELETE 404 confirmed by GET read-back 404 →
+//       settles, delete proceeds, no residual record
 
 const TEST_ACCOUNT_ID = 'account-rvk'
 const TEST_SPACE_ID = 'space-personal'
@@ -45,10 +50,21 @@ interface StubDeleteLog {
   token: string | null
 }
 
-function createStubViewer(): { origin: string; stop: () => void; setOffline: (offline: boolean) => void; forget: (shareId: string) => void; addShare: (shareId: string, writeToken: string) => void; deletes: StubDeleteLog[]; resetDeletes: () => void } {
+function createStubViewer(): {
+  origin: string
+  stop: () => void
+  setOffline: (offline: boolean) => void
+  /** DELETE 谎报 404 但分享仍在服务（GET 读回 200）——网关/部署窗口的残余风险模拟。 */
+  setDeleteSays404: (value: boolean) => void
+  forget: (shareId: string) => void
+  addShare: (shareId: string, writeToken: string) => void
+  deletes: StubDeleteLog[]
+  resetDeletes: () => void
+} {
   const shares = new Map<string, { writeToken: string }>()
   let shareCounter = 0
   let offline = false
+  let deleteSays404 = false
   const deletes: StubDeleteLog[] = []
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -64,25 +80,37 @@ function createStubViewer(): { origin: string; stop: () => void; setOffline: (of
         return Response.json({ id, url: `${url.origin}/s/${id}`, writeToken }, { status: 201 })
       }
       const match = url.pathname.match(/^\/s\/api\/([A-Za-z0-9_-]+)$/)
-      if (match && request.method === 'DELETE') {
+      if (match) {
         const shareId = match[1]!
-        if (offline) {
-          deletes.push({ shareId, status: 503, token: request.headers.get('X-Polo-Share-Token') })
-          return new Response(null, { status: 503 })
+        // 读回确认通道（与生产 apps/public-api 一致：GET 无需令牌、存在 200、缺失 404）
+        if (request.method === 'GET') {
+          if (!shares.has(shareId)) return new Response(null, { status: 404 })
+          return Response.json({ id: shareId, payload: {} }, { status: 200 })
         }
-        const share = shares.get(shareId)
-        if (!share) {
-          deletes.push({ shareId, status: 404, token: request.headers.get('X-Polo-Share-Token') })
-          return new Response(null, { status: 404 })
+        if (request.method === 'DELETE') {
+          if (offline) {
+            deletes.push({ shareId, status: 503, token: request.headers.get('X-Polo-Share-Token') })
+            return new Response(null, { status: 503 })
+          }
+          if (deleteSays404) {
+            // 谎报 404：分享仍在（GET 读回 200），与真被删区分开
+            deletes.push({ shareId, status: 404, token: request.headers.get('X-Polo-Share-Token') })
+            return new Response(null, { status: 404 })
+          }
+          const share = shares.get(shareId)
+          if (!share) {
+            deletes.push({ shareId, status: 404, token: request.headers.get('X-Polo-Share-Token') })
+            return new Response(null, { status: 404 })
+          }
+          const token = request.headers.get('X-Polo-Share-Token')
+          if (token !== share.writeToken) {
+            deletes.push({ shareId, status: 401, token })
+            return Response.json({ error: 'A valid write token is required' }, { status: 401 })
+          }
+          shares.delete(shareId)
+          deletes.push({ shareId, status: 204, token })
+          return new Response(null, { status: 204 })
         }
-        const token = request.headers.get('X-Polo-Share-Token')
-        if (token !== share.writeToken) {
-          deletes.push({ shareId, status: 401, token })
-          return Response.json({ error: 'A valid write token is required' }, { status: 401 })
-        }
-        shares.delete(shareId)
-        deletes.push({ shareId, status: 204, token })
-        return new Response(null, { status: 204 })
       }
       return new Response('not found', { status: 404 })
     },
@@ -92,6 +120,9 @@ function createStubViewer(): { origin: string; stop: () => void; setOffline: (of
     stop: () => server.stop(true),
     setOffline: (value: boolean) => {
       offline = value
+    },
+    setDeleteSays404: (value: boolean) => {
+      deleteSays404 = value
     },
     forget: (shareId: string) => {
       shares.delete(shareId)
@@ -422,5 +453,52 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-persist-ok'))).toBe(false)
     expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 204, token }])
     expect(token.length).toBeGreaterThan(0)
+  })
+
+  it('(g) 落盘失败 + DELETE 谎报 404 而 GET 读回 200：立即撤销未终结，声明前拒绝删除，会话与令牌保留', async () => {
+    const { sharedId, token } = seedSharedSession('rvk-persist-404live')
+    stub.setDeleteSays404(true) // 分享仍在服务（GET 读回 200），DELETE 却 404
+    const restore = makeConfigDirUnwritable()
+
+    let errorMessage: string | null = null
+    try {
+      await sm.deleteSession('rvk-persist-404live')
+    } catch (error) {
+      errorMessage = error instanceof Error ? error.message : String(error)
+    } finally {
+      restore()
+      stub.setDeleteSays404(false)
+    }
+    expect(errorMessage).not.toBeNull()
+
+    // 回退路径与队列共用同一轮判定：404 + GET 200 ≠ 终结 → 声明前抛错
+    expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 404, token }])
+    // 会话仍在列表（未声明删除），文件与令牌完好
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('rvk-persist-404live') as unknown as { questionLifecycleTombstone?: unknown } | undefined
+    expect(managed).toBeDefined()
+    expect(managed?.questionLifecycleTombstone).toBeUndefined()
+    const header = readSessionHeader(getSessionFilePath(workspaceRoot, 'rvk-persist-404live'))
+    expect(header?.sharedWriteToken).toBe(token)
+    expect(header?.sharedId).toBe(sharedId)
+    // 无记录、无临时残留（落盘失败，且立即撤销未终结不允许删会话）
+    expect(existsSync(recordPath(sharedId))).toBe(false)
+    expect(errorMessage).toContain('did not settle')
+    expect(errorMessage).toContain('404')
+    expect(errorMessage).not.toContain(token)
+  })
+
+  it('(h) 落盘失败 + DELETE 404 且 GET 读回 404：立即撤销终结，照常删除，无残留记录', async () => {
+    const { sharedId, token } = seedSharedSession('rvk-persist-404gone')
+    stub.forget(sharedId) // 分享真没了：DELETE 404 且 GET 读回 404
+    const restore = makeConfigDirUnwritable()
+
+    await sm.deleteSession('rvk-persist-404gone')
+    restore()
+
+    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(false)
+    expect(existsSync(recordPath(sharedId))).toBe(false)
+    expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.has('rvk-persist-404gone')).toBe(false)
+    expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-persist-404gone'))).toBe(false)
+    expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 404, token }])
   })
 })

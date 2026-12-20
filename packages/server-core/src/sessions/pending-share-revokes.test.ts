@@ -470,25 +470,35 @@ describe('pending-share-revokes', () => {
     expect(await readPendingShareRevokeRecord(root, 'share-abc123')).toBeNull()
   })
 
-  it('attemptDirectRevoke 发一次 DELETE 并返回状态码，不改动记录', async () => {
-    await writePendingShareRevokeRecord(root, makeRecord())
-    const calls: Array<{ shareId: string; token: string | null }> = []
-    const queue = new PendingShareRevokeQueue({
-      rootDir: root,
-      viewerUrl: 'http://127.0.0.1:8787',
-      fetch: (async (input: any, init?: any) => {
-        calls.push({ shareId: String(input).split('/').pop()!, token: init?.headers?.['X-Polo-Share-Token'] ?? null })
-        return new Response(null, { status: 204 })
-      }),
-      now: () => 1_000_000,
-      log: SILENT_LOG,
-    })
-    const result = await queue.attemptDirectRevoke('share-abc123', TOKEN)
-    expect(result.status).toBe(204)
-    expect(calls.length).toBe(1)
-    expect(calls[0]?.token).toBe(TOKEN)
-    // 不改动记录：仍在原处
-    expect(await readPendingShareRevokeRecord(root, 'share-abc123')).not.toBeNull()
+  it('attemptDirectRevoke 与队列共用同一轮判定：2xx/确认 404 settled，未确认 404 与读回失败不 settled，不改动记录', async () => {
+    for (const scenario of [
+      { name: 'DELETE 204 → settled', deleteStatus: 204, getStatus: 200, settled: true, expectedStatus: 204, expectedCalls: 1 },
+      { name: 'DELETE 404 + GET 404 → settled', deleteStatus: 404, getStatus: 404, settled: true, expectedStatus: 404, expectedCalls: 2 },
+      { name: 'DELETE 404 + GET 200 → 未 settled', deleteStatus: 404, getStatus: 200, settled: false, expectedStatus: 404, expectedCalls: 2 },
+      { name: 'DELETE 404 + GET 抛错 → 未 settled', deleteStatus: 404, getStatus: null, settled: false, expectedStatus: 404, expectedCalls: 2 },
+    ] as const) {
+      await writePendingShareRevokeRecord(root, makeRecord())
+      const methods: string[] = []
+      const queue = new PendingShareRevokeQueue({
+        rootDir: root,
+        viewerUrl: 'http://127.0.0.1:8787',
+        fetch: (async (_input: any, init?: any) => {
+          const method = String(init?.method ?? 'GET')
+          methods.push(method)
+          if (method === 'DELETE') return new Response(null, { status: scenario.deleteStatus })
+          if (scenario.getStatus === null) throw new Error('read-back down')
+          return new Response(null, { status: scenario.getStatus })
+        }),
+        now: () => 1_000_000,
+        log: SILENT_LOG,
+      })
+      const result = await queue.attemptDirectRevoke('share-abc123', TOKEN)
+      expect(result.settled).toBe(scenario.settled)
+      expect(result.status).toBe(scenario.expectedStatus)
+      expect(methods.length).toBe(scenario.expectedCalls)
+      // 不改动记录：仍在原处（直接撤销不读写记录）
+      expect(await readPendingShareRevokeRecord(root, 'share-abc123')).not.toBeNull()
+    }
   })
 
   // ---------------------------------------------------------- 日志纪律
