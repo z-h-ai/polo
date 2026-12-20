@@ -2309,6 +2309,66 @@ describe('registerAdminHandlers', () => {
     expect(configState.thinkingPolicy).toEqual({ version: 1, defaultLevel: 'high' })
   })
 
+  it('the start-up VALIDATE sync carries deps so a changed policy re-resolves sessions (POO-435 review M2)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    // Stored config version differs from the validate verdict → the validate
+    // path runs syncAdminConnections. It must receive deps so the committed
+    // policy reaches applyThinkingPolicyChange (review M2: previously the
+    // recompute never fired on the login/start-up path).
+    configState.adminConfigVersion = 'config-v0'
+    adminClientBehavior.validate = async () => ({
+      valid: true,
+      configVersion: 'config-v1',
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Admin User',
+        role: 'admin',
+        groupIds: [],
+      },
+    })
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: { version: 1, defaultLevel: 'high' },
+    })
+    const reapply = jest.fn()
+    harnessSessionManager.applyThinkingPolicyChange = reapply
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ loggedIn: true })
+    expect(configState.thinkingPolicy).toEqual({ version: 1, defaultLevel: 'high' })
+    expect(reapply).toHaveBeenCalledTimes(1)
+  })
+
+  it('the post-login (account replacement) sync carries deps so a changed policy re-resolves sessions (POO-435 review M2)', async () => {
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: { version: 1, defaultLevel: 'high' },
+    })
+    const reapply = jest.fn()
+    harnessSessionManager.applyThinkingPolicyChange = reapply
+    const { login } = createHarness()
+
+    const result = await login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+
+    expect(result).toMatchObject({ success: true })
+    expect(configState.thinkingPolicy).toEqual({ version: 1, defaultLevel: 'high' })
+    expect(reapply).toHaveBeenCalledTimes(1)
+  })
+
   it('treats an absent browserFastDecider field as enabled during sync', async () => {
     managerState.tokens = {
       accessToken: 'access-token',

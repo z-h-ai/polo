@@ -2166,6 +2166,11 @@ export function registerAdminHandlers(
           manager,
           sessions,
           session: requestContext.session,
+          // Review M2: without deps the committed thinking policy never
+          // triggered applyThinkingPolicyChange — VALIDATE is the production
+          // path on every login/start-up, exactly when a new policy must
+          // reach the already-open sessions.
+          deps,
         })
         requestContext.session = synced.session
       }
@@ -4577,7 +4582,7 @@ async function completeAdminLogin(args: {
   sessions: AdminSessionCoordinator
   deps: Pick<
     HandlerDeps,
-    'onAdminSessionEnding' | 'onAdminSessionStarted' | 'platform'
+    'onAdminSessionEnding' | 'onAdminSessionStarted' | 'platform' | 'sessionManager'
   >
   onSyncFailure: (error: unknown) => void
 }): Promise<AdminSessionSnapshot | null> {
@@ -4691,6 +4696,12 @@ async function completeAdminLogin(args: {
         manager: args.manager,
         sessions: args.sessions,
         session: replacement,
+        // Review M2: deps so a policy carried by the NEW account's first
+        // sync triggers applyThinkingPolicyChange. Ordering is safe as-is:
+        // the sync (and its recompute) runs AFTER the replacement snapshot
+        // committed, so sessions re-resolve against the new account's
+        // policy — no deferral needed.
+        deps: args.deps,
       })
       return synced.session
     } catch (error) {
