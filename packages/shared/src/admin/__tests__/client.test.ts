@@ -3136,7 +3136,7 @@ describe('AdminClient POO-314 refresh boundary', () => {
 describe('AdminClient POO-437 submitClientTimings', () => {
   /** One validated turn-timing record, the shape the timing sink queues. */
   const timingRecord = {
-    v: 1,
+    v: 1 as const,
     appVersion: '0.83.0',
     platform: 'darwin/arm64',
     sessionKind: 'desktop' as const,

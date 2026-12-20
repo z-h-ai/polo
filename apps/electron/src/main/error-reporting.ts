@@ -54,6 +54,7 @@ import { loadConfigDefaults, loadStoredConfigReadonly } from '@polo-ai/shared/co
 // module of this file, so there is no cycle).
 import { isDebugMode } from './logger'
 import {
+  initTimingSink,
   onDiagEvent,
   writeDiagEvent,
   type DiagLogRecord,
@@ -226,6 +227,16 @@ export function initErrorReporting(init: ErrorReportingInit): void {
   initErrorEventSink({
     isReportingEnabled: () => reportingToggledOn,
     resolveAdminUrlReadonly: getAdminUrlReadonly,
+    isPackagedBuild: () => !isDebugMode,
+  })
+  // POO-437: the per-turn timing upload rides the same gates as the error
+  // mirror — the "错误报告" toggle (read live), the read-only admin URL
+  // loader and the packaged-build signal — and the same configured-ness: a
+  // build without the ingest URL never reaches this line, so only the LOCAL
+  // diagnostic log receives timing records there.
+  initTimingSink({
+    isReportingEnabled: () => reportingToggledOn,
+    resolveAdminUrl: getAdminUrlReadonly,
     isPackagedBuild: () => !isDebugMode,
   })
 

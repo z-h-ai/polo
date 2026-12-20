@@ -30,8 +30,9 @@ let unsubscribeDiagListener: (() => void) | undefined;
 let submitted: Array<Array<Record<string, unknown>>>;
 /** When non-null, the submit port rejects with this value instead. */
 let submitRejection: unknown | null = null;
-/** Closed gate = the submit port stays in flight; release() settles it. */
-let releaseSubmit: (() => void) | undefined;
+/** When true, the submit port pins in flight until `releaseFlush()` runs. */
+let pinFlush = false;
+let releaseFlush: (() => void) | undefined;
 let resolveAdminUrl: () => string | undefined | null = () => 'https://admin.example.invalid';
 let isReportingEnabled = () => true;
 let nowMs = 1_700_000_000_000;
@@ -71,7 +72,8 @@ beforeEach(() => {
   process.env.POLO_AI_CONFIG_DIR = tempDir;
   submitted = [];
   submitRejection = null;
-  releaseSubmit = undefined;
+  pinFlush = false;
+  releaseFlush = undefined;
   resolveAdminUrl = () => 'https://admin.example.invalid';
   isReportingEnabled = () => true;
   nowMs = 1_700_000_000_000;
@@ -84,13 +86,11 @@ beforeEach(() => {
     isPackagedBuild: () => true,
     now: () => nowMs,
     async submitClientTimings(adminUrl, records) {
-      if (releaseSubmit !== undefined) {
-        const release = releaseSubmit;
-        releaseSubmit = undefined;
-        await new Promise<void>(resolveRelease => release(resolveRelease));
+      if (pinFlush) {
+        await new Promise<void>(resolve => { releaseFlush = resolve });
       }
       if (submitRejection !== null) throw submitRejection;
-      submitted.push([...records] as Array<Record<string, unknown>>);
+      submitted.push([...records] as unknown as Array<Record<string, unknown>>);
       return { accepted: records.length, rejected: 0 };
     },
   });
@@ -212,16 +212,19 @@ describe('POO-437 enqueueTimingEvent — caps', () => {
   });
 
   it('caps the queue at 50, dropping the oldest, while a flush is in flight', async () => {
-    releaseSubmit = () => {};
-    recordTurnTiming(validRecord({ totalMs: -1 }));
+    // The first submit pins in flight; the queue fills behind it.
+    pinFlush = true;
+    recordTurnTiming(validRecord({ totalMs: 0 }));
     const flush = flushTimingQueue();
+    await drainMicrotasks();
     for (let index = 0; index < CLIENT_TIMINGS_QUEUE_LIMIT + 10; index += 1) {
       enqueueTimingEvent(validRecord({ totalMs: index }) as never);
     }
     expect(getTimingQueueLengthForTests()).toBeLessThanOrEqual(CLIENT_TIMINGS_QUEUE_LIMIT);
     expect(getTimingQueueLengthForTests()).toBeGreaterThan(0);
-    // Release the gate: the in-flight flush drains the surviving tail.
-    releaseSubmit?.();
+    // Release the pin: the in-flight flush drains the surviving tail.
+    pinFlush = false;
+    releaseFlush?.();
     await flush;
     await flushTimingQueue();
     await drainMicrotasks();
@@ -297,7 +300,7 @@ describe('POO-437 flushTimingQueue — endpoint failures', () => {
       isPackagedBuild: () => true,
       now: () => nowMs,
       async submitClientTimings(_adminUrl, records) {
-        submitted.push([...records] as Array<Record<string, unknown>>);
+        submitted.push([...records] as unknown as Array<Record<string, unknown>>);
         return { accepted: 0, rejected: records.length };
       },
     });

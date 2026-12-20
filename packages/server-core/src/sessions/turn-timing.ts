@@ -254,3 +254,15 @@ export function startTurnTiming(sessionId: string, generation: number, options: 
   if (!getAdminClientIdentity()) return undefined
   return new TurnTimingTracker(`${sessionId}:${generation}`, options)
 }
+
+/**
+ * Start tracking one app-SDK session turn (`sessionKind: 'sdk'`). Same
+ * identity discipline, with the turn id as the generation: one record per
+ * `sessionId:turnId`, whatever the exit count. An SDK turn has no agent
+ * creation inside `prompt` (the worker spawns at session create), so
+ * `newSession` stays false and the agent-ready phase is 0 by definition.
+ */
+export function startSdkTurnTiming(sessionId: string, turnId: string, options: Omit<TurnTimingTrackerOptions, 'sessionKind' | 'newSession'> = {}): TurnTimingTracker | undefined {
+  if (!getAdminClientIdentity()) return undefined
+  return new TurnTimingTracker(`${sessionId}:${turnId}`, { ...options, sessionKind: 'sdk', newSession: false })
+}

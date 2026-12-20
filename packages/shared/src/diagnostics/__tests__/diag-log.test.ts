@@ -2013,7 +2013,7 @@ describe('POO-437 turn_timing — the per-turn timing record family', () => {
 
   it('passes a fully valid record through unchanged', () => {
     const record = validTurnTiming();
-    expect(normalizeTurnTimingRecord(record)).toEqual(record);
+    expect(normalizeTurnTimingRecord(record)).toEqual(record as never);
   });
 
   it('discards the whole record when any field is missing, unknown, or off-contract', () => {
