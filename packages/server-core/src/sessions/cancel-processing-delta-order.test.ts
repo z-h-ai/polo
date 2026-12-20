@@ -205,4 +205,81 @@ describe('cancelProcessing flushes pending deltas before the interrupted event (
     // Idle early return: bare interrupted, no marker message
     expect(events[interruptedAt]).not.toHaveProperty('message')
   })
+
+  // POO-439 leading edge: only a turn's FIRST text segment goes out
+  // synchronously (first paint must not wait one batch window); later
+  // segments of the same turn keep the trailing-edge batching, and cancel
+  // ordering is unchanged.
+  function queue(sessionId: string, delta: string, turnId: string): void {
+    ;(sm as unknown as {
+      queueDelta: (sessionId: string, workspaceId: string, delta: string, turnId?: string) => void
+    }).queueDelta(sessionId, 'ws_order', delta, turnId)
+  }
+
+  it('POO-439: the FIRST segment of a turn reaches the renderer synchronously (leading edge)', () => {
+    const sessionId = 'cancel-order-lead'
+    seedProcessingSession(sessionId)
+
+    queue(sessionId, 'first paint', 'turn-1')
+
+    // No timer wait: the leading segment is already on the wire.
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ type: 'text_delta', sessionId, delta: 'first paint', turnId: 'turn-1' })
+  })
+
+  it('POO-439: later segments of the SAME turn still batch (only the per-turn head is immediate)', async () => {
+    const sessionId = 'cancel-order-trailing'
+    seedProcessingSession(sessionId)
+
+    queue(sessionId, 'head', 'turn-1')
+    queue(sessionId, ' tail-1', 'turn-1')
+    queue(sessionId, ' tail-2', 'turn-1')
+
+    // The head is immediate; the tails are NOT (still one event total).
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ delta: 'head' })
+
+    // The tails land merged on the batch timer.
+    await new Promise(r => setTimeout(r, 80))
+    expect(events).toHaveLength(2)
+    expect(events[1]).toMatchObject({ delta: ' tail-1 tail-2', turnId: 'turn-1' })
+  })
+
+  it('POO-439: a user stop with a leading-edge head still lands the pending batch BEFORE interrupted', async () => {
+    const sessionId = 'cancel-order-lead-stop'
+    const managed = seedProcessingSession(sessionId)
+
+    queue(sessionId, 'head', 'turn-1')
+    queue(sessionId, ' late tail', 'turn-1')
+
+    try {
+      await sm.cancelProcessing(sessionId, false)
+      await new Promise(r => setTimeout(r, 80))
+
+      const types = events.map(e => e.type)
+      // Order preserved: immediate head, then the cancel-time flush of the
+      // pending tail, then the terminal event.
+      expect(types).toEqual(['text_delta', 'text_delta', 'interrupted'])
+      expect(events[0]).toMatchObject({ delta: 'head' })
+      expect(events[1]).toMatchObject({ delta: ' late tail' })
+    } finally {
+      ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    }
+  })
+
+  it('POO-439: the next turn\'s first segment flushes immediately, AFTER the previous turn\'s pending tail', async () => {
+    const sessionId = 'cancel-order-turn-boundary'
+    seedProcessingSession(sessionId)
+
+    queue(sessionId, 't1-head', 'turn-1')
+    queue(sessionId, ' t1-tail', 'turn-1')
+    // Turn 2 opens while turn 1's tail batch is still pending.
+    queue(sessionId, 't2-head', 'turn-2')
+
+    const types = events.map(e => e.type)
+    expect(types).toEqual(['text_delta', 'text_delta', 'text_delta'])
+    expect(events[0]).toMatchObject({ delta: 't1-head', turnId: 'turn-1' })
+    expect(events[1]).toMatchObject({ delta: ' t1-tail', turnId: 'turn-1' })
+    expect(events[2]).toMatchObject({ delta: 't2-head', turnId: 'turn-2' })
+  })
 })

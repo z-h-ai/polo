@@ -2951,6 +2951,12 @@ export class SessionManager implements ISessionManager {
   // Delta batching for performance - reduces IPC events from 50+/sec to ~20/sec
   private pendingDeltas: Map<string, PendingDelta> = new Map()
   private deltaFlushTimers: Map<string, NodeJS.Timeout> = new Map()
+  /**
+   * POO-439: last delta turnId seen per session — the leading-edge key that
+   * lets a turn's FIRST segment flush immediately (see queueDelta).
+   * Runtime-only.
+   */
+  private lastDeltaTurnIds: Map<string, string | undefined> = new Map()
   // Config watchers for live updates (sources, etc.) - one per workspace
   private configWatchers: Map<string, ConfigWatcher> = new Map()
   // Automation systems for workspace event automations - one per workspace (includes scheduler, diffing, and handlers)
@@ -10607,6 +10613,7 @@ export class SessionManager implements ISessionManager {
       this.deltaFlushTimers.delete(sessionId)
     }
     this.pendingDeltas.delete(sessionId)
+    this.lastDeltaTurnIds.delete(sessionId)
     this.clearAdminRememberApprovalsForSession(sessionId)
     this.clearPendingPermissionRequestsForSession(sessionId)
     // Pending question dies with the session (memory only — disk is about to be removed)
@@ -17872,10 +17879,31 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Queue a text delta for batched sending (performance optimization)
-   * Instead of sending 50+ IPC events per second, batches deltas and flushes every 50ms
+   * Instead of sending 50+ IPC events per second, batches deltas and flushes every 50ms.
+   *
+   * POO-439 leading edge: the FIRST segment of a turn is flushed
+   * synchronously — first paint must not wait one batch window. Segments
+   * after the turn's first still ride the trailing-edge timer exactly as
+   * before (only the per-turn head is immediate, so the renderer load does
+   * not grow). When a turn's first segment arrives while the previous turn's
+   * tail batch is still pending, that tail is flushed first so event order
+   * is preserved. Deltas without a turnId keep the pure trailing-edge
+   * behavior.
    */
   private queueDelta(sessionId: string, workspaceId: string, delta: string, turnId?: string): void {
     const existing = this.pendingDeltas.get(sessionId)
+    const isTurnLeadingEdge = turnId !== undefined && turnId !== this.lastDeltaTurnIds.get(sessionId)
+    this.lastDeltaTurnIds.set(sessionId, turnId)
+
+    if (isTurnLeadingEdge) {
+      // Land any pending tail of the previous turn before starting the new
+      // turn's batch, then flush the first segment immediately.
+      if (existing) this.flushDelta(sessionId, workspaceId)
+      this.pendingDeltas.set(sessionId, { delta, turnId, cliOwnerToken: this.cliAuthority ? this.sessions.get(sessionId)?.runtimeOwnerToken : undefined })
+      this.flushDelta(sessionId, workspaceId)
+      return
+    }
+
     if (existing) {
       // Append to existing batch
       existing.delta += delta
@@ -18663,6 +18691,7 @@ export class SessionManager implements ISessionManager {
     }
     this.deltaFlushTimers.clear()
     this.pendingDeltas.clear()
+    this.lastDeltaTurnIds.clear()
 
     // Clear pending credential resolvers (they won't be resolved, but prevents memory leak)
     this.pendingCredentialResolvers.clear()
