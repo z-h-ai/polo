@@ -371,6 +371,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.input.SET_SEND_MESSAGE_KEY,
   RPC_CHANNELS.input.GET_SPELL_CHECK,
   RPC_CHANNELS.input.SET_SPELL_CHECK,
+  // POO-391 U3: the write handlers broadcast the freshest triple to every
+  // window of THIS device (pushes never route to a workspace server).
+  RPC_CHANNELS.input.CHANGED,
 
   // power — local power management
   RPC_CHANNELS.power.GET_KEEP_AWAKE,
@@ -399,6 +402,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_INLINE_ENABLED,
   RPC_CHANNELS.tools.GET_GENERATIVE_UI_CANVAS_ENABLED,
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED,
+  // POO-391 U3: reads the cached /api/capabilities remote-disable bits held
+  // in THIS device's process (module state, not the workspace server).
+  RPC_CHANNELS.tools.GET_CAPABILITY_GATES,
 
   // browserPane — Electron BrowserView
   RPC_CHANNELS.browserPane.CREATE,

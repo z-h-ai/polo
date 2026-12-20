@@ -1866,6 +1866,10 @@ export interface ElectronAPI {
   setSendMessageKey(key: 'enter' | 'cmd-enter'): Promise<void>
   getSpellCheck(): Promise<boolean>
   setSpellCheck(enabled: boolean): Promise<void>
+  /** POO-391 U3: main → renderer push after every input-settings write
+   * (payload: the freshest triple, same shape as the renderer's
+   * `inputSettingsAtom`). */
+  onInputSettingsChange(callback: (settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }) => void): () => void
 
   // Power settings
   getKeepAwakeWhileRunning(): Promise<boolean>
@@ -1878,6 +1882,9 @@ export interface ElectronAPI {
   setGenerativeUiInlineEnabled(enabled: boolean): Promise<void>
   getGenerativeUiCanvasEnabled(): Promise<boolean>
   setGenerativeUiCanvasEnabled(enabled: boolean): Promise<void>
+  /** POO-391 U3: remote-disable bits from the cached /api/capabilities state —
+   * `true` = the admin turned that capability off server-side. */
+  getCapabilityGates(): Promise<{ inline: boolean; canvas: boolean }>
 
   // Appearance settings
   getRichToolDescriptions(): Promise<boolean>

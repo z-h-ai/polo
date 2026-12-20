@@ -716,6 +716,10 @@ export const RPC_CHANNELS = {
     SET_SEND_MESSAGE_KEY: 'input:setSendMessageKey',
     GET_SPELL_CHECK: 'input:getSpellCheck',
     SET_SPELL_CHECK: 'input:setSpellCheck',
+    /** POO-391 U3: pushed after every input-settings write (payload: the
+     * freshest { autoCapitalisation, sendMessageKey, spellCheck }) so open
+     * composers react immediately. */
+    CHANGED: 'input:changed',
   },
   power: {
     GET_KEEP_AWAKE: 'power:getKeepAwake',
@@ -732,6 +736,10 @@ export const RPC_CHANNELS = {
     SET_GENERATIVE_UI_INLINE_ENABLED: 'tools:setGenerativeUiInlineEnabled',
     GET_GENERATIVE_UI_CANVAS_ENABLED: 'tools:getGenerativeUiCanvasEnabled',
     SET_GENERATIVE_UI_CANVAS_ENABLED: 'tools:setGenerativeUiCanvasEnabled',
+    /** POO-391 U3: which capabilities the workspace server disabled —
+     * `{ inline, canvas }` are "remote-disabled" bits read from the cached
+     * /api/capabilities state (settings UI must show them off + disabled). */
+    GET_CAPABILITY_GATES: 'tools:getCapabilityGates',
   },
   caching: {
     GET_EXTENDED_PROMPT_CACHE: 'caching:getExtendedPromptCache',
