@@ -22,6 +22,8 @@ export const SESSION_LIST_MAX_WIDTH = 480
 export const SESSION_LIST_HOVER_OPEN_DELAY_MS = 300
 export const SESSION_LIST_HOVER_CLOSE_DELAY_MS = 200
 export const SESSION_LIST_OVERLAY_LAYER_ID = 'session-list-overlay'
+/** POO-434 U3 (Q16-A): the yield-band category navigation overlay's Esc layer id. */
+export const CATEGORY_NAV_OVERLAY_LAYER_ID = 'category-nav-overlay'
 
 /**
  * Resolve initial persisted mode. POO-398 规则 05 (Q5-A): the retired 'pinned'
@@ -112,29 +114,44 @@ export function resolveSessionListDragEnd(params: {
 }
 
 export interface NavigatorToggleActionConfig {
-  mode: 'restore' | 'sidebar'
+  mode: 'restore' | 'sidebar' | 'category-overlay'
   /** POO-398 规则 01/08: state-paired copy — 打开左侧栏 / 收起·打开分类导航. */
   labelKey: 'navigator.leftbar.open' | 'navigator.s1.hide' | 'navigator.s1.open'
   pressed: boolean
 }
 
 /**
- * POO-398 规则 01 (Q1-CUR) + 08 (Q8-A): single PanelLeft button in the
- * navigator header — the main switch (主开关).
- * - In overlay mode: clicking opens the left sidebar as a column
- *   (「打开左侧栏」 — no more 固定为列 copy).
- * - In column mode: clicking toggles the classification sidebar with
- *   state-paired copy (「收起/打开分类导航」).
+ * POO-398 规则 01 (Q1-CUR) + 08 (Q8-A), POO-434 U3 (Q16-A): single PanelLeft
+ * button in the navigator header — the main switch (主开关). The action is a
+ * PURE matrix over the space form and the sidebar's preference × derived
+ * visibility:
+ * - Session list is the overlay: clicking restores it (「打开左侧栏」) — the
+ *   category overlay never competes with it (Q16-A: 导航自身是浮层时开关仍是
+ *   restore 模式).
+ * - Yield band (navigator is a column, the preference asks for the sidebar
+ *   column but the derivation hosts none): the previously dead click now
+ *   opens the classification navigation as a floating overlay — 「打开左侧栏」,
+ *   pressed false. It writes NO preference: both stored sub-states open it,
+ *   and widening the window brings the column back by itself.
+ * - Otherwise: toggles the classification sidebar with state-paired copy
+ *   (「收起/打开分类导航」) riding the DERIVED visibility.
  */
 export function resolveNavigatorToggleAction(params: {
   navigatorAsOverlay: boolean
   /**
-   * The classification sidebar's visibility. 复查 P2-2: pass the DERIVED
-   * visibility (AppShell's isAssistantSidebarVisible — space-yield included),
+   * The classification sidebar's STORED preference (AppShell's
+   * effectiveSidebarVisible — project-tab override included). Only the yield
+   * band reads it: preference ON while the derivation cannot host the column
+   * is exactly the band where the switch becomes the category overlay.
+   */
+  sidebarPreferenceVisible: boolean
+  /**
+   * The classification sidebar's DERIVED visibility. 复查 P2-2: pass the
+   * space-yield-included visibility (AppShell's isAssistantSidebarVisible),
    * not the raw stored preference, or the pressed state/label would claim a
    * column the derivation is currently hiding.
    */
-  effectiveSidebarVisible: boolean
+  sidebarColumnVisible: boolean
 }): NavigatorToggleActionConfig {
   if (params.navigatorAsOverlay) {
     return {
@@ -143,9 +160,18 @@ export function resolveNavigatorToggleAction(params: {
       pressed: false,
     }
   }
+  // Q16-A yield band: the preference ON ask that could never land as a column
+  // becomes the category navigation overlay (transient — no preference write).
+  if (params.sidebarPreferenceVisible && !params.sidebarColumnVisible) {
+    return {
+      mode: 'category-overlay',
+      labelKey: 'navigator.leftbar.open',
+      pressed: false,
+    }
+  }
   return {
     mode: 'sidebar',
-    labelKey: params.effectiveSidebarVisible ? 'navigator.s1.hide' : 'navigator.s1.open',
-    pressed: params.effectiveSidebarVisible,
+    labelKey: params.sidebarColumnVisible ? 'navigator.s1.hide' : 'navigator.s1.open',
+    pressed: params.sidebarColumnVisible,
   }
 }

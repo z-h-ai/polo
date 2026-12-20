@@ -694,6 +694,12 @@ function AppShellContent({
     )
   )
   const [navigatorOverlayOpen, setNavigatorOverlayOpen] = React.useState(false)
+  // POO-434 U3 (Q16-A): the yield-band category navigation overlay — the main
+  // switch summons the classification sidebar as a floating overlay when the
+  // space derivation hosts no sidebar column. Transient: NOTHING is written
+  // (both stored sub-states open it; the column returns by itself when the
+  // window widens and the overlay closes with it).
+  const [categoryNavOverlayOpen, setCategoryNavOverlayOpen] = React.useState(false)
   const [sessionListCollapsePreview, setSessionListCollapsePreview] = React.useState(false)
   // POO-398 规则 07 (Q7-A): the sidebar sash mirrors the session-list drag —
   // crossing below 140px turns the drag into a live-narrowing collapse
@@ -881,6 +887,16 @@ function AppShellContent({
   const isAssistantSidebarVisible = effectiveSidebarVisible
     && !effectiveSidebarAndNavigatorHidden
     && spaceDecision.sidebarColumnVisible
+  // POO-434 U3 (Q16-A): the category navigation floats as an overlay exactly
+  // when the navigator itself is a COLUMN and the yield chain hosts no sidebar
+  // column. The session-list overlay form (collapsed preference or space
+  // overlay) keeps the main switch in restore mode — the two overlays are
+  // mutually exclusive by this derivation, never stacked. Compact/focused own
+  // no left region at all, so they never reach the overlay either.
+  const sidebarAsOverlay = !isAutoCompact
+    && !effectiveSidebarAndNavigatorHidden
+    && !navigatorAsOverlay
+    && !spaceDecision.sidebarColumnVisible
   // POO-393 U1/U2: the POO-249 frameless wiring is retired — the TopBar is
   // permanent again, so the macOS traffic lights belong to it once more and
   // the shell's own columns never compensate for them (the per-column
@@ -1630,6 +1646,23 @@ function AppShellContent({
     setNavigatorOverlayOpen(false)
   }, [clearSessionListHoverTimers])
 
+  // POO-434 U3 (Q16-A): the yield-band main switch toggles the category
+  // navigation overlay. Both stored preference sub-states (ON or OFF) can open
+  // it and NO preference is written — the overlay is transient; the column
+  // returns by itself once the window widens (the close effect below). The
+  // floating session list never coexists with it (sidebarAsOverlay requires
+  // !navigatorAsOverlay); the explicit navigator close keeps that invariant
+  // total across mode flips.
+  const handleToggleCategoryNavOverlay = useCallback(() => {
+    if (isSidebarAndNavigatorHidden || isAutoCompact || navigatorAsOverlay) return
+    setNavigatorOverlayOpen(false)
+    setCategoryNavOverlayOpen(v => !v)
+  }, [isSidebarAndNavigatorHidden, isAutoCompact, navigatorAsOverlay])
+
+  const handleCategoryNavOverlayClose = useCallback(() => {
+    setCategoryNavOverlayOpen(false)
+  }, [])
+
   const handleSessionListHoverEnter = useCallback(() => {
     if (hoverCloseTimerRef.current !== null) {
       window.clearTimeout(hoverCloseTimerRef.current)
@@ -1711,6 +1744,18 @@ function AppShellContent({
       setNavigatorOverlayOpen(false)
     }
   }, [navigatorAsOverlay, clearSessionListHoverTimers])
+
+  // POO-434 U3 (Q16-A): the category navigation overlay is transient — the
+  // moment the yield band ends (the derivation hosts the sidebar column again,
+  // i.e. the window widened) the overlay closes and the column is back. It
+  // also closes when the navigator itself becomes the floating overlay (the
+  // switch reverts to restore mode) or the shell enters compact/focused modes
+  // where the switch cannot summon it.
+  useEffect(() => {
+    if (navigatorAsOverlay || isAutoCompact || effectiveSidebarAndNavigatorHidden || spaceDecision.sidebarColumnVisible) {
+      setCategoryNavOverlayOpen(false)
+    }
+  }, [navigatorAsOverlay, isAutoCompact, effectiveSidebarAndNavigatorHidden, spaceDecision.sidebarColumnVisible])
 
   // POO-221 D7: selecting a session (navigation from the floating list) closes
   // the overlay. Guarded by a prev-value ref so the effect only reacts to an
@@ -4675,35 +4720,38 @@ function AppShellContent({
                    this cluster is retired. */
                 (() => {
                   const navToggle = !isAutoCompact ? (() => {
-                    // 复查 P2-2: label/pressed ride the DERIVED visibility
-                    // (space-yield included) — the raw preference would claim
-                    // a column the derivation is currently hiding.
+                    // 复查 P2-2 + POO-434 U3 (Q16-A): the action matrix rides
+                    // BOTH sidebar facts — the stored preference (for the
+                    // yield-band detection) and the DERIVED visibility (for
+                    // label/pressed). In the yield band (preference ON, the
+                    // derivation hosts no column) the switch opens the
+                    // category navigation overlay instead of the dead ask.
                     const toggle = resolveNavigatorToggleAction({
                       navigatorAsOverlay,
-                      effectiveSidebarVisible: isAssistantSidebarVisible,
+                      sidebarPreferenceVisible: effectiveSidebarVisible,
+                      sidebarColumnVisible: isAssistantSidebarVisible,
                     })
                     // 复审 P3: in the overlay form with the overlay ALREADY
                     // open the restore action is a dead click (the column
                     // cannot land — the space derivation says overlay; the
                     // overlay is already summoned). Disable with the aria
-                    // label kept instead of a silent no-op.
+                    // label kept instead of a silent no-op. The sidebar/
+                    // category modes have no dead state left: the former
+                    // 终审 P3② disabled ask IS the category-overlay mode now.
                     const restoreDisabled = spaceDecision.form === 'overlay' && navigatorOverlayOpen
-                    // 终审 P3②: in the yield band the S1 toggle is a dead ask
-                    // too — the derivation hosts no sidebar column
-                    // (sidebarColumnVisible false) while the preference still
-                    // says visible, so clicking can never surface it. The
-                    // preference OFF (button reads 打开分类导航) stays enabled:
-                    // that ask can succeed once space allows.
-                    const sidebarToggleDisabled = effectiveSidebarVisible === true && !isAssistantSidebarVisible
                     return (
                       <HeaderIconButton
                         icon={<PanelLeftRounded className="h-4 w-4" />}
                         tooltip={t(toggle.labelKey)}
                         aria-label={t(toggle.labelKey)}
                         aria-pressed={toggle.pressed}
-                        disabled={toggle.mode === 'restore' ? restoreDisabled : sidebarToggleDisabled}
+                        disabled={toggle.mode === 'restore' ? restoreDisabled : false}
                         data-testid="navigator-sidebar-toggle"
-                        onClick={() => (toggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
+                        onClick={() => {
+                          if (toggle.mode === 'restore') restoreSessionList()
+                          else if (toggle.mode === 'category-overlay') handleToggleCategoryNavOverlay()
+                          else toggleSidebarColumn()
+                        }}
                         className={toggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}
                       />
                     )
@@ -5579,6 +5627,13 @@ function AppShellContent({
           isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden && !rightPaneProjectOverlayOpen}
           isCompact={isAutoCompact}
           isResizing={!!isResizing}
+          // POO-434 U3 (Q16-A): the yield-band category navigation overlay —
+          // the sidebarSlot mounts in the floating layer instead of its yielded
+          // column; the wrapper (sidebarRef / data-focus-zone) travels with it.
+          sidebarAsOverlay={sidebarAsOverlay}
+          sidebarOverlayOpen={sidebarAsOverlay && categoryNavOverlayOpen}
+          sidebarOverlayWidth={sidebarWidth}
+          onSidebarOverlayClose={handleCategoryNavOverlayClose}
           navigatorAsOverlay={navigatorAsOverlay}
           navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
           navigatorOverlayWidth={sessionListWidth}

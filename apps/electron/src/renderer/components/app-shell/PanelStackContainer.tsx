@@ -36,6 +36,7 @@ import { PanelResizeSash } from './PanelResizeSash'
 import { CompactPanelTransition } from './CompactPanelTransition'
 import {
   clampSessionListWidth,
+  CATEGORY_NAV_OVERLAY_LAYER_ID,
   SESSION_LIST_OVERLAY_LAYER_ID,
 } from './session-list-layout'
 import {
@@ -70,6 +71,21 @@ const PORTAL_OVERLAY_SELECTOR = [
 interface PanelStackContainerProps {
   sidebarSlot: React.ReactNode
   sidebarWidth: number
+  /**
+   * POO-434 U3 (Q16-A): the classification sidebar (S1) floats as an overlay
+   * instead of its yielded column — the navigator itself stays a COLUMN here
+   * (the session-list overlay form keeps the main switch in restore mode and
+   * never reaches this). AppShell derives the flag from the space decision;
+   * the column slot then renders nothing and the sidebar mounts in the
+   * floating layer below, exactly once.
+   */
+  sidebarAsOverlay?: boolean
+  /** Whether that overlay is currently open (animated in place, never unmounted while in overlay mode). */
+  sidebarOverlayOpen?: boolean
+  /** Pixel width of the floating sidebar overlay (AppShell passes sidebarWidth). */
+  sidebarOverlayWidth?: number
+  /** Outside pointerdown / Esc (via the dismissible-layer bridge) closes the overlay. */
+  onSidebarOverlayClose?: () => void
   navigatorSlot: React.ReactNode
   navigatorWidth: number
   isSidebarAndNavigatorHidden: boolean
@@ -119,6 +135,10 @@ interface PanelStackContainerProps {
 export function PanelStackContainer({
   sidebarSlot,
   sidebarWidth,
+  sidebarAsOverlay = false,
+  sidebarOverlayOpen = false,
+  sidebarOverlayWidth,
+  onSidebarOverlayClose,
   navigatorSlot,
   navigatorWidth,
   isSidebarAndNavigatorHidden,
@@ -243,6 +263,46 @@ export function PanelStackContainer({
 
   // === POO-221 D7: floating session list (small desktop) ===
   const overlayRef = useRef<HTMLDivElement | null>(null)
+
+  // === POO-434 U3 (Q16-A): floating category navigation overlay (yield band) ===
+  // Same container/Esc/outside-click/inert contract as the session overlay
+  // above; the two overlays are mutually exclusive by derivation (the category
+  // overlay only exists while the navigator is a COLUMN).
+  const sidebarOverlayRef = useRef<HTMLDivElement | null>(null)
+
+  // FX4 (N1) mirror: the closed overlay stays mounted for its exit animation,
+  // so it must leave the Tab order and the a11y tree explicitly.
+  useEffect(() => {
+    const el = sidebarOverlayRef.current
+    if (!el) return
+    if (sidebarAsOverlay && !sidebarOverlayOpen) el.setAttribute('inert', '')
+    else el.removeAttribute('inert')
+  }, [sidebarAsOverlay, sidebarOverlayOpen])
+
+  // Outside pointerdown closes the overlay — capture phase, the SAME shared
+  // portal-overlay exclusion list as the session overlay (menus, dialogs,
+  // popovers opened FROM the sidebar are interacting WITH it, not clicking
+  // away).
+  useEffect(() => {
+    if (!sidebarAsOverlay || !sidebarOverlayOpen) return
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (sidebarOverlayRef.current?.contains(target as Node)) return
+      if (target instanceof Element && target.closest(PORTAL_OVERLAY_SELECTOR)) return
+      onSidebarOverlayClose?.()
+    }
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    return () => document.removeEventListener('pointerdown', handlePointerDown, true)
+  }, [sidebarAsOverlay, sidebarOverlayOpen, onSidebarOverlayClose])
+
+  // Esc closes the overlay through the shared dismissible-layer bridge.
+  const sidebarOverlayDismissibleLayer = useMemo(
+    () => (sidebarAsOverlay && sidebarOverlayOpen
+      ? { id: CATEGORY_NAV_OVERLAY_LAYER_ID, type: 'custom' as const, isOpen: true, close: () => onSidebarOverlayClose?.() }
+      : null),
+    [sidebarAsOverlay, sidebarOverlayOpen, onSidebarOverlayClose],
+  )
+  useRegisterDismissibleLayer(sidebarOverlayDismissibleLayer)
 
   // FX4 (N1): the closed overlay keeps `visibility: visible` for its exit
   // animation, so it must leave the Tab order and the a11y tree explicitly —
@@ -480,7 +540,9 @@ export function PanelStackContainer({
           style={{ overflowX: 'clip', overflowY: 'visible' }}
         >
           <div className="h-full" style={{ width: sidebarWidth }}>
-            {sidebarSlot}
+            {/* POO-434 U3 (Q16-A): in overlay mode the slot renders only in the
+                floating layer below — never two mounted sidebar instances. */}
+            {sidebarAsOverlay ? null : sidebarSlot}
           </div>
         </motion.div>
 
@@ -564,6 +626,44 @@ export function PanelStackContainer({
           )}
         </div>
       </motion.div>
+
+      {/* === POO-434 U3 (Q16-A): FLOATING CATEGORY NAVIGATION OVERLAY ===
+          The yield band's main-switch surface: the navigator is a COLUMN and
+          the space derivation hosts no sidebar column, so the classification
+          sidebar (sidebarSlot) mounts here instead — same container geometry,
+          slide-in animation, outside-pointerdown close, Esc bridge and closed
+          inert contract as the session overlay above. It summons by the main
+          switch only (no left-edge hover zone) and writes no preference.
+          sidebarRef / data-focus-zone stay on the slot's own wrapper inside. */}
+      {sidebarAsOverlay && (
+        <motion.div
+          ref={sidebarOverlayRef}
+          data-category-nav-overlay="true"
+          data-testid="category-nav-overlay"
+          data-state={sidebarOverlayOpen ? 'open' : 'closed'}
+          aria-hidden={sidebarOverlayOpen ? undefined : true}
+          className="absolute z-[3] overflow-hidden bg-background shadow-panel-focused client-material-list"
+          initial={false}
+          animate={{ x: sidebarOverlayOpen ? 0 : '-100%', opacity: sidebarOverlayOpen ? 1 : 0 }}
+          transition={transition}
+          style={{
+            // .shadow-* utilities in this repo ship `position: relative` (for their :before layer) and would override the `absolute` class — pin it inline.
+            position: 'absolute',
+            top: PANEL_STACK_VERTICAL_OVERFLOW,
+            bottom: PANEL_STACK_BOTTOM_GAP,
+            left: PANEL_EDGE_INSET,
+            width: sidebarOverlayWidth,
+            visibility: 'visible',
+            pointerEvents: sidebarOverlayOpen ? 'auto' : 'none',
+            borderTopLeftRadius: RADIUS_INNER,
+            borderBottomLeftRadius: RADIUS_EDGE,
+            borderTopRightRadius: RADIUS_INNER,
+            borderBottomRightRadius: RADIUS_EDGE,
+          }}
+        >
+          <div className="h-full" style={{ width: sidebarOverlayWidth }}>{sidebarSlot}</div>
+        </motion.div>
+      )}
 
       {/* === POO-221 D7: FLOATING SESSION LIST OVERLAY ===
           Space-derived overlay mode (POO-398 规则 04: collapsed mode, or 'auto'

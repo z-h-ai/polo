@@ -792,10 +792,11 @@ async function lsb04() {
   s.check('pane-in-floor-band-1250', (p1.rightPane?.w ?? 0) >= 240 && (p1.rightPane?.w ?? 0) <= 570, `paneW=${p1.rightPane?.w ?? -1}（S1 让位后 ≥240 地板、≤收窄上限带）`)
   s.check('s1-yields-1250', !p1.sidebar?.open, `sidebarOpen=${p1.sidebar?.open ?? false}`)
   s.check('list-column-kept-1250', Boolean(p1.navigator?.column), `column=${p1.navigator?.column ?? false}`)
-  // 主开关可见；S1 恢复请求在让位带被有意禁用（终审 P3②：推导不承载 S1 列，
-  // 偏好 ON 的 ask 点击不可能落列 → disabled + aria 标签取「打开分类导航」；
-  // 偏好 OFF 的态保持可点）。可点性在 1000 停点由对话头恢复按钮继续证明。
-  s.check('switch-visible-yield-band', p1.mainSwitch.present && (!p1.mainSwitch.disabled || (p1.mainSwitch.disabled && p1.mainSwitch.label === '打开分类导航')), `present=${p1.mainSwitch.present} disabled=${p1.mainSwitch.disabled} label=${p1.mainSwitch.label}（终审 P3②：让位带偏好 ON 的 S1 ask 禁用为有意设计，标签取推导态）`)
+  // 主开关可见；POO-434 U3 (Q16-A)：让位带偏好 ON 的开关已是「以浮层展开分类
+  // 导航」的 category-overlay 动作（enabled，标签复用「打开左侧栏」），不再是
+  // 终审 P3② 的 disabled 死点；偏好 OFF 的态仍走「打开分类导航」。本检查对
+  // 新旧行为都容受（enabled 即通过），真机浮层行为由验收覆盖。
+  s.check('switch-visible-yield-band', p1.mainSwitch.present && (!p1.mainSwitch.disabled || (p1.mainSwitch.disabled && p1.mainSwitch.label === '打开分类导航')), `present=${p1.mainSwitch.present} disabled=${p1.mainSwitch.disabled} label=${p1.mainSwitch.label}（POO-434 U3：让位带主开关以浮层展开分类导航，标签取推导态）`)
   await s.capture('lsb-04-1250-s1-yielded')
 
   // 1000：右栏钉死 240 地板 + 列表转浮层（浮层默认闭合=「才隐藏」）。
