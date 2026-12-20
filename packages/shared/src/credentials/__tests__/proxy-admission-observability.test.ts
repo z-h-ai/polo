@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
-import { enableDiagLog, disableDiagLog } from '../../diagnostics/diag-log'
+import { enableDiagLog, disableDiagLog, flushCoalescedDiagEvents } from '../../diagnostics/diag-log'
 import { startInvocationCredentialProxy } from '../invocation-credential-proxy'
 
 // POO-409 W0: one managed model request carries one admission-timing record —
@@ -78,3 +78,90 @@ test('a failed admission records its error code without payload', async () => {
 }, 15000)
 
 async function proxyClose(upstream: { close: () => Promise<void> }): Promise<void> { await upstream.close() }
+
+// POO-409 review M1: the admission record rides only the trusted billing
+// chain and only un-aborted requests, and its successes coalesce so a long
+// agent session cannot push failure history out of the support-report tail.
+
+const admissionRecords = () => diagLines()
+  .map(line => JSON.parse(line) as Record<string, unknown>)
+  .filter(row => row.event === 'credential_proxy_admission')
+
+const lease = () => ({
+  providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+  assertCurrent() {},
+  async stage() {},
+  async settle() {},
+})
+
+test('a caller without the billing option writes no admission record', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-proxy-observability-nobilling-')); dirs.push(dir)
+  enableDiagLog({ filePath: join(dir, 'logs', 'diag.log') })
+  const upstream = await withUpstream()
+  try {
+    // The plain credential proxy (no `billing`) serves the same traffic —
+    // every proxied request used to land an admission line here.
+    const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: upstream.url, credential: 'fixture-private-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] })
+    const body = await send(proxy, { messages: [] })
+    expect(body).toContain('ok')
+    await proxy.close()
+    expect(admissionRecords()).toEqual([])
+  } finally { await proxyClose(upstream) }
+}, 15000)
+
+test('a request aborted by the client writes no admission record', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-proxy-observability-abort-')); dirs.push(dir)
+  enableDiagLog({ filePath: join(dir, 'logs', 'diag.log') })
+  const upstream = await withUpstream()
+  try {
+    // A lease that honours the abort signal exactly like the trusted one:
+    // the client cancel rejects the pending admission instead of hanging it.
+    const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: upstream.url, credential: 'fixture-private-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] }, {
+      billing: { beforeSend: (_facts, context) => new Promise((_resolve, reject) => {
+        context?.signal?.addEventListener('abort', () => reject(new Error('client cancelled during admission')), { once: true })
+      }) },
+    })
+    const controller = new AbortController()
+    const pending = fetch(`${proxy.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${proxy.capability}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'allowed-model', stream: true, messages: [] }),
+      signal: controller.signal,
+    }).then(res => res.text()).catch(() => '')
+    controller.abort()
+    await pending
+    await proxy.close()
+    expect(admissionRecords()).toEqual([])
+  } finally { await proxyClose(upstream) }
+}, 15000)
+
+test('six successes inside the window coalesce; a rejection among them always lands verbatim', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-proxy-observability-coalesce-')); dirs.push(dir)
+  enableDiagLog({ filePath: join(dir, 'logs', 'diag.log') })
+  const upstream = await withUpstream()
+  try {
+    let failNext = false
+    const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: upstream.url, credential: 'fixture-private-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] }, {
+      billing: { async beforeSend() {
+        if (failNext) throw Object.assign(new Error('No credit'), { errorCode: 'insufficient_credit' })
+        return lease()
+      } },
+    })
+    for (let index = 0; index < 6; index += 1) await send(proxy, { messages: [] })
+    // Six successes: the first three land verbatim, the rest fold into one
+    // window closure on the next flush (3 + closure < 6 lines).
+    flushCoalescedDiagEvents()
+    const successes = admissionRecords().filter(row => row.ok === true)
+    expect(successes).toHaveLength(4)
+    const closures = successes.filter(row => typeof row.suppressedCount === 'number')
+    expect(closures).toEqual([expect.objectContaining({ ok: true, suppressedCount: 3 })])
+    // Now one rejection: it is never sampled away, even amid folded successes.
+    failNext = true
+    const body = await send(proxy, { messages: [] })
+    expect(body).toContain('POLO_INSUFFICIENT_CREDIT')
+    flushCoalescedDiagEvents()
+    const failures = admissionRecords().filter(row => row.ok === false)
+    expect(failures).toEqual([expect.objectContaining({ ok: false, errorCode: 'insufficient_credit' })])
+    await proxy.close()
+  } finally { await proxyClose(upstream) }
+}, 20000)

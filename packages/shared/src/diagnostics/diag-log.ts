@@ -115,6 +115,8 @@ const EVENT_FIELDS = {
   // beforeSend→send duration of the trusted billing chain (plus the machine
   // errorCode when the admission fails before send). Counts, durations and
   // codes only: never the request body, the model name or a credential.
+  // POO-409 review M1: only billing callers and un-aborted requests write it,
+  // and its `ok:true` records coalesce (see COALESCE_SUCCESS_ONLY_FAMILIES).
   credential_proxy_admission: ['ok', 'durationMs', 'errorCode'],
   // POO-240 P7: the first-entry default-project command's closure. Outcomes
   // and codes only — never the project name or the target project id.
@@ -184,7 +186,22 @@ export const COALESCE_KEY_FIELDS = {
   // its own bucket. Window, pass-through and per-family budget are the
   // shared constants below.
   session_tool_args_rejected: ['toolName', 'kind'],
+  // POO-409 review M1: every folded success shares one signature — a long
+  // agent session's per-request admission lines sample down to the window's
+  // pass-through plus one closure instead of pushing failure history out of
+  // the support-report tail. Failure records of this family never enter the
+  // gate at all (COALESCE_SUCCESS_ONLY_FAMILIES below), so `ok` is the only
+  // key field and the failures keep their verbatim errorCode lines.
+  credential_proxy_admission: ['ok'],
 } as const;
+
+/**
+ * POO-409 review M1: families whose SUCCESS records fold while their FAILURE
+ * records always land verbatim. A success is routine traffic whose volume
+ * must not push the failure history out of the 400-line support-report tail;
+ * a failure is the history that matters and is never sampled away.
+ */
+const COALESCE_SUCCESS_ONLY_FAMILIES: ReadonlySet<string> = new Set(['credential_proxy_admission']);
 
 /** A coalescing window: 60 seconds per signature. */
 export const COALESCE_WINDOW_MS = 60_000;
@@ -400,8 +417,10 @@ export function writeDiagEvent(input: DiagEventInput): void {
 /** One filtered record: straight to disk, or through the coalescing gate. */
 function writeFilteredRecord(record: DiagLogRecord): void {
   const keyFields = COALESCE_KEY_FIELDS[record.event as keyof typeof COALESCE_KEY_FIELDS];
-  if (!keyFields) {
-    // Not a coalescable family — every record lands verbatim.
+  const successOnly = COALESCE_SUCCESS_ONLY_FAMILIES.has(record.event) && record.ok !== true;
+  if (!keyFields || successOnly) {
+    // Not a coalescable record (or a failure of a success-only family) —
+    // every such record lands verbatim.
     appendAndNotify(record);
     return;
   }

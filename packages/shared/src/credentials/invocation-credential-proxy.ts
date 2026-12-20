@@ -230,7 +230,10 @@ function requestUpstream(
 
 /** POO-409 W0: one admission-timing record — `ok:false` with the machine
  * errorCode when the chain failed before send, `ok:true` with the duration
- * once the provider request went out. Codes and duration only, never content. */
+ * once the provider request went out. Codes and duration only, never content.
+ * POO-409 review M1: the record rides ONLY the trusted billing chain (a plain
+ * proxied caller writes nothing) and a client-cancelled request writes nothing
+ * — cancellations and non-billing traffic must not flood the diag tail. */
 function noteAdmissionTiming(startedAt: number, sent: boolean, error: unknown): void {
   const source = error as { errorCode?: unknown } | null
   const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
@@ -425,7 +428,11 @@ export async function startInvocationCredentialProxy(
     const admissionStartedAt = performance.now()
     let admissionNoted = false
     const noteAdmissionOnce = (sent: boolean, error: unknown) => {
-      if (admissionNoted) return
+      // POO-409 review M1: only billing callers and un-aborted requests keep
+      // this record. An abort that landed before send surfaces through the
+      // assertCurrent/cancel path instead — the record must not claim work
+      // for a request the client cancelled.
+      if (admissionNoted || !options.billing || controller.signal.aborted) return
       admissionNoted = true
       noteAdmissionTiming(admissionStartedAt, sent, error)
     }

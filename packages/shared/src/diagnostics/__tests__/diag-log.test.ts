@@ -1220,6 +1220,30 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     expect(lines[3]!.suppressedCount).toBe(2);
   });
 
+  // POO-409 review M1: the admission family folds only its `ok:true` records —
+  // a long agent session must not push failure history out of the diag tail,
+  // so a rejection is never sampled away.
+  it('coalesces credential_proxy_admission successes while failures land verbatim', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < 6; index += 1) {
+      writeDiagEvent({ event: 'credential_proxy_admission', ok: true, durationMs: index + 1 } as never);
+    }
+    writeDiagEvent({ event: 'credential_proxy_admission', ok: false, durationMs: 2, errorCode: 'insufficient_credit' } as never);
+
+    const lines = readAllLines(filePath);
+    const successes = lines.filter(line => line.ok === true);
+    expect(successes).toHaveLength(3); // pass-through allowance, 3 suppressed pending
+    const failures = lines.filter(line => line.ok === false);
+    expect(failures).toEqual([{ ts: expect.any(String), event: 'credential_proxy_admission', ok: false, durationMs: 2, errorCode: 'insufficient_credit' }]);
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    expect(flushed.filter(line => line.ok === true)).toHaveLength(4);
+    const closures = flushed.filter(line => typeof line.suppressedCount === 'number');
+    expect(closures).toEqual([{ ts: expect.any(String), event: 'credential_proxy_admission', ok: true, durationMs: 6, suppressedCount: 3 }]);
+  });
+
   it('never coalesces events outside COALESCE_KEY_FIELDS (admin_login_started)', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
