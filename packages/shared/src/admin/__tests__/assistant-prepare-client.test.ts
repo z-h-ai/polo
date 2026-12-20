@@ -58,16 +58,33 @@ afterEach(() => {
 });
 
 describe('assistant billing capabilities', () => {
-  it('maps all three v1 flags from the auth config', async () => {
-    mockJsonFetch({ phoneAuthEnabled: false, browserLoginEnabled: true, assistantPreparationVersion: 1, assistantRecoveryVersion: 1, assistantSettlementVersion: 1 });
+  // POO-409 review H2: the RECORDED real Admin /api/auth/config payload
+  // (POO-408 dev track). The real server advertises preparation and
+  // settlement and NEVER assistantRecoveryVersion — so the deferred
+  // `admitted/` journal protocol stays dormant and the client keeps the
+  // legacy journal timing against every deployment that exists today.
+  const RECORDED_ADMIN_CONFIG = { phoneAuthEnabled: false, assistantPreparationVersion: 1, assistantSettlementVersion: 1, selfRegistrationEnabled: true, browserLoginEnabled: true };
+
+  it('the recorded real Admin config resolves preparation+settlement with recovery dormant', async () => {
+    mockJsonFetch(RECORDED_ADMIN_CONFIG);
     const client = new AdminClient('https://admin.example.com');
-    expect(await client.getAssistantBillingCapabilities()).toEqual({ preparation: true, recovery: true, settlement: true });
+    expect(await client.getAssistantBillingCapabilities()).toEqual({ preparation: true, recovery: false, settlement: true });
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/config');
     expect(fetchCalls[0]!.init.method).toBe('GET');
     // Interface discovery is public: it must never send credentials, so a
     // stale token can never trip the 401 refresh boundary on a probe.
     const headers = fetchCalls[0]!.init.headers as Record<string, string>;
     expect(headers.Authorization).toBeUndefined();
+  });
+
+  it('the recovery capability activates only if a future Admin actually advertises the flag', async () => {
+    // This payload is NOT what any current server sends: POO-408's three
+    // admin worktrees never declare assistantRecoveryVersion. The deferred
+    // journal stays dormant until an Admin genuinely owns the offline
+    // recovery of an unknown prepare outcome and starts advertising it here.
+    mockJsonFetch({ ...RECORDED_ADMIN_CONFIG, assistantRecoveryVersion: 1 });
+    const client = new AdminClient('https://admin.example.com');
+    expect(await client.getAssistantBillingCapabilities()).toEqual({ preparation: true, recovery: true, settlement: true });
   });
 
   it('reads a validated old config as the legacy two-step (all flags absent)', async () => {
