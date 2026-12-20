@@ -220,4 +220,42 @@ describe('applyThinkingPolicyChange across a restart', () => {
     // level (e.g. 'off') is preserved as-is per the card plan.
     expect(managed.thinkingLevel).toBe('off')
   })
+
+  it('setSessionThinkingLevel does NOT record a denied override (review L2)', () => {
+    // Default policy: callerOverride denied. The requested level must not
+    // flip the session to caller-owned (frozen) — the effective level stays
+    // the policy's.
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low' })
+    const managed = seedHydratedSession('override-denied', {
+      thinkingLevel: 'low',
+      thinkingLevelOrigin: 'policy',
+    })
+
+    sm.setSessionThinkingLevel('override-denied', 'xhigh')
+
+    expect(managed.thinkingLevelOverride).toBeUndefined()
+    expect(managed.thinkingLevel).toBe('low')
+    expect(managed.thinkingLevelOrigin).toBe('policy')
+    expect(managed.thinkingLevelDerivedFromPolicy).toBe(true)
+  })
+
+  it('setSessionThinkingLevel records an allowed override as caller-owned (review L2)', () => {
+    setAdminThinkingPolicy({
+      version: 1,
+      defaultLevel: 'low',
+      callerOverride: 'allowed',
+      callerAllowedLevels: ['xhigh'],
+    })
+    const managed = seedHydratedSession('override-allowed', {
+      thinkingLevel: 'low',
+      thinkingLevelOrigin: 'policy',
+    })
+
+    sm.setSessionThinkingLevel('override-allowed', 'xhigh')
+
+    expect(managed.thinkingLevelOverride).toBe('xhigh')
+    expect(managed.thinkingLevel).toBe('xhigh')
+    expect(managed.thinkingLevelOrigin).toBe('caller')
+    expect(managed.thinkingLevelDerivedFromPolicy).toBe(false)
+  })
 })
