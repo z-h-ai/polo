@@ -34,7 +34,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Button } from '@/components/ui/button'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
-import { routes } from '@/lib/navigate'
+import { navigate, routes } from '@/lib/navigate'
 import { Spinner } from '@polo-ai/ui'
 import {
   DEFAULT_CYCLABLE_PERMISSION_MODES,
@@ -42,7 +42,7 @@ import {
 } from '@polo-ai/shared/agent/modes'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import type { NetworkProxySettings } from '../../../shared/types'
-import { isValidSettingsSubpage } from '../../../shared/settings-registry'
+import { getSettingsPageScope, isValidSettingsSubpage } from '../../../shared/settings-registry'
 import { SETTINGS_TAB_ID } from '../../../shared/tab-browser-types'
 
 import {
@@ -55,7 +55,7 @@ import {
 } from '@/components/settings'
 import { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom } from '@/atoms/app-settings'
 import { settingsLeaveGuardAtom, settingsTabDrilledAtom, type SettingsLeaveIntent } from '@/atoms/settings-navigation'
-import { settingsTabSubpageAtom } from '@/atoms/tab-browser'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useOptionalTabShell } from '@/context/TabShellContext'
 import { useTheme } from '@/context/ThemeContext'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
@@ -287,7 +287,16 @@ export default function AppSettingsPage() {
       setLeaveGuard(null)
       const targetSubpage = leave.subpage ?? ''
       if (leave.kind === 'subpage' && isValidSettingsSubpage(targetSubpage)) {
-        store.set(settingsTabSubpageAtom, targetSubpage)
+        // review-C: replay through the page's public navigation instead of a
+        // bare subpage-atom write — the host's own handleSelect classifies
+        // assistant-scope categories (「打开助手面并导航」) and IGNORES them
+        // once inside a committed space; the navigate handler in TabShell
+        // opens/focuses the settings tab with the requested category.
+        const inCommittedSpace = store.get(committedSpaceKindAtom) !== null
+        const assistantScoped = getSettingsPageScope(targetSubpage) === 'assistant'
+        if (!(inCommittedSpace && assistantScoped)) {
+          navigate(routes.view.settings(targetSubpage))
+        }
       } else if (leave.kind === 'back') {
         store.set(settingsTabDrilledAtom, false)
       } else if (leave.kind === 'close') {

@@ -46,9 +46,11 @@ mock.module('@/components/ui/button', () => ({
   }: React.ButtonHTMLAttributes<HTMLButtonElement>) =>
     createElement('button', { type: 'button', ...props }, children),
 }))
+const navigateCalls: string[] = []
 mock.module('@/lib/navigate', () => ({
   TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
-  routes: { view: { settings: () => '/settings/app' } },
+  routes: { view: { settings: (subpage: string) => `/settings/${subpage}` } },
+  navigate: (route: string) => { navigateCalls.push(route) },
 }))
 mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
@@ -124,7 +126,7 @@ mock.module('@/components/settings', () => ({
 const { cleanup, render, screen, waitFor, fireEvent, act } = await import('@testing-library/react')
 const { default: AppSettingsPage } = await import('../AppSettingsPage')
 const { settingsLeaveGuardAtom, settingsTabDrilledAtom } = await import('@/atoms/settings-navigation')
-const { settingsTabSubpageAtom } = await import('@/atoms/tab-browser')
+const { committedSpaceKindAtom, settingsTabSubpageAtom } = await import('@/atoms/tab-browser')
 
 const store = getDefaultStore()
 
@@ -182,9 +184,11 @@ beforeEach(async () => {
   launchAtLoginFailure = false
   setElectronApi()
   store.set(settingsLeaveGuardAtom, null)
+  store.set(committedSpaceKindAtom, null)
   store.set(settingsTabSubpageAtom, 'app')
   store.set(settingsTabDrilledAtom, false)
   closeTabCalls.length = 0
+  navigateCalls.length = 0
   toastErrors.length = 0
   toastSuccesses.length = 0
   await clearModuleDraft()
@@ -243,7 +247,7 @@ describe('guard registration follows dirty state', () => {
 })
 
 describe('the guard asks and replays on 放弃修改', () => {
-  it('kind "subpage": confirm discards and switches the category atom', async () => {
+  it('kind "subpage": confirm discards and replays the switch through public navigation', async () => {
     await renderPage()
     await makeDirty()
 
@@ -258,10 +262,35 @@ describe('the guard asks and replays on 放弃修改', () => {
     await act(async () => {})
 
     expect(currentGuard()).toBeNull()
-    expect(store.get(settingsTabSubpageAtom)).toBe('appearance')
+    // review-C: the replay goes through navigate(routes.view.settings(...))
+    // — the host's public path — not a bare subpage-atom write.
+    expect(navigateCalls).toEqual(['/settings/appearance'])
+    expect(store.get(settingsTabSubpageAtom)).toBe('app')
     // Discarded: the form is back to the saved (proxy off) state.
     expect(proxyToggle().getAttribute('data-checked')).toBe('false')
     expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull()
+  })
+
+  it('kind "subpage" with an assistant-scope target inside a committed space does nothing', async () => {
+    // The host ignores assistant-scope rows once inside a committed space —
+    // the guard's replay must match that, not navigate out of the space.
+    store.set(committedSpaceKindAtom, 'personal')
+    await renderPage()
+    await makeDirty()
+
+    await act(async () => {
+      ;(currentGuard() as (leave: { kind: string; subpage?: string }) => void)({ kind: 'subpage', subpage: 'preferences' })
+    })
+    expect(await screen.findByTestId('general-proxy-dirty-confirm')).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    })
+    await act(async () => {})
+
+    expect(currentGuard()).toBeNull()
+    expect(navigateCalls).toEqual([])
+    expect(store.get(settingsTabSubpageAtom)).toBe('app')
   })
 
   it('kind "back": confirm discards and un-drills the compact settings tab', async () => {
