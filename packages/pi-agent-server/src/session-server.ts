@@ -109,6 +109,8 @@ type PiCredential =
 /** Custom endpoint protocol — determines which streaming adapter Pi SDK uses */
 type CustomEndpointApi = 'openai-completions' | 'anthropic-messages';
 
+import type { ThinkingFamily } from '../../shared/src/agent/thinking-levels.ts';
+
 /** Init message from main process — configures the Pi agent server */
 interface InitMessage {
   type: 'init';
@@ -131,7 +133,7 @@ interface InitMessage {
   branchFromSessionPath?: string;
   branchFromSdkTurnId?: string;
   customEndpoint?: { api: CustomEndpointApi; supportsImages?: boolean };
-  customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
+  customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: ThinkingFamily }>;
   piAuth?: { provider: string; credential: PiCredential };
   credentialProxy?: { baseUrl: string; capability: string };
   credentialIsolation?: boolean;
@@ -149,7 +151,7 @@ interface RuntimeConfigUpdateMessage {
   authType?: string;
   baseUrl?: string;
   customEndpoint?: { api: CustomEndpointApi; supportsImages?: boolean };
-  customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
+  customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: ThinkingFamily }>;
 }
 
 /** Messages from main process (stdin) */
@@ -434,10 +436,11 @@ function registerCustomEndpointModels(
 ): void {
   for (const m of models) {
     customEndpointModelIds.add(m.id);
-    if (m.contextWindow || m.supportsImages !== undefined) {
+    if (m.contextWindow || m.supportsImages !== undefined || m.thinkingFamily !== undefined) {
       customModelOverrides.set(m.id, {
         ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
         ...(m.supportsImages !== undefined ? { supportsImages: m.supportsImages } : {}),
+        ...(m.thinkingFamily !== undefined ? { thinkingFamily: m.thinkingFamily } : {}),
       });
     }
   }

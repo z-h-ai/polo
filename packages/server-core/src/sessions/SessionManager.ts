@@ -7515,11 +7515,14 @@ export class SessionManager implements ISessionManager {
               const supportsImages = typeof model.supportsImages === 'boolean'
                 ? model.supportsImages
                 : perModelImageInputOverride(connection, model.id)
-              if (model.contextWindow || supportsImages !== undefined) {
+              // POO-435: keep the explicit per-model thinking family in the
+              // in-place refresh so it reaches the same Pi model defs as init.
+              if (model.contextWindow || supportsImages !== undefined || model.thinkingFamily !== undefined) {
                 return {
                   id: model.id,
                   ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
                   ...(supportsImages !== undefined ? { supportsImages } : {}),
+                  ...(model.thinkingFamily !== undefined ? { thinkingFamily: model.thinkingFamily } : {}),
                 }
               }
               return model.id

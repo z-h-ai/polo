@@ -248,11 +248,15 @@ export const piDriver: ProviderDriver = {
       const supportsImages = typeof m.supportsImages === 'boolean'
         ? m.supportsImages
         : perModelImageInputOverride(context.connection!, m.id);
-      if (m.contextWindow || supportsImages !== undefined) {
+      // POO-435: the explicit per-model thinking family rides along so the Pi
+      // model def declares reasoning/compat per family (detection from the
+      // model id remains the fallback in buildCustomEndpointModelDef).
+      if (m.contextWindow || supportsImages !== undefined || m.thinkingFamily !== undefined) {
         return {
           id: m.id,
           ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
           ...(supportsImages !== undefined ? { supportsImages } : {}),
+          ...(m.thinkingFamily !== undefined ? { thinkingFamily: m.thinkingFamily } : {}),
         };
       }
       return m.id;

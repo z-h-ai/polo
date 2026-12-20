@@ -1,3 +1,6 @@
+import type { ThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
+import { detectThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
+
 export type CustomEndpointInput = 'text' | 'image'
 
 export interface CustomEndpointModelDefaults {
@@ -7,6 +10,8 @@ export interface CustomEndpointModelDefaults {
 export interface CustomEndpointModelOverrides {
   contextWindow?: number
   supportsImages?: boolean
+  /** Explicit per-model family from the connection config; detected from the id when absent. */
+  thinkingFamily?: ThinkingFamily
 }
 
 export interface CustomEndpointModelEntry extends CustomEndpointModelOverrides {
@@ -17,6 +22,7 @@ export type CustomEndpointModelConfig = string | {
   id: string
   contextWindow?: number
   supportsImages?: boolean
+  thinkingFamily?: ThinkingFamily
 }
 
 /** Strip bare model IDs (remove pi/ prefix if present). */
@@ -71,6 +77,50 @@ export function normalizeCustomEndpointModelEntry(model: CustomEndpointModelConf
     id: stripPiPrefix(model.id),
     ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
     ...(model.supportsImages !== undefined ? { supportsImages: model.supportsImages } : {}),
+    ...(model.thinkingFamily !== undefined ? { thinkingFamily: model.thinkingFamily } : {}),
+  }
+}
+
+/**
+ * Per-family reasoning declaration for custom endpoint models (POO-435).
+ *
+ * The wire shapes were verified against the real staging gateway on
+ * 2026-12-20 (all HTTP 200):
+ * - `deepseek` (pi-ai thinkingFormat 'deepseek'): thinking on →
+ *   `thinking: { type: 'enabled' }` + `reasoning_effort: <pi level>`;
+ *   thinking off → `thinking: { type: 'disabled' }`. Historical assistant
+ *   messages always carry a `reasoning_content` placeholder (empty string
+ *   when the turn had no thinking).
+ * - `glm` (pi-ai thinkingFormat 'zai'): `enable_thinking: true` when thinking
+ *   is on, `enable_thinking: false` when off — BUT the upstream glm gateway
+ *   IGNORES `enable_thinking: false`, so the glm family cannot actually be
+ *   turned down. That is recorded here on purpose; do not try to force it.
+ * - `unknown`: no thinking parameters are sent at all (identical to the
+ *   pre-POO-435 behavior) — we do not guess parameter shapes for models we
+ *   have not verified.
+ */
+function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
+  reasoning: boolean
+  compat?: { thinkingFormat: 'deepseek' | 'zai'; requiresReasoningContentOnAssistantMessages?: boolean }
+}, 'reasoning' | 'compat'> {
+  switch (family) {
+    case 'deepseek':
+      return {
+        reasoning: true,
+        compat: {
+          thinkingFormat: 'deepseek',
+          requiresReasoningContentOnAssistantMessages: true,
+        },
+      }
+    case 'glm':
+      return {
+        reasoning: true,
+        // glm ignores enable_thinking: false upstream — levels cannot be
+        // turned down on this family (2026-12-20 staging probe).
+        compat: { thinkingFormat: 'zai' },
+      }
+    case 'unknown':
+      return { reasoning: false }
   }
 }
 
@@ -81,6 +131,9 @@ export function normalizeCustomEndpointModelEntry(model: CustomEndpointModelConf
  * supplemental output table first so known families (e.g. deepseek) get their
  * measured ceiling instead of the 8192 fallback. Image support must be
  * explicitly enabled either at the connection level or per-model.
+ * Reasoning capability is declared per model family (explicit
+ * `thinkingFamily` from the connection config, else detected from the model
+ * id) so the session thinking level actually reaches the model (POO-435).
  */
 export function buildCustomEndpointModelDef(
   id: string,
@@ -89,11 +142,12 @@ export function buildCustomEndpointModelDef(
 ) {
   const supportsImages = overrides?.supportsImages ?? defaults?.supportsImages ?? false
   const input: CustomEndpointInput[] = supportsImages ? ['text', 'image'] : ['text']
+  const family = overrides?.thinkingFamily ?? detectThinkingFamily(id)
 
   return {
     id,
     name: id,
-    reasoning: false,
+    ...thinkingFamilyOutput(family),
     input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: overrides?.contextWindow ?? 131_072,
