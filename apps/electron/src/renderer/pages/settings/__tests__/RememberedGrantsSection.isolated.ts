@@ -197,4 +197,70 @@ describe('RememberedGrantsSection', () => {
     // The failed delete still shows the list (initial load data intact).
     expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
   })
+
+  // POO-391 U7:「全部清除」— confirm first, then delete every grant in one
+  // allSettled round; partial failure keeps the failed rows and counts them.
+  it('clear-all asks first, and cancelling deletes nothing', async () => {
+    const user = userEvent.setup()
+    renderSection()
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+
+    await user.click(screen.getByTestId('remembered-grants-clear-all'))
+
+    expect(await screen.findByTestId('remembered-grants-clear-all-confirm')).toBeTruthy()
+    expect(screen.getByText('Clear all remembered grants?')).toBeTruthy()
+
+    await user.click(screen.getByTestId('confirm-dialog-cancel'))
+
+    // No delete fired, the dialog closed, all rows remain.
+    expect(deleteMock).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('remembered-grants-clear-all-confirm')).toBeNull()
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
+  })
+
+  it('clear-all deletes every grant after confirmation and shows the empty state', async () => {
+    const user = userEvent.setup()
+    renderSection()
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+
+    await user.click(screen.getByTestId('remembered-grants-clear-all'))
+    await user.click(await screen.findByTestId('confirm-dialog-action'))
+
+    // One parallel round over all three grants (no serial per-row waits).
+    await waitFor(() => expect(deleteMock).toHaveBeenCalledTimes(3))
+    expect(deleteMock).toHaveBeenCalledWith(scopeKeyProject, 'app_folder', '/Users/me/Library/Containers/com.tencent.xinWeChat')
+    expect(deleteMock).toHaveBeenCalledWith(scopeKeyProject, 'file', '/Users/me/Desktop/report.docx')
+    expect(deleteMock).toHaveBeenCalledWith(scopeKeyWorkspace, 'command_prefix', 'git status')
+
+    expect(
+      await screen.findByText('No remembered grants yet. When you choose “Don’t ask again” on a permission prompt, it appears here.'),
+    ).toBeTruthy()
+    expect(screen.queryByTestId('remembered-grant-row')).toBeNull()
+  })
+
+  it('clear-all keeps the failed grants and reports the failed count', async () => {
+    const user = userEvent.setup()
+    deleteMock.mockImplementation(async (_scopeKey, _kind, pattern) => {
+      if (pattern === '/Users/me/Desktop/report.docx') throw new Error('locked')
+      return { removed: true }
+    })
+
+    renderSection()
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+
+    await user.click(screen.getByTestId('remembered-grants-clear-all'))
+    await user.click(await screen.findByTestId('confirm-dialog-action'))
+
+    expect(await screen.findByTestId('remembered-grants-clear-failed')).toBeTruthy()
+    expect(screen.getByText("1 grant couldn't be cleared. Try again.")).toBeTruthy()
+
+    // The succeeded rows are gone; the failed row stays.
+    const rows = screen.getAllByTestId('remembered-grant-row')
+    expect(rows).toHaveLength(1)
+    expect(within(rows[0]!).getByText('report.docx')).toBeTruthy()
+    // Button re-enabled once the round finished (a retry can run).
+    await waitFor(() =>
+      expect(screen.getByTestId('remembered-grants-clear-all').hasAttribute('disabled')).toBe(false),
+    )
+  })
 })

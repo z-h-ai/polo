@@ -160,6 +160,11 @@ export interface AppShellContextType {
   enabledModes?: PermissionMode[]
   /** Workspace default permission mode (from workspace settings) */
   defaultPermissionMode?: PermissionMode
+  /** POO-391 U7: re-read the active workspace's permission defaults right
+   * after the settings page saves new ones, so newly opened conversations
+   * immediately use them (mount / workspace-switch already reload once —
+   * this is the only refresh channel, there is no push event). */
+  refreshWorkspacePermissionDefaults?: () => void | Promise<void>
   /** Dynamic todo states from workspace config (provided by AppShell, defaults to empty) */
   sessionStatuses?: SessionStatusConfig[]
 
