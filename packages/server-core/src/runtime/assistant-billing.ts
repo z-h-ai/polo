@@ -905,9 +905,16 @@ export class AssistantBillingCoordinator {
     const transport = this.transport()
     if (!transport) return { swept: 0, failed: 0, remaining: 0 }
     const deadline = this.now() + deadlineMs
-    const entries = this.outbox.entries(accountId, adminOrigin)
-      .filter(entry => (entry.phase === 'admission' || entry.phase === 'receipt')
-        && !this.live.has(entry.key) && !this.sweepFinishedKeys.has(entry.key))
+    // POO-409 merge re-check: the sweep reads BOTH journals — the deferred
+    // protocol's `admitted/` entries belong to runs a previous process left
+    // behind exactly like legacy ones (recover() sweeps both under one ring
+    // already); scanning only the root journal would strand a crashed
+    // deferred admission behind the server's 12–24 h timeout settlement.
+    const entries = [
+      ...this.outbox.entries(accountId, adminOrigin),
+      ...(this.admitted ? this.admitted.entries(accountId, adminOrigin) : []),
+    ].filter(entry => (entry.phase === 'admission' || entry.phase === 'receipt')
+      && !this.live.has(entry.key) && !this.sweepFinishedKeys.has(entry.key))
     let swept = 0, failed = 0
     for (const entry of entries) {
       if (swept + failed >= ASSISTANT_BILLING_SWEEP_MAX || this.now() >= deadline) break

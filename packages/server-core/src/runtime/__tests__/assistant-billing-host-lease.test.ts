@@ -33,6 +33,22 @@ function setup(options: HarnessOptions = {}) {
   return { dir, events, transport, outbox, coordinator: new AssistantBillingCoordinator(outbox, () => transport) }
 }
 
+// POO-424 consumers of the pre-W6 single-shot completion (POO-409 merge
+// re-check): one `complete` call bridges exactly ONE durable stage and ONE
+// network settle — the single call must not fan out into extra wire hops.
+// (The per-request once-guards live in the credential proxy's own wrappers;
+// the raw lease deliberately keeps the pre-W6 single-shot shape.)
+test('lease.complete stages and settles exactly once', async () => {
+  const f = setup(), hook = f.coordinator.hooks(scope, () => true)
+  const lease = await hook.beforeSend(facts)
+  await lease.complete(result)
+  expect(lease.settlement()).toBe('confirmed')
+  expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  expect(f.events.filter(e => e[0] === 'report')).toHaveLength(1)
+  expect(f.events.filter(e => e[0] === 'finish')).toHaveLength(1)
+  expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
 // POO-286 D6: the lease surfaces its original run/request identity and a
 // settlement view so main-assistant host tools can report metering honestly.
 test('lease carries original runId/requestId; settlement flips unknown → pending → confirmed', async () => {
