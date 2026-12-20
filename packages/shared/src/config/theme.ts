@@ -139,33 +139,192 @@ export function resolveTheme(
 }
 
 /**
- * Convert hex color to RGB values string (e.g., "255, 128, 0")
- * Optionally darkens the color by a factor (0-1, where 0.7 = 70% brightness)
- * Returns null if not a valid hex color
+ * Parsed sRGB color (8-bit channels, alpha 0-1). POO-434 安静纸面: the theme
+ * pipeline needs actual channel values to derive muted-foreground contrast.
  */
-function hexToRgbValues(hex: string, darkenFactor: number = 1): string | null {
-  let r: number, g: number, b: number;
+export interface ParsedColor {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
 
-  // Match 6 digit hex colors
-  const match = hex.match(/^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i);
-  if (match) {
-    r = parseInt(match[1]!, 16);
-    g = parseInt(match[2]!, 16);
-    b = parseInt(match[3]!, 16);
-  } else {
-    // Try 3-digit hex
-    const shortMatch = hex.match(/^#?([a-f\d])([a-f\d])([a-f\d])$/i);
-    if (!shortMatch) return null;
-    r = parseInt(shortMatch[1]! + shortMatch[1]!, 16);
-    g = parseInt(shortMatch[2]! + shortMatch[2]!, 16);
-    b = parseInt(shortMatch[3]! + shortMatch[3]!, 16);
+const HEX8_RE = /^#?([0-9a-f]{8})$/i;
+const HEX6_RE = /^#?([0-9a-f]{6})$/i;
+const HEX3_RE = /^#?([0-9a-f]{3})$/i;
+// Accepts legacy commas and modern space/slash separators:
+// rgba(0, 0, 0, 0.4), rgb(0 0 0 / 0.4), rgba(10 20 30, 0.5)
+const RGB_FN_RE =
+  /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*(?:[/,]\s*([\d.]+%?)\s*)?\)$/i;
+
+function clamp255(value: number): number {
+  return Math.min(255, Math.max(0, Math.round(value)));
+}
+
+function parseAlpha(raw: string | undefined): number {
+  if (raw === undefined) return 1;
+  if (raw.endsWith('%')) {
+    const pct = Number.parseFloat(raw.slice(0, -1));
+    return Number.isNaN(pct) ? 1 : Math.min(1, Math.max(0, pct / 100));
   }
+  const value = Number.parseFloat(raw);
+  return Number.isNaN(value) ? 1 : Math.min(1, Math.max(0, value));
+}
 
-  // Apply darkening factor
-  r = Math.round(r * darkenFactor);
-  g = Math.round(g * darkenFactor);
-  b = Math.round(b * darkenFactor);
+/**
+ * Parse the color formats the bundled theme files actually use:
+ * 6/3-digit hex, 8-digit hex (#rrggbbaa), rgb()/rgba() (comma or space
+ * separated). Anything else (oklch(), hsl(), named colors) returns null —
+ * callers fall back to theme-relative behavior instead of guessing.
+ */
+export function parseThemeColor(input: string): ParsedColor | null {
+  const value = input.trim();
+  let m = value.match(HEX8_RE);
+  if (m) {
+    const h = m[1]!;
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16),
+      a: parseInt(h.slice(6, 8), 16) / 255,
+    };
+  }
+  m = value.match(HEX6_RE);
+  if (m) {
+    const h = m[1]!;
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16),
+      a: 1,
+    };
+  }
+  m = value.match(HEX3_RE);
+  if (m) {
+    const h = m[1]!;
+    return {
+      r: parseInt(h[0]! + h[0]!, 16),
+      g: parseInt(h[1]! + h[1]!, 16),
+      b: parseInt(h[2]! + h[2]!, 16),
+      a: 1,
+    };
+  }
+  m = value.match(RGB_FN_RE);
+  if (m) {
+    return {
+      r: clamp255(Number.parseFloat(m[1]!)),
+      g: clamp255(Number.parseFloat(m[2]!)),
+      b: clamp255(Number.parseFloat(m[3]!)),
+      a: parseAlpha(m[4]),
+    };
+  }
+  return null;
+}
 
+/** WCAG relative luminance of a color composited over an opaque backdrop. */
+function luminanceOver(color: ParsedColor, backdrop: ParsedColor): number {
+  const channel = (c: number, alpha: number, backdropChannel: number): number => {
+    const v = (c * alpha + backdropChannel * (1 - alpha)) / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return (
+    0.2126 * channel(color.r, color.a, backdrop.r) +
+    0.7152 * channel(color.g, color.a, backdrop.g) +
+    0.0722 * channel(color.b, color.a, backdrop.b)
+  );
+}
+
+/** WCAG contrast ratio of `color` (alpha-composited) against an opaque `backdrop`. */
+export function contrastRatioOver(color: ParsedColor, backdrop: ParsedColor): number {
+  const la = luminanceOver(color, backdrop);
+  const lb = luminanceOver(backdrop, backdrop);
+  const [hi, lo] = la >= lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** Linear interpolation between two opaque colors in sRGB space (the same
+ * interpolation `color-mix(in srgb, …)` performs for opaque inputs). */
+function mixChannels(
+  a: ParsedColor,
+  b: ParsedColor,
+  keepA: number
+): { r: number; g: number; b: number } {
+  return {
+    r: Math.round(a.r * keepA + b.r * (1 - keepA)),
+    g: Math.round(a.g * keepA + b.g * (1 - keepA)),
+    b: Math.round(a.b * keepA + b.b * (1 - keepA)),
+  };
+}
+
+// WCAG AA for normal text; the derivation walks with a small margin so the
+// browser's own color-mix evaluation (premultiplied alpha for translucent
+// foregrounds) cannot land below the line on rounding.
+const AA_NORMAL_TEXT = 4.5;
+const AA_DERIVE_MARGIN = 4.6;
+/** Retention candidates, most-muted first: the derivation picks the first
+ * retention that still clears AA, i.e. the quietest readable secondary. */
+const MUTED_RETENTION_STEPS = [55, 60, 65, 70, 75, 80, 85, 90, 95];
+
+/**
+ * POO-434 安静纸面: derive the theme's secondary-text color from its own
+ * foreground/background. Emits a `color-mix` string referencing the injected
+ * theme variables (so it keeps following previews), at the strongest muting
+ * that still measures ≥4.5:1. When the theme's own body color already fails
+ * AA against its background — or either color cannot be resolved to a solid
+ * (scenic translucent canvases, exotic formats) — the foreground itself is
+ * used and the text is never faded further.
+ */
+function deriveMutedForegroundValue(
+  background: CSSColor | undefined,
+  foreground: CSSColor | undefined
+): string {
+  if (!foreground) return 'var(--foreground)';
+  const fg = parseThemeColor(foreground);
+  const bg = background ? parseThemeColor(background) : null;
+  if (!fg || !bg || bg.a < 1) return 'var(--foreground)';
+  if (contrastRatioOver(fg, bg) < AA_NORMAL_TEXT) return 'var(--foreground)';
+  for (const keep of MUTED_RETENTION_STEPS) {
+    const mixed = mixChannels(fg, bg, keep / 100);
+    const mixedColor: ParsedColor = { ...mixed, a: 1 };
+    if (contrastRatioOver(mixedColor, bg) >= AA_DERIVE_MARGIN) {
+      return `color-mix(in srgb, var(--foreground) ${keep}%, var(--background))`;
+    }
+  }
+  return 'var(--foreground)';
+}
+
+/**
+ * POO-434 安静纸面: derive the elevated card surface from the theme's own
+ * background — one visible step toward white in light mode, one subtle step
+ * toward the foreground in dark mode. An explicit paper color wins; a
+ * translucent canvas (scenic glass) falls back to --paper so glass panels
+ * stay glass.
+ */
+function deriveSurfaceValue(
+  colors: ThemeColors & SurfaceColors,
+  isDark: boolean
+): string {
+  if (colors.paper) return 'var(--paper)';
+  const bg = colors.background ? parseThemeColor(colors.background) : null;
+  if (!bg || bg.a < 1) return 'var(--paper)';
+  return isDark
+    ? 'color-mix(in srgb, var(--foreground) 6%, var(--background))'
+    : 'color-mix(in srgb, var(--background) 60%, white)';
+}
+
+/**
+ * Convert a theme color to RGB values string (e.g., "255, 128, 0")
+ * Optionally darkens the color by a factor (0-1, where 0.7 = 70% brightness)
+ * Returns null if the color cannot be parsed. Understands 6/3-digit hex,
+ * 8-digit hex (#rrggbbaa) and rgb()/rgba() — alpha is dropped (these values
+ * feed opaque shadow-border/tint colors).
+ */
+function hexToRgbValues(color: string, darkenFactor: number = 1): string | null {
+  const parsed = parseThemeColor(color);
+  if (!parsed) return null;
+  const r = clamp255(parsed.r * darkenFactor);
+  const g = clamp255(parsed.g * darkenFactor);
+  const b = clamp255(parsed.b * darkenFactor);
   return `${r}, ${g}, ${b}`;
 }
 
@@ -205,6 +364,12 @@ export function themeToCSS(theme: ThemeOverrides, isDark: boolean = false): stri
   if (colors.success) vars.push(`--success: ${colors.success};`);
   if (colors.destructive) vars.push(`--destructive: ${colors.destructive};`);
 
+  // POO-434 安静纸面: theme-derived secondary text and card surface. Both
+  // emit theme-relative color-mix strings (or var() fallbacks), so they keep
+  // following the injected theme variables at use time.
+  vars.push(`--muted-foreground: ${deriveMutedForegroundValue(colors.background, colors.foreground)};`);
+  vars.push(`--surface: ${deriveSurfaceValue(colors, isDark)};`);
+
   // Surface color variables (fall back to background if not set)
   // These enable fine-grained control over specific UI regions
   const bg = colors.background || 'var(--background)';
@@ -227,11 +392,12 @@ export function themeToCSS(theme: ThemeOverrides, isDark: boolean = false): stri
 /**
  * Hex equivalents of background colors for Electron BrowserWindow.
  * The main process cannot use CSS/oklch colors, so we provide hex values
- * that visually match the DEFAULT_THEME oklch colors.
+ * that visually match the DEFAULT_THEME colors. POO-434 安静纸面: warm
+ * paper white / warm near-black (index.css :root/.dark --background).
  */
 export const BACKGROUND_HEX = {
-  light: '#faf9fb', // matches oklch(0.98 0.003 265)
-  dark: '#302f33', // matches oklch(0.2 0.005 270)
+  light: '#fbfbfa', // index.css :root --background (#fbfbfa, 暖白纸底)
+  dark: '#0f0e0c', // matches oklch(0.165 0.0045 75) in index.css .dark
 } as const;
 
 /**
@@ -243,18 +409,18 @@ export function getBackgroundColor(isDark: boolean): string {
 }
 
 /**
- * Default theme values (matches current index.css)
+ * Default theme values (matches current index.css 安静纸面 palette)
  */
 export const DEFAULT_THEME: ThemeOverrides = {
-  background: 'oklch(0.98 0.003 265)',
-  foreground: 'oklch(0.185 0.01 270)',
-  accent: 'oklch(0.58 0.22 293)',
+  background: '#fbfbfa',
+  foreground: '#17181a',
+  accent: 'oklch(0.62 0.13 293)',
   info: 'oklch(0.75 0.16 70)',
   success: 'oklch(0.55 0.17 145)',
   destructive: 'oklch(0.58 0.24 28)',
   dark: {
-    background: 'oklch(0.145 0.015 270)',
-    foreground: 'oklch(0.95 0.01 270)',
+    background: 'oklch(0.165 0.0045 75)',
+    foreground: 'oklch(0.95 0.004 85)',
     accent: 'oklch(0.65 0.22 293)',
     info: 'oklch(0.78 0.14 70)',
     success: 'oklch(0.60 0.17 145)',

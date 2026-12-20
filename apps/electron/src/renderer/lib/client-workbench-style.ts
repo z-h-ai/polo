@@ -18,26 +18,59 @@ function declaration(block: string, name: string): string {
   return value
 }
 
+/**
+ * Base-color/font/radius literals from the canonical sources that the adapter
+ * must NOT publish: POO-434 安静纸面 publishes the theme-derived values from
+ * the renderer root instead, so preset themes recolor every workbench host.
+ * Everything else (fg washes, soft tints, shadows, transitions, aliases,
+ * focus rules) is still carried from the owned sources.
+ */
+const INHERITED_FROM_THEME = new Set([
+  '--background',
+  '--surface',
+  '--foreground',
+  '--accent',
+  '--info',
+  '--success',
+  '--destructive',
+  '--border',
+  '--on-accent',
+  '--font-sans',
+  '--font-mono',
+  '--radius-xs',
+  '--radius-sm',
+  '--radius-md',
+  '--radius-inner',
+  '--radius-lg',
+  '--radius-edge',
+  '--radius-card',
+  '--radius-pill',
+])
+
 /** Read the owned CSS sources in cascade order, including a final declaration
- * without a semicolon. Only tokens and font/focus rules enter the renderer;
- * prototype selectors, demo state and assistant styling never do. */
+ * without a semicolon. Only non-base tokens, aliases and focus rules enter
+ * the renderer; prototype selectors, demo state and assistant styling never
+ * do. Base colors, fonts and radii inherit the active theme. */
 export function createClientWorkbenchStyle(base: string, review: string): WorkbenchStyle {
   const tokens: Record<`--${string}`, string> = {}
   for (const css of [base, review]) {
     for (const root of css.matchAll(/(?:^|\n):root\s*\{([^}]+)\}/g)) {
       for (const item of root[1]!.matchAll(/(?:^|;)\s*(--[\w-]+)\s*:\s*([^;]+)/g)) {
-        tokens[item[1] as `--${string}`] = item[2]!.trim()
+        if (!INHERITED_FROM_THEME.has(item[1] as `--${string}`)) {
+          tokens[item[1] as `--${string}`] = item[2]!.trim()
+        }
       }
     }
   }
-  if (!tokens['--surface'] || !tokens['--shadow-panel']) {
+  if (!tokens['--shadow-panel']) {
     throw new Error('Incomplete current workbench source tokens')
   }
-  // Review #6: muted body text must clear WCAG AA. The fg-50 mix measures
-  // ~3.3:1 on the workbench surface, so the semantic alias binds to the
-  // Spec §13.14 material muted foreground (#60636a), which measures 5.8:1
-  // against the #fbfbfa canvas. fg-40/fg-50 stay available for decorative
-  // and disabled semantics at their call sites.
+  // POO-434: the semantic muted alias binds to the Spec §13.14 material
+  // muted foreground (#60636a, ≥4.5:1 on the #fbfbfa canvas) in the default
+  // light host. When the material scope is inactive (custom light themes)
+  // the reference unresolves and the property inherits the theme-derived
+  // --muted-foreground from the renderer root. fg-40/fg-50 stay available
+  // for decorative and disabled semantics at their call sites.
   if (!tokens['--client-material-fg-muted']) {
     throw new Error('Missing workbench source muted foreground token')
   }
@@ -49,11 +82,6 @@ export function createClientWorkbenchStyle(base: string, review: string): Workbe
       ? `var(--fg-${percent})`
       : `color-mix(in srgb, var(--foreground) ${percent}%, var(--background))`
   }
-  for (const name of ['foreground', 'accent', 'info', 'success', 'destructive']) {
-    const hex = tokens[`--${name}`]?.match(/^#([0-9a-f]{6})$/i)?.[1]
-    if (!hex) throw new Error('Expected canonical RGB base color: ' + name)
-    tokens[`--${name}-rgb`] = [0, 2, 4].map(offset => parseInt(hex.slice(offset, offset + 2), 16)).join(', ')
-  }
   Object.assign(tokens, {
     '--background-elevated': 'var(--surface)',
     '--foreground-dimmed': 'var(--foreground-80)',
@@ -61,7 +89,7 @@ export function createClientWorkbenchStyle(base: string, review: string): Workbe
     '--popover': 'var(--surface)', '--popover-foreground': 'var(--foreground)',
     '--muted': 'var(--fg-5)', '--muted-foreground': 'var(--client-material-fg-muted)',
     '--secondary': 'var(--fg-5)', '--secondary-foreground': 'var(--foreground)',
-    '--primary': 'var(--accent)', '--primary-foreground': 'var(--on-accent)',
+    '--primary': 'var(--accent)', '--primary-foreground': 'var(--accent-foreground)',
     '--input': 'var(--border)', '--ring': 'var(--accent)',
     '--workbench-info': 'var(--info)',
     '--md-bullets': 'var(--fg-50)', '--md-counters': 'var(--fg-50)',
@@ -73,18 +101,7 @@ export function createClientWorkbenchStyle(base: string, review: string): Workbe
   const focus = rule(review, 'button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible')
   tokens['--client-workbench-focus-outline'] = declaration(focus, 'outline')
   tokens['--client-workbench-focus-offset'] = declaration(focus, 'outline-offset')
-  const body = rule(base, 'body')
-  const fontFamily = declaration(body, 'font-family')
-  tokens['--font-sans'] = fontFamily
-  tokens['--font-default'] = 'var(--font-sans)'
-  return {
-    ...tokens, fontFamily,
-    // The canonical body uses browser-default line metrics and font features.
-    lineHeight: 'normal', fontFeatureSettings: 'normal',
-    fontSize: declaration(rule(base, 'html'), 'font-size'),
-    fontOpticalSizing: declaration(rule(base, 'html'), 'font-optical-sizing') as CSSProperties['fontOpticalSizing'],
-    WebkitFontSmoothing: declaration(body, '-webkit-font-smoothing') as CSSProperties['WebkitFontSmoothing'],
-  }
+  return { ...tokens }
 }
 
 const currentLightStyle = Object.freeze(createClientWorkbenchStyle(baseCss, reviewCss))

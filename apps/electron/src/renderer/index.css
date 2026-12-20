@@ -52,13 +52,13 @@
 @property --background {
   syntax: "<color>";
   inherits: true;
-  initial-value: oklch(0.98 0.003 265);
+  initial-value: #fbfbfa;
 }
 
 @property --foreground {
   syntax: "<color>";
   inherits: true;
-  initial-value: oklch(0.185 0.01 270);
+  initial-value: #17181a;
 }
 
 @property --accent {
@@ -76,7 +76,7 @@
 @property --info {
   syntax: "<color>";
   inherits: true;
-  initial-value: oklch(0.65 0.16 70);
+  initial-value: oklch(0.75 0.16 70);
 }
 
 @property --success {
@@ -112,11 +112,13 @@
 /* Light Mode */
 :root {
   /* === 6 BASE COLORS === */
-  --background: oklch(0.98 0.003 265);
+  /* POO-434 安静纸面：默认主题暖白纸底（#fbfbfa，与规范 workbench-base 画布一致）
+     加墨黑正文（#17181a）；其余 14 套主题的底色/文字色/强调色不动。 */
+  --background: #fbfbfa;
   --background-elevated: color-mix(in srgb, var(--foreground) 1.5%, var(--background));
-  --foreground: oklch(0.185 0.01 270);
+  --foreground: #17181a;
   --foreground-dimmed: color-mix(in srgb, var(--foreground) 80%, var(--background)); /* unfocused panel text */
-  --foreground-rgb: 38, 36, 42;             /* RGB for shadow borders */
+  --foreground-rgb: 23, 24, 26;             /* RGB for shadow borders */
   --user-message-bubble: oklch(from var(--foreground) l c h / 0.05);
   --user-message-bubble-dimmed: oklch(from var(--foreground) l c h / 0.03);
   --accent: oklch(0.62 0.13 293);           /* purple - brand, Auto mode */
@@ -134,19 +136,19 @@
   --shadow-border-opacity: 0.08;            /* Border ring opacity */
   --shadow-blur-opacity: 0.06;              /* Blur/spread shadow opacity */
 
-  /* === SHADOW VALUES (reusable across utility classes and component overrides) === */
+  /* === SHADOW VALUES (reusable across utility classes and component overrides) ===
+     POO-434 安静纸面：卡片/按钮/输入框/工具条的阴影值一律退成 1px 细线
+     （沿用 border-ring 不透明度）；浮层（--shadow-modal-small）保留很轻投影。 */
   --shadow-minimal:
     rgba(0, 0, 0, 0) 0px 0px 0px 0px,
     rgba(0, 0, 0, 0) 0px 0px 0px 0px,
-    rgba(var(--foreground-rgb), 0.06) 0px 0px 0px 1px,
-    rgba(0, 0, 0, var(--shadow-blur-opacity)) 0px 1px 1px -0.5px,
-    rgba(0, 0, 0, var(--shadow-blur-opacity)) 0px 3px 3px -1.5px;
+    rgba(var(--foreground-rgb), var(--shadow-border-opacity)) 0px 0px 0px 1px;
 
   /* Minimal shadow without blur layers — just the border ring */
   --shadow-minimal-flat:
     rgba(0, 0, 0, 0) 0px 0px 0px 0px,
     rgba(0, 0, 0, 0) 0px 0px 0px 0px,
-    rgba(var(--foreground-rgb), 0.06) 0px 0px 0px 1px;
+    rgba(var(--foreground-rgb), var(--shadow-border-opacity)) 0px 0px 0px 1px;
 
   --shadow-modal-small:
     rgba(0, 0, 0, 0) 0px 0px 0px 0px,
@@ -186,24 +188,22 @@
   --secondary: oklch(from var(--foreground) l c h / 0.05);
   --secondary-foreground: var(--foreground);
   --muted: oklch(from var(--foreground) l c h / 0.05);
-  /* Review #6: muted body text must clear WCAG AA (>=4.5:1) against the
-     resolved background. The old fg-50 mix measured ~3.4:1 — below the
-     threshold — so the semantic token pins the same measured solid value the
-     frozen POO-41 surfaces already use: oklch(0.52 0.012 270) ≈ rgb(93,95,102)
-     = 5.17:1 against --background oklch(0.98 0.003 265). Decorative or
-     disabled uses that stay below threshold keep fg-40/fg-50 explicitly at
-     their call sites. */
-  --muted-foreground: oklch(0.52 0.012 270);
+  /* POO-434 安静纸面：次要文字按主题正文色向底色派生（与 themeToCSS 同一
+     规则），实测 65% 保留率对暖白纸底 ≈ rgb(103,103,104) = 5.46:1 ≥ 4.5:1。
+     装饰性/禁用场合仍按调用点显式用 fg-40/fg-50。 */
+  --muted-foreground: color-mix(in srgb, var(--foreground) 65%, var(--background));
   --card: var(--background);
   --card-foreground: var(--foreground);
-  /* Frozen POO-41 card surface (source-derived --surface): the elevated
-     white card body on the near-white launcher background. */
+  /* 卡片白面：暖白纸底上的浮起一层纯白（U1 起 presets 由 themeToCSS 派生）。 */
   --surface: #ffffff;
-  /* Genuinely small global xs elevation (Tailwind-default scale). The large
-     card-specific elevation is scoped to the Home/Catalog card regions via
-     --shadow-xs overrides there — shared textarea/switch/onboarding controls
-     must not inherit card elevation. */
-  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  /* Genuinely small global xs elevation. POO-434: hairline instead of blur
+     shadow; no region re-scopes this token anymore (the frozen Home/Catalog
+     elevation overrides are removed). */
+  --shadow-xs: 0 0 0 1px rgba(var(--foreground-rgb), var(--shadow-border-opacity));
+  /* POO-434: soft accent wash aligned with the canonical workbench token
+     (workbench-base.css --accent-soft, 12%). Re-declared per mode because
+     color-mix in a custom property resolves var() at the declaring scope. */
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --popover: var(--background);
   --popover-foreground: var(--foreground);
   --border: oklch(from var(--foreground) l c h / 0.05);
@@ -280,74 +280,20 @@
 
 }
 
-/* === FROZEN POO-41 TOKEN PARITY (surface-scoped) === */
-/* The POO-43 Home launcher and the narrow-window guard are gated against
-   the frozen POO-41 sources, whose accent/muted tokens are the source-
-   derived values below. Scoped here so the rest of the renderer keeps its
-   product tokens. */
-[data-testid='home-app-hub'],
-[data-testid='window-width-guard'] {
-  /* Frozen source-derived body font stack (source-derived.css `body`),
-     with the zh-Hans system font pinned so CJK glyph metrics on the gated
-     surfaces resolve exactly like the frozen reference (the frozen page
-     declares lang=zh-Hans; the product html is language-agnostic). */
-  font-family: Inter, "PingFang SC", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --accent: #6e56cf;
-  --success: #27956a;
-  --muted-foreground: oklch(0.52 0.012 270);
-}
-
-.dark [data-testid='home-app-hub'],
-.dark [data-testid='window-width-guard'] {
-  --accent: #a98be1;
-  --success: #62c99a;
-  --muted-foreground: oklch(0.68 0.01 270);
-}
-
-/* The Catalog region is gated against the accepted ALIGNED reference
-   (app-catalog-two-source contract v2). The reference page declares
-   lang=zh-Hans, so its default family list resolves CJK to PingFang SC;
-   the product html is language-agnostic and must pin the family the same
-   way the gated Home surface does. Its accent/success/muted tokens are the
-   same source-derived values the frozen POO-41 surfaces pin. */
-[data-testid='all-apps-view'] {
-  font-family: system-ui, "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  /* The aligned reference declares no font smoothing — the browser default
-     (subpixel) is its rendering contract; the global body override must not
-     leak into this gated region. */
-  -webkit-font-smoothing: auto;
-  --accent: #6e56cf;
-  --success: #27956a;
-  --muted-foreground: oklch(0.52 0.012 270);
-}
-
-.dark [data-testid='all-apps-view'] {
-  --accent: #a98be1;
-  --success: #62c99a;
-  --muted-foreground: oklch(0.68 0.01 270);
-}
-
-/* The accepted card elevation (source-derived two-layer shadow) is scoped to
-   the Home and Catalog card regions ONLY — shared textarea/switch/onboarding
-   controls outside these regions keep the small global xs shadow. */
-[data-testid='home-app-hub'],
-[data-testid='all-apps-view'] {
-  --shadow-xs: 0 1px 2px rgb(25 23 32 / 8%), 0 8px 22px rgb(25 23 32 / 4%);
-}
-
-.dark [data-testid='home-app-hub'],
-.dark [data-testid='all-apps-view'] {
-  --shadow-xs: 0 1px 2px rgb(0 0 0 / 22%), 0 12px 26px rgb(0 0 0 / 16%);
-}
+/* POO-434: the FROZEN POO-41 surface-scoped token parity block (Home
+   launcher / narrow-window guard / Catalog) is removed — its pinned accent,
+   success, muted-foreground, font stack and the scoped card elevation all
+   give way to the unified theme-derived tokens (安静纸面 Q5-B/Q1-A). */
 
 /* Dark Mode */
 .dark {
   /* === 6 BASE COLORS (must match DEFAULT_THEME.dark in theme.ts) === */
-  --background: oklch(0.145 0.015 270);
+  /* POO-434 安静纸面：深色暖黑纸底与暖白正文（旧值偏冷蓝，带紫底子）。 */
+  --background: oklch(0.165 0.0045 75);
   --background-elevated: color-mix(in srgb, var(--foreground) 1.5%, var(--background));
-  --foreground: oklch(0.95 0.01 270);
+  --foreground: oklch(0.95 0.004 85);
   --foreground-dimmed: color-mix(in srgb, var(--foreground) 80%, var(--background)); /* unfocused panel text */
-  --foreground-rgb: 237, 236, 240;           /* RGB for shadow borders */
+  --foreground-rgb: 240, 238, 235;           /* RGB for shadow borders */
   --user-message-bubble: oklch(from var(--foreground) l c h / 0.05);
   --user-message-bubble-dimmed: oklch(from var(--foreground) l c h / 0.03);
   --accent: oklch(0.65 0.22 293);            /* brighter purple in dark */
@@ -391,17 +337,16 @@
   --secondary: oklch(from var(--foreground) l c h / 0.05);
   --secondary-foreground: var(--foreground);
   --muted: oklch(from var(--foreground) l c h / 0.05);
-  /* Review #6 (dark theme, measured separately — the light value must never
-     be reused here): oklch(0.70 0.01 270) ≈ rgb(156,158,165) measures 7.39:1
-     against the dark --background oklch(0.145 0.015 270). The previous fg-50
-     mix measured 4.74:1 against the background and dipped under 4.5:1 on
-     elevated surfaces, so the dark token gets its own explicit solid value. */
-  --muted-foreground: oklch(0.7 0.01 270);
+  /* POO-434 安静纸面：深色次要文字同一 65% 派生规则，实测 ≈ rgb(161,160,157)
+     = 7.38:1 against the dark --background oklch(0.165 0.0045 75)（旧值
+     7.39:1，视觉权重一致，色相随主题转暖）。 */
+  --muted-foreground: color-mix(in srgb, var(--foreground) 65%, var(--background));
   --card: var(--background);
   --card-foreground: var(--foreground);
-  /* Frozen POO-41 dark card surface (source-derived dark --surface). */
-  --surface: oklch(0.205 0.014 270);
-  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  /* 深色卡片面：暖黑纸底上浮起一档（旧 oklch(0.205 0.014 270) 偏冷）。 */
+  --surface: oklch(0.235 0.005 80);
+  --shadow-xs: 0 0 0 1px rgba(var(--foreground-rgb), var(--shadow-border-opacity));
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --popover: var(--background);
   --popover-foreground: var(--foreground);
   --border: oklch(from var(--foreground) l c h / 0.05);
@@ -730,26 +675,21 @@ html[data-font="inter"] {
     box-shadow: var(--shadow-minimal);
   }
 
+  /* POO-434 安静纸面：.shadow-middle 类名保留（scenic 玻璃行为挂在类上），
+     值退成 1px 细线；.shadow-strong 与浮层阴影保留。 */
   .shadow-middle {
-    box-shadow:
-      rgba(0, 0, 0, 0) 0px 0px 0px 0px,
-      rgba(0, 0, 0, 0) 0px 0px 0px 0px,
-      rgba(var(--foreground-rgb), 0.06) 0px 0px 0px 1px,
-      rgba(0, 0, 0, var(--shadow-blur-opacity)) 0px 1px 1px -0.5px,
-      rgba(0, 0, 0, var(--shadow-blur-opacity)) 0px 3px 3px -1.5px,
-      rgba(0, 0, 0, var(--shadow-blur-opacity)) 0px 6px 6px -3px;
+    box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), var(--shadow-border-opacity));
   }
 
-  /* Tinted shadow using CSS variable - use with style={{ '--shadow-color': 'r, g, b' }} */
+  /* Tinted shadow using CSS variable - use with style={{ '--shadow-color': 'r, g, b' }}
+     POO-434: hairline ring only (light mode); the dark override below is
+     already ring-only and stays. */
   .shadow-tinted {
     --shadow-color: 0, 0, 0;
     box-shadow:
       rgba(var(--shadow-color), 0) 0px 0px 0px 0px,
       rgba(var(--shadow-color), 0) 0px 0px 0px 0px,
-      rgba(var(--shadow-color), calc(var(--shadow-border-opacity) * 1.5)) 0px 0px 0px 1px,
-      rgba(var(--shadow-color), var(--shadow-border-opacity)) 0px 1px 1px -0.5px,
-      rgba(var(--shadow-color), var(--shadow-blur-opacity)) 0px 3px 3px -1.5px,
-      rgba(var(--shadow-color), calc(var(--shadow-blur-opacity) * 0.67)) 0px 6px 6px -3px;
+      rgba(var(--shadow-color), calc(var(--shadow-border-opacity) * 1.5)) 0px 0px 0px 1px;
   }
 
   /* Dark mode: outline only, no blur glow
@@ -1680,10 +1620,12 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   backdrop-filter: blur(var(--client-material-blur));
 }
 
-/* 卡片/表单/弹窗/菜单与激活标签片 98% 表面。 */
+/* 卡片/表单/弹窗/菜单与激活标签片 98% 表面。POO-434：纯色主题下材质面
+   不透明（blur 令牌为 0，声明保留），卡片改 1px 细线表达层级。 */
 [data-client-material='light'] .client-material-card {
   background: var(--client-material-card);
   backdrop-filter: blur(var(--client-material-blur));
+  box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), var(--shadow-border-opacity));
 }
 
 /* 登录品牌面：近背景 94%。 */
@@ -1759,17 +1701,19 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 }
 
 /* POO-249 M2-A 浅色模式表面分层（对齐 mock.html）：
-   - 左侧边栏 / 会话列表列 / 壳体底板：中性浅灰 #f2f2f3（仅作用于 project / polo
-     标签与助手壳，不动 Home / Catalog / Login）。
-   - 对话主面板：白底四边圆角卡片 #fcfcfc + 1px 轻描边（桌面无顶栏项目 Tab 顶部
+   - 左侧边栏 / 会话列表列 / 壳体底板：材质列表面（仅作用于 project / polo
+     标签与助手壳，不动 Home / Catalog / Login）。POO-434：写死灰 #f2f2f3
+     改 --client-material-list 令牌。
+   - 对话主面板：材质卡片面 + 1px 细描边（桌面无顶栏项目 Tab 顶部
      由 AppShell 外层容器施加与底部一致的 6px 间距，保留四边圆角），内部
-     --background: #ffffff 确保 AI TurnCard / FreeFormInput / Popover 呈现纯白层次。
+     --background: var(--surface) 确保 AI TurnCard / FreeFormInput / Popover
+     呈现纯白层次。
    - 仅 [data-client-material='light'] 生效；dark / 第三方预设 / 风景主题不受影响。
    - 保留 .client-material-list / .client-material-reading 基线规则（由单测断言）。 */
 html[data-client-material='light'][data-active-tab='project'] .client-material-canvas,
 html[data-client-material='light'][data-active-tab='polo'] .client-material-canvas,
 [data-client-material='light'] [data-assistant-shell='true'] {
-  background: #f2f2f3;
+  background: var(--client-material-list);
 }
 
 [data-client-material='light'] [data-panel-role='sidebar'] {
@@ -1789,34 +1733,34 @@ html[data-client-material='light'][data-active-tab='polo'] .client-material-canv
 }
 
 [data-client-material='light'] [data-tutorial='new-chat-button'] {
-  --background: #ffffff;
+  --background: var(--surface);
 }
 
 [data-client-material='light'] [data-session-list-overlay='true'] {
-  background: #f2f2f3;
+  background: var(--client-material-list);
   backdrop-filter: none;
 }
 
 [data-client-material='light'] [data-right-sidebar-pane='true'] {
-  background: #f2f2f3;
+  background: var(--client-material-list);
   border-left: 1px solid rgba(var(--foreground-rgb), 0.06);
 }
 
 [data-client-material='light'] [data-panel-role='content'][data-flat='true'] {
-  background: #fcfcfc;
-  --background: #ffffff;
+  background: var(--client-material-card);
+  --background: var(--surface);
   box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), 0.06);
   backdrop-filter: none;
 }
 
 [data-client-material='light'] [data-panel-role='content'][data-compact='true'] {
-  background: #fcfcfc;
-  --background: #ffffff;
+  background: var(--client-material-card);
+  --background: var(--surface);
   backdrop-filter: none;
 }
 
 [data-client-material='light'] [data-compact-navigator='true'] {
-  background: #f2f2f3;
+  background: var(--client-material-list);
   box-shadow: none;
   backdrop-filter: none;
 }

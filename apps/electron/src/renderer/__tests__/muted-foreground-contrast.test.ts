@@ -1,9 +1,12 @@
 import { describe, expect, it, mock } from 'bun:test'
 
-// Review #6: secondary text must actually clear WCAG AA. These assertions
-// pin the muted-foreground token VALUES (not just "not fg-50") by computing
-// WCAG contrast ratios from the declared colors, so a regression below the
-// 4.5:1 line fails here with the measured number in the message.
+// Review #6 + POO-434 安静纸面: secondary text must actually clear WCAG AA.
+// These assertions pin the muted-foreground token rule (not just "not
+// fg-50") by computing WCAG contrast ratios from the declared colors, so a
+// regression below the 4.5:1 line fails here with the measured number in
+// the message. The default theme now derives the token as
+// `color-mix(in srgb, var(--foreground) 65%, var(--background))` in both
+// modes — the same rule themeToCSS applies to the preset themes.
 
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 const indexCss = (await import('../index.css?raw')).default
@@ -60,6 +63,23 @@ function parseOklch(value: string): [number, number, number] {
   return oklchToRgb(Number(m[1]), Number(m[2]), Number(m[3]))
 }
 
+function parseColorValue(value: string): [number, number, number] {
+  if (value.startsWith('#')) return hexToRgb(value)
+  if (value.startsWith('oklch(')) return parseOklch(value)
+  throw new Error('Unsupported color value in this assertion: ' + value)
+}
+
+/** Resolve the derived `color-mix(in srgb, var(--foreground) N%,
+ * var(--background))` form against the scope's own declared base colors. */
+function resolveMutedMix(muted: string, foreground: string, background: string): [number, number, number] {
+  const m = muted.match(/^color-mix\(in srgb,\s*var\(--foreground\)\s*(\d+)%,\s*var\(--background\)\)$/)
+  if (!m) throw new Error('Derived muted-foreground must be a 65%-style fg/bg mix: ' + muted)
+  const keep = Number(m[1]) / 100
+  const fg = parseColorValue(foreground)
+  const bg = parseColorValue(background)
+  return [0, 1, 2].map(i => Math.round(fg[i]! * keep + bg[i]! * (1 - keep))) as [number, number, number]
+}
+
 /** Extract `--name` from the given `:root { … }` / `.dark { … }` block. */
 function tokenIn(css: string, scopePattern: RegExp, name: string): string {
   const scope = css.match(scopePattern)?.[1]
@@ -68,44 +88,58 @@ function tokenIn(css: string, scopePattern: RegExp, name: string): string {
   return value
 }
 
-describe('muted-foreground token clears WCAG AA in each theme', () => {
-  it('light theme: oklch(0.52 0.012 270) ≥ 4.5:1 against the light background', () => {
+describe('muted-foreground token clears WCAG AA in each mode', () => {
+  it('light theme: the derived fg/bg mix ≥ 4.5:1 against the warm paper background', () => {
     const muted = tokenIn(indexCss, /:root\s*\{([^}]+)\}/, '--muted-foreground')
-    expect(muted).toMatch(/oklch\(0\.52\s+0\.012\s+270\)/)
-    const bg = tokenIn(indexCss, /:root\s*\{([^}]+)\}/, '--background')
-    const ratio = contrastRatio(parseOklch(muted), parseOklch(bg))
+    expect(muted).toMatch(/^color-mix\(in srgb, var\(--foreground\) \d+%, var\(--background\)\)$/)
+    const ratio = contrastRatio(
+      resolveMutedMix(muted, tokenIn(indexCss, /:root\s*\{([^}]+)\}/, '--foreground'), tokenIn(indexCss, /:root\s*\{([^}]+)\}/, '--background')),
+      parseColorValue(tokenIn(indexCss, /:root\s*\{([^}]+)\}/, '--background'))
+    )
     expect(ratio).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
   })
 
-  it('dark theme: its own value (never the light one) ≥ 4.5:1 against the dark background', () => {
+  it('dark theme: its own derived value (never a copied light solid) ≥ 4.5:1 against the dark background', () => {
     const darkScope = indexCss.match(/^\.dark\s*\{([^}]+)\}/m)
     expect(darkScope).not.toBeNull()
     const muted = darkScope![1]!.match(/--muted-foreground\s*:\s*([^;]+)/)?.[1]!.trim()!
+    const foreground = darkScope![1]!.match(/--foreground\s*:\s*([^;]+)/)?.[1]!.trim()!
     const background = darkScope![1]!.match(/--background\s*:\s*([^;]+)/)?.[1]!.trim()!
-    // The light value must not leak into the dark scope.
-    expect(muted).not.toBe('oklch(0.52 0.012 270)')
-    expect(muted).toMatch(/^oklch\(0\.7/)
-    const ratio = contrastRatio(parseOklch(muted), parseOklch(background))
+    // The derivation rule is shared with light; only the base colors differ.
+    expect(muted).toMatch(/^color-mix\(in srgb, var\(--foreground\) \d+%, var\(--background\)\)$/)
+    const ratio = contrastRatio(resolveMutedMix(muted, foreground, background), parseColorValue(background))
     expect(ratio).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
   })
 
-  it('workbench material scope: muted alias resolves to the §13.14 value ≥ 4.5:1 on the canvas', () => {
+  it('workbench material scope: muted alias resolves to the §13.14 value ≥ 4.5:1 on the canonical canvas', () => {
     const style = createClientWorkbenchStyle(base, review)
     expect(style['--muted-foreground']).toBe('var(--client-material-fg-muted)')
-    // Resolve the alias against the tokens shipped in the same adapter output.
+    // Resolve the alias against the canonical canvas (the adapter inherits
+    // base colors from the theme instead of publishing them since POO-434).
     const materialMuted = style['--client-material-fg-muted']!
     expect(materialMuted).toMatch(/^#[0-9a-f]{6}$/i)
-    const canvas = style['--background']!
+    const canvas = base.match(/--background:\s*([^;]+);/)?.[1]!.trim()!
     const ratio = contrastRatio(hexToRgb(materialMuted), hexToRgb(canvas))
     expect(ratio).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
   })
 })
 
-describe('frozen POO-41 surface overrides stay at or above the AA line', () => {
-  it('light frozen surfaces keep oklch(0.52 …), dark frozen surfaces their own value', () => {
-    const lightFrozen = indexCss.match(/--muted-foreground:\s*oklch\(0\.52 0\.012 270\)/g) ?? []
-    const darkFrozen = indexCss.match(/\.dark [^{]*\{[^}]*--muted-foreground:\s*oklch\(0\.68 0\.01 270\)/g) ?? []
-    expect(lightFrozen.length).toBeGreaterThanOrEqual(2) // home hub + catalog
-    expect(darkFrozen.length).toBeGreaterThanOrEqual(1)
+describe('POO-434 quiet-paper token rules in the renderer stylesheet', () => {
+  it('the frozen POO-41 surface pins are gone: gated surfaces inherit the theme', () => {
+    expect(indexCss.includes('#6e56cf')).toBe(false)
+    expect(indexCss.includes('#a98be1')).toBe(false)
+    expect(indexCss.includes('oklch(0.68 0.01 270)')).toBe(false)
+    expect(indexCss.includes("-webkit-font-smoothing: auto")).toBe(false)
+    // No region re-scopes --shadow-xs to a blur elevation anymore.
+    expect(indexCss.match(/--shadow-xs:\s*[^;]*\d+px\s+\d+px/g) ?? []).toEqual([])
+  })
+
+  it('shadows collapse to 1px hairlines while floating layers keep their light projection', () => {
+    // 卡片/按钮/输入框/工具条：--shadow-minimal 与 .shadow-middle 是细线。
+    expect(indexCss).toContain('--shadow-minimal:\n    rgba(0, 0, 0, 0) 0px 0px 0px 0px,\n    rgba(0, 0, 0, 0) 0px 0px 0px 0px,\n    rgba(var(--foreground-rgb), var(--shadow-border-opacity)) 0px 0px 0px 1px;')
+    expect(indexCss).toContain('.shadow-middle {\n    box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), var(--shadow-border-opacity));\n  }')
+    // 浮层保留很轻投影（不落回 0 阴影）。
+    expect(indexCss).toContain('--shadow-modal-small:')
+    expect(indexCss).toContain('.popover-styled {')
   })
 })
