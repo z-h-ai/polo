@@ -129,6 +129,12 @@ function callReset(): Promise<unknown> {
   return handler(undefined)
 }
 
+function callLaunchAtLoginSet(enabled: boolean): Promise<unknown> {
+  const handler = registered.get(RPC_CHANNELS.launchAtLogin.SET)
+  if (!handler) throw new Error('launchAtLogin SET handler not registered')
+  return handler(undefined, enabled)
+}
+
 beforeEach(() => {
   seedConfig()
   keepAwakeCalls.length = 0
@@ -241,5 +247,18 @@ describe('settings:resetDefaults', () => {
       sendMessageKey: 'enter',
       spellCheck: false,
     })
+  })
+})
+
+describe('launchAtLogin SET (POO-391 review-C: platform gate)', () => {
+  it('writes through the login-item module on a supported platform', async () => {
+    await callLaunchAtLoginSet(true)
+    expect(loginItem.setCalls).toEqual([true])
+  })
+
+  it('rejects WITHOUT touching the OS on an unsupported platform/build', async () => {
+    loginItem.supported = false
+    await expect(callLaunchAtLoginSet(true)).rejects.toThrow('not supported on this platform/build')
+    expect(loginItem.setCalls).toEqual([])
   })
 })

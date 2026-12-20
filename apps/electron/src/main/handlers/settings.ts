@@ -47,7 +47,13 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
   })
 
   server.handle(RPC_CHANNELS.launchAtLogin.SET, async (_ctx, enabled: boolean) => {
-    const { setLaunchAtLogin } = await import('../login-item')
+    const { isLaunchAtLoginSupported, setLaunchAtLogin } = await import('../login-item')
+    // Defensive gate (review-C): the renderer only renders the row when this
+    // build/platform supports login items — never let a stray caller reach
+    // the OS API on a platform where the answer is meaningless.
+    if (!isLaunchAtLoginSupported()) {
+      throw new Error('launchAtLogin: not supported on this platform/build')
+    }
     // Throws when the write did not stick → the renderer reverts the switch
     // and surfaces settings.general.launchAtLoginFailed.
     setLaunchAtLogin(enabled)
