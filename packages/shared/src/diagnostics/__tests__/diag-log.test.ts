@@ -1247,6 +1247,37 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     expect(closures).toEqual([{ ts: expect.any(String), event: 'credential_proxy_admission', ok: true, durationMs: 6, suppressedCount: 3 }]);
   });
 
+  // POO-409 re-review N3: in one coalescing window, EVERY ok:false admission
+  // record lands verbatim — a failure burst is the history the support-report
+  // tail must keep, so ≥4 identical rejections are never folded into one
+  // closure and never consume the family budget the ok:true records share.
+  it('writes every ok:false admission record verbatim in one window while ok:true ones coalesce', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < 4; index += 1) {
+      writeDiagEvent({ event: 'credential_proxy_admission', ok: false, durationMs: 10 + index, errorCode: 'insufficient_credit' } as never);
+    }
+    // The identical ok:true flood next to it still folds.
+    for (let index = 0; index < 6; index += 1) {
+      writeDiagEvent({ event: 'credential_proxy_admission', ok: true, durationMs: index + 1 } as never);
+    }
+
+    const lines = readAllLines(filePath);
+    const failures = lines.filter(line => line.ok === false);
+    expect(failures).toHaveLength(4);
+    expect(failures).toEqual([0, 1, 2, 3].map(index => ({ ts: expect.any(String), event: 'credential_proxy_admission', ok: false, durationMs: 10 + index, errorCode: 'insufficient_credit' })));
+    const successes = lines.filter(line => line.ok === true);
+    expect(successes).toHaveLength(3); // pass-through allowance, 3 suppressed pending
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    expect(flushed.filter(line => line.ok === false)).toHaveLength(4);
+    // Failures never enter the coalescing gate: the only bucket/suppression
+    // and the family's whole budget consumption come from the ok:true records
+    // (3 pass-through), and the flush's closure closed out the suppression.
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 1, suppressed: 0, budgetUsed: 3, budgetUsedByEvent: { credential_proxy_admission: 3 } });
+  });
+
   it('never coalesces events outside COALESCE_KEY_FIELDS (admin_login_started)', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });

@@ -51,6 +51,17 @@ const ASSISTANT_BILLING_SWEEP_DEADLINE_MS = 10_000
  * backstop that finally releases the run's in-flight admission slot. */
 const ASSISTANT_BILLING_FINISH_RETRY_CAP = 10
 
+/** POO-409 re-review N2: how long one admission may wait on the interface-
+ * discovery probe before treating it as failed. A hung `/api/auth/config` must
+ * not hold every admission on the full request deadline — a lost race rides
+ * the all-false capability set (the legacy two-step), exactly like a failed
+ * probe. */
+const ASSISTANT_BILLING_PROBE_TIMEOUT_MS = 3_000
+/** POO-409 re-review N2: how long one billing identity remembers a failed or
+ * timed-out probe, so a hung endpoint does not re-charge every admission the
+ * same wait. Short by design: after the window the next attempt probes again. */
+const ASSISTANT_BILLING_PROBE_FAILURE_TTL_MS = 10_000
+
 /** POO-256: quarantines (rejected/conflict) were completely invisible — one
  * bounded diag line makes them observable. POO-247: the event shape is built
  * by the shared `buildBillingQuarantineDiagEvent` so both recovery paths write
@@ -69,8 +80,16 @@ function noteQuarantined(
 
 /** POO-409 W7: the trusted settlement acknowledgement one report or one
  * combined settle answers with. `pending` is a successful request that is
- * still not a settlement; `platform_absorbed` rides a `no_charge` only. */
-export type AssistantBillingSettlementAck = { settlement?: 'pending' | 'confirmed' | 'no_charge'; resolution?: 'platform_absorbed' }
+ * still not a settlement; `platform_absorbed` rides a `no_charge` only.
+ * POO-409 re-review R1: `run` is the server-side run projection the combined
+ * settle carries when THIS round trip attempted the run's closure — a
+ * `pending` answer WITHOUT it means the server did not finish the run and the
+ * client still owns the finish. The legacy report never carries one. */
+export type AssistantBillingSettlementAck = {
+  settlement?: 'pending' | 'confirmed' | 'no_charge'
+  resolution?: 'platform_absorbed'
+  run?: { runId: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'timed_out' }
+}
 /** POO-424: terminal finish statuses of a billing run. `cancelled` (user-initiated
  * stop) rides the same admin wire contract the server already accepts
  * (`billingRunFinishSchema`), it was only missing on this client-side type. */
@@ -117,9 +136,19 @@ function isTerminalFinishOutcome(error: unknown): boolean {
  * for a fresh prepare of a brand-new run, and for the run-scoped settlement
  * route, "route missing" is the only honest reading, so the caller may retry
  * the same attempt over the legacy path. A legacy `report`'s 404 ("no such
- * request") keeps its existing, stricter semantics. */
+ * request") keeps its existing, stricter semantics.
+ * POO-409 re-review R2: a 404/405 that carries a VALIDATED contract annex is
+ * an application refusal, not a missing route — the route answered (the Admin
+ * prepare route refuses a fresh start with 404 `not_found` plus
+ * `details.assistantPreparation { runId, requestId, phase: "start_rejected" }`,
+ * and a settle's refusal rides `details.assistantSettlement`). AdminClient
+ * validated the shape before it ever landed in `details`, so its presence
+ * proves the v2 contract is alive: no cache invalidation, no legacy fallback —
+ * the existing definitive-refusal handling owns the answer. */
 function isV2RouteGone(error: unknown): boolean {
-  return error instanceof AdminError && (error.status === 404 || error.status === 405)
+  if (!(error instanceof AdminError) || (error.status !== 404 && error.status !== 405)) return false
+  const details = error.details as { assistantPreparation?: unknown; assistantSettlement?: unknown } | undefined
+  return details?.assistantPreparation === undefined && details?.assistantSettlement === undefined
 }
 
 /** POO-424 (review F6a): coalescing precedence when several terminal statuses
@@ -146,6 +175,12 @@ interface TrackedAssistantBillingRun {
    * status). Reaching ASSISTANT_BILLING_FINISH_RETRY_CAP drops the run from
    * the registry — no further stop/quit/sweep/tick retries. */
   failedFinishAttempts?: number
+  /** POO-409 re-review R1: true while `requested` is a finish the pending
+   * settle owed (not an explicit stop/quit request). The next `track()` of the
+   * same run — a multi-request run admitting its next request — revokes it:
+   * the run was not over after all. Survives a failed dispatch attempt (the
+   * server did not close the run, so a later admission is still possible). */
+  owedByPendingSettle?: boolean
 }
 /** POO-424: session-scoped registry of the billing runs a chat session started
  * and whose terminal finish has not been acknowledged yet. The chat (pi) path
@@ -163,7 +198,17 @@ interface TrackedAssistantBillingRun {
 export class AssistantBillingSessionRunRegistry {
   private readonly live = new Map<string, TrackedAssistantBillingRun>()
   track(runId: string, finish: (status: AssistantBillingFinishStatus) => Promise<unknown>): void {
-    if (!this.live.has(runId)) this.live.set(runId, { finish })
+    const entry = this.live.get(runId)
+    if (!entry) { this.live.set(runId, { finish }); return }
+    // POO-409 re-review R1: the same run admits again (a multi-request run in
+    // the middle of a tool loop — request N settled `pending`, request N+1 is
+    // about to be admitted on this run). The run is NOT over: revoke the
+    // finish the pending settle owed and that has not gone out yet. An
+    // explicit stop/quit request, or a dispatch already on the wire, stays.
+    if (entry.owedByPendingSettle === true && entry.attempt === undefined) {
+      entry.requested = undefined
+      entry.owedByPendingSettle = false
+    }
   }
   /** The run reached a terminal finish through its own flow (settlement,
    * rejected admission, recovery settle) — drop it so stop/quit/sweep never
@@ -175,6 +220,25 @@ export class AssistantBillingSessionRunRegistry {
   pendingFinishEntries(): Array<[runId: string, status: AssistantBillingFinishStatus]> {
     return [...this.live.entries()].filter(([, entry]) => entry.requested !== undefined)
       .map(([runId, entry]) => [runId, entry.requested!])
+  }
+  /** POO-409 re-review R1: the live settle answered `pending` and the
+   * acknowledgement carried no server-side `run` closure — the client still
+   * owns the finish and exactly ONE is owed for this run once the run is
+   * over. The finish is NOT dispatched here: a multi-request run in the middle
+   * of a tool loop admits its NEXT request only after this settle, and that
+   * admission re-enters through `track()`, which revokes an owed-but-not-yet-
+   * sent finish. The 30 s recover tick dispatches whatever stays requested
+   * (`retryPendingFinishes`, already wired via the recover-tick subscriber),
+   * and an explicit stop/quit still dispatches immediately through `finishRun`
+   * and wins the precedence. A run already retired by an acknowledged stop is
+   * skipped. Never throws. */
+  requestFinishWhenOver(runId: string, status: AssistantBillingFinishStatus): void {
+    const entry = this.live.get(runId)
+    if (!entry) return
+    const prior = entry.requested
+    entry.requested = precedenceUpgrade(prior, status)
+    if (entry.requested === status && (prior === undefined || entry.owedByPendingSettle === true)) entry.owedByPendingSettle = true
+    else if (entry.requested !== 'completed') entry.owedByPendingSettle = false
   }
   /** POO-424 (review F4): re-attempt every requested-but-unacknowledged finish
    * with its remembered status, so a transient failure at stop time still
@@ -192,6 +256,12 @@ export class AssistantBillingSessionRunRegistry {
     const entry = this.live.get(runId)
     if (!entry) return false
     entry.requested = precedenceUpgrade(entry.requested, status)
+    // POO-409 re-review R1: an explicit request (stop/quit/sweep) that wins
+    // the precedence now owns the dispatch — the pending-settle provenance no
+    // longer applies, so a later re-admission must never revoke it. The
+    // recover tick re-dispatching an owed `completed` keeps the provenance: a
+    // failed attempt leaves the run open and revocable.
+    if (entry.requested !== 'completed') entry.owedByPendingSettle = false
     // Review F6a: one wire attempt at a time. A dispatch already on the wire
     // absorbs this request — the attempt re-reads `requested` when it settles,
     // so a higher-precedence status that arrived meanwhile goes out on the
@@ -349,6 +419,42 @@ export class AssistantBillingCoordinator {
   private retireTrackedRun(runId: string): void {
     for (const runs of this.sessionRegistries) runs.retire(runId)
   }
+  /** POO-409 re-review N2: identities whose last probe failed or timed out,
+   * with the earliest retry instant. In-memory per coordinator (a fresh
+   * transport binding is a new channel anyway). */
+  private readonly probeFailures = new Map<string, number>()
+  /** POO-409 re-review N2: race the interface-discovery probe against a short
+   * deadline. A lost race (a hung `/api/auth/config`) is treated exactly like
+   * a failed probe — the all-false capability set sends the attempt down the
+   * legacy two-step — instead of holding every admission on the full request
+   * deadline. The failure is negatively cached per billing identity for a
+   * short window; a success (or an expired window) clears it. The losing probe
+   * is left running: its answer still populates the transport's own bounded
+   * cache for whoever waits on it. Never throws. */
+  private async probeCapabilities(transport: AssistantBillingTransport, scope: AssistantBillingJournalScope, context?: ManagedBillingContext): Promise<AssistantBillingCapabilities> {
+    const allFalse: AssistantBillingCapabilities = { preparation: false, recovery: false, settlement: false }
+    if (!transport.capabilities) return allFalse
+    const key = `${scope.adminOrigin}\n${scope.accountId}`
+    const failedUntil = this.probeFailures.get(key)
+    if (failedUntil !== undefined && this.now() < failedUntil) return allFalse
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const capabilities = await Promise.race([
+        transport.capabilities(scope, context),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('Assistant capability probe timed out')), ASSISTANT_BILLING_PROBE_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+      this.probeFailures.delete(key)
+      return capabilities
+    } catch {
+      this.probeFailures.set(key, this.now() + ASSISTANT_BILLING_PROBE_FAILURE_TTL_MS)
+      return allFalse
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
   hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean, runs?: AssistantBillingSessionRunRegistry): AssistantBillingHooks {
     const scope = { ...originalScope }
     const assertCurrent = () => { if (!isCurrent()) throw new Error('Original assistant billing scope changed') }
@@ -365,14 +471,17 @@ export class AssistantBillingCoordinator {
       // negotiates the legacy two-step.
       // POO-409 review M3: a FAILED probe (network error, non-2xx such as a
       // 429, timeout, unparsable payload) is not an answer about the
-      // deployment's contract — it must not fail the admission. Fall back to
-      // the all-false capability set and run the legacy two-step; failures are
-      // never cached, so the next attempt probes again. A client abort still
-      // surfaces: the assertActive below re-checks the signal right after.
+      // deployment's contract — it must not fail the admission. It rides the
+      // all-false capability set and the legacy two-step. POO-409 re-review
+      // N2: the probe is additionally raced against a short deadline (a hung
+      // config endpoint loses the race and is treated exactly like a failed
+      // probe) and a failure is negatively cached for a short window, so a
+      // hung endpoint does not re-charge every admission the same wait. A
+      // client abort still surfaces: the assertActive below re-checks the
+      // signal right after.
       let capabilities: AssistantBillingCapabilities = { preparation: false, recovery: false, settlement: false }
       if (transport.capabilities) {
-        try { capabilities = await transport.capabilities(scope, context) }
-        catch { capabilities = { preparation: false, recovery: false, settlement: false } }
+        capabilities = await this.probeCapabilities(transport, scope, context)
       }
       const combined = Boolean(transport.prepare) && capabilities.preparation
       // POO-409 W7: negotiated once per attempt while the capability cache is
@@ -453,16 +562,19 @@ export class AssistantBillingCoordinator {
             transport.invalidateCapabilities?.(scope)
             deferred = false
             journal = this.outbox
+            // POO-409 re-review N1: the intent is staged BEFORE any network
+            // call of the fallback. The deferred timing was already violated
+            // the moment the fallback's own network calls go out, so the
+            // earliest durable moment is here: a legacy start whose result is
+            // unknown and whose compensation finish is offline still leaves a
+            // TRACKED journal entry for recovery instead of an untracked
+            // orphan run. Idempotent — the non-deferred timing staged it
+            // before the prepare already.
+            stageIntent()
             await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
             trackRun()
             assertActive()
             admitted = billingRuntimeAdmissionResponseSchema.parse(await transport.admit(scope, runId, admission, context))
-            // The deferred timing was already violated the moment the fallback's
-            // own network calls went out, so the intent is staged the earliest
-            // moment still available — right after the confirmed admission, in
-            // the legacy root directory. A failure above propagates to the
-            // catch below: nothing was staged, so there is nothing to discard.
-            stageIntent()
           }
         } else {
           await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
@@ -511,7 +623,15 @@ export class AssistantBillingCoordinator {
           // finish is acknowledged. A pending-poll (interrupted request the
           // server cannot settle yet) stays tracked, so the stop/quit/sweep
           // finish lands instead of waiting out the admin timeout settlement.
-          try { await this.settle(key!, scope, stagedReceipt, journal, terminal => { settlement = terminal }, () => runs?.retire(runId), oneSettle).catch(() => {}) }
+          // POO-409 re-review R1: a `pending` answer WITHOUT a server-side
+          // `run` closure leaves the run open — the client still owns the
+          // finish. A session registry takes the owed finish (dispatched by
+          // the recover tick unless the run admits again); the registry-less
+          // managed CLI lease has a single-request run by construction, so its
+          // finish is over and goes out directly.
+          try { await this.settle(key!, scope, stagedReceipt, journal, terminal => { settlement = terminal }, () => runs?.retire(runId), oneSettle, pendingStatus => runs
+            ? runs.requestFinishWhenOver(runId, pendingStatus)
+            : this.finishUnregisteredRun(scope, runId, pendingStatus)).catch(() => {}) }
           finally { this.live.delete(key!) }
         }
         return { providerCorrelation: admitted.request.providerCorrelation, assertCurrent: assertActive,
@@ -606,9 +726,30 @@ export class AssistantBillingCoordinator {
     if (!transport?.settle || !transport.capabilities) return false
     try { return Boolean((await transport.capabilities(scope)).settlement) } catch { return false }
   }
+  /** POO-409 re-review R1: one legacy finish for a run the client knows is
+   * over but no session registry tracks — the managed CLI lease path, where a
+   * lease's run is single-request by construction, so the run is over the
+   * moment its own settle answers. One best-effort attempt: the transport's
+   * own observability records the outcome, and the startup sweep / the
+   * server's timeout settlement remain the documented backstops for a
+   * transiently failed attempt. The marker is recorded on an acknowledged
+   * outcome (or run_finalized 409) so the receipt's later poll retires
+   * silently instead of re-finishing. Never throws. */
+  private async finishUnregisteredRun(scope: AssistantBillingJournalScope, runId: string, status: AssistantBillingFinishStatus): Promise<void> {
+    const current = this.transport()
+    if (!current) return
+    try { await current.finish(scope, runId, { status }); this.noteSelfFinalized(scope, runId) }
+    catch (error) { if (isTerminalFinishOutcome(error)) this.noteSelfFinalized(scope, runId) }
+  }
   private async settle(key: string, scope: AssistantBillingJournalScope, receipt: BillingRuntimeUsageInput,
     journal: BillingOutbox<AssistantBillingJournalScope>, onSettled?: (settlement: 'confirmed' | 'no_charge') => void,
-    onFinished?: () => void, negotiated?: boolean): Promise<void> {
+    onFinished?: () => void, negotiated?: boolean,
+    /** POO-409 re-review R1: called when a `pending` answer carries no
+     * server-side `run` closure — exactly one legacy finish is owed for the
+     * run, which the receiver dispatches through the session registry (or, for
+     * a registry-less lease, directly; a returned promise is awaited so the
+     * caller's settle never races the PATCH it just triggered). */
+    onPendingWithoutRun?: (status: AssistantBillingFinishStatus) => void | Promise<void>): Promise<void> {
     const transport = this.transport()
     if (!transport) return
     // POO-409 W7: when the deployment advertises the settlement contract, one
@@ -642,6 +783,18 @@ export class AssistantBillingCoordinator {
       // ever re-posts this receipt.
       journal.markPendingPoll(key, decision.nextPollAt)
       this.recordRequestSuccess(key, scope)
+      // POO-409 re-review R1: the server finishes the run in this round trip
+      // ONLY when the `run` projection rides the answer. A `pending` without
+      // it leaves the execution open ("the client still owns the finish") —
+      // exactly ONE legacy finish is owed once the run is over. This is an
+      // independent PATCH: no `applySettlement`, no `onFinished` — the
+      // durably-pending receipt keeps its own ≥60s poll discipline untouched,
+      // a retired (stop-acknowledged) run is skipped by the receiver, and a
+      // transient PATCH failure is retried by the 30 s recover tick without
+      // ever re-posting the receipt.
+      if (ack?.run === undefined && onPendingWithoutRun) {
+        await onPendingWithoutRun(receipt.outputDisposition === 'usable' ? 'completed' : 'unknown')
+      }
       return
     }
     const settlement = decision.settlement
@@ -720,7 +873,13 @@ export class AssistantBillingCoordinator {
           // POO-424 (review F6b): when recovery settles the entry's run, the
           // session registry must drop it — stop/quit would otherwise re-PATCH
           // a run recovery just finalized.
-          if (selection.operation === 'report') await this.settle(entry.key, entry.scope, entry.receipt!, journal, undefined, () => this.retireTrackedRun(entry.runId), await this.negotiateSettlement(entry.scope))
+          // POO-409 re-review R1: a recovery report answered `pending` without
+          // a `run` closure owes the run's finish too — routed through every
+          // known session registry (a run no registry tracks keeps the sweep /
+          // server-timeout backstops instead of a blind PATCH).
+          if (selection.operation === 'report') await this.settle(entry.key, entry.scope, entry.receipt!, journal, undefined, () => this.retireTrackedRun(entry.runId), await this.negotiateSettlement(entry.scope), status => {
+            for (const runs of this.sessionRegistries) runs.requestFinishWhenOver(entry.runId, status)
+          })
           else {
             const ack = await this.transport()!.inspect(entry.scope, entry.runId, entry.admission.requestId)
             const decision = decideBillingRecoverySuccess(ack, this.now())
@@ -735,7 +894,15 @@ export class AssistantBillingCoordinator {
             } else if (decision.action === 'settle') {
               // Aligned with settle(): a receipt whose outputDisposition is
               // `usable` finishes `completed`, not `unknown`.
-              await this.finishAfterSettlement(this.transport()!, entry.scope, entry.runId, entry.receipt?.outputDisposition === 'usable' ? 'completed' : 'unknown', decision.settlement)
+              // POO-409 re-review R1: skip the finish when this process
+              // already issued one for the run (the pending answer's owed
+              // finish, an acknowledged stop, the sweep) — the self-finalized
+              // marker proves the run is closed, and the total stays exactly
+              // one PATCH. Any other finalizer keeps the finish below; its
+              // run_finalized 409 is tolerated inside finishAfterSettlement.
+              if (!this.hasSelfFinalized(entry.scope, entry.runId)) {
+                await this.finishAfterSettlement(this.transport()!, entry.scope, entry.runId, entry.receipt?.outputDisposition === 'usable' ? 'completed' : 'unknown', decision.settlement)
+              }
               journal.applySettlement(entry.key, decision.settlement)
               this.entryBackoff.clear(entry.key)
               this.channelBackoff.recordSuccess(channelKey)

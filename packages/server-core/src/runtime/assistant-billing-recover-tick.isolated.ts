@@ -183,9 +183,11 @@ test('round-2 M2: an unacknowledged receipt is swept by the latch round itself â
     expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
     expect(readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
       .filter(record => record.event === 'billing_entry_quarantined')).toHaveLength(0)
-    // Sweep finish + the pending-poll's finishAfterSettlement, nothing else.
+    // Exactly ONE finish: the sweep's acknowledged finish closed the run and
+    // recorded self-finalization, so the pending-poll's settle path skips its
+    // finishAfterSettlement (POO-409 re-review R1 â€” the total stays one PATCH
+    // per run); the entry still retires through the poll.
     expect(finishCalls.filter(call => call.runId === orphanRun)).toEqual([
-      { runId: orphanRun, status: 'unknown' },
       { runId: orphanRun, status: 'unknown' },
     ])
   } finally { disableDiagLog() }

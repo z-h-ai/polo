@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -160,6 +160,80 @@ test('combined prepare 404: legacy start+admit run exactly once each within the 
   await second.stage(result)
   await second.settle()
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('a 404 carrying a validated assistantPreparation refusal is an application answer, not a missing route (re-review R2)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-rollback-annex-')); dirs.push(dir)
+  const events: string[] = []
+  const probes: AssistantBillingCapabilities[] = []
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const cache = createAssistantBillingCapabilityCache(async () => {
+    probes.push({ preparation: true, recovery: false, settlement: false })
+    return { preparation: true, recovery: false, settlement: false }
+  }, { now: () => 1_000 })
+  const transport: AssistantBillingTransport = {
+    async capabilities() { events.push('capabilities'); return cache(scope) },
+    invalidateCapabilities: () => cache.invalidate(scope),
+    async prepare(_s, runId, input) {
+      events.push('prepare')
+      // The Admin prepare route's real deterministic refusal shape: 404
+      // not_found "Billable ProductSpace not found" plus the validated annex
+      // of THIS attempt. The route answered — the contract is alive.
+      throw new AdminError('Billable ProductSpace not found', 'NOT_FOUND', {
+        status: 404,
+        details: { assistantPreparation: { runId, requestId: input.requestId, phase: 'start_rejected' } },
+      })
+    },
+    start: async () => { events.push('start') },
+    admit: async (_s, _runId, input) => ({ ...correlation, request: { ...correlation.request, requestId: input.requestId } }),
+    report: async () => ({ settlement: 'confirmed' }),
+    inspect: async () => ({ settlement: 'pending' }),
+    finish: async () => { events.push('finish') },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport, Date.now, Math.random)
+  await expect(coordinator.hooks(scope, () => true).beforeSend(facts)).rejects.toBeInstanceOf(AdminError)
+  // Exactly zero legacy start/admit (and no compensation finish either — the
+  // start was refused before committing) and zero cache invalidation: the
+  // validated annex proves the route exists, so the H1 rollback fallback must
+  // not fire.
+  expect(events).toEqual(['capabilities', 'prepare'])
+  expect(probes).toHaveLength(1)
+  // The existing definitive-refusal rule discards the staged intent.
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('re-review N1: the legacy fallback stages the intent before its first network call (no untracked orphan)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-rollback-n1-')); dirs.push(dir)
+  const events: string[] = []
+  let rootRowsAtStart = -1
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const admitted = new BillingOutbox<AssistantBillingJournalScope>(join(dir, 'admitted'))
+  const cache = createAssistantBillingCapabilityCache(async () => ({ preparation: true, recovery: true, settlement: false }), { now: () => 1_000 })
+  const transport: AssistantBillingTransport = {
+    async capabilities() { events.push('capabilities'); return cache(scope) },
+    invalidateCapabilities: () => cache.invalidate(scope),
+    async prepare() { events.push('prepare'); throw new AdminError('route does not exist', 'NOT_FOUND', { status: 404 }) },
+    async start() { events.push('start'); rootRowsAtStart = readdirSync(dir).filter(name => name.endsWith('.json')).length },
+    async admit(_s, _runId, input) { events.push('admit'); return { ...correlation, request: { ...correlation.request, requestId: input.requestId } } },
+    report: async () => ({ settlement: 'confirmed' }),
+    inspect: async () => ({ settlement: 'pending' }),
+    finish: async () => { events.push('finish') },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport, Date.now, Math.random, admitted)
+  const lease = await coordinator.hooks(scope, () => true).beforeSend(facts)
+  // The deferred protocol was armed (recovery advertised), the prepare route
+  // was gone, and the legacy start found the intent ALREADY durably staged in
+  // the ROOT journal — exactly one, before any fallback network call. A start
+  // result unknown from here on can never strand an untracked orphan run.
+  expect(events).toEqual(['capabilities', 'prepare', 'start', 'admit'])
+  expect(rootRowsAtStart).toBe(1)
+  expect(lease.requestId).toBe(outbox.entries(scope.accountId, scope.adminOrigin)[0]!.admission.requestId)
+  expect(admitted.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  // The receipt journals into the same root entry and retires cleanly.
+  await lease.stage(result)
+  await lease.settle()
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
 })
 
 test('a v2 prepare refusal that is NOT a missing route keeps the existing semantics (no fallback, no invalidation)', async () => {
