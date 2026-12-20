@@ -2623,7 +2623,9 @@ export function ResponseCard({
 
     return (
       <>
-        <div className="bg-background shadow-minimal rounded-[8px] overflow-hidden relative group">
+        {/* POO-434 安静纸面：回复白卡 = --surface 白面 + 1px 细边，无阴影。
+            rounded-lg 与旧 rounded-[8px] 同为 8px，收在 Tailwind 刻度上。 */}
+        <div className="bg-surface border border-border rounded-lg overflow-hidden relative group">
           {/* Fullscreen button - desktop only; compact mode keeps message chrome minimal */}
           {!compactMode && (
           <button
@@ -2804,7 +2806,8 @@ export function ResponseCard({
   // Streaming response - show throttled content with spinner
   return (
     <>
-      <div className="bg-background shadow-minimal rounded-[8px] overflow-hidden group">
+      {/* POO-434 安静纸面：流式容器与完成态同面（白面 + 细边，无阴影）。 */}
+      <div className="bg-surface border border-border rounded-lg overflow-hidden group">
         {/* Content area - uses displayedText (throttled) for performance */}
         {/* Grows naturally; the conversation scroll container is the only scroller */}
         <div

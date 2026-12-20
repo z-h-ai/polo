@@ -324,7 +324,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
               setSettingsFocusName(false)
               setSettingsOpen(true)
             }}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Settings2 className="size-3.5" aria-hidden="true" />
           </button>

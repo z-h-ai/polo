@@ -414,7 +414,8 @@ export function TopBar() {
         clientWorkbenchFocusClassName,
         // POO-105 材质作用域内 Header 与底板同层同色、任何滚动状态不显示细线
         // （.client-material-bar 覆盖背景/模糊/边线）；未标记宿主保持原分层。
-        "fixed left-0 right-0 top-0 z-panel flex items-center gap-[12px] bg-background/92 backdrop-blur-[18px] titlebar-drag-region client-material-bar max-md:gap-1.5",
+        // POO-434 安静纸面：顶栏实色平涂（bg-background），不再 92% 半透 + blur。
+        "fixed left-0 right-0 top-0 z-panel flex items-center gap-[12px] bg-background titlebar-drag-region client-material-bar max-md:gap-1.5",
         // The hairline keeps its 1px slot in both states so the bar never
         // changes height when the main scroller crosses the top edge.
         showHeaderLine ? "border-b border-border" : "border-b border-transparent",
@@ -435,9 +436,9 @@ export function TopBar() {
           aria-label={t("topbar.home")}
           aria-current={isHome ? "page" : undefined}
           className={cn(
-            "titlebar-no-drag inline-flex h-[36px] flex-none items-center justify-center gap-[8px] rounded-[9px] px-[12px] text-[14px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:w-9 max-md:px-0",
+            "titlebar-no-drag inline-flex h-[36px] flex-none items-center justify-center gap-[8px] rounded-lg px-[12px] text-[14px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:w-9 max-md:px-0",
             isHome
-              ? "bg-background text-foreground shadow-minimal client-material-card"
+              ? "bg-background text-foreground client-material-card"
               : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
           )}
         >
@@ -464,9 +465,9 @@ export function TopBar() {
               data-app-id={tab.appId}
               data-active={active ? "true" : "false"}
               className={cn(
-                "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-[9px] px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
+                "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-lg px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
                 active
-                  ? "bg-background font-medium text-foreground shadow-minimal client-material-card"
+                  ? "bg-background font-medium text-foreground client-material-card"
                   : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
               )}
               draggable={tab.id !== POLO_TAB_ID}
@@ -566,7 +567,7 @@ export function TopBar() {
               type="button"
               data-testid="topbar-notifications"
               aria-label={t("topbar.notifications.label")}
-              className="titlebar-no-drag relative grid size-[32px] place-items-center rounded-[8px] text-foreground/50 outline-none hover:bg-foreground/5 client-material-fg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring client-material-fg-muted"
+              className="titlebar-no-drag relative grid size-[32px] place-items-center rounded-lg text-foreground/50 outline-none hover:bg-foreground/5 client-material-fg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring client-material-fg-muted"
             >
               <Bell className="size-4" strokeWidth={1.7} />
               {unreadSessions.length > 0 && (

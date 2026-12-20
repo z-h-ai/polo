@@ -490,6 +490,12 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
 
     const guide = screen.getByTestId('home-project-update-guide')
     expect(guide.getAttribute('aria-expanded')).toBe('false')
+    // POO-434 裁定 B: home primary buttons keep the hairline shadow token and
+    // hover as a subtle accent wash — no translate lift, no hover shadow.
+    expect(guide.className).toContain('shadow-minimal')
+    expect(guide.className).toContain('hover:bg-accent/90')
+    expect(guide.className).not.toContain('-translate-y')
+    expect(guide.className).not.toContain('hover:shadow')
     fireEvent.click(guide)
     const guideBody = screen.getByTestId('home-project-update-guide-body')
     expect(guideBody.textContent).toContain('请联系单位的 Polo 管理员，告知当前无法使用项目功能，请其检查服务与客户端版本是否兼容。')

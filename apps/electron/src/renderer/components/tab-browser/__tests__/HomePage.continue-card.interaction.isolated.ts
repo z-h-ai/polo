@@ -355,6 +355,15 @@ describe('POO-430 U2 — 问候语 hero', () => {
     // The static title and the space lead are gone.
     expect(screen.getByTestId('home-directory-title').textContent).not.toBe('首页')
     expect(screen.getByTestId('home-quick-access-section').textContent).not.toContain('和同事一起看资料、聊工作。')
+    // POO-434 裁定 A: the greeting is 26px semibold with quiet-paper metrics —
+    // line-height 1.25, no tightened tracking.
+    const greetingClass = screen.getByTestId('home-directory-title').className
+    expect(greetingClass).toContain('text-[26px]')
+    expect(greetingClass).toContain('font-semibold')
+    expect(greetingClass).toContain('leading-[1.25]')
+    expect(greetingClass).toContain('tracking-normal')
+    expect(greetingClass).not.toContain('leading-[1.08]')
+    expect(greetingClass).not.toContain('tracking-[')
   })
 
   it('无账号身份 → 只有问候语，无悬挂逗号', async () => {

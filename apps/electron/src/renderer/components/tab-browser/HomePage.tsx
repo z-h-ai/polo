@@ -1963,7 +1963,7 @@ export function HomePage({ onEnterProject }: {
         <div className="min-w-0">
           <h1
             data-testid="home-directory-title"
-            className="m-0 text-[26px] font-semibold leading-[1.08] tracking-[-0.055em]"
+            className="m-0 text-[26px] font-semibold leading-[1.25] tracking-normal"
           >
             {formatHomeGreetingName(
               t(greetingKeyForHour(new Date().getHours())),
@@ -2304,7 +2304,7 @@ export function HomePage({ onEnterProject }: {
                     type="button"
                     data-testid="home-project-update-guide"
                     aria-expanded={versionGuideOpen}
-                    className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[12px] font-medium text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle"
+                    className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[12px] font-medium text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
                     onClick={() => setVersionGuideOpen(open => !open)}
                   >
                     {versionGuideOpen ? t('home.projects.collapse') : t('home.projects.updateGuideAction')}
@@ -3163,7 +3163,7 @@ export function HomePage({ onEnterProject }: {
                         <button
                           type="button"
                           data-testid={`home-myapp-local-open-${app.id}`}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
                           onClick={(event) => {
                             event.stopPropagation()
                             openApp(app)
@@ -3287,7 +3287,7 @@ export function HomePage({ onEnterProject }: {
                           type="button"
                           data-testid={`home-myapp-open-${app.appId}`}
                           disabled={deleting}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0 disabled:hover:shadow-none"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-60"
                           onClick={() => { void handleOpenMyApp(app) }}
                         >
                           {t('common.open')}
