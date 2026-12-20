@@ -46,6 +46,7 @@ mock.module('@/components/ui/button', () => ({
 mock.module('@/lib/navigate', () => ({
   TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { settings: () => '/settings/app' } },
+  navigate: () => {},
 }))
 
 // H1 seam: the merged theme write is the contract under test — record it.
