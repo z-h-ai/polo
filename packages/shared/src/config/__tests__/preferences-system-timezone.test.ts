@@ -14,6 +14,9 @@ import { pathToFileURL } from 'node:url'
 const PREFERENCES_MODULE_PATH = pathToFileURL(
   join(import.meta.dir, '..', 'preferences.ts'),
 ).href
+const I18N_MODULE_PATH = pathToFileURL(
+  join(import.meta.dir, '..', '..', 'i18n', 'index.ts'),
+).href
 
 const EVAL_TEMPLATE = `import { formatPreferencesForPrompt } from '${PREFERENCES_MODULE_PATH}';`
 
@@ -40,6 +43,10 @@ function withPreferencesFile(prefs: Record<string, unknown>): string {
   const configDir = mkdtempSync(join(tmpdir(), 'polo-prefs-system-tz-'))
   writeFileSync(join(configDir, 'preferences.json'), JSON.stringify(prefs), 'utf-8')
   return configDir
+}
+
+function emptyConfigDir(): string {
+  return mkdtempSync(join(tmpdir(), 'polo-prefs-system-tz-'))
 }
 
 describe('formatPreferencesForPrompt system-timezone fallback (POO-391)', () => {
@@ -88,5 +95,54 @@ describe('formatPreferencesForPrompt system-timezone fallback (POO-391)', () => 
       'Asia/Tokyo',
     )
     expect(out).not.toContain('- Timezone:')
+  })
+
+  it('emits the block with the system timezone even when preferences are empty', () => {
+    // No preferences.json at all — the profile page was never used. The
+    // timezone default is "follow system", so the block must still carry
+    // the computer's timezone (plus the usual language line).
+    const out = formatWith(
+      emptyConfigDir(),
+      'console.log(JSON.stringify(formatPreferencesForPrompt()))',
+      'Asia/Tokyo',
+    )
+    expect(out).toContain('- Timezone: Asia/Tokyo')
+    expect(out).toContain('- Preferred language: ')
+    expect(out).toContain('## User Preferences')
+  })
+
+  it('emits the system timezone for empty preferences with an English UI language', () => {
+    // The old early-return dropped the block for empty preferences when the
+    // UI language was English; that must no longer happen. The eval prints
+    // the resolved language first to pin down that path.
+    const out = runFormatEval(
+      emptyConfigDir(),
+      `import { i18n } from '${I18N_MODULE_PATH}';
+       console.log(JSON.stringify(i18n.resolvedLanguage ?? 'en'));
+       console.log(JSON.stringify(formatPreferencesForPrompt()));`,
+      'Asia/Tokyo',
+    )
+    const [langJson, promptJson] = out.split('\n')
+    expect(JSON.parse(langJson!)).toBe('en')
+    expect(JSON.parse(promptJson!)).toContain('- Timezone: Asia/Tokyo')
+  })
+
+  it('returns an empty string for empty preferences when no system timezone resolves', () => {
+    const out = formatWith(
+      emptyConfigDir(),
+      `
+      function NoTimeZoneDateTimeFormat() {
+        return {
+          resolvedOptions() {
+            return { locale: 'en-US', timeZone: undefined }
+          },
+        }
+      }
+      Intl.DateTimeFormat = NoTimeZoneDateTimeFormat
+      console.log(JSON.stringify(formatPreferencesForPrompt()))
+      `,
+      'Asia/Tokyo',
+    )
+    expect(out).toBe('')
   })
 })
