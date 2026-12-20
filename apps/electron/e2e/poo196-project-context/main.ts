@@ -2145,8 +2145,9 @@ const T = {
   homeProjectEnterError: '[data-testid="home-project-enter-error"]',
   homeProjectEnterRetry: '[data-testid="home-project-enter-retry"]',
   homeProjectEnterLabel: '[data-testid="home-project-enter-label"]',
-  // POO-430 U2 卡片新结构：40px 首字母 tile + 常驻对话数脚注（旧对话气泡 /
-  // 「进入项目」标签均已移除；enter-label 选择器保留供 count=0 断言）。
+  // POO-434 U2 (Q14-A)：项目不要图标——色块/首字母 tile 整体移除，选择器
+  // homeProjectTile 保留为「色块残留探针」（页面上 count 必须为 0）；常驻
+  // 对话数脚注不变。
   homeProjectTile: '[data-testid="home-project-tile"]',
   homeProjectChats: '[data-testid="home-project-chats"]',
   projectEntryHistoryError: '[data-testid="project-entry-history-error"]',
@@ -5288,23 +5289,26 @@ async function scenarioR3HomeProjectDirectory() {
   check('[R3-01][U14] 项目区标题=「我们的项目」+ 常驻提示', projectsSectionText.includes(projectsTitleCopy) && projectsSectionText.includes(projectsHintCopy),
     { projectsTitleCopy, projectsHintCopy })
 
-  // U14: 卡片层级（POO-430 Fix-B 旧→新映射：对话气泡与右下共用「进入项目」
-  // 标签已移除——整卡即唯一激活目标；每张卡带 40px 首字母 tile，脚注常驻
-  // 对话数）。
+  // U14 → POO-434 U2 卡片层级：对话气泡、「进入项目」标签与 40px 首字母色块
+  // 均已移除（Q14-A 项目不要图标）——整卡即唯一激活目标；每张卡脚注常驻
+  // 对话数，且页面上不得残留任何色块 tile。
   const tileCount = await js<number>(`window.__poo196.count('${T.homeProjectTile}')`)
   const chatsCountRows = await js<number>(`window.__poo196.count('${T.homeProjectChats}')`)
   const enterLabelCount = await js<number>(`window.__poo196.count('${T.homeProjectEnterLabel}')`)
-  check('[R3-01][U14] 六张卡都带首字母 tile + 脚注对话数，无「进入项目」标签', tileCount === 6 && chatsCountRows === 6 && enterLabelCount === 0,
+  check('[R3-01][U14→POO-434] 六张卡都无色块 tile + 脚注对话数，无「进入项目」标签', tileCount === 0 && chatsCountRows === 6 && enterLabelCount === 0,
     { tileCount, chatsCountRows, enterLabelCount })
-  // U14: frozen POO-41 卡片语言保持——圆角/材质/hover 抬升/grid 断点逐字未动。
-  check('[R3-01][U14] frozen 卡片样式保持（rounded-20/材质/hover/grid 断点）',
+  // U14 → POO-434 U2 安静纸面卡片语言：白面细边、圆角在刻度上（rounded-2xl）、
+  // 材质保留；阴影与 hover 抬升逐类清除（负向断言钉住，不弱化原 frozen 语义）。
+  check('[R3-01][U14→POO-434] quiet 卡片样式保持（rounded-2xl/材质/无阴影无抬升/grid 断点）',
     await js<boolean>(`(() => {
       const card = document.querySelector('${T.homeProjectCard}')
       const grid = card?.parentElement
       const cls = card?.className ?? ''
       const gridCls = grid?.className ?? ''
-      return cls.includes('rounded-[20px]') && cls.includes('client-material-card')
-        && cls.includes('hover:-translate-y-[1px]') && cls.includes('hover:shadow-middle')
+      return cls.includes('rounded-2xl') && cls.includes('client-material-card')
+        && cls.includes('border') && cls.includes('bg-surface')
+        && !cls.includes('shadow-xs') && !cls.includes('shadow-middle')
+        && !cls.includes('hover:-translate-y') && !cls.includes('hover:shadow')
         && gridCls.includes('grid-cols-1') && gridCls.includes('min-[761px]:grid-cols-2')
         && gridCls.includes('min-[1081px]:grid-cols-3')
     })()`))

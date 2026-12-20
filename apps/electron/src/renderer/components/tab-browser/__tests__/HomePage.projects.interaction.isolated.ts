@@ -12,7 +12,6 @@ import {
   rememberProjectDirectory,
   type ProjectDirectoryEntry,
 } from '@/lib/project-directory'
-import { tileColorForName } from '@/lib/project-visuals'
 import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 const { AppShellProvider: ShellProvider } = await import('@/context/AppShellContext')
@@ -364,7 +363,9 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // it).
     expect(cardA.textContent).not.toContain('管理员')
     expect(cardA.textContent).not.toContain('所有者')
-    expect(cardA.querySelector('[data-testid="home-project-tile"]')?.textContent).toBe('华')
+    // POO-434 U2 (Q14-A): 项目不要图标 — the color tile is gone; the face is
+    // name + chats + members only.
+    expect(cardA.querySelector('[data-testid="home-project-tile"]')).toBeNull()
     expect(cardA.querySelector('[data-testid="home-project-chats"]')?.textContent).toContain('个对话')
     expect(cardA.textContent).toContain('5 位成员')
     expect(card('pj-b').textContent).toContain('位成员')
@@ -557,11 +558,11 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     expect(card('pj-owner').textContent).not.toContain('管理员')
     expect(card('pj-owner').textContent).not.toContain('所有者')
     expect(screen.queryByTestId('home-project-enter-label')).toBeNull()
-    // The tile is the new visual anchor of the card face.
-    expect(card('pj-owner').querySelector('[data-testid="home-project-tile"]')?.textContent).toBe('华')
+    // POO-434 U2 (Q14-A): no tile, no icon — the face facts carry the card.
+    expect(card('pj-owner').querySelector('[data-testid="home-project-tile"]')).toBeNull()
   })
 
-  it('U14→U2: project cards carry the 40px name tile (initial + tile color), the「已打开」dot on the tile corner and the FROZEN card chrome', async () => {
+  it('U14→POO-434 U2 (Q14-A): project cards carry NO icon tile, the「已打开」dot at the card corner clear of the ⋯ menu, and the quiet card chrome', async () => {
     installProjectDirectory([
       projectSummary('pj-entered', '已进入的项目', { myRole: 'owner' }),
       projectSummary('pj-other', '华东区资料库'),
@@ -592,24 +593,35 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     for (const id of ['pj-entered', 'pj-other']) {
       const cardElement = card(id)
       const name = expectedNames[id]!
-      // The tile: first character glyph, deterministic tile color, decorative.
-      const tile = cardElement.querySelector('[data-testid="home-project-tile"]')
-      expect(tile?.textContent).toBe(name[0])
-      expect(tile?.className).toContain(tileColorForName(name))
+      // POO-434 U2 (Q14-A): 项目不要图标 — no color tile, no initial block,
+      // no substitute icon anywhere on the card.
+      expect(cardElement.querySelector('[data-testid="home-project-tile"]')).toBeNull()
       // The「进入项目」label is retired (U3 replaces it with the hover menu).
       expect(cardElement.querySelector('[data-testid="home-project-enter-label"]')).toBeNull()
-      // Frozen POO-41 card language untouched: radius / material / hover
-      // lift / outline.
-      expect(cardElement.className).toContain('rounded-[20px]')
+      // POO-434 U2 quiet card language: white face + hairline border on the
+      // Tailwind radius scale, NO shadow and NO hover lift (the class names
+      // are pinned absent, not just the old ones renamed).
+      expect(cardElement.className).toContain('rounded-2xl')
       expect(cardElement.className).toContain('client-material-card')
-      expect(cardElement.className).toContain('hover:-translate-y-[1px]')
-      expect(cardElement.className).toContain('hover:shadow-middle')
+      expect(cardElement.className).not.toContain('shadow-xs')
+      expect(cardElement.className).not.toContain('shadow-middle')
+      expect(cardElement.className).not.toContain('-translate-y')
+      expect(cardElement.className).toContain('hover:border-foreground-20')
       const nameText = cardElement.querySelector('h3')?.textContent ?? ''
       expect(nameText).toBe(name)
       expect(cardElement.getAttribute('aria-label')).toBe(nameText)
     }
-    // The「已打开」dot rides the ENTERED project only (tile corner dot now).
-    expect(card('pj-entered').querySelector('[data-testid="home-project-current"]')).toBeTruthy()
+    // The「已打开」dot rides the ENTERED project only, at the CARD's top-right
+    // corner, beside (not under) the ⋯ menu: the menu button occupies
+    // right-[10px..38px] top-[10px..38px]; the dot sits at right-[44px] and
+    // is vertically centered with the menu (top-[20px]).
+    const enteredDot = card('pj-entered').querySelector('[data-testid="home-project-current"]')
+    expect(enteredDot).toBeTruthy()
+    expect(enteredDot?.className).toContain('right-[44px]')
+    expect(enteredDot?.className).toContain('top-[20px]')
+    expect(enteredDot?.className).toContain('bg-accent')
+    expect(enteredDot?.className).toContain('ring-surface')
+    expect(card('pj-entered').querySelector('[data-testid="home-project-menu"]')).toBeTruthy()
     expect(card('pj-other').querySelector('[data-testid="home-project-current"]')).toBeNull()
 
     const grid = screen.getAllByTestId('home-project-card')[0]!.parentElement!

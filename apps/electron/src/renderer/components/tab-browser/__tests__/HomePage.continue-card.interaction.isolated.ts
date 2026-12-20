@@ -11,7 +11,6 @@ import {
   pinProject,
   recordProjectVisit,
 } from '@/lib/project-directory'
-import { tileColorForName } from '@/lib/project-visuals'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { setActiveProject } from '@/components/projects/projects-bus'
@@ -547,12 +546,10 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     const cardB = screen.getAllByTestId('home-project-card')
       .find(candidate => candidate.getAttribute('data-product-space-id') === 'pj-b')!
 
-    // Tile: first character + the deterministic color.
-    const tileA = cardA.querySelector('[data-testid="home-project-tile"]')
-    expect(tileA?.textContent).toBe('资')
-    expect(tileA?.className).toContain(tileColorForName('资料库甲'))
-    const tileB = cardB.querySelector('[data-testid="home-project-tile"]')
-    expect(tileB?.textContent).toBe('安')
+    // POO-434 U2 (Q14-A): 项目不要图标 — no color tile on either card; the
+    // face is name + purpose + 上次行 + counts.
+    expect(cardA.querySelector('[data-testid="home-project-tile"]')).toBeNull()
+    expect(cardB.querySelector('[data-testid="home-project-tile"]')).toBeNull()
 
     // purpose: present on A, an equal-height EMPTY line on B (no text).
     expect(cardA.textContent).toContain('区域销售资料')
@@ -571,7 +568,7 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     expect(cardA.textContent).toContain('2 位成员')
   })
 
-  it('已打开项目：8px 圆点落在工作卡 tile 右上角（accent + surface 描边）', async () => {
+  it('已打开项目：8px 圆点落在工作卡右上角、避开 ⋯ 菜单（accent + surface 描边）', async () => {
     installProjectDirectory([
       projectSummary('pj-entered', '已进入项目'),
       projectSummary('pj-other', '其他项目'),
@@ -595,6 +592,12 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     expect(dot).toBeTruthy()
     expect(dot?.className).toContain('bg-accent')
     expect(dot?.className).toContain('ring-surface')
+    // POO-434 U2: the dot moved OFF the (deleted) tile to the CARD's top-right
+    // corner — beside, never on top of, the ⋯ menu button (which occupies
+    // right-[10px..38px] top-[10px..38px]).
+    expect(dot?.className).toContain('right-[44px]')
+    expect(dot?.className).toContain('top-[20px]')
+    expect(cardEntered.querySelector('[data-testid="home-project-menu"]')).toBeTruthy()
     expect(cardOther.querySelector('[data-testid="home-project-current"]')).toBeNull()
   })
 })
