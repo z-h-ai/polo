@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, it } from 'bun:test'
-import { streamOpenAICompletions } from '@mariozechner/pi-ai'
+import { streamSimple } from '@mariozechner/pi-ai'
+import { THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts'
+import { THINKING_LEVEL_IDS } from '../../shared/src/agent/thinking-levels.ts'
 import {
   buildCustomEndpointModelDef,
   normalizeCustomEndpointModelEntry,
@@ -145,6 +147,17 @@ describe('POO-435 per-family reasoning declarations', () => {
     })
   })
 
+  it('declares thinkingLevelMap so pi-ai keeps xhigh (Polo max) supported', () => {
+    // Review H1: without a thinkingLevelMap pi-ai treats xhigh as unsupported
+    // and clampThinkingLevel silently downgrades Polo max/xhigh to high.
+    for (const id of ['deepseek-flash', 'glm-5.3-flash']) {
+      const def = buildCustomEndpointModelDef(id)
+      expect(def.thinkingLevelMap).toMatchObject({ low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' })
+      expect(def.thinkingLevelMap).toMatchObject({ minimal: null })
+    }
+    expect(buildCustomEndpointModelDef('my-model').thinkingLevelMap).toBeUndefined()
+  })
+
   it('normalizeCustomEndpointModelEntry carries the explicit thinkingFamily through', () => {
     expect(normalizeCustomEndpointModelEntry({ id: 'pi/x', thinkingFamily: 'glm' })).toEqual({
       id: 'x',
@@ -155,11 +168,16 @@ describe('POO-435 per-family reasoning declarations', () => {
 })
 
 /**
- * POO-435 wire assertions: drive the REAL pi-ai openai-completions request
- * builder against the synthetic model defs with a mocked global fetch and
- * assert the actual request body per family and per pi thinking level.
+ * POO-435 wire assertions: drive the REAL pi-ai production entry
+ * `streamSimple` (the same entry pi-coding-agent's AgentSession uses, which
+ * applies `clampThinkingLevel` from the model's `thinkingLevelMap`) against
+ * the synthetic model defs with a mocked global fetch, and assert the actual
+ * request body per family and per POLO thinking level.
  * (2026-12-20 staging probe cross-checked these shapes against the real
  * gateway; Polo's 'max' saturates to the pi level 'xhigh' via THINKING_TO_PI.)
+ * Review H1: the previous version of these tests called
+ * `streamOpenAICompletions` directly with a post-clamp `reasoningEffort`,
+ * which bypassed the clamp and hid the max/xhigh→high downgrade.
  */
 describe('POO-435 wire bodies per thinking family', () => {
   const PRISTINE_FETCH = globalThis.fetch
@@ -189,8 +207,11 @@ describe('POO-435 wire bodies per thinking family', () => {
     return bodies
   }
 
+  /** Capture the wire body produced by the production entry `streamSimple`
+   *  for a pi-level `reasoning` option (pre-clamp, exactly what the Pi
+   *  session passes at request time). */
   async function captureRequestBody(modelDef: ReturnType<typeof buildCustomEndpointModelDef>, options: {
-    reasoningEffort?: string
+    reasoning?: string
     withAssistantHistory?: boolean
   }): Promise<Record<string, unknown>> {
     const bodies = installCaptureFetch()
@@ -205,10 +226,10 @@ describe('POO-435 wire bodies per thinking family', () => {
       messages.unshift({ role: 'assistant', content: [{ type: 'text', text: 'earlier reply' }], stopReason: 'stop' })
       messages.push({ role: 'user', content: 'and again' })
     }
-    const stream = streamOpenAICompletions(
-      model as Parameters<typeof streamOpenAICompletions>[0],
-      { messages } as unknown as Parameters<typeof streamOpenAICompletions>[1],
-      { apiKey: 'test-key', ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}) } as Parameters<typeof streamOpenAICompletions>[2],
+    const stream = streamSimple(
+      model as Parameters<typeof streamSimple>[0],
+      { messages } as unknown as Parameters<typeof streamSimple>[1],
+      { apiKey: 'test-key', ...(options.reasoning ? { reasoning: options.reasoning } : {}) } as Parameters<typeof streamSimple>[2],
     )
     for await (const event of stream) {
       if (event.type === 'done' || event.type === 'error') break
@@ -217,28 +238,36 @@ describe('POO-435 wire bodies per thinking family', () => {
     return bodies[0]!
   }
 
-  it('deepseek family sends thinking.type enabled + reasoning_effort per level, disabled when off', async () => {
-    // The real pipeline represents "off" by omitting reasoningEffort entirely
-    // (pi-agent-core sends reasoning: undefined for the off level).
-    const off = await captureRequestBody(buildCustomEndpointModelDef('deepseek-flash'), {})
-    expect(off.thinking).toEqual({ type: 'disabled' })
-    expect(off.reasoning_effort).toBeUndefined()
-
-    for (const level of ['low', 'medium', 'high', 'xhigh'] as const) {
-      const body = await captureRequestBody(buildCustomEndpointModelDef('deepseek-flash'), { reasoningEffort: level })
-      expect(body.thinking).toEqual({ type: 'enabled' })
-      expect(body.reasoning_effort).toBe(level)
+  it('deepseek family: every POLO level reaches the wire via streamSimple (max/xhigh NOT clamped to high)', async () => {
+    for (const poloLevel of THINKING_LEVEL_IDS) {
+      const body = await captureRequestBody(
+        buildCustomEndpointModelDef('deepseek-flash'),
+        { reasoning: THINKING_TO_PI[poloLevel] },
+      )
+      if (poloLevel === 'off') {
+        // Production passes reasoning:'off' (THINKING_TO_PI), which pi-ai
+        // represents on the wire as thinking disabled with no reasoning_effort.
+        expect(body.thinking).toEqual({ type: 'disabled' })
+        expect(body.reasoning_effort).toBeUndefined()
+      } else {
+        expect(body.thinking).toEqual({ type: 'enabled' })
+        // low→low, medium→medium, high→high, xhigh→xhigh, max→xhigh
+        expect(body.reasoning_effort).toBe(THINKING_TO_PI[poloLevel])
+      }
     }
-    // Polo 'max' saturates to the pi level 'xhigh' (THINKING_TO_PI).
-    expect(await captureRequestBody(buildCustomEndpointModelDef('deepseek-flash'), { reasoningEffort: 'xhigh' })).toMatchObject({
-      thinking: { type: 'enabled' },
-      reasoning_effort: 'xhigh',
-    })
+  })
+
+  it('deepseek family: undeclared pi minimal clamps up to the verified low value', async () => {
+    // 'minimal' was never verified against the gateway and no Polo level maps
+    // to it; the map declares it unsupported so pi clamps predictably to low.
+    const body = await captureRequestBody(buildCustomEndpointModelDef('deepseek-flash'), { reasoning: 'minimal' })
+    expect(body.thinking).toEqual({ type: 'enabled' })
+    expect(body.reasoning_effort).toBe('low')
   })
 
   it('deepseek family adds empty reasoning_content placeholders on assistant history', async () => {
     const body = await captureRequestBody(buildCustomEndpointModelDef('deepseek-flash'), {
-      reasoningEffort: 'xhigh',
+      reasoning: 'xhigh',
       withAssistantHistory: true,
     })
     const messages = body.messages as Array<Record<string, unknown>>
@@ -247,7 +276,7 @@ describe('POO-435 wire bodies per thinking family', () => {
     expect(assistant!.reasoning_content).toBe('')
     // The unknown family must NOT grow placeholders (comparison case).
     const plain = await captureRequestBody(buildCustomEndpointModelDef('my-model'), {
-      reasoningEffort: 'xhigh',
+      reasoning: 'xhigh',
       withAssistantHistory: true,
     })
     const plainMessages = plain.messages as Array<Record<string, unknown>>
@@ -255,25 +284,33 @@ describe('POO-435 wire bodies per thinking family', () => {
   })
 
   it('glm family sends enable_thinking only (upstream ignores the off flag)', async () => {
-    expect(await captureRequestBody(buildCustomEndpointModelDef('glm-5.3-flash'), {})).toMatchObject({
+    // Production passes reasoning:'off' for the Polo off level (THINKING_TO_PI).
+    expect(await captureRequestBody(buildCustomEndpointModelDef('glm-5.3-flash'), { reasoning: 'off' })).toMatchObject({
       enable_thinking: false,
     })
-    for (const level of ['low', 'medium', 'high', 'xhigh'] as const) {
-      const body = await captureRequestBody(buildCustomEndpointModelDef('glm-5.3-flash'), { reasoningEffort: level })
+    for (const poloLevel of THINKING_LEVEL_IDS) {
+      if (poloLevel === 'off') continue
+      const body = await captureRequestBody(
+        buildCustomEndpointModelDef('glm-5.3-flash'),
+        { reasoning: THINKING_TO_PI[poloLevel] },
+      )
       expect(body.enable_thinking).toBe(true)
       expect(body.reasoning_effort).toBeUndefined()
       expect(body.thinking).toBeUndefined()
     }
+    // Polo 'max' stays at the declared xhigh level instead of being clamped.
+    expect(await captureRequestBody(buildCustomEndpointModelDef('glm-5.3-flash'), { reasoning: 'xhigh' })).toMatchObject({
+      enable_thinking: true,
+    })
     // Documented gateway fact: enable_thinking=false is IGNORED upstream, so
     // the glm family cannot be turned down regardless of what we send.
-    // (The pipeline sends enable_thinking:false by omitting reasoningEffort.)
-    expect(await captureRequestBody(buildCustomEndpointModelDef('glm-5.3-flash'), {})).toMatchObject({
+    expect(await captureRequestBody(buildCustomEndpointModelDef('glm-5.3-flash'), { reasoning: 'off' })).toMatchObject({
       enable_thinking: false,
     })
   })
 
   it('unknown family sends no thinking parameters at any level', async () => {
-    for (const options of [{}, { reasoningEffort: 'low' }, { reasoningEffort: 'xhigh' }]) {
+    for (const options of [{}, { reasoning: 'low' }, { reasoning: 'xhigh' }]) {
       const body = await captureRequestBody(buildCustomEndpointModelDef('my-model'), options)
       expect(body.thinking).toBeUndefined()
       expect(body.enable_thinking).toBeUndefined()

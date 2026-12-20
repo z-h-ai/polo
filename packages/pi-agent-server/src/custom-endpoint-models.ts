@@ -1,5 +1,6 @@
 import type { ThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
 import { detectThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
+import type { ThinkingLevelMap } from '@mariozechner/pi-ai'
 
 export type CustomEndpointInput = 'text' | 'image'
 
@@ -98,11 +99,26 @@ export function normalizeCustomEndpointModelEntry(model: CustomEndpointModelConf
  * - `unknown`: no thinking parameters are sent at all (identical to the
  *   pre-POO-435 behavior) — we do not guess parameter shapes for models we
  *   have not verified.
+ *
+ * `thinkingLevelMap` (review H1): without it pi-ai's `getSupportedThinkingLevels`
+ * treats `xhigh` as unsupported and `clampThinkingLevel` silently downgrades
+ * Polo `max`/`xhigh` to `high` at session creation, `setThinkingLevel` and
+ * every request. Declared wire values are exactly those the real gateway
+ * accepted: deepseek `reasoning_effort` 'low'/'medium'/'high' (2026-12-18
+ * probe, HTTP 200) and 'xhigh' (re-probed 2026-12-20, HTTP 200). pi's
+ * `minimal` was never verified against the gateway (and no Polo level maps
+ * to it), so it is declared unsupported (`null`) and clamps up to `low`
+ * predictably instead of leaking an unverified wire value. `off` stays
+ * unmapped: pi-ai sends it as `thinking: { type: 'disabled' }` without a
+ * `reasoning_effort`. The glm/zai format ignores map values on the wire
+ * (`enable_thinking` on/off only), but the map still declares `xhigh`
+ * supported so Polo `max` is not downgraded in session state.
  */
 function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
   reasoning: boolean
   compat?: { thinkingFormat: 'deepseek' | 'zai'; requiresReasoningContentOnAssistantMessages?: boolean }
-}, 'reasoning' | 'compat'> {
+  thinkingLevelMap?: ThinkingLevelMap
+}, 'reasoning' | 'compat' | 'thinkingLevelMap'> {
   switch (family) {
     case 'deepseek':
       return {
@@ -111,6 +127,7 @@ function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
           thinkingFormat: 'deepseek',
           requiresReasoningContentOnAssistantMessages: true,
         },
+        thinkingLevelMap: { minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
       }
     case 'glm':
       return {
@@ -118,6 +135,9 @@ function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
         // glm ignores enable_thinking: false upstream — levels cannot be
         // turned down on this family (2026-12-20 staging probe).
         compat: { thinkingFormat: 'zai' },
+        // Wire values are irrelevant for zai (enable_thinking on/off only);
+        // the map exists so pi-ai declares xhigh (Polo max) supported.
+        thinkingLevelMap: { minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
       }
     case 'unknown':
       return { reasoning: false }
