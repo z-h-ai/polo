@@ -59,8 +59,160 @@ export const THINKING_LEVELS: readonly ThinkingLevelDefinition[] = [
   { id: 'max', nameKey: 'thinking.max', descriptionKey: 'thinking.maxDesc' },
 ] as const;
 
-/** Default thinking level for new sessions when workspace has no default */
-export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'medium';
+/**
+ * Built-in default thinking level for sessions with no caller-specified level
+ * and no backend thinking policy (POO-435: thinking stays ON at maximum).
+ */
+export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'max';
+
+/**
+ * How a custom-endpoint model family expects thinking to be sent on the wire
+ * (POO-435). Verified against the staging gateway on 2026-12-20:
+ * - `deepseek`: pi-ai sends `thinking: { type: 'enabled' | 'disabled' }` plus
+ *   `reasoning_effort` when thinking is on, and requires a `reasoning_content`
+ *   placeholder on historical assistant messages.
+ * - `glm`: pi-ai sends `enable_thinking`. NOTE: the upstream glm gateway
+ *   IGNORES `enable_thinking: false`, so the glm family cannot be turned down
+ *   — non-off levels and off both end up thinking. Do not try to force it off.
+ * - `unknown`: no thinking parameters are sent (same as before POO-435).
+ */
+export type ThinkingFamily = 'deepseek' | 'glm' | 'unknown';
+
+/**
+ * Detect the thinking-parameter family from a model id. The Polo gateway
+ * addresses every vendor through the same base URL, so the family can only be
+ * judged from the model id itself (never from the endpoint).
+ */
+export function detectThinkingFamily(modelId: string): ThinkingFamily {
+  const bare = (modelId || '').toLowerCase();
+  if (bare.startsWith('pi/')) return detectThinkingFamily(bare.slice(3));
+  if (bare.startsWith('deepseek')) return 'deepseek';
+  if (bare.startsWith('glm')) return 'glm';
+  return 'unknown';
+}
+
+/**
+ * Backend-administered thinking policy (POL-398 contract). Arrives as an
+ * optional top-level `thinkingPolicy` field on the admin llm-connections
+ * response; absence means "no policy" and the built-in default applies.
+ */
+export interface ThinkingPolicy {
+  version: 1;
+  /** Level used when neither the caller nor a per-model entry matches. */
+  defaultLevel: ThinkingLevel;
+  /** Per-model-id level overrides (exact model id keys). */
+  models?: Record<string, ThinkingLevel>;
+  /** Whether callers (app / automations) may pin a level. Default: denied. */
+  callerOverride?: 'allowed' | 'denied';
+  /** When present with callerOverride 'allowed', only these levels may be pinned. */
+  callerAllowedLevels?: ThinkingLevel[];
+}
+
+/** Built-in policy shape used when the backend sends none. */
+export const DEFAULT_THINKING_POLICY: ThinkingPolicy = {
+  version: 1,
+  defaultLevel: DEFAULT_THINKING_LEVEL,
+};
+
+/**
+ * Leniently parse a raw `thinkingPolicy` value from the admin response.
+ * An invalid policy (not an object, `version` !== 1, missing/invalid levels,
+ * malformed maps) counts as NO policy and returns undefined — the built-in
+ * default applies. Nothing is thrown.
+ */
+export function parseThinkingPolicy(raw: unknown): ThinkingPolicy | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (record.version !== 1) return undefined;
+  const defaultLevel = normalizeThinkingLevel(record.defaultLevel);
+  if (!defaultLevel) return undefined;
+  let models: Record<string, ThinkingLevel> | undefined;
+  if (record.models !== undefined) {
+    if (typeof record.models !== 'object' || record.models === null || Array.isArray(record.models)) return undefined;
+    models = {};
+    for (const [modelId, level] of Object.entries(record.models)) {
+      const normalized = normalizeThinkingLevel(level);
+      if (!normalized) return undefined;
+      models[modelId] = normalized;
+    }
+  }
+  let callerOverride: ThinkingPolicy['callerOverride'] | undefined;
+  if (record.callerOverride !== undefined) {
+    if (record.callerOverride !== 'allowed' && record.callerOverride !== 'denied') return undefined;
+    callerOverride = record.callerOverride;
+  }
+  let callerAllowedLevels: ThinkingLevel[] | undefined;
+  if (record.callerAllowedLevels !== undefined) {
+    if (!Array.isArray(record.callerAllowedLevels)) return undefined;
+    callerAllowedLevels = [];
+    for (const level of record.callerAllowedLevels) {
+      const normalized = normalizeThinkingLevel(level);
+      if (!normalized) return undefined;
+      callerAllowedLevels.push(normalized);
+    }
+  }
+  return {
+    version: 1,
+    defaultLevel,
+    ...(models ? { models } : {}),
+    ...(callerOverride ? { callerOverride } : {}),
+    ...(callerAllowedLevels ? { callerAllowedLevels } : {}),
+  };
+}
+
+/**
+ * Whether a caller-specified level may be pinned under the given policy:
+ * `callerOverride` must be 'allowed' and, when `callerAllowedLevels` is
+ * given, the level must be in that set.
+ */
+export function isCallerLevelAllowed(policy: ThinkingPolicy, level: ThinkingLevel): boolean {
+  if (policy.callerOverride !== 'allowed') return false;
+  if (policy.callerAllowedLevels === undefined) return true;
+  return policy.callerAllowedLevels.includes(level);
+}
+
+/**
+ * Whether a stored session level is the OLD built-in default. Since 2026-06
+ * (POL-48) no UI could set 'medium' deliberately, so a stored 'medium' is
+ * treated as "unspecified" and re-resolved under the current rules.
+ */
+export function isLegacyDefaultThinkingLevel(level: unknown): boolean {
+  return level === 'medium';
+}
+
+/** Inputs for {@link resolveEffectiveThinkingLevel}; unknown fields are tolerated. */
+export interface EffectiveThinkingLevelInput {
+  /** Model id the session will run (for per-model policy entries). */
+  modelId?: string;
+  /** Caller-specified level (app / automation via the SDK); unknown values are ignored. */
+  callerLevel?: unknown;
+  /** Raw backend policy; invalid values count as no policy. */
+  policy?: unknown;
+}
+
+/**
+ * The ONE resolution rule for a session's effective thinking level (POO-435):
+ *
+ * 1. No valid policy: a caller-specified level wins; otherwise the built-in
+ *    default ({@link DEFAULT_THINKING_LEVEL}, 'max').
+ * 2. Valid policy: a caller-specified level wins when the policy allows
+ *    caller overrides and the level is in the allowed set; otherwise the
+ *    policy's per-model level, then the policy's default level.
+ * 3. An invalid policy counts as no policy.
+ */
+export function resolveEffectiveThinkingLevel(input: EffectiveThinkingLevelInput): ThinkingLevel {
+  const callerLevel = normalizeThinkingLevel(input.callerLevel);
+  const policy = parseThinkingPolicy(input.policy);
+  if (policy && callerLevel !== undefined && isCallerLevelAllowed(policy, callerLevel)) {
+    return callerLevel;
+  }
+  if (policy) {
+    const modelLevel = input.modelId !== undefined ? policy.models?.[input.modelId] : undefined;
+    if (modelLevel) return modelLevel;
+    return policy.defaultLevel;
+  }
+  return callerLevel ?? DEFAULT_THINKING_LEVEL;
+}
 
 /**
  * Map ThinkingLevel to Anthropic SDK effort parameter.

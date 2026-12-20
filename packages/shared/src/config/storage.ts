@@ -23,8 +23,8 @@ import { CONFIG_DIR } from './paths.ts';
 import type { StoredAttachment, StoredMessage } from '@polo-ai/core/types';
 import type { Plan } from '../agent/plan-types.ts';
 import type { PermissionMode } from '../agent/mode-manager.ts';
-import type { ThinkingLevel } from '../agent/thinking-levels.ts';
-import { isValidThinkingLevel, normalizeThinkingLevel } from '../agent/thinking-levels.ts';
+import type { ThinkingLevel, ThinkingPolicy } from '../agent/thinking-levels.ts';
+import { DEFAULT_THINKING_LEVEL, isValidThinkingLevel, normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
 import { type ConfigDefaults, type ContextOnDemandSetting } from './config-defaults-schema.ts';
 import { isValidThemeFile } from './validators.ts';
@@ -85,6 +85,10 @@ export interface StoredConfig {
   llmConnections?: LlmConnection[];
   defaultLlmConnection?: string;  // Slug of default connection for new sessions
   defaultThinkingLevel?: ThinkingLevel;  // App-level default thinking level for new sessions
+  // POO-435: backend thinking policy synced from Admin (POL-398 contract).
+  // Invalid payloads never land here — sync stores parseThinkingPolicy() output
+  // only, so an absent/invalid policy falls back to the built-in default.
+  adminThinkingPolicy?: ThinkingPolicy;
 
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
@@ -240,7 +244,8 @@ export const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     errorReportingEnabled: true,
   },
   workspaceDefaults: {
-    thinkingLevel: 'medium',
+    // POO-435: thinking stays ON at maximum when nothing else is configured.
+    thinkingLevel: 'max',
     // POO-363 规则 01: fallback mirrors the bundled config-defaults.json via
     // the shared constants (single fallback source).
     permissionMode: DEFAULT_PERMISSION_MODE,
@@ -3202,7 +3207,28 @@ export function getDefaultThinkingLevel(): ThinkingLevel {
     if (normalized) return normalized;
   }
   const defaults = loadConfigDefaults();
-  return normalizeThinkingLevel(defaults.workspaceDefaults.thinkingLevel) ?? 'medium';
+  return normalizeThinkingLevel(defaults.workspaceDefaults.thinkingLevel) ?? DEFAULT_THINKING_LEVEL;
+}
+
+/**
+ * POO-435: the backend-administered thinking policy consumed by session level
+ * resolution. Written by the admin connection sync (optional top-level
+ * `thinkingPolicy` field on the llm-connections response); an invalid or
+ * absent policy clears the stored value so the built-in default applies.
+ */
+export function getAdminThinkingPolicy(): ThinkingPolicy | undefined {
+  const config = loadStoredConfig();
+  return config?.adminThinkingPolicy;
+}
+
+export function setAdminThinkingPolicy(policy: ThinkingPolicy | undefined): void {
+  updateStoredConfig(config => {
+    if (policy) {
+      config.adminThinkingPolicy = policy;
+    } else {
+      delete config.adminThinkingPolicy;
+    }
+  });
 }
 
 /**
