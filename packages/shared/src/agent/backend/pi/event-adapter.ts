@@ -97,9 +97,10 @@ export class PiEventAdapter extends BaseEventAdapter {
   private hasEmittedFinalText: boolean = false;
 
   // POO-436: whether a thinking stretch is currently open. `thinking_start`
-  // opens it, `thinking_end` / `text_start` / message end / abort / error
-  // close it — exactly one `end` per open stretch, and `thinking_delta` never
-  // produces any event (its text must never leave the adapter).
+  // opens it, `thinking_end` / `text_start` / the first `toolcall_start` /
+  // `toolcall_delta` / message end / abort / error close it — exactly one
+  // `end` per open stretch, and `thinking_delta` never produces any event
+  // (its text must never leave the adapter).
   private thinkingActive: boolean = false;
 
   // Sub-turnId isolation for tool calls within a single Pi turn
@@ -443,6 +444,15 @@ export class PiEventAdapter extends BaseEventAdapter {
         } else if (amEvent.type === 'text_start') {
           // Text starting means the model left the thinking block — close the
           // stretch even if a `thinking_end` was dropped by the provider.
+          yield* this.endThinkingActivity();
+        } else if (amEvent.type === 'toolcall_start' || amEvent.type === 'toolcall_delta') {
+          // POO-436 (review): pi-ai's openai-completions stream only emits
+          // `thinking_end` when the WHOLE stream finishes. A stretch followed
+          // directly by tool-call argument generation (no text in between)
+          // would otherwise keep the timer running while the model writes
+          // tool args — tens of seconds of over-counted thinking on large
+          // Write/Edit calls. Close on the first toolcall event; later
+          // deltas are no-ops.
           yield* this.endThinkingActivity();
         }
         if (amEvent.type === 'text_delta' && amEvent.delta) {

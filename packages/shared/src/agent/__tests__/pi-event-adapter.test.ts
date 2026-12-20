@@ -334,6 +334,49 @@ describe('PiEventAdapter', () => {
       expect(events[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
     });
 
+    it('should close the stretch when tool-call args stream with no text in between', () => {
+      // openai-completions shape: thinking flows, then the model goes straight
+      // into tool-call argument generation (no `thinking_end`, no `text_start`
+      // until the whole stream finishes). The stretch must close on the FIRST
+      // toolcall event so the timer stops while the args stream in.
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_delta', delta: SECRET_THINKING },
+      } as any));
+
+      const onToolcallStart = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'toolcall_start' },
+      } as any));
+      const onToolcallDelta = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'toolcall_delta', delta: '{"file_path":' },
+      } as any));
+      const onMessageEnd = collect(adapter.adaptEvent({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          stopReason: 'toolUse',
+          content: [{ type: 'toolCall', id: 'call_1', name: 'write', arguments: { file_path: '/x.ts' } }],
+        },
+      } as any));
+
+      // Exactly one end, emitted on the first toolcall event…
+      expect(onToolcallStart).toHaveLength(1);
+      expect(onToolcallStart[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
+      // …nothing on the following deltas…
+      expect(onToolcallDelta).toHaveLength(0);
+      // …and no duplicate end at message_end.
+      expect(onMessageEnd.filter(e => e.type === 'thinking_activity')).toHaveLength(0);
+      // No thinking text escaped through any of the emitted events.
+      expect(JSON.stringify([...onToolcallStart, ...onToolcallDelta, ...onMessageEnd])).not.toContain(SECRET_THINKING);
+    });
+
     it('should close the stretch on message_end with stopReason aborted', () => {
       collect(adapter.adaptEvent({ type: 'turn_start' } as any));
       collect(adapter.adaptEvent({
