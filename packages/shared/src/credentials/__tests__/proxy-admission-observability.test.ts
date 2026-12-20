@@ -102,7 +102,7 @@ const admissionRecords = () => diagLines()
   .filter(row => row.event === 'credential_proxy_admission')
 
 const lease = () => ({
-  providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+  providerCorrelation: { header: 'X-Polo-Request-Id' as const, nonce: 'a'.repeat(32) },
   assertCurrent() {},
   async stage() {},
   async settle() {},

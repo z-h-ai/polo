@@ -6,6 +6,11 @@ import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing
  * minute, and no admission decision ever rides a stale answer for longer. */
 const CAPABILITY_TTL_MS = 60_000
 
+export interface AssistantBillingCapabilityCacheOptions {
+  now?: () => number
+  ttlMs?: number
+}
+
 export interface AssistantBillingCapabilityCache {
   (scope: AssistantBillingJournalScope): Promise<AssistantBillingCapabilities>
   /** POO-409 review H1: drop one identity's cached answer immediately. A v2
