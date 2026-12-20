@@ -116,7 +116,11 @@ export function normalizeCustomEndpointModelEntry(model: CustomEndpointModelConf
  */
 function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
   reasoning: boolean
-  compat?: { thinkingFormat: 'deepseek' | 'zai'; requiresReasoningContentOnAssistantMessages?: boolean }
+  compat?: {
+    thinkingFormat: 'deepseek' | 'zai'
+    requiresReasoningContentOnAssistantMessages?: boolean
+    supportsDeveloperRole?: boolean
+  }
   thinkingLevelMap?: ThinkingLevelMap
 }, 'reasoning' | 'compat' | 'thinkingLevelMap'> {
   switch (family) {
@@ -126,6 +130,11 @@ function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
         compat: {
           thinkingFormat: 'deepseek',
           requiresReasoningContentOnAssistantMessages: true,
+          // Review H2: pi-ai's URL auto-detection marks our gateway shape as
+          // supporting the `developer` role, which flips the system prompt to
+          // role "developer" once reasoning is on. That shape was never
+          // verified against the gateway — pin the classic `system` role.
+          supportsDeveloperRole: false,
         },
         thinkingLevelMap: { minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
       }
@@ -134,7 +143,11 @@ function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
         reasoning: true,
         // glm ignores enable_thinking: false upstream — levels cannot be
         // turned down on this family (2026-12-20 staging probe).
-        compat: { thinkingFormat: 'zai' },
+        compat: {
+          thinkingFormat: 'zai',
+          // Same reason as deepseek: keep the system prompt role "system".
+          supportsDeveloperRole: false,
+        },
         // Wire values are irrelevant for zai (enable_thinking on/off only);
         // the map exists so pi-ai declares xhigh (Polo max) supported.
         thinkingLevelMap: { minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },

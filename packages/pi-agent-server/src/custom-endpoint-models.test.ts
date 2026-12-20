@@ -213,6 +213,7 @@ describe('POO-435 wire bodies per thinking family', () => {
   async function captureRequestBody(modelDef: ReturnType<typeof buildCustomEndpointModelDef>, options: {
     reasoning?: string
     withAssistantHistory?: boolean
+    withSystemPrompt?: boolean
   }): Promise<Record<string, unknown>> {
     const bodies = installCaptureFetch()
     const model = {
@@ -228,7 +229,10 @@ describe('POO-435 wire bodies per thinking family', () => {
     }
     const stream = streamSimple(
       model as Parameters<typeof streamSimple>[0],
-      { messages } as unknown as Parameters<typeof streamSimple>[1],
+      {
+        ...(options.withSystemPrompt ? { systemPrompt: 'You are a helpful assistant.' } : {}),
+        messages,
+      } as unknown as Parameters<typeof streamSimple>[1],
       { apiKey: 'test-key', ...(options.reasoning ? { reasoning: options.reasoning } : {}) } as Parameters<typeof streamSimple>[2],
     )
     for await (const event of stream) {
@@ -315,6 +319,23 @@ describe('POO-435 wire bodies per thinking family', () => {
       expect(body.thinking).toBeUndefined()
       expect(body.enable_thinking).toBeUndefined()
       expect(body.reasoning_effort).toBeUndefined()
+    }
+  })
+
+  it('system prompt keeps role "system" with reasoning on (no developer role)', async () => {
+    // Review H2: pi-ai's URL auto-detection resolves supportsDeveloperRole:true
+    // for our gateway shape, which flips the system prompt to role "developer"
+    // once reasoning is on — a shape never verified against the gateway. Both
+    // enabled families pin supportsDeveloperRole:false in compat.
+    for (const id of ['deepseek-flash', 'glm-5.3-flash']) {
+      const body = await captureRequestBody(buildCustomEndpointModelDef(id), {
+        reasoning: 'xhigh',
+        withSystemPrompt: true,
+      })
+      const messages = body.messages as Array<Record<string, unknown>>
+      expect(messages[0]!.role).toBe('system')
+      expect(messages[0]!.content).toBe('You are a helpful assistant.')
+      expect(messages.some(m => m.role === 'developer')).toBe(false)
     }
   })
 })
