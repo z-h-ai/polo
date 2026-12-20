@@ -26,7 +26,7 @@
     "scene_extraction_exit": 0,
     "sources": {
       "build.py": "d8aba68ef7555faec5e43035f5534caf43b8efd2db6fd5cae152920782e2788b",
-      "entries/baseline.css": "3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6",
+      "entries/baseline.css": "0faa33102eb7bc98ef37c6ceb946abd26499219d2dc65020100e9377799ac9ad",
       "entries/baseline.html": "262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc",
       "entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
       "entries/fixtures.tsx": "0e2062a7cd4d8c9d1a401dccc25c37a20c6d668acba052df7caae3db5a0dd206",
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "5deb18bf873ab4c15f62c03e749a36264f1034706fd2c5d4be2b12a69b5552ec",
+  "input_fingerprint": "3c792c4214f6a253d8024b4bcddc61afebbb48e13e2636d88b79135a096500d6",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -324,7 +324,7 @@
     "repo_files": {
       ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css": "f5989b11a9d848ae4d0d5471b6bdb70ef9bf3c3a40e1a40990b343af84387c32",
       ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css": "bc79a2fd45716f24db61289bd1c286ab03069667534f580411a2ab8a37b89eb3",
-      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css": "3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css": "0faa33102eb7bc98ef37c6ceb946abd26499219d2dc65020100e9377799ac9ad",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.html": "262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "0e2062a7cd4d8c9d1a401dccc25c37a20c6d668acba052df7caae3db5a0dd206",
@@ -348,6 +348,7 @@
       "apps/electron/resources/themes/tokyo-night.json": "d3d80a8320fe8a625ca85cfc9c0a7380100a91e7730c8a317812a1c3381023ae",
       "apps/electron/resources/themes/vitesse.json": "fb46aa74800bbe47d7c0b71372887fdcbbd9b55ef538750d905af49ad6c89b39",
       "apps/electron/src/renderer/App.tsx": "9794d5eb35da52ee998184236052940321ee5f49a7507daf061a104699337bc5",
+      "apps/electron/src/renderer/__tests__/muted-foreground-contrast.test.ts": "dafde7fc4a51e36628fff776170e23ce16b8811e6d318d50566fd11e342457dd",
       "apps/electron/src/renderer/actions/definitions.ts": "3c0ced0dc0aa2526ef659522da4b8003cd9c6f250443585fdc06c0b275ec50c0",
       "apps/electron/src/renderer/actions/index.ts": "34d93cbb4e011daf08d3f9449eebefe54e83ecb327c5ca3d497e0b7711c12bf9",
       "apps/electron/src/renderer/actions/keybinding-context.ts": "b7c8a1808c00fcbbcacb842acc893c0d9ed69e5068043ec1a82a9e834bff2695",
@@ -1152,6 +1153,7 @@
       "apps/electron/src/renderer/hooks/useWorkbenchReady.ts": "204e8d5dbba8cdd01497923874a66738c043af632642a6e7285c085a55540fb6",
       "apps/electron/src/renderer/hooks/useWorkspaceIcon.ts": "bf7016c0d7c849ce193b08cf402e4d787288d484a98bbdb27eb0997dd4f69b4d",
       "apps/electron/src/renderer/index.css": "c452a2bf2200a075b4d3a2934cc2785ed7c8446918aaf8b2d6911440d4eb2da6",
+      "apps/electron/src/renderer/lib/__tests__/client-workbench-style.test.ts": "2056e631a23adc7701fb33bb46647d215674a367e06aaa6895b71ee19a4674e8",
       "apps/electron/src/renderer/lib/admin-auth-failure.ts": "6bad3df713ba1bde971b42ebb3abc5cc2e878c402a502811d66133fbcea409b5",
       "apps/electron/src/renderer/lib/admin-console-session.ts": "72a630104c99f3ca7cbcf951dd37251450273328bb16ac55a80474beba8e7c0b",
       "apps/electron/src/renderer/lib/chat-billing-error.ts": "9621fd4f48239e031f33e8ee39c4561f4464cb4c562c1f3ed0ad1dad539ef0d1",
@@ -1356,6 +1358,7 @@
       "packages/shared/src/colors/resolve.ts": "1ea4cda98d28f5263685e050aa05376e7e584fa2bfa189be0977042e31cf51f7",
       "packages/shared/src/colors/types.ts": "17e5d908feb4f6bcdd712dad2f44ec04eff989714d3cedabd15579ccc2cded3a",
       "packages/shared/src/colors/validate.ts": "ea03f0b3f18cb8e0315aa19a945994c7df2679a5c22f75c9cb70c96b80bc8107",
+      "packages/shared/src/config/__tests__/theme-muted-contrast.test.ts": "b1c0a67aa1a48c564ae3dddeb82a356bbd3f0807b7c7f9ea6209f7d909258f70",
       "packages/shared/src/config/home-quick-access.ts": "b5268f9996ceb8962f0c63d9d34374fb22866df88f74c204eb760555ac3f0671",
       "packages/shared/src/config/llm-connections.ts": "1e33207e67b845ae2213a977ff5b1c57760f215424cd14fe30af9431d2450152",
       "packages/shared/src/config/models.ts": "224e417638b70447745a5df96c8466413b799fee4295f22e7a3142823c7761f3",
@@ -1682,7 +1685,8 @@
       "packages/ui/src/lib/open-external-url.ts": "e2574ab6cc207999684d549c83db501f0abd8303d8a4bd1f12872e8744952072",
       "packages/ui/src/lib/tool-parsers.ts": "a172c25e807af56fa203bffd232a92f6bfce3586b20b79a854039201c6d671be",
       "packages/ui/src/lib/useThrottledValue.ts": "6d2bcc414a0c481d86a78b577e44d686fec9fb786c2f551f24fab75fbcdbe36e",
-      "packages/ui/src/lib/utils.ts": "9c8ddf766cf82faca1b327279ff00ee78b8a9ec3af55de3ec9626de85f1026ff"
+      "packages/ui/src/lib/utils.ts": "9c8ddf766cf82faca1b327279ff00ee78b8a9ec3af55de3ec9626de85f1026ff",
+      "packages/ui/src/styles/index.css": "5b480123e919c76acfebef613b55f85c1cdf2d6ca58b309c6d43d83abf355a6c"
     }
   },
   "scenes": [
@@ -1864,24 +1868,9 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "45a2e4a189007c493d864b201ecd59c734c11691",
+    "head": "911ed6f95421d4f774a71a25c6df7df736bdcd8f",
     "head_dirty": [
-      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
-      "apps/electron/resources/themes/default.json",
-      "apps/electron/src/renderer/components/app-shell/AppShell.tsx",
-      "apps/electron/src/renderer/components/app-shell/PanelStackContainer.tsx",
-      "apps/electron/src/renderer/components/app-shell/TopBar.tsx",
-      "apps/electron/src/renderer/components/app-shell/__tests__/category-nav-overlay.interaction.isolated.ts",
-      "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts",
-      "apps/electron/src/renderer/components/app-shell/session-list-layout.ts",
-      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx",
-      "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.continue-card.interaction.isolated.ts",
-      "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.projects.interaction.isolated.ts",
-      "apps/electron/src/renderer/index.css",
-      "apps/electron/src/renderer/lib/client-workbench-style.ts",
-      "packages/shared/src/config/theme.ts",
-      "packages/ui/src/components/chat/TurnCard.tsx",
-      "packages/ui/src/components/chat/__tests__/TurnCard.quiet-paper-face.isolated.ts"
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

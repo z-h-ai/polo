@@ -146,3 +146,15 @@ Tailwind 刻度类回落到 Tailwind 自带值——TopBar 的 `rounded-md`（�
 本轮其余修正项不出图（矩阵行为、主题派生数值、`bg-surface` 桥接、
 `client-workbench-style` 次要文字跟随、浮层交互由单测/契约测试覆盖）；
 Haze 半透明纸底与浮层真机观感仍留给隔离实例验收。
+
+复审收尾的设计工具维护（同日）：首轮复检 `prototype_refresh.py --check`
+两个边界报 `unreviewed-input-changes`——4 个被 WATCH 前缀覆盖却从未进基线
+输入收集的路径（renderer 根 `__tests__` 与 `lib/__tests__` 的两个令牌契约
+测试、shared 的 theme 派生契约测试、`packages/ui/src/styles/index.css`）。
+裁定不放宽 WATCH 规则，按既有机制在 `tools/source-baseline/entries/
+baseline.css` 逐一 `@source` 登记这 4 个路径（组件目录测试之所以在 known
+里，正因 index.css 的扫描清单枚举了 components/contexts/… 树；本次按文件
+而非目录登记，避免把数十个基线不消费的同目录测试扫进来）。绑定刷新后
+再生：`check_design_system.py`、`build.py --check` 与两个边界的
+`prototype_refresh.py --check` 全部 exit 0（status current），
+`scripts/__tests__/test_prototype_refresh.py` 30 用例全过。
