@@ -51,6 +51,17 @@ const ASSISTANT_BILLING_SWEEP_DEADLINE_MS = 10_000
  * backstop that finally releases the run's in-flight admission slot. */
 const ASSISTANT_BILLING_FINISH_RETRY_CAP = 10
 
+/** POO-409 re-review N2: how long one admission may wait on the interface-
+ * discovery probe before treating it as failed. A hung `/api/auth/config` must
+ * not hold every admission on the full request deadline — a lost race rides
+ * the all-false capability set (the legacy two-step), exactly like a failed
+ * probe. */
+const ASSISTANT_BILLING_PROBE_TIMEOUT_MS = 3_000
+/** POO-409 re-review N2: how long one billing identity remembers a failed or
+ * timed-out probe, so a hung endpoint does not re-charge every admission the
+ * same wait. Short by design: after the window the next attempt probes again. */
+const ASSISTANT_BILLING_PROBE_FAILURE_TTL_MS = 10_000
+
 /** POO-256: quarantines (rejected/conflict) were completely invisible — one
  * bounded diag line makes them observable. POO-247: the event shape is built
  * by the shared `buildBillingQuarantineDiagEvent` so both recovery paths write
@@ -408,6 +419,42 @@ export class AssistantBillingCoordinator {
   private retireTrackedRun(runId: string): void {
     for (const runs of this.sessionRegistries) runs.retire(runId)
   }
+  /** POO-409 re-review N2: identities whose last probe failed or timed out,
+   * with the earliest retry instant. In-memory per coordinator (a fresh
+   * transport binding is a new channel anyway). */
+  private readonly probeFailures = new Map<string, number>()
+  /** POO-409 re-review N2: race the interface-discovery probe against a short
+   * deadline. A lost race (a hung `/api/auth/config`) is treated exactly like
+   * a failed probe — the all-false capability set sends the attempt down the
+   * legacy two-step — instead of holding every admission on the full request
+   * deadline. The failure is negatively cached per billing identity for a
+   * short window; a success (or an expired window) clears it. The losing probe
+   * is left running: its answer still populates the transport's own bounded
+   * cache for whoever waits on it. Never throws. */
+  private async probeCapabilities(transport: AssistantBillingTransport, scope: AssistantBillingJournalScope, context?: ManagedBillingContext): Promise<AssistantBillingCapabilities> {
+    const allFalse: AssistantBillingCapabilities = { preparation: false, recovery: false, settlement: false }
+    if (!transport.capabilities) return allFalse
+    const key = `${scope.adminOrigin}\n${scope.accountId}`
+    const failedUntil = this.probeFailures.get(key)
+    if (failedUntil !== undefined && this.now() < failedUntil) return allFalse
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const capabilities = await Promise.race([
+        transport.capabilities(scope, context),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('Assistant capability probe timed out')), ASSISTANT_BILLING_PROBE_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+      this.probeFailures.delete(key)
+      return capabilities
+    } catch {
+      this.probeFailures.set(key, this.now() + ASSISTANT_BILLING_PROBE_FAILURE_TTL_MS)
+      return allFalse
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
   hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean, runs?: AssistantBillingSessionRunRegistry): AssistantBillingHooks {
     const scope = { ...originalScope }
     const assertCurrent = () => { if (!isCurrent()) throw new Error('Original assistant billing scope changed') }
@@ -424,14 +471,17 @@ export class AssistantBillingCoordinator {
       // negotiates the legacy two-step.
       // POO-409 review M3: a FAILED probe (network error, non-2xx such as a
       // 429, timeout, unparsable payload) is not an answer about the
-      // deployment's contract — it must not fail the admission. Fall back to
-      // the all-false capability set and run the legacy two-step; failures are
-      // never cached, so the next attempt probes again. A client abort still
-      // surfaces: the assertActive below re-checks the signal right after.
+      // deployment's contract — it must not fail the admission. It rides the
+      // all-false capability set and the legacy two-step. POO-409 re-review
+      // N2: the probe is additionally raced against a short deadline (a hung
+      // config endpoint loses the race and is treated exactly like a failed
+      // probe) and a failure is negatively cached for a short window, so a
+      // hung endpoint does not re-charge every admission the same wait. A
+      // client abort still surfaces: the assertActive below re-checks the
+      // signal right after.
       let capabilities: AssistantBillingCapabilities = { preparation: false, recovery: false, settlement: false }
       if (transport.capabilities) {
-        try { capabilities = await transport.capabilities(scope, context) }
-        catch { capabilities = { preparation: false, recovery: false, settlement: false } }
+        capabilities = await this.probeCapabilities(transport, scope, context)
       }
       const combined = Boolean(transport.prepare) && capabilities.preparation
       // POO-409 W7: negotiated once per attempt while the capability cache is
