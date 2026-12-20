@@ -10,7 +10,7 @@ import { windowWorkspaceIdAtom } from './atoms/sessions'
 import { BootFallbackNotice } from './components/BootFallbackNotice'
 import { Toaster } from '@/components/ui/sonner'
 import { loadChunkWithFreshUrl } from '@polo-ai/ui'
-import { setupI18nLazy, DEFAULT_UI_LANGUAGE } from '@polo-ai/shared/i18n'
+import { setupI18nLazy, DEFAULT_UI_LANGUAGE, i18n } from '@polo-ai/shared/i18n'
 import { preloadPinyinMatcher } from '@polo-ai/shared/search'
 import { initReactI18next } from 'react-i18next'
 import { renderFatalI18nBootError, reportPostSettleBootFailure } from './lib/i18n-boot-fatal'
@@ -85,6 +85,18 @@ function Root() {
 // A rejected promise (review item 6: neither language loadable) mounts
 // nothing and renders the fatal bilingual page instead.
 void i18nReady.then(() => {
+  // POO-391 U6 (裁决 4): sync the UI language to the main process once at
+  // startup, so the native app menu (macOS) and other main-process copy are
+  // in the interface language from the first frame — not only after the first
+  // explicit switch. Cosmetic sync only: failure stays silent, startup goes on.
+  try {
+    void Promise.resolve(
+      window.electronAPI?.changeLanguage?.(i18n.resolvedLanguage ?? storedLanguage ?? DEFAULT_UI_LANGUAGE),
+    ).catch(() => {})
+  } catch {
+    // never block startup on a cosmetic sync
+  }
+
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <RootErrorBoundary>
