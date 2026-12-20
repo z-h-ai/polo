@@ -18,7 +18,7 @@
  * assistant's compact settings.
  */
 
-import { Suspense, useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtom, useAtomValue, useStore } from 'jotai'
 import { ArrowLeft } from 'lucide-react'
@@ -96,11 +96,13 @@ function SettingsTabContentInner() {
   // Compact drills straight into the landing subpage; desktop shows both columns.
   // POO-391 U0: drilled lives in settingsTabDrilledAtom so a leave guard can
   // replay an intercepted 返回 through a plain atom write (the hosts are
-  // frozen after U0). Seed on mount / drop on unmount keeps the lifetime of
-  // the local state this replaces.
+  // frozen after U0). Seeding uses useLayoutEffect — a passive effect would
+  // paint one frame of the category list in compact mode before flipping to
+  // the detail page (useState(isCompact) seeded synchronously pre-POO-391).
+  // Drop on unmount keeps the lifetime of the local state this replaces.
   const [drilled, setDrilled] = useAtom(settingsTabDrilledAtom)
   const initialIsCompactRef = useRef(isCompact)
-  useEffect(() => {
+  useLayoutEffect(() => {
     setDrilled(initialIsCompactRef.current)
     return () => { setDrilled(false) }
   }, [setDrilled])

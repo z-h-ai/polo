@@ -12,7 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement, type ReactNode } from 'react'
+import { createElement, useLayoutEffect, type ReactNode } from 'react'
 import { getDefaultStore } from 'jotai'
 import { I18nextProvider } from 'react-i18next'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
@@ -82,6 +82,21 @@ function CloseProbe() {
   return null
 }
 
+/**
+ * First-paint probe: reads the drill atom in its own useLayoutEffect. React
+ * runs layout effects tree-order, so as the LAST sibling this runs AFTER
+ * SettingsTabContentInner's layout effect — pre-paint by contract. With the
+ * useLayoutEffect seeding the atom is already seeded here; a passive-effect
+ * seeding (the list-flash bug) would still read `false` at this point.
+ */
+let firstPaintDrilled: boolean | null = null
+function FirstPaintProbe() {
+  useLayoutEffect(() => {
+    firstPaintDrilled = getDefaultStore().get(settingsTabDrilledAtom)
+  }, [])
+  return null
+}
+
 function Host(): ReactNode {
   return createElement(I18nextProvider, {
     i18n,
@@ -94,6 +109,7 @@ function Host(): ReactNode {
           children: [
             createElement(SettingsTabContent, { key: 'settings-body' }),
             createElement(CloseProbe, { key: 'close-probe' }),
+            createElement(FirstPaintProbe, { key: 'first-paint-probe' }),
           ],
         }),
       }),
@@ -152,6 +168,7 @@ beforeEach(async () => {
   store.set(openTabsAtom, [POLO_TAB, SETTINGS_TAB])
   store.set(activeTabIdAtom, SETTINGS_TAB_ID)
   guardCalls = []
+  firstPaintDrilled = null
   compactViewport = false
   installMatchMedia()
   Object.defineProperty(window, 'electronAPI', {
@@ -280,5 +297,32 @@ describe('settings leave guard: guard registered (leave held, intent forwarded)'
     expect(guardCalls).toEqual([])
     expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === webappTab.id)).toBe(false)
     expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)).toBe(true)
+  })
+})
+
+describe('settings compact first paint (POO-391 U0 fix)', () => {
+  it('a compact mount seeds the drill state pre-paint — detail page from the FIRST committed frame', async () => {
+    compactViewport = true
+    installMatchMedia()
+    render(createElement(Host))
+    await screen.findByTestId('page-stub')
+
+    // The probe (later sibling, useLayoutEffect) runs pre-paint, after the
+    // seeding effect: the atom must ALREADY be seeded true, i.e. the compact
+    // surface flips to the detail page before anything can paint — no
+    // category-list flash. A passive (useEffect) seeding still reads false
+    // here, so this pins the fix.
+    expect(firstPaintDrilled).toBe(true)
+    expect(screen.queryByTestId('page-stub')).toBeTruthy()
+    expect(screen.queryByTestId('navigator-stub')).toBeNull()
+  })
+
+  it('a desktop mount keeps the two-column layout (list AND page), un-drilled', async () => {
+    await mountSettingsBody()
+
+    // Desktop never drills: the probe must have seeded false pre-paint.
+    expect(firstPaintDrilled).toBe(false)
+    expect(screen.queryByTestId('page-stub')).toBeTruthy()
+    expect(screen.queryByTestId('navigator-stub')).toBeTruthy()
   })
 })
