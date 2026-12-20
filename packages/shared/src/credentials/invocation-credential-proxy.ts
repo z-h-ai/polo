@@ -228,20 +228,6 @@ function requestUpstream(
   })
 }
 
-/** POO-409 W0: one admission-timing record — `ok:false` with the machine
- * errorCode when the chain failed before send, `ok:true` with the duration
- * once the provider request went out. Codes and duration only, never content.
- * POO-409 review M1: the record rides ONLY the trusted billing chain (a plain
- * proxied caller writes nothing) and a client-cancelled request writes nothing
- * — cancellations and non-billing traffic must not flood the diag tail. */
-function noteAdmissionTiming(startedAt: number, sent: boolean, error: unknown): void {
-  const source = error as { errorCode?: unknown } | null
-  const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
-  writeDiagEvent({ event: 'credential_proxy_admission', ok: sent,
-    durationMs: Math.round((performance.now() - startedAt) * 1000) / 1000,
-    ...(errorCode !== undefined ? { errorCode } : {}) })
-}
-
 function credentialSecrets(target: InvocationCredentialProxyTarget): Buffer[] {
   const secrets = new Set<string>()
   if (target.credential) secrets.add(target.credential)
@@ -317,6 +303,8 @@ async function proxyResponse(
   observation?: ManagedBillingObservation,
   stage?: (ended: boolean) => Promise<void>,
   settle?: () => Promise<void>,
+  /** POO-409 review L1: stamps the response-end epoch marker. */
+  markEnded?: () => void,
 ): Promise<void> {
   const contentEncoding = upstream.headers['content-encoding']
   if (
@@ -382,6 +370,7 @@ async function proxyResponse(
   await stage?.(true)
   if (final.length > 0) response.write(final)
   response.end()
+  markEnded?.()
   await settle?.()
 }
 
@@ -415,6 +404,10 @@ export async function startInvocationCredentialProxy(
     pending.add(finished)
     const done = () => {
       response.off('close', cancelAdmission); request.off('aborted', cancelAdmission)
+      // POO-409 review L1: the request is over — the ok:true record lands here
+      // with whatever stage/end/settle markers the request produced (before
+      // close() stops waiting, so the record is always on disk first).
+      writeAdmissionRecord()
       controllers.delete(controller); pending.delete(finished); finishRequest()
     }
     let lease: ManagedBillingLease | undefined
@@ -425,16 +418,39 @@ export async function startInvocationCredentialProxy(
     let admissionPending = false
     // POO-409 W0: the per-request beforeSend→send duration of the trusted
     // billing chain. Monotonic clock, exactly one record, no payload.
+    // POO-409 W0 + review M1/L1: one admission record per request, and only
+    // for the trusted billing chain — a plain proxied caller and a
+    // client-cancelled request write nothing. The `ok:false` record (chain
+    // failed before send) is written immediately; the `ok:true` record is
+    // written once the request finishes so it can carry the durable-stage /
+    // response-end / network-settle epoch-ms markers (review L1, the
+    // end→settle latency). Codes, durations and epoch stamps only, never
+    // content; `ok:true` records coalesce (review M1).
     const admissionStartedAt = performance.now()
-    let admissionNoted = false
+    let admissionPayload: { ok: boolean; durationMs: number; errorCode?: string } | undefined
+    let admissionWritten = false
+    let stageAt: number | undefined
+    let endedAt: number | undefined
+    let settledAt: number | undefined
+    const writeAdmissionRecord = () => {
+      if (admissionWritten || admissionPayload === undefined || controller.signal.aborted) return
+      admissionWritten = true
+      writeDiagEvent({ event: 'credential_proxy_admission', ok: admissionPayload.ok, durationMs: admissionPayload.durationMs,
+        ...(stageAt !== undefined ? { stageAt } : {}),
+        ...(endedAt !== undefined ? { endedAt } : {}),
+        ...(settledAt !== undefined ? { settledAt } : {}),
+        ...(admissionPayload.errorCode !== undefined ? { errorCode: admissionPayload.errorCode } : {}) })
+    }
     const noteAdmissionOnce = (sent: boolean, error: unknown) => {
-      // POO-409 review M1: only billing callers and un-aborted requests keep
-      // this record. An abort that landed before send surfaces through the
+      // An abort that landed before send surfaces through the
       // assertCurrent/cancel path instead — the record must not claim work
       // for a request the client cancelled.
-      if (admissionNoted || !options.billing || controller.signal.aborted) return
-      admissionNoted = true
-      noteAdmissionTiming(admissionStartedAt, sent, error)
+      if (admissionPayload !== undefined || !options.billing || controller.signal.aborted) return
+      const source = error as { errorCode?: unknown } | null
+      const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
+      admissionPayload = { ok: sent, durationMs: Math.round((performance.now() - admissionStartedAt) * 1000) / 1000, ...(errorCode !== undefined ? { errorCode } : {}) }
+      // A failed admission has no completion timeline: write it immediately.
+      if (!sent) writeAdmissionRecord()
     }
     // POO-409 W6: exactly one stage attempt and one settle per request. The
     // flags are set before the awaited call so a failed stage is never retried
@@ -444,6 +460,8 @@ export async function startInvocationCredentialProxy(
       if (!lease || staged) return
       staged = true
       await lease.stage(observation?.result(ended) ?? { inputTokens: 0, outputTokens: 0, providerObservation: { version: 1, state: 'missing' }, outputDisposition: 'unknown', terminalReason: 'transport_not_observed' })
+      // POO-409 review L1: the durable stage completed — epoch-ms marker.
+      stageAt = Date.now()
     }
     const settle = async () => {
       if (!lease || settled) return
@@ -452,6 +470,9 @@ export async function startInvocationCredentialProxy(
       // surfaced to a consumer that has gone; the journal and the recovery
       // sweep own the retry.
       await lease.settle().catch(() => {})
+      // POO-409 review L1: the network settle finished (either terminal) —
+      // end→settle latency is settledAt − endedAt.
+      settledAt = Date.now()
     }
     const targetSnapshot = normalizeTarget(target)
     if (
@@ -513,7 +534,7 @@ export async function startInvocationCredentialProxy(
       const abortUpstream = () => { if (!response.writableEnded) upstream.destroy() }
       response.once('close', abortUpstream)
       const secrets = [...credentialSecrets(targetSnapshot), ...(privateCorrelation ? [Buffer.from(privateCorrelation)] : [])]
-      try { await proxyResponse(upstream, response, secrets, observation, stage, settle) }
+      try { await proxyResponse(upstream, response, secrets, observation, stage, settle, () => { endedAt = Date.now() }) }
       finally { response.off('close', abortUpstream); await stage(false); await settle() }
     } catch (error) {
       noteAdmissionOnce(false, error)

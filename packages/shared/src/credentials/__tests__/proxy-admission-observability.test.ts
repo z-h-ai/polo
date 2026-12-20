@@ -53,6 +53,16 @@ test('a managed request records the beforeSend→send duration once it is sent',
     expect(record!.ok).toBe(true)
     expect(typeof record!.durationMs).toBe('number')
     expect((record!.durationMs as number) >= 0).toBe(true)
+    // POO-409 review L1: the durable stage, the response end and the network
+    // settle each stamped epoch ms — numeric-only, ordered, so the end→settle
+    // latency is derivable per recorded request.
+    for (const field of ['stageAt', 'endedAt', 'settledAt']) {
+      expect(typeof record![field]).toBe('number')
+      expect(Number.isFinite(record![field])).toBe(true)
+      expect(Number.isInteger(record![field])).toBe(true)
+    }
+    expect(record!.settledAt as number).toBeGreaterThanOrEqual(record!.endedAt as number)
+    expect(record!.endedAt as number).toBeGreaterThanOrEqual(record!.stageAt as number)
     expect(JSON.stringify(record)).not.toContain('allowed-model')
     expect(JSON.stringify(record)).not.toContain('fixture-private-key')
   } finally { await proxyClose(upstream) }
@@ -73,6 +83,10 @@ test('a failed admission records its error code without payload', async () => {
     expect(record).toBeDefined()
     expect(record!.ok).toBe(false)
     expect(record!.errorCode).toBe('insufficient_credit')
+    // The chain failed before send: no completion timeline exists.
+    expect(record!.stageAt).toBeUndefined()
+    expect(record!.endedAt).toBeUndefined()
+    expect(record!.settledAt).toBeUndefined()
     expect(JSON.stringify(record)).not.toContain('fixture-private-key')
   } finally { await proxyClose(upstream) }
 }, 15000)

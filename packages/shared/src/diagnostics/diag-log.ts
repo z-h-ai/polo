@@ -117,7 +117,10 @@ const EVENT_FIELDS = {
   // codes only: never the request body, the model name or a credential.
   // POO-409 review M1: only billing callers and un-aborted requests write it,
   // and its `ok:true` records coalesce (see COALESCE_SUCCESS_ONLY_FAMILIES).
-  credential_proxy_admission: ['ok', 'durationMs', 'errorCode'],
+  // POO-409 review L1: the durable stage, the response end and the network
+  // settle each stamp epoch ms (`stageAt`/`endedAt`/`settledAt`), so the
+  // end→settle latency can be derived per recorded request.
+  credential_proxy_admission: ['ok', 'durationMs', 'errorCode', 'stageAt', 'endedAt', 'settledAt'],
   // POO-240 P7: the first-entry default-project command's closure. Outcomes
   // and codes only — never the project name or the target project id.
   default_project_ensure: ['spaceKind', 'outcome', 'reason', 'errorCode', 'status', 'durationMs'],
