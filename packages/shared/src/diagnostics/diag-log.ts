@@ -160,7 +160,131 @@ const EVENT_FIELDS = {
   // code (ENOTDIR, EACCES, …) produced by the entry's pure extractor — the
   // raw message never crosses the handoff.
   compile_cache_status: ['status', 'dir', 'reason'],
+  // POO-437: one timing record per conversation turn, written at the turn's
+  // terminal exit (complete / aborted / error). Durations, counts and enum
+  // values ONLY — never a prompt, a reply, a token, a file name or a path
+  // (the whole record is discarded when any field fails
+  // `normalizeTurnTimingRecord` below). One record per turn is the sample:
+  // this family is deliberately NOT in COALESCE_KEY_FIELDS, so the
+  // coalescing gate never folds, samples or budgets it away.
+  turn_timing: [
+    'v', 'appVersion', 'platform', 'sessionKind', 'billing', 'newSession', 'modelFamily', 'stopReason',
+    'sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs',
+    'totalMs', 'steps', 'retries', 'httpErrors',
+  ],
 } as const;
+
+/**
+ * POO-437 — the `turn_timing` record vocabulary and validator.
+ *
+ * The record answers "where did the time between send and the first
+ * character go" per client version and billing protocol. Its privacy posture
+ * is the whole design: every field is a number or one of the enums below —
+ * there is no free-text field at all, and `normalizeTurnTimingRecord`
+ * discards the WHOLE record when any field is missing, unknown, out of range
+ * or off-vocabulary (fail closed, never partially send).
+ */
+
+/** Wire contract version; bumped only when the field set changes. */
+export const TURN_TIMING_VERSION = 1 as const;
+
+/** Where the turn ran. `desktop` = the SessionManager send path, `sdk` = an app-SDK session. */
+export const TURN_TIMING_SESSION_KINDS = ['desktop', 'sdk'] as const;
+/** The billing protocol this turn rode (`none` = no admission chain at all). */
+export const TURN_TIMING_BILLING_PROTOCOLS = ['none', 'legacy', 'v2'] as const;
+/** Coarse model family; the model id itself never leaves the machine. */
+export const TURN_TIMING_MODEL_FAMILIES = ['deepseek', 'glm', 'unknown'] as const;
+/**
+ * Why the turn ended, in pi's stop-reason vocabulary at turn granularity.
+ * `tool_use` is accepted for future callers (an SDK turn that ends on a tool
+ * boundary); the desktop path currently ends turns only on
+ * end_turn / aborted / error. `unknown` covers an exit that carries no
+ * stop information.
+ */
+export const TURN_TIMING_STOP_REASONS = ['end_turn', 'tool_use', 'aborted', 'error', 'unknown'] as const;
+
+export type TurnTimingSessionKind = (typeof TURN_TIMING_SESSION_KINDS)[number];
+export type TurnTimingBilling = (typeof TURN_TIMING_BILLING_PROTOCOLS)[number];
+export type TurnTimingModelFamily = (typeof TURN_TIMING_MODEL_FAMILIES)[number];
+export type TurnTimingStopReason = (typeof TURN_TIMING_STOP_REASONS)[number];
+
+/** Same segment vocabulary the `x-polo-client` identity header validates. */
+const TURN_TIMING_APP_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+/** `<os>/<arch>` (e.g. `darwin/arm64`) — the same segments the identity carries. */
+const TURN_TIMING_PLATFORM_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}\/[a-z0-9][a-z0-9_-]{0,31}$/;
+/** Durations are non-negative integers within int32. */
+const TURN_TIMING_MAX_DURATION_MS = 2_147_483_647;
+/** Counts are bounded too, so one pathological turn cannot skew an aggregate. */
+const TURN_TIMING_MAX_COUNT = 1_000_000;
+
+export interface TurnTimingRecord {
+  v: typeof TURN_TIMING_VERSION;
+  appVersion: string;
+  platform: string;
+  sessionKind: TurnTimingSessionKind;
+  billing: TurnTimingBilling;
+  newSession: boolean;
+  modelFamily: TurnTimingModelFamily;
+  stopReason: TurnTimingStopReason;
+  sendToAgentReadyMs: number;
+  agentReadyToChatStartingMs: number;
+  chatStartingToFirstActivityMs: number;
+  chatStartingToFirstTextMs: number;
+  totalMs: number;
+  steps: number;
+  retries: number;
+  httpErrors: number;
+}
+
+/** The exact key set of `TurnTimingRecord`, used for the fail-closed key check. */
+const TURN_TIMING_KEYS: ReadonlySet<string> = new Set([
+  'v', 'appVersion', 'platform', 'sessionKind', 'billing', 'newSession', 'modelFamily', 'stopReason',
+  'sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs',
+  'totalMs', 'steps', 'retries', 'httpErrors',
+]);
+
+function isTurnTimingEnum<T extends string>(value: unknown, vocabulary: readonly T[]): value is T {
+  return typeof value === 'string' && (vocabulary as readonly string[]).includes(value);
+}
+
+function isTurnTimingCount(value: unknown, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function isTurnTimingDuration(value: unknown): value is number {
+  return isTurnTimingCount(value, TURN_TIMING_MAX_DURATION_MS);
+}
+
+/**
+ * Validate one turn-timing record against the contract. Returns the record
+ * as-is when every field is legal, and `null` — never a partial record —
+ * when anything is off: a missing field, an unknown field, a non-integer or
+ * negative duration, an out-of-vocabulary enum, or a string field that is
+ * not a bounded identifier/enum value. This is the ONLY shape that may be
+ * written to the diagnostic log or queued for upload.
+ */
+export function normalizeTurnTimingRecord(input: unknown): TurnTimingRecord | null {
+  if (typeof input !== 'object' || input === null) return null;
+  const record = input as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!TURN_TIMING_KEYS.has(key)) return null;
+  }
+  if (record.v !== TURN_TIMING_VERSION) return null;
+  if (typeof record.appVersion !== 'string' || !TURN_TIMING_APP_VERSION_PATTERN.test(record.appVersion)) return null;
+  if (typeof record.platform !== 'string' || !TURN_TIMING_PLATFORM_PATTERN.test(record.platform)) return null;
+  if (!isTurnTimingEnum(record.sessionKind, TURN_TIMING_SESSION_KINDS)) return null;
+  if (!isTurnTimingEnum(record.billing, TURN_TIMING_BILLING_PROTOCOLS)) return null;
+  if (typeof record.newSession !== 'boolean') return null;
+  if (!isTurnTimingEnum(record.modelFamily, TURN_TIMING_MODEL_FAMILIES)) return null;
+  if (!isTurnTimingEnum(record.stopReason, TURN_TIMING_STOP_REASONS)) return null;
+  for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs', 'totalMs'] as const) {
+    if (!isTurnTimingDuration(record[field])) return null;
+  }
+  for (const field of ['steps', 'retries', 'httpErrors'] as const) {
+    if (!isTurnTimingCount(record[field], TURN_TIMING_MAX_COUNT)) return null;
+  }
+  return record as unknown as TurnTimingRecord;
+}
 
 /**
  * POO-255: which event families fold, and which fields decide "same failure

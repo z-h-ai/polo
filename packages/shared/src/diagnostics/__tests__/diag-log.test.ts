@@ -13,6 +13,7 @@ import {
   DIAG_LOG_MAX_FILE_BYTES,
   DIAG_LOG_MAX_ROTATED_FILES,
   COALESCE_GLOBAL_BUDGET,
+  COALESCE_PASS_THROUGH,
   COALESCE_WINDOW_MS,
   beginDiagRun,
   disableDiagLog,
@@ -28,6 +29,8 @@ import {
   resetDiagCoalesceStateForTests,
   startDiagRun,
   writeDiagEvent,
+  normalizeTurnTimingRecord,
+  TURN_TIMING_VERSION,
 } from '../diag-log.ts';
 import { clearRecentAdminFailures, getRecentAdminFailures, RECENT_ADMIN_FAILURE_LIMIT } from '../recent-failures.ts';
 import { pathlessDiagSummary, redactDeep, scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
@@ -1981,5 +1984,143 @@ describe('compile_cache_status field whitelist (POO-413 PERF-M1)', () => {
     const [record] = readAllLines(filePath);
     expect(Object.keys(record!).sort()).toEqual(['event', 'method', 'ok', 'ts']);
     expect(record!.reason).toBeUndefined();
+  });
+});
+
+describe('POO-437 turn_timing — the per-turn timing record family', () => {
+  /** One valid record; individual fields are overridden per test. */
+  function validTurnTiming(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+    return {
+      v: TURN_TIMING_VERSION,
+      appVersion: '0.83.0',
+      platform: 'darwin/arm64',
+      sessionKind: 'desktop',
+      billing: 'v2',
+      newSession: false,
+      modelFamily: 'deepseek',
+      stopReason: 'end_turn',
+      sendToAgentReadyMs: 120,
+      agentReadyToChatStartingMs: 80,
+      chatStartingToFirstActivityMs: 610,
+      chatStartingToFirstTextMs: 1400,
+      totalMs: 5200,
+      steps: 3,
+      retries: 0,
+      httpErrors: 0,
+      ...overrides,
+    };
+  }
+
+  it('passes a fully valid record through unchanged', () => {
+    const record = validTurnTiming();
+    expect(normalizeTurnTimingRecord(record)).toEqual(record);
+  });
+
+  it('discards the whole record when any field is missing, unknown, or off-contract', () => {
+    const base = validTurnTiming();
+    // Each key missing one at a time — every field is required.
+    for (const key of Object.keys(base)) {
+      const partial = { ...base };
+      delete partial[key];
+      expect(normalizeTurnTimingRecord(partial)).toBeNull();
+    }
+    // An extra field must reject the record: no free-text channel may ride along.
+    expect(normalizeTurnTimingRecord({ ...base, note: 'hello' })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, prompt: 'summarize this file' })).toBeNull();
+  });
+
+  it('accepts only enum values for sessionKind, billing, modelFamily and stopReason', () => {
+    const base = validTurnTiming();
+    for (const [field, rejected] of [
+      ['sessionKind', 'Desktop'],
+      ['billing', 'managed'],
+      ['modelFamily', 'claude'],
+      ['stopReason', 'user_left'],
+    ] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: rejected })).toBeNull();
+    }
+  });
+
+  it('accepts only bounded identifier-shaped strings — no free text, no paths', () => {
+    const base = validTurnTiming();
+    for (const [field, rejected] of [
+      ['appVersion', '0.83.0 with a whole sentence in it'],
+      ['appVersion', '/Users/alice/secret-roadmap/brief.md'],
+      ['appVersion', '0.83.0; rm -rf /'],
+      ['appVersion', ''],
+      ['appVersion', '0'.repeat(33)],
+      ['platform', 'darwin'],
+      ['platform', 'darwin/arm64/extra'],
+      ['platform', 'Darwin/ARM64'],
+      ['platform', 'darwin/arm 64'],
+      ['platform', 'darwin//arm64'],
+    ] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: rejected })).toBeNull();
+    }
+  });
+
+  it('accepts only non-negative integer durations and counts', () => {
+    const base = validTurnTiming();
+    for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs', 'totalMs'] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: -1 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 1.5 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: Number.NaN })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: Number.POSITIVE_INFINITY })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 2_147_483_648 })).toBeNull();
+    }
+    for (const field of ['steps', 'retries', 'httpErrors'] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: -3 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 2.2 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 1_000_001 })).toBeNull();
+    }
+    expect(normalizeTurnTimingRecord({ ...base, v: 2 })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, newSession: 'yes' })).toBeNull();
+    expect(normalizeTurnTimingRecord(null)).toBeNull();
+    expect(normalizeTurnTimingRecord('turn_timing')).toBeNull();
+  });
+
+  it('lands verbatim past the coalescing pass-through and per-family budget — one record per turn is never sampled away', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // Far beyond COALESCE_PASS_THROUGH (3) and COALESCE_GLOBAL_BUDGET (30):
+    // turn_timing is NOT a coalescable family, so identical records must all
+    // land, with no suppressedCount closure anywhere.
+    const total = COALESCE_GLOBAL_BUDGET + COALESCE_PASS_THROUGH + 7;
+    for (let index = 0; index < total; index += 1) {
+      writeDiagEvent({ event: 'turn_timing', ...validTurnTiming({ totalMs: 1000 + index }) } as never);
+    }
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(total);
+    expect(lines.every(line => line.event === 'turn_timing')).toBe(true);
+    expect(lines.some(line => 'suppressedCount' in line)).toBe(false);
+    // Durations arrive as numbers, not strings: aggregates read them directly.
+    expect(lines[0]!.totalMs).toBe(1000);
+    expect(lines[total - 1]!.totalMs).toBe(1000 + total - 1);
+    // Every string field stays inside the enum/identifier vocabulary.
+    for (const line of lines) {
+      expect(line.sessionKind).toBe('desktop');
+      expect(line.billing).toBe('v2');
+      expect(line.modelFamily).toBe('deepseek');
+      expect(line.stopReason).toBe('end_turn');
+      expect(typeof line.appVersion).toBe('string');
+      expect((line.appVersion as string).length).toBeLessThanOrEqual(32);
+    }
+  });
+
+  it('drops fields outside the turn_timing whitelist at the writer, even when cast past the types', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'turn_timing',
+      ...validTurnTiming(),
+      // Not whitelisted: a caller's mistake must never reach the log, and the
+      // sanitizer must not be what stands between a message and the file.
+      message: knownSecrets.conversation,
+    } as never);
+
+    const [line] = readAllLines(filePath);
+    expect(Object.keys(line!).sort()).not.toContain('message');
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 });
