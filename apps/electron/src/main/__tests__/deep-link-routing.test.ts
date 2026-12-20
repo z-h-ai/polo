@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { handleDeepLink, parseDeepLink } from '../deep-link'
+import { clampProtocolPermissionMode, handleDeepLink, parseDeepLink } from '../deep-link'
 import { RPC_CHANNELS } from '../../shared/types'
 import type { EventSink } from '@polo-ai/server-core/transport'
 import type { WindowManager } from '../window-manager'
@@ -17,6 +17,60 @@ function createMockWindow(webContentsId: number) {
       once: () => {},
     },
   }
+}
+
+interface SentMessage {
+  channel: string
+  target: unknown
+  args: unknown[]
+}
+
+function createRoutingWindowManager(extra?: Partial<Record<string, (...args: never[]) => unknown>>) {
+  const targetWindow = createMockWindow(22)
+  return {
+    windowManager: {
+      focusOrCreateWindow: () => targetWindow,
+      getFocusedWindow: () => targetWindow,
+      getLastActiveWindow: () => targetWindow,
+      getWorkspaceForWindow: (webContentsId: number) => webContentsId === 22 ? 'ws-target' : 'ws-other',
+      ...extra,
+    } as unknown as WindowManager,
+  }
+}
+
+async function captureNavigate(
+  url: string,
+  options?: { origin?: 'external' | 'internal' },
+  extra?: Parameters<typeof createRoutingWindowManager>[0],
+): Promise<SentMessage> {
+  const { windowManager } = createRoutingWindowManager(extra)
+  const sent: SentMessage[] = []
+  const sink: EventSink = (channel, target, ...args) => {
+    sent.push({ channel, target, args })
+  }
+  await handleDeepLink(url, windowManager, sink, (wcId) => wcId === 22 ? 'client-target' : undefined, undefined, undefined, options)
+  expect(sent).toHaveLength(1)
+  return sent[0]!
+}
+
+function navigateActionParams(message: SentMessage): Record<string, string> {
+  const [navigation] = message.args as [Record<string, unknown>]
+  return (navigation?.actionParams ?? {}) as Record<string, string>
+}
+
+async function captureNewWindowLink(
+  url: string,
+  options?: { origin?: 'external' | 'internal' },
+): Promise<{ initialDeepLink?: string }> {
+  const captured: { initialDeepLink?: string } = {}
+  const { windowManager } = createRoutingWindowManager({
+    createWindow: ((createOptions: { initialDeepLink?: string }) => {
+      captured.initialDeepLink = createOptions.initialDeepLink
+      return createMockWindow(66)
+    }) as never,
+  })
+  await handleDeepLink(url, windowManager, () => {}, (wcId) => wcId === 22 ? 'client-target' : undefined, undefined, undefined, options)
+  return captured
 }
 
 describe('handleDeepLink routing', () => {
@@ -153,5 +207,129 @@ describe('handleDeepLink routing', () => {
 
     expect(sent.length).toBe(1)
     expect(sent[0]?.target).toEqual({ to: 'workspace', workspaceId: 'ws-target' })
+  })
+})
+
+// ===========================================================================
+// POO-433 (BUG-002): EXTERNAL origin (the DEFAULT — unlabeled callers are
+// external and fail safe). Protocol sources must never open full access:
+// `mode=allow-all` and its canonical name `execute` on `new-session` /
+// `set-mode` are rewritten to `mode=ask`, with or without a callbackId.
+// ===========================================================================
+describe('handleDeepLink external origin permission clamp (POO-433)', () => {
+  it('clamps mode=allow-all to ask without callbackId (default origin)', async () => {
+    const message = await captureNavigate('poloai://action/new-session?input=hi&send=true&mode=allow-all')
+    expect(message.channel).toBe(RPC_CHANNELS.deeplink.NAVIGATE)
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', send: 'true', mode: 'ask' })
+  })
+
+  it('clamps mode=allow-all to ask with a callbackId too', async () => {
+    const message = await captureNavigate('poloai://action/new-session?input=hi&send=true&mode=allow-all&callbackId=cb-12345678')
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', send: 'true', mode: 'ask' })
+    const [navigation] = message.args as [Record<string, unknown>]
+    expect(navigation.callbackId).toBe('cb-12345678')
+  })
+
+  it('clamps the canonical full-access name execute to ask', async () => {
+    const message = await captureNavigate('poloai://action/new-session?input=hi&mode=execute')
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', mode: 'ask' })
+  })
+
+  it('clamps case variants (ALLOW-ALL, Execute) to ask', async () => {
+    const upper = await captureNavigate('poloai://action/new-session?input=hi&mode=ALLOW-ALL')
+    expect(navigateActionParams(upper)).toEqual({ input: 'hi', mode: 'ask' })
+
+    const mixed = await captureNavigate('poloai://action/new-session?input=hi&mode=Execute')
+    expect(navigateActionParams(mixed)).toEqual({ input: 'hi', mode: 'ask' })
+  })
+
+  it('clamps a full-access duplicate so the effective value is ask (mode=safe&mode=allow-all)', async () => {
+    const message = await captureNavigate('poloai://action/new-session?mode=safe&mode=allow-all')
+    expect(navigateActionParams(message)).toEqual({ mode: 'ask' })
+  })
+
+  it('leaves safe, explore, ask and unknown mode values untouched', async () => {
+    for (const mode of ['safe', 'explore', 'ask', 'yolo']) {
+      const message = await captureNavigate(`poloai://action/new-session?input=hi&mode=${mode}`)
+      expect(navigateActionParams(message)).toEqual({ input: 'hi', mode })
+    }
+  })
+
+  it('clamps workspace-prefixed new-session URLs', async () => {
+    const message = await captureNavigate('poloai://workspace/ws1/action/new-session?input=hi&mode=allow-all')
+    expect(message.target).toEqual({ to: 'client', clientId: 'client-target' })
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', mode: 'ask' })
+  })
+
+  it('clamps set-mode URLs', async () => {
+    const message = await captureNavigate('poloai://action/set-mode/s1?mode=allow-all')
+    expect(navigateActionParams(message)).toEqual({ id: 's1', mode: 'ask' })
+  })
+
+  it('preserves the encoding of untouched params while clamping', async () => {
+    const message = await captureNavigate('poloai://action/new-session?input=hello%20world&badges=%5B1%5D&mode=execute')
+    expect(navigateActionParams(message)).toEqual({ input: 'hello world', badges: '[1]', mode: 'ask' })
+  })
+
+  it('clamps window=focused links so the new window starts from a mode=ask deep link', async () => {
+    const captured = await captureNewWindowLink(
+      'poloai://action/new-session?input=hi&mode=allow-all&window=focused',
+    )
+    expect(captured.initialDeepLink).toBe('poloai://action/new-session?input=hi&mode=ask')
+  })
+
+  it('does not touch non-action URLs or other actions', () => {
+    expect(clampProtocolPermissionMode('poloai://allSessions')).toBe('poloai://allSessions')
+    expect(clampProtocolPermissionMode('poloai://action/delete-session/s1?mode=allow-all')).toBe(
+      'poloai://action/delete-session/s1?mode=allow-all',
+    )
+    expect(clampProtocolPermissionMode('poloai://circle-return?v=1&circleId=11111111-1111-4111-8111-111111111111')).toBe(
+      'poloai://circle-return?v=1&circleId=11111111-1111-4111-8111-111111111111',
+    )
+  })
+})
+
+// ===========================================================================
+// POO-433: INTERNAL origin — the app's own dispatch path (OPEN_URL /
+// EditPopover) declares origin:'internal' and keeps mode=allow-all verbatim.
+// (The OPEN_URL-handler-shaped variant lives in
+// handlers/__tests__/open-url-internal-origin.test.ts.)
+// ===========================================================================
+describe('handleDeepLink internal origin keeps full access (POO-433)', () => {
+  it('keeps mode=allow-all when origin is internal', async () => {
+    const message = await captureNavigate(
+      'poloai://action/new-session?input=hi&send=true&mode=allow-all',
+      { origin: 'internal' },
+    )
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', send: 'true', mode: 'allow-all' })
+  })
+
+  it('keeps the canonical execute name when origin is internal', async () => {
+    const message = await captureNavigate(
+      'poloai://action/new-session?input=hi&mode=execute',
+      { origin: 'internal' },
+    )
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', mode: 'execute' })
+  })
+
+  it('keeps mode=allow-all for internal workspace-prefixed new-session URLs', async () => {
+    const message = await captureNavigate(
+      'poloai://workspace/ws1/action/new-session?input=hi&mode=allow-all',
+      { origin: 'internal' },
+    )
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', mode: 'allow-all' })
+  })
+
+  it('keeps mode=allow-all for internal window=focused links (window param stripped as before)', async () => {
+    const captured = await captureNewWindowLink(
+      'poloai://action/new-session?input=hi&mode=allow-all&window=focused',
+      { origin: 'internal' },
+    )
+    expect(captured.initialDeepLink).toBe('poloai://action/new-session?input=hi&mode=allow-all')
+  })
+
+  it('clamps again on the default origin — internal is opt-in per call, not sticky', async () => {
+    const message = await captureNavigate('poloai://action/new-session?input=hi&mode=allow-all')
+    expect(navigateActionParams(message)).toEqual({ input: 'hi', mode: 'ask' })
   })
 })

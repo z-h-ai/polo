@@ -242,7 +242,12 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
         if (!windowManager) return
         const { handleDeepLink } = await import('../deep-link')
         const resolver = (wcId: number) => windowManager.getClientIdForWindow(wcId)
-        const result = await handleDeepLink(url, windowManager, server.push.bind(server), resolver, ctx.clientId)
+        // POO-433: OPEN_URL is the app's OWN dispatch path (EditPopover & co)
+        // — declared internal so the protocol-source permission clamp in
+        // handleDeepLink does not downgrade first-party mode=allow-all URLs.
+        // Browser pages have no preload and cannot reach this RPC; every other
+        // entry into handleDeepLink keeps the default 'external' origin.
+        const result = await handleDeepLink(url, windowManager, server.push.bind(server), resolver, ctx.clientId, undefined, { origin: 'internal' })
         deps.platform.logger.info('[OPEN_URL] Deep link result', logContext, { success: result.success })
         return
       }

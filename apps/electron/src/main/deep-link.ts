@@ -359,6 +359,63 @@ export function parseDeepLink(url: string): DeepLinkTarget | null {
 }
 
 /**
+ * Actions whose `mode` query parameter must never resolve to full access when
+ * the URL arrives from a protocol source (POO-433, BUG-002).
+ */
+const CLAMP_MODE_ACTIONS = new Set(['new-session', 'set-mode'])
+
+/**
+ * Full-access mode values accepted on the wire: `allow-all` is the internal
+ * mode key and `execute` is its canonical name (see
+ * packages/shared/src/agent/mode-types.ts). Matching is case-insensitive —
+ * the renderer parses mode values through `parsePermissionMode`, which
+ * lowercases.
+ */
+const FULL_ACCESS_MODE_VALUES = new Set(['allow-all', 'execute'])
+
+/**
+ * POO-433 (BUG-002): rewrite `mode=allow-all` / `mode=execute` to `mode=ask`
+ * on `new-session` and `set-mode` deep links — with or without a callbackId —
+ * so a webpage can never open the client (or a session) directly into full
+ * access. `safe` / `explore` / `ask` / unknown values pass through unchanged;
+ * non-action URLs and other actions pass through unchanged. `parseDeepLink`
+ * itself is NOT touched: the app's own EditPopover dispatches first-party
+ * `mode=allow-all` URLs through the same parser (via the OPEN_URL handler,
+ * which declares them `internal`), so the clamp lives at the handleDeepLink
+ * boundary only.
+ *
+ * Returns the original string untouched when nothing needs rewriting.
+ */
+export function clampProtocolPermissionMode(url: string): string {
+  const target = parseDeepLink(url)
+  if (!target?.action || !CLAMP_MODE_ACTIONS.has(target.action)) return url
+
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return url
+  }
+
+  const entries = [...parsed.searchParams.entries()]
+  let clamped = false
+  const rewritten = new URLSearchParams()
+  for (const [key, value] of entries) {
+    if (key === 'mode' && FULL_ACCESS_MODE_VALUES.has(value.trim().toLowerCase())) {
+      rewritten.append(key, 'ask')
+      clamped = true
+    } else {
+      rewritten.append(key, value)
+    }
+  }
+  if (!clamped) return url
+
+  parsed.search = rewritten.toString()
+  mainLog.info('[DeepLink] Clamped protocol-source permission mode to ask', describeDeepLinkForLog(url))
+  return parsed.toString()
+}
+
+/**
  * Wait for window's renderer to signal ready
  */
 function waitForWindowReady(window: BrowserWindow): Promise<void> {
@@ -390,6 +447,14 @@ function buildDeepLinkWithoutWindowParam(url: string): string {
 
 /**
  * Handle a deep link by navigating to the target
+ *
+ * POO-433 (BUG-002): `options.origin` declares where the URL entered the main
+ * process. Every caller defaults to `'external'` (system open-url, tab-pane
+ * webviews, in-app navigations, second-instance args) and gets the
+ * full-access permission clamp applied; only the OPEN_URL RPC handler — the
+ * app's own EditPopover path — declares `'internal'` and keeps its URL
+ * verbatim. Defaulting to external means an unlabeled entry point fails safe
+ * (clamped), never unsafe.
  */
 export async function handleDeepLink(
   url: string,
@@ -398,8 +463,11 @@ export async function handleDeepLink(
   resolveClientId?: (webContentsId: number) => string | undefined,
   preferredClientId?: string,
   sourceWebContentsId?: number,
+  options?: { origin?: 'external' | 'internal' },
 ): Promise<DeepLinkResult> {
-  const target = parseDeepLink(url)
+  const origin = options?.origin ?? 'external'
+  const effectiveUrl = origin === 'internal' ? url : clampProtocolPermissionMode(url)
+  const target = parseDeepLink(effectiveUrl)
   const logContext = describeDeepLinkForLog(url)
 
   if (!target) {
@@ -471,7 +539,9 @@ export async function handleDeepLink(
     }
 
     // Build URL without window param for navigation inside the new window
-    const navUrl = buildDeepLinkWithoutWindowParam(url)
+    // (POO-433: built from the CLAMPED url so `window=` new windows inherit
+    // the downgraded permission mode too).
+    const navUrl = buildDeepLinkWithoutWindowParam(effectiveUrl)
     mainLog.info('[DeepLink] Creating new window', logContext)
 
     const window = windowManager.createWindow({
