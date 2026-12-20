@@ -147,8 +147,10 @@ export default function AppSettingsPage() {
   const [savedProxyForm, setSavedProxyForm] = useState<ProxyFormState>(EMPTY_PROXY_FORM)
   const [proxyError, setProxyError] = useState<string | undefined>()
   const [isSavingProxy, setIsSavingProxy] = useState(false)
-  // Until the stored settings arrive the draft sync must not run: the
-  // initial EMPTY↔EMPTY mount would wipe a draft parked by a previous mount.
+  // Until a SUCCESSFUL load the draft sync must not run: the initial
+  // EMPTY↔EMPTY mount would wipe a draft parked by a previous mount, and a
+  // FAILED load leaves form and saved values empty — clearing the draft
+  // there would drop unsaved edits that are still parked (review-C).
   const [proxyHydrated, setProxyHydrated] = useState(false)
 
   // Restore defaults
@@ -171,7 +173,9 @@ export default function AppSettingsPage() {
   const savedProxyFormRef = useRef(savedProxyForm)
   savedProxyFormRef.current = savedProxyForm
 
-  // Load settings on mount
+  // Load settings on mount. Only a SUCCESSFUL read enables the draft sync
+  // (review-C): with no electronAPI there is nothing to load and the empty
+  // form IS the truth, but a thrown read must leave the parked draft alone.
   const loadSettings = useCallback(async () => {
     if (!window.electronAPI) {
       setProxyHydrated(true)
@@ -191,10 +195,9 @@ export default function AppSettingsPage() {
       // 裁决 6: a draft parked by a previous mount wins over the saved form,
       // so the unsaved bar (重置/保存) reappears immediately.
       setProxyForm(proxyFormDraft ?? form)
+      setProxyHydrated(true)
     } catch (error) {
       console.error('Failed to load settings:', error)
-    } finally {
-      setProxyHydrated(true)
     }
   }, [])
 

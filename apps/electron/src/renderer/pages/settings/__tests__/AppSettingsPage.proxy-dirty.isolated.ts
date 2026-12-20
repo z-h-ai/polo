@@ -400,4 +400,30 @@ describe('the module draft survives the tab switch', () => {
     expect(proxyToggle().getAttribute('data-checked')).toBe('true')
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
   })
+
+  it('a FAILED load does not wipe the parked draft (a later healthy mount restores it)', async () => {
+    await renderPage()
+    await makeDirty()
+    cleanup()
+    await act(async () => {})
+
+    // Break the reads: loadSettings throws, form/saved stay empty, and the
+    // draft sync must not run — otherwise the empty EMPTY↔EMPTY comparison
+    // would clear the parked edits (review-C).
+    ;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI.getNetworkProxySettings = async () => {
+      throw new Error('config read exploded')
+    }
+    await renderPage()
+    expect(proxyToggle().getAttribute('data-checked')).toBe('false')
+    expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull()
+
+    cleanup()
+    await act(async () => {})
+
+    // Heal and remount: the parked edits are still there, with the unsaved bar.
+    setElectronApi()
+    await renderPage()
+    expect(proxyToggle().getAttribute('data-checked')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeTruthy()
+  })
 })
