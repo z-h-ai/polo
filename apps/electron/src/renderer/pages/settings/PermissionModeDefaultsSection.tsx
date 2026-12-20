@@ -12,7 +12,7 @@
  * when there is no active workspace.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
 import { Check } from 'lucide-react'
@@ -63,6 +63,11 @@ export default function PermissionModeDefaultsSection() {
   // Separate loaded flag (not folded into the values above) so a saved
   // default can legitimately equal the constant without hiding the section.
   const [loaded, setLoaded] = useState(false)
+  // Review-B: the LAST PERSISTED value of each field. A failed save reverts
+  // its own field to this (not to a value captured when the save started), so
+  // an earlier failure can never roll back a later save that already
+  // succeeded.
+  const lastPersistedRef = useRef<{ mode: PermissionMode; cycles: PermissionMode[] } | null>(null)
 
   useEffect(() => {
     if (!workspaceId) return
@@ -75,14 +80,18 @@ export default function PermissionModeDefaultsSection() {
       try {
         const settings = await window.electronAPI?.getWorkspaceSettings(workspaceId)
         if (cancelled) return
-        setDefaultMode(settings?.permissionMode ?? DEFAULT_PERMISSION_MODE)
-        setCycles(normalizeCyclable(settings?.cyclablePermissionModes))
+        const mode = settings?.permissionMode ?? DEFAULT_PERMISSION_MODE
+        const nextCycles = normalizeCyclable(settings?.cyclablePermissionModes)
+        setDefaultMode(mode)
+        setCycles(nextCycles)
+        lastPersistedRef.current = { mode, cycles: nextCycles }
       } catch (error) {
         if (cancelled) return
         console.error('[PermissionModeDefaultsSection] load failed:', error)
         // A failed read still shows the constants — same fallback as the server.
         setDefaultMode(DEFAULT_PERMISSION_MODE)
         setCycles(normalizeCyclable(null))
+        lastPersistedRef.current = { mode: DEFAULT_PERMISSION_MODE, cycles: normalizeCyclable(null) }
       } finally {
         if (!cancelled) setLoaded(true)
       }
@@ -101,15 +110,18 @@ export default function PermissionModeDefaultsSection() {
       void (async () => {
         try {
           await window.electronAPI?.updateWorkspaceSetting(workspaceId, 'permissionMode', next)
+          lastPersistedRef.current = { mode: next, cycles: cycles ?? [] }
           void permissionDefaultsRefresher?.run()
         } catch (error) {
           console.error('[PermissionModeDefaultsSection] save permissionMode failed:', error)
-          setDefaultMode(previous)
+          // Roll this field back to its last persisted value — never to a
+          // snapshot captured before a later save may have succeeded.
+          setDefaultMode(lastPersistedRef.current?.mode ?? previous)
           setSaveError(true)
         }
       })()
     },
-    [workspaceId, defaultMode, permissionDefaultsRefresher],
+    [workspaceId, defaultMode, cycles, permissionDefaultsRefresher],
   )
 
   const handleToggleCycle = useCallback(
@@ -131,15 +143,18 @@ export default function PermissionModeDefaultsSection() {
       void (async () => {
         try {
           await window.electronAPI?.updateWorkspaceSetting(workspaceId, 'cyclablePermissionModes', next)
+          lastPersistedRef.current = { mode: defaultMode, cycles: next }
           void permissionDefaultsRefresher?.run()
         } catch (error) {
           console.error('[PermissionModeDefaultsSection] save cyclablePermissionModes failed:', error)
-          setCycles(previous)
+          // Roll this field back to its last persisted value — never to a
+          // snapshot captured before a later save may have succeeded.
+          setCycles(lastPersistedRef.current?.cycles ?? previous)
           setSaveError(true)
         }
       })()
     },
-    [workspaceId, cycles, permissionDefaultsRefresher],
+    [workspaceId, cycles, defaultMode, permissionDefaultsRefresher],
   )
 
   // No active workspace (or still loading it) → the whole section stays hidden.
