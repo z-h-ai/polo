@@ -1538,15 +1538,29 @@ export type PoloaiProtocolErrorCode =
   | 'capability_denied'
   | 'payload_too_large'
   | 'rate_limited'
+  // POO-433 (BUG-002): the action was accepted but cannot produce a session in
+  // this space — e.g. `new-session` in a committed space with no accessible
+  // project. Distinct from `invalid_action` (bad request) and from
+  // `internal_error` (something threw): the routing itself worked.
+  | 'action_unavailable'
 
 export interface PoloaiProtocolError {
   code: PoloaiProtocolErrorCode
   message: string
 }
 
+/**
+ * POO-433 (BUG-002): terminal ack status for an action that was ACCEPTED but
+ * will not create a session. `awaiting_user` means the input was placed (e.g.
+ * the committed-space project composer) and no session — therefore no further
+ * `poloai:event` stream — will ever exist for this callbackId.
+ */
+export type DeepLinkActionAwaitStatus = 'awaiting_user'
+
 export interface DeepLinkActionResult {
   callbackId: string
   sessionId?: string
+  status?: DeepLinkActionAwaitStatus
   error?: PoloaiProtocolError
 }
 
@@ -1579,7 +1593,7 @@ export interface PoloaiProtocolEvent {
 export interface PoloaiProtocolMessage {
   type: 'poloai:ack' | 'poloai:event' | 'poloai:error'
   callbackId: string
-  result?: { sessionId?: string; eventId?: string }
+  result?: { sessionId?: string; eventId?: string; status?: DeepLinkActionAwaitStatus }
   event?: PoloaiProtocolEvent
   error?: PoloaiProtocolError
 }

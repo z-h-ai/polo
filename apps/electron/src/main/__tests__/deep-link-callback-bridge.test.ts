@@ -91,6 +91,64 @@ describe('DeepLinkCallbackBridge', () => {
     ])
   })
 
+  it('keeps the pre-POO-433 ack shape when no status is reported', () => {
+    const wc = createWebContents()
+    webContentsById.set(42, wc)
+
+    bridge.registerCallback('callback-1', 42)
+    bridge.handleActionResult({ callbackId: 'callback-1', sessionId: 'session-1' })
+
+    const payload = wc.messages[0]?.payload as Record<string, unknown>
+    expect(payload).toEqual({
+      type: 'poloai:ack',
+      callbackId: 'callback-1',
+      result: { sessionId: 'session-1' },
+    })
+    expect(Object.hasOwn(payload.result as object, 'status')).toBe(false)
+    expect(bridge.getActiveCallbackCount(42)).toBe(1)
+  })
+
+  it('posts a terminal awaiting_user ack without sessionId and releases the callback entry (POO-433)', () => {
+    const wc = createWebContents()
+    webContentsById.set(42, wc)
+
+    expect(bridge.registerCallback('cb-12345678', 42)).toEqual({ ok: true })
+    bridge.handleActionResult({ callbackId: 'cb-12345678', status: 'awaiting_user' })
+
+    expect(wc.messages).toEqual([
+      {
+        origin: 'https://app.example',
+        payload: {
+          type: 'poloai:ack',
+          callbackId: 'cb-12345678',
+          result: { sessionId: undefined, status: 'awaiting_user' },
+        },
+      },
+    ])
+    const result = (wc.messages[0]?.payload as { result: Record<string, unknown> }).result
+    expect(Object.hasOwn(result, 'sessionId')).toBe(false)
+    // Terminal ack: the entry is gone right away — the page's callback quota
+    // is freed instead of waiting out the TTL, and no event can ever bind.
+    expect(bridge.getActiveCallbackCount(42)).toBe(0)
+    // The freed callbackId may be re-registered by the same page.
+    expect(bridge.registerCallback('cb-12345678', 42)).toEqual({ ok: true })
+    expect(bridge.getActiveCallbackCount(42)).toBe(1)
+  })
+
+  it('still routes later events by sessionId for a status-carrying ack that DID bind a session', () => {
+    const wc = createWebContents()
+    webContentsById.set(42, wc)
+
+    bridge.registerCallback('callback-1', 42)
+    bridge.handleActionResult({ callbackId: 'callback-1', sessionId: 'session-1', status: 'awaiting_user' })
+    expect(bridge.getActiveCallbackCount(42)).toBe(0)
+
+    // Defensive path: an awaiting_user ack that somehow carries a sessionId
+    // must not leak session ownership after the entry is released.
+    bridge.handleSessionEvent({ type: 'complete', sessionId: 'session-1' })
+    expect(wc.messages).toHaveLength(1)
+  })
+
   it('drops action results from untrusted senders once a check is installed', () => {
     const wc = createWebContents()
     webContentsById.set(42, wc)

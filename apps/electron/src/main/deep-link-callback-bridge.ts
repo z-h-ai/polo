@@ -297,11 +297,27 @@ export class DeepLinkCallbackBridge {
       this.sessionOwners.set(result.sessionId, entry.webContentsId)
     }
 
+    // POO-433: pass an explicit await status through to the page. When absent
+    // the ack shape stays exactly what pre-POO-433 pages expect.
     this.postToEntry(entry, {
       type: 'poloai:ack',
       callbackId: result.callbackId,
-      result: { sessionId: result.sessionId },
+      result: result.status !== undefined
+        ? { sessionId: result.sessionId, status: result.status }
+        : { sessionId: result.sessionId },
     })
+
+    if (result.status === 'awaiting_user') {
+      // POO-433 (BUG-002): the awaiting_user ack is TERMINAL — the action was
+      // accepted but no session exists to bind events to (none will ever be
+      // created for this callback). Release the slot right away instead of
+      // holding it for the TTL, so the page's per-webContents quota is freed.
+      const boundSessionId = entry.sessionId
+      this.callbacks.delete(result.callbackId)
+      if (boundSessionId && !this.hasCallbackForSession(boundSessionId)) {
+        this.sessionOwners.delete(boundSessionId)
+      }
+    }
   }
 
   handleSessionEvent(event: SessionEvent): void {
