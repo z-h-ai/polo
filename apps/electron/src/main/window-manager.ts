@@ -504,9 +504,16 @@ export class WindowManager {
     // keep `file://` per-origin zoom across launches, so the level is
     // applied explicitly. createWindow only builds MAIN windows (aux windows
     // register via registerAuxWindow and never zoom).
+    // POO-391 review-A: wrapped — a throw here (e.g. a broken persisted
+    // value) is logged and swallowed so it can never block window load, the
+    // same promise ui-zoom.ts makes for bad config data.
     window.webContents.once('did-finish-load', () => {
-      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-        applyPersistedZoomOnLoad(window.webContents)
+      try {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+          applyPersistedZoomOnLoad(window.webContents)
+        }
+      } catch (error) {
+        windowLog.error(`[window-manager] applyPersistedZoomOnLoad failed (window load continues): ${error instanceof Error ? error.message : String(error)}`)
       }
     })
 
