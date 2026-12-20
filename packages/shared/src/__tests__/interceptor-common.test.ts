@@ -101,7 +101,8 @@ describe('interceptor-common', () => {
     (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL] = () => { calls += 1 };
     installWarmAdoptBridge();
     installWarmAdoptBridge();
-    (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL]!(sessionDirB);
+    const hook = (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL] as (dir: string) => void;
+    hook(sessionDirB);
     expect(calls).toBe(1);
   });
 });

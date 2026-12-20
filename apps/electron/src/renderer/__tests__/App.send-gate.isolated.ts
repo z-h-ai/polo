@@ -657,12 +657,14 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     it('the validate RPC is issued BEFORE the optimistic bubble exists, and the bubble lands while the check is in flight', async () => {
       await mountToSessionShim()
       const gate = deferredValidate()
-      let bubbleCountAtValidateIssue: number | null = null
+      // Boxed so the closure assignment stays visible to the assertions
+      // (a plain `let` would be control-flow-narrowed to null).
+      const bubbleCountAtValidateIssue: { value: number | null } = { value: null }
       sendPathValidateOverride = async () => {
         // Read synchronously at ISSUE time: under the old serial order the
         // bubble was already on screen here; the parallel start must find the
         // pre-send state.
-        bubbleCountAtValidateIssue = sessionState().messages.length
+        bubbleCountAtValidateIssue.value = sessionState().messages.length
         return gate.promise
       }
 
@@ -671,7 +673,7 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
       // check is in flight and the bubble is up while the deferred is still
       // pending — the UI did not freeze behind the round trip.
       expect(adminValidateCalls).toBe(1)
-      expect(bubbleCountAtValidateIssue).toBe(0)
+      expect(bubbleCountAtValidateIssue.value).toBe(0)
       expect(sessionState().messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
       expect(sendCalls).toHaveLength(0)
 
