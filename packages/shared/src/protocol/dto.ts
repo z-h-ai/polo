@@ -1513,6 +1513,16 @@ export interface DeepLinkNavigation {
   joinToken?: string
   /** ProductSpace list refresh signal from poloai://product-spaces/refresh. */
   productSpaceRefresh?: true
+  /**
+   * POO-433 (BUG-002): where the URL entered main. `'internal'` = the app's
+   * own assembled link (openUrl's opt-in `{ origin: 'internal' }`); every
+   * other entry into main defaults to `'external'` — the renderer reads this
+   * to clamp the effective session permission for external new-session links
+   * without an explicit mode (the app's default, when it is full access, is
+   * downgraded to `ask`). Internal IPC field, optional: a payload without it
+   * is treated as `'external'` (fail safe).
+   */
+  origin?: 'external' | 'internal'
 }
 
 // ---------------------------------------------------------------------------

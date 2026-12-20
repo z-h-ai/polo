@@ -58,14 +58,21 @@ function navigateActionParams(message: SentMessage): Record<string, string> {
   return (navigation?.actionParams ?? {}) as Record<string, string>
 }
 
+/** POO-433 (review fix 2): the origin tag on the deeplink:navigate payload. */
+function navigateOrigin(message: SentMessage): unknown {
+  const [navigation] = message.args as [Record<string, unknown>]
+  return navigation?.origin
+}
+
 async function captureNewWindowLink(
   url: string,
   options?: { origin?: 'external' | 'internal' },
-): Promise<{ initialDeepLink?: string }> {
-  const captured: { initialDeepLink?: string } = {}
+): Promise<{ initialDeepLink?: string; initialDeepLinkOrigin?: 'external' | 'internal' }> {
+  const captured: { initialDeepLink?: string; initialDeepLinkOrigin?: 'external' | 'internal' } = {}
   const { windowManager } = createRoutingWindowManager({
-    createWindow: ((createOptions: { initialDeepLink?: string }) => {
+    createWindow: ((createOptions: { initialDeepLink?: string; initialDeepLinkOrigin?: 'external' | 'internal' }) => {
       captured.initialDeepLink = createOptions.initialDeepLink
+      captured.initialDeepLinkOrigin = createOptions.initialDeepLinkOrigin
       return createMockWindow(66)
     }) as never,
   })
@@ -223,6 +230,11 @@ describe('handleDeepLink external origin permission clamp (POO-433)', () => {
     expect(navigateActionParams(message)).toEqual({ input: 'hi', send: 'true', mode: 'ask' })
   })
 
+  it('tags the deeplink:navigate payload origin external for the default origin (review fix 2)', async () => {
+    const message = await captureNavigate('poloai://action/new-session?input=hi')
+    expect(navigateOrigin(message)).toBe('external')
+  })
+
   it('clamps mode=allow-all to ask with a callbackId too', async () => {
     const message = await captureNavigate('poloai://action/new-session?input=hi&send=true&mode=allow-all&callbackId=cb-12345678')
     expect(navigateActionParams(message)).toEqual({ input: 'hi', send: 'true', mode: 'ask' })
@@ -276,6 +288,8 @@ describe('handleDeepLink external origin permission clamp (POO-433)', () => {
       'poloai://action/new-session?input=hi&mode=allow-all&window=focused',
     )
     expect(captured.initialDeepLink).toBe('poloai://action/new-session?input=hi&mode=ask')
+    // review fix 2: the new window's payload carries the origin too.
+    expect(captured.initialDeepLinkOrigin).toBe('external')
   })
 
   it('does not touch non-action URLs or other actions', () => {
@@ -305,6 +319,14 @@ describe('handleDeepLink internal origin keeps full access (POO-433)', () => {
     expect(navigateActionParams(message)).toEqual({ input: 'hi', send: 'true', mode: 'allow-all' })
   })
 
+  it('tags the deeplink:navigate payload origin internal (review fix 2)', async () => {
+    const message = await captureNavigate(
+      'poloai://action/new-session?input=hi',
+      { origin: 'internal' },
+    )
+    expect(navigateOrigin(message)).toBe('internal')
+  })
+
   it('keeps the canonical execute name when origin is internal', async () => {
     const message = await captureNavigate(
       'poloai://action/new-session?input=hi&mode=execute',
@@ -327,6 +349,7 @@ describe('handleDeepLink internal origin keeps full access (POO-433)', () => {
       { origin: 'internal' },
     )
     expect(captured.initialDeepLink).toBe('poloai://action/new-session?input=hi&mode=allow-all')
+    expect(captured.initialDeepLinkOrigin).toBe('internal')
   })
 
   it('clamps again on the default origin — internal is opt-in per call, not sticky', async () => {

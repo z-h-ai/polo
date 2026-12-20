@@ -133,6 +133,7 @@ describe('OPEN_URL internal-origin deep links (POO-433)', () => {
     const [navigation] = pushed[0]!.args as [Record<string, unknown>]
     expect(navigation.action).toBe('new-session')
     expect(navigation.actionParams).toMatchObject({ mode: 'allow-all', send: 'true' })
+    expect(navigation.origin).toBe('internal')
   })
 
   it('routes an internal deep link that carries no mode at all (SidebarMenu shape)', async () => {
@@ -149,6 +150,7 @@ describe('OPEN_URL internal-origin deep links (POO-433)', () => {
     expect(pushed).toHaveLength(1)
     const [navigation] = pushed[0]!.args as [Record<string, unknown>]
     expect(navigation.actionParams).toMatchObject({ mode: 'ask' })
+    expect(navigation.origin).toBe('external')
   })
 
   it('treats an unknown origin value as external (fail safe)', async () => {
@@ -160,5 +162,6 @@ describe('OPEN_URL internal-origin deep links (POO-433)', () => {
     expect(pushed).toHaveLength(1)
     const [navigation] = pushed[0]!.args as [Record<string, unknown>]
     expect(navigation.actionParams).toMatchObject({ mode: 'ask' })
+    expect(navigation.origin).toBe('external')
   })
 })

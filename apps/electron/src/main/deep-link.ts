@@ -542,7 +542,9 @@ export async function handleDeepLink(
 
     // Build URL without window param for navigation inside the new window
     // (POO-433: built from the CLAMPED url so `window=` new windows inherit
-    // the downgraded permission mode too).
+    // the downgraded permission mode too). The origin rides along so the
+    // new window's renderer applies the same external default-permission
+    // clamp (POO-433 review fix 2).
     const navUrl = buildDeepLinkWithoutWindowParam(effectiveUrl)
     mainLog.info('[DeepLink] Creating new window', logContext)
 
@@ -550,6 +552,7 @@ export async function handleDeepLink(
       workspaceId: wsId,
       focused: target.windowMode === 'focused',
       initialDeepLink: navUrl,
+      initialDeepLinkOrigin: origin,
     })
     mainLog.info('[DeepLink] Window created', logContext)
 
@@ -631,6 +634,9 @@ export async function handleDeepLink(
       callbackId: target.callbackId,
       joinToken: target.joinToken,
       productSpaceRefresh: target.productSpaceRefresh,
+      // POO-433 (review fix 2): the renderer reads this to clamp the default
+      // permission of external new-session links without an explicit mode.
+      origin,
     }
     const wsId = target.workspaceId ?? windowManager.getWorkspaceForWindow(window.webContents.id)
     const resolvedClientId = resolveClientId?.(window.webContents.id)

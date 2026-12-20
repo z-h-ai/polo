@@ -49,7 +49,7 @@ import {
   type ParsedRoute,
 } from '../../shared/route-parser'
 import { routes, type Route, type ViewRoute } from '../../shared/routes'
-import { parsePermissionMode } from '@polo-ai/shared/agent/mode-types'
+import { parsePermissionMode, DEFAULT_PERMISSION_MODE, type PermissionMode } from '@polo-ai/shared/agent/mode-types'
 import { isInsufficientCreditError, isPeriodQuotaError } from '@/lib/quota-error'
 import { NAVIGATE_EVENT, type NavigateOptions } from '../lib/navigate'
 import { normalizePanelRouteForReconcile } from './navigation-reconcile'
@@ -136,6 +136,32 @@ function classifyActionCode(error: unknown): 'rate_limited' | 'internal_error' {
  * no session (and no further events) will exist for this callback.
  */
 const ACTION_UNAVAILABLE_MESSAGE = 'No accessible project in this space to open a new session'
+
+/**
+ * POO-433 (review fix 2): fixed wire copy for `internal_error` — the original
+ * error text (e.g. a raw pmListProjects failure) goes to the LOG only, never
+ * to the third-party page.
+ */
+const INTERNAL_ERROR_MESSAGE = 'The desktop client could not complete this action'
+
+/**
+ * POO-433 (BUG-002, review fix 2): the DEFAULT permission for an EXTERNAL
+ * new-session link with no usable mode. The user's own workspace default is
+ * kept — but a full-access default (factory `allow-all`) is capped at `ask`,
+ * the same target an explicit `mode=allow-all` already gets from the
+ * main-process clamp; `safe`/`ask` defaults pass through untouched. Any read
+ * failure (RPC throw, no settings) fails safe at `ask`.
+ */
+async function resolveExternalDefaultPermissionMode(workspaceId: string): Promise<PermissionMode> {
+  try {
+    const settings = await window.electronAPI.getWorkspaceSettings(workspaceId)
+    const base = settings?.permissionMode ?? DEFAULT_PERMISSION_MODE
+    return base === 'allow-all' ? 'ask' : base
+  } catch (error) {
+    console.warn('[Navigation] Failed to read the workspace default permission for an external new-session link:', error)
+    return 'ask'
+  }
+}
 
 // Re-export navigation state types for consumers
 export type { NavigationState, SessionFilter }
@@ -322,8 +348,10 @@ export function NavigationProvider({
   // Flag: workspace switch was triggered by popstate (URL already correct)
   const isPopstateSwitchRef = useRef(false)
 
-  // Queue navigation if not ready yet
-  const pendingNavigationRef = useRef<ParsedRoute | null>(null)
+  // Queue navigation if not ready yet. POO-433: the queued entry carries the
+  // navigate options too, so a deep link's `deeplinkOrigin` survives until the
+  // replay below (a bare ParsedRoute would lose it).
+  const pendingNavigationRef = useRef<{ parsed: ParsedRoute; options?: NavigateOptions } | null>(null)
 
   // Suppress auto-select for one cycle (used by skipAutoSelect to prevent the effect from re-selecting)
   const suppressAutoSelectRef = useRef(false)
@@ -1113,21 +1141,40 @@ export function NavigationProvider({
           }
           try {
             const createOptions: import('../../shared/types').CreateSessionOptions = {}
+            // POO-433 (BUG-002, review fix 2): is this link from OUTSIDE the
+            // app? Only the deep-link listener sets `deeplinkOrigin` (from
+            // main's payload; main already defaults to external and an absent
+            // payload field fails safe the same way). In-app `navigate()`
+            // callers (⌘N, empty states, sample prompts) leave it unset and
+            // keep the normal resolution chain.
+            const isExternalDispatch = options?.deeplinkOrigin === 'external'
+            // A mode param only counts as EXPLICIT when it parses: missing,
+            // empty, or an unknown value (e.g. `yolo`) is no mode at all.
+            const parsedMode = parsed.params.mode ? parsePermissionMode(parsed.params.mode) : null
             if (callbackId) {
-              const parsedMode = parsed.params.mode ? parsePermissionMode(parsed.params.mode) : null
               if (parsedMode === 'allow-all') {
                 createOptions.permissionMode = 'ask'
               } else if (parsedMode) {
                 createOptions.permissionMode = parsedMode
+              } else if (isExternalDispatch) {
+                // POO-433 (review fix 2): an EXTERNAL link with no usable mode
+                // used to inherit the resolution chain — whose factory default
+                // is full access (`allow-all`). Keep the USER'S OWN default but
+                // cap it at `ask` (same target as an explicit allow-all);
+                // `safe` users are unaffected.
+                createOptions.permissionMode = await resolveExternalDefaultPermissionMode(workspaceId)
               }
-              // POO-363 规则 03/05: with callbackId but NO mode param, leave
-              // permissionMode unset so the normal resolution chain applies
-              // (workspace default → global default), not a hardcoded mode.
-            } else if (parsed.params.mode) {
-              const parsedMode = parsePermissionMode(parsed.params.mode)
-              if (parsedMode) {
-                createOptions.permissionMode = parsedMode
-              }
+              // else (internal / in-app dispatch, no mode): POO-363 规则 03/05
+              // — leave permissionMode unset so the normal resolution chain
+              // applies (workspace default → global default), not a hardcoded
+              // mode.
+            } else if (parsedMode) {
+              // Explicit mode on a no-callbackId link: main already clamped
+              // allow-all/execute → ask for external sources.
+              createOptions.permissionMode = parsedMode
+            } else if (isExternalDispatch) {
+              // POO-433 (review fix 2): same external default cap as above.
+              createOptions.permissionMode = await resolveExternalDefaultPermissionMode(workspaceId)
             }
             if (parsed.params.workdir) {
               createOptions.workingDirectory = parsed.params.workdir as 'user_default' | 'none' | string
@@ -1391,7 +1438,7 @@ export function NavigationProvider({
       }
 
       if (!isReady) {
-        pendingNavigationRef.current = parsed
+        pendingNavigationRef.current = { parsed, options }
         return
       }
 
@@ -1637,12 +1684,12 @@ export function NavigationProvider({
       const pending = pendingNavigationRef.current
       pendingNavigationRef.current = null
 
-      if (pending.type === 'action') {
-        handleActionNavigation(pending)
+      if (pending.parsed.type === 'action') {
+        handleActionNavigation(pending.parsed, pending.options)
         return
       }
 
-      const routeStr = `${pending.name}${pending.id ? `/${pending.id}` : ''}`
+      const routeStr = `${pending.parsed.name}${pending.parsed.id ? `/${pending.parsed.id}` : ''}`
       const navState = parseRouteToNavigationState(routeStr)
       if (navState) {
         const resolved = resolveAutoSelection(navState)
@@ -1689,7 +1736,14 @@ export function NavigationProvider({
           })
           return
         }
-        navigate(route as Route)
+        // POO-433 (BUG-002): main tags every deeplink:navigate payload with the
+        // origin the URL entered main by (missing → external, fail safe). The
+        // un-committed new-session branch reads it to clamp the default
+        // permission for external links; in-app navigate() callers never set
+        // it and keep the normal resolution chain.
+        navigate(route as Route, {
+          deeplinkOrigin: nav.origin === 'internal' ? 'internal' : 'external',
+        })
       }
     })
 
