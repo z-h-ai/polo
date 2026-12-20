@@ -124,6 +124,10 @@ export const CHANNEL_MAP = {
   getDismissedUpdateVersion: invoke(RPC_CHANNELS.update.GET_DISMISSED),
   onUpdateAvailable: listener(RPC_CHANNELS.update.AVAILABLE),
   onUpdateDownloadProgress: listener(RPC_CHANNELS.update.DOWNLOAD_PROGRESS),
+  // POO-391 U6:「自动更新」toggle + manual download when it is off
+  getAutoUpdateEnabled: invoke(RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED),
+  setAutoUpdateEnabled: invoke(RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED),
+  downloadUpdate: invoke(RPC_CHANNELS.update.DOWNLOAD),
 
   // Release notes
   getReleaseNotes: invoke(RPC_CHANNELS.releaseNotes.GET),

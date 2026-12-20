@@ -919,6 +919,10 @@ export interface ElectronAPI {
   getDismissedUpdateVersion(): Promise<string | null>
   onUpdateAvailable(callback: (info: UpdateInfo) => void): () => void
   onUpdateDownloadProgress(callback: (progress: number) => void): () => void
+  // POO-391 U6:「自动更新」toggle + manual download when it is off
+  getAutoUpdateEnabled(): Promise<boolean>
+  setAutoUpdateEnabled(enabled: boolean): Promise<void>
+  downloadUpdate(): Promise<UpdateInfo>
 
   // Release notes
   getReleaseNotes(): Promise<string>

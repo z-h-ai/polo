@@ -46,6 +46,10 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.update.INSTALL,
   RPC_CHANNELS.update.DISMISS,
   RPC_CHANNELS.update.GET_DISMISSED,
+  // POO-391 U6:「自动更新」toggle + manual download when it is off
+  RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.DOWNLOAD,
   RPC_CHANNELS.badge.REFRESH,
   RPC_CHANNELS.badge.SET_ICON,
   RPC_CHANNELS.window.GET_FOCUS_STATE,
@@ -308,9 +312,13 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   const windowManager = deps.windowManager
 
   // Auto-update handlers
+  // POO-391 U6: a manual check downloads only when the「自动更新」toggle is on
+  // (toggle on → behavior verbatim; toggle off → found updates stay
+  // 'available' until the user clicks download).
   server.handle(RPC_CHANNELS.update.CHECK, async () => {
     const { checkForUpdates } = await import('../auto-update')
-    return checkForUpdates({ autoDownload: true })
+    const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    return checkForUpdates({ autoDownload: getAutoUpdateEnabled() })
   })
 
   server.handle(RPC_CHANNELS.update.GET_INFO, async () => {
@@ -331,6 +339,26 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.update.GET_DISMISSED, async () => {
     const { getDismissedUpdateVersion } = await import('@polo-ai/shared/config')
     return getDismissedUpdateVersion()
+  })
+
+  // POO-391 U6:「自动更新」toggle. Persist the config key and re-apply the
+  // updater mode (autoDownload + autoInstallOnAppQuit) in the same breath; a
+  // download already in flight is not canceled — quit-install just turns off.
+  server.handle(RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED, async () => {
+    const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    return getAutoUpdateEnabled()
+  })
+
+  server.handle(RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED, async (_ctx, enabled: boolean) => {
+    const { setAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    const { setAutoUpdateMode } = await import('../auto-update')
+    setAutoUpdateEnabled(enabled)
+    setAutoUpdateMode(enabled)
+  })
+
+  server.handle(RPC_CHANNELS.update.DOWNLOAD, async () => {
+    const { downloadUpdate } = await import('../auto-update')
+    return downloadUpdate()
   })
 
   // Menu actions from renderer (for unified Polo AI menu)
