@@ -128,6 +128,15 @@ function installGuard(): void {
   })
 }
 
+/** POO-391 review-A M2: a guard that records the intent, then blows up. */
+function installThrowingGuard(): void {
+  guardCalls = []
+  getDefaultStore().set(settingsLeaveGuardAtom, (leave: GuardCall) => {
+    guardCalls.push({ kind: leave.kind, subpage: leave.subpage })
+    throw new Error('guard exploded')
+  })
+}
+
 async function mountSettingsBody(): Promise<void> {
   render(createElement(Host))
   // TabShellProvider hydration resets the tab atoms — wait for it, then
@@ -297,6 +306,60 @@ describe('settings leave guard: guard registered (leave held, intent forwarded)'
     expect(guardCalls).toEqual([])
     expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === webappTab.id)).toBe(false)
     expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)).toBe(true)
+  })
+})
+
+describe('POO-391 review-A M2: host-side backstop when the guard throws', () => {
+  it('a throwing guard on a category switch is dropped and the switch proceeds', async () => {
+    installThrowingGuard()
+    await mountSettingsBody()
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('nav-polo-row'))
+    })
+
+    // The leave went through as if unheld, and the wedge is gone.
+    expect(getDefaultStore().get(settingsTabSubpageAtom)).toBe('appearance')
+    expect(getDefaultStore().get(settingsLeaveGuardAtom)).toBeNull()
+    expect(guardCalls).toEqual([{ kind: 'subpage', subpage: 'appearance' }])
+  })
+
+  it('a throwing guard on compact 返回 is dropped and the list takes over', async () => {
+    compactViewport = true
+    installMatchMedia()
+    installThrowingGuard()
+    await mountSettingsBody()
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('settings-tab-back'))
+    })
+
+    expect(screen.queryByTestId('navigator-stub')).toBeTruthy()
+    expect(getDefaultStore().get(settingsLeaveGuardAtom)).toBeNull()
+    expect(guardCalls).toEqual([{ kind: 'back', subpage: 'shortcuts' }])
+  })
+
+  it('a throwing guard on closeTab(settings) is dropped and the tab closes', async () => {
+    installThrowingGuard()
+    await mountSettingsBody()
+
+    await act(async () => {
+      shellClose?.(SETTINGS_TAB_ID)
+    })
+
+    expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)).toBe(false)
+    expect(getDefaultStore().get(activeTabIdAtom)).not.toBe(SETTINGS_TAB_ID)
+    expect(getDefaultStore().get(settingsLeaveGuardAtom)).toBeNull()
+    expect(guardCalls).toEqual([{ kind: 'close', subpage: 'shortcuts' }])
+  })
+
+  it('unmounting the settings tab leaves no dangling guard', async () => {
+    installGuard()
+    await mountSettingsBody()
+    expect(getDefaultStore().get(settingsLeaveGuardAtom)).not.toBeNull()
+
+    cleanup()
+    expect(getDefaultStore().get(settingsLeaveGuardAtom)).toBeNull()
   })
 })
 

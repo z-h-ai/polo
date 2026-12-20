@@ -244,8 +244,15 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     if (tabId === SETTINGS_TAB_ID) {
       const guard = store.get(settingsLeaveGuardAtom)
       if (guard) {
-        guard({ kind: 'close', subpage: store.get(settingsTabSubpageAtom) })
-        return
+        // Host-side backstop (POO-391 review-A M2): a throwing guard must not
+        // wedge the tab close — drop the guard and proceed exactly as if it
+        // had declined to hold the leave.
+        try {
+          guard({ kind: 'close', subpage: store.get(settingsTabSubpageAtom) })
+          return
+        } catch {
+          store.set(settingsLeaveGuardAtom, null)
+        }
       }
     }
     if (!managedCloseRef.current?.(tabId)) closeTabWrite(tabId)

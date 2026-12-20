@@ -115,11 +115,9 @@ const { createElement } = await import('react')
 const { default: AppearanceSettingsPage } = await import('../AppearanceSettingsPage')
 const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
 const { uiZoomLevelAtom } = await import('@/atoms/app-settings')
-
-// The four preset levels — the same 3-decimal math as ui-zoom.ts / the page.
-function zoomLevelForScale(scale: number): number {
-  return Math.round((Math.log(scale) / Math.log(1.2)) * 1000) / 1000
-}
+// POO-391 review-A: the preset math comes from the shared module (the same
+// source the page and the main process reference) instead of a local copy.
+const { zoomLevelForScale } = await import('../../../../shared/ui-zoom-levels')
 const LEVEL_LARGE = zoomLevelForScale(1.25) // 1.224
 
 function themeDefaults(): Record<string, unknown> {

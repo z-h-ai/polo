@@ -51,6 +51,7 @@ import { AutomationInfoPage } from '../automations/AutomationInfoPage'
 import type { ExecutionEntry } from '../automations/types'
 import { automationsAtom } from '@/atoms/automations'
 import { SendResourceToWorkspaceDialog, type SendResourceType } from './SendResourceToWorkspaceDialog'
+import { SettingsPageBoundary } from '@/components/settings-page-boundary'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { subscribeActiveProject, getActiveProjectRaw } from '@/components/projects/projects-bus'
 import { ProjectConversationEmptyState } from '@/components/project-context/ProjectConversationEmptyState'
@@ -354,16 +355,20 @@ export function MainContentPanel({
     const SettingsPageComponent = getSettingsPageComponent(resolveRenderableSettingsSubpage(subpage))
     return wrapWithStoplight(
       <Panel variant="grow" className={className}>
-        {/* POO-391: lazy settings pages (React.lazy) resolve on first render. */}
-        <React.Suspense
-          fallback={
-            <div className="h-full flex items-center justify-center">
-              <Spinner className="text-lg text-muted-foreground" />
-            </div>
-          }
-        >
-          <SettingsPageComponent />
-        </React.Suspense>
+        {/* POO-391: lazy settings pages (React.lazy) resolve on first render.
+            POO-391 review-A: the local boundary keeps a failed lazy page inside
+            the panel instead of climbing to the root crash page. */}
+        <SettingsPageBoundary>
+          <React.Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center">
+                <Spinner className="text-lg text-muted-foreground" />
+              </div>
+            }
+          >
+            <SettingsPageComponent />
+          </React.Suspense>
+        </SettingsPageBoundary>
       </Panel>
     )
   }

@@ -36,6 +36,7 @@ import { settingsLeaveGuardAtom, settingsTabDrilledAtom } from '@/atoms/settings
 import { POLO_APP_DEFINITION } from '../../../shared/tab-browser-types'
 import { useTabShell } from '@/context/TabShellContext'
 import { EscapeInterruptProvider } from '@/context/EscapeInterruptContext'
+import { SettingsPageBoundary } from '@/components/settings-page-boundary'
 
 /** Same compact line the assistant shell uses (AppShell MOBILE_THRESHOLD). */
 const COMPACT_QUERY = '(max-width: 767px)'
@@ -104,8 +105,13 @@ function SettingsTabContentInner() {
   const initialIsCompactRef = useRef(isCompact)
   useLayoutEffect(() => {
     setDrilled(initialIsCompactRef.current)
-    return () => { setDrilled(false) }
-  }, [setDrilled])
+    return () => {
+      setDrilled(false)
+      // POO-391 review-A M2: the tab closing/unmounting is a leave the guard
+      // never sees — drop it so no stale guard survives the surface.
+      store.set(settingsLeaveGuardAtom, null)
+    }
+  }, [setDrilled, store])
 
   // POO-121 fail-closed: pages hidden from every navigator never render here
   // either — same single source as MainContentPanel.
@@ -118,8 +124,14 @@ function SettingsTabContentInner() {
     // switch) after the user confirms. Null guard → switch proceeds verbatim.
     const guard = store.get(settingsLeaveGuardAtom)
     if (guard) {
-      guard({ kind: 'subpage', subpage: next })
-      return
+      // Host-side backstop (POO-391 review-A M2): a throwing guard must not
+      // wedge category switching — drop the guard and switch as if unheld.
+      try {
+        guard({ kind: 'subpage', subpage: next })
+        return
+      } catch {
+        store.set(settingsLeaveGuardAtom, null)
+      }
     }
     // POO-103: assistant-scope categories live in the assistant tab (their
     // pages consume workspace-scoped providers) — hand off instead of pointing
@@ -151,8 +163,14 @@ function SettingsTabContentInner() {
               // guard owns the replay (settingsTabDrilledAtom → false).
               const guard = store.get(settingsLeaveGuardAtom)
               if (guard) {
-                guard({ kind: 'back', subpage: page })
-                return
+                // Host-side backstop (POO-391 review-A M2): a throwing guard
+                // must not wedge 返回 — drop it and un-drill as if unheld.
+                try {
+                  guard({ kind: 'back', subpage: page })
+                  return
+                } catch {
+                  store.set(settingsLeaveGuardAtom, null)
+                }
               }
               setDrilled(false)
             }}
@@ -173,9 +191,11 @@ function SettingsTabContentInner() {
         {header}
         <div className="min-h-0 flex-1">
           {drilled ? (
-            <Suspense fallback={settingsPageFallback}>
-              <SettingsPageComponent />
-            </Suspense>
+            <SettingsPageBoundary>
+              <Suspense fallback={settingsPageFallback}>
+                <SettingsPageComponent />
+              </Suspense>
+            </SettingsPageBoundary>
           ) : (
             <SettingsNavigator selectedSubpage={subpage} onSelectSubpage={handleSelect} />
           )}
@@ -218,9 +238,11 @@ function SettingsTabContentInner() {
           borderBottomRightRadius: RADIUS_INNER,
         }}
       >
-        <Suspense fallback={settingsPageFallback}>
-          <SettingsPageComponent />
-        </Suspense>
+        <SettingsPageBoundary>
+          <Suspense fallback={settingsPageFallback}>
+            <SettingsPageComponent />
+          </Suspense>
+        </SettingsPageBoundary>
       </div>
     </div>
   )

@@ -22,18 +22,15 @@
 import { getUiZoomLevel, setUiZoomLevel } from '@polo-ai/shared/config/storage'
 import { ZOOM_LEVEL_MAX, ZOOM_LEVEL_MIN, ZOOM_LEVEL_RESET, ZOOM_LEVEL_STEP } from './window-zoom'
 
-/** The 「界面大小」 presets, as scale factors (小/标准/大/特大). */
-export const UI_ZOOM_SCALES = [0.9, 1, 1.25, 1.5] as const
-
-/** Chromium zoom level for a scale factor, rounded to 3 decimals. */
-export function zoomLevelForScale(scale: number): number {
-  return roundTo3Decimals(Math.log(scale) / Math.log(1.2))
-}
-
-/** Display percentage for a zoom level: `round(1.2^level × 100)`. */
-export function scalePercentForLevel(level: number): number {
-  return Math.round(Math.pow(1.2, level) * 100)
-}
+// POO-391 review-A: the scale ↔ zoomLevel conversion (and the four preset
+// constants) live in ONE shared module both sides import — re-exported here
+// so existing `from './ui-zoom'` importers keep working.
+export {
+  UI_ZOOM_SCALES,
+  UI_ZOOM_PRESET_LEVELS,
+  scalePercentForLevel,
+  zoomLevelForScale,
+} from '../shared/ui-zoom-levels'
 
 function roundTo3Decimals(value: number): number {
   return Math.round(value * 1000) / 1000
@@ -160,6 +157,3 @@ export function applyPersistedZoomOnLoad(contents: ZoomableContents): void {
   setUiZoomLevel(normalized)
   bridge?.broadcast(normalized)
 }
-
-/** The four preset levels, for callers that need the wire values. */
-export const UI_ZOOM_PRESET_LEVELS = UI_ZOOM_SCALES.map(scale => zoomLevelForScale(scale))

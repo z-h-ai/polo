@@ -28,9 +28,6 @@ mock.module('@polo-ai/shared/config/storage', () => ({
 }))
 
 const {
-  UI_ZOOM_PRESET_LEVELS,
-  zoomLevelForScale,
-  scalePercentForLevel,
   normalizeZoomLevel,
   setZoomLevel,
   stepZoom,
@@ -38,6 +35,9 @@ const {
   applyPersistedZoomOnLoad,
   setUiZoomBridge,
 } = await import('../ui-zoom')
+// POO-391 review-A: the scale ↔ zoomLevel conversion lives in the shared
+// module (ui-zoom.ts only re-exports it) — tests reference the source.
+const { UI_ZOOM_PRESET_LEVELS, zoomLevelForScale, scalePercentForLevel } = await import('../../shared/ui-zoom-levels')
 const { ZOOM_LEVEL_MAX, ZOOM_LEVEL_MIN, ZOOM_LEVEL_STEP } = await import('../window-zoom')
 
 interface FakeContents {
