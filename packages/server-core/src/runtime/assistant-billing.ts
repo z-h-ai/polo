@@ -363,9 +363,17 @@ export class AssistantBillingCoordinator {
       // POO-409 W1: discovery cannot create billable work, so it runs before an
       // admission intent is staged. A transport without the discovery hook
       // negotiates the legacy two-step.
-      const capabilities: AssistantBillingCapabilities = transport.capabilities
-        ? await transport.capabilities(scope, context)
-        : { preparation: false, recovery: false, settlement: false }
+      // POO-409 review M3: a FAILED probe (network error, non-2xx such as a
+      // 429, timeout, unparsable payload) is not an answer about the
+      // deployment's contract — it must not fail the admission. Fall back to
+      // the all-false capability set and run the legacy two-step; failures are
+      // never cached, so the next attempt probes again. A client abort still
+      // surfaces: the assertActive below re-checks the signal right after.
+      let capabilities: AssistantBillingCapabilities = { preparation: false, recovery: false, settlement: false }
+      if (transport.capabilities) {
+        try { capabilities = await transport.capabilities(scope, context) }
+        catch { capabilities = { preparation: false, recovery: false, settlement: false } }
+      }
       const combined = Boolean(transport.prepare) && capabilities.preparation
       // POO-409 W7: negotiated once per attempt while the capability cache is
       // warm, so the post-end settle never pays an extra discovery round trip.

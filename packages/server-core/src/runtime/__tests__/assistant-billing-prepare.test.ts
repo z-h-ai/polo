@@ -30,7 +30,7 @@ interface PrepareHarness {
   admitted: BillingOutbox<AssistantBillingJournalScope> | undefined
   transport: AssistantBillingTransport
   coordinator: AssistantBillingCoordinator
-  setCapabilities(next: AssistantBillingCapabilities | 'throw'): void
+  setCapabilities(next: AssistantBillingCapabilities | 'throw' | Error): void
   /** Either a fixed error, or a factory receiving the attempt's own identity. */
   setPrepareFailure(error: unknown | ((runId: string, requestId: string) => unknown)): void
 }
@@ -40,13 +40,14 @@ function setup(admitted?: BillingOutbox<AssistantBillingJournalScope>): PrepareH
   const events: unknown[][] = []
   const journalAtPrepare: unknown[] = []
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
-  let capabilities: AssistantBillingCapabilities | 'throw' = { preparation: true, recovery: false, settlement: false }
+  let capabilities: AssistantBillingCapabilities | 'throw' | Error = { preparation: true, recovery: false, settlement: false }
   let prepareFailure: unknown = undefined
   const transport: AssistantBillingTransport = {
     async capabilities(s) {
       expect(s).toEqual(scope)
-      if (capabilities === 'throw') throw new Error('capability probe unreachable')
       events.push(['capabilities'])
+      if (capabilities === 'throw') throw new Error('capability probe unreachable')
+      if (capabilities instanceof Error) throw capabilities
       return capabilities
     },
     async prepare(s, runId, input) {
@@ -130,12 +131,31 @@ describe('combined assistant preparation', () => {
     expect(f.events.filter(e => e[0] === 'finish')).toHaveLength(1)
   })
 
-  test('an unreachable capability probe stages nothing', async () => {
+  // POO-409 review M3: a failed probe is not an answer about the deployment's
+  // contract — the admission falls back to the all-false capability set and
+  // the legacy two-step instead of failing (the former behaviour pinned here
+  // made every admission fail while /api/auth/config was unhealthy).
+  test('a failed capability probe stages the legacy intent and admits over the legacy two-step', async () => {
     const f = setup()
     f.setCapabilities('throw')
-    await expect(f.coordinator.hooks(scope, () => true).beforeSend(facts)).rejects.toThrow('capability probe unreachable')
+    const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
+    expect(f.events.map(e => e[0])).toEqual(['capabilities', 'start', 'admit'])
+    expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    await lease.stage(result); await lease.settle()
     expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
-    expect(f.events).toHaveLength(0)
+  })
+
+  test('a probe answered 429 falls back to the legacy two-step and settles by legacy report', async () => {
+    const f = setup()
+    f.setCapabilities(new AdminError('rate limited', 'rate_limited', { status: 429 }))
+    const lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
+    expect(f.events.map(e => e[0])).toEqual(['capabilities', 'start', 'admit'])
+    await lease.stage(result); await lease.settle()
+    // The all-false capability set negotiated no combined settle: exactly one
+    // legacy report, no v2 settle attempt.
+    expect(f.events.filter(e => e[0] === 'report')).toHaveLength(1)
+    expect(f.events.filter(e => e[0] === 'settle')).toHaveLength(0)
+    expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   })
 
   test('a transport without the preparation contract keeps the legacy two-step', async () => {
