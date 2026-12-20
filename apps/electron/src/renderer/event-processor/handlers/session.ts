@@ -398,6 +398,13 @@ export function handleInterrupted(
  * transmitted) and is additionally cleared by every turn-end path
  * (complete / interrupted / error / typed_error) so a lost `end` cannot hang
  * the "深度思考中 · 已 N 秒" indicator.
+ *
+ * POO-436 (review): a `start` only opens a stretch while the session is
+ * processing — a genuine stretch always begins mid-turn, after the
+ * accepted/processing user_message. A `start` that lands after a terminal
+ * event (out-of-order delivery past complete/interrupted/error) must not
+ * leave a dangling timer on an idle session, so it is ignored. `end` stays
+ * unconditional so a stray late end still clears.
  */
 export function handleThinkingActivity(
   state: SessionState,
@@ -409,7 +416,11 @@ export function handleThinkingActivity(
     state: {
       session: {
         ...session,
-        thinkingSince: event.phase === 'start' ? Date.now() : undefined,
+        thinkingSince: event.phase === 'end'
+          ? undefined
+          : session.isProcessing
+            ? Date.now()
+            : session.thinkingSince,
       },
       streaming,
     },
@@ -1025,6 +1036,7 @@ export function handleAuthRequest(
       session: {
         ...appendMessage(session, event.message),
         isProcessing: false,  // Agent execution is paused
+        thinkingSince: undefined,  // POO-436: no stretch can be open while paused for auth
       },
       streaming: null,  // Clear any streaming state
     },

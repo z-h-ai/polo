@@ -5,17 +5,18 @@ import {
   handleError,
   handleTypedError,
   handleInterrupted,
+  handleAuthRequest,
 } from '../session'
 import { processEvent } from '../../processor'
 import type { SessionState, ThinkingActivityEvent } from '../../types'
 
-function makeState(thinkingSince?: number): SessionState {
+function makeState(thinkingSince?: number, isProcessing = true): SessionState {
   return {
     session: {
       id: 'session-1',
       messages: [],
       lastMessageAt: Date.now(),
-      isProcessing: true,
+      isProcessing,
       thinkingSince,
     } as any,
     streaming: null,
@@ -73,15 +74,65 @@ describe('handleThinkingActivity (POO-436)', () => {
     expect(second.state.session.thinkingSince!).toBeGreaterThanOrEqual(first.state.session.thinkingSince!)
   })
 
+  it('a start landing after a terminal event does not open a timer on an idle session', () => {
+    // A `start` may arrive after complete/interrupted/error already flipped the
+    // session idle (out-of-order delivery). It must not reopen the timer.
+    const processing = makeState()
+    const done = handleComplete(processing, {
+      type: 'complete',
+      sessionId: 'session-1',
+    })
+    const late = handleThinkingActivity(done.state, {
+      type: 'thinking_activity',
+      sessionId: 'session-1',
+      phase: 'start',
+    })
+
+    expect(late.state.session.isProcessing).toBe(false)
+    expect(late.state.session.thinkingSince).toBeUndefined()
+  })
+
+  it('a start on a never-processing session is ignored too', () => {
+    const next = handleThinkingActivity(makeState(undefined, false), {
+      type: 'thinking_activity',
+      sessionId: 'session-1',
+      phase: 'start',
+    })
+
+    expect(next.state.session.isProcessing).toBe(false)
+    expect(next.state.session.thinkingSince).toBeUndefined()
+  })
+
+  it('end still clears after an ignored start (no-op on an idle session)', () => {
+    const idle = makeState(undefined, false)
+    const ignored = handleThinkingActivity(idle, {
+      type: 'thinking_activity',
+      sessionId: 'session-1',
+      phase: 'start',
+    })
+    const next = handleThinkingActivity(ignored.state, {
+      type: 'thinking_activity',
+      sessionId: 'session-1',
+      phase: 'end',
+    })
+
+    expect(next.state.session.thinkingSince).toBeUndefined()
+  })
+
   it('never stores any thinking text (content-free channel)', () => {
+    // A misbehaving upstream smuggles thinking text onto the event. The event
+    // type has no text field — the handler must not copy ANY unknown field
+    // into the session state, so the whole session JSON stays free of it.
+    const SMUGGLED = 'SMUGGLED-THINKING-TEXT-7f3a'
     const next = handleThinkingActivity(makeState(), {
       type: 'thinking_activity',
       sessionId: 'session-1',
       phase: 'start',
-      // no text field exists on the type; assert the session gained none
+      ...({ delta: SMUGGLED } as Record<string, unknown>),
     } as ThinkingActivityEvent)
 
     expect(Object.keys(next.state.session)).not.toContain('thinkingText')
+    expect(JSON.stringify(next.state.session)).not.toContain(SMUGGLED)
     expect(JSON.stringify(next.state.session.messages)).toBe('[]')
   })
 
@@ -154,6 +205,23 @@ describe('handleThinkingActivity (POO-436)', () => {
 
     expect(next.state.session.thinkingSince).toBeUndefined()
     expect(next.state.session.isProcessing).toBe(false)
+  })
+
+  it('auth_request pauses processing and clears a dangling thinkingSince', () => {
+    const opened = handleThinkingActivity(makeState(), {
+      type: 'thinking_activity',
+      sessionId: 'session-1',
+      phase: 'start',
+    })
+    const next = handleAuthRequest(opened.state, {
+      type: 'auth_request',
+      sessionId: 'session-1',
+      message: { id: 'auth-1', role: 'auth-request', content: 'Sign in', timestamp: 0 } as any,
+      request: { authRequestId: 'auth-1' } as any,
+    })
+
+    expect(next.state.session.isProcessing).toBe(false)
+    expect(next.state.session.thinkingSince).toBeUndefined()
   })
 
   it('routes through the processor dispatch', () => {
