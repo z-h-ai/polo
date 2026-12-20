@@ -66,8 +66,8 @@
     ],
     "sceneCatalog": "scene-catalog.json",
     "screenshots": "screenshots/",
-    "singleFileBytes": 617257,
-    "singleFileSha256": "49fb928ef82fa09edba5ffa9f405466fb16c053c0e02169052da93697e9ce481",
+    "singleFileBytes": 617329,
+    "singleFileSha256": "908a8b5be3d6c1f6b1631329d3e19b992d20d8673a6918a7c2c36ffe97956a76",
     "moduleBuild": "dist/"
   },
   "protocol": {

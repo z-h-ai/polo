@@ -34,19 +34,19 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css",
-      "sha256": "fe5bfc320c7345ee5f22c400c51dd9f69049b6a9090b286ee31de5f7b244a20a",
+      "sha256": "f5989b11a9d848ae4d0d5471b6bdb70ef9bf3c3a40e1a40990b343af84387c32",
       "role": "authority",
       "scope": "b82fa1e5 基础样式，按最新原型逐字节提取；当前外层工作台样式维护源"
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
-      "sha256": "be4d7f7d4ae96ee18e06ce3976fc737fdaeefbdd29a479a31c1a4ff15f130a70",
+      "sha256": "154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1",
       "role": "authority",
       "scope": "导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费"
     },
     {
       "path": "apps/electron/src/renderer/index.css",
-      "sha256": "d61c8c9178a9e17ab1f0f30120c26cfb33f796443e93043f93b040d31bbd1a3b",
+      "sha256": "e8dd9c841e7fb8977ae1baa97768d676b90db9b45cde921ae1c6bd3650bc3777",
       "role": "implementation",
       "scope": "本轮工作树Renderer样式事实；不是发布版或新的产品设计授权"
     },

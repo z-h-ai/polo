@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "12b6bb5121511ab6ca533ac02a56a1908924d5a7110ea728f2f3f25ae88a4f36"
+    "entries/baseline.html": "511326d2b25a6bb807ba623350bc2e19056c83a9426f2786ccab29364374afcb"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "f18047fbc22beb41d7b286c50f75368ead1ffe350a123c797283bda350e11ca5",
+  "input_fingerprint": "c85677162a90ebef1560ce25d6cf12da7cfb6622ce7a05d248aca288f8277b24",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -322,8 +322,8 @@
       "style.css"
     ],
     "repo_files": {
-      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css": "fe5bfc320c7345ee5f22c400c51dd9f69049b6a9090b286ee31de5f7b244a20a",
-      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css": "be4d7f7d4ae96ee18e06ce3976fc737fdaeefbdd29a479a31c1a4ff15f130a70",
+      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css": "f5989b11a9d848ae4d0d5471b6bdb70ef9bf3c3a40e1a40990b343af84387c32",
+      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css": "154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css": "3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.html": "262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
@@ -1150,14 +1150,14 @@
       "apps/electron/src/renderer/hooks/useWindowCloseHandler.ts": "3244b7b2545df824f3b886b87908b2f14b7f5c48b690b1541a7ec49bea9be3ee",
       "apps/electron/src/renderer/hooks/useWorkbenchReady.ts": "204e8d5dbba8cdd01497923874a66738c043af632642a6e7285c085a55540fb6",
       "apps/electron/src/renderer/hooks/useWorkspaceIcon.ts": "bf7016c0d7c849ce193b08cf402e4d787288d484a98bbdb27eb0997dd4f69b4d",
-      "apps/electron/src/renderer/index.css": "d61c8c9178a9e17ab1f0f30120c26cfb33f796443e93043f93b040d31bbd1a3b",
+      "apps/electron/src/renderer/index.css": "e8dd9c841e7fb8977ae1baa97768d676b90db9b45cde921ae1c6bd3650bc3777",
       "apps/electron/src/renderer/lib/admin-auth-failure.ts": "6bad3df713ba1bde971b42ebb3abc5cc2e878c402a502811d66133fbcea409b5",
       "apps/electron/src/renderer/lib/admin-console-session.ts": "72a630104c99f3ca7cbcf951dd37251450273328bb16ac55a80474beba8e7c0b",
       "apps/electron/src/renderer/lib/chat-billing-error.ts": "9621fd4f48239e031f33e8ee39c4561f4464cb4c562c1f3ed0ad1dad539ef0d1",
       "apps/electron/src/renderer/lib/chat-link-routing.ts": "e1d9bfec7493ecb0af8efc839e3f8c9f883f1cc7ba44cf079f835d456e5c0551",
       "apps/electron/src/renderer/lib/circle-purchase-url.ts": "9ccd8c5f6a1d32c6d53b116853f3da9ed93e7505123f20a3d22e56b178eab205",
       "apps/electron/src/renderer/lib/circle-return-target.ts": "4afd7866c28f947c1c0876fa26ba2169a349e50588ee39ac92cf94efa731e7ea",
-      "apps/electron/src/renderer/lib/client-workbench-style.ts": "d5e6d9c7e5ef95bf8fc659293dc5adf787a4b6446bfaf9ab64fbb96327f4a264",
+      "apps/electron/src/renderer/lib/client-workbench-style.ts": "2b6bd314cfdbfa5433ef00b72cda34b7558c6c15c1a8a94308d9ef0c5cbac522",
       "apps/electron/src/renderer/lib/creator-skill-errors.ts": "fe8c888eaa7ee8a8b0fe8ff54906970e765c8808bfb4176b44fe711bc172afc1",
       "apps/electron/src/renderer/lib/creator-skill-safety-display.ts": "5c946356c9816bf2d89eb7e2eb55ac14000683a7da7ad387683bca655e13e577",
       "apps/electron/src/renderer/lib/dismissible-layer-bridge.ts": "129a95d33c0cc211bb663e8a4554ba3b6bd763c5936016b13519b2051550584f",
@@ -1328,7 +1328,7 @@
       "packages/core/src/utils/debug.ts": "21ee44fc3a6a81de7c9e01d8d78403d6a4f926da483693dced5228e27434921a",
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
-      "packages/shared/dist/product-spaces/index.browser.mjs": "2b431a1907c0f1f08352428e31e1c887416e2ecb66d3dc621b71c53df48c96f2",
+      "packages/shared/dist/product-spaces/index.browser.mjs": "531aaa9ada7c4e85339ccca84681bf2232d730eca9f6fe3f1b42897cd59cfe30",
       "packages/shared/package.json": "89f230b4245d253533cbbe298d5569528db4008c2949fc18c488da17c4da2be1",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
@@ -1358,7 +1358,7 @@
       "packages/shared/src/config/home-quick-access.ts": "b5268f9996ceb8962f0c63d9d34374fb22866df88f74c204eb760555ac3f0671",
       "packages/shared/src/config/llm-connections.ts": "1e33207e67b845ae2213a977ff5b1c57760f215424cd14fe30af9431d2450152",
       "packages/shared/src/config/models.ts": "224e417638b70447745a5df96c8466413b799fee4295f22e7a3142823c7761f3",
-      "packages/shared/src/config/theme.ts": "910d8d7e24d21aba3b8da184c17037fb4115e1addbf0a40646070b00d149d1b5",
+      "packages/shared/src/config/theme.ts": "8dc0253990c2a8f267dddd9caf95e9cf6c565c795a1dec915328fad6b5392972",
       "packages/shared/src/creator-skills/metadata.ts": "690c9d78c91484ecdc51708bceeda8c8baa417777f5ed6dc09364e9d2caa7d53",
       "packages/shared/src/creator-skills/schemas.ts": "d16f9789d64b8db2f851ac6e7fd56fc547b1a1765751813346295457dfd48b10",
       "packages/shared/src/creator-skills/types.ts": "a6f98dd5407453634fcb2bbd1ee2b6e2cf28a1ac38fdefe4df12d39ec8881a12",
@@ -1862,8 +1862,14 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "842ffa0e07790eb8d2ffbd6112cd132147a4b325",
-    "head_dirty": [],
+    "head": "e3e94803d993cba0135bf31c0bc86e3d7c29886d",
+    "head_dirty": [
+      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css",
+      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
+      "apps/electron/src/renderer/index.css",
+      "apps/electron/src/renderer/lib/client-workbench-style.ts",
+      "packages/shared/src/config/theme.ts"
+    ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }

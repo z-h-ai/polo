@@ -39,8 +39,23 @@ bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-over
 | `*-chat-*.png` | `assistant-conversation` | ChatDisplay 会话流·正常态（App.tsx renderPolo 同装配） |
 | `*-settings-*.png` | `settings-app` | 设置注册表 app 子页 |
 
-## 与理想方法的偏离（均为基线既有缺口，截图工具侧绕开，未改任何仓库文件）
+## 令牌源变更后的再生链（U1→U6 实际执行顺序）
 
+改 `apps/electron/src/renderer/index.css`、两份规范 token CSS 等设计源后，除
+Plan U6 的 6 步命令外，还需两步再生 Skill 绑定（否则 `check_design_system.py`
+报 stale source / skill binding）：
+
+1. 把变更源的 SHA-256 更新进 canonical 模型
+   `docs/mvp-complete-flow-hifi/design-system.adoption.json`（只改 `sources[]`
+   里对应条目的 `sha256`，与 5d7dc8f44 等历史再生提交同一模式）；
+2. `python3 ~/.agents/skills/design-system-adopt/scripts/adopt.py
+   docs/mvp-complete-flow-hifi/design-system.adoption.json --repo . --output
+   .agents/skills/polo-ai-client-design-system --update`
+   —— 再生 `SKILL.md` 与 `references/design-system.json`（两者只能由该工具生成）；
+3. 再按序重跑 `build_review.py`（消费 SKILL.md 摘要）→ `build.py` →
+   `check_design_system.py` → `build.py --check`，四者全绿。
+
+## 与理想方法的偏离（均为基线既有缺口，截图工具侧绕开，未改任何仓库文件）
 1. **`workspace-assistant-tab` 场景不可复现**：其 Polo 标签页要等
    `TabShellProvider` 异步 hydrate 后 `openApp`（scenes.tsx 的
    `NavigateOnceToPoloTab`），与 restore 重置存在竞争，同一 URL 多次运行
