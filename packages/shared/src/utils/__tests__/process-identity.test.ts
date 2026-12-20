@@ -92,4 +92,37 @@ describe('process birth identity memo', () => {
       await second.exited
     }
   })
+
+  // POO-409 review L5: the memo TTL runs on the monotonic clock. A backward
+  // wall-clock step (NTP correction) must not extend the stale-marker window
+  // of a reused pid past the documented ≤1s memo: once the real elapsed time
+  // passes the window, the OS is re-consulted even though the stepped-back
+  // wall clock claims far less than a second has passed.
+  it('a backward wall-clock step does not extend the memo window', async () => {
+    const child = spawnLiveProcess()
+    try {
+      const marker = getProcessBirthIdentity(child.pid)
+      expect(marker).toBeTruthy()
+      const realNow = Date.now
+      Date.now = () => realNow() - 3_600_000
+      try {
+        // Still inside the memo window measured in real time: a memo hit, no
+        // OS query — the wall clock plays no role in the TTL decision.
+        expect(getProcessBirthIdentity(child.pid)).toBe(marker)
+        const afterSteppedRead = processIdentityQueryCount()
+        await new Promise(resolve => setTimeout(resolve, MEMO_WINDOW_MS + 150))
+        expect(getProcessBirthIdentity(child.pid)).toBe(marker)
+        // The memo expired in real (monotonic) time: the OS was re-consulted
+        // even though the mocked wall clock only advanced ~1.15s of its own
+        // shifted scale — under the old Date.now-based TTL this read would
+        // have been served stale for another hour of wall-clock offset.
+        expect(processIdentityQueryCount()).toBeGreaterThan(afterSteppedRead)
+      } finally {
+        Date.now = realNow
+      }
+    } finally {
+      child.kill()
+      await child.exited
+    }
+  })
 })

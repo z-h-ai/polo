@@ -148,7 +148,10 @@ export function getProcessBirthIdentity(pid: number): string | null {
     memoByPid.delete(pid)
     return null
   }
-  const now = Date.now()
+  // POO-409 review L5: the memo TTL runs on the MONOTONIC clock, never the
+  // wall clock — a backward NTP/clock step must not extend the stale-marker
+  // window of a reused pid past the documented ≤1s memo.
+  const now = performance.now()
   const memo = readMemo(pid, now)
   if (memo) return memo
   const marker = queryBirthMarker(pid)
