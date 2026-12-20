@@ -438,7 +438,11 @@ export function TopBar() {
           className={cn(
             "titlebar-no-drag inline-flex h-[36px] flex-none items-center justify-center gap-[8px] rounded-lg px-[12px] text-[14px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:w-9 max-md:px-0",
             isHome
-              ? "bg-background text-foreground client-material-card"
+              // POO-434 复审 H2: the active tab sits on the same bg-background
+              // as the bar itself, so it needs the hairline face to stay
+              // visible — shadow-minimal is the 1px hairline token now (U1),
+              // no blur shadow returns.
+              ? "bg-background text-foreground shadow-minimal client-material-card"
               : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
           )}
         >
@@ -467,7 +471,9 @@ export function TopBar() {
               className={cn(
                 "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-lg px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
                 active
-                  ? "bg-background font-medium text-foreground client-material-card"
+                  // 复审 H2: hairline face on the active tab (shadow-minimal
+                  // is the 1px hairline token since U1).
+                  ? "bg-background font-medium text-foreground shadow-minimal client-material-card"
                   : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
               )}
               draggable={tab.id !== POLO_TAB_ID}

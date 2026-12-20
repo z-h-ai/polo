@@ -304,6 +304,21 @@ export function PanelStackContainer({
   )
   useRegisterDismissibleLayer(sidebarOverlayDismissibleLayer)
 
+  // POO-434 复审 S1: activating a category item INSIDE the floating overlay
+  // is a navigation — the transient overlay collapses right away (it stays
+  // mounted, so the sidebar keeps its state behind the slide-out). Capture
+  // phase on the overlay container only (the column form has no such
+  // handler), armed ONLY while the overlay is open (same shape as the
+  // outside-pointerdown effect); expand chevrons carry
+  // [data-no-dnd="true"] (LeftSidebar) and toggle in place WITHOUT closing.
+  // Portal content opened FROM the sidebar (menus, edit popovers) renders
+  // outside this DOM and never hits this.
+  const handleSidebarOverlayItemClick = useCallback((event: React.MouseEvent) => {
+    if (!sidebarOverlayOpen) return
+    if ((event.target as Element | null)?.closest?.('[data-no-dnd="true"]')) return
+    onSidebarOverlayClose?.()
+  }, [sidebarOverlayOpen, onSidebarOverlayClose])
+
   // FX4 (N1): the closed overlay keeps `visibility: visible` for its exit
   // animation, so it must leave the Tab order and the a11y tree explicitly —
   // same contract as GoalStrip's collapsed panel. `inert` lifts on open, before
@@ -642,6 +657,7 @@ export function PanelStackContainer({
           data-testid="category-nav-overlay"
           data-state={sidebarOverlayOpen ? 'open' : 'closed'}
           aria-hidden={sidebarOverlayOpen ? undefined : true}
+          onClickCapture={handleSidebarOverlayItemClick}
           className="absolute z-[3] overflow-hidden bg-background shadow-panel-focused client-material-list"
           initial={false}
           animate={{ x: sidebarOverlayOpen ? 0 : '-100%', opacity: sidebarOverlayOpen ? 1 : 0 }}

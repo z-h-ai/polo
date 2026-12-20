@@ -128,28 +128,30 @@ export interface NavigatorToggleActionConfig {
  * - Session list is the overlay: clicking restores it (「打开左侧栏」) — the
  *   category overlay never competes with it (Q16-A: 导航自身是浮层时开关仍是
  *   restore 模式).
- * - Yield band (navigator is a column, the preference asks for the sidebar
- *   column but the derivation hosts none): the previously dead click now
- *   opens the classification navigation as a floating overlay — 「打开左侧栏」,
- *   pressed false. It writes NO preference: both stored sub-states open it,
- *   and widening the window brings the column back by itself.
+ * - Yield band (navigator is a column but the derivation hosts no sidebar
+ *   column): the click opens the classification navigation as a floating
+ *   overlay — 「打开左侧栏」, pressed false. It writes NO preference and does
+ *   NOT read one: BOTH stored sub-states (preference ON or OFF) open the
+ *   overlay, and widening the window brings the column back by itself.
  * - Otherwise: toggles the classification sidebar with state-paired copy
  *   (「收起/打开分类导航」) riding the DERIVED visibility.
  */
 export function resolveNavigatorToggleAction(params: {
   navigatorAsOverlay: boolean
   /**
-   * The classification sidebar's STORED preference (AppShell's
-   * effectiveSidebarVisible — project-tab override included). Only the yield
-   * band reads it: preference ON while the derivation cannot host the column
-   * is exactly the band where the switch becomes the category overlay.
+   * Whether the SPACE DERIVATION hosts the sidebar column at all
+   * (AppShell's spaceDecision.sidebarColumnVisible — preference-independent).
+   * The yield band keys on THIS: the navigator is a column while the
+   * derivation hosts none → the only action that can surface the
+   * classification content is the transient category overlay, whatever the
+   * stored preference says.
    */
-  sidebarPreferenceVisible: boolean
+  derivationHostsSidebarColumn: boolean
   /**
-   * The classification sidebar's DERIVED visibility. 复查 P2-2: pass the
-   * space-yield-included visibility (AppShell's isAssistantSidebarVisible),
-   * not the raw stored preference, or the pressed state/label would claim a
-   * column the derivation is currently hiding.
+   * The classification sidebar's DERIVED visibility (AppShell's
+   * isAssistantSidebarVisible). Only the sidebar branch reads it, for
+   * state-paired label/pressed: the pressed state must not claim a column
+   * that is not on screen (复查 P2-2).
    */
   sidebarColumnVisible: boolean
 }): NavigatorToggleActionConfig {
@@ -160,9 +162,10 @@ export function resolveNavigatorToggleAction(params: {
       pressed: false,
     }
   }
-  // Q16-A yield band: the preference ON ask that could never land as a column
-  // becomes the category navigation overlay (transient — no preference write).
-  if (params.sidebarPreferenceVisible && !params.sidebarColumnVisible) {
+  // Q16-A yield band: whenever the derivation cannot host the column, the
+  // ask could never land — the click becomes the category navigation overlay
+  // (transient — no preference write, no preference read).
+  if (!params.derivationHostsSidebarColumn) {
     return {
       mode: 'category-overlay',
       labelKey: 'navigator.leftbar.open',

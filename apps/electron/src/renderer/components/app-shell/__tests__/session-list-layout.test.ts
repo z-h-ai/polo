@@ -130,7 +130,7 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
     it('returns the 打开左侧栏 restore action in overlay mode (both sidebar sub-states)', () => {
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: true,
-        sidebarPreferenceVisible: false,
+        derivationHostsSidebarColumn: false,
         sidebarColumnVisible: false,
       })).toEqual({
         mode: 'restore',
@@ -139,7 +139,7 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       })
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: true,
-        sidebarPreferenceVisible: true,
+        derivationHostsSidebarColumn: true,
         sidebarColumnVisible: false,
       })).toEqual({
         mode: 'restore',
@@ -151,7 +151,7 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
     it('returns state-paired classification-sidebar copy in column mode', () => {
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: false,
-        sidebarPreferenceVisible: false,
+        derivationHostsSidebarColumn: true,
         sidebarColumnVisible: false,
       })).toEqual({
         mode: 'sidebar',
@@ -160,7 +160,7 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       })
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: false,
-        sidebarPreferenceVisible: true,
+        derivationHostsSidebarColumn: true,
         sidebarColumnVisible: true,
       })).toEqual({
         mode: 'sidebar',
@@ -169,47 +169,41 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       })
     })
 
-    it('POO-434 U3 (Q16-A): the yield band (preference ON, derivation hosts no column) opens the category overlay — no dead ask', () => {
-      // Preference ON + derived OFF (navigator is a column): the previously
-      // disabled click becomes the floating category navigation summon with
-      // the reused 打开左侧栏 copy, pressed false (it opens a transient
-      // overlay, it does not host a column).
+    it('POO-434 U3 (Q16-A): the yield band (derivation hosts no column) opens the category overlay — no dead ask', () => {
+      // Derivation hosts no column while the navigator is a column: the click
+      // becomes the floating category navigation summon with the reused
+      // 打开左侧栏 copy, pressed false (it opens a transient overlay, it does
+      // not host a column). The matrix takes NO stored-preference input at
+      // all, so BOTH stored sub-states (ON or OFF) resolve identically —
+      // preference-independence is structural, and the AppShell source
+      // contract below pins that the DERIVATION fact (not the preference) is
+      // what feeds this input.
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: false,
-        sidebarPreferenceVisible: true,
+        derivationHostsSidebarColumn: false,
         sidebarColumnVisible: false,
       })).toEqual({
         mode: 'category-overlay',
         labelKey: 'navigator.leftbar.open',
         pressed: false,
       })
-      // Preference OFF + derived OFF stays the plain sidebar ask (打开分类导航)
-      // — that ask can still land once space allows.
+      // Derivation hosts the column + preference OFF: the plain sidebar ask
+      // (打开分类导航) — that ask CAN land (the toggle writes the stored
+      // preference and the column appears).
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: false,
-        sidebarPreferenceVisible: false,
+        derivationHostsSidebarColumn: true,
         sidebarColumnVisible: false,
       })).toEqual({
         mode: 'sidebar',
         labelKey: 'navigator.s1.open',
         pressed: false,
       })
-      // Derived ON with preference OFF is unreachable (derived ⊆ preference);
-      // the matrix still maps it to the plain hide action, never the overlay.
-      expect(resolveNavigatorToggleAction({
-        navigatorAsOverlay: false,
-        sidebarPreferenceVisible: false,
-        sidebarColumnVisible: true,
-      })).toEqual({
-        mode: 'sidebar',
-        labelKey: 'navigator.s1.hide',
-        pressed: true,
-      })
       // Q16-A: the session-list overlay form keeps the switch in restore mode
       // — the category overlay never competes with the session overlay.
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: true,
-        sidebarPreferenceVisible: true,
+        derivationHostsSidebarColumn: false,
         sidebarColumnVisible: false,
       })).toEqual({
         mode: 'restore',
@@ -310,12 +304,17 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(body.indexOf('resolveSessionListRestoreMaxWidth({')).toBeGreaterThan(overlayBranch)
     })
 
-    it('P2-2 + POO-434 U3: the main switch rides BOTH sidebar facts (preference + derived visibility), and BOTH left sashes cap at the space-derived width', async () => {
+    it('P2-2 + POO-434 U3: the main switch rides BOTH sidebar facts (derivation hosting + derived visibility), and BOTH left sashes cap at the space-derived width', async () => {
       const appShellSource = await readAppShellSource()
-      // The matrix input carries the STORED preference (yield-band detection)
-      // and the DERIVED visibility (label/pressed) — 复查 P2-2 preserved.
-      expect(appShellSource).toContain('sidebarPreferenceVisible: effectiveSidebarVisible,')
+      // The matrix input carries the space DERIVATION's column hosting (the
+      // yield-band key, preference-independent — H1 修正: the stored
+      // preference must NOT gate the overlay) and the DERIVED visibility
+      // (label/pressed) — 复查 P2-2 preserved.
+      expect(appShellSource).toContain('derivationHostsSidebarColumn: spaceDecision.sidebarColumnVisible,')
       expect(appShellSource).toContain('sidebarColumnVisible: isAssistantSidebarVisible,')
+      // The preference reaches the matrix only as the visibility fallback in
+      // the sidebar branch — never as the yield-band gate.
+      expect(appShellSource).not.toContain('sidebarPreferenceVisible')
       expect(appShellSource).toContain('resolveLeftColumnDragMaxWidth({')
       expect(appShellSource).toContain('Math.max(SESSION_LIST_COLLAPSE_THRESHOLD, sidebarDragMaxWidth)')
       // 复审 P3 mirror: the session-list drag caps the same way (S1 column as
@@ -355,12 +354,19 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(appShellSource).toContain('&& !navigatorAsOverlay')
       expect(appShellSource).toContain('&& !spaceDecision.sidebarColumnVisible')
       // The switch opens it without writing any preference (the callback body
-      // has no storage write).
+      // has no storage write and never flips the sidebar preference or the
+      // project-tab override — H1: BOTH stored sub-states open the overlay
+      // and NEITHER is mutated on the way).
       const fnStart = appShellSource.indexOf('const handleToggleCategoryNavOverlay = useCallback')
       expect(fnStart).toBeGreaterThan(-1)
       const body = appShellSource.slice(fnStart, appShellSource.indexOf('}, [', fnStart))
-      expect(body).toContain('setCategoryNavOverlayOpen(v => !v)')
+      // 复审 S1: the flip reads the state directly (the open branch also arms
+      // the deferred focus) — same toggle, ref-scoped timer below.
+      expect(body).toContain('setCategoryNavOverlayOpen(next)')
+      expect(body).toContain('const next = !categoryNavOverlayOpen')
       expect(body).not.toContain('storage.set(')
+      expect(body).not.toContain('setIsSidebarVisible(')
+      expect(body).not.toContain('setProjectTabSidebarOverride(')
       // Mutually exclusive with the floating session list: opening it retires
       // the navigator overlay.
       expect(body).toContain('setNavigatorOverlayOpen(false)')
@@ -372,6 +378,59 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       // PanelStackContainer hosts the floating layer with the sidebar facts.
       expect(appShellSource).toContain('sidebarAsOverlay={sidebarAsOverlay}')
       expect(appShellSource).toContain('sidebarOverlayOpen={sidebarAsOverlay && categoryNavOverlayOpen}')
+    })
+
+    it('POO-434 复审 H1: the preference-OFF sub-state click opens the overlay and writes NOTHING (no sidebar flip, no override, no storage)', async () => {
+      const appShellSource = await readAppShellSource()
+      // The matrix call feeds the DERIVATION's column hosting — the stored
+      // preference is not an input, so the preference-OFF sub-state resolves
+      // to category-overlay exactly like preference-ON.
+      const callStart = appShellSource.indexOf('resolveNavigatorToggleAction({')
+      expect(callStart).toBeGreaterThan(-1)
+      const callBody = appShellSource.slice(callStart, appShellSource.indexOf('})', callStart))
+      expect(callBody).toContain('navigatorAsOverlay,')
+      expect(callBody).toContain('derivationHostsSidebarColumn: spaceDecision.sidebarColumnVisible,')
+      expect(callBody).toContain('sidebarColumnVisible: isAssistantSidebarVisible,')
+      // The switch's onClick dispatches category-overlay to the overlay
+      // handler (the floating layer opens), sidebar to the column toggle.
+      const clickStart = appShellSource.indexOf('onClick={() => {\n                          if (toggle.mode')
+      expect(clickStart).toBeGreaterThan(-1)
+      const clickBody = appShellSource.slice(clickStart, appShellSource.indexOf('}}', clickStart))
+      expect(clickBody).toContain("if (toggle.mode === 'restore') restoreSessionList()")
+      expect(clickBody).toContain("else if (toggle.mode === 'category-overlay') handleToggleCategoryNavOverlay()")
+      expect(clickBody).toContain('else toggleSidebarColumn()')
+      // The overlay handler itself is the only thing the click reaches in the
+      // yield band: its body flips ONLY the overlay state — none of the three
+      // preference writes appear anywhere in it.
+      const fnStart = appShellSource.indexOf('const handleToggleCategoryNavOverlay = useCallback')
+      const body = appShellSource.slice(fnStart, appShellSource.indexOf('}, [', fnStart))
+      expect(body).toContain('setCategoryNavOverlayOpen(next)')
+      expect(body).not.toContain('setIsSidebarVisible(')
+      expect(body).not.toContain('setProjectTabSidebarOverride(')
+      expect(body).not.toContain('storage.set(')
+      // The column toggle keeps its writes (the preference-ON/OFF ask that CAN
+      // land still rides them) — the fix must not have amputated it.
+      const toggleFnStart = appShellSource.indexOf('const toggleSidebarColumn = useCallback')
+      const toggleBody = appShellSource.slice(toggleFnStart, appShellSource.indexOf('}, [', toggleFnStart))
+      expect(toggleBody).toContain('setIsSidebarVisible(wantVisible)')
+      expect(toggleBody).toContain('setProjectTabSidebarOverride(wantVisible)')
+    })
+
+    it('POO-434 复审 S1: opening the category overlay defers focus into the sidebar zone (350ms, ref-gated)', async () => {
+      const appShellSource = await readAppShellSource()
+      // The open branch arms the SAME deferred-focus contract as the session
+      // overlay (350ms spring — PanelStackContainer lifts `inert` on open).
+      const fnStart = appShellSource.indexOf('const handleToggleCategoryNavOverlay = useCallback')
+      expect(fnStart).toBeGreaterThan(-1)
+      const body = appShellSource.slice(fnStart, appShellSource.indexOf('}, [', fnStart))
+      expect(body).toContain('window.setTimeout(')
+      expect(body).toContain("if (categoryNavOverlayOpenRef.current) focusZone('sidebar', { intent: 'keyboard' })")
+      // The timer reads a REF, not the state closure — a re-close inside the
+      // window never lands focus in the hidden layer.
+      expect(appShellSource).toContain('const categoryNavOverlayOpenRef = React.useRef(categoryNavOverlayOpen)')
+      expect(appShellSource).toContain('categoryNavOverlayOpenRef.current = categoryNavOverlayOpen')
+      // The timer never outlives the shell (unmount cleanup).
+      expect(appShellSource).toContain('if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)')
     })
   })
 })

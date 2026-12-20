@@ -1647,17 +1647,39 @@ function AppShellContent({
   }, [clearSessionListHoverTimers])
 
   // POO-434 U3 (Q16-A): the yield-band main switch toggles the category
-  // navigation overlay. Both stored preference sub-states (ON or OFF) can open
-  // it and NO preference is written — the overlay is transient; the column
-  // returns by itself once the window widens (the close effect below). The
+  // navigation overlay. It is preference-free in both directions: the stored
+  // sub-state (ON or OFF) never gates it and NO preference is written — the
+  // overlay is transient; the column returns by itself once the window widens
+  // (the close effect below). The
   // floating session list never coexists with it (sidebarAsOverlay requires
   // !navigatorAsOverlay); the explicit navigator close keeps that invariant
   // total across mode flips.
+  // POO-434 复审 S1: opening it also moves DOM focus into the sidebar zone
+  // once the slide-in settles — the same deferred-focus contract as the
+  // session overlay (350ms spring; PanelStackContainer lifts `inert` on
+  // open). The deferred focus reads a ref so a re-close inside the window
+  // never lands focus in a hidden layer.
+  const categoryNavOverlayOpenRef = React.useRef(categoryNavOverlayOpen)
+  React.useEffect(() => {
+    categoryNavOverlayOpenRef.current = categoryNavOverlayOpen
+  }, [categoryNavOverlayOpen])
+  const categoryNavFocusTimerRef = React.useRef<number | null>(null)
+  React.useEffect(() => () => {
+    if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)
+  }, [])
   const handleToggleCategoryNavOverlay = useCallback(() => {
     if (isSidebarAndNavigatorHidden || isAutoCompact || navigatorAsOverlay) return
     setNavigatorOverlayOpen(false)
-    setCategoryNavOverlayOpen(v => !v)
-  }, [isSidebarAndNavigatorHidden, isAutoCompact, navigatorAsOverlay])
+    const next = !categoryNavOverlayOpen
+    setCategoryNavOverlayOpen(next)
+    if (next) {
+      if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)
+      categoryNavFocusTimerRef.current = window.setTimeout(() => {
+        categoryNavFocusTimerRef.current = null
+        if (categoryNavOverlayOpenRef.current) focusZone('sidebar', { intent: 'keyboard' })
+      }, 350)
+    }
+  }, [isSidebarAndNavigatorHidden, isAutoCompact, navigatorAsOverlay, categoryNavOverlayOpen, focusZone])
 
   const handleCategoryNavOverlayClose = useCallback(() => {
     setCategoryNavOverlayOpen(false)
@@ -4721,14 +4743,15 @@ function AppShellContent({
                 (() => {
                   const navToggle = !isAutoCompact ? (() => {
                     // 复查 P2-2 + POO-434 U3 (Q16-A): the action matrix rides
-                    // BOTH sidebar facts — the stored preference (for the
-                    // yield-band detection) and the DERIVED visibility (for
-                    // label/pressed). In the yield band (preference ON, the
-                    // derivation hosts no column) the switch opens the
+                    // BOTH sidebar facts — the space derivation's column
+                    // hosting (the yield-band key: navigator is a column while
+                    // the derivation hosts none, whatever the stored
+                    // preference) and the DERIVED visibility (for
+                    // label/pressed). In the yield band the switch opens the
                     // category navigation overlay instead of the dead ask.
                     const toggle = resolveNavigatorToggleAction({
                       navigatorAsOverlay,
-                      sidebarPreferenceVisible: effectiveSidebarVisible,
+                      derivationHostsSidebarColumn: spaceDecision.sidebarColumnVisible,
                       sidebarColumnVisible: isAssistantSidebarVisible,
                     })
                     // 复审 P3: in the overlay form with the overlay ALREADY

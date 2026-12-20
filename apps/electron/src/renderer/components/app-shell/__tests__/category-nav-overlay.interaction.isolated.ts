@@ -279,6 +279,46 @@ describe('PanelStackContainer floating category navigation overlay (POO-434 U3, 
     expect(dismissibleLayers).toHaveLength(0)
   })
 
+  it('复审 S1：点浮层里的分类项后浮层收起——chevron 展开与关闭态的点击不收', () => {
+    const closeSpy = mock(() => {})
+    const view = mountPanelStack({
+      sidebarAsOverlay: true,
+      sidebarOverlayOpen: true,
+      sidebarOverlayWidth: 220,
+      onSidebarOverlayClose: closeSpy,
+    })
+
+    // A category item activation (any non-chevron click inside the open
+    // overlay) is a navigation — the transient overlay collapses.
+    const item = document.createElement('button')
+    item.setAttribute('data-testid', 'category-item-probe')
+    categoryOverlay()!.appendChild(item)
+    fireEvent.click(view.getByTestId('category-item-probe'))
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+
+    // An expand chevron ([data-no-dnd="true"], LeftSidebar's hover toggle)
+    // toggles in place — it must NOT close the overlay.
+    closeSpy.mockClear()
+    const chevron = document.createElement('span')
+    chevron.setAttribute('data-no-dnd', 'true')
+    categoryOverlay()!.appendChild(chevron)
+    fireEvent.click(chevron)
+    expect(closeSpy).toHaveBeenCalledTimes(0)
+
+    // The capture rides the overlay container only — a click on the column
+    // surface (overlay closed) is nobody's close signal.
+    closeSpy.mockClear()
+    cleanup()
+    const columnCloseSpy = mock(() => {})
+    mountPanelStack({
+      sidebarAsOverlay: false,
+      sidebarWidth: 220,
+      onSidebarOverlayClose: columnCloseSpy,
+    })
+    fireEvent.click(document.querySelector('[data-panel-role="sidebar"]')!)
+    expect(columnCloseSpy).toHaveBeenCalledTimes(0)
+  })
+
   it('两个浮层互斥：the category overlay never renders beside the session-list overlay surface', () => {
     // Structural exclusivity (AppShell's derivation): the category overlay is
     // keyed on sidebarAsOverlay, the session overlay on navigatorAsOverlay —
