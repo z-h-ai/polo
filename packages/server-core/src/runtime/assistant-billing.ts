@@ -125,9 +125,19 @@ function isTerminalFinishOutcome(error: unknown): boolean {
  * for a fresh prepare of a brand-new run, and for the run-scoped settlement
  * route, "route missing" is the only honest reading, so the caller may retry
  * the same attempt over the legacy path. A legacy `report`'s 404 ("no such
- * request") keeps its existing, stricter semantics. */
+ * request") keeps its existing, stricter semantics.
+ * POO-409 re-review R2: a 404/405 that carries a VALIDATED contract annex is
+ * an application refusal, not a missing route — the route answered (the Admin
+ * prepare route refuses a fresh start with 404 `not_found` plus
+ * `details.assistantPreparation { runId, requestId, phase: "start_rejected" }`,
+ * and a settle's refusal rides `details.assistantSettlement`). AdminClient
+ * validated the shape before it ever landed in `details`, so its presence
+ * proves the v2 contract is alive: no cache invalidation, no legacy fallback —
+ * the existing definitive-refusal handling owns the answer. */
 function isV2RouteGone(error: unknown): boolean {
-  return error instanceof AdminError && (error.status === 404 || error.status === 405)
+  if (!(error instanceof AdminError) || (error.status !== 404 && error.status !== 405)) return false
+  const details = error.details as { assistantPreparation?: unknown; assistantSettlement?: unknown } | undefined
+  return details?.assistantPreparation === undefined && details?.assistantSettlement === undefined
 }
 
 /** POO-424 (review F6a): coalescing precedence when several terminal statuses
