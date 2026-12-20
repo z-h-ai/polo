@@ -205,7 +205,7 @@ export default function RememberedGrantsSection() {
                     className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive"
                     aria-label={t('settings.permissions.rememberedGrants.deleteOne')}
                     title={t('common.delete')}
-                    disabled={deletingKey !== null}
+                    disabled={deletingKey !== null || clearingAll}
                     onClick={() => void handleDelete(group, grant)}
                   >
                     <Trash2 className="h-3.5 w-3.5" />

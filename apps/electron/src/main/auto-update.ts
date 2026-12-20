@@ -401,9 +401,17 @@ export async function checkForUpdates(options: CheckOptions = {}): Promise<Updat
     }
   } catch (error) {
     mainLog.error('[auto-update] Check failed:', error)
+    // Review-B: a failed re-check must not wipe an earlier「已发现未下载」
+    // discovery — keep the 'available' state (and its version) so the About
+    // page's「下载并安装」row survives and the renderer does not mis-report
+    // the failure as a download failure. Only a check with nothing
+    // previously discovered lands in the 'error' state.
+    const keepAvailable = updateInfo.downloadState === 'available'
+      && updateInfo.available
+      && Boolean(updateInfo.latestVersion)
     updateInfo = {
       ...updateInfo,
-      downloadState: 'error',
+      downloadState: keepAvailable ? 'available' : 'error',
       error: error instanceof Error ? error.message : 'Check failed',
     }
   } finally {
@@ -424,6 +432,12 @@ export async function checkForUpdates(options: CheckOptions = {}): Promise<Updat
 export async function downloadUpdate(): Promise<UpdateInfo> {
   if (updateInfo.downloadState === 'ready') {
     // Already downloaded (previous session or a finished run) — nothing to do.
+    return getUpdateInfo()
+  }
+  if (updateInfo.downloadState === 'downloading') {
+    // Review-B M2: a download is already in flight — a second click (double
+    // click on「下载并安装」) must not start a second concurrent
+    // autoUpdater.downloadUpdate(); report the in-flight state instead.
     return getUpdateInfo()
   }
   if (!updateInfo.available || !updateInfo.latestVersion) {
@@ -478,6 +492,14 @@ export async function installUpdate(): Promise<void> {
 
   // Set flag to prevent force exit from breaking electron-updater's shutdown sequence
   __isUpdating = true
+
+  // Review-B: the user explicitly clicked「重启以更新」— installing on quit is
+  // exactly their intent. With autoInstallOnAppQuit left false (the
+  // auto-update toggle OFF), electron-updater's MacUpdater/NSIS path waits for
+  // Squirrel to fetch the update AGAIN before quitting — a multi-second stall
+  // after the click. Arming the flag before quitAndInstall() makes the quit
+  // install the already-downloaded update directly.
+  autoUpdater.autoInstallOnAppQuit = true
 
   // Diagnostic correlation with before-quit's [update-flow] log. If these
   // window counts diverge, electron-updater is destroying windows between

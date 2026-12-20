@@ -343,18 +343,34 @@ const electronApiExplicit: Record<string, unknown> = {
     getProfile: async () => ({ success: true, profile: { availability: 'upstream_pending', contractGap: 'G3' } }),
     getSupport: async () => ({ success: true, support: { availability: 'upstream_pending', contractGap: 'G4' } }),
   },
+  // POO-391 settings wave (review-B R0): members the mounted real trees now
+  // read — registered with deterministic results instead of the fail-fast
+  // throw (FreeFormInput, useUiZoomLevel, notifications/appearance/about/
+  // conversation/general settings pages, useUpdateChecker).
+  getUiZoomLevel: async () => null,
+  setUiZoomLevel: async () => {},
+  getNotificationSoundEnabled: async () => true,
+  setNotificationSoundEnabled: async () => {},
+  getNotificationSupport: async () => true,
+  getAutoUpdateEnabled: async () => true,
+  setAutoUpdateEnabled: async () => {},
+  downloadUpdate: async () => ({ available: false, latestVersion: null }),
+  getLaunchAtLogin: async () => ({ supported: true, enabled: false }),
+  setLaunchAtLogin: async () => {},
+  resetSettingsDefaults: async () => {},
+  getCapabilityGates: async () => ({ inline: false, canvas: false }),
 }
 
 const KNOWN_ON = new Set([
   'onAdminReauthRequired', 'onAppThemeChange', 'onAutomationsChanged', 'onBadgeDraw',
   'onBadgeDrawWindows', 'onCloseRequested', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
-  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onLabelsChanged', 'onLlmConnectionsChanged',
+  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onInputSettingsChange', 'onLabelsChanged', 'onLlmConnectionsChanged',
   'onMenuCloseTab', 'onMenuKeyboardShortcuts', 'onMenuNewChat', 'onMenuNewWindowFailed', 'onMenuOpenSettings',
   'onMenuToggleSessionList', 'onMenuToggleSidebar', 'onMessagingBindingChanged', 'onMessagingPendingChanged',
   'onMessagingPlatformStatus', 'onNotificationNavigate', 'onReconnected', 'onSessionEvent',
   'onSessionFilesChanged', 'onSkillsChanged', 'onSourcesChanged', 'onStatusesChanged',
   'onSystemThemeChange', 'onThemePreferencesChange', 'onTransferProgress',
-  'onTransportConnectionStateChanged', 'onUnreadSummaryChanged', 'onUpdateAvailable',
+  'onTransportConnectionStateChanged', 'onUiZoomChange', 'onUnreadSummaryChanged', 'onUpdateAvailable',
   'onUpdateDownloadProgress', 'onWhatsAppEvent', 'onWindowFocusChange', 'onWorkspaceThemeChange',
 ])
 

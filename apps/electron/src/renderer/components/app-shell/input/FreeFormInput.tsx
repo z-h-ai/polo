@@ -158,6 +158,10 @@ export function ensureInputSettingsLoaded(): Promise<void> {
       applyInputSettings({ autoCapitalisation, sendMessageKey, spellCheck })
     } catch (error) {
       console.error('Failed to load input settings:', error)
+      // Review-B: a failed first load must not be cached — clear it so the
+      // next composer mount retries instead of sticking to the defaults for
+      // the whole session.
+      inputSettingsHydration = null
     }
   })()
   return inputSettingsHydration

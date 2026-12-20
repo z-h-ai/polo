@@ -20,6 +20,10 @@ setupI18n()
 // optimistically through the existing workspace-settings RPC, blocks a
 // Shift+Tab selection that would drop below 2 modes, reverts a failed save,
 // and disappears entirely without an active workspace.
+// POO-391 review-B (H1): the post-save refresh rides the app-level
+// workspacePermissionDefaultsRefresherAtom (the settings tab renders outside
+// AppShell's provider subtree), so these tests wire a run stub into the atom
+// — no Provider, no function-bearing context value.
 
 const getSettingsMock = mock(
   async (_workspaceId: string): Promise<{
@@ -40,38 +44,25 @@ Object.defineProperty(window, 'electronAPI', {
   },
 })
 
+// H1: the context is stubbed to the single member the section still reads
+// (the active workspace id); the refresh channel comes from the atom below.
+let contextWorkspaceId: string | null = 'ws-1'
+mock.module('@/context/AppShellContext', () => ({
+  useOptionalAppShellContext: () => ({ activeWorkspaceId: contextWorkspaceId }),
+}))
+
 const { cleanup, render, screen, waitFor } = await import('@testing-library/react')
 const userEvent = (await import('@testing-library/user-event')).default
-const { AppShellProvider } = await import('@/context/AppShellContext')
-type AppShellContextType = import('@/context/AppShellContext').AppShellContextType
+const { getDefaultStore } = await import('jotai')
+const { workspacePermissionDefaultsRefresherAtom } = await import('@/atoms/app-settings')
 const { default: PermissionModeDefaultsSection } = await import('../PermissionModeDefaultsSection')
 
-function shellValue(activeWorkspaceId: string | null) {
-  return {
-    workspaces: activeWorkspaceId ? [{ id: activeWorkspaceId, name: 'Demo', rootPath: '/tmp/demo' }] : [],
-    activeWorkspaceId,
-    refreshWorkspacePermissionDefaults: refreshDefaultsMock,
-    pendingPermissions: new Map(),
-    pendingCredentials: new Map(),
-    pendingQuestions: new Map(),
-    sessionOptions: {},
-    onCreateSession: async () => 'session-1',
-    onCreateEditPopoverSession: async () => 'session-1',
-    onSendMessage: async () => {},
-    onRespondToPermission: () => {},
-    onRespondToCredential: () => {},
-    onGetEditPopoverPendingQuestion: async () => null,
-  } as unknown as AppShellContextType
-}
-
 function renderSection(activeWorkspaceId: string | null = 'ws-1') {
+  contextWorkspaceId = activeWorkspaceId
   return render(
     createElement(I18nextProvider, {
       i18n,
-      children: createElement(AppShellProvider, {
-        value: shellValue(activeWorkspaceId),
-        children: createElement(PermissionModeDefaultsSection),
-      }),
+      children: createElement(PermissionModeDefaultsSection),
     }),
   )
 }
@@ -99,10 +90,15 @@ beforeEach(async () => {
   getSettingsMock.mockClear()
   updateSettingMock.mockClear()
   refreshDefaultsMock.mockClear()
+  // H1: the refresh channel stub — the section calls `run` after a save.
+  getDefaultStore().set(workspacePermissionDefaultsRefresherAtom, {
+    run: () => { void refreshDefaultsMock() },
+  })
 })
 
 afterEach(() => {
   cleanup()
+  getDefaultStore().set(workspacePermissionDefaultsRefresherAtom, null)
 })
 
 describe('PermissionModeDefaultsSection (POO-391 U7)', () => {

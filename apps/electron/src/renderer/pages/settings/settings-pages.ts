@@ -47,6 +47,13 @@ const AboutSettingsPage = lazy(() => import('./AboutSettingsPage'))
  * resolve non-renderable IDs through `resolveRenderableSettingsSubpage`
  * ('diagnostics' → 'about') before looking up here, so the map excludes it.
  * TypeScript still errors if a RENDERABLE page from SETTINGS_PAGES is missing.
+ *
+ * Review-B: this exclusion + resolve-first shape is correct BY DESIGN, not an
+ * oversight — a `Record<SettingsSubpage, …>` would force a dead 'diagnostics'
+ * entry for a slug that can never be looked up after the hosts' resolve, and
+ * the narrow `Exclude` keeps the compiler enforcing every renderable page.
+ * Keep the resolve-then-index order in `getSettingsPageComponent` (and in the
+ * hosts) so the narrowing stays truthful at runtime.
  */
 export const SETTINGS_PAGE_COMPONENTS: Record<Exclude<SettingsSubpage, 'diagnostics'>, ComponentType> = {
   profile: ProfileSettingsPage,

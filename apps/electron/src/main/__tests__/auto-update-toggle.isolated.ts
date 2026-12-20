@@ -25,7 +25,11 @@ import { describe, expect, it, mock, beforeEach } from 'bun:test'
 const updaterHandlers = new Map<string, Array<(arg: unknown) => void>>()
 const updaterFlags: { autoDownloadAtCheck: Array<boolean> } = { autoDownloadAtCheck: [] }
 let downloadUpdateShouldFail = false
+let downloadUpdateCalls = 0
 let resolveDownload: (() => void) | null = null
+// Review-B: records `autoInstallOnAppQuit` AS SEEN by each quitAndInstall()
+// call — the armed-before-quit ordering assertion reads it.
+const quitInstallFlagAtCall: boolean[] = []
 
 const autoUpdaterDouble = {
   autoDownload: true,
@@ -43,13 +47,14 @@ const autoUpdaterDouble = {
     return { updateInfo: { version: '9.9.9' } }
   },
   async downloadUpdate() {
+    downloadUpdateCalls += 1
     if (downloadUpdateShouldFail) throw new Error('download exploded')
     // The real API resolves only when the download finishes; keep it pending
     // until the test resolves it, then emit the downloaded event.
     await new Promise<void>(resolve => { resolveDownload = resolve })
     for (const handler of updaterHandlers.get('update-downloaded') ?? []) handler({ version: '9.9.9' })
   },
-  quitAndInstall: mock(() => {}),
+  quitAndInstall: mock(() => { quitInstallFlagAtCall.push(autoUpdaterDouble.autoInstallOnAppQuit) }),
 }
 
 mock.module('electron-updater', () => ({ autoUpdater: autoUpdaterDouble }))
@@ -100,16 +105,27 @@ function applyUserToggle(enabled: boolean): void {
   autoUpdate.setAutoUpdateMode(enabled)
 }
 
-// Module state carries across tests — reset it through the updater's own
-// not-available event, like a clean launch.
+// Review-B M3: the module keeps state across tests (toggle value, updater
+// flags, update info) — every test now resets it to a clean-launch shape
+// (toggle ON default, no update known) instead of depending on what the
+// previous test left behind.
 beforeEach(() => {
   resolveDownload = null
+  downloadUpdateCalls = 0
+  downloadUpdateShouldFail = false
+  setAutoUpdateEnabledCalls.length = 0
+  updaterFlags.autoDownloadAtCheck.length = 0
+  quitInstallFlagAtCall.length = 0
+  rebuildCalls.count = 0
+  storedAutoUpdateEnabled = true
+  autoUpdate.setAutoUpdateMode(true)
   fire('update-not-available', { version: '0.81.0' })
 })
 
 describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
   it('toggle ON (default): startup arms quit-install, the launch check auto-downloads and the state machine matches today verbatim', async () => {
-    // Module init ran with the double's stored value `true`.
+    // The per-test reset restored the shipped default (toggle ON, quit-install
+    // armed) before this test ran.
     expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(true)
     expect(autoUpdaterDouble.autoDownload).toBe(true)
 
@@ -152,6 +168,7 @@ describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
 
   it('downloadUpdate() moves the off-state update to \'downloading\' and then \'ready\'', async () => {
     // Precondition: toggle off, a check has found v9.9.9 ('available').
+    applyUserToggle(false)
     await autoUpdate.checkForUpdatesOnLaunch()
     expect(autoUpdate.getUpdateInfo().downloadState).toBe('available')
 
@@ -171,10 +188,14 @@ describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
   })
 
   it('turning the switch OFF while a download is in flight does not cancel it — it finishes \'ready\', quit-install just goes off', async () => {
-    // Precondition: toggle off, update found.
+    // Toggle OFF so the launch check announces 'available' (with ON the check
+    // downloads by itself, and the manual downloadUpdate is a guarded no-op
+    // while a download is already in flight — review-B M2).
+    applyUserToggle(false)
     await autoUpdate.checkForUpdatesOnLaunch()
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('available')
 
-    // Re-enable (as if the user flipped it back on), then flip OFF mid-download.
+    // Re-enable (quit-install armed), then start the explicit download…
     applyUserToggle(true)
     expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(true)
 
@@ -182,8 +203,9 @@ describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(autoUpdate.getUpdateInfo().downloadState).toBe('downloading')
 
+    // …and flip OFF mid-download. No cancel API on electron-updater — the
+    // download keeps going; only the quit-install flag goes off.
     applyUserToggle(false)
-    // No cancel API on electron-updater — the download keeps going.
     expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(false)
     expect(autoUpdate.getUpdateInfo().downloadState).toBe('downloading')
 
@@ -191,16 +213,86 @@ describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
     const info: UpdateInfo = await downloadPromise
     expect(info.downloadState).toBe('ready')
     // And installing it explicitly still works (the user asked for it).
+    // Review-B: installUpdate ARMS autoInstallOnAppQuit BEFORE quitAndInstall
+    // — with the toggle off, electron-updater would otherwise wait for
+    // Squirrel to download the update again during the quit (multi-second
+    // stall after「重启以更新」). The flag-at-call record proves the order.
     await autoUpdate.installUpdate()
     expect(autoUpdaterDouble.quitAndInstall).toHaveBeenCalled()
+    expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(true)
+    expect(quitInstallFlagAtCall).toEqual([true])
   })
 
-  it('the persisted toggle write lands in config before the mode is re-applied (handler contract)', () => {
-    // The update:setAutoUpdateEnabled handler calls the storage setter first,
-    // then setAutoUpdateMode — asserted here on the doubles.
+  it('a second downloadUpdate() while one is in flight does not re-enter the updater (review-B M2)', async () => {
+    // Precondition: toggle off, a check has found v9.9.9 ('available').
+    applyUserToggle(false)
+    await autoUpdate.checkForUpdatesOnLaunch()
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('available')
+
+    const first = autoUpdate.downloadUpdate()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('downloading')
+
+    // The double-click second call is a no-op: same in-flight info reported,
+    // no second autoUpdater.downloadUpdate() issued.
+    const second = await autoUpdate.downloadUpdate()
+    expect(second.downloadState).toBe('downloading')
+    expect(downloadUpdateCalls).toBe(1)
+
+    resolveDownload?.()
+    const info = await first
+    expect(info.downloadState).toBe('ready')
+    expect(downloadUpdateCalls).toBe(1)
+  })
+
+  it('the SET_AUTO_UPDATE_ENABLED handler contract is real: the config write lands first, the updater mode follows (review-B M3)', async () => {
+    // handlers/system.ts (update.SET_AUTO_UPDATE_ENABLED) performs exactly
+    // two calls in this order: the @polo-ai/shared/config storage setter,
+    // then auto-update's setAutoUpdateMode. Both seams are the doubles here.
+    const { setAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+
+    // Start from toggle OFF, so the live updater flags encode the OLD value.
+    applyUserToggle(false)
     setAutoUpdateEnabledCalls.length = 0
+    expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(false)
+    expect(autoUpdaterDouble.autoDownload).toBe(false)
+
+    // Step 1 — the storage write records the user's value…
+    setAutoUpdateEnabled(true)
+    expect(setAutoUpdateEnabledCalls).toEqual([true])
+    // …and alone it does NOT touch the live updater flags.
+    expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(false)
+    expect(autoUpdaterDouble.autoDownload).toBe(false)
+
+    // Step 2 — the mode re-application moves the flags to match the stored value.
     autoUpdate.setAutoUpdateMode(true)
     expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(true)
     expect(autoUpdaterDouble.autoDownload).toBe(true)
+  })
+
+  it('a failed manual download lands in the \'error\' state with the failure message, and a later check recovers (review-B M3)', async () => {
+    // Precondition: toggle off, a check has found v9.9.9 ('available').
+    applyUserToggle(false)
+    await autoUpdate.checkForUpdatesOnLaunch()
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('available')
+
+    downloadUpdateShouldFail = true
+    let caught: unknown = null
+    try {
+      await autoUpdate.downloadUpdate()
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    const failed: UpdateInfo = autoUpdate.getUpdateInfo()
+    expect(failed.downloadState).toBe('error')
+    expect(failed.error).toBe('download exploded')
+
+    // The About page keeps its「下载并安装」row working off the same state a
+    // later successful check re-arms: back to 'available', error cleared by
+    // the new state.
+    downloadUpdateShouldFail = false
+    await autoUpdate.checkForUpdatesOnLaunch()
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('available')
   })
 })

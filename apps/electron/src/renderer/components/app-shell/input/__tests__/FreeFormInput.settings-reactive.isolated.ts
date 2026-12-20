@@ -104,6 +104,11 @@ const { inputSettingsAtom } = await import('@/atoms/app-settings')
 
 const store = getDefaultStore()
 
+// Review-B M3: the input:changed push channel — `wireInputSettingsPush` is a
+// module-level once-per-process registration, so the listener is captured
+// here and the push test below must run FIRST in this file.
+const pushListeners: Array<(settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }) => void> = []
+
 interface Harness {
   persisted: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }
   submissions: Array<{ message: string }>
@@ -128,6 +133,10 @@ function makeHarness(overrides: Partial<Harness['persisted']> = {}): Harness {
       setSendMessageKey: async () => {},
       getSpellCheck: async () => harness.persisted.spellCheck,
       setSpellCheck: async () => {},
+      onInputSettingsChange: (cb: (settings: Harness['persisted']) => void) => {
+        pushListeners.push(cb)
+        return () => {}
+      },
     },
   })
   return harness
@@ -160,6 +169,7 @@ function typeText(text: string) {
 beforeEach(async () => {
   await i18n.changeLanguage('en')
   cleanup()
+  pushListeners.length = 0
 })
 
 afterEach(() => {
@@ -168,6 +178,34 @@ afterEach(() => {
 })
 
 describe('FreeFormInput settings-reactive (POO-391 U3)', () => {
+  it('review-B M3: an input:changed push re-applies the new settings to the live composer immediately — no remount', async () => {
+    const harness = makeHarness({ sendMessageKey: 'enter' })
+    renderComposer(harness)
+    await new Promise(resolve => setTimeout(resolve, 20)) // let the mount hydration settle
+
+    // This is the first mount of the process, so the push channel wired HERE.
+    expect(pushListeners.length).toBe(1)
+    const nodeBefore = stub()
+    expect(nodeBefore).toBeTruthy()
+
+    // Main/settings side pushes new settings (what a「发送方式」write fires).
+    await act(async () => {
+      pushListeners[0]!({ autoCapitalisation: false, sendMessageKey: 'cmd-enter', spellCheck: false })
+    })
+
+    // Plain Enter immediately only adds a newline — no submission.
+    keyEnter({})
+    expect(harness.submissions.length).toBe(0)
+    // ⌘/Ctrl+Enter sends right away.
+    typeText('pushed draft')
+    keyEnter({ metaKey: true })
+    await waitFor(() => expect(harness.submissions.length).toBe(1))
+    expect(harness.submissions[0]!.message).toBe('pushed draft')
+
+    // The composer was NEVER remounted — same DOM node.
+    expect(stub()).toBe(nodeBefore)
+  })
+
   it('the send key follows the atom live: Enter sends before, plain Enter stops sending after switching to cmd-enter — no remount', async () => {
     const harness = makeHarness({ sendMessageKey: 'enter' })
     renderComposer(harness)

@@ -109,38 +109,23 @@ Object.defineProperty(window, 'electronAPI', {
   },
 })
 
+// POO-391 review-B (H1): the page no longer receives the refresh channel via
+// the context — AppShell publishes it into the app-level atom. The context is
+// stubbed to the one member the mounted defaults section still reads (the
+// active workspace id); no Provider is needed.
+mock.module('@/context/AppShellContext', () => ({
+  useOptionalAppShellContext: () => ({ activeWorkspaceId: 'ws-1' }),
+}))
+
 const { cleanup, render, screen, waitFor, within } = await import('@testing-library/react')
 const userEvent = (await import('@testing-library/user-event')).default
-const { AppShellProvider } = await import('@/context/AppShellContext')
-type AppShellContextType = import('@/context/AppShellContext').AppShellContextType
 const { default: PermissionGrantsSettingsPage } = await import('../PermissionGrantsSettingsPage')
-
-const refreshDefaultsMock = mock(async () => {})
-
-const shellValue = {
-  workspaces: [{ id: 'ws-1', name: 'Demo', rootPath: '/tmp/demo' }],
-  activeWorkspaceId: 'ws-1',
-  refreshWorkspacePermissionDefaults: refreshDefaultsMock,
-  pendingPermissions: new Map(),
-  pendingCredentials: new Map(),
-  pendingQuestions: new Map(),
-  sessionOptions: {},
-  onCreateSession: async () => 'session-1',
-  onCreateEditPopoverSession: async () => 'session-1',
-  onSendMessage: async () => {},
-  onRespondToPermission: () => {},
-  onRespondToCredential: () => {},
-  onGetEditPopoverPendingQuestion: async () => null,
-} as unknown as AppShellContextType
 
 function renderPage() {
   return render(
     createElement(I18nextProvider, {
       i18n,
-      children: createElement(AppShellProvider, {
-        value: shellValue,
-        children: createElement(PermissionGrantsSettingsPage),
-      }),
+      children: createElement(PermissionGrantsSettingsPage),
     }),
   )
 }
@@ -159,7 +144,6 @@ beforeEach(async () => {
   toastErrorMock.mockClear()
   getSettingsMock.mockClear()
   updateSettingMock.mockClear()
-  refreshDefaultsMock.mockClear()
 })
 
 afterEach(() => {
