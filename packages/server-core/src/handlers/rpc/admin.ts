@@ -60,6 +60,7 @@ import {
   UpdateOrganizationMemberRpcInputSchema,
   AdminRefreshBillingRpcInputSchema,
   VerifyPhoneAuthCodeRpcInputSchema,
+  thinkingPolicySchema,
 } from '@polo-ai/shared/admin/schemas'
 import {
   CreateCreatorArtifactRpcInputSchema,
@@ -80,10 +81,12 @@ import {
   addLlmConnection,
   deleteLlmConnection,
   getAdminConfigVersion,
+  getAdminThinkingPolicy,
   getAdminUrl,
   getLlmConnection,
   getLlmConnections,
   setAdminConfigVersion,
+  setAdminThinkingPolicy,
   setBrowserFastDeciderEnabled,
   setDefaultLlmConnection,
   setGenerativeUiRemoteCapability,
@@ -4921,7 +4924,7 @@ async function syncAdminConnections(args: {
   manager: CredentialManager
   sessions: AdminSessionCoordinator
   session?: AdminSessionSnapshot
-  deps?: Pick<HandlerDeps, 'onAdminSessionEnding' | 'platform'>
+  deps?: Pick<HandlerDeps, 'onAdminSessionEnding' | 'platform' | 'sessionManager'>
   requiredScope?: ProductSpaceConnectionScope
   /**
    * POO-415: MUTABLE intent of the selection resolve that owns this sync. A
@@ -5004,6 +5007,9 @@ async function syncAdminConnections(args: {
     if (wrongRequestedScope || wrongScopedConnection) {
       throw new AdminError('Compute configuration belongs to another ProductSpace', 'FORBIDDEN')
     }
+    // POO-435: captured before the commit so the post-commit re-resolution
+    // only fires when this sync actually changed the stored policy.
+    const previousThinkingPolicy = getAdminThinkingPolicy()
     const applied = await args.sessions.mutateIfCurrent(
       args.manager,
       requestContext.session,
@@ -5045,9 +5051,31 @@ async function syncAdminConnections(args: {
         // decider. An absent field means enabled so an older admin keeps the
         // new client on the managed path.
         setBrowserFastDeciderEnabled(response.browserFastDecider?.enabled ?? true)
+        // POO-435 / POL-398: consume the optional backend thinking policy.
+        // Lenient parse — an absent, malformed or wrong-versioned field
+        // stores "no policy" and the built-in default applies (THK-06).
+        const parsedThinkingPolicy = thinkingPolicySchema.safeParse(response.thinkingPolicy)
+        setAdminThinkingPolicy(parsedThinkingPolicy.success ? parsedThinkingPolicy.data : undefined)
       }, { phase: 'compute-connection-commit', productSpaceId: requestedSpaceId }),
     )
     if (!applied.applied) throw new AdminSessionChangedError()
+    // POO-435: when the committed policy differs from the previous one,
+    // re-resolve sessions that follow the policy (no caller override). Runs
+    // AFTER the commit, outside the session/switch locks, and a failure only
+    // warns — it must never fail the sync itself (same contract as the
+    // post-sync auth listener below).
+    const thinkingPolicyChanged = JSON.stringify(previousThinkingPolicy ?? null)
+      !== JSON.stringify(getAdminThinkingPolicy() ?? null)
+    if (thinkingPolicyChanged) {
+      try {
+        args.deps?.sessionManager?.applyThinkingPolicyChange?.()
+      } catch (error) {
+        args.deps?.platform.logger?.warn(
+          '[Admin] thinking policy re-resolution after sync failed:',
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }
     // POO-242: the commit landed (connections + credentials persisted), so the
     // host can now re-resolve the default connection and re-apply process
     // auth. Fire the listener only when the committed set actually changed

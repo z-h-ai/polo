@@ -3217,7 +3217,9 @@ export function getDefaultThinkingLevel(): ThinkingLevel {
  * absent policy clears the stored value so the built-in default applies.
  */
 export function getAdminThinkingPolicy(): ThinkingPolicy | undefined {
-  const config = loadStoredConfig();
+  // Read-only: this getter runs on session-create and agent-build paths and
+  // must never trigger the startup repair behavior of loadStoredConfig().
+  const config = loadStoredConfigReadonly();
   return config?.adminThinkingPolicy;
 }
 
