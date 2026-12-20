@@ -455,16 +455,16 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "274d2c8091b3e5d69b6f228396ce8e0ba671e0c3670128ca40c5bad508d2f692",
+    "sha256": "d948a348aa172d44691a38be321cc478b047d515694b890a82b0442eb357fcfe",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
         "path": "docs/client-journey-review/spec.md",
-        "sha256": "82f8c669bcb9ef379ebcc1f3d0f45d628a0f3cddf56a35d7b7cee99d9864d73a"
+        "sha256": "ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
-        "sha256": "64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d"
+        "sha256": "51361d6e5946724ce6a8fd135f316cbf992d248b346135c87d231a815e2013fd"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css",
@@ -472,11 +472,11 @@
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
-        "sha256": "154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1"
+        "sha256": "bc79a2fd45716f24db61289bd1c286ab03069667534f580411a2ab8a37b89eb3"
       },
       {
         "path": "apps/electron/src/renderer/index.css",
-        "sha256": "e8dd9c841e7fb8977ae1baa97768d676b90db9b45cde921ae1c6bd3650bc3777"
+        "sha256": "c452a2bf2200a075b4d3a2934cc2785ed7c8446918aaf8b2d6911440d4eb2da6"
       },
       {
         "path": "docs/mvp-complete-flow-hifi/sources/g4-product.css",
@@ -45551,7 +45551,7 @@
       "label": "当前唯一客户端产品说明",
       "path": "docs/client-journey-review/spec.md",
       "revision": "master-r15-closure（2026-10-03）",
-      "sha256": "82f8c669bcb9ef379ebcc1f3d0f45d628a0f3cddf56a35d7b7cee99d9864d73a"
+      "sha256": "ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc"
     },
     {
       "id": "skill-terminology-review-r11",
@@ -45579,7 +45579,7 @@
       "path": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
       "label": "本轮全端共享样式（设计提案）",
       "revision": "poo70-workbench-r15",
-      "sha256": "154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1"
+      "sha256": "bc79a2fd45716f24db61289bd1c286ab03069667534f580411a2ab8a37b89eb3"
     },
     {
       "id": "assistant-r12-source",
@@ -45649,14 +45649,14 @@
       "path": ".agents/skills/polo-ai-client-design-system/references/design-system.json",
       "label": "当前客户端设计模型",
       "revision": "native-materials-r7-client-design-system-20261101",
-      "sha256": "eb7320b23817191eb249ed39d796eda568f58ac6ff29ca0e45aafe4628ac4801"
+      "sha256": "1dbdc52d0723db35db30d48c341f1fadf107f2c32ee2b8a242f488d1aebbf246"
     },
     {
       "id": "client-design-foundations",
       "path": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
       "label": "当前客户端设计来源和消费边界",
       "revision": "native-materials-r7-client-design-system-20261101",
-      "sha256": "64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d"
+      "sha256": "51361d6e5946724ce6a8fd135f316cbf992d248b346135c87d231a815e2013fd"
     },
     {
       "id": "assistant-r12-review",

@@ -33,11 +33,11 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 
 ## Sources
 
-- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `82f8c669bcb9ef379ebcc1f3d0f45d628a0f3cddf56a35d7b7cee99d9864d73a`
-- `.agents/skills/polo-ai-client-design-system/references/foundations.md` — authority; 本次原型提取与消费边界；明确确认/实现事实/待复看范围; SHA-256 `64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d`
+- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc`
+- `.agents/skills/polo-ai-client-design-system/references/foundations.md` — authority; 本次原型提取与消费边界；明确确认/实现事实/待复看范围; SHA-256 `51361d6e5946724ce6a8fd135f316cbf992d248b346135c87d231a815e2013fd`
 - `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css` — authority; b82fa1e5 基础样式，按最新原型逐字节提取；当前外层工作台样式维护源; SHA-256 `f5989b11a9d848ae4d0d5471b6bdb70ef9bf3c3a40e1a40990b343af84387c32`
-- `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css` — authority; 导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费; SHA-256 `154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1`
-- `apps/electron/src/renderer/index.css` — implementation; 本轮工作树Renderer样式事实；不是发布版或新的产品设计授权; SHA-256 `e8dd9c841e7fb8977ae1baa97768d676b90db9b45cde921ae1c6bd3650bc3777`
+- `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css` — authority; 导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费; SHA-256 `bc79a2fd45716f24db61289bd1c286ab03069667534f580411a2ab8a37b89eb3`
+- `apps/electron/src/renderer/index.css` — implementation; 本轮工作树Renderer样式事实；不是发布版或新的产品设计授权; SHA-256 `c452a2bf2200a075b4d3a2934cc2785ed7c8446918aaf8b2d6911440d4eb2da6`
 - `docs/mvp-complete-flow-hifi/sources/g4-product.css` — implementation; POO-41 ef3528ef 历史冻结样式；不覆盖当前Spec; SHA-256 `fe62101ae60d6a11021f98af04e20b1eba97920eb41d7f49d4f9751dd6bb0218`
 - `docs/mvp-complete-flow-hifi/sources/g4-review-record.md` — implementation; 2026-08-11 历史冻结范围记录，非当前全页Acceptance; SHA-256 `56fdd07ddaf3f5525736b124cac3cdc14ecb6953703283f0a09730effdbd7843`
 - `docs/mvp-complete-flow-hifi/sources/renderer-index.css` — implementation; 01f4447c固定Renderer快照，只作历史比较; SHA-256 `964e3744691aeea9aa3f94f5084c4405a97ac046a0e8f348b13241fe4c2bbfaf`

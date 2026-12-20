@@ -22,13 +22,13 @@
   "sources": [
     {
       "path": "docs/client-journey-review/spec.md",
-      "sha256": "82f8c669bcb9ef379ebcc1f3d0f45d628a0f3cddf56a35d7b7cee99d9864d73a",
+      "sha256": "ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc",
       "role": "authority",
       "scope": "当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列"
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
-      "sha256": "64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d",
+      "sha256": "51361d6e5946724ce6a8fd135f316cbf992d248b346135c87d231a815e2013fd",
       "role": "authority",
       "scope": "本次原型提取与消费边界；明确确认/实现事实/待复看范围"
     },
@@ -40,13 +40,13 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
-      "sha256": "154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1",
+      "sha256": "bc79a2fd45716f24db61289bd1c286ab03069667534f580411a2ab8a37b89eb3",
       "role": "authority",
       "scope": "导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费"
     },
     {
       "path": "apps/electron/src/renderer/index.css",
-      "sha256": "e8dd9c841e7fb8977ae1baa97768d676b90db9b45cde921ae1c6bd3650bc3777",
+      "sha256": "c452a2bf2200a075b4d3a2934cc2785ed7c8446918aaf8b2d6911440d4eb2da6",
       "role": "implementation",
       "scope": "本轮工作树Renderer样式事实；不是发布版或新的产品设计授权"
     },

@@ -431,6 +431,15 @@ html[data-scenic] {
   --background: oklch(0.2 0.005 270 / 0.55);
 }
 
+/* 复审 M3(a): 风景主题（Haze/毛玻璃）下顶栏保留模糊。安静纸面 U4 把顶栏
+   改成实色平涂并去掉了 backdrop-blur-[18px]——那只服务纯色主题；scenic 下
+   --background 本身是 55% 半透明，顶栏不模糊会把背景图原样透进条内。
+   18px 与 §13.14 时代顶栏的模糊值一致；specificity 高于材质作用域的
+   blur(0px) 声明，两种 scenic（明/暗）都落在这条规则上。 */
+html[data-scenic] .client-material-bar {
+  backdrop-filter: blur(18px);
+}
+
 /* Inter Font - Opt-in via data-font="inter" attribute
    Loaded from Google Fonts in index.html with optical sizing (opsz) axis */
 html[data-font="inter"] {

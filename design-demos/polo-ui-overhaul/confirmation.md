@@ -118,3 +118,31 @@ Plan U6 的 6 步命令外，还需两步再生 Skill 绑定（否则 `check_des
 
 留给隔离实例验收（本工具截不出，见 Plan 工程决策 7）：应用页、分类导航浮层
 （U3 让位带主开关）、半透明纸底（窗口 `vibrancy`）三类真机截图。
+
+## 复审修正轮（2026-12-20，独立审查后修正）再生与目检记录
+
+独立审查「修正后可合入」的修正项（H1-H2、M1-M6、L1-L6、S1）落地后，按上文
+同一再生链重跑（本轮 4 个绑定源哈希变化：`spec.md`（§13.14 复审注）、
+`foundations.md`（同注）、`workbench-review.css`（头注释同步）、
+renderer `index.css`（scenic 顶栏模糊规则）；经 adopt.py --update 再生
+SKILL.md/design-system.json 各 4 行哈希，`check_design_system.py` 与
+`build.py --check` 均 exit 0），capture.js 重出 after/ 6 张最终图并逐张目检：
+
+- `after-home-light.png` / `after-home-dark.png`：**激活「首页」页签恢复细线
+  底片**（H2：`shadow-minimal` 令牌 U1 起就是 1px 细线，深浅两态页签与顶栏
+  同底色下都有可见片）；其余与上一轮一致（UIO1-01/02/07/11 ✓）。
+- `after-chat-light.png` / `after-chat-dark.png`：回复卡白面/抬亮面加细边无
+  阴影不变（UIO1-09 ✓）；深色视口底部灰带与上轮逐像素同源的 capture 现象；
+  输入框占位提示为动态提示语（本轮「输入 # 为此对话添加标签」），非样式回归。
+- `after-settings-light.png` / `after-settings-dark.png`：设置卡平涂细边不变
+  （UIO1-01/02 ✓）；场景外围灰底是 settings 注册表子页场景自身画布，非回归。
+
+目检记录（复审 L2，方向确认）：外壳排除表不再发布 `--radius-*` 后，宿主内
+Tailwind 刻度类回落到 Tailwind 自带值——TopBar 的 `rounded-md`（导航簇与三枚
+按钮）为 6px、HomePage 卸载确认对话框的 `rounded-lg` 为 8px（renderer 15px
+根字号下 0.5rem=7.5px），比旧主题 `--radius-md/lg`（8/12px）更小、更安静，
+符合「圆角收到刻度」的方向，保持不动；主题的 `--radius-*` 不为此回调。
+
+本轮其余修正项不出图（矩阵行为、主题派生数值、`bg-surface` 桥接、
+`client-workbench-style` 次要文字跟随、浮层交互由单测/契约测试覆盖）；
+Haze 半透明纸底与浮层真机观感仍留给隔离实例验收。
