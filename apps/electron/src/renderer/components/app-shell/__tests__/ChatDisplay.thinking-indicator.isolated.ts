@@ -36,7 +36,7 @@ mock.module('@/hooks/keyboard', () => ({ useFocusZone: () => ({ zoneRef: { curre
 mock.module('@/context/AppShellContext', () => new Proxy({
   useAppShellContext: () => ({ isFocusedPanel: true }),
   useOptionalAppShellContext: () => ({ isFocusedPanel: true }),
-}, {
+} as Record<string, any>, {
   // Any other hook the graph imports resolves to a null-returning hook.
   has() { return true },
   get(target, prop: string) {
