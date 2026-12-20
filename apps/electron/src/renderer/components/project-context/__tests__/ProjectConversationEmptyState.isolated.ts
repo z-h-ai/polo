@@ -64,6 +64,7 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
     placeholder?: string
     permissionMode?: string
     onPermissionModeChange?: (mode: 'safe' | 'ask' | 'allow-all') => void
+    onFocusChange?: (focused: boolean) => void
     toolbarLeadingSlot?: ReactElement
     promptTemplates?: ReadonlyArray<{ name: string }>
     onCreatePrompt?: () => void
@@ -100,6 +101,11 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
         type: 'button',
         'data-testid': 'empty-state-type',
         onClick: () => props.onInputChange?.('拦截前的原始草稿'),
+      }),
+      createElement('button', {
+        type: 'button',
+        'data-testid': 'empty-state-focus',
+        onClick: () => props.onFocusChange?.(true),
       }),
       createElement('button', {
         type: 'button',
@@ -210,14 +216,20 @@ function setEntryState(state: ProjectEntryState) {
 interface EmptyStateHarness {
   createCalls: number
   sendCalls: number
+  prefetchCalls: number
 }
+
+/** POO-415: the compute-selection warm-up stub's behavior, swapped per test
+ * (default: the resolved no-scope answer — most cases don't care). */
+let adminPrefetchImpl: () => Promise<{ prefetched: boolean; reason?: string }> = async () =>
+  ({ prefetched: false, reason: 'no-scope' })
 
 /** Installs the pm transport stubs and hands back the per-test counters the
  * test's own context closure increments. POO-205 contract: the roster reads
  * the PROJECT members (pm:listProjectMembers); the 添加成员 page reads the
  * ORGANIZATION roster (pm:listOrganizationColleagues) — no invitations. */
 function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = {}): EmptyStateHarness {
-  const calls: EmptyStateHarness = { createCalls: 0, sendCalls: 0 }
+  const calls: EmptyStateHarness = { createCalls: 0, sendCalls: 0, prefetchCalls: 0 }
   const viewerRole = options.viewerRole ?? SCOPE.viewerRole
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
@@ -240,6 +252,12 @@ function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = 
         ],
       }),
       pcSearchAssets: async () => [],
+      // POO-415: the landing warm-up RPC — counted so the mount contract is
+      // observable; the surface itself must never await the result.
+      adminPrefetchComputeSelection: async () => {
+        calls.prefetchCalls += 1
+        return adminPrefetchImpl()
+      },
       // P2-3: the landing page reads the SHARED prompt directory atom (same
       // cache as the conversation composer) — one prompt rides the stub.
       ppromptList: async () => ({
@@ -384,6 +402,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh-Hans')
   navigatedTo.length = 0
   composerFocusCalls = 0
+  adminPrefetchImpl = async () => ({ prefetched: false, reason: 'no-scope' })
   setActiveProject(ACTIVE_PROJECT)
   setEntryState(PROJECT_ENTRY_IDLE)
   jotaiStore.set(projectEntrySendNoticesAtom, [])
@@ -533,8 +552,13 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(calls.createCalls).toBe(1))
     expect(navigatedTo).toEqual(['session:session-1'])
-    // The deep-link handoff delay lets the panel mount before the send.
-    await waitFor(() => expect(calls.sendCalls).toBe(1), { timeout: 2000 })
+    // POO-415: the session is registered and loaded before navigation, so the
+    // first send fires immediately after navigate() — no fixed handoff delay.
+    // POO-415 review: asserted DIRECTLY (no waitFor) — the send must already
+    // have happened by the time the create receipt was observed; a timer-
+    // based handoff would leave sendCalls at 0 here and the waitFor would
+    // paper over it.
+    expect(calls.sendCalls).toBe(1)
   })
 
   it('a failed create sends NOTHING and the next send retries the create (never fabricates a session)', async () => {
@@ -1644,6 +1668,169 @@ describe('ProjectConversationEmptyState 个人项目落地页 (POO-269 UI-2b)', 
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
     expect(memberReads.roster).toBe(1)
     expect(memberReads.colleagues).toBe(0)
+  })
+})
+
+/**
+ * POO-415: the landing page warms the scoped compute-selection cache on
+ * mount, so the first send's sessions:create no longer waits on a cold admin
+ * round-trip. The surface fire-and-forgets the call: no state, no re-render,
+ * and the submit path never waits on it.
+ */
+describe('ProjectConversationEmptyState compute-selection prefetch (POO-415)', () => {
+  it('mount fires exactly one prefetch for this component scope', async () => {
+    const calls = makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    const view = renderEmptyState(contextValue)
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+
+    // Re-render with the same scope identity: no second warm-up.
+    view.rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE },
+    ))))
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+
+    // A REMOUNT is a new landing visit: one more warm-up.
+    view.unmount()
+    renderEmptyState(contextValue)
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(2)
+  })
+
+  it('composer focus and input re-arm the warm-up, throttled to one call per 10s', async () => {
+    const calls = makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+    await act(async () => {})
+    // The mount warm-up armed the throttle window.
+    expect(calls.prefetchCalls).toBe(1)
+
+    // Sustained typing inside the 10s window: the throttle absorbs every
+    // input-change re-arm (the mount call already covered this window).
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.click(screen.getByTestId('empty-state-type'))
+      await act(async () => {})
+    }
+    expect(calls.prefetchCalls).toBe(1)
+
+    // Focus inside the same window: still absorbed.
+    fireEvent.click(screen.getByTestId('empty-state-focus'))
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+  })
+
+  it('after the 10s window elapses, input and focus each re-arm another warm-up', async () => {
+    const calls = makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    // The throttle reads Date.now() — stub the clock the same way the other
+    // isolated fixtures do, so the 10s window can be advanced deterministically.
+    const realDateNow = Date.now
+    let now = realDateNow()
+    Date.now = () => now
+    try {
+      renderEmptyState(contextValue)
+      await act(async () => {})
+      // The mount warm-up armed the throttle window at `now`.
+      expect(calls.prefetchCalls).toBe(1)
+
+      // Advance past the 10s window: the next input-change re-arm fires
+      // another warm-up (the cache only lives 60s — a user still typing
+      // after the window must not hit the cold path on Enter).
+      now += 10_001
+      fireEvent.click(screen.getByTestId('empty-state-type'))
+      await act(async () => {})
+      expect(calls.prefetchCalls).toBe(2)
+
+      // Another full window later, a composer focus re-arms it again.
+      now += 10_001
+      fireEvent.click(screen.getByTestId('empty-state-focus'))
+      await act(async () => {})
+      expect(calls.prefetchCalls).toBe(3)
+    } finally {
+      Date.now = realDateNow
+    }
+  })
+
+  it('a rejected prefetch never breaks rendering or the first send', async () => {
+    const calls = makeHarness()
+    adminPrefetchImpl = async () => {
+      throw new Error('fixture prefetch failure')
+    }
+    const contextValue = {
+      onCreateSession: async () => {
+        calls.createCalls += 1
+        return { id: 'session-pf', productSpaceId: SCOPE.productSpaceId, accountId: SCOPE.accountId, projectId: ACTIVE_PROJECT.projectId }
+      },
+      onSendMessage: () => {
+        calls.sendCalls += 1
+      },
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+    expect(calls.prefetchCalls).toBe(1)
+    // The surface is fully rendered despite the rejected warm-up.
+    expect(screen.getByTestId('project-entry-empty')).toBeTruthy()
+    expect(screen.getByTestId('empty-state-send')).toBeTruthy()
+
+    // The trusted first send goes out untouched by the prefetch failure.
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(calls.createCalls).toBe(1))
+    expect(calls.sendCalls).toBe(1)
+    expect(navigatedTo).toEqual(['session:session-pf'])
+  })
+
+  it('the submit path never waits for the prefetch to settle', async () => {
+    const calls = makeHarness()
+    let releasePrefetch: (value: { prefetched: boolean }) => void = () => {}
+    const pendingPrefetch = new Promise<{ prefetched: boolean }>(resolve => {
+      releasePrefetch = resolve
+    })
+    adminPrefetchImpl = () => pendingPrefetch
+    const contextValue = {
+      onCreateSession: async () => {
+        calls.createCalls += 1
+        return { id: 'session-gate', productSpaceId: SCOPE.productSpaceId, accountId: SCOPE.accountId, projectId: ACTIVE_PROJECT.projectId }
+      },
+      onSendMessage: () => {
+        calls.sendCalls += 1
+      },
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
+
+    // The prefetch is STILL pending, yet the create→send handoff completes.
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(calls.createCalls).toBe(1))
+    expect(calls.sendCalls).toBe(1)
+
+    // Settle the dangling warm-up so the harness ends without a hung handle.
+    await act(async () => {
+      releasePrefetch({ prefetched: true })
+      await pendingPrefetch
+    })
   })
 })
 

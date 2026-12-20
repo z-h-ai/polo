@@ -206,6 +206,18 @@ describe('Electron final artifact validation pipeline', () => {
     expect(workerIndices[0]).toBeGreaterThan(gateIndex)
     expect(workerIndices[0]).toBeLessThan(closingIndex)
 
+    // POO-413: the bootstrap entry joins the same gate with the same shape —
+    // exactly ONE check, inside the gate (previous-release preflights pass
+    // false; predecessors carry no entry.cjs).
+    const entryCheck = 'if [ ! -s "$app_root/dist/entry.cjs" ]; then'
+    const entryIndices = lines.reduce<number[]>(
+      (indices, line, index) => (line.trim() === entryCheck ? [...indices, index] : indices),
+      [],
+    )
+    expect(entryIndices.length).toBe(1)
+    expect(entryIndices[0]).toBeGreaterThan(gateIndex)
+    expect(entryIndices[0]).toBeLessThan(closingIndex)
+
     // PINS behind "the current artifact is still checked": the gate must
     // default ON (5th positional arg), and both previous-release preflight
     // call sites (macOS previous ZIP, Linux previous AppImage) must pass it
@@ -262,10 +274,17 @@ describe('Electron final artifact validation pipeline', () => {
       // The failure is the worker check itself, not an earlier preload miss.
       expect(current.stderr.toString()).not.toContain('Electron preload artifact')
 
-      // Current-release shape, complete: the five preloads AND the worker
-      // chunk all present with require_preloads=true — the gate passes
-      // without any diagnostic.
+      // Current-release shape, worker fixed but the POO-413 bootstrap entry
+      // missing — the gate names the entry artifact next.
       writeFileSync(join(distDir, 'document-text-worker.cjs'), 'worker sentinel')
+      const missingEntry = runGate(currentAppRoot, 'true')
+      expect(missingEntry.exitCode).not.toBe(0)
+      expect(missingEntry.stderr.toString()).toContain('is missing a non-empty bootstrap entry artifact')
+
+      // Current-release shape, complete: the five preloads, the worker chunk
+      // AND the bootstrap entry all present with require_preloads=true — the
+      // gate passes without any diagnostic.
+      writeFileSync(join(distDir, 'entry.cjs'), 'bootstrap entry sentinel')
       const complete = runGate(currentAppRoot, 'true')
       expect(complete.exitCode).toBe(0)
       expect(complete.stderr.toString()).not.toContain('missing')

@@ -16,6 +16,7 @@ import type { SettingsSubpage } from '../../../shared/settings-registry'
 
 import AppSettingsPage from './AppSettingsPage'
 import AccountSecuritySettingsPage from './AccountSecuritySettingsPage'
+import PermissionGrantsSettingsPage from './PermissionGrantsSettingsPage'
 import AppearanceSettingsPage from './AppearanceSettingsPage'
 import InputSettingsPage from './InputSettingsPage'
 import ToolsSettingsPage from './ToolsSettingsPage'
@@ -35,6 +36,7 @@ import DiagnosticsSettingsPage from './DiagnosticsSettingsPage'
 export const SETTINGS_PAGE_COMPONENTS: Record<SettingsSubpage, ComponentType> = {
   app: AppSettingsPage,
   'account-security': AccountSecuritySettingsPage,
+  'permission-grants': PermissionGrantsSettingsPage,
   appearance: AppearanceSettingsPage,
   input: InputSettingsPage,
   tools: ToolsSettingsPage,

@@ -2056,9 +2056,6 @@ function AppShellContent({
     return pendingQuestions.has(sessionId)
   }, [pendingQuestions])
 
-  // Workspace-level unread indicators (needed for workspace selectors across all workspaces)
-  const [workspaceUnreadMap, setWorkspaceUnreadMap] = useState<Record<string, boolean>>({})
-
   // Reload skills when active session's workingDirectory changes (for project-level skills)
   // Skills are loaded from: global (~/.agents/skills/), workspace, and project ({workingDirectory}/.agents/skills/)
   const activeSessionWorkingDirectory = session.selected
@@ -3359,45 +3356,10 @@ function AppShellContent({
     return workspaceSessionMetas.filter(s => !s.isArchived)
   }, [workspaceSessionMetas])
 
-  const refreshWorkspaceUnreadMap = useCallback(async () => {
-    try {
-      const summary = await window.electronAPI.getUnreadSummary()
-      const next: Record<string, boolean> = {}
-
-      for (const workspace of workspaces) {
-        next[workspace.id] = !!summary.hasUnreadByWorkspace[workspace.id]
-      }
-
-      setWorkspaceUnreadMap(next)
-    } catch (error) {
-      console.error('[AppShell] Failed to refresh workspace unread indicators:', error)
-    }
-  }, [workspaces])
-
-  // Initial + workspace-list refresh
-  useEffect(() => {
-    void refreshWorkspaceUnreadMap()
-  }, [refreshWorkspaceUnreadMap])
-
-  // Keep active workspace unread indicator in sync with live metadata updates
-  useEffect(() => {
-    if (!activeWorkspaceId) return
-    const activeHasUnread = activeSessionMetas.some((session) => !!session.hasUnread)
-    setWorkspaceUnreadMap((prev) => ({ ...prev, [activeWorkspaceId]: activeHasUnread }))
-  }, [activeWorkspaceId, activeSessionMetas])
-
-  // Keep cross-workspace indicators in sync with global unread updates from main process
-  useEffect(() => {
-    const cleanup = window.electronAPI.onUnreadSummaryChanged((summary) => {
-      const next: Record<string, boolean> = {}
-      for (const workspace of workspaces) {
-        next[workspace.id] = !!summary.hasUnreadByWorkspace[workspace.id]
-      }
-      setWorkspaceUnreadMap(next)
-    })
-
-    return cleanup
-  }, [workspaces])
+  // POO-416 C5: the write-only workspaceUnreadMap state and its three writer
+  // effects were removed as dead code — their only declared consumers
+  // (WorkspaceSwitcher props) have no render site, and the main process's
+  // unread badge side effects run independently of any renderer subscription.
 
   // Count sessions by todo state (scoped to workspace)
   const isMetaDone = (s: SessionMeta) => s.sessionStatus === 'done' || s.sessionStatus === 'cancelled'

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { ChevronRight, Circle } from 'lucide-react'
 import type { CreatorCircleRelation } from '@/hooks/useAppCatalog'
 
 /**
@@ -150,7 +150,7 @@ export function HomeSpaceContext({
               className="mt-[12px] grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-[10px] rounded-lg px-[10px] py-[9px] text-left hover:bg-foreground/4"
               onClick={() => { setView('circles') }}
             >
-              <Icons.Circle className="size-[14px] shrink-0 text-accent" />
+              <Circle className="size-[14px] shrink-0 text-accent" />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="text-[14px] font-semibold">
                   {t('homeSpace.context.myCircles')}
@@ -161,7 +161,7 @@ export function HomeSpaceContext({
                   })}
                 </span>
               </span>
-              <Icons.ChevronRight className="size-[14px] shrink-0 text-muted-foreground" />
+              <ChevronRight className="size-[14px] shrink-0 text-muted-foreground" />
             </button>
           )}
         </div>

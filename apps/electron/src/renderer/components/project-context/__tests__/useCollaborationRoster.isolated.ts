@@ -341,4 +341,29 @@ describe('useCollaborationRoster (POO-205 Q10, POO-383 U4 shared store)', () => 
     expect(recorder.current?.totalActiveMembers).toBe(1)
     expect(harness.calls).toHaveLength(1)
   })
+
+  it('POO-421 B2 regression: whitespace-only queries surface verbatim and rebuild the returned roster', async () => {
+    makeHarness()
+    const recorder: RosterRecorder = { current: null }
+    await mountWith(SCOPE, recorder)
+    expect(recorder.current?.query).toBe('')
+
+    // (a) A single leading space from an empty query must reach the returned
+    // query VERBATIM (C10) — the panel's search box is a controlled input on
+    // `roster.query`, so a stale '' would swallow the keystroke. The
+    // whitespace-only query still changes state, so the memoized roster
+    // object must be rebuilt (a NEW identity proves the memo re-ran).
+    const rosterBefore = recorder.current
+    await act(async () => { recorder.current?.search(' ') })
+    expect(recorder.current?.query).toBe(' ')
+    expect(recorder.current).not.toBe(rosterBefore)
+
+    // (b) Deleting back to empty clears the box — no stuck space.
+    await act(async () => { recorder.current?.search('') })
+    expect(recorder.current?.query).toBe('')
+
+    // (c) One more whitespace-only step widens the query verbatim.
+    await act(async () => { recorder.current?.search('  ') })
+    expect(recorder.current?.query).toBe('  ')
+  })
 })

@@ -176,6 +176,9 @@ const electronApiExplicit: Record<string, unknown> = {
     displayName: FIXTURE_USER.displayName,
   }),
   adminValidate: async () => ({ loggedIn: true, user: FIXTURE_USER }),
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   adminSyncConnections: async () => ({ success: true }),
   // Creator publish bridge target read (mounted Home surface); the probe never
   // publishes, so the deterministic empty list is the fail-closed answer.
@@ -469,11 +472,18 @@ function assertGuardMounted(): void {
   expect(document.body.innerHTML.includes('file-preview')).toBe(false)
 }
 
-function assertHomeRestored(): void {
+async function assertHomeRestored(): Promise<void> {
   expect(screen.getByTestId('home-quick-access-section')).toBeTruthy()
-  // POO-205 Catalog v2: the fixed Polo card is retired from Home — the app
-  // region title is the restored-surface marker instead.
-  expect(screen.getByTestId('home-apps-title')).toBeTruthy()
+  // POO-205 Catalog v2: the fixed Polo card is retired from Home. POO-430
+  // U5: the app region's restored-surface marker is the SHARED load-failed
+  // face — this fixture's fail-closed catalog keeps the directory
+  // unverified, and over an unverified directory the strip stays out, so
+  // the honest face itself proves the region is back (the pre-U5 title
+  // marker only ever rode a verified directory). Await it: the failure
+  // resolves asynchronously and the loading tile may paint first.
+  await waitFor(() => {
+    if (!screen.getByTestId('home-directory-load-failed')) throw new Error('app region face missing')
+  })
   expect(screen.queryByTestId('window-width-guard')).toBeNull()
 }
 
@@ -514,7 +524,7 @@ describe('App × frozen narrow-window guard at 390x844 (Review R38 restores the 
       },
       { timeout: 10_000 },
     )
-    assertHomeRestored()
+    await assertHomeRestored()
 
     // H3/POO-91 collapsed the old All-Apps entry into the home directory
     // (the home IS the complete directory now), so the route matrix walks

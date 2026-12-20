@@ -9,23 +9,29 @@ import {
   LOCAL_APP_INSTALL_RPC_TIMEOUT_MS,
   type LocalAppErrorCode,
 } from './local-apps'
-import { PC_ERROR_CODES, PC_LOCAL_ERROR_CODES, type PcErrorCode } from './project-context'
-import {
-  PROJECT_SKILLS_ERROR_CODES,
-  PROJECT_SKILLS_LOCAL_ERROR_CODES,
-  type ProjectSkillsErrorCode,
-  type ProjectSkillsLocalErrorCode,
-} from './project-skills'
+// POO-422 (rules 02/03): every error-code import below resolves to a zod-free
+// leaf module. The LOCAL families moved to `*-codes.ts` leaves (re-exported by
+// their schema modules, so other importers are unaffected); the GENERATED
+// contract families are mirrored in `../admin/contract-codes.ts` because their
+// schema modules (all `zod`-importing, some GENERATED/do-not-edit) would drag
+// the whole contract schema chain onto the Electron preload's startup path.
+// Drift between the mirrors and the contracts is pinned by
+// `__tests__/protocol-code-leaves.test.ts`.
+import { PC_ERROR_CODES, type PcErrorCode } from '../admin/contract-codes'
+import { PROJECT_ERROR_CODES, type ProjectErrorCode } from '../admin/contract-codes'
 import {
   CLIENT_ENTERPRISE_ERROR_CODES,
-  PM_LOCAL_ERROR_CODES,
-  PROJECT_ERROR_CODES,
   type ClientEnterpriseErrorCode,
-  type PmLocalErrorCode,
-  type ProjectErrorCode,
-} from './project-members'
+} from '../admin/contract-codes'
+import { PROJECT_SKILLS_ERROR_CODES, type ProjectSkillsErrorCode } from '../admin/contract-codes'
+import { PC_LOCAL_ERROR_CODES, type PcLocalErrorCode } from './project-context-codes'
+import {
+  PROJECT_SKILLS_LOCAL_ERROR_CODES,
+  type ProjectSkillsLocalErrorCode,
+} from './project-skills-codes'
+import { PM_LOCAL_ERROR_CODES, type PmLocalErrorCode } from './project-members-codes'
 import { SESSION_PROJECT_ERROR_CODES, type SessionProjectErrorCode } from './session-project'
-import { MYAPPS_LOCAL_ERROR_CODES, type MyAppsLocalErrorCode } from './my-apps'
+import { MYAPPS_LOCAL_ERROR_CODES, type MyAppsLocalErrorCode } from './my-apps-codes'
 
 // ---------------------------------------------------------------------------
 // Message envelope
@@ -142,7 +148,7 @@ export type ErrorCode =
  * Domain unions (`LocalAppErrorCode`,
  * `PcErrorCode`) are spread in so the two can never drift apart again.
  */
-const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+export const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   'HANDLER_ERROR',
   'CHANNEL_NOT_FOUND',
   'AUTH_FAILED',

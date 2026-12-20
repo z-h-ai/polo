@@ -208,6 +208,19 @@ function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness 
         harness.listCapabilitiesCalls += 1
         return { ...harness.caps }
       },
+      // POO-385 F10: useBatchUpload subscribes on mount — this suite never
+      // drives batch uploads, so an unsubscribe-only stub suffices.
+      onPcUploadProgress: () => () => {},
+      // POO-385: the pick prep is now ONE streamed size+sha256 pass in the
+      // MAIN process — the dialog's file summary renders from this answer,
+      // and the old renderer-side readFileBinary pick path is gone from the
+      // dialog flow. Same shape as the AssetUploadDialog suite's mock.
+      pcPrepareUpload: async (input: { filePath: string }) => {
+        const bytes = harness.fileBodies[input.filePath]
+        if (!bytes) throw new Error('not found')
+        return { sizeBytes: bytes.byteLength, mime: 'application/octet-stream', checksumSha256: 'a'.repeat(64), uploadToken: 'tok-readonly-00001' }
+      },
+      pcCancelUpload: async () => ({ cancelled: false }),
       pcUploadFile: async () => {
         harness.uploadCalls += 1
         if (harness.uploadFailuresLeft > 0) {

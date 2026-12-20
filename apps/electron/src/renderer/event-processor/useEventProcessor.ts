@@ -6,7 +6,7 @@
  */
 
 import { useCallback, useRef } from 'react'
-import * as Sentry from '@sentry/electron/renderer'
+import { captureException } from '../lib/error-reporting'
 import type { Session } from '../../shared/types'
 import { processEvent } from './processor'
 import type { SessionState, AgentEvent, Effect, StreamingState, ErrorEvent, TypedErrorEvent } from './types'
@@ -21,14 +21,14 @@ import { createEmptySession } from './helpers'
 function captureAgentError(event: AgentEvent): void {
   if (event.type === 'error') {
     const errorEvent = event as ErrorEvent
-    Sentry.captureException(new Error(errorEvent.error), {
+    captureException(new Error(errorEvent.error), {
       tags: { errorSource: 'agent' },
       extra: { sessionId: event.sessionId },
     })
   } else if (event.type === 'typed_error') {
     const typedEvent = event as TypedErrorEvent
     const title = typedEvent.error.title ?? 'Agent Error'
-    Sentry.captureException(new Error(`${title}: ${typedEvent.error.message}`), {
+    captureException(new Error(`${title}: ${typedEvent.error.message}`), {
       tags: {
         errorSource: 'agent',
         errorCode: typedEvent.error.code ?? 'unknown',
@@ -64,6 +64,15 @@ interface UseEventProcessorResult {
   clearStreamingState: (sessionId: string) => void
 
   /**
+   * POO-421: clear the late-delta target for one session, or for ALL sessions
+   * when no id is given (account exit / space switch / whole-population
+   * rewrite). Used by the same teardown paths that drop the pending
+   * text-delta buffers — the target is renderer-only state that must never
+   * outlive the session it points into.
+   */
+  clearLateDeltaTargets: (sessionId?: string) => void
+
+  /**
    * Get current streaming state for a session (for debugging/testing)
    */
   getStreamingState: (sessionId: string) => StreamingState | null
@@ -78,6 +87,12 @@ interface UseEventProcessorResult {
 export function useEventProcessor(): UseEventProcessorResult {
   // Streaming state per session (not in React state - just a ref for accumulation)
   const streamingStates = useRef<Map<string, StreamingState>>(new Map())
+  // POO-421: the Stop-finalized late-delta target per session (see
+  // SessionState.lateDeltaTarget). This hook rebuilds `currentState` for
+  // every event, so the target set by handleInterrupted must be carried here
+  // for the straggler text_delta (~≤50 ms later) to still see it. Renderer
+  // ref only — never persisted, never transmitted.
+  const lateDeltaTargets = useRef<Map<string, NonNullable<SessionState['lateDeltaTarget']>>>(new Map())
 
   const processAgentEvent = useCallback((
     event: AgentEvent,
@@ -91,6 +106,7 @@ export function useEventProcessor(): UseEventProcessorResult {
     const currentState: SessionState = {
       session,
       streaming: streamingStates.current.get(event.sessionId) ?? null,
+      lateDeltaTarget: lateDeltaTargets.current.get(event.sessionId),
     }
 
     // Process through pure function
@@ -108,6 +124,18 @@ export function useEventProcessor(): UseEventProcessorResult {
       streamingStates.current.delete(event.sessionId)
     }
 
+    // Update the late-delta target ref. Most handlers don't participate in
+    // the target's lifecycle (they rebuild SessionState without the field),
+    // so an absent field only counts as an explicit clear on text_delta — the
+    // one handler that owns the consume-or-clear decision (POO-421: the
+    // target must survive `complete` and a queued `user_message` between a
+    // Stop and the straggler).
+    if (result.state.lateDeltaTarget !== undefined) {
+      lateDeltaTargets.current.set(event.sessionId, result.state.lateDeltaTarget)
+    } else if (event.type === 'text_delta') {
+      lateDeltaTargets.current.delete(event.sessionId)
+    }
+
     return {
       session: result.state.session,
       effects: result.effects,
@@ -116,15 +144,27 @@ export function useEventProcessor(): UseEventProcessorResult {
 
   const clearStreamingState = useCallback((sessionId: string) => {
     streamingStates.current.delete(sessionId)
+    // A session refresh/replace brings fresh messages from the server — any
+    // late-delta target pinned to the previous transcript is stale (POO-421).
+    lateDeltaTargets.current.delete(sessionId)
   }, [])
 
   const getStreamingState = useCallback((sessionId: string): StreamingState | null => {
     return streamingStates.current.get(sessionId) ?? null
   }, [])
 
+  const clearLateDeltaTargets = useCallback((sessionId?: string) => {
+    if (sessionId === undefined) {
+      lateDeltaTargets.current.clear()
+    } else {
+      lateDeltaTargets.current.delete(sessionId)
+    }
+  }, [])
+
   return {
     processAgentEvent,
     clearStreamingState,
+    clearLateDeltaTargets,
     getStreamingState,
   }
 }

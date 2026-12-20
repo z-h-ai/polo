@@ -23,7 +23,9 @@ const { useProjectTabSidebarCollapse } = await import('../useProjectTabSidebarCo
 /** The hook's prop shape, named so every renderHook call pins the same
  * generic (inference from initialProps alone narrows `id` too far). */
 interface HookProps { tab: boolean; id: string | null }
-const underTest = ({ tab, id }: HookProps) => useProjectTabSidebarCollapse(tab, id)
+// Hook-shaped name: this wrapper only forwards to the hook under test, and
+// react-hooks/rules-of-hooks accepts hook calls only inside hook functions.
+const useUnderTest = ({ tab, id }: HookProps) => useProjectTabSidebarCollapse(tab, id)
 
 afterEach(cleanup)
 
@@ -38,14 +40,14 @@ describe('useProjectTabSidebarCollapse (POO-207)', () => {
     expect(mountedActive.result.current[0]).toBe(false)
     cleanup()
 
-    const enteredLater = renderHook(underTest, { initialProps: { tab: false, id: null } as HookProps })
+    const enteredLater = renderHook(useUnderTest, { initialProps: { tab: false, id: null } as HookProps })
     expect(enteredLater.result.current[0]).toBeNull()
     enteredLater.rerender({ tab: true, id: 'pj-1' })
     expect(enteredLater.result.current[0]).toBe(false)
   })
 
   it('project → project collapses again: a manual open on A never leaks into B', () => {
-    const { result, rerender } = renderHook(underTest, {
+    const { result, rerender } = renderHook(useUnderTest, {
       initialProps: { tab: true, id: 'pj-1' },
     })
     // The user re-opened the sidebar on project A — the override carries it.
@@ -57,7 +59,7 @@ describe('useProjectTabSidebarCollapse (POO-207)', () => {
   })
 
   it('same-tab re-renders keep the user\'s in-visit choice; leaving clears the override', () => {
-    const { result, rerender } = renderHook(underTest, {
+    const { result, rerender } = renderHook(useUnderTest, {
       initialProps: { tab: true, id: 'pj-1' } as HookProps,
     })
     act(() => { result.current[1](true) })

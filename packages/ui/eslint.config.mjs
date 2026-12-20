@@ -9,6 +9,7 @@ import tsParser from '@typescript-eslint/parser'
 import noHardcodedZIndex from './eslint-rules/no-hardcoded-z-index.cjs'
 import noFloatingZTokensInIsland from './eslint-rules/no-floating-z-tokens-in-island.cjs'
 import noNonstandardShadows from './eslint-rules/no-nonstandard-shadows.cjs'
+import noLucideNamespaceImport from '../../eslint-rules/no-lucide-namespace-import.cjs'
 
 export default [
   // Ignore patterns
@@ -38,6 +39,13 @@ export default [
           'no-hardcoded-z-index': noHardcodedZIndex,
           'no-floating-z-tokens-in-island': noFloatingZTokensInIsland,
           'no-nonstandard-shadows': noNonstandardShadows,
+        },
+      },
+      // Shared icon rule (repo-root eslint-rules/) — same registration as the
+      // electron app (POO-414 R4).
+      'craft-icons': {
+        rules: {
+          'no-lucide-namespace-import': noLucideNamespaceImport,
         },
       },
     },
@@ -75,6 +83,10 @@ export default [
         ],
         allowInlineNone: true,
       }],
+
+      // POO-414 R4: namespace imports of lucide-react defeat tree-shaking.
+      // Shared repo-root rule, same registration as the electron app.
+      'craft-icons/no-lucide-namespace-import': 'error',
     },
   },
 

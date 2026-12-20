@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Settings2 } from 'lucide-react'
+import { useAtomValue, useStore } from 'jotai'
+
+import { peekProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -134,6 +137,42 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   useEffect(() => {
     if (!settingsOpen) cancelDirtyConfirm()
   }, [settingsOpen, cancelDirtyConfirm])
+  // POO-430 U3: the home card ⋯ menu's「重命名/项目设置」lands here. The menu
+  // enqueues { projectId, intent: 'settings', nonce, enqueuedAt } into the
+  // intent atom and enters the project; THIS sidebar is mounted only for the
+  // ACTIVE project tab (AppShell gates it on the projects-bus ref), so
+  // matching the intent's projectId against `project.projectId` is per-tab
+  // safe: the entered project's own sidebar peeks it and opens its settings
+  // dialog; another project's tab (and the members intent) never match, and
+  // a mismatched peek leaves the atom untouched for the rightful consumer.
+  // When this tab is ALREADY open the effect fires in the same commit the
+  // enqueue is observed in; the nonce makes every enqueue a NEW intent
+  // object, so closing the dialog and clicking the menu again re-fires (no
+  // latch). POO-430 Fix-C: PEEK, don't consume — the atom is left intact so
+  // a landing remount re-runs this effect (it depends on the intent object)
+  // and re-peeks the still-pending intent, restoring the dialog the old
+  // consume-on-read lost when the landing re-render tore it down. The
+  // module-level TTL clock armed at enqueue retires the intent 10s after the
+  // click, so the dialog never re-pops on some LATER visit to the project.
+  // POO-430 Fix-A: peek itself returns false for a TTL-expired intent (no
+  // dialog, atom untouched) — residue never pops a panel even before the
+  // clock fires.
+  const jotaiStore = useStore()
+  const panelIntent = useAtomValue(projectPanelIntentAtom)
+  // POO-430 Fix-B (review): the「重命名」menu item's settings intent carries
+  // focus: 'name' — read straight off the pending intent and handed to the
+  // view as autoFocusName. The gear's own open path resets the hint, so a
+  // later plain 项目设置 never inherits a rename focus.
+  const [settingsFocusName, setSettingsFocusName] = useState(false)
+  useEffect(() => {
+    if (!panelIntent) return
+    if (panelIntent.projectId === project.projectId && panelIntent.intent === 'settings') {
+      if (peekProjectPanelIntent(jotaiStore, project.projectId, 'settings')) {
+        setSettingsFocusName(panelIntent.focus === 'name')
+        setSettingsOpen(true)
+      }
+    }
+  }, [jotaiStore, panelIntent, project.projectId])
   // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
   // onDirtyChange. Closing the dialog over a dirty draft asks 放弃未保存的修改.
   const [settingsDirty, setSettingsDirty] = useState(false)
@@ -281,7 +320,10 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             data-testid="project-tab-settings"
             aria-label={t('projectTab.openSettings')}
             aria-haspopup="dialog"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsFocusName(false)
+              setSettingsOpen(true)
+            }}
             className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Settings2 className="size-3.5" aria-hidden="true" />
@@ -320,6 +362,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             onSaved={handleSaved}
             onDirtyChange={handleSettingsDirtyChange}
             onSavingChange={handleSettingsSavingChange}
+            autoFocusName={settingsFocusName}
           />
         </DialogContent>
       </Dialog>

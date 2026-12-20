@@ -26,7 +26,9 @@ export const LOGIN_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
   browserStart: '[data-testid="admin-browser-login-start"]',
   browserWaiting: '[data-testid="admin-browser-login-waiting"]',
-  homeAppsTitle: '[data-testid="home-apps-title"]',
+  // POO-430 Fix-B：home-apps-title 在 loading/失败相位被相位面抑制（U5），
+  // 「已登录落点」判定改用始终渲染的首页根节点 home-app-hub（相位无关）。
+  homeHub: '[data-testid="home-app-hub"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
   errorAlert: '[data-testid="admin-login-step"] [role="alert"]',
 } as const
@@ -72,7 +74,7 @@ export async function passThroughPreScreens(session: CdpSession): Promise<string
   while (handled < 8 && idle < 6) {
     const done = await evaluate<boolean>(
       session,
-      `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.loginStep)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)}))`,
+      `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.loginStep)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeHub)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)}))`,
     ).catch(() => true)
     if (done) break
     const screenText = await evaluate<string>(
@@ -107,7 +109,8 @@ export async function passThroughPreScreens(session: CdpSession): Promise<string
 }
 
 /** 等 120 秒：登录卡片消失且 adminGetStatus().loggedIn 为 true；错误框文字报 LOGIN_REJECTED。 */
-async function waitLoginOutcome(
+// browser-login-real.ts（POO-430 真链路 journey）复用同一等待。
+export async function waitLoginOutcome(
   session: CdpSession,
   timeoutMs: number,
 ): Promise<{ state: 'success' } | { state: 'error'; text: string }> {
@@ -131,11 +134,12 @@ async function waitLoginOutcome(
 }
 
 /** 判断最终落点：home / space-select / other。 */
-async function whichScreen(session: CdpSession): Promise<'home' | 'space-select' | 'other'> {
+// browser-login-real.ts（POO-430 真链路 journey）复用同一判定。
+export async function whichScreen(session: CdpSession): Promise<'home' | 'space-select' | 'other'> {
   const screen = await evaluate<string>(
     session,
     `(() => {
-      if (document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeAppsTitle)})) return 'home';
+      if (document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeHub)})) return 'home';
       if (document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)})) return 'space-select';
       return 'other';
     })()`,
@@ -155,7 +159,7 @@ export async function loginWithBrowser(
   // 已在主页就直接成功。
   const already = await evaluate<boolean>(
     session,
-    `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)}))`,
+    `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeHub)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)}))`,
   ).catch(() => false)
   if (already) {
     return { ok: true, screen: await whichScreen(session), screenshots: shots, account_profile: options.accountProfile ?? '' }

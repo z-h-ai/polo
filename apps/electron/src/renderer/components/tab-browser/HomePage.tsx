@@ -1,9 +1,10 @@
 import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import * as Icons from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus, X } from 'lucide-react'
 import type { TFunction } from 'i18next'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@polo-ai/ui'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
 import { useTranslation } from 'react-i18next'
@@ -19,6 +20,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
+import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
 import { useMemberCatalog } from '@/context/MemberCatalogContext'
 import { useOptionalMemberCircles } from '@/context/MemberCircleResourceContext'
 import { useOptionalClientPage } from '@/context/ClientPageContext'
@@ -38,19 +42,35 @@ import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from 
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
+import { clearProjectPanelIntent, enqueueProjectPanelIntent, type ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
+import { homeProjectSessionIndexAtom } from '@/atoms/home-session-index'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
+  pinProject,
   readProjectDirectoryCache,
+  readProjectPins,
+  readProjectVisitCount,
   readProjectVisitOrder,
   rememberProjectDirectory,
   rememberProjectPurposes,
   sortProjectDirectory,
+  unpinProject,
   type ProjectDirectoryEntry,
+  type ProjectPinRecord,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
+import {
+  markHomeOnboardingActed,
+  markHomeOnboardingClosed,
+  readHomeOnboardingState,
+} from '@/lib/home-onboarding'
+import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
+import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
+import { formatHomeRelativeTime } from '@/lib/relative-time'
+import { tileColorForName, tileInitialForName } from '@/lib/project-visuals'
 import { useTabShell } from '@/context/TabShellContext'
 import {
   catalogStateMessage,
@@ -86,8 +106,9 @@ export { formatBytes }
  * POO-196 R3 / POO-70 H3 (P70-HOME-01/02/03) — the 首页 (Home) page.
  *
  * R3 (consensus P1) page order: hero → 「项目」区域 → fixed canvas →
- * 「应用」分区标题 + search/source/sort toolbar + app grid. The page title
- * key (`poo70.h3.home.title`) now reads 首页/Home; search, source and sort
+ * 「应用」分区标题 + search/source/sort toolbar + app grid (POO-430 U2: the
+ * static page title became the greeting hero and the old poo70.h3.home.title
+ * / lead keys were retired from the locales); search, source and sort
  * keep their APP-ONLY scope — the project section above carries its own
  * name search and never participates in the app filters.
  *
@@ -108,6 +129,28 @@ export { formatBytes }
  * page: the single `useAppCatalog` instance now lives in the App-level
  * `MemberCatalogProvider` (lifted by this card next to ClientPageProvider)
  * and is consumed here through `useMemberCatalog()`.
+ *
+ * POO-430 U4: the apps region splits into TWO in-home views. The DEFAULT
+ * view is the icon strip — the「应用」title + hint with the「全部应用」
+ * text link (only while ANY app exists), a horizontally scrollable icon
+ * row (space apps first; a「我的」group with the device-local and
+ * space-saved rows last; hover tooltips name the app) and the honest
+ * strip-empty face when BOTH partitions are verifiably empty. The
+ * COMPLETE directory — toolbar, the denied/offline/stale banners, the
+ * shared grid with its restore/vacuum faces, the「我的应用」partition and
+ * the confirm dialogs — expands in place behind「全部应用」and collapses
+ * back WITHOUT resetting the search/filter state (the strip keeps reading
+ * the full, unfiltered directory).
+ *
+ * POO-430 U5: two additions. (1) HOME2-07 — the one-shot three-step
+ * onboarding guide card between the continue card and the 项目 section,
+ * shown while the device has seen <3 committed project entries and the U1
+ * one-shot state is untouched; every step acks first (actedAt) then opens
+ * the create dialog or enters the directory's first project. (2) The
+ * directory loading tile and the load-failed retry tile became the SHARED
+ * `directoryPhaseFace` rendered in BOTH apps views — in the default view
+ * they sit above the strip and SUPPRESS it (loading/failed are never
+ * painted as the strip-empty claim, P4).
  *
  * State contract (P70-HOME-03): loading / vacuum / error / denied / offline /
  * ready come from the H1 `phase`. Per the H1 reviewer contract the phase is
@@ -322,7 +365,201 @@ export function projectDirectoryMatchesQuery(
   return entry.name.toLocaleLowerCase().includes(normalizedQuery)
 }
 
+/**
+ * POO-430 U2 — the「上次」line shared by the continue card and every work
+ * card: 「{lastPrefix} {title} · {relative time}」. A session without a
+ * usable timestamp renders the title only (a fabricated 「刚刚」 would be a
+ * lie); an empty title degrades to the bare prefix. Pure — clock and
+ * translator are parameters.
+ */
+export function formatHomeLastSessionLine(
+  lastSession: ProjectLastSession,
+  now: number,
+  translate: (key: string, values?: Record<string, unknown>) => string,
+  locale?: string,
+): string {
+  const head = lastSession.title
+    ? `${translate('home.continue.lastPrefix')} ${lastSession.title}`
+    : translate('home.continue.lastPrefix')
+  const time = lastSession.timestamp !== null
+    ? formatHomeRelativeTime(lastSession.timestamp, now, translate, { locale })
+    : ''
+  return time ? `${head} · ${time}` : head
+}
+
+// ─── POO-430 U3 — the card ⋯ menu ───────────────────────────────────────────
+
+/**
+ * POO-430 Fix-A (review): the whole-card activation yields to a nested
+ * interactive element. Both project cards (continue + work) run this against
+ * `event.target` in their onClick/onKeyDown: a click or keypress on the ⋯
+ * menu, a menu item, the 继续/开始 button, or any link/form control belongs
+ * to THAT element — the card handler returns and the element's own
+ * activation (native button click, menu select) proceeds. Key events on
+ * nested controls are no longer preventDefault-ed, so they bubble to the
+ * window-level shortcuts (TabShell ⌘W/⌘T/⌘1-9, DismissibleLayer Escape).
+ */
+function cardActivationTargetsNestedControl(event: { target: unknown }): boolean {
+  const el = event.target as Element | null
+  return Boolean(el && el.closest('button, a, input, textarea, select, [role="menuitem"], [role="menu"]'))
+}
+
+/**
+ * The hover/keyboard-revealed ⋯ menu of a home project card — the continue
+ * card and every work card share this ONE component. Workbench-styled Radix
+ * DropdownMenu (the HeaderMenu composition shape: trigger asChild +
+ * WorkbenchMenuContent), floated over the card's top-right corner.
+ *
+ * POO-430 Fix-A (review): no propagation fence. The cards' own
+ * onClick/onKeyDown discriminate the event target (any nested interactive
+ * element — menu items included — keeps the event; the card handler returns),
+ * so a menu activation no longer enters the project AND menu keyboard events
+ * bubble to the window-level shortcuts again (the former blanket
+ * stopPropagation blocked ⌘W/⌘T/⌘1-9 and Escape while the menu or trigger
+ * held focus).
+ *
+ * Menu contents (POO-430 Fix-B review adjudication: the「我在这个项目是
+ * {{role}}」header row is GONE — role display is deferred to the upcoming
+ * background member avatar card, and the composed sentence does not survive
+ * every locale's grammar; `home.card.menu.roleMine` was removed):
+ * - 置顶/取消置顶 writes through the U1 lib (pinProject/unpinProject) and the
+ *   caller re-reads the pin order (the directory re-sorts, pins first);
+ * - 重命名 enters the project carrying the `settings` panel intent with
+ *   focus: 'name' (the sidebar's settings dialog opens with the name input
+ *   focused); 项目设置 carries the same intent WITHOUT the focus hint —
+ *   the project tab sidebar opens its existing settings dialog (POO-205
+ *   C8 R8: the sidebar gear is the one settings surface; the home card kept
+ *   no dialog of its own);
+ * - 成员 (STRICTLY enterprise — the same gate the ChatPage consumer applies;
+ *   a null space kind cannot vouch for a roster and the intent would land
+ *   unconsumed) enters carrying the `members` intent; the ChatPage members
+ *   panel consumes it.
+ */
+function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent }: {
+  entry: ProjectDirectoryEntry
+  /** The ACTIVE space kind. The 成员 item — and the intent behind it —
+   * requires the VERIFIED enterprise kind (the ChatPage consumer gates on
+   * exactly that); a personal kind only omits the item. */
+  spaceKind: 'enterprise' | 'personal' | null
+  pinned: boolean
+  onTogglePin: (entry: ProjectDirectoryEntry) => void
+  onPanelIntent: (entry: ProjectDirectoryEntry, intent: 'settings' | 'members', options?: { focus?: ProjectPanelIntentFocus }) => void
+}) {
+  const { t } = useTranslation()
+  const enterprise = spaceKind !== 'personal'
+  const membersAllowed = spaceKind === 'enterprise'
+  return (
+    <div className="absolute right-[10px] top-[10px] z-10">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            data-testid="home-project-menu"
+            aria-label={t('home.card.menu.more')}
+            aria-haspopup="menu"
+            className="grid size-[28px] place-items-center rounded-[8px] text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+          >
+            <MoreHorizontal className="size-[16px]" aria-hidden="true" />
+          </button>
+        </DropdownMenuTrigger>
+        <WorkbenchMenuContent align="end" sideOffset={6}>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-pin"
+            onSelect={() => onTogglePin(entry)}
+          >
+            <Pin className="size-[14px]" aria-hidden="true" />
+            <span>{pinned ? t('home.card.menu.unpin') : t('home.card.menu.pin')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-rename"
+            onSelect={() => onPanelIntent(entry, 'settings', { focus: 'name' })}
+          >
+            <Pencil className="size-[14px]" aria-hidden="true" />
+            <span>{t('home.card.menu.rename')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-settings"
+            onSelect={() => onPanelIntent(entry, 'settings')}
+          >
+            <Settings2 className="size-[14px]" aria-hidden="true" />
+            <span>{t('home.card.menu.settings')}</span>
+          </StyledDropdownMenuItem>
+          {membersAllowed && (
+            <StyledDropdownMenuItem
+              data-testid="home-project-menu-members"
+              onSelect={() => onPanelIntent(entry, 'members')}
+            >
+              <UserRoundPlus className="size-[14px]" aria-hidden="true" />
+              <span>{t('home.card.menu.members')}</span>
+            </StyledDropdownMenuItem>
+          )}
+        </WorkbenchMenuContent>
+      </DropdownMenu>
+    </div>
+  )
+}
+
+// ─── POO-430 U4 — the default-view icon strip ───────────────────────────────
+
+/**
+ * One icon-strip entry (space app, device-local app or space-saved row):
+ * a 42px icon tile over a two-line clamped name, the whole button opening
+ * the app through the caller's existing action. A Radix Tooltip floats the
+ * name + description (the name alone when no description exists); the tile
+ * chrome (iconUrl image, letter tile or glyph) is the caller's decision —
+ * the strip only owns the shared shape.
+ *
+ * POO-430 Fix-B (review): `disabledTitle` present renders the unavailable
+ * look (aria-disabled, muted, default cursor) with the reason as the title.
+ * The CLICK PATH IS UNCHANGED — the strip never launches anything itself;
+ * the caller's open handler keeps its gate (the existing toast), so the
+ * disabled look is presentation over the same fail-closed behavior.
+ */
+function HomeAppStripItem({ testId, name, description, tile, onOpen, disabledTitle }: {
+  testId: string
+  name: string
+  description?: string | null
+  tile: ReactNode
+  onOpen: () => void
+  /** Reason copy when the entry is not launchable; absent = normal look. */
+  disabledTitle?: string | null
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          data-testid={testId}
+          aria-disabled={disabledTitle ? true : undefined}
+          title={disabledTitle ?? undefined}
+          className={'group flex w-[76px] shrink-0 flex-col items-center gap-[6px] rounded-[10px] p-[4px] outline-none transition-colors duration-150 hover:bg-foreground-5 focus-visible:bg-foreground-5' + (disabledTitle ? ' cursor-default opacity-60' : '')}
+          onClick={onOpen}
+        >
+          <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px]">
+            {tile}
+          </span>
+          <span className="line-clamp-2 w-full text-center text-[12px] leading-[1.4] text-foreground-70">
+            {name}
+          </span>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" className="max-w-[240px]">
+        <p className="m-0 font-medium">{name}</p>
+        {description ? <p className="m-0 mt-[2px] opacity-80">{description}</p> : null}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
 // ─── The page ────────────────────────────────────────────────────────────────
+
+/** POO-430 U5 (HOME2-07): the guide card's three steps — literal i18n keys
+ * (the typed t() surface), the ordinal IS the step number the click acts on. */
+const HOME_GUIDE_STEPS = [
+  { step: 1, titleKey: 'home.guide.step1.title', descKey: 'home.guide.step1.desc' },
+  { step: 2, titleKey: 'home.guide.step2.title', descKey: 'home.guide.step2.desc' },
+  { step: 3, titleKey: 'home.guide.step3.title', descKey: 'home.guide.step3.desc' },
+] as const
 
 export function HomePage({ onEnterProject }: {
   /**
@@ -359,7 +596,11 @@ export function HomePage({ onEnterProject }: {
   // through the App shell's existing settings navigation ONLY when the host
   // provides it (the AppShell context owner). Without it the face keeps just
   // the expandable local guide — never a dead navigation button.
-  const settingsNavigationAvailable = useOptionalAppShellContext() !== null
+  // POO-430 U2: the same context also carries the signed-in account identity
+  // (currentAdminUser) the hero greeting addresses the member by — the same
+  // source the TopBar account menu reads.
+  const appShellContext = useOptionalAppShellContext()
+  const settingsNavigationAvailable = appShellContext !== null
   // POO-205 C9 (R12): the reconciliation needs the jotai store (tab atoms)
   // and the workspace scope (the per-project last-selected cleanup). Read
   // once at the top; the successful directory read below is the authority.
@@ -383,6 +624,13 @@ export function HomePage({ onEnterProject }: {
   // Local hide/restore updates the current directory immediately; usage
   // ranking stays fixed until the member returns to Home.
   const [hiddenVersion, setHiddenVersion] = useState(0)
+  // POO-430 U4: the apps region's view state — the DEFAULT view is the icon
+  // strip; the complete directory (toolbar/grid/我的应用 partition) expands
+  // in-home behind the「全部应用」link. Local and transient (not persisted —
+  // every mount lands on the strip), and toggling NEVER resets the
+  // search/filter state (the strip reads the full unfiltered directory; the
+  // expanded toolbar keeps its query).
+  const [appsDirectoryExpanded, setAppsDirectoryExpanded] = useState(false)
 
   const activeProductSpace = catalog.productSpace?.activeProductSpace
   const spaceKind = activeProductSpace?.kind ?? null
@@ -801,10 +1049,65 @@ export function HomePage({ onEnterProject }: {
     () => (projectsAccountId ? readProjectVisitOrder(projectsAccountId) : []),
     [projectsAccountId],
   )
+  // POO-430 U1: the device pin order reorders the directory (a USER
+  // preference only) — the continue card and the grid share the same order.
+  // POO-430 U3: a ⋯-menu pin/unpin writes through the lib and bumps
+  // `projectPinsVersion`, so the re-read below recomputes WITHOUT a remount —
+  // the same bump-and-reread state idiom `projectsReloadTick` uses for the
+  // wire directory.
+  const [projectPinsVersion, setProjectPinsVersion] = useState(0)
+  const projectPins = useMemo<ProjectPinRecord[]>(
+    () => (projectsAccountId ? readProjectPins(projectsAccountId) : []),
+    [projectPinsVersion, projectsAccountId],
+  )
+  // The pinned id set the card menus read for their 置顶/取消置顶 label.
+  const projectPinnedIds = useMemo(
+    () => new Set(projectPins.map(pin => pin.productSpaceId)),
+    [projectPins],
+  )
   const sortedProjects = useMemo(
+    () => sortProjectDirectory(projectEntries, projectVisits, i18n.language, projectPins),
+    [i18n.language, projectEntries, projectVisits, projectPins],
+  )
+  // POO-430 Fix-B (review): the「继续上次」card reads the visit-order LEADER —
+  // a pin is a USER display preference for the work-card grid, it must not
+  // monopolize "continue last" (a pinned month-old project is not what the
+  // member was last working on). Same sort discipline as the grid, WITHOUT
+  // the pin table (the `pins` parameter is optional — omitting it yields the
+  // pure visit-recency order).
+  const visitOrderedProjects = useMemo(
     () => sortProjectDirectory(projectEntries, projectVisits, i18n.language),
     [i18n.language, projectEntries, projectVisits],
   )
+  // POO-430 Fix-A (review): the session facts SUBSCRIBE through the derived
+  // per-project index (atoms/home-session-index.ts) instead of the U2
+  // mount-time snapshot — the home mounts under the App splash BEFORE the
+  // session list lands, and the frozen snapshot painted every card as
+  // 「0 个对话」/「还没有对话」 until the member left and came back. The index
+  // re-derives on every meta-map write (a message tick re-renders the home
+  // with current facts — the accepted trade), pre-groups per project so the
+  // per-card read is a bucket lookup, and keeps the not-yet-fed map reading
+  // as "no sessions" without latching. The resolvers stay in
+  // lib/project-last-session.ts — ONE shared definition serves the continue
+  // card and every work card.
+  const homeSessionIndex = useAtomValue(homeProjectSessionIndexAtom)
+  const sessionFactsFor = useCallback((projectId: string): { lastSession: ProjectLastSession | null; chatsCount: number } => {
+    const metas = homeSessionIndex.get(projectId) ?? []
+    return {
+      lastSession: resolveProjectLastSession(metas, projectId),
+      chatsCount: countProjectVisibleSessions(metas, projectId),
+    }
+  }, [homeSessionIndex])
+  // POO-430 U2 — the「继续上次」card: the FIRST entry of the visit-ordered
+  // directory (Fix-B: pins re-order the GRID only, never this card), with
+  // its most recent real conversation. Rendered between the hero and the
+  // projects section whenever the directory is non-empty; the section query
+  // does not affect it (the card speaks for the directory, not the
+  // search-filtered view).
+  const continueEntry = visitOrderedProjects.length > 0 ? visitOrderedProjects[0]! : null
+  const continueFacts = continueEntry ? sessionFactsFor(continueEntry.id) : null
+  const continueLastSession = continueFacts?.lastSession ?? null
+  const continueTargetSessionId = continueLastSession?.sessionId ?? undefined
   // POO-240 (U5 real-Electron evidence): a Home mounted after the default
   // project was created painted the CACHED empty directory as 「还没有项目」
   // for the frames before its own wire read returned — the entry decision had
@@ -884,13 +1187,26 @@ export function HomePage({ onEnterProject }: {
    * The host-provided override (isolated test mounts) keeps its shape.
    */
   const [enteringProject, setEnteringProject] = useState<{ scopeKey: string; projectId: string } | null>(null)
+  // POO-430 U2 — the continue card's derived faces (read at render time,
+  // same rules as the grid cards below): the「已打开」dot rides the ENTERED
+  // project (the active-project bus), the busy face is the TARGET card only,
+  // and the relative-time clock is captured once per render so every「上次」
+  // row on the page reads the same instant.
+  const continueNow = Date.now()
+  const continueIsCurrent = continueEntry !== null
+    && projectsOrgScope !== null
+    && getActiveProjectFor(projectsAccountId ?? '', projectsOrgScope.productSpaceId)?.projectId === continueEntry.id
+  const continueCardEntering = continueEntry !== null
+    && enteringProject !== null
+    && enteringProject.scopeKey === projectsScopeKey
+    && enteringProject.projectId === continueEntry.id
   // React state is presentation only: two clicks can arrive before re-render
   // (mirroring useMemberAppActions' inFlight ref guard).
   const enteringProjectRef = useRef<{ token: symbol; projectId: string; scopeKey: string } | null>(null)
   // POO-205 C8 (R8): the home card's settings button is retired — the ONE
   // settings entry is the project tab sidebar's gear (ProjectTabSidebar), so
   // an edited project is re-read by the tab that is already open.
-  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry) => {
+  const handleEnterProject = useCallback((entry: ProjectDirectoryEntry, options?: { targetSessionId?: string; panelIntent?: 'settings' | 'members'; panelIntentFocus?: ProjectPanelIntentFocus }) => {
     if (onEnterProject) {
       onEnterProject(entry.id)
       return
@@ -966,7 +1282,18 @@ export function HomePage({ onEnterProject }: {
           }
           break
         }
-        await enterProjectLightweight(accountId, {
+        // POO-430 Fix-A (review): the panel intent is enqueued ONLY here —
+        // every guard above passed and the entry is about to execute. The
+        // former "enqueue first, enter after" order left a residue whenever an
+        // entry aborted silently (no scope, in-flight guard, unmount, epoch
+        // change, version/personal-unsupported, a null lightweight entry): no
+        // consumer would ever see it, and the SAME session entering that
+        // project later popped a surprise panel. An enqueue past this point
+        // rides a live entry; the null/throw paths below clear it.
+        if (options?.panelIntent) {
+          enqueueProjectPanelIntent(jotaiStore, targetRow.id, options.panelIntent, options.panelIntentFocus ? { focus: options.panelIntentFocus } : undefined)
+        }
+        const enteredRef = await enterProjectLightweight(accountId, {
           id: targetRow.id,
           organizationProductSpaceId: targetRow.organizationProductSpaceId,
           name: targetRow.name,
@@ -984,10 +1311,25 @@ export function HomePage({ onEnterProject }: {
             ? { fileEditPolicy: targetRow.fileEditPolicy }
             : {}),
           myRole: targetRow.role,
-        }, jotaiStore)
+        },
+        // POO-430 U2: the continue card forces the landing to the most recent
+        // real conversation (one-shot, consumed by the landing invariant);
+        // plain card entries keep the stored-selection semantics.
+        jotaiStore,
+        options?.targetSessionId ? { targetSessionId: options.targetSessionId } : undefined)
+        // A null entry (the lightweight guard refused: account/space identity
+        // gap) aborted AFTER the enqueue — clear so no consumer ever opens a
+        // panel for an entry that never landed.
+        if (enteredRef === null && options?.panelIntent) {
+          clearProjectPanelIntent(jotaiStore)
+        }
       } catch {
         // Fail closed: keep rejection contained so card clicks never leak
         // unhandled rejections; the finally block restores idle UI state.
+        // The entry never landed — clear any intent enqueued for it.
+        if (options?.panelIntent) {
+          clearProjectPanelIntent(jotaiStore)
+        }
       } finally {
         if (enteringProjectRef.current?.token === enterToken) {
           enteringProjectRef.current = null
@@ -1001,6 +1343,92 @@ export function HomePage({ onEnterProject }: {
       }
     })()
   }, [jotaiStore, onEnterProject, projectsAccountId, projectsOrgScope])
+
+  // POO-430 U3 — the ⋯ menu handlers, shared by the continue card and every
+  // work card.
+  // 置顶/取消置顶: the U1 lib write is the ONLY effect (a USER preference that
+  // reorders the cards); the version bump above re-reads the pin order and the
+  // sorted directory recomputes in the same commit.
+  const handleToggleProjectPin = useCallback((entry: ProjectDirectoryEntry) => {
+    if (!projectsAccountId) return
+    if (projectPinnedIds.has(entry.id)) {
+      unpinProject(projectsAccountId, entry.id)
+    } else {
+      pinProject(projectsAccountId, entry.id)
+    }
+    setProjectPinsVersion(version => version + 1)
+  }, [projectPinnedIds, projectsAccountId])
+  // 重命名/项目设置/成员: enter through the SAME plain path a card click
+  // takes (no targetSessionId — the stored selection lands), carrying the
+  // panel intent in options. POO-430 Fix-A (review): the intent is enqueued
+  // inside handleEnterProject ONLY once every guard passed, immediately
+  // before the lightweight entry (and cleared when the entry aborts) — the
+  // menu no longer enqueues on its own behalf. The intent survives the
+  // navigation in the atom; the entered project's own surface consumes it
+  // (ProjectTabSidebar for settings, ChatPage for members). When the project
+  // tab is ALREADY open its consumer is mounted and consumes the intent in
+  // the same pass it observes. POO-430 Fix-B (review): 重命名 rides the
+  // focus: 'name' hint (the settings dialog opens with the name input
+  // focused); 项目设置 carries no focus hint.
+  const handleCardPanelIntent = useCallback((entry: ProjectDirectoryEntry, intent: 'settings' | 'members', options?: { focus?: ProjectPanelIntentFocus }) => {
+    handleEnterProject(entry, {
+      panelIntent: intent,
+      ...(options?.focus ? { panelIntentFocus: options.focus } : {}),
+    })
+  }, [handleEnterProject])
+
+  // ── POO-430 U5 (HOME2-07) — the three-step onboarding guide card ──────────
+  // A one-shot FIRST-RUN surface: it rides between the continue card and the
+  // 项目 section while this device has seen FEWER than 3 committed project
+  // entries AND the guide was neither closed nor acted on (U1 lib, device
+  // local — the same one-shot precedent as whatsNewLastSeenVersion).
+  // POO-430 Fix-B (review): the two localStorage reads are memoized per
+  // account (NOT read on every render — the pins idiom stays a version tick
+  // because pin/unpin must reorder live; the guide is one-shot, so a
+  // same-mount write only needs the presentation-only immediate-hide below).
+  // Accepted trade: within one mount the guide state is not re-read (a
+  // write from elsewhere in the app would only refresh on the next mount) —
+  // the card's own close/step clicks hide it in the same commit via
+  // `homeGuideHidden`.
+  const [homeGuideHidden, setHomeGuideHidden] = useState(false)
+  const homeGuideState = useMemo(() => ({
+    onboardingState: readHomeOnboardingState(),
+    visitCount: projectsAccountId !== null ? readProjectVisitCount(projectsAccountId) : 0,
+  }), [projectsAccountId])
+  const homeOnboardingState = homeGuideState.onboardingState
+  const homeGuideVisitCount = homeGuideState.visitCount
+  const homeGuideVisible = homeGuideVisitCount < 3
+    && homeOnboardingState.closedAt === undefined
+    && homeOnboardingState.actedAt === undefined
+    && !homeGuideHidden
+  // Close = one-shot dismissal WITHOUT any follow-up action.
+  const handleHomeGuideClose = useCallback(() => {
+    markHomeOnboardingClosed()
+    setHomeGuideHidden(true)
+  }, [])
+  // A step click records actedAt FIRST, then performs the step:
+  // - step1 opens the SAME hosted create-project dialog the「创建项目」
+  //   button drives (spaceContext.onOpenCreateProject — no second entry);
+  // - step2/3 enter the directory's FIRST project through the SAME entry the
+  //   continue card performs (visit-order leader, latest-conversation
+  //   landing); an empty directory degrades to the create dialog.
+  // POO-430 Fix-B (review): a step whose ONLY follow-up is the create dialog
+  // is conservative about actedAt — when the hosted create entry is absent
+  // (an isolated mount without the provider callback) the click is a no-op:
+  // no storage write, card stays, the member can try again later. A step
+  // that CAN act (the create dialog exists, or step2/3 with a directory to
+  // enter) always lands the write.
+  const handleHomeGuideStep = useCallback((step: 1 | 2 | 3) => {
+    const degradeToCreate = step === 1 || !continueEntry
+    if (degradeToCreate && typeof spaceContext?.onOpenCreateProject !== 'function') return
+    markHomeOnboardingActed()
+    setHomeGuideHidden(true)
+    if (degradeToCreate) {
+      spaceContext?.onOpenCreateProject?.()
+      return
+    }
+    handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+  }, [continueEntry, continueTargetSessionId, handleEnterProject, spaceContext])
 
   // H2 shared actions: open / prepare / permission feedback through the SAME
   // trusted flow, driven by the shared catalog instance.
@@ -1061,6 +1489,15 @@ export function HomePage({ onEnterProject }: {
     // the stored records; returning to Home mounts a fresh directory order.
     [filteredEntries, sortMode, usage],
   )
+  // POO-430 U4: the strip reads the FULL directory (hidden rows excluded via
+  // `matchableEntries`) WITHOUT the toolbar's query/source filters — a
+  // leftover search from the expanded view must never shrink the default
+  // view's icons. Same sort discipline as the grid (usage ranks, name
+  // fallback) so the two views tell one consistent order.
+  const stripSpaceEntries = useMemo(
+    () => sortHomeAppDirectory(matchableEntries, sortMode, usage),
+    [matchableEntries, sortMode, usage],
+  )
 
   // Open handler: the fail-closed gate demanded by the H1 reviewer contract.
   // A cached row NEVER carries launch authority: offline/denied/error phases
@@ -1082,6 +1519,22 @@ export function HomePage({ onEnterProject }: {
     }
     void memberActions.open(entry.app)
   }, [memberActions, phase, t])
+
+  // POO-430 Fix-B (review): the strip's unavailable look rides the SAME
+  // reasons the open gate above toasts (lib/home-app-directory launchBlocked
+  // facts + the phase): a non-ready directory names itself (offline keeps
+  // its own copy), a blocked row names the per-row reason (a work whose
+  // every circle source was lost reads the specific copy, matching the
+  // expanded grid's reason line). The click path stays the gated toast.
+  const stripUnavailableTitleFor = useCallback((entry: HomeAppDirectoryEntry): string | null => {
+    if (phase !== 'ready') {
+      return phase === 'offline' ? t('homeApps.organization.offlineWarning') : t('homeApps.errors.unavailable')
+    }
+    if (entry.launchBlocked) {
+      return hasOnlyLostCircleSources(entry) ? t('poo70.h3.home.sourceLostReason') : t('homeApps.errors.unavailable')
+    }
+    return null
+  }, [phase, t])
 
   // Local hide (本机隐藏): a display preference of THIS device — never an
   // uninstall, never an authorization change. The work leaves the grid and
@@ -1312,6 +1765,27 @@ export function HomePage({ onEnterProject }: {
   // local list keeps the page out of the merged vacuum.
   const bothPartitionsEmpty = directoryEmpty && !directoryRejected
     && myAppsReady && myApps.state.apps.length === 0 && localApps.length === 0
+  // POO-430 U4: the「全部应用」link renders only while the directory holds
+  // ANY app (space app, device-local or space-saved) — an empty strip speaks
+  // through the strip-empty face and needs no directory to expand into. The
+  // strip-empty face is the default-view twin of the merged vacuum below:
+  // the same verified-empty contract (an honest claim only, never over a
+  // loading/failed/rejected partition), with the merged component itself
+  // kept for the expanded view.
+  const hasAnyAppsForStrip = matchableEntries.length > 0
+    || localApps.length > 0
+    || myApps.state.apps.length > 0
+  // POO-430 Fix-A (review): the link is the COMPLETE directory's only door —
+  // it must also open when the strip is empty but the expanded view has
+  // something honest to show: a fully locally-hidden directory (its restore
+  // section), a rejected directory (its face + explicit retry), or a failed
+  // 我的应用 load (its error face + retry). Without this the default view had
+  // FOUR dead ends (all-hidden / rejected / empty+myApps-failed /
+  // productSpace-gap with local apps): no face, no entry, no way out.
+  const openAllReachable = hasAnyAppsForStrip
+    || hiddenVisibleEntries.length > 0
+    || directoryRejected
+    || !myAppsReady
 
   // POO-340 re-review: the space list's loading / failure faces render in TWO
   // spots — before the grid for the no-local case and after it (in the space
@@ -1327,7 +1801,7 @@ export function HomePage({ onEnterProject }: {
           className={`${afterGrid ? 'mt-[16px] ' : ''}flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card`}
           data-testid="home-my-apps-loading"
         >
-          <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+          <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
         </div>
       )
     }
@@ -1336,7 +1810,7 @@ export function HomePage({ onEnterProject }: {
         className={`${afterGrid ? 'mt-[16px] ' : ''}grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center`}
         data-testid="home-my-apps-error"
       >
-        <Icons.CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
+        <CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
         <p className="m-0 text-[13px] text-muted-foreground">
           {afterGrid ? t('poo205.myApps.spaceRowsLoadFailed') : t('poo205.myApps.loadFailed')}
         </p>
@@ -1351,6 +1825,111 @@ export function HomePage({ onEnterProject }: {
       </div>
     )
   }
+
+  // POO-430 U4: the app-directory state banners (denied / offline / the
+  // stale-catalog refresh warning) render in BOTH views — above the icon
+  // strip in the default view, between the toolbar and the grid in the
+  // expanded directory, exactly where they sat pre-U4.
+  const directoryBanners = (
+    <>
+      {phase === 'denied' && (
+        <div
+          className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+          data-testid="home-restricted-banner"
+        >
+          <span>{t('homeApps.organization.accessError')}</span>
+          <button
+            type="button"
+            data-testid="home-directory-denied-retry"
+            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+            disabled={catalog.state.refreshing}
+            onClick={() => { void catalog.sync(true) }}
+          >
+            {t('homeApps.actions.tryAgain')}
+          </button>
+        </div>
+      )}
+      {phase === 'offline' && (
+        <div
+          className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          data-testid="home-directory-offline-banner"
+        >
+          <span>{t('homeApps.organization.offlineWarning')}</span>
+          <button
+            type="button"
+            data-testid="home-directory-offline-retry"
+            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+            disabled={catalog.state.refreshing}
+            onClick={() => { void catalog.sync(true) }}
+          >
+            {t('homeApps.actions.tryAgain')}
+          </button>
+        </div>
+      )}
+      {phase === 'error' && hasCachedCatalog && (
+        /* P70-HOME-03: a failed refresh over the retained cache must never
+        silently blank the directory — the stale-catalog banner explains the
+        state and carries the explicit retry. */
+        <div
+          className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          data-testid="home-directory-stale-banner"
+        >
+          <span>{t('homeApps.organization.refreshWarning')}</span>
+          <button
+            type="button"
+            data-testid="home-directory-stale-retry"
+            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            onClick={() => { void catalog.sync(true) }}
+          >
+            {t('homeApps.actions.tryAgain')}
+          </button>
+        </div>
+      )}
+    </>
+  )
+
+  // POO-430 U5 — the directory's honest PHASE faces, shared by BOTH apps
+  // views: a first load keeps the loading tile and a failure with NO cache
+  // keeps the explicit retry tile (P4: 绝不把 loading/error 画成空态). U4
+  // confined both tiles to the expanded grid, so the DEFAULT view had no
+  // honest face (no「全部应用」link over an empty strip, and a failed first
+  // read degraded into silence below the header). Now both tiles render in
+  // the default view too — same layer as the banners, BEFORE the strip — and
+  // a phase face active in the default view SUPPRESSES the strip entirely
+  // (header included): an unverified directory must neither claim emptiness
+  // nor invite expansion. Null when the directory phase is neither of the
+  // two (ready/empty/denied/offline/error-over-cache keep their own faces).
+  const directoryPhaseFace = (phase === 'loading' && !hasCachedCatalog)
+    ? (
+        <div
+          className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
+          data-testid="home-directory-loading"
+        >
+          <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+        </div>
+      )
+    : ((phase === 'error' && !hasCachedCatalog)
+      ? (
+          <div
+            className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
+            data-testid="home-directory-load-failed"
+          >
+            <CloudOff className="mb-2 size-5 text-muted-foreground" />
+            <p className="text-sm font-medium">{t('homeApps.allApps.loadFailed')}</p>
+            <p className="mt-1 max-w-md text-xs text-muted-foreground">
+              {catalogStateMessage(t, catalog.state.errorCode, 'error', spaceKind)}
+            </p>
+            {/* Explicit retry only — a failure never auto-executes. */}
+            <button
+              type="button"
+              className="mt-3 inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              onClick={() => { void catalog.sync(true) }}
+            >
+              {t('homeApps.actions.tryAgain')}
+            </button>
+          </div>
+        )
+      : null)
 
   return (
     // Frozen POO-41 `.main` mirror: the centered 1260px column with the
@@ -1370,11 +1949,13 @@ export function HomePage({ onEnterProject }: {
         className={clientWorkbenchFocusClassName + " mx-auto w-full max-w-[1260px] px-[18px] pb-[50px] pt-[30px] text-[15px] text-foreground min-[761px]:px-[26px] min-[761px]:pb-[58px] min-[761px]:pt-[36px] min-[1081px]:px-[44px] min-[1081px]:pb-[72px] min-[1081px]:pt-[46px]"}
       data-testid="home-app-hub"
     >
-      {/* Prototype `.r14-home .home-hero`: 首页 title + space lead at
-      left, the personal circles context link bottom-aligned at desktop and
-      stacked full-width under the text at ≤760px. Enterprise homes never mix
-      in the circles entry (P70-HOME-02). The test id is the long-standing
-      HOME-SURFACE marker (see the note above). */}
+      {/* Prototype `.r14-home .home-hero`: the time-of-day greeting + the
+      account display name at left (POO-430 U2 — replaces the static 首页
+      title + space lead; the lead keys stay in the locales), the personal
+      circles context link bottom-aligned at desktop and stacked full-width
+      under the text at ≤760px. Enterprise homes never mix in the circles
+      entry (P70-HOME-02). The test id is the long-standing HOME-SURFACE
+      marker (see the note above). */}
       <div
         className="flex flex-col items-start justify-between mb-[32px] gap-[16px] min-[761px]:flex-row min-[761px]:items-center min-[851px]:gap-[28px]"
         data-testid="home-quick-access-section"
@@ -1384,15 +1965,14 @@ export function HomePage({ onEnterProject }: {
             data-testid="home-directory-title"
             className="m-0 text-[clamp(30px,3vw,38px)] font-[750] leading-[1.08] tracking-[-0.055em]"
           >
-            {t('poo70.h3.home.title')}
+            {formatHomeGreetingName(
+              t(greetingKeyForHour(new Date().getHours())),
+              appShellContext?.currentAdminUser?.displayName
+                || appShellContext?.currentAdminUser?.username
+                || '',
+              i18n.language,
+            )}
           </h1>
-          {catalog.productSpace && (
-            <p className="mt-[13px] max-w-[690px] text-[15px] leading-[1.65] text-foreground-60">
-              {spaceKind === 'enterprise'
-                ? t('poo70.h3.home.leadEnterprise')
-                : t('poo70.h3.home.leadPersonal')}
-            </p>
-          )}
         </div>
         {catalog.productSpace && spaceKind === 'personal' && (
           <button
@@ -1413,7 +1993,7 @@ export function HomePage({ onEnterProject }: {
             }}
             className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-[10px] rounded-[12px] px-[10px] py-[9px] text-left text-foreground-70 hover:bg-foreground-5 hover:text-foreground min-[761px]:w-auto min-[761px]:min-w-[210px]"
           >
-            <Icons.UserRoundPlus className="size-4 text-accent" aria-hidden="true" />
+            <UserRoundPlus className="size-4 text-accent" aria-hidden="true" />
             <span className="grid gap-[3px]">
               <strong className="text-[14px] font-semibold">{t('homeSpace.context.myCircles')}</strong>
               {/* Review #6: readable 11px metadata — muted token (AA-compliant). */}
@@ -1423,7 +2003,7 @@ export function HomePage({ onEnterProject }: {
             </span>
             {/* Decorative affordance (aria-hidden) — fg-40 intentionally kept
                 below AA per the review's decorative-semantics exemption. */}
-            <Icons.ChevronRight className="size-3.5 text-foreground-40" aria-hidden="true" />
+            <ChevronRight className="size-3.5 text-foreground-40" aria-hidden="true" />
           </button>
         )}
       </div>
@@ -1432,6 +2012,166 @@ export function HomePage({ onEnterProject }: {
       the space name already lives in the TopBar's CurrentProductSpaceLabel and
       the description duplicated the hero lead above. The personal render below
       (circles card fallback) is the block's only remaining mount. */}
+
+      {/* POO-430 U2 — the「继续上次」card: the FIRST entry of the visit-ordered
+      directory (Fix-B: 置顶只重排网格，不垄断继续卡) with its most recent real
+      conversation. Rendered between the hero and the projects section only
+      while the directory has projects; the section query never affects it.
+      Whole card activates
+      (click / Enter / Space) exactly like the primary button — entering
+      FORCES the landing to the latest real conversation (one-shot target),
+      or the project's own empty state when it has none. POO-430 U3: the
+      hover/keyboard-revealed ⋯ menu rides the top-right corner (pin / rename
+      / settings / members). POO-430 Fix-A (review): the whole-card
+      activation discriminates the target — a nested control's events stay
+      its own (no fence, no preventDefault hijack); only events the card
+      itself receives enter the project. */}
+      {continueEntry && (
+        <article
+          data-testid="home-continue-card"
+          data-product-space-id={continueEntry.id}
+          role="button"
+          tabIndex={0}
+          aria-label={continueEntry.name}
+          aria-busy={(continueCardEntering || undefined)}
+          onClick={event => {
+            if (cardActivationTargetsNestedControl(event)) return
+            handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+          }}
+          onKeyDown={event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return
+            if (cardActivationTargetsNestedControl(event)) return
+            event.preventDefault()
+            handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+          }}
+          className="group relative mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-[20px] border border-border bg-surface client-material-card p-[16px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent"
+        >
+          <ProjectCardMenu
+            entry={continueEntry}
+            spaceKind={spaceKind}
+            pinned={projectPinnedIds.has(continueEntry.id)}
+            onTogglePin={handleToggleProjectPin}
+            onPanelIntent={handleCardPanelIntent}
+          />
+          <div className="relative shrink-0" aria-hidden="true">
+            {/* The 40px color tile — same hash+palette discipline as the
+            app tiles (tileColorForName), the name's first character as the
+            glyph. The「已打开」dot rides the tile corner (8px accent +
+            surface outline). */}
+            <div
+              data-testid="home-continue-tile"
+              className={'grid size-[40px] place-items-center rounded-[10px] text-[16px] font-semibold text-white ' + tileColorForName(continueEntry.name)}
+            >
+              {tileInitialForName(continueEntry.name)}
+            </div>
+            {continueIsCurrent && (
+              <span
+                data-testid="home-project-current"
+                className="absolute -right-[3px] -top-[3px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
+              />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="m-0 text-[12px] font-semibold leading-[1.5] text-accent">
+              {t('home.continue.kicker')}
+            </p>
+            <p className="m-0 mt-[2px] truncate text-[16px] font-bold leading-[1.35]">
+              {continueEntry.name}
+            </p>
+            <p
+              data-testid="home-continue-last"
+              className="m-0 mt-[2px] truncate text-[12px] leading-[1.5] text-muted-foreground"
+            >
+              {continueLastSession
+                ? formatHomeLastSessionLine(continueLastSession, continueNow, t, i18n.language)
+                : t('home.continue.empty')}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-[12px]">
+            {/* The member fallback (enterprise rows only, and only when the
+            directory actually knows a >1 count — a lone member learns nothing
+            from 「1 位成员」). */}
+            {spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
+              <span className="whitespace-nowrap text-[12px] text-muted-foreground">
+                {t('home.projects.memberCount', { count: continueEntry.memberCount })}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="home-continue-action"
+              className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center whitespace-nowrap'}
+              onClick={() => {
+                // POO-430 Fix-A (review): no per-button stopPropagation — the
+                // card's target discrimination keeps this activation off the
+                // whole-card entry; the button performs the same enter.
+                handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
+              }}
+            >
+              {continueLastSession ? t('home.continue.resume') : t('home.continue.start')}
+            </button>
+          </div>
+        </article>
+      )}
+
+      {/* POO-430 U5 (HOME2-07) — the three-step onboarding guide card.
+      Position: after the continue card, BEFORE the 项目 section (when no
+      continue card exists it sits directly under the hero). One horizontal
+      card: title (bold) + hint (muted) at left, the one-shot close (X) at
+      right, and the three steps below in the home's established responsive
+      columns (1 → 2 → 3). EVERY step is one whole clickable surface that
+      acks (actedAt) first and then performs the step — see
+      handleHomeGuideStep. Enterprise and personal homes render the SAME
+      card (no space-kind gate): the display condition is purely the device
+      visit count + the U1 one-shot state. */}
+      {homeGuideVisible && (
+        <section
+          data-testid="home-guide-card"
+          className="mb-[32px] rounded-[20px] border border-border bg-surface p-[16px] shadow-xs client-material-card"
+        >
+          <div className="flex items-start justify-between gap-[12px]">
+            <div className="min-w-0">
+              <p className="m-0 text-[16px] font-bold leading-[1.35] tracking-[-0.01em]">
+                {t('home.guide.title')}
+              </p>
+              <p className="m-0 mt-[2px] text-[12px] leading-[1.5] text-muted-foreground">
+                {t('home.guide.hint')}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="home-guide-close"
+              aria-label={t('home.guide.close')}
+              onClick={handleHomeGuideClose}
+              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-foreground-40 outline-none transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:border-accent"
+            >
+              <X className="size-[14px]" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="mt-[14px] grid grid-cols-1 gap-[10px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
+            {HOME_GUIDE_STEPS.map(guideStep => (
+              <button
+                key={guideStep.step}
+                type="button"
+                data-testid={`home-guide-step-${guideStep.step}`}
+                onClick={() => handleHomeGuideStep(guideStep.step)}
+                className="flex items-start gap-[10px] rounded-[12px] border border-border bg-transparent px-[12px] py-[10px] text-left outline-none transition-colors hover:bg-foreground-5 focus-visible:border-accent"
+              >
+                <span className="grid size-[22px] shrink-0 place-items-center rounded-full bg-[var(--accent-soft)] text-[12px] font-semibold leading-none text-accent">
+                  {guideStep.step}
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-[14px] font-semibold leading-[1.4]">
+                    {t(guideStep.titleKey)}
+                  </span>
+                  <span className="mt-[2px] block text-[12px] leading-[1.5] text-muted-foreground">
+                    {t(guideStep.descKey)}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* POO-196 R3 (P1/P2): the「项目」区域 — always present between the hero
       and the fixed canvas on committed homes. POO-205 C11 (R15) scoped it to
@@ -1450,16 +2190,22 @@ export function HomePage({ onEnterProject }: {
         <section data-testid="home-projects" className="mb-[36px]">
           <div className="mb-[16px] flex flex-wrap items-end justify-between gap-[12px]">
             <div className="min-w-0">
-              <h2 className="m-0 text-[20px] font-[720] tracking-[-0.03em]">
-                {spaceKind === 'personal'
-                  ? t('home.projects.titlePersonal')
-                  : t('home.projects.title')}
-              </h2>
-              {spaceKind !== 'personal' && (
-                <p className="m-0 mt-[6px] text-[13px] leading-[1.5] text-foreground-60">
-                  {t('home.projects.description')}
-                </p>
-              )}
+              {/* POO-430 U2: the title keeps its two-way split, and the former
+              enterprise-only description line becomes the ONE section hint
+              beside the title for BOTH space kinds. */}
+              <div className="flex flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
+                <h2 className="m-0 text-[20px] font-[720] tracking-[-0.03em]">
+                  {spaceKind === 'personal'
+                    ? t('home.projects.titlePersonal')
+                    : t('home.projects.title')}
+                </h2>
+                <span
+                  className="text-[12px] leading-[1.5] text-foreground-60"
+                  data-testid="home-projects-hint"
+                >
+                  {t('home.projects.sectionHint')}
+                </span>
+              </div>
             </div>
             {/* U9: the project name search is RESIDENT — every loaded
             directory (including the verified-empty one) offers it, fully
@@ -1498,8 +2244,10 @@ export function HomePage({ onEnterProject }: {
                 && projectsState.reason === 'personal-unsupported'
                 && !defaultProjectEntryPending) && (
               /* C11 (R15): aligned with the client-workbench primary-button
-              spec (min-h-[32px] / text-[14px] / rounded-[8px]) instead of the
-              former hand-written 12px face. */
+              spec (text-[14px] / rounded-[8px]) — POO-430 U2 raises the
+              height to min-h-[38px] (the shared constant keeps its own 32px;
+              the appended utility wins, same idiom ProductSpaceSelectScreen
+              uses for its 40px face). */
               <button
                 type="button"
                 data-testid="home-project-create"
@@ -1508,10 +2256,10 @@ export function HomePage({ onEnterProject }: {
                 `svg{display:block}` would otherwise push the + icon onto its
                 own line. The shared constant stays untouched (a dozen <Button>
                 consumers rely on it as-is). */
-                className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center shrink-0 whitespace-nowrap'}
+                className={clientWorkbenchPrimaryClassName + ' inline-flex min-h-[38px] items-center justify-center shrink-0 whitespace-nowrap'}
                 onClick={() => spaceContext.onOpenCreateProject?.()}
               >
-                <Icons.Plus className="size-[14px]" aria-hidden="true" />
+                <Plus className="size-[14px]" aria-hidden="true" />
                 {t('home.projects.create')}
               </button>
             )}
@@ -1534,7 +2282,7 @@ export function HomePage({ onEnterProject }: {
               className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
               data-testid="home-project-error"
             >
-              <Icons.CloudOff className="size-[20px] text-muted-foreground" aria-hidden="true" />
+              <CloudOff className="size-[20px] text-muted-foreground" aria-hidden="true" />
               {/* P4: the version face is distinct — retrying the same wire
               cannot fix an unsupported negotiation, so it gets copy plus an
               expandable service guide (U4) instead of a retry button. The
@@ -1614,7 +2362,7 @@ export function HomePage({ onEnterProject }: {
                   data-testid="home-project-stale"
                 >
                   <span className="inline-flex items-center gap-[6px]">
-                    <Icons.AlertTriangle className="size-[12px]" aria-hidden="true" />
+                    <AlertTriangle className="size-[12px]" aria-hidden="true" />
                     {t('home.projects.stale')}
                   </span>
                   <button
@@ -1640,12 +2388,13 @@ export function HomePage({ onEnterProject }: {
               ) : sortedProjects.length === 0 ? (
                 /* P4: the single verified-empty state — the header's create
                 button above is the ONE primary action; no second same-weight
-                button inside the dashed card. */
+                button inside the dashed card. POO-430 U2: the copy now
+                POINTS at the create entry (home.projects.emptyPointer). */
                 <div
                   className="rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
                   data-testid="home-project-empty"
                 >
-                  {t('home.projects.empty')}
+                  {t('home.projects.emptyPointer')}
                 </div>
               ) : (
                 <>
@@ -1656,6 +2405,9 @@ export function HomePage({ onEnterProject }: {
                       // space id matches — projects are no longer spaces.
                       const isCurrent = projectsOrgScope !== null
                         && getActiveProjectFor(projectsAccountId ?? '', projectsOrgScope.productSpaceId)?.projectId === entry.id
+                      // POO-430 U2: this card's session facts from the ONE
+                      // snapshot (the「上次」row and the chats count).
+                      const entryFacts = sessionFactsFor(entry.id)
                       // Lightweight entry is a quick local navigation: only
                       // the TARGET card shows the busy face; a failed history
                       // read still lands the project home (never a dead card),
@@ -1672,82 +2424,133 @@ export function HomePage({ onEnterProject }: {
                           tabIndex={0}
                           aria-label={entry.name}
                           aria-busy={cardEntering || undefined}
-                          onClick={() => handleEnterProject(entry)}
-                          onKeyDown={event => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault()
-                              handleEnterProject(entry)
-                            }
+                          onClick={event => {
+                            if (cardActivationTargetsNestedControl(event)) return
+                            handleEnterProject(entry)
                           }}
-                          className={cardVisibilityClass(index) + ' flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
+                          onKeyDown={event => {
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            if (cardActivationTargetsNestedControl(event)) return
+                            event.preventDefault()
+                            handleEnterProject(entry)
+                          }}
+                          className={cardVisibilityClass(index) + ' group relative flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
                         >
-                          <div className="flex items-start justify-between gap-[8px]">
-                            {/* U14 card hierarchy: the conversation bubble
-                            marks the card as a CHAT project at the name level
-                            only — the frozen card chrome (radius / material /
-                            hover lift / grid) is untouched. The icon is
-                            decorative; the card's aria-label stays the pure
-                            project name. */}
-                            <h3 className="m-0 flex min-w-0 items-start gap-[6px] text-[15px] font-bold leading-[1.35]">
-                              <Icons.MessageSquare className="mt-[2px] size-[15px] shrink-0 text-accent" aria-hidden="true" />
-                              <span className="line-clamp-2 min-w-0">{entry.name}</span>
-                            </h3>
-                            {isCurrent && (
-                              <span
-                                data-testid="home-project-current"
-                                className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-accent"
+                          {/* POO-430 U3: the hover/keyboard-revealed ⋯ menu
+                          (pin / rename / settings / members) — the same
+                          component the continue card rides. The card's
+                          existing hover chrome (lift / border / shadow) is
+                          untouched; the card's target discrimination keeps
+                          menu activations off the whole-card entry. */}
+                          <ProjectCardMenu
+                            entry={entry}
+                            spaceKind={spaceKind}
+                            pinned={projectPinnedIds.has(entry.id)}
+                            onTogglePin={handleToggleProjectPin}
+                            onPanelIntent={handleCardPanelIntent}
+                          />
+                          {/* POO-430 U2 work card: the decorative bubble icon
+                          becomes a 40px color tile (tileColorForName hash +
+                          palette, the name's first character as the glyph,
+                          CJK verbatim / Latin upper-cased); the「已打开」
+                          chip becomes an 8px accent dot on the tile corner.
+                          The card's aria-label stays the pure project name;
+                          the frozen card chrome (radius / material / hover
+                          lift / grid) is untouched. */}
+                          <div className="flex items-start gap-[10px]">
+                            <div className="relative shrink-0" aria-hidden="true">
+                              <div
+                                data-testid="home-project-tile"
+                                className={'grid size-[40px] place-items-center rounded-[10px] text-[16px] font-semibold text-white ' + tileColorForName(entry.name)}
                               >
-                                {t('home.projects.current')}
-                              </span>
-                            )}
+                                {tileInitialForName(entry.name)}
+                              </div>
+                              {isCurrent && (
+                                <span
+                                  data-testid="home-project-current"
+                                  className="absolute -right-[3px] -top-[3px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <h3 className="m-0 line-clamp-2 text-[15px] font-bold leading-[1.35]">
+                                {entry.name}
+                              </h3>
+                              {/* The purpose line: whatever the directory
+                              carries (one line, truncated); an equal-height
+                              placeholder keeps every card's rows aligned when
+                              the background introduction is absent (Q5). */}
+                              <p
+                                data-testid="home-project-purpose"
+                                className="m-0 mt-[2px] min-h-[18px] truncate text-[12px] leading-[1.5] text-muted-foreground"
+                              >
+                                {entry.purpose ?? ''}
+                              </p>
+                            </div>
                           </div>
-                          {entry.purpose && (
-                            <p className="m-0 truncate text-[12px] leading-[1.5] text-muted-foreground">
-                              {entry.purpose}
-                            </p>
-                          )}
                           {cardEntering && (
                             <div
                               data-testid="home-project-entering"
                               className="flex items-center gap-[6px] text-[12px] font-medium text-accent"
                             >
-                              <Icons.LoaderCircle className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                              <LoaderCircle className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                               <span>{t('home.projects.entering')}</span>
                             </div>
                           )}
-                          <div className="mt-auto flex flex-wrap items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
-                            {/* POO-269 UI-2b (D12): the personal project cards
-                            carry NO role badge and NO member count — the two
-                            chips render for enterprise spaces only.
-                            POO-358 (POL-379): the badge reads the PROJECT
-                            word list (projectMembers.role.*) — the old
-                            productSpace.role.* chips showed an enterprise
-                            owner as 「所有者」, a name the project surface
-                            never uses. */}
-                            {spaceKind !== 'personal' && (
-                              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
-                                {t(`projectMembers.role.${entry.role}`)}
-                              </span>
-                            )}
-                            {/* P4: member count shows only when the data
-                            source actually knows it. */}
-                            {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
-                              <span className="whitespace-nowrap">
-                                {t('home.projects.memberCount', { count: entry.memberCount })}
-                              </span>
-                            )}
-                            {/* U3: the visible「进入项目」label rides bottom-
-                            right. It is a NON-nested marker (the card itself
-                            stays the single activation target — Enter/Space
-                            activate it), shared verbatim by the U14 identity
-                            work; never a second interactive element. */}
-                            <span
-                              data-testid="home-project-enter-label"
-                              className="ml-auto inline-flex shrink-0 items-center gap-[2px] whitespace-nowrap text-[12px] font-semibold leading-[1.6] text-accent"
+                          {/* The「上次」row renders ONLY when the project has a
+                          real conversation (the same selector the landing
+                          invariant uses) — no fabricated history. */}
+                          {entryFacts.lastSession && (
+                            <p
+                              data-testid="home-project-last"
+                              className="m-0 truncate text-[11px] leading-[1.5] text-muted-foreground"
                             >
-                              {t('home.projects.enter')}
-                              <Icons.ChevronRight className="size-[12px]" aria-hidden="true" />
+                              {formatHomeLastSessionLine(entryFacts.lastSession, continueNow, t, i18n.language)}
+                            </p>
+                          )}
+                          <div className="mt-auto flex items-center justify-between gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
+                            {/* POO-430 U2: chats count ALWAYS renders (a
+                            verified 0 tells the member the project is empty
+                            just as honestly as a positive count tells them it
+                            is not). POO-269 UI-2b (D12) still holds: the
+                            member count renders for enterprise spaces only,
+                            and only when the source knows it (P4). The U2
+                            rewrite REMOVED the role badge and the constant
+                            「进入项目」 label — the whole card is the single
+                            activation target; the role returns only with the
+                            U3 hover menu. */}
+                            <span data-testid="home-project-chats">
+                              {t('home.card.chatsCount', { count: entryFacts.chatsCount })}
                             </span>
+                            <div className="flex min-w-0 items-center gap-[6px]">
+                              {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
+                                <span className="whitespace-nowrap">
+                                  {t('home.projects.memberCount', { count: entry.memberCount })}
+                                </span>
+                              )}
+                              {/* POO-430 U3: the hover/keyboard-revealed
+                              继续/开始 text button — the SAME forced landing a
+                              continue-card click takes (targetSessionId when a
+                              real conversation exists, plain entry when not).
+                              POO-430 Fix-A (review): no per-button
+                              stopPropagation and no card-level keydown hijack —
+                              the card's target discrimination keeps this
+                              button's activations (click, native Enter/Space)
+                              off the whole-card path, and focused Enter/Space
+                              here activates THIS button with its target. */}
+                              <button
+                                type="button"
+                                data-testid="home-project-resume"
+                                className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+                                onClick={() => {
+                                  handleEnterProject(entry, entryFacts.lastSession
+                                    ? { targetSessionId: entryFacts.lastSession.sessionId }
+                                    : undefined)
+                                }}
+                              >
+                                {entryFacts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
+                              </button>
+                            </div>
                           </div>
                         </article>
                       )
@@ -1773,17 +2576,22 @@ export function HomePage({ onEnterProject }: {
                       </div>
                     ) : (
                       projectsOverflow && (
-                        /* P3: expand in place — the button's own visibility
+                        /* P3: expand in place — the control's own visibility
                         tracks the current breakpoint (2×columns), so a wide
-                        window that already shows every card shows no control. */
+                        window that already shows every card shows no control.
+                        POO-430 U2: the former bordered「查看全部（N）」button
+                        is now an accent text link 「全部 N 个 ›」; the collapse
+                        semantics and the active-query suspension are
+                        unchanged. */
                         <div className={expandRowClass + ' mt-[12px]'}>
                           <button
                             type="button"
                             data-testid="home-project-expand"
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                            className="inline-flex min-h-[30px] items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
                             onClick={() => setProjectsExpanded(true)}
                           >
-                            {t('home.projects.showAll', { count: sortedProjects.length })}
+                            {t('home.projects.showAllLink', { count: sortedProjects.length })}
+                            <ChevronRight className="size-[14px]" aria-hidden="true" />
                           </button>
                         </div>
                       )
@@ -1801,28 +2609,176 @@ export function HomePage({ onEnterProject }: {
       read from the tab shell (a local fact, independent of the catalog
       phases). */}
 
-      {/* POO-196 R3 (P1): the「应用」分区标题 marks the app region so the
-      project section above and the app toolbar below have clearly scoped
-      labels — search/source/sort keep applying to Apps ONLY. POO-245
-      (HOME-UI-06): the former manage-skills header entry is hidden by
-      product decision (2026-12-02) — the ProductSpaceSkillsDialog component
-      stays, waiting to be re-wired after a redesign. */}
-      {catalog.productSpace && (
+      {/* ── POO-430 U4 — the apps region, default view ─────────────────────
+      The「应用」icon strip: title + hint with the「全部应用」text link
+      (rendered whenever the expanded view has something to offer — any app,
+      the hidden-restore rows, a rejected directory or a failed 我的应用
+      load), then the horizontally scrollable icon row (space apps first; a
+     「我的」group with the device-local and space-saved rows behind a
+      vertical rule; personal spaces render the「我的」group only). The
+      honest strip-empty face replaces the merged vacuum here; the merged
+      component itself stays with the expanded directory. POO-245
+      (HOME-UI-06): the former manage-skills header entry stays hidden by
+      product decision (2026-12-02). POO-430 Fix-A (review): the strip no
+      longer dies with the space catalog — a signed-out home (no
+      productSpace) that still holds device-local or space-saved rows keeps
+      its strip and its re-open entry (the POO-340 promise); the space group
+      is naturally empty there. */}
+      {!appsDirectoryExpanded && directoryBanners}
+
+      {/* POO-430 U5: the shared phase faces render in the default view too —
+      same layer as the banners, BEFORE the strip. While a face is up the
+      strip (and its empty claim) stays out entirely: loading and load-failed
+      are never painted as 「还没有应用」 (P4). */}
+      {!appsDirectoryExpanded && directoryPhaseFace}
+
+      {(catalog.productSpace || hasAnyAppsForStrip) && !appsDirectoryExpanded && !directoryPhaseFace && (
+        <section className="mb-[36px]" data-testid="home-apps-strip">
+          <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
+              {/* The strip header keeps the long-standing home-apps-title
+              marker; the old home.apps.title key was retired (the
+              sectionTitle/sectionHint pair replaced it). */}
+              <h2
+                className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
+                data-testid="home-apps-title"
+              >
+                {t('home.apps.sectionTitle')}
+              </h2>
+              <span className="text-[12px] leading-[1.5] text-foreground-60">
+                {t('home.apps.sectionHint')}
+              </span>
+            </div>
+            {openAllReachable && (
+              <button
+                type="button"
+                data-testid="home-apps-open-all"
+                className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+                onClick={() => setAppsDirectoryExpanded(true)}
+              >
+                {t('home.apps.openAll')}
+                <ChevronRight className="size-[14px]" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          {bothPartitionsEmpty ? (
+            /* The verified-empty claim (never over a loading/failed/
+            rejected partition, never with a banner active — those phases
+            are mutually exclusive with the empty phase this reads). */
+            <p
+              className="m-0 rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
+              data-testid="home-apps-strip-empty"
+            >
+              {t('home.apps.stripEmpty')}
+            </p>
+          ) : hasAnyAppsForStrip && (
+            <TooltipProvider delayDuration={300}>
+              <div className="-mx-[4px] flex items-start gap-[8px] overflow-x-auto px-[4px] pb-[4px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {spaceKind !== 'personal' && stripSpaceEntries.map((entry) => (
+                  <HomeAppStripItem
+                    key={entry.identityKey}
+                    testId={`home-apps-strip-item-${entry.app.id}`}
+                    name={entry.app.name}
+                    description={entry.app.description}
+                    tile={entry.app.iconUrl
+                      ? <img src={entry.app.iconUrl} alt="" className="size-full object-cover" />
+                      : (
+                        <span className={'grid size-full place-items-center text-[17px] font-semibold text-white ' + tileColorForName(entry.app.name)}>
+                          {tileInitialForName(entry.app.name)}
+                        </span>
+                      )}
+                    disabledTitle={stripUnavailableTitleFor(entry)}
+                    onOpen={() => handleOpenApp(entry)}
+                  />
+                ))}
+                {(localApps.length > 0 || myApps.state.apps.length > 0) && (
+                  <div className="flex shrink-0 items-start gap-[8px] border-l border-border pl-[12px]">
+                    <span
+                      className="whitespace-nowrap pt-[14px] text-[12px] leading-[1.4] text-muted-foreground"
+                      data-testid="home-apps-strip-mine-label"
+                    >
+                      {t('home.apps.mineGroup')}
+                    </span>
+                    {/* The mine group keeps each row's OWN established face:
+                    the device-local Shapes glyph tile and the space-saved
+                    letter tile (both on the accent-soft ground their cards
+                    use), sized exactly like the space-app tiles. Fix-B: the
+                    letter tile uses the SHARED initial rule (CJK verbatim /
+                    Latin upper-cased) — a lowercase latin name no longer
+                    paints a lowercase tile while every other home tile paints
+                    upper. Device-local rows keep their glyph and their
+                    always-open behavior (a device fact, independent of the
+                    space catalog); the space-saved rows take the same
+                    unavailable look as the space group when the directory is
+                    not ready (their open gate toasts identically). */}
+                    {localApps.map((app) => (
+                      <HomeAppStripItem
+                        key={`local-${app.id}`}
+                        testId={`home-apps-strip-item-${app.id}`}
+                        name={pinnedCanvasAppLabel(app, t)}
+                        tile={(
+                          <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
+                            <Shapes className="size-[18px]" aria-hidden="true" />
+                          </span>
+                        )}
+                        onOpen={() => openApp(app)}
+                      />
+                    ))}
+                    {myApps.state.apps.map((app) => (
+                      <HomeAppStripItem
+                        key={app.appId}
+                        testId={`home-apps-strip-item-${app.appId}`}
+                        name={app.name}
+                        tile={(
+                          <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
+                            <span className="text-[17px] font-semibold">{tileInitialForName(app.name)}</span>
+                          </span>
+                        )}
+                        disabledTitle={phase !== 'ready'
+                          ? (phase === 'offline' ? t('homeApps.organization.offlineWarning') : t('homeApps.errors.unavailable'))
+                          : null}
+                        onOpen={() => { void handleOpenMyApp(app) }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </TooltipProvider>
+          )}
+        </section>
+      )}
+
+      {/* ── POO-430 U4 — the apps region, expanded in-home directory ──────
+      The complete directory view behind「全部应用」: header (collapse link
+      back to the strip) → toolbar → banners → shared grid with its
+      restore/vacuum faces → 「我的应用」 partition → confirm dialogs.
+      Everything below keeps its pre-U4 JSX and semantics verbatim; the
+      expansion never resets the search/filter state. */}
+      {catalog.productSpace && appsDirectoryExpanded && (
         <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
           <h2
             className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
-            data-testid="home-apps-title"
+            data-testid="home-all-apps-title"
           >
-            {t('home.apps.title')}
+            {t('home.allApps.title')}
           </h2>
+          <button
+            type="button"
+            data-testid="home-apps-collapse"
+            className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+            onClick={() => setAppsDirectoryExpanded(false)}
+          >
+            {t('home.apps.collapseAll')}
+          </button>
         </div>
       )}
 
       {/* Prototype `.r14-toolbar`: search + source filter + sort. Hidden when
       the directory cannot be verified AND nothing cached is retained (a
       refresh failure over a retained cache keeps the toolbar usable over the
-      stale rows), matching the prototype LOAD-FAIL state. */}
-      {catalog.productSpace && (phase !== 'error' || hasCachedCatalog) && (
+      stale rows), matching the prototype LOAD-FAIL state. U4: expanded-view
+      only — the strip above reads the full unfiltered directory. */}
+      {catalog.productSpace && appsDirectoryExpanded && (phase !== 'error' || hasCachedCatalog) && (
         <div
           className="mb-[24px] flex flex-wrap items-end gap-[16px]"
           data-testid="home-directory-toolbar"
@@ -1865,93 +2821,20 @@ export function HomePage({ onEnterProject }: {
         </div>
       )}
 
-      {phase === 'denied' && (
-        <div
-          className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
-          data-testid="home-restricted-banner"
-        >
-          <span>{t('homeApps.organization.accessError')}</span>
-          <button
-            type="button"
-            data-testid="home-directory-denied-retry"
-            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
-            disabled={catalog.state.refreshing}
-            onClick={() => { void catalog.sync(true) }}
-          >
-            {t('homeApps.actions.tryAgain')}
-          </button>
-        </div>
-      )}
-      {phase === 'offline' && (
-        <div
-          className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
-          data-testid="home-directory-offline-banner"
-        >
-          <span>{t('homeApps.organization.offlineWarning')}</span>
-          <button
-            type="button"
-            data-testid="home-directory-offline-retry"
-            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
-            disabled={catalog.state.refreshing}
-            onClick={() => { void catalog.sync(true) }}
-          >
-            {t('homeApps.actions.tryAgain')}
-          </button>
-        </div>
-      )}
-      {phase === 'error' && hasCachedCatalog && (
-        /* P70-HOME-03: a failed refresh over the retained cache must never
-        silently blank the directory — the stale-catalog banner explains the
-        state and carries the explicit retry. */
-        <div
-          className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
-          data-testid="home-directory-stale-banner"
-        >
-          <span>{t('homeApps.organization.refreshWarning')}</span>
-          <button
-            type="button"
-            data-testid="home-directory-stale-retry"
-            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
-            onClick={() => { void catalog.sync(true) }}
-          >
-            {t('homeApps.actions.tryAgain')}
-          </button>
-        </div>
-      )}
+      {appsDirectoryExpanded && directoryBanners}
 
+      {appsDirectoryExpanded && (
       <section>
         <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
           {/* POO-205 Catalog v2: no built-in cards here anymore — the Polo
           assistant is a base capability (opened from chat) and the enterprise
           knowledge base retired into the project shared-file area. The grid
           renders ONLY catalog rows (shared apps/skills). */}
-          {phase === 'loading' && !catalog.state.catalog ? (
-            <div
-              className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
-              data-testid="home-directory-loading"
-            >
-              <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
-            </div>
-          ) : phase === 'error' && !catalog.state.catalog ? (
-            <div
-              className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
-              data-testid="home-directory-load-failed"
-            >
-              <Icons.CloudOff className="mb-2 size-5 text-muted-foreground" />
-              <p className="text-sm font-medium">{t('homeApps.allApps.loadFailed')}</p>
-              <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                {catalogStateMessage(t, catalog.state.errorCode, 'error', spaceKind)}
-              </p>
-              {/* Explicit retry only — a failure never auto-executes. */}
-              <button
-                type="button"
-                className="mt-3 inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
-                onClick={() => { void catalog.sync(true) }}
-              >
-                {t('homeApps.actions.tryAgain')}
-              </button>
-            </div>
-          ) : (
+          {/* POO-430 U5: the loading/load-failed tiles are the SHARED
+          `directoryPhaseFace` now (same JSX and testids as before — only the
+          owner changed). The expanded grid keeps its original spot for them;
+          the default view renders the same element above the strip. */}
+          {directoryPhaseFace ?? (
             <>
               {showDirectoryRows && visibleEntries.map((entry) => {
                 // POO-70 visual review R1 F2: a work whose every recorded
@@ -2001,7 +2884,7 @@ export function HomePage({ onEnterProject }: {
                         onClick={() => handleHideApp(entry)}
                         className="absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
                       >
-                        <Icons.EyeOff className="size-[13px]" aria-hidden="true" />
+                        <EyeOff className="size-[13px]" aria-hidden="true" />
                       </button>
                     )}
                     {/* Retained local management: a work App installed on THIS
@@ -2022,7 +2905,7 @@ export function HomePage({ onEnterProject }: {
                             : 'absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
                         }
                       >
-                        <Icons.Trash2 className="size-[13px]" aria-hidden="true" />
+                        <Trash2 className="size-[13px]" aria-hidden="true" />
                       </button>
                     )}
                   </div>
@@ -2041,7 +2924,7 @@ export function HomePage({ onEnterProject }: {
             data-testid="home-directory-hidden-section"
           >
             <div className="flex items-center gap-[8px]">
-              <Icons.EyeOff className="size-[14px] text-muted-foreground" aria-hidden="true" />
+              <EyeOff className="size-[14px] text-muted-foreground" aria-hidden="true" />
               <h2 className="m-0 text-[14px] font-semibold tracking-[-0.01em] text-muted-foreground">
                 {t('poo70.h3.home.hiddenSectionTitle')}
               </h2>
@@ -2077,7 +2960,7 @@ export function HomePage({ onEnterProject }: {
             data-testid="home-directory-rejected"
           >
             <span className="grid size-[52px] place-items-center rounded-[14px] bg-destructive/10 text-destructive">
-              <Icons.ShieldQuestion className="size-[25px]" aria-hidden="true" />
+              <ShieldQuestion className="size-[25px]" aria-hidden="true" />
             </span>
             <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
               {t('poo70.h3.home.rejectedTitle')}
@@ -2123,7 +3006,7 @@ export function HomePage({ onEnterProject }: {
             ) : (
               <>
                 <span className="grid size-[52px] place-items-center rounded-[14px] bg-info/10 text-info">
-                  <Icons.LayoutGrid className="size-[25px]" aria-hidden="true" />
+                  <LayoutGrid className="size-[25px]" aria-hidden="true" />
                 </span>
                 <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
                   {t('poo70.h3.home.emptyPersonalTitle')}
@@ -2181,6 +3064,7 @@ export function HomePage({ onEnterProject }: {
           </div>
         )}
       </section>
+      )}
 
       {/* POO-205 (Q7/Q11) 「我的应用」分区 — AFTER the shared directory
       (C11/R15 IA order): the partition sits AFTER the shared app grid so
@@ -2195,8 +3079,11 @@ export function HomePage({ onEnterProject }: {
       in personal AND enterprise spaces alike; only the publish entry stays
       enterprise-only. POO-340 visibility: the partition renders when the
       member is signed in to a space OR at least one device-local app
-      exists (signed-out homes keep their local re-open entry). */}
-      {(myApps.scope || localApps.length > 0) && (
+      exists (signed-out homes keep their local re-open entry).
+      POO-430 U4: the partition is EXPANDED-view content — the default
+      view's strip carries the same rows as its「我的」group (title and
+      count badge stay here). */}
+      {appsDirectoryExpanded && (myApps.scope || localApps.length > 0) && (
         <section className="mb-[36px]" data-testid="home-my-apps">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <div className="flex min-w-0 items-center gap-[10px]">
@@ -2265,7 +3152,7 @@ export function HomePage({ onEnterProject }: {
                         {/* Device-local rows carry no iconUrl either — the
                         Shapes glyph tile is the local face (ex POO-154). */}
                         <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent">
-                          <Icons.Shapes className="size-[18px]" aria-hidden="true" />
+                          <Shapes className="size-[18px]" aria-hidden="true" />
                         </span>
                         <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground">
                           {t('poo205.myApps.badge.local')}

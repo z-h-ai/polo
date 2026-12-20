@@ -576,9 +576,14 @@ export type AdminPhoneAuthChallengeConfigResult =
  * shell capabilities. Shared so the main handler and the preload controller
  * cannot drift. Why they exist: see src/main/shell-bridge.ts
  * (electron/electron#38540).
+ *
+ * POO-422 (rule 03): the constants live in the zod-free leaf
+ * `./shell-channels.ts` (the preload imports them there — importing them
+ * through THIS module would re-export the protocol schema chain too);
+ * re-exported here so every existing import path keeps working with the same
+ * values and the same module instance.
  */
-export const SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL = '__shell:showItemInFolder'
-export const SHELL_OPEN_PATH_CHANNEL = '__shell:openPath'
+export { SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, SHELL_OPEN_PATH_CHANNEL } from './shell-channels'
 
 export type AdminSendPhoneAuthCodeResult =
   | {
@@ -612,6 +617,14 @@ export interface AdminStatusResult {
 export type AdminSyncConnectionsResult =
   | { success: true; configVersion: string; connectionCount: number; defaultConnection: string | null }
   | ({ success: false } & AdminRpcErrorPayload)
+
+/**
+ * POO-415: result of the renderer-triggered compute-selection prefetch (the
+ * project landing page warming the scoped cache). The main side never throws
+ * and never ends a session for it — `reason` carries the outcome instead.
+ * Mirrored by the handler-internal type in server-core rpc/admin.ts.
+ */
+export type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'token-expired' | 'failed' }
 
 export type OrganizationRpcResult<T extends object> =
   | ({ success: true } & T)
@@ -1019,6 +1032,8 @@ export interface ElectronAPI {
   adminVerifyPhoneAuthCode(phone: string, code: string): Promise<AdminVerifyPhoneAuthCodeResult>
   adminSetPassword(password: string): Promise<AdminSetPasswordResult>
   adminValidate(): Promise<AdminValidateResult>
+  /** POO-415: warm the scoped compute-selection cache; every failure is swallowed main-side. */
+  adminPrefetchComputeSelection(): Promise<AdminPrefetchComputeSelectionResult>
   adminLogout(): Promise<SessionLogoutResult>
   adminGetStatus(): Promise<AdminStatusResult>
   adminPaymentHandoff(): Promise<{ success: true; url: string; accountId: string; productSpaceId: string } | { success: false; errorCode: string; message: string }>
@@ -1599,6 +1614,10 @@ export interface ElectronAPI {
   getSourcePermissionsConfig(workspaceId: string, sourceSlug: string): Promise<import('@polo-ai/shared/agent').PermissionsConfigFile | null>
   getWorkspacePermissionsConfig(workspaceId: string): Promise<import('@polo-ai/shared/agent').PermissionsConfigFile | null>
   getDefaultPermissionsConfig(): Promise<{ config: import('@polo-ai/shared/agent').PermissionsConfigFile | null; path: string }>
+  // POO-425 U9: settings → 权限 →「已记住的授权」. Lists every persisted
+  // grant group (all projects/workspaces); delete removes one entry.
+  listRememberedGrants(): Promise<import('@polo-ai/shared/agent/core/remembered-grants').RememberedGrantGroup[]>
+  deleteRememberedGrant(scopeKey: string, kind: import('@polo-ai/shared/agent/core/remembered-grants').RememberedGrantKind, pattern: string): Promise<{ removed: boolean }>
   getMcpTools(workspaceId: string, sourceSlug: string): Promise<McpToolsResult>
 
   // OAuth (server-owned credentials, client-orchestrated flow)

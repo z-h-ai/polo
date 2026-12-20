@@ -9,6 +9,10 @@
   "exports": {
     ".": "./src/index.ts",
     "./transport": "./src/transport/index.ts",
+    "./transport/client": "./src/transport/client.ts",
+    "./transport/capabilities": "./src/transport/capabilities.ts",
+    "./transport/browser-capability": "./src/transport/browser-capability.ts",
+    "./transport/types": "./src/transport/types.ts",
     "./runtime": "./src/runtime/index.ts",
     "./handlers": "./src/handlers/index.ts",
     "./bootstrap": "./src/bootstrap/index.ts",

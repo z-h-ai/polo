@@ -31,6 +31,7 @@ import {
   SettingsToggle,
 } from '@/components/settings'
 import { ReportProblemDialog } from '@/components/support/ReportProblemDialog'
+import { syncErrorReportingToggle } from '@/lib/error-reporting'
 import {
   isDiagnosticsAvailable,
   isErrorReportingToggleAvailable,
@@ -129,6 +130,11 @@ export default function DiagnosticsSettingsPage() {
     setReportingEnabled(enabled)
     try {
       await window.electronAPI.setErrorReportingEnabled(enabled)
+      // POO-420 round 2 A4: the renderer error-reporting facade's pre-SDK
+      // queue obeys the same toggle — turning reporting off drops whatever
+      // had queued before the SDK loaded (the main process's transport gate
+      // alone cannot see it), turning it back on re-opens the facade.
+      syncErrorReportingToggle(enabled)
     } catch {
       setReportingEnabled(previous)
       toast.error(t('settings.diagnostics.errorReportingChangeFailed'))

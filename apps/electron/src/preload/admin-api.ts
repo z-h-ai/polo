@@ -1,6 +1,11 @@
-import type { RpcClient } from '@polo-ai/server-core/transport'
+// POO-422 (rule 02): type-only needs stay type-only, and the one runtime
+// value (RPC_CHANNELS) comes from the zod-free protocol channels leaf —
+// importing it through `../shared/types` would re-export the whole protocol
+// schema chain (zod) onto the preload startup path.
+import type { RpcClient } from '@polo-ai/server-core/transport/types'
 import type { AdminDesktopLoginInitInput } from '@polo-ai/shared/admin/types'
-import { RPC_CHANNELS, type ElectronAPI } from '../shared/types'
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
+import type { ElectronAPI } from '../shared/types'
 
 type AdminPreloadApi = Pick<
   ElectronAPI,
@@ -13,6 +18,7 @@ type AdminPreloadApi = Pick<
   | 'adminVerifyPhoneAuthCode'
   | 'adminSetPassword'
   | 'adminValidate'
+  | 'adminPrefetchComputeSelection'
   | 'adminLogout'
   | 'adminGetStatus'
   | 'adminSyncConnections'
@@ -88,6 +94,10 @@ export function buildAdminPreloadApi(
       client.invoke(RPC_CHANNELS.admin.SET_PASSWORD, password),
     adminValidate: () =>
       client.invoke(RPC_CHANNELS.admin.VALIDATE),
+    // POO-415: compute-selection cache warm-up — the main side swallows every
+    // failure, so the renderer fire-and-forgets it.
+    adminPrefetchComputeSelection: () =>
+      client.invoke(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
     adminLogout: () =>
       client.invoke(RPC_CHANNELS.admin.LOGOUT),
     adminGetStatus: () =>

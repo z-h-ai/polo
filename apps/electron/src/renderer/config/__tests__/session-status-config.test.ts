@@ -45,7 +45,7 @@ describe('session-status-config icon style helpers', () => {
 
 // Compare the presentation mapping to the authoritative stored defaults.
 import { getDefaultStatusConfig } from '@polo-ai/shared/statuses/storage'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 setupI18n()
 afterEach(async () => { await i18n.changeLanguage('en') })
 

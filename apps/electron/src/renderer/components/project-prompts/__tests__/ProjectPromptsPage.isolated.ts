@@ -146,12 +146,14 @@ describe('ProjectPromptsPage — 导航列表', () => {
     expect(rows[0]!.textContent).toContain('把本周会话与文件整理成周报')
   })
 
+  // POO-414 lazy-matcher semantics: `zlbz` has no substring hit — the row
+  // appears once the lazy pinyin module lands and the page's bump recomputes
+  // the filter (waitFor also pins that upgrade path here).
   it('screens through the CMD-11 matcher: zlbz filters to 整理本周周报 only', async () => {
     await renderPage()
     fireEvent.change(screen.getByTestId('project-prompts-search'), { target: { value: 'zlbz' } })
-    const rows = screen.getAllByTestId('project-prompts-row')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]!.getAttribute('data-name')).toBe('整理本周周报')
+    await waitFor(() => expect(screen.getAllByTestId('project-prompts-row')).toHaveLength(1))
+    expect(screen.getAllByTestId('project-prompts-row')[0]!.getAttribute('data-name')).toBe('整理本周周报')
   })
 
   it('clicking a row reports the selection', async () => {

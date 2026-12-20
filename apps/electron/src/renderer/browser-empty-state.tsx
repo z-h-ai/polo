@@ -6,6 +6,8 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { initReactI18next } from 'react-i18next'
 import { routes } from '../shared/routes'
 import { EMPTY_STATE_PROMPT_SAMPLES } from './components/browser/empty-state-prompts'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles.
+import './fonts.css'
 import './index.css'
 
 /* ------------------------------------------------------------------ */

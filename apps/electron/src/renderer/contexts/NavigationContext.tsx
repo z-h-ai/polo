@@ -86,6 +86,7 @@ import {
 import { HOME_TAB_ID, projectTabId } from '../../shared/tab-browser-types'
 import { subscribeActiveProject, getActiveProjectRaw } from '@/components/projects/projects-bus'
 import {
+  consumeProjectLandingTargetSession,
   enterProjectLandedEmptyState,
   enterProjectLightweight,
   resolveProjectLanding,
@@ -1812,7 +1813,30 @@ export function NavigationProvider({
           : 'foreign'
 
     const storedId = getLastSelectedSessionId(landingFilter)
-    const landing = resolveProjectLanding(sessionMetas, activeProjectId, storedId)
+    // POO-430 U2 (home continue card): a continue click parks a one-shot
+    // landing target that MUST win this pass — the project's most recent real
+    // conversation, not the stored selection. Consumed here (exactly one pass
+    // ever sees it), and honored only while it still resolves to a visible
+    // conversation of THIS project (deleted/archived/foreign targets degrade
+    // to the standard landing). Callers that never park a target keep the
+    // byte-identical stored-selection semantics below.
+    const forcedTargetSessionId = consumeProjectLandingTargetSession(activeProjectId)
+    let landing = resolveProjectLanding(sessionMetas, activeProjectId, storedId)
+    let forcedLanding = false
+    if (forcedTargetSessionId !== null) {
+      const forcedMeta = sessionMetas.find(meta =>
+        meta.id === forcedTargetSessionId
+        && meta.projectId === activeProjectId
+        && !meta.hidden
+        && meta.isArchived !== true
+      )
+      if (forcedMeta) {
+        landing = { kind: 'session', sessionId: forcedTargetSessionId, source: 'recent' }
+        // Already focused on the target conversation: nothing to navigate —
+        // record the landing like the surgical same-project pass would.
+        forcedLanding = detailsSessionId !== forcedTargetSessionId
+      }
+    }
     const transition = landedProjectIdRef.current !== activeProjectId
     // POO-205 C4 (R3): the explicit empty-state intent is PROJECT-BOUND — it
     // only shields the project it was requested for, and any session focus
@@ -1827,7 +1851,9 @@ export function NavigationProvider({
       hasLandingSession: landing.kind === 'session',
       emptyIntent,
       panelStackEmpty: focusedRoute === null,
-    })) {
+    }) && !forcedLanding) {
+      // A forced landing bypasses the same-project surgical rules by design:
+      // the continue click explicitly asked for THIS conversation.
       landedProjectIdRef.current = activeProjectId
       return
     }
@@ -1858,23 +1884,29 @@ export function NavigationProvider({
   // CONTEXT VALUE
   // =========================================================================
 
+  // POO-416 C2: the context value is memoized so a re-render of the provider
+  // caused by UNRELATED state (e.g. the sessionMetaMapAtom updates it
+  // subscribes to at :233) keeps the same value identity, and every
+  // useNavigation() consumer skips its re-render. The dependency list carries
+  // ALL value members — any member that truly changes must produce a new
+  // value object (locked by the navigation-context-value identity test).
+  const navigationContextValue = useMemo(() => ({
+    navigate,
+    isReady,
+    navigationState,
+    canGoBack,
+    canGoForward,
+    goBack,
+    goForward,
+    updateRightSidebar,
+    toggleRightSidebar,
+    navigateToSource,
+    navigateToSession,
+    enterKnownProjectEmptyState,
+  }), [navigate, isReady, navigationState, canGoBack, canGoForward, goBack, goForward, updateRightSidebar, toggleRightSidebar, navigateToSource, navigateToSession, enterKnownProjectEmptyState])
+
   return (
-    <NavigationContext.Provider
-      value={{
-        navigate,
-        isReady,
-        navigationState,
-        canGoBack,
-        canGoForward,
-        goBack,
-        goForward,
-        updateRightSidebar,
-        toggleRightSidebar,
-        navigateToSource,
-        navigateToSession,
-        enterKnownProjectEmptyState,
-      }}
-    >
+    <NavigationContext.Provider value={navigationContextValue}>
       {children}
     </NavigationContext.Provider>
   )

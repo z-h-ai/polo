@@ -1,6 +1,6 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.74.0",
+  "version": "0.81.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
   "type": "module",
@@ -135,6 +135,9 @@
     "./automations/resolve-config-path": "./src/automations/resolve-config-path.ts",
     "./task-events": "./src/task-events/index.ts",
     "./protocol": "./src/protocol/index.ts",
+    "./protocol/channels": "./src/protocol/channels.ts",
+    "./protocol/routing": "./src/protocol/routing.ts",
+    "./protocol/types": "./src/protocol/types.ts",
     "./admin/project-context-contract": "./src/admin/project-context-contract.ts",
     "./admin/project-skills-contract": "./src/admin/project-skills-contract.ts",
     "./admin/client-enterprise-contract": "./src/admin/client-enterprise-contract.ts",

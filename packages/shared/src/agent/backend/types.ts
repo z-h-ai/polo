@@ -66,8 +66,10 @@ export type AgentProvider = ModelProvider;
 
 /**
  * Permission prompt types for different tool categories.
+ * POO-425: `computer_search` / `catastrophic_command` are ask-once cards —
+ * they never carry a remember grant.
  */
-export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
 
 /**
  * Permission request callback signature.
@@ -101,6 +103,17 @@ export type PermissionCallback = (request: {
   folderKeys?: string[];
   /** POO-365, 'local_folder_access' only: display paths for the card. */
   folderPaths?: string[];
+  /**
+   * POO-425, location cards only: structured subject for the plain-language
+   * main sentence (which app / which other project). Absent = legacy request.
+   */
+  subject?: import('@polo-ai/core/types').PermissionSubject;
+  /**
+   * POO-425: which remember buttons the card offers (「这次对话都允许」 /
+   * 「以后都不再问」). Backends pass the pipeline's `grant` through verbatim;
+   * absent = legacy request.
+   */
+  grant?: import('@polo-ai/core/types').PermissionGrantOptions;
 }) => void;
 
 /**
@@ -757,8 +770,16 @@ export interface AgentBackend {
    * @param requestId - Permission request ID
    * @param allowed - Whether permission was granted
    * @param alwaysAllow - Whether to remember this permission for session
+   * @param options - Optional response options; POO-425 `persistent: true` is
+   * the 「以后都不再问」 action (project-level remembered grant). Only honored
+   * when the card actually offered the project level; otherwise dropped.
    */
-  respondToPermission(requestId: string, allowed: boolean, alwaysAllow?: boolean): void;
+  respondToPermission(
+    requestId: string,
+    allowed: boolean,
+    alwaysAllow?: boolean,
+    options?: import('../../protocol/dto.ts').PermissionResponseOptions,
+  ): void;
 
   // ============================================================
   // Callbacks (set by facade after construction)
@@ -838,7 +859,12 @@ export interface AgentBackend {
    * turn — desktop sources on non-hidden, non-mini sessions ONLY (deliberately
    * WITHOUT the edit-popover exception of request_user_input). Every other
    * combination fails closed: the agent denies `local_folder_access` prompts
-   * with the unattended guidance before any card is created.
+   * with the unattended guidance before any card is created. POO-412
+   * (rule 13): in a non-ask mode, being true also lets personal-folder
+   * access pass through the pipeline without a card. POO-425: when false the
+   * agent additionally never consults nor applies remembered grants (session
+   * folder memory or the project-level `remembered-grants.json`) — unattended
+   * sessions see no memory at all.
    */
   allowLocalFolderAsking: boolean;
 
@@ -867,6 +893,13 @@ export interface AgentBackend {
    * with the session.
    */
   attachSessionFolderMemory(memory: import('../core/local-access-scope.ts').FolderMemory): void;
+
+  /**
+   * POO-425 (rule 05): bind the scope the persistent 「以后都不再问」 grants
+   * belong to (project = space+project, else workspace). Called by the
+   * SessionManager after agent creation; `null` disables persistent memory.
+   */
+  setRememberedGrantScope(scope: import('../core/remembered-grants.ts').RememberedGrantScope | null): void;
 
   /**
    * POO-358 (POL-379): per-turn capability flag — whether this turn may WRITE

@@ -5,7 +5,10 @@
  * the method→channel mapping used by buildClientApi().
  */
 
-import { RPC_CHANNELS } from '../shared/types'
+// POO-422 (rule 02): import RPC_CHANNELS from its zod-free leaf — importing
+// it through `../shared/types` re-exports the whole protocol schema chain
+// (zod) onto the preload startup path.
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
 import type { ChannelMap } from './build-api'
 
 function invoke(channel: string, transform?: (result: any) => any) {
@@ -205,6 +208,8 @@ export const CHANNEL_MAP = {
   adminVerifyPhoneAuthCode: invoke(RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE),
   adminSetPassword: invoke(RPC_CHANNELS.admin.SET_PASSWORD),
   adminValidate: invoke(RPC_CHANNELS.admin.VALIDATE),
+  // POO-415: compute-selection cache warm-up (project landing page mount).
+  adminPrefetchComputeSelection: invoke(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION),
   adminLogout: invoke(RPC_CHANNELS.admin.LOGOUT),
   adminGetStatus: invoke(RPC_CHANNELS.admin.GET_STATUS),
   adminSyncConnections: invoke(RPC_CHANNELS.admin.SYNC_CONNECTIONS),
@@ -370,6 +375,9 @@ export const CHANNEL_MAP = {
   getWorkspacePermissionsConfig: invoke(RPC_CHANNELS.workspace.GET_PERMISSIONS),
   getDefaultPermissionsConfig: invoke(RPC_CHANNELS.permissions.GET_DEFAULTS),
   onDefaultPermissionsChanged: listener(RPC_CHANNELS.permissions.DEFAULTS_CHANGED),
+  // POO-425 U9: settings → 权限 →「已记住的授权」
+  listRememberedGrants: invoke(RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS),
+  deleteRememberedGrant: invoke(RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT),
   getMcpTools: invoke(RPC_CHANNELS.sources.GET_MCP_TOOLS),
 
   // Session content search
@@ -413,7 +421,7 @@ export const CHANNEL_MAP = {
   // POO-385: the upload engine — main-process streamed size+sha256 (prep),
   // the abort handle, and the throttled progress event stream.
   pcPrepareUpload: invokeCoded(RPC_CHANNELS.projectContext.PREPARE_UPLOAD),
-  pcCancelUpload: invoke(RPC_CHANNELS.projectContext.CANCEL_UPLOAD),
+  pcCancelUpload: invokeCoded(RPC_CHANNELS.projectContext.CANCEL_UPLOAD),
   onPcUploadProgress: listener(RPC_CHANNELS.projectContext.UPLOAD_PROGRESS),
   pcUpdateAsset: invokeCoded(RPC_CHANNELS.projectContext.UPDATE_ASSET),
   pcSetConfirmed: invokeCoded(RPC_CHANNELS.projectContext.SET_CONFIRMED),

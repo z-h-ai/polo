@@ -86,7 +86,9 @@ files:
 # SDK as `vendor/ripgrep/<platform>/rg`; removed in 0.2.113).
 
 extraMetadata:
-  main: dist/main.cjs
+  # POO-413 (PERF-M1): the packaged entry is the bootstrap (compile cache +
+  # require main.cjs beside it), not the 51 MB main bundle itself.
+  main: dist/entry.cjs
 
 # Auto-update: electron-updater fetches from this URL for update manifests (.yml files)
 publish:

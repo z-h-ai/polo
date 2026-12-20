@@ -11,6 +11,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { LANGUAGES, type LanguageCode } from '@polo-ai/shared/i18n'
+import { useUiLanguageSwitch } from './useUiLanguageSwitch'
 import type { ColumnDef } from '@tanstack/react-table'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -100,6 +101,12 @@ const getToolIconColumns = (t: (key: string) => string): ColumnDef<ToolIconMappi
 export default function AppearanceSettingsPage() {
   const { t, i18n } = useTranslation()
   const toolIconColumns = useMemo(() => getToolIconColumns(t), [t])
+
+  // POO-420 review items 3/4/6 — explicit language switches load the pack
+  // first (the UI never lands on a failed language), persist only real
+  // success, ignore stale results of rapid switching, and are honest about
+  // failure. See useUiLanguageSwitch.
+  const handleUiLanguageChange = useUiLanguageSwitch(i18n)
 
   const {
     mode,
@@ -284,14 +291,7 @@ export default function AppearanceSettingsPage() {
                   <SettingsRow label={t("settings.appearance.language")}>
                     <SettingsMenuSelect
                       value={(i18n.resolvedLanguage ?? i18n.language) as LanguageCode}
-                      onValueChange={(value) => {
-                        i18n.changeLanguage(value)
-                        // Persist the explicit user choice — the renderer no
-                        // longer uses i18next LanguageDetector auto-caching.
-                        // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; read back at boot in main.tsx
-                        window.localStorage.setItem('i18nextLng', value)
-                        window.electronAPI?.changeLanguage?.(value)
-                      }}
+                      onValueChange={(value) => handleUiLanguageChange(value as LanguageCode)}
                       options={Object.entries(LANGUAGES).map(([code, config]) => ({
                         value: code,
                         label: config.nativeName,

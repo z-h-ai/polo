@@ -40,7 +40,6 @@ import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/serv
 import type { PlatformServices } from '../../runtime/platform'
 import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs, realpathDirs } from '@polo-ai/server-core/handlers'
 import { resolveBranchSessionFileFallback } from '../../sessions/branch-session-files'
-import { MarkItDown } from 'markitdown-js'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { pushTyped, requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
@@ -55,10 +54,11 @@ import {
   enqueueDocumentTextConversion,
   EXTRACT_DOCUMENT_TEXT_LIMITS,
   type DocumentTextWorkerHandle,
+  type LocalDocumentTextResult,
 } from './document-text-runner'
 
 export { convertDocumentTextInWorker, documentTextWorkerFactory, enqueueDocumentTextConversion, EXTRACT_DOCUMENT_TEXT_LIMITS }
-export type { DocumentTextWorkerHandle }
+export type { DocumentTextWorkerHandle, LocalDocumentTextResult }
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.file.READ,
@@ -127,6 +127,110 @@ function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknow
   if (stage === 'image_process') return 'invalid_image'
   if (stage === 'write_file') return 'write_failed'
   return 'unknown'
+}
+
+/**
+ * POO-413 (PERF-M2): the in-thread fallback's markitdown-js loader. The module
+ * name is held in a VARIABLE on purpose: a literal would let esbuild resolve
+ * (and bundle) markitdown-js back INTO the electron main bundle — the ~17 MB
+ * this card removes. A mutable bundle property like the runner's
+ * documentTextWorkerFactory: unit tests substitute the loader, production
+ * always requires the real module (only hosts WITHOUT the worker chunk reach
+ * this — standalone server / source runs; the packaged app is gated).
+ */
+export const officeConversionFallback = {
+  loadMarkItDown: (): typeof import('markitdown-js') => {
+    const moduleName = ['markitdown', '-js'].join('')
+    return require(moduleName) as typeof import('markitdown-js')
+  },
+}
+
+/**
+ * POO-413 (PERF-M2): the ONE Office→markdown conversion BOTH attachment store
+ * handlers run, through the POO-318 worker pipeline — the conversion now
+ * happens on a `worker_threads` worker (the same chunk, runner and
+ * process-wide serial queue `file:extract-document-text` and the project file
+ * line tools use) instead of blocking the main process's event loop for the
+ * whole parse.
+ *
+ * The result mapping is IDENTICAL to the previous in-thread
+ * `new MarkItDown().convert(path)` shape:
+ * - conversion text (worker `ok`) → returned to the caller, which writes it
+ *   as the attachment's `.md` artifact verbatim;
+ * - empty/blank text (worker `unsupported`, or an empty in-thread fallback
+ *   answer) → "Conversion returned empty result", exactly the error the old
+ *   code threw for a null/empty textContent;
+ * - `timeout` / `failed` → an error carrying the runner's failure reason
+ *   (POO-413 review M3: this conversion opts into `includeFailureReason`;
+ *   the `file:extract-document-text` channel does NOT opt in and keeps its
+ *   closed status set). The outer handlers keep wrapping these into the
+ *   `Failed to convert "<name>" to readable format: …` chain. POO-413
+ *   review (N2), what that buys in the DIAGNOSTIC record: reasons WITHOUT a
+ *   path separator — worker errors, timeouts, path-free converter messages —
+ *   reach `errorSummary` verbatim; markitdown's own no-converter failure
+ *   carries the file path (`Cannot convert <path>. No suitable converter
+ *   found.`), and the POO-255 pathless summary still scrubs that whole
+ *   reason to `[omitted]` — the path never enters the diag log, and the
+ *   errorCode classification is unchanged.
+ *
+ * Bounds inherited from the shared runner: a 20 s conversion budget (a real
+ * `worker.terminate()` on expiry) and a 2 M character cap on the body. There
+ * is deliberately NO size interception here: neither store handler caps the
+ * attachment's bytes (only the empty check; the 5 MB IMAGE_LIMITS apply to
+ * images alone), so a legal > 100 MB office attachment keeps working — it
+ * just gets the executor's budget and truncation.
+ */
+async function convertOfficeAttachmentText(
+  safePath: string,
+  logger: HandlerDeps['platform']['logger'],
+): Promise<string> {
+  const text = await enqueueDocumentTextConversion(async () => {
+    let workerScript: string | null = null
+    try {
+      workerScript = documentTextWorkerFactory.resolveScript()
+    } catch (chunkError) {
+      // Standalone-server / source-run hosts have no worker chunk beside the
+      // entry (the packaged electron app always does — gated by
+      // assert-production-electron-output). Convert on the CURRENT thread so
+      // those hosts keep working; a synchronous parse there blocks that
+      // process's loop, which is exactly what it did before POO-413.
+      logger.warn(
+        'Office conversion: document text worker chunk unavailable, converting in-thread:',
+        chunkError instanceof Error ? chunkError.message : chunkError,
+      )
+    }
+    if (workerScript === null) {
+      const { MarkItDown } = officeConversionFallback.loadMarkItDown()
+      const converted = await new MarkItDown().convert(safePath)
+      return converted?.textContent ?? ''
+    }
+    // M3: this LOCAL consumer opts into the failure reason — unlike the
+    // `file:extract-document-text` channel, the raw message is allowed to
+    // reach the thrown error and through the outer wraps into the diagnostic
+    // record. N2 caveat: the record's pathless summary only KEEPS reasons
+    // without a path separator (worker errors, timeouts, path-free converter
+    // messages); markitdown's own no-converter failure carries the file path
+    // and is scrubbed to `[omitted]` as before.
+    const result = await convertDocumentTextInWorker(workerScript, safePath, logger, { includeFailureReason: true })
+    if (result.status === 'ok') {
+      // POO-413 review (L9): the runner caps the body at its character limit;
+      // the truncation is surfaced in the log so silent data loss is
+      // discoverable from a support package.
+      if (result.truncated) {
+        logger.warn(`Office conversion: the converted text was truncated at ${EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars} characters`)
+      }
+      return result.text
+    }
+    if (result.status === 'unsupported') return ''
+    if (result.status === 'timeout') {
+      throw new Error(result.reason ?? `Conversion timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs} ms`)
+    }
+    throw new Error(result.reason ?? 'Conversion failed in the document-text worker')
+  })
+  // The empty mapping is single-sited here for BOTH paths — identical to the
+  // old `if (!result || !result.textContent) throw` shape.
+  if (!text) throw new Error('Conversion returned empty result')
+  return text
 }
 
 /** POO-330 (D1): describeAttachment's bounded folder walk — at most this many
@@ -953,18 +1057,17 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
       // 3. Convert Office files to markdown (for sending to Claude)
       // This is required for Office files - Claude can't read raw Office binary
+      // POO-413 (PERF-M2): the conversion runs on the document-text worker now
+      // (convertOfficeAttachmentText); the mapping, the written markdown and
+      // every message here are unchanged.
       let markdownPath: string | undefined
       stage = 'office_convert'
       if (attachment.type === 'office') {
         const mdFileName = `${id}_${safeName}.md`
         const mdPath = join(attachmentsDir, mdFileName)
         try {
-          const markitdown = new MarkItDown()
-          const result = await markitdown.convert(storedPath)
-          if (!result || !result.textContent) {
-            throw new Error('Conversion returned empty result')
-          }
-          await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, result.textContent)
+          const markdown = await convertOfficeAttachmentText(storedPath, deps.platform.logger)
+          await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, markdown)
           markdownPath = mdPath
           filesToCleanup.push(mdPath)
           deps.platform.logger.info(`Converted Office file to markdown: ${mdPath}`)
@@ -1244,18 +1347,17 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
       // Convert Office files to markdown FROM THE STORED COPY (D1-3) —
       // Claude can't read raw Office binary.
+      // POO-413 (PERF-M2): the conversion runs on the document-text worker now
+      // (convertOfficeAttachmentText); the mapping, the written markdown and
+      // every message here are unchanged.
       let markdownPath: string | undefined
       if (input.type === 'office') {
         stage = 'office_convert'
         const mdFileName = `${id}_${safeName}.md`
         const mdPath = join(attachmentsDir, mdFileName)
         try {
-          const markitdown = new MarkItDown()
-          const result = await markitdown.convert(storedPath)
-          if (!result || !result.textContent) {
-            throw new Error('Conversion returned empty result')
-          }
-          await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, result.textContent)
+          const markdown = await convertOfficeAttachmentText(storedPath, deps.platform.logger)
+          await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, markdown)
           markdownPath = mdPath
           filesToCleanup.push(mdPath)
           deps.platform.logger.info(`Converted Office file to markdown: ${mdPath}`)

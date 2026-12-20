@@ -3,33 +3,36 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' http://localhost:8097; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https: file: thumbnail:; connect-src 'self' https: http://localhost:* ws://localhost:* wss://localhost:* http://127.0.0.1:* ws://127.0.0.1:* wss://127.0.0.1:* wss:; font-src 'self' data: https://fonts.gstatic.com; worker-src 'self' blob:; object-src 'self' file:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: file: thumbnail:; connect-src 'self' https: http://localhost:* ws://localhost:* wss://localhost:* http://127.0.0.1:* ws://127.0.0.1:* wss://127.0.0.1:* wss:; font-src 'self' data:; worker-src 'self' blob:; object-src 'self' file:;">
   <title>Polo AI</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,500;14..32,600;14..32,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <!-- React DevTools wiring is NOT in this file at all: the built artifact
+       must not reference the devtools origin in any form (POO-414 R2/R6).
+       The serve-only vite.devtools-csp-plugin.ts adds the CSP entry AND the
+       script tag when the page is served by the Vite dev server. -->
 </head>
 <body>
-  <script>
-    // React DevTools - only in development (when running via Vite dev server)
-    if (location.protocol === 'file:' || location.hostname === 'localhost') {
-      const s = document.createElement('script');
-      s.src = 'http://localhost:8097';
-      document.head.appendChild(s);
-    }
-  </script>
   <div id="root">
-    <!-- Initial loading state: visible until React mounts and replaces #root contents.
-         Prevents blank screen on cold start / post-update launch when code cache is stale. -->
+    <!-- POO-420 A1 first-frame placeholder: paints IMMEDIATELY (no opacity
+         delay, no animation — the old #_loader spinner started fully
+         transparent and only faded in after 0.3s, so the real first frame
+         waited for the React-mounted SplashScreen). Visually identical to the
+         RESTING state
+         of components/SplashScreen.tsx: a full-viewport surface on
+         var(--background) at the splash's stacking level (var(--z-splash)),
+         the PoloAiSymbol SVG (components/icons/PoloAiSymbol.tsx) centered,
+         scaled 1.5, height 2rem, in var(--accent). React's first commit
+         clears #root in place, so the placeholder hands over to the React
+         splash without a flicker. Pinned against SplashScreen by
+         __tests__/splash-placeholder-parity.isolated.ts and gated on the
+         built artifact by scripts/assert-production-electron-output.ts. -->
     <style>
-      #_loader { display:flex; align-items:center; justify-content:center; height:100vh; opacity:0; animation:_fade 0.4s 0.3s forwards; }
-      #_loader svg { width:24px; height:24px; animation:_spin 1s linear infinite; }
-      @keyframes _fade { to { opacity:1 } }
-      @keyframes _spin { to { transform:rotate(360deg) } }
-      @media (prefers-color-scheme:dark) { #_loader svg { color:rgba(255,255,255,0.4) } }
-      @media (prefers-color-scheme:light) { #_loader svg { color:rgba(0,0,0,0.3) } }
+      #_boot_splash { position:fixed; inset:0; z-index:var(--z-splash); display:flex; align-items:center; justify-content:center; background:var(--background); }
+      #_boot_splash_symbol { transform:scale(1.5); }
+      #_boot_splash_symbol svg { height:2rem; width:2rem; color:var(--accent); }
     </style>
-    <div id="_loader"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" stroke-linecap="round"/></svg></div>
+    <div id="_boot_splash" aria-hidden="true">
+      <div id="_boot_splash_symbol"><svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M 22 85 V 10 H 44 A 19 19 0 0 1 44 48 H 34" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="42" cy="76" r="9" fill="currentColor"/><path d="M 60 65 V 85 H 68" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="84" cy="76" r="9" fill="currentColor"/></svg></div>
+    </div>
   </div>
   <script type="module" src="./main.tsx"></script>
 </body>

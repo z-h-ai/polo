@@ -31,7 +31,35 @@
  *   overflow) — the recursion below is cheap but the pinyin lookups are not.
  */
 
-import { pinyin } from 'pinyin-pro'
+/** The `pinyin` function from pinyin-pro, resolved only via dynamic import. */
+type PinyinFn = typeof import('pinyin-pro')['pinyin']
+
+// POO-414 R5 — pinyin-pro (~large) must not sit in the first-screen static
+// closure. The matcher starts in substring-only mode; `preloadPinyinMatcher()`
+// dynamically imports the module and upgrades tiers 2–4 once it lands.
+let pinyinFn: PinyinFn | null = null
+let preloadPromise: Promise<void> | null = null
+
+/**
+ * Dynamically loads pinyin-pro and upgrades the matcher from substring-only
+ * to the full pinyin tiers. Idempotent; safe to call repeatedly. Rejects if
+ * the chunk fails to load — callers may retry (a failed attempt resets the
+ * cached promise). Normalization cache entries built before the module
+ * arrived read Han chars as themselves, so they are dropped on arrival.
+ */
+export function preloadPinyinMatcher(): Promise<void> {
+  preloadPromise ??= import('pinyin-pro')
+    .then((module) => {
+      pinyinFn = module.pinyin
+      normalizedByName.clear()
+    })
+    .catch((error: unknown) => {
+      // Reset so a later call retries instead of caching the failure.
+      preloadPromise = null
+      throw error
+    })
+  return preloadPromise
+}
 
 export type PinyinMatchTier =
   | 'name'
@@ -74,7 +102,7 @@ interface NormalizedName {
 const CACHE_CAP = 2000
 const normalizedByName = new Map<string, NormalizedName>()
 
-function normalizeChar(ch: string): { readings: string[]; initials: string[] } {
+function normalizeChar(ch: string, pinyin: PinyinFn): { readings: string[]; initials: string[] } {
   if (HAN_RE.test(ch)) {
     // Probe record: only the per-char call with `type: 'array'` surfaces
     // every polyphone reading; whole-string calls collapse to one reading.
@@ -92,7 +120,7 @@ function dedupe(values: string[]): string[] {
   return [...new Set(values.filter(v => v.length > 0))]
 }
 
-function normalizeName(name: string): NormalizedName {
+function normalizeName(name: string, pinyin: PinyinFn): NormalizedName {
   const cached = normalizedByName.get(name)
   if (cached) return cached
 
@@ -101,7 +129,7 @@ function normalizeName(name: string): NormalizedName {
   const initials: string[][] = []
   for (const ch of name) {
     if (SEPARATOR_RE.test(ch)) continue
-    const normalized = normalizeChar(ch)
+    const normalized = normalizeChar(ch, pinyin)
     readings.push(normalized.readings)
     initials.push(normalized.initials)
   }
@@ -209,7 +237,16 @@ export function matchSearchQuery(query: string, item: PinyinMatchTarget): Pinyin
   const raw = rawQuery(query)
   if (!raw) return { matched: true, tier: 'name' }
 
-  const target = normalizeName(item.name)
+  // POO-414 R5: until pinyin-pro is preloaded (idle prefetch), match the raw
+  // substring tiers only — names and descriptions still search normally.
+  if (!pinyinFn) {
+    if (item.name.toLowerCase().includes(raw)) return { matched: true, tier: 'name' }
+    const description = item.description?.trim().toLowerCase()
+    if (description && description.includes(raw)) return { matched: true, tier: 'description' }
+    return { matched: false, tier: null }
+  }
+
+  const target = normalizeName(item.name, pinyinFn)
 
   // 1. name raw substring (case-insensitive).
   if (target.lowerName.includes(raw)) return { matched: true, tier: 'name' }

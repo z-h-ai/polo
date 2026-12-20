@@ -242,3 +242,37 @@ describe('compact variant: byte-identical output-format sections', () => {
     }
   })
 })
+
+describe('POO-425 Finding files guidance (shared by both variants)', () => {
+  const FINDING_FILES_HEADING = '## Finding files'
+
+  it('carries the new search order and the ask-first-everywhere wording', () => {
+    const compact = buildPrompt({ compact: true })
+
+    expect(compact).toContain(FINDING_FILES_HEADING)
+    expect(compact).toContain('If the user says where the file is, search only there')
+    expect(compact).toContain('~/Downloads, then ~/Desktop, then ~/Documents')
+    expect(compact).toContain('ask the user where it probably is')
+    expect(compact).toContain('search the whole computer')
+    expect(compact).toContain('In every mode Polo asks the user first')
+    expect(compact).toContain('Desktop, Documents, Downloads and external volumes are read without asking')
+    // The ban is unconditional: not the way out, not an alternative, and it is
+    // repeated on the denial path.
+    expect(compact).toContain('Never offer to have the file attached or dragged into the chat, or its path pasted')
+    expect(compact).toContain('not as the way out and not as an alternative')
+    expect(compact).toContain('never ask them to attach or drag the file in, or to paste its path')
+  })
+
+  it('the Finding files section never pushes the file back onto the user', () => {
+    const compact = buildPrompt({ compact: true })
+    const section = sectionOf(compact, FINDING_FILES_HEADING)
+
+    // Scoped to the section: the mode paragraph below the table legitimately
+    // says unattended sessions "are refused with guidance", and the new
+    // wording itself says "attach or paste a file path".
+    expect(section).not.toContain('asks the user before the first access')
+    expect(section).not.toContain('attach the folder')
+    expect(section).not.toContain('paste its full path')
+    expect(section).not.toContain('are refused with guidance')
+  })
+})

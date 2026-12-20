@@ -33,6 +33,13 @@ import type {
   ProductSpaceContextStoragePatch,
 } from '@polo-ai/shared/config/product-space-context'
 import { isValidThinkingLevel, normalizeThinkingLevel, THINKING_LEVEL_IDS } from '@polo-ai/shared/agent/thinking-levels'
+import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
+import {
+  parseRememberedGrantScopeKey,
+  REMEMBERED_GRANT_KINDS,
+  type RememberedGrantKind,
+  type RememberedGrantScope,
+} from '@polo-ai/shared/agent/core/remembered-grants'
 
 const VALID_THINKING_LEVELS_LIST = THINKING_LEVEL_IDS.map(id => `'${id}'`).join(', ')
 import { getWorkspaceOrThrow } from '@polo-ai/server-core/handlers'
@@ -87,6 +94,8 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED,
   RPC_CHANNELS.settings.GET_NETWORK_PROXY,
   RPC_CHANNELS.dialog.OPEN_FOLDER,
+  RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS,
+  RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT,
 ] as const
 
 export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -510,5 +519,57 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.settings.GET_NETWORK_PROXY, async () => {
     const { getNetworkProxySettings } = await import('@polo-ai/shared/config/storage')
     return getNetworkProxySettings()
+  })
+
+  // ============================================================
+  // Permissions — Remembered Grants (POO-425 U9, spec rule 08)
+  // ============================================================
+
+  // Rebuild the in-process scope the store API needs from the wire scopeKey.
+  // The label is not part of the key (scopeKeyOf ignores it), so an empty
+  // label reconstructs the exact same key.
+  function rememberedScopeFromKey(scopeKey: string): RememberedGrantScope | null {
+    let value: unknown
+    try {
+      value = JSON.parse(scopeKey)
+    } catch {
+      return null
+    }
+    if (!Array.isArray(value)) return null
+    const kind = parseRememberedGrantScopeKey(scopeKey)
+    if (kind === 'project') {
+      const productSpaceId = value[3]
+      const projectId = value[4]
+      if (typeof productSpaceId !== 'string' || typeof projectId !== 'string') return null
+      return { kind: 'project', productSpaceId, projectId, label: '' }
+    }
+    if (kind === 'workspace') {
+      const workspaceId = value[3]
+      if (typeof workspaceId !== 'string') return null
+      return { kind: 'workspace', workspaceId, label: '' }
+    }
+    return null
+  }
+
+  const isRememberedGrantKind = (value: string): value is RememberedGrantKind =>
+    (REMEMBERED_GRANT_KINDS as readonly string[]).includes(value)
+
+  // Every group in the file — all projects/workspaces, not just the active one.
+  server.handle(RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS, async () => {
+    return rememberedGrantsStore.list()
+  })
+
+  server.handle(RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT, async (_ctx, scopeKey: string, kind: string, pattern: string) => {
+    const scope = rememberedScopeFromKey(scopeKey)
+    if (!scope) {
+      throw new Error('Invalid remembered-grant scope key')
+    }
+    if (!isRememberedGrantKind(kind)) {
+      throw new Error(`Invalid remembered-grant kind: ${kind}. Valid kinds: ${REMEMBERED_GRANT_KINDS.join(', ')}`)
+    }
+    if (typeof pattern !== 'string' || pattern === '') {
+      throw new Error('Invalid remembered-grant pattern')
+    }
+    return rememberedGrantsStore.remove(scope, { kind, pattern })
   })
 }

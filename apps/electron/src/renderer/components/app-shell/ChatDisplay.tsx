@@ -152,6 +152,36 @@ function isStackedActivityTool(activity: ActivityItem): boolean {
 }
 
 /**
+ * POO-421 B2: field equality for the pending follow-up projections. The items
+ * are plain records (primitive fields + the annotation's `meta` object, whose
+ * identity follows its untouched message object), so an element-wise compare
+ * decides whether a recomputed list is semantically the SAME list — equal
+ * means the previous array reference is handed downstream (identity guard for
+ * the inputProps memo chain during text-delta streaming).
+ */
+function samePendingFollowUpAnnotations(
+  a: PendingFollowUpAnnotation[],
+  b: PendingFollowUpAnnotation[],
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index++) {
+    const left = a[index]
+    const right = b[index]
+    if (left.messageId !== right.messageId
+      || left.annotationId !== right.annotationId
+      || left.note !== right.note
+      || left.selectedText !== right.selectedText
+      || left.createdAt !== right.createdAt
+      || left.color !== right.color
+      || left.meta !== right.meta) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
  * POO-196: the persisted @ project-asset snapshot on a user message. Read
  * structurally for the same reason as the session's productSpaceId: the
  * Message contract field is landing with the shared-layer work, and this read
@@ -645,6 +675,21 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onOpenAsset: (assetId, item) => onOpenProjectFile?.(assetId, item),
   }), [session?.id, onOpenProjectFile])
 
+  // POO-416 C3: STABLE adapters for the conversation-reference chips. The
+  // TurnCard memo comparator compares onOpenProjectAsset/onOpenProjectEntry
+  // by identity — fresh inline arrows re-rendered every completed history
+  // card on every ChatDisplay render (per streaming delta), defeating the
+  // turn structure sharing above. Adapting through stable callbacks keeps
+  // the identical forwarding behavior.
+  const handleOpenProjectAssetForTurn = useCallback(
+    (assetId: string, item?: { version?: number | null; name?: string }) => onOpenProjectAsset?.(assetId, item),
+    [onOpenProjectAsset],
+  )
+  const handleOpenProjectEntryForTurn = useCallback(
+    (entryId: string, item?: { version?: number | null; name?: string }) => onOpenProjectEntry?.(entryId, item),
+    [onOpenProjectEntry],
+  )
+
   // POO-304 (D2): the unified conversation-reference opener. Project-file /
   // fact-entry links in chat markdown open through `browserArea.openFile`
   // with a `ref`; until U2 teaches Main about refs the wire guard rejects
@@ -742,19 +787,24 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // (its committed-scope authority) wins when provided, the structural read
   // backfills for direct mounts.
   const projectComposerMode = projectComposer ?? isProjectSession
+  // POO-421 B2: the mention search binds only the session's PROJECT ID — key
+  // the memo on that value instead of the `session` object, whose identity
+  // changes on every streamed text delta and would otherwise rebuild
+  // `projectAssetMention` (a dep of the inputProps memo below) per delta.
+  const sessionProjectIdForMention = session?.projectId
   const projectAssetMention = React.useMemo(() => (
-    isProjectSession && session && workspaceId && session.projectId
+    isProjectSession && sessionProjectIdForMention && workspaceId && sessionProductSpaceId
       ? {
         search: (q: string) => window.electronAPI.pcSearchAssets({
           workspaceId,
           productSpaceId: sessionProductSpaceId!,
-          projectId: session.projectId!,
+          projectId: sessionProjectIdForMention!,
           q,
           limit: 20,
         }),
       }
       : undefined
-  ), [isProjectSession, session, workspaceId, sessionProductSpaceId])
+  ), [isProjectSession, sessionProjectIdForMention, workspaceId, sessionProductSpaceId])
 
   // POO-306 D4: the project's callable-skill directory for the composer
   // ('+' menu / '$' panel / badge merge). Loaded ONLY for project sessions —
@@ -764,6 +814,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       ? { workspaceId, productSpaceId: sessionProductSpaceId!, projectId: session.projectId! }
       : null,
   )
+  // POO-421 B2: the hook returns a FRESH wrapper object per render; the
+  // composer consumes the fields, so destructure them once — the inputProps
+  // memo below can then depend on the individually-stable field identities
+  // (atom list, boolean, stable reload callback) instead of the wrapper.
+  const projectCallableSkillsList = projectCallableSkills.skills
+  const projectCallableSkillsLoadFailed = projectCallableSkills.loadFailed
+  const reloadProjectCallableSkills = projectCallableSkills.reload
 
   // POO-305 D1/D3: the project's prompt directory — feeds the `/` panel's
   // 「常用提示词」 group, the 「+」 fourth row and (later in this card) the
@@ -774,34 +831,52 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       ? { workspaceId, productSpaceId: sessionProductSpaceId!, projectId: session.projectId! }
       : null,
   )
+  const projectPromptTemplates = projectPrompts.prompts
+  const projectPromptsLoadFailed = projectPrompts.loadFailed
+  const reloadProjectPrompts = projectPrompts.reload
+
+  // POO-421 B2: the CURRENT session behind a ref, for the composer callbacks
+  // below — a `[session]` dep re-created them (and with them the inputProps
+  // memo) on every streamed text delta, while they only ever read fields that
+  // do not change during streaming. Same discipline as openUsedSkillSessionRef
+  // and followUpSendGateRef below (POO-416 review fix 2).
+  const composerSessionRef = React.useRef(session)
+  composerSessionRef.current = session
 
   // POO-403 U4: the composer's 「创建技能…」 tail row asks the shell (via
   // the guided-create bus) to open a new session prefilled with the system
   // skill-creator mention — it no longer opens the skills view.
   const handleCreateSkillInChat = useCallback(() => {
-    const projectId = (session as { projectId?: string } | null)?.projectId
+    const projectId = (composerSessionRef.current as { projectId?: string } | null)?.projectId
     if (!projectId) return
     publishGuidedCreateInChat({ projectId, kind: 'skill' })
-  }, [session])
+  }, [])
 
   // POO-403 U4: 「新建常用提示词…」 joins the same guided-create flow —
   // kind 'prompt' (the system skill-creator opens with the prompt opening
   // line); the prompts view's create dialog is no longer the entry.
   const handleCreatePromptInChat = useCallback(() => {
-    const projectId = (session as { projectId?: string } | null)?.projectId
+    const projectId = (composerSessionRef.current as { projectId?: string } | null)?.projectId
     if (!projectId) return
     publishGuidedCreateInChat({ projectId, kind: 'prompt' })
-  }, [session])
+  }, [])
 
   // POO-293: a「已使用技能」name opens the skill's detail in the project
   // skills view — the same renderer-local bus the draft cards use. The event
   // carries the session's project binding so AppShell can scope-check it;
   // sessions without a projectId have no skills view to open.
+  // POO-416 review fix 2 (props audit): completed TurnCards skip re-render,
+  // so the frozen callback a card captured kept the session snapshot — a
+  // project binding landing after mount left the click silently inert
+  // (projectId stayed undefined in the frozen closure). Read the CURRENT
+  // session through a ref and keep a stable identity.
+  const openUsedSkillSessionRef = React.useRef(session)
+  openUsedSkillSessionRef.current = session
   const handleOpenUsedSkill = useCallback((skill: UsedSkill) => {
-    const projectId = (session as { projectId?: string } | null)?.projectId
+    const projectId = (openUsedSkillSessionRef.current as { projectId?: string } | null)?.projectId
     if (!projectId) return
     publishOpenUsedSkill({ projectId, skill })
-  }, [session])
+  }, [])
 
   // Input is only disabled when explicitly disabled (e.g., agent needs activation)
   // User can type during streaming - submitting will stop the stream and send
@@ -869,6 +944,79 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
   // Navigation for session branching
   const { navigate } = useNavigation()
+
+  // POO-416 review fix 2: completed TurnCards skip re-render, so the inline
+  // branch closure a card captured froze its session snapshot — the
+  // auto-generated title landing after mount made「分支」name branches from
+  // the STALE title. Read the CURRENT session / createSession / navigation /
+  // i18n through a ref (same discipline as chatReferenceOptionsRef) and keep
+  // a stable identity so the card's frozen reference is always current. The
+  // supportsBranching gate stays at the JSX call site so non-branching
+  // sessions still receive `undefined` (no BranchDropdown rendered).
+  const turnBranchStateRef = React.useRef({
+    session,
+    createSession: appShellContext?.onCreateSession,
+    navigate,
+    t,
+  })
+  turnBranchStateRef.current = {
+    session,
+    createSession: appShellContext?.onCreateSession,
+    navigate,
+    t,
+  }
+  const handleBranchTurn = React.useCallback(async (messageId: string, options?: { newPanel?: boolean }) => {
+    const { session, createSession, navigate, t } = turnBranchStateRef.current
+    // Belt-and-suspenders for a card frozen while the gate was open: if the
+    // session stopped supporting branching since, do nothing (the call-site
+    // gate + the comparator's onBranch check hide the affordance on the next
+    // ChatDisplay render anyway).
+    if (!session?.supportsBranching) return
+    try {
+      const child = await createSession(
+        session.workspaceId,
+        {
+          branchFromMessageId: messageId,
+          branchFromSessionId: session.id,
+          // POO-179: the branch name is persisted session
+          // metadata, so it stays the untranslated baseline
+          // form; localizing it here would freeze a
+          // translation into the session list forever.
+          name: `Branch of ${session.name || 'Untitled'}`,
+          // Keep branch on the same backend/provider by inheriting parent session settings.
+          llmConnection: session.llmConnection,
+          model: session.model,
+          permissionMode: session.permissionMode,
+          workingDirectory: session.workingDirectory,
+          enabledSourceSlugs: session.enabledSourceSlugs,
+        }
+      )
+      navigate(routes.view.allSessions(child.id), { newPanel: resolveBranchNewPanelOption(options) })
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : t('chat.failedToCreateBranch')
+      // POO-205 C6: coded project-binding errors map to
+      // their per-locale copy (the transport preserves
+      // the code; the raw message is the server's
+      // canonical zh-Hans text, not the user's locale).
+      const code = (error as { code?: unknown } | null)?.code
+      // Matching stays on the raw server error text; only the
+      // replacement guidance copy is localized.
+      const message = code === 'BRANCH_PROJECT_MISMATCH'
+        ? t('errors.branchProjectMismatch')
+        : code === 'prj_not_found'
+        // POO-205 C7a: branch source membership is
+        // re-proved server-side — reuse the projects
+        // panel's recovery copy (C1), no new key.
+        ? t('projectMembers.error.notFound')
+        : code === 'PROJECT_CONTEXT_UNAVAILABLE'
+        ? t('errors.projectContextUnavailable')
+        : rawMessage.includes('source and target providers must match')
+        || rawMessage.includes('same provider/backend')
+        ? t('chat.branchProviderMismatch')
+        : rawMessage
+      toast.error(t('toast.couldNotCreateBranch'), { description: message })
+    }
+  }, [])
 
   // Get isDark from useTheme hook for overlay theme
   // This accounts for scenic themes (like Haze) that force dark mode
@@ -1384,7 +1532,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   const lastMessageId = lastMessage?.id
   const lastMessageRole = lastMessage?.role
 
-  const pendingFollowUpAnnotations = useMemo<PendingFollowUpAnnotation[]>(() => {
+  const pendingFollowUpAnnotationsComputed = useMemo<PendingFollowUpAnnotation[]>(() => {
     if (!session?.messages?.length) return []
 
     const pending: PendingFollowUpAnnotation[] = []
@@ -1412,6 +1560,23 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
     return pending.sort((a, b) => a.createdAt - b.createdAt)
   }, [session?.messages])
+  // POO-421 B2: keep the derived list's IDENTITY when its content did not
+  // change. Every streamed text delta rebuilds `session.messages` (the
+  // streaming message grows), which recomputes this list into a deep-equal
+  // but fresh array — that would cascade through `followUpInputItems` and
+  // into the `inputProps` memo and re-render the composer per delta. The
+  // annotation-bearing message objects keep their identity across deltas, so
+  // comparing the derived FIELDS decides precisely: equal fields → previous
+  // reference, any real change → new reference.
+  const pendingFollowUpAnnotationsRef = React.useRef<PendingFollowUpAnnotation[]>([])
+  const pendingFollowUpAnnotations = useMemo<PendingFollowUpAnnotation[]>(() => {
+    const previous = pendingFollowUpAnnotationsRef.current
+    if (samePendingFollowUpAnnotations(previous, pendingFollowUpAnnotationsComputed)) {
+      return previous
+    }
+    pendingFollowUpAnnotationsRef.current = pendingFollowUpAnnotationsComputed
+    return pendingFollowUpAnnotationsComputed
+  }, [pendingFollowUpAnnotationsComputed])
 
   const followUpInputItems = useMemo(() => {
     return pendingFollowUpAnnotations.map((followUp, idx) => ({
@@ -1598,7 +1763,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
   // Handle message submission from InputContainer
   // Backend handles interruption and queueing if currently processing
-  const handleSubmit = (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+  // POO-421 B2: stable identity — `session` is read through composerSessionRef
+  // (it only contributes the id here, which does not change during streaming),
+  // and the remaining deps are individually stable across text deltas, so the
+  // inputProps memo below holds through a pure streaming storm.
+  const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+    const session = composerSessionRef.current
     const hasBaseMessage = message.trim().length > 0
     const followUpSection = formatFollowUpSection(pendingFollowUpAnnotations, {
       includeTopSeparator: hasBaseMessage,
@@ -1614,7 +1784,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     // verbatim. Skill mentions were resolved upstream; the expanded body is
     // an ordinary message (it may itself point at skills).
     const expandedMessage = isProjectSession
-      ? expandPromptInvocation(normalizedMessage, projectPrompts.prompts)
+      ? expandPromptInvocation(normalizedMessage, projectPromptTemplates)
       : normalizedMessage
 
     // Force stick-to-bottom when user sends a message
@@ -1658,14 +1828,22 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       if (!isStickToBottomRef.current) return
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     })
-  }
+  }, [onSendMessage, isProjectSession, projectPromptTemplates, pendingFollowUpAnnotations])
 
+  // POO-416 review fix 2 (props audit): same frozen-closure hazard as the
+  // branch handler — a completed card's follow-up「保存并发送」kept the send
+  // gate (session + disabled/connection flags) from its last render, so a
+  // flag flipping afterwards never reached the frozen copy. Read the current
+  // gate through a ref and keep a stable identity.
+  const followUpSendGateRef = React.useRef({ session, isInputDisabled, disableSend, connectionUnavailable, t })
+  followUpSendGateRef.current = { session, isInputDisabled, disableSend, connectionUnavailable, t }
   const handleSaveAndSendFollowUp = useCallback((_target: {
     messageId: string
     annotationId: string
     note: string
     selectedText: string
   }) => {
+    const { session, isInputDisabled, disableSend, connectionUnavailable, t } = followUpSendGateRef.current
     if (!session) return
 
     if (isInputDisabled || disableSend || connectionUnavailable) {
@@ -1681,11 +1859,14 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         detail: { sessionId: session.id },
       }))
     }, 0)
-  }, [session, isInputDisabled, disableSend, connectionUnavailable])
+  }, [])
 
   // Handle stop request from InputContainer
   // silent=true when redirecting (sending new message), silent=false when user clicks Stop button
-  const handleStop = (silent = false) => {
+  // POO-421 B2: stable identity — `session` comes from composerSessionRef and
+  // `t` is the only other dep; both stay put during pure text streaming.
+  const handleStop = useCallback((silent = false) => {
+    const session = composerSessionRef.current
     if (!session?.isProcessing) return
     window.electronAPI.cancelProcessing(session.id, silent).catch(error => {
       console.error('[ChatDisplay] Failed to cancel processing:', error)
@@ -1696,7 +1877,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         toast.error(t('toast.stopResponseFailed'))
       }
     })
-  }
+  }, [t])
 
   // Per-frame scroll compensation during input height animation
   // Only compensate when user is "stuck to bottom" - otherwise let them control their scroll position
@@ -1709,16 +1890,26 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   }, [])
 
   // Handle structured input responses (permissions, credentials, questions)
-  const handleStructuredResponse = (response: StructuredResponse): void | Promise<void> => {
+  // POO-421 B2: stable identity — the deps are the App-level request records
+  // and responder callbacks, which do not change during pure text streaming.
+  const handleStructuredResponse = useCallback((response: StructuredResponse): void | Promise<void> => {
     if ((response.type === 'permission' || response.type === 'admin_approval') && pendingPermission && onRespondToPermission) {
       if (response.type === 'permission') {
         const permResponse = response as PermissionResponse
+        // POO-425: forward response options (「以后都不再问」 sends
+        // `persistent: true`); browser_action keeps its digest/phase payload.
+        const options = (permResponse.browserActionDigest || permResponse.options)
+          ? {
+              ...(permResponse.browserActionDigest ? { browserActionDigest: permResponse.browserActionDigest, browserActionPhase: permResponse.browserActionPhase } : {}),
+              ...permResponse.options,
+            }
+          : undefined
         onRespondToPermission(
           pendingPermission.sessionId,
           pendingPermission.requestId,
           permResponse.allowed,
           permResponse.alwaysAllow,
-          permResponse.browserActionDigest ? {browserActionDigest:permResponse.browserActionDigest,browserActionPhase:permResponse.browserActionPhase} : undefined
+          options
         )
         return
       }
@@ -1747,7 +1938,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       return onRespondToQuestion(pendingQuestion.sessionId, { action: 'cancel', requestId: response.requestId })
         .then(() => undefined)
     }
-  }
+  }, [pendingPermission, onRespondToPermission, pendingCredential, onRespondToCredential, pendingQuestion, onRespondToQuestion])
 
   // Build structured input state from pending requests (permissions take priority)
   const structuredInput: StructuredInputState | undefined = React.useMemo(() => {
@@ -1777,9 +1968,18 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   }, [pendingPermission, pendingCredential, pendingQuestion])
 
   // Memoize turn grouping - avoids O(n) iteration on every render/keystroke
+  // POO-416 C3: the previous result feeds back into groupMessagesByTurn so
+  // turns with unchanged sources keep their object identity — that lets the
+  // TurnCard memo comparator (activities/response identity checks) skip every
+  // historical card during streaming instead of re-rendering the whole
+  // conversation per text delta.
+  const previousTurnsRef = React.useRef<Turn[]>([])
   const allTurns = React.useMemo(() => {
-    if (!session) return []
-    return groupMessagesByTurn(session.messages, { isSessionProcessing: session.isProcessing })
+    const nextTurns = session
+      ? groupMessagesByTurn(session.messages, { isSessionProcessing: session.isProcessing }, previousTurnsRef.current)
+      : []
+    previousTurnsRef.current = nextTurns
+    return nextTurns
   }, [session?.messages, session?.isProcessing])
 
   // Keep ref in sync for scroll handler
@@ -1885,10 +2085,20 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     return map
   }, [allTurns])
 
+  // POO-421 B2: the follow-up click targets (turn index map, turn list,
+  // visible count) are rebuilt per streamed text delta (`allTurns` recomputes
+  // from the growing messages array). Mirror them in a ref so both click
+  // handlers keep ONE identity across the storm — same read-latest-through-ref
+  // discipline as POO-416's stable adapters, and the handlers still always
+  // act on the current turn layout at click time.
+  const followUpTargetsRef = React.useRef({ assistantTurnIndexByMessageId, allTurns, visibleTurnCount })
+  followUpTargetsRef.current = { assistantTurnIndexByMessageId, allTurns, visibleTurnCount }
+
   const scrollToFollowUpTurn = useCallback((item: {
     messageId: string
     annotationId: string
   }) => {
+    const { assistantTurnIndexByMessageId, allTurns, visibleTurnCount } = followUpTargetsRef.current
     const targetTurnIndex = assistantTurnIndexByMessageId.get(item.messageId)
     if (targetTurnIndex == null) return
 
@@ -1925,12 +2135,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         void scrollToTurn()
       })
     }
-  }, [assistantTurnIndexByMessageId, allTurns, visibleTurnCount])
+  }, [])
 
   const handleFollowUpChipClick = useCallback((item: {
     messageId: string
     annotationId: string
   }, anchor?: { x: number; y: number }) => {
+    const { assistantTurnIndexByMessageId, allTurns, visibleTurnCount } = followUpTargetsRef.current
     const targetTurnIndex = assistantTurnIndexByMessageId.get(item.messageId)
     if (targetTurnIndex != null) {
       const ensureVisibleCount = allTurns.length - targetTurnIndex
@@ -1948,7 +2159,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       anchorY: anchor?.y,
       nonce: followUpOpenNonceRef.current,
     })
-  }, [assistantTurnIndexByMessageId, allTurns, visibleTurnCount])
+  }, [])
 
   const handleFollowUpIndexClick = useCallback((item: {
     messageId: string
@@ -1956,6 +2167,150 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   }) => {
     scrollToFollowUpTurn(item)
   }, [scrollToFollowUpTurn])
+
+  // POO-421 B2 (rule 05): ONE stable `inputProps` object for the composer.
+  // Every session event rebuilds the ChatDisplay render, so a fresh literal
+  // here re-rendered the memoized ChatInputZone on EVERY streamed text delta
+  // (9ms of commit work each) even though nothing in the composer changed.
+  // The deps list is exhaustive (react-hooks rule verifies it); the
+  // per-session values flow in as primitives or identity-shared references
+  // (labels, enabledSourceSlugs, llmConnection survive a delta spread), and
+  // the callbacks above are identity-stable across pure text streaming — so
+  // processing start/end, attachment/draft/skill/plus-panel changes, goal
+  // mode, enabled sources and working-directory edits all still recompute
+  // this object and re-render the composer exactly as before.
+  const inputProps = useMemo(() => ({
+    placeholder,
+    projectComposer: projectComposerMode,
+    disabled: isInputDisabled,
+    isProcessing: session?.isProcessing,
+    onAnimatedHeightChange: handleAnimatedHeightChange,
+    onSubmit: handleSubmit,
+    submitGate,
+    gateNotice,
+    onStop: handleStop,
+    textareaRef,
+    currentModel,
+    enabledModes,
+    structuredInput,
+    onStructuredResponse: handleStructuredResponse,
+    inputValue,
+    onInputChange,
+    attachmentsValue,
+    onAttachmentsChange,
+    elementReferencesValue,
+    onElementReferencesChange,
+    projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
+    onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
+    projectAssetMention,
+    // POO-205 C7b (P1-5): committed-scope PROJECT sessions
+    // (enterprise space sessions and, POO-269 UI-2b, personal
+    // project sessions) get NO personal scope surfaces — empty
+    // source/skill lists (no @ menu entries) and no pickers
+    // (FreeFormInput hides them when the callbacks are absent).
+    // Personal project-less sessions are untouched.
+    sources: isCommittedScopeSession ? [] : sources,
+    enabledSourceSlugs: session?.enabledSourceSlugs,
+    onSourcesChange: isCommittedScopeSession ? undefined : onSourcesChange,
+    skills: isCommittedScopeSession ? [] : skills,
+    // POO-306 D4: the callable-skill directory rides the NEW props —
+    // it never enters the `skills`/`sources` mention surfaces above.
+    composerSkills: isProjectSession ? projectCallableSkillsList : undefined,
+    // POO-306 D4 prop slot, POO-403 U4 semantics: the tail row now
+    // GUIDES a skill creation in chat (guided-create bus), it does
+    // not open the skills view.
+    onCreateSkill: isProjectSession ? handleCreateSkillInChat : undefined,
+    composerSkillsStatus: isProjectSession && projectCallableSkillsLoadFailed
+      ? { loadFailed: true, retry: reloadProjectCallableSkills }
+      : undefined,
+    // POO-305 D3: the prompt directory rides the same new-props
+    // discipline as composerSkills above.
+    promptTemplates: isProjectSession ? projectPromptTemplates : undefined,
+    // POO-305 D1/P2-1: the prompt directory's failure face mirrors
+    // composerSkillsStatus above — 暂不可用 + 重试 in the 「+」
+    // fourth layer when the LATEST load failed.
+    composerPromptsStatus: isProjectSession && projectPromptsLoadFailed
+      ? { loadFailed: true, retry: reloadProjectPrompts }
+      : undefined,
+    // POO-403 U4: 「新建常用提示词…」 joins the guided-create flow
+    // (kind 'prompt') instead of the prompts view's create dialog.
+    onCreatePrompt: isProjectSession && session?.projectId
+      ? handleCreatePromptInChat
+      : undefined,
+    workspaceId,
+    workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,
+    onWorkingDirectoryChange: isCommittedScopeSession ? undefined : onWorkingDirectoryChange,
+    disableSend: disableSend || connectionUnavailable,
+    connectionUnavailable,
+    isEmptySession: session?.messages.length === 0,
+    currentConnection: session?.llmConnection,
+    contextStatus: {
+      isCompacting: session?.currentStatus?.statusType === 'compacting',
+      inputTokens: session?.tokenUsage?.inputTokens,
+      contextWindow: session?.tokenUsage?.contextWindow,
+    },
+    followUpItems: followUpInputItems,
+    onFollowUpClick: handleFollowUpChipClick,
+    onFollowUpIndexClick: handleFollowUpIndexClick,
+  }), [
+    placeholder,
+    projectComposerMode,
+    isInputDisabled,
+    session?.isProcessing,
+    handleAnimatedHeightChange,
+    handleSubmit,
+    submitGate,
+    gateNotice,
+    handleStop,
+    textareaRef,
+    currentModel,
+    enabledModes,
+    structuredInput,
+    handleStructuredResponse,
+    inputValue,
+    onInputChange,
+    attachmentsValue,
+    onAttachmentsChange,
+    elementReferencesValue,
+    onElementReferencesChange,
+    isProjectSession,
+    projectAssetRefsValue,
+    onProjectAssetRefsChange,
+    projectAssetMention,
+    isCommittedScopeSession,
+    sources,
+    session?.enabledSourceSlugs,
+    onSourcesChange,
+    skills,
+    projectCallableSkillsList,
+    handleCreateSkillInChat,
+    handleCreatePromptInChat,
+    projectCallableSkillsLoadFailed,
+    reloadProjectCallableSkills,
+    projectPromptTemplates,
+    projectPromptsLoadFailed,
+    reloadProjectPrompts,
+    session?.projectId,
+    workspaceId,
+    workingDirectory,
+    onWorkingDirectoryChange,
+    disableSend,
+    connectionUnavailable,
+    session?.messages.length,
+    session?.llmConnection,
+    session?.currentStatus?.statusType,
+    session?.tokenUsage?.inputTokens,
+    session?.tokenUsage?.contextWindow,
+    followUpInputItems,
+    handleFollowUpChipClick,
+    handleFollowUpIndexClick,
+  ])
+
+  // POO-421 B2: stable kill-task adapter for the memoized ChatInputZone — the
+  // inline arrow re-created it per render and defeated the memo.
+  const handleKillTask = useCallback((taskId: string) => {
+    killTask(taskId, backgroundTasks.find(t => t.id === taskId)?.type ?? 'shell')
+  }, [killTask, backgroundTasks])
 
   // Compute if we should skip scroll-to-bottom (when search is active on session switch)
   // At render time, prevSessionIdForScrollRef still has the OLD session ID, so we can detect the switch
@@ -2274,8 +2629,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onLoadRelatedEntry={onLoadRelatedEntry}
                         // POO-304 (U3/D12): the row's item is a ProjectRefItem —
                         // adapted onto the loose chip callback shape.
-                        onOpenProjectAsset={(assetId, item) => onOpenProjectAsset?.(assetId, item)}
-                        onOpenProjectEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
+                        onOpenProjectAsset={handleOpenProjectAssetForTurn}
+                        onOpenProjectEntry={handleOpenProjectEntryForTurn}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.
                         chatTransferProgressByToolUseId={chatTransferProgressByToolUseId}
@@ -2289,53 +2644,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         compactMode={compactMode}
                         sendMessageKey={sendMessageKey}
                         openAnnotationRequest={openAnnotationRequest}
-                        onBranch={session?.supportsBranching ? async (messageId: string, options?: { newPanel?: boolean }) => {
-                          if (!session) return
-                          try {
-                            const child = await appShellContext.onCreateSession(
-                              session.workspaceId,
-                              {
-                                branchFromMessageId: messageId,
-                                branchFromSessionId: session.id,
-                                // POO-179: the branch name is persisted session
-                                // metadata, so it stays the untranslated baseline
-                                // form; localizing it here would freeze a
-                                // translation into the session list forever.
-                                name: `Branch of ${session.name || 'Untitled'}`,
-                                // Keep branch on the same backend/provider by inheriting parent session settings.
-                                llmConnection: session.llmConnection,
-                                model: session.model,
-                                permissionMode: session.permissionMode,
-                                workingDirectory: session.workingDirectory,
-                                enabledSourceSlugs: session.enabledSourceSlugs,
-                              }
-                            )
-                            navigate(routes.view.allSessions(child.id), { newPanel: resolveBranchNewPanelOption(options) })
-                          } catch (error) {
-                            const rawMessage = error instanceof Error ? error.message : t('chat.failedToCreateBranch')
-                            // POO-205 C6: coded project-binding errors map to
-                            // their per-locale copy (the transport preserves
-                            // the code; the raw message is the server's
-                            // canonical zh-Hans text, not the user's locale).
-                            const code = (error as { code?: unknown } | null)?.code
-                            // Matching stays on the raw server error text; only the
-                            // replacement guidance copy is localized.
-                            const message = code === 'BRANCH_PROJECT_MISMATCH'
-                              ? t('errors.branchProjectMismatch')
-                              : code === 'prj_not_found'
-                              // POO-205 C7a: branch source membership is
-                              // re-proved server-side — reuse the projects
-                              // panel's recovery copy (C1), no new key.
-                              ? t('projectMembers.error.notFound')
-                              : code === 'PROJECT_CONTEXT_UNAVAILABLE'
-                              ? t('errors.projectContextUnavailable')
-                              : rawMessage.includes('source and target providers must match')
-                              || rawMessage.includes('same provider/backend')
-                              ? t('chat.branchProviderMismatch')
-                              : rawMessage
-                            toast.error(t('toast.couldNotCreateBranch'), { description: message })
-                          }
-                        } : undefined}
+                        // POO-416 review fix 2: stable ref-reading handler —
+                        // a completed card's frozen identity stays current.
+                        onBranch={session?.supportsBranching ? handleBranchTurn : undefined}
                         onAddAnnotation={async (messageId, annotation) => {
                           if (!session) return
                           try {
@@ -2503,7 +2814,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             tasks={backgroundTasks}
             sessionId={session.id}
             sessionFolderPath={sessionFolderPath}
-            onKillTask={(taskId) => killTask(taskId, backgroundTasks.find(t => t.id === taskId)?.type ?? 'shell')}
+            onKillTask={handleKillTask}
             onInsertMessage={onInputChange}
             sessionLabels={session.labels}
             labels={labels}
@@ -2512,80 +2823,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             currentSessionStatus={session.sessionStatus || 'todo'}
             onSessionStatusChange={onSessionStatusChange}
             statusBanner={inputStatusBanner}
-            inputProps={{
-              placeholder,
-              projectComposer: projectComposerMode,
-              disabled: isInputDisabled,
-              isProcessing: session.isProcessing,
-              onAnimatedHeightChange: handleAnimatedHeightChange,
-              onSubmit: handleSubmit,
-              submitGate,
-              gateNotice,
-              onStop: handleStop,
-              textareaRef,
-              currentModel,
-              enabledModes,
-              structuredInput,
-              onStructuredResponse: handleStructuredResponse,
-              inputValue,
-              onInputChange,
-              attachmentsValue,
-              onAttachmentsChange,
-              elementReferencesValue,
-              onElementReferencesChange,
-              projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
-              onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
-              projectAssetMention,
-              // POO-205 C7b (P1-5): committed-scope PROJECT sessions
-              // (enterprise space sessions and, POO-269 UI-2b, personal
-              // project sessions) get NO personal scope surfaces — empty
-              // source/skill lists (no @ menu entries) and no pickers
-              // (FreeFormInput hides them when the callbacks are absent).
-              // Personal project-less sessions are untouched.
-              sources: isCommittedScopeSession ? [] : sources,
-              enabledSourceSlugs: session.enabledSourceSlugs,
-              onSourcesChange: isCommittedScopeSession ? undefined : onSourcesChange,
-              skills: isCommittedScopeSession ? [] : skills,
-              // POO-306 D4: the callable-skill directory rides the NEW props —
-              // it never enters the `skills`/`sources` mention surfaces above.
-              composerSkills: isProjectSession ? projectCallableSkills.skills : undefined,
-              // POO-306 D4 prop slot, POO-403 U4 semantics: the tail row now
-              // GUIDES a skill creation in chat (guided-create bus), it does
-              // not open the skills view.
-              onCreateSkill: isProjectSession ? handleCreateSkillInChat : undefined,
-              composerSkillsStatus: isProjectSession && projectCallableSkills.loadFailed
-                ? { loadFailed: true, retry: projectCallableSkills.reload }
-                : undefined,
-              // POO-305 D3: the prompt directory rides the same new-props
-              // discipline as composerSkills above.
-              promptTemplates: isProjectSession ? projectPrompts.prompts : undefined,
-              // POO-305 D1/P2-1: the prompt directory's failure face mirrors
-              // composerSkillsStatus above — 暂不可用 + 重试 in the 「+」
-              // fourth layer when the LATEST load failed.
-              composerPromptsStatus: isProjectSession && projectPrompts.loadFailed
-                ? { loadFailed: true, retry: projectPrompts.reload }
-                : undefined,
-              // POO-403 U4: 「新建常用提示词…」 joins the guided-create flow
-              // (kind 'prompt') instead of the prompts view's create dialog.
-              onCreatePrompt: isProjectSession && session.projectId
-                ? handleCreatePromptInChat
-                : undefined,
-              workspaceId,
-              workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,
-              onWorkingDirectoryChange: isCommittedScopeSession ? undefined : onWorkingDirectoryChange,
-              disableSend: disableSend || connectionUnavailable,
-              connectionUnavailable,
-              isEmptySession: session.messages.length === 0,
-              currentConnection: session.llmConnection,
-              contextStatus: {
-                isCompacting: session.currentStatus?.statusType === 'compacting',
-                inputTokens: session.tokenUsage?.inputTokens,
-                contextWindow: session.tokenUsage?.contextWindow,
-              },
-              followUpItems: followUpInputItems,
-              onFollowUpClick: handleFollowUpChipClick,
-              onFollowUpIndexClick: handleFollowUpIndexClick,
-            }}
+            inputProps={inputProps}
           />
           </div>
         </div>

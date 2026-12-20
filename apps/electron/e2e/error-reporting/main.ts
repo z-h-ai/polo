@@ -36,11 +36,32 @@
  *   purge below has something to purge — then the toggle goes off (purge +
  *   gate) and the queue directory must be gone.
  * - `queue-after`: the same config directory, ingest URL back on the
- *   receiver, toggle re-enabled. The purged queue must never arrive — the
- *   host checks that nothing of it survived on disk, then stays alive past
- *   the offline transport's startup retry and post-send drain so a surviving
- *   envelope would have had every chance to arrive — and a fresh capture
- *   must.
+ *    receiver, toggle re-enabled. The purged queue must never arrive — the
+ *    host checks that nothing of it survived on disk, then stays alive past
+ *    the offline transport's startup retry and post-send drain so a surviving
+ *    envelope would have had every chance to arrive — and a fresh capture
+ *    must.
+ * - `early` (POO-420 PERF2A-04): with the renderer SDK now behind a lazy
+ *    chunk, three captures happen on the LOGIN page — before the shell could
+ *    be ready and before the chunk can have loaded. The ordering is
+ *    constructive: one scripted evaluation arms three sequential timers (an
+ *    uncaught exception, then an unhandled rejection, then a
+ *    credential-carrying console.error), and the first capture triggers the
+ *    chunk's load, whose request the debugger's Fetch hold parks — a hold
+ *    that never fires fails the run (POO-420 review item 2). Each capture
+ *    must reach the receiver scrubbed (asserted by the runner), the console
+ *    line must print exactly once (the replay prints nothing), and no sign-in
+ *    ever happens.
+ * - `boundary` (POO-420 item B): once the shell is up (a signed-in
+ *    workbench), a component OUTSIDE any nested boundary is crashed — a
+ *    boolean `useState` updater that ALWAYS throws, dispatched on the React
+ *    fiber reached from a stable `data-testid` (an always-throwing updater is
+ *    required because React evaluates the updater eagerly and again during
+ *    render). React logs the boundary-caught error through `console.error`
+ *    BEFORE `RootErrorBoundary.componentDidCatch` runs, so the crash must
+ *    arrive at the receiver as exactly ONE event carrying the root boundary's
+ *    mechanism and component stack (the item-B `beforeSend` merge), and the
+ *    root crash fallback must render.
  *
  * Every wait is bounded and names what it waited for; the watchdog at the
  * bottom is the last resort, and the runner holds its own. Everything
@@ -51,8 +72,8 @@
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import log from 'electron-log/main'
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { Workspace } from '@polo-ai/core/types'
 import { readDiagTail, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { registerCoreRpcHandlers } from '@polo-ai/server-core/handlers/rpc'
@@ -297,8 +318,15 @@ async function click(selector: string): Promise<void> {
   `)
 }
 
-/** The renderer, on its login page: main.tsx module scope (the renderer Sentry init included) has run by now. */
-async function openRenderer(): Promise<void> {
+/** The renderer, on its login page: main.tsx module scope (the renderer's
+ * early error hooks included) has run by now. `options.beforeLoad` runs after
+ * the window exists and before the page loads — where the early mode parks
+ * the Sentry chunk requests; `options.onConsoleMessage` sees every console
+ * line (the early mode counts its marker's prints). */
+async function openRenderer(options: {
+  beforeLoad?: () => Promise<void>
+  onConsoleMessage?: (message: string) => void
+} = {}): Promise<void> {
   window = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -309,17 +337,22 @@ async function openRenderer(): Promise<void> {
   let rendererErrors = 0
   // Electron 39 passes one details object (the positional form is deprecated).
   window.webContents.on('console-message', (details) => {
+    options.onConsoleMessage?.(details.message)
     // Errors only, and not a flood: enough to see what the page complained about.
     if (details.level === 'error' && rendererErrors < 20) {
       rendererErrors += 1
       console.warn('[production-renderer]', details.message.slice(0, 300))
     }
   })
+  await options.beforeLoad?.()
   await window.loadFile(rendererHtmlPath)
   await waitForLoginPage()
 }
 
 async function waitForLoginPage(): Promise<void> {
+  // POO-420 A2: the renderer SDK no longer initializes at main.tsx module
+  // scope — what has run by now is the module scope with the error-reporting
+  // facade's early hooks installed.
   await waitForSelector('[data-testid="admin-login-step"]')
   // POO-401: the browser start button renders only after config discovery.
   await waitForSelector('[data-testid="admin-browser-login-start"]')
@@ -463,6 +496,199 @@ async function setReportingThroughProductionChannel(enabled: boolean): Promise<v
 async function throwRendererUncaught(secret: string): Promise<void> {
   // Outside any handler, so the renderer's global handlers capture it.
   await evaluate(`setTimeout(() => { throw new Error(${JSON.stringify(`renderer uncaught token=${secret} 验证码：${FAKE_VERIFICATION_CODE}`)}) })`)
+}
+
+/**
+ * PERF2A-04 — the early-error scenario (POO-420 A2): the renderer Sentry SDK
+ * no longer loads with the first screen; it loads once the shell is fully
+ * ready — or immediately, when something reports while it is absent. Here the
+ * renderer reports three captures while it is still on the LOGIN page (the
+ * app cannot be ready, so the lazy chunk is guaranteed not to have loaded —
+ * and the debugger's Fetch hold below keeps its requests parked regardless):
+ * an uncaught exception, an unhandled rejection and a credential-carrying
+ * `console.error`. The facade must queue all three, trigger the load, and
+ * replay them — scrubbed, with the global-handler mechanisms, in capture
+ * order (asserted by the runner); the console line must have printed ONCE
+ * (the replay goes through the SDK-wrapped console.error without printing a
+ * second time).
+ */
+const EARLY_UNCAUGHT_MARKER = 'e2e early uncaught'
+const EARLY_REJECTION_MARKER = 'e2e early rejection'
+const EARLY_CONSOLE_MARKER = 'e2e early console marker'
+const EARLY_UNCAUGHT_SECRET = 'e2e-early-token-0fedcba987654321'
+const EARLY_REJECTION_SECRET = 'e2e-early-password-hunter2-early'
+const EARLY_CONSOLE_SECRET = 'e2e-early-console-token-fedcba9876543210'
+
+/**
+ * The Fetch hold's url pattern: the renderer's Sentry lazy chunk, derived from
+ * the built renderer's Vite manifest (POO-420 review item 2). The former
+ * `*sentry*` pattern would park ANY request whose path merely contains
+ * "sentry"; the manifest names the exact chunk file
+ * (`assets/sentry-lazy-<hash>.js`), so only its fetch is held.
+ */
+function sentryLazyChunkPattern(): string {
+  const manifestPath = join(dirname(rendererHtmlPath), '.vite', 'manifest.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, { file?: string }>
+  const entry = Object.values(manifest).find(asset => typeof asset.file === 'string' && /sentry-lazy-[^/]*\.js$/.test(asset.file))
+  if (!entry?.file) throw new Error(`The renderer manifest has no sentry-lazy chunk entry: ${manifestPath}`)
+  return `*${entry.file}`
+}
+
+async function runEarly(): Promise<void> {
+  const chunkPattern = sentryLazyChunkPattern()
+  // Hold the renderer's Sentry lazy chunk request (Fetch.requestPaused), the
+  // way the perf harness holds the pinyin chunk. The hold is not decorative:
+  // the scenario's first capture is what TRIGGERS the SDK chunk's load, and
+  // the bounded check below fails the run unless the interception really
+  // parked that request (a no-op file-scheme interception is a failed run
+  // now, not a quietly weaker test).
+  const heldRequests = new Set<string>()
+  let debuggerAttached = false
+  const holdChunkRequests = async (): Promise<void> => {
+    const webContents = window!.webContents
+    webContents.debugger.attach('1.3')
+    await webContents.debugger.sendCommand('Fetch.enable', {
+      patterns: [{ urlPattern: chunkPattern, requestStage: 'Request' }],
+    })
+    debuggerAttached = true
+    webContents.debugger.on('message', (_event, method, params) => {
+      if (method !== 'Fetch.requestPaused') return
+      const requestId = (params as { requestId?: string } | undefined)?.requestId
+      if (requestId) {
+        heldRequests.add(requestId)
+        console.log(JSON.stringify({ event: 'error_reporting_e2e_early_chunk_held', requestId }))
+      }
+    })
+  }
+  let earlyConsolePrints = 0
+  await openRenderer({
+    beforeLoad: holdChunkRequests,
+    onConsoleMessage: (message) => {
+      if (message.includes(EARLY_CONSOLE_MARKER)) earlyConsolePrints += 1
+    },
+  })
+  // The three pre-load captures, in this order — the runner asserts this
+  // order on the receiver. The ordering is CONSTRUCTIVE (review item 2): one
+  // scripted evaluation arms three sequential timers, so the uncaught error
+  // fires before the rejection before the console.error, no matter how the
+  // individual executeJavaScript calls would have been scheduled. Each
+  // capture queues (the chunk is held above) and triggers the SDK load. The
+  // third timer sets a marker AFTER its console.error — the host below waits
+  // for that marker before releasing the chunk (review item 7), so all three
+  // captures are provably queued before the SDK load can complete.
+  await evaluate(`
+    (() => {
+      setTimeout(() => { throw new Error(${JSON.stringify(`${EARLY_UNCAUGHT_MARKER} token=${EARLY_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`)}) }, 0)
+      setTimeout(() => { Promise.reject(new Error(${JSON.stringify(`${EARLY_REJECTION_MARKER} password=${EARLY_REJECTION_SECRET}`)})) }, 40)
+      setTimeout(() => {
+        console.error(${JSON.stringify(`${EARLY_CONSOLE_MARKER} token=${EARLY_CONSOLE_SECRET} password=${EARLY_REJECTION_SECRET}`)})
+        window.__earlyE2eAllCapturesQueued = true
+      }, 80)
+    })()
+    true
+  `)
+
+  // Review item 2: the hold itself is asserted — if the first capture did not
+  // park the chunk request within this bounded wait, the scenario lost its
+  // "captured before the SDK load" premise and the run must fail.
+  await waitFor('the Sentry chunk request to be held by the debugger', () => heldRequests.size > 0, 10_000)
+
+  // Review item 7: do not release on the hold alone — wait until the THIRD
+  // timer has fired (its console.error queued) so releasing can never race
+  // ahead of the last pre-load capture.
+  await waitFor('the third early timer to fire (all three captures queued)', () =>
+    evaluate<boolean>('window.__earlyE2eAllCapturesQueued === true'), 10_000)
+
+  // Release the parked chunk requests so the load can complete and replay.
+  if (debuggerAttached) {
+    const webContents = window!.webContents
+    for (const requestId of heldRequests) {
+      await webContents.debugger.sendCommand('Fetch.continueRequest', { requestId }).catch(() => {})
+    }
+    await webContents.debugger.sendCommand('Fetch.disable').catch(() => {})
+    webContents.debugger.removeAllListeners('message')
+    webContents.debugger.detach()
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_early_released', held: heldRequests.size }))
+  }
+
+  await waitForEventAtReceiver('the early uncaught exception at the receiver', EARLY_UNCAUGHT_MARKER)
+  await waitForEventAtReceiver('the early unhandled rejection at the receiver', EARLY_REJECTION_MARKER)
+  await waitForEventAtReceiver('the early console.error at the receiver', EARLY_CONSOLE_MARKER)
+
+  if (earlyConsolePrints !== 1) {
+    throw new Error(`The early console line printed ${earlyConsolePrints} time(s); it must print exactly once (the replay prints nothing)`)
+  }
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_early_host_verified', earlyConsolePrints, heldChunkRequests: heldRequests.size }))
+}
+
+/**
+ * POO-420 item B — the boundary-crash scenario: crash a workbench component
+ * that sits under no nested boundary, and expect the ROOT boundary's
+ * fallback plus exactly one well-formed crash event at the receiver.
+ */
+const BOUNDARY_CRASH_MARKER = 'e2e root boundary crash'
+/** The zh-Hans copy of `errors.crash.title` (CrashFallback), the root boundary's fallback. */
+const CRASH_FALLBACK_TITLE = '出了点问题'
+
+/** The `data-testid`s of crashable workbench components, nearest-first. */
+const BOUNDARY_CRASH_TARGETS = ['home-directory-title', 'project-tab-name'] as const
+
+async function runBoundary(): Promise<void> {
+  await setControl({ login: 'accept', sync: 'ok' })
+  await openRenderer()
+  // The shell must be UP: a signed-in workbench (the root boundary wraps all
+  // of it, and the crash target lives in the workbench, not the login page).
+  await signInThroughProductionUi()
+  // Give the shell-ready idle callback time to load the renderer SDK, so the
+  // crash exercises the live capture path (the queued-replay path is covered
+  // by the real-SDK unit tests and yields the same event either way).
+  await new Promise(resolve => setTimeout(resolve, 3_000))
+
+  // Dispatch an ALWAYS-throwing boolean useState updater on the fiber reached
+  // from a stable testid. React evaluates the updater eagerly AND again
+  // during render, so it must throw every time; the throw during render is
+  // what the root boundary catches.
+  const dispatched = await evaluate<boolean>(`
+    (() => {
+      const thrower = () => { throw new Error(${JSON.stringify(BOUNDARY_CRASH_MARKER)}) }
+      for (const testId of ${JSON.stringify([...BOUNDARY_CRASH_TARGETS])}) {
+        const element = document.querySelector('[data-testid="' + testId + '"]')
+        if (!element) continue
+        const fiberKey = Object.keys(element).find((key) => key.startsWith('__reactFiber$'))
+        if (!fiberKey) continue
+        let fiber = element[fiberKey]
+        for (let hop = 0; hop < 12 && fiber; hop += 1) {
+          if (typeof fiber.type === 'function') {
+            let hook = fiber.memoizedState
+            for (let index = 0; index < 30 && hook; index += 1) {
+              if (hook.queue && typeof hook.queue.dispatch === 'function') {
+                hook.queue.dispatch(thrower)
+                return true
+              }
+              hook = hook.next
+            }
+          }
+          fiber = fiber.return
+        }
+      }
+      return false
+    })()
+  `)
+  if (!dispatched) {
+    throw new Error(`Could not dispatch the always-throwing updater from any of ${JSON.stringify(BOUNDARY_CRASH_TARGETS)}`)
+  }
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_boundary_dispatched' }))
+
+  // The root boundary's fallback must render (the crash was caught at the
+  // root, not swallowed or caught by a nested boundary).
+  await waitFor('the root crash fallback to render', () => evaluate<boolean>(
+    `document.body.textContent.includes(${JSON.stringify(CRASH_FALLBACK_TITLE)})`,
+  ))
+
+  // Exactly one well-formed crash event at the receiver (mechanism and
+  // component stack asserted by the runner on the recorded envelopes).
+  await waitForEventAtReceiver('the root boundary crash event at the receiver', BOUNDARY_CRASH_MARKER)
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_boundary_host_verified', marker: BOUNDARY_CRASH_MARKER }))
 }
 
 async function runReporting(): Promise<void> {
@@ -695,6 +921,8 @@ async function run(): Promise<void> {
     case 'unconfigured': await runUnconfigured(); break
     case 'queue-stage': await runQueueStage(); break
     case 'queue-after': await runQueueAfter(); break
+    case 'early': await runEarly(); break
+    case 'boundary': await runBoundary(); break
     default: throw new Error(`Unknown mode: ${mode}`)
   }
 

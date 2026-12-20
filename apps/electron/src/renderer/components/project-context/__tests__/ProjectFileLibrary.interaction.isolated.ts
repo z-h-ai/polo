@@ -209,6 +209,9 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
     configurable: true,
     value: {
       pcListCapabilities: async () => harness.capabilities,
+      // POO-385 F10: useBatchUpload subscribes on mount — this suite never
+      // drives batch uploads, so an unsubscribe-only stub suffices.
+      onPcUploadProgress: () => () => {},
       pcListAssets: async (input: Record<string, unknown>) => {
         if (harness.listDelayMs > 0) await sleep(harness.listDelayMs)
         harness.listCalls.push(input)

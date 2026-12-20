@@ -8,7 +8,7 @@ import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
-import { createAssistantBillingHooks } from '../runtime/assistant-billing'
+import { createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
 import { inferToolResultError } from './tool-result-error'
@@ -33,6 +33,7 @@ import { createProjectContextToolFacade } from '../project-context/tool-facade'
 // creation-time resolve saw an unassigned registry.
 import { resolveSessionProjectLocalDir, setProjectFolderAssignedNotifier } from '../project-context/local-files'
 import { FolderMemory } from '@polo-ai/shared/agent/core/local-access-scope'
+import type { RememberedGrantScope } from '@polo-ai/shared/agent/core/remembered-grants'
 // POO-331 S3 / D6: the app-decision token registry (main-process memory only)
 // and the chat-side install orchestration the user's choice executes through.
 import {
@@ -171,7 +172,7 @@ import {
   type Workspace,
   type WorkspaceInfo,
 } from '@polo-ai/shared/config'
-import type { ActiveSessionInfo, SessionProcessingStatus } from '@polo-ai/core/types'
+import type { ActiveSessionInfo, PermissionGrantOptions, SessionProcessingStatus } from '@polo-ai/core/types'
 import { loadWorkspaceConfig, migrateWorkspacePermissionModeDefaults } from '@polo-ai/shared/workspaces'
 import {
   // Session persistence functions
@@ -348,6 +349,12 @@ export const AGENT_FLAGS = {
  * declaration must not run its abort-less cleanup before that.
  */
 const CHAT_START_RESERVATION_WAIT_MS = 15_000
+
+// POO-424: bounded join for the quit-path finish of live chat billing runs.
+// Each finish HTTP call is bounded by the AdminClient deadline; this cap keeps
+// the whole quit wait well under a couple of seconds. Unfinished stragglers
+// stay journaled for the next startup sweep.
+const ASSISTANT_BILLING_FINISH_JOIN_MS = 2_500
 
 const MAX_ADMIN_REMEMBER_MINUTES = 60
 const MAX_ANNOTATIONS_PER_MESSAGE = 200
@@ -1056,6 +1063,15 @@ interface ManagedSession {
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
+  /**
+   * POO-424: billing runs this session started (assistant journal) that have
+   * not reached a terminal finish yet. Runtime-only — never persisted. One
+   * stable registry per session; every hooks object created through
+   * `assistantBillingFor` (turn transport, browser-fast suggests, host tools)
+   * tracks into it, so the stop / worker-exit / quit paths can finish exactly
+   * the runs this session still has open.
+   */
+  billingRuns?: AssistantBillingSessionRunRegistry
   /**
    * POO-265 U3a (decision E): the user's take-over / stop authority over the
    * assistant's browser use, for the CURRENT turn. Absent ≡ `mode: 'none'`.
@@ -1800,6 +1816,37 @@ export function createManagedSession(
 }
 
 /**
+ * POO-425 (rule 05, plan design point b): which scope persistent 「以后都不
+ * 再问」 grants belong to. A session bound to BOTH a product space and a
+ * project is a project session — grants key on 「空间+项目」 and the group
+ * label is FIXED at write time from the project context name (never
+ * re-resolved on list). Every other session scopes to its workspace.
+ * Exported pure so the derivation matrix is testable without a SessionManager.
+ */
+export interface RememberedGrantScopeSource {
+  workspace: { id: string; name: string }
+  productSpaceId?: string
+  projectId?: string
+  projectContext?: { name: string }
+}
+
+export function deriveRememberedGrantScope(managed: RememberedGrantScopeSource): RememberedGrantScope {
+  if (managed.productSpaceId && managed.projectId) {
+    return {
+      kind: 'project',
+      productSpaceId: managed.productSpaceId,
+      projectId: managed.projectId,
+      label: managed.projectContext?.name ?? managed.projectId,
+    }
+  }
+  return {
+    kind: 'workspace',
+    workspaceId: managed.workspace.id,
+    label: managed.workspace.name,
+  }
+}
+
+/**
  * Resolve supportsBranching for a managed session.
  * Prefers the live agent instance; falls back to true for all backends.
  */
@@ -2448,7 +2495,7 @@ export class SessionManager implements ISessionManager {
       persistGoalMetadataCold: async (sessionId, goal, history, revision) => {
         const managed = managedOf(sessionId)
         if (!managed) return
-        await updateSessionMetadata(managed.workspace.rootPath, sessionId, {
+        await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, {
           goal,
           goalHistory: history.slice(-GOAL_HISTORY_LIMIT),
           goalProjectionRevision: revision,
@@ -2731,7 +2778,27 @@ export class SessionManager implements ISessionManager {
         && getAdminUrl() === adminOrigin && !isRuntimeOfflineReadOnly()
         && getLlmConnection(connection.slug)?.managedBy === 'admin'
         && this.sessions.get(managed.id) === managed
-    })
+    }, this.sessionBillingRuns(managed))
+  }
+
+  /** POO-424: the session's one stable billing-run registry. Hooks objects are
+   * created per turn/request; the runs they open must stay finishable from the
+   * session lifecycle (stop, worker exit, quit). */
+  private sessionBillingRuns(managed: ManagedSession): AssistantBillingSessionRunRegistry {
+    return managed.billingRuns ??= new AssistantBillingSessionRunRegistry()
+  }
+
+  /** POO-424: best-effort terminal finish of every billing run a session still
+   * has open. Never breaks the stop/exit/quit flow: the registry never throws
+   * and a missing registry is a no-op. Fire-and-forget. */
+  private finishSessionBillingRuns(managed: ManagedSession, status: AssistantBillingFinishStatus): void {
+    const runs = managed.billingRuns
+    if (!runs || runs.activeRunIds().length === 0) return
+    const sessionId = managed.id
+    void runs.finishAll(status).then(closed => {
+      const stillOpen = runs.activeRunIds().length
+      if (stillOpen > 0) sessionLog.warn(`Finished ${closed.length} billing run(s) as '${status}' for session ${sessionId}; ${stillOpen} left open for the next sweep`)
+    }).catch(() => {})
   }
 
   /**
@@ -2867,7 +2934,7 @@ export class SessionManager implements ISessionManager {
   private readonly browserLocalSessionGrants = new BrowserLocalSessionGrants()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access'
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access' | 'computer_search' | 'catastrophic_command'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
@@ -2875,6 +2942,9 @@ export class SessionManager implements ISessionManager {
      *  card, scope 'turnAndSession'); only such a card may pass an
      *  alwaysAllow response through to the authorization. */
     offersSessionGrant?: boolean
+    /** POO-425 (rule 05): which remember levels the card offered. A
+     *  `persistent` response is honored ONLY when `grant.project === true`. */
+    grant?: PermissionGrantOptions
   }> = new Map()
   // POO-286: first-publish confirmation gates (one per session; the gate holds
   // its pending requests by requestId, so parallel publish calls are safe).
@@ -2967,6 +3037,18 @@ export class SessionManager implements ISessionManager {
     setProjectFolderAssignedNotifier((productSpaceId, projectId) => {
       return this.backfillProjectLocalDir(productSpaceId, projectId)
     })
+    // POO-424 (review F4): the billing module's 30 s recover tick re-attempts
+    // stop finishes that were requested but never acknowledged (transient
+    // network failure at stop time), so a stopped turn still reaches its
+    // terminal finish within BILL-STOP-01's 60 s without a new stop. The
+    // subscription is module-level: the newest SessionManager instance owns it.
+    setAssistantBillingRecoverTickSubscriber(() => {
+      for (const managed of this.sessions.values()) {
+        const runs = managed.billingRuns
+        if (!runs || runs.pendingFinishEntries().length === 0) continue
+        void runs.retryPendingFinishes().catch(() => {})
+      }
+    })
   }
 
   /**
@@ -3046,7 +3128,7 @@ export class SessionManager implements ISessionManager {
     toolName: string;
     command?: string;
     description: string;
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
     appName?: string;
     reason?: string;
     impact?: string;
@@ -3058,19 +3140,25 @@ export class SessionManager implements ISessionManager {
     /** POO-365: 'local_folder_access' only — the folder memory keys + display paths. */
     folderKeys?: string[];
     folderPaths?: string[];
+    /** POO-425: structured card subject + offered remember levels, passed through verbatim. */
+    subject?: import('@polo-ai/core/types').PermissionSubject;
+    grant?: PermissionGrantOptions;
   }): void {
     if (this.isOwnedCliSession(managed)) {
       managed.agent?.respondToPermission(request.requestId, false, false)
       return
     }
-    // POO-365 (rule 11) — second line of defense: a folder card must never
-    // render for an unattended session even if an agent-side capability bit
-    // slipped (turn source flipped mid-turn, in-process Task subagent …).
-    // The agent resolves the request as denied and answers the model with the
+    // POO-365 (rule 11) — second line of defense: an asking card (folder /
+    // whole-computer search / catastrophic command) must never render for an
+    // unattended session even if an agent-side capability bit slipped (turn
+    // source flipped mid-turn, in-process Task subagent …). The agent
+    // resolves the request as denied and answers the model with the
     // unattended guidance; nothing reaches the renderer.
-    if (request.type === 'local_folder_access'
+    if ((request.type === 'local_folder_access'
+      || request.type === 'computer_search'
+      || request.type === 'catastrophic_command')
       && !computeLocalFolderAskingEligibility(managed.activeTurnSource, managed.hidden, managed.systemPromptPreset === 'mini')) {
-      sessionLog.info(`Local folder access request auto-denied for unattended session ${managed.id} (source=${managed.activeTurnSource ?? 'unknown'}, hidden=${managed.hidden ?? false}, mini=${managed.systemPromptPreset === 'mini'})`)
+      sessionLog.info(`${request.type} request auto-denied for unattended session ${managed.id} (source=${managed.activeTurnSource ?? 'unknown'}, hidden=${managed.hidden ?? false}, mini=${managed.systemPromptPreset === 'mini'})`)
       managed.agent?.respondToPermission(request.requestId, false, false)
       return
     }
@@ -3102,6 +3190,7 @@ export class SessionManager implements ISessionManager {
       sessionId: managed.id,
       type: request.type,
       commandHash: effectiveCommandHash,
+      grant: request.grant,
     })
 
     if (request.type === 'admin_approval' && effectiveCommandHash && this.hasActiveAdminRememberApproval(managed.id, effectiveCommandHash)) {
@@ -8040,6 +8129,14 @@ export class SessionManager implements ISessionManager {
       } catch (error) {
         sessionLog.warn(`Scope guard: failed to attach folder memory for session ${managed.id}:`, error)
       }
+      // POO-425 (rule 05): bind the project/workspace scope persistent
+      // 「以后都不再问」 grants belong to. Best-effort — a failure must not
+      // break agent creation (the agent then simply has no persistent memory).
+      try {
+        createdAgent.setRememberedGrantScope(deriveRememberedGrantScope(managed))
+      } catch (error) {
+        sessionLog.warn(`Scope guard: failed to bind remembered-grant scope for session ${managed.id}:`, error)
+      }
       try {
         const projectLocalDir = await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)
         // POO-375 (P3 review): while we awaited the resolver, a concurrent
@@ -8440,7 +8537,7 @@ export class SessionManager implements ISessionManager {
         toolName: string;
         command?: string;
         description: string;
-        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
+        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command';
         appName?: string;
         reason?: string;
         impact?: string;
@@ -8453,6 +8550,9 @@ export class SessionManager implements ISessionManager {
         /** POO-365: 'local_folder_access' only — folder memory keys + display paths, passed through. */
         folderKeys?: string[];
         folderPaths?: string[];
+        /** POO-425: structured subject + offered remember levels, passed through verbatim. */
+        subject?: import('@polo-ai/core/types').PermissionSubject;
+        grant?: import('@polo-ai/core/types').PermissionGrantOptions;
       }) => {
         this.handleAgentPermissionRequest(managed, request)
       })
@@ -9540,8 +9640,7 @@ export class SessionManager implements ISessionManager {
       delete managed.sharedUrl
       delete managed.sharedId
       delete managed.sharedWriteToken
-      const workspaceRootPath = managed.workspace.rootPath
-      await updateSessionMetadata(workspaceRootPath, sessionId, {
+      await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, {
         sharedUrl: undefined,
         sharedId: undefined,
         sharedWriteToken: undefined,
@@ -9743,8 +9842,7 @@ export class SessionManager implements ISessionManager {
 
     // Persist changes
     if (needsPersist) {
-      const workspaceRootPath = managed.workspace.rootPath
-      await updateSessionMetadata(workspaceRootPath, sessionId, updates, this.sessionStorage)
+      await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, updates, this.sessionStorage)
       this.emitUnreadSummaryChanged()
     }
   }
@@ -9759,9 +9857,8 @@ export class SessionManager implements ISessionManager {
       managed.hasUnread = true
       managed.lastReadMessageId = undefined
       // Persist to disk
-      const workspaceRootPath = managed.workspace.rootPath
       await updateSessionMetadata(
-        workspaceRootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         { hasUnread: true, lastReadMessageId: undefined },
         this.sessionStorage,
@@ -9807,7 +9904,7 @@ export class SessionManager implements ISessionManager {
       managed.hasUnread = false
       updates.push(
         updateSessionMetadata(
-          managed.workspace.rootPath,
+          this.storeRootForManaged(managed),
           managed.id,
           { hasUnread: false },
           this.sessionStorage,
@@ -10041,7 +10138,7 @@ export class SessionManager implements ISessionManager {
         updates.llmConnection = connection
       }
       await updateSessionMetadata(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         updates,
         this.sessionStorage,
@@ -10401,6 +10498,12 @@ export class SessionManager implements ISessionManager {
     // If processing is in progress, force-abort via Query.close() and wait for cleanup
     if (managed.isProcessing && managed.agent) {
       managed.agent.forceAbort(AbortReason.UserStop)
+      // POO-424 (review F2): this abort point is the deletion's LAST chance to
+      // terminal-finish the session's billing runs — onProcessingStopped
+      // early-returns for a deleted session and the quit path only iterates
+      // live ones. 'cancelled', like the user stop this deletion rides on;
+      // idempotent (a stop that already finished the run is a no-op).
+      this.finishSessionBillingRuns(managed, 'cancelled')
       // Brief wait for the query to finish tearing down before we delete session files.
       // Prevents file corruption from overlapping writes during rapid delete operations.
       await new Promise(resolve => setTimeout(resolve, 100))
@@ -12364,6 +12467,15 @@ export class SessionManager implements ISessionManager {
     // Stop host-side model transport before awaiting durable question cleanup.
     managed.browserFastAbortController?.abort()
 
+    // POO-424 BILL-STOP-01: a user stop must also close the billing runs this
+    // session still has open. The credential proxy completes each interrupted
+    // request honestly, but its settlement can sit in the server-side pending
+    // poll for hours — finish 'cancelled' (user-initiated stop) now so the run
+    // leaves the per-user+space in-flight admission limit. Covers both the
+    // running-turn stop below and a stop landing on an idle session with an
+    // aborted suggest in flight; idempotent (double finishes are no-ops).
+    this.finishSessionBillingRuns(managed, 'cancelled')
+
     // A pending question cannot survive a user stop. This must run BEFORE the
     // isProcessing early-return: the QuestionRequested handoff already flipped
     // isProcessing to false, so "stop while a question is pending" would
@@ -12384,6 +12496,10 @@ export class SessionManager implements ISessionManager {
       // or a completion notice. When a question WAS pending, the cleanup
       // above already broadcast question_resolved — stay silent.
       if (!silent && !hadPendingQuestion) {
+        // Pending deltas must land before the turn's terminal events —
+        // otherwise the renderer sees a text_delta for an already-finalized
+        // turn and spawns a stray fragment message.
+        this.flushDelta(sessionId, managed.workspace.id)
         this.sendEvent({ type: 'interrupted', sessionId }, managed.workspace.id)
       }
       return // Not processing, nothing to cancel
@@ -12459,6 +12575,8 @@ export class SessionManager implements ISessionManager {
         statusType: 'response_interrupted',
       }
       managed.messages.push(interruptedMessage)
+      // POO-421: flush pending deltas BEFORE the terminal event — a delta landing after `interrupted` spawns a stray fragment card in the renderer.
+      this.flushDelta(sessionId, managed.workspace.id)
       this.sendEvent({
         type: 'interrupted',
         sessionId,
@@ -12468,6 +12586,8 @@ export class SessionManager implements ISessionManager {
       }, managed.workspace.id)
     } else {
       // Still send interrupted event but without the message (for UI state update)
+      // POO-421: flush pending deltas BEFORE the terminal event — a delta landing after `interrupted` spawns a stray fragment card in the renderer.
+      this.flushDelta(sessionId, managed.workspace.id)
       this.sendEvent({
         type: 'interrupted',
         sessionId,
@@ -12810,6 +12930,16 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-424: a turn that did not complete normally leaves its in-flight
+    // billing runs interrupted — close them so they stop occupying the
+    // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
+    // usually already done by cancelProcessing — idempotent), 'error'/'timeout'
+    // are abnormal ends ('unknown'). NORMAL COMPLETION IS DELIBERATELY NOT
+    // WIRED HERE: completed runs finish through the existing settlement path
+    // exactly as before (BILL-STOP-05); a typed worker-exit failure is handled
+    // at its event (see the typed_error case).
+    if (reason === 'interrupted') this.finishSessionBillingRuns(managed, 'cancelled')
+    else if (reason === 'error' || reason === 'timeout') this.finishSessionBillingRuns(managed, 'unknown')
     // POO-247: an 'error' cleanup is a turn that ended in failure — every
     // caller of this path (chat-loop exceptions, pre-chat bootstrap failures,
     // replay failures) must leave the failure marked so the next prompt
@@ -12861,7 +12991,7 @@ export class SessionManager implements ISessionManager {
         if (!managed.hasUnread) {
           managed.hasUnread = true
           await updateSessionMetadata(
-            managed.workspace.rootPath,
+            this.storeRootForManaged(managed),
             sessionId,
             { hasUnread: true },
             this.sessionStorage,
@@ -13194,7 +13324,9 @@ export class SessionManager implements ISessionManager {
     // converted to a denial inside the gate.
     const publishMeta = this.pendingPermissionRequests.get(requestId)
     if (publishMeta?.type === 'publish_confirm') {
-      if (publishMeta.sessionId !== sessionId || alwaysAllow || options?.rememberForMinutes !== undefined) return false
+      // POO-425: publish confirmations never remember — reject the persistent
+      // answer the same way as alwaysAllow (plan design point a).
+      if (publishMeta.sessionId !== sessionId || alwaysAllow || options?.rememberForMinutes !== undefined || options?.persistent === true) return false
       const resolved = this.assistantPublishConfirmations.get(sessionId)?.resolve(requestId, allowed) ?? false
       if (resolved) this.pendingPermissionRequests.delete(requestId)
       return resolved
@@ -13203,6 +13335,7 @@ export class SessionManager implements ISessionManager {
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
       if (!browserMeta || browserMeta.sessionId !== sessionId || !browserMeta.browserScope
         || options?.rememberForMinutes !== undefined
+        || options?.persistent === true
         || options?.browserActionDigest !== browserMeta.actionDigest) return false
       // POO-378 rules 10/12: an alwaysAllow response only passes through for
       // an APPROVAL on a card that OFFERED the session grant (clean local
@@ -13240,7 +13373,15 @@ export class SessionManager implements ISessionManager {
       }
 
       sessionLog.info(`Permission response for ${requestId}: allowed=${allowed}, alwaysAllow=${alwaysAllow}`)
-      managed.agent.respondToPermission(requestId, allowed, alwaysAllow)
+      // POO-425 (rule 05): `persistent` survives ONLY on a card that actually
+      // offered the project level — anything else (no metadata, legacy card,
+      // admin approval) degrades to a session-level answer before the agent
+      // sees it. The agent re-checks the request's own grant as the second gate.
+      const projectOffered = requestMeta?.grant?.project === true
+      const effectiveOptions = options?.persistent === true && !projectOffered
+        ? { ...options, persistent: undefined }
+        : options
+      managed.agent.respondToPermission(requestId, allowed, alwaysAllow, effectiveOptions)
       return true
     } else {
       sessionLog.warn(`Cannot respond to permission - no agent for session ${sessionId}`)
@@ -17245,6 +17386,13 @@ export class SessionManager implements ISessionManager {
         // retries with a fresh one).
         managed.lastTurnFailure = { code: event.error.code, at: Date.now() }
 
+        // POO-424 BILL-STOP-03: the session worker died mid-turn — every model
+        // request it had in flight is orphaned (its transport can never be
+        // observed again). Finish those runs 'unknown' now instead of letting
+        // them hold in-flight admission slots until the admin timeout
+        // settlement; the request-level receipts stay journaled as before.
+        if (event.error.code === 'session_worker_exited') this.finishSessionBillingRuns(managed, 'unknown')
+
         // Build rich error message with all diagnostic fields for persistence and UI display
         const typedErrorMessage: Message = {
           id: generateMessageId(),
@@ -17585,7 +17733,10 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Flush any pending deltas for a session (sends batched IPC event)
-   * Called on timer or when streaming ends (text_complete)
+   * Called on the 50 ms batch timer, when streaming ends (text_complete), and
+   * in cancelProcessing before each `interrupted` (POO-421: pending deltas
+   * must land before the turn's terminal events, or the renderer sees a
+   * text_delta for an already-finalized turn and spawns a stray fragment).
    */
   private flushDelta(sessionId: string, workspaceId: string): void {
     // Clear the timer
@@ -18280,6 +18431,17 @@ export class SessionManager implements ISessionManager {
   async cleanup(): Promise<void> {
     sessionLog.info('Cleaning up resources...')
     for (const managed of this.sessions.values()) managed.browserFastAbortController?.abort()
+    // POO-424 BILL-STOP-04 (quit leg): best-effort finish every live chat
+    // billing run 'unknown' before teardown, with a short bounded join — quit
+    // is never blocked meaningfully, and whatever does not land in time stays
+    // journaled for the next startup sweep. Ordering (review F7): the
+    // synchronous aborts above run first — cleanup's first act must remain
+    // aborting every live turn — then THIS bounded finish join (≤2.5 s cap),
+    // and only then the decider drain below. The join deliberately precedes
+    // the drain: it is bounded and fast, while the decider disposal can wait
+    // on in-flight suggests; finishing the runs first keeps the quit path
+    // inside BILL-STOP-01's terminal budget even when that drain is slow.
+    await this.finishAllLiveBillingRuns('unknown')
     // Original receipt work remains owned until it is durably staged/settled.
     // Shutdown must not exit while a timed-out suggest is still cleaning up.
     const browserOwners = new Set(this.browserFastDeciders)
@@ -18341,6 +18503,36 @@ export class SessionManager implements ISessionManager {
     // manager after shutdown. The seam accepts null (unregister).
     setProjectFolderAssignedNotifier(null)
 
+    // POO-424 (round-2 review M6): release the billing module's recover-tick
+    // subscription too — same POO-375 convention. Without this, the 30 s tick
+    // keeps invoking a closure over THIS cleaned-up instance after shutdown
+    // (the newest SessionManager instance owns the module-level seam).
+    setAssistantBillingRecoverTickSubscriber(undefined)
+
     sessionLog.info('Cleanup complete')
+  }
+
+  /** POO-424: bounded best-effort terminal finish for every live billing run
+   * of every live session (quit path). The join is capped so quit never blocks
+   * meaningfully; stragglers keep their journal entries for the startup sweep.
+   * Never throws. */
+  private async finishAllLiveBillingRuns(status: AssistantBillingFinishStatus): Promise<void> {
+    const registries = [...new Set([...this.sessions.values()]
+      .map(session => session.billingRuns)
+      .filter((runs): runs is AssistantBillingSessionRunRegistry => !!runs && runs.activeRunIds().length > 0))]
+    if (registries.length === 0) return
+    const total = registries.reduce((sum, runs) => sum + runs.activeRunIds().length, 0)
+    const deadline = new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ASSISTANT_BILLING_FINISH_JOIN_MS)
+      timer.unref?.()
+    })
+    await Promise.race([
+      deadline,
+      Promise.allSettled(registries.map(runs => runs.finishAll(status))),
+    ])
+    const remaining = registries.reduce((sum, runs) => sum + runs.activeRunIds().length, 0)
+    if (remaining > 0) {
+      sessionLog.warn(`Quit finish: closed ${total - remaining}/${total} live billing run(s) as '${status}'; ${remaining} left for the startup sweep`)
+    }
   }
 }

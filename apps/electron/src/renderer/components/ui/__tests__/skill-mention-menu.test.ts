@@ -145,11 +145,18 @@ function renderCompositionHarness() {
   const rect = () => ({ left: 10, top: 620, right: 210, bottom: 636, width: 200, height: 16, x: 10, y: 620, toJSON: () => ({}) }) as unknown as DOMRect
 
   function Harness() {
+    // Real-handle parity (POO-414 review): mid-composition the handle's
+    // committed value/selectionStart DON'T move — RichTextInput updates them
+    // only on confirmed frames, while the composing frame lives in the DOM
+    // and is visible ONLY through getRenderedInput. (The old harness wrote
+    // the frame into value, which no real handle does.)
+    const composingRef = useRef({ value: '', caret: 0 })
     const inputRef = useRef<SkillMentionInputElement>({
       value: '',
       selectionStart: 0,
       getBoundingClientRect: rect,
       getCaretRect: rect,
+      getRenderedInput: () => ({ value: composingRef.current.value, selectionStart: composingRef.current.caret }),
     })
     // The `$` hook drives the panel from its own state; the composition
     // companion mirrors the composer's FreeFormInput wiring exactly.
@@ -161,7 +168,9 @@ function renderCompositionHarness() {
         onChange: () => {},
         onInput: () => { throw new Error('regular onInput must stay suppressed during composition') },
         onCompositionInput: (value: string, caret: number) => {
-          inputRef.current = { ...inputRef.current, value, selectionStart: caret }
+          // The editor drew the frame (DOM); the handle's committed refs stay
+          // behind — the hook feed is the companion's only job.
+          composingRef.current = { value, caret }
           inline.handleInputChange(value, caret)
           setTick(t => t + 1)
         },

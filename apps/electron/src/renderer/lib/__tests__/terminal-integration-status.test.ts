@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { createInstance } from 'i18next'
-import { LOCALE_REGISTRY } from '@polo-ai/shared/i18n/registry'
+import { STATIC_LOCALE_MESSAGES } from '@polo-ai/shared/i18n'
 import type {
   TerminalIntegrationErrorCode,
   TerminalIntegrationStatus,
@@ -37,13 +37,13 @@ describe('terminal integration status i18n', () => {
       'not_installed',
     ]
 
-    for (const [language, locale] of Object.entries(LOCALE_REGISTRY)) {
+    for (const [language, messages] of Object.entries(STATIC_LOCALE_MESSAGES)) {
       const instance = createInstance()
       await instance.init({
         lng: language,
         fallbackLng: false,
         interpolation: { escapeValue: false },
-        resources: { [language]: { translation: locale.messages } },
+        resources: { [language]: { translation: messages } },
       })
       for (const code of codes) {
         const message = getTerminalIntegrationStatusMessage(
@@ -66,7 +66,7 @@ describe('terminal integration status i18n', () => {
       fallbackLng: false,
       interpolation: { escapeValue: false },
       resources: {
-        'zh-Hans': { translation: LOCALE_REGISTRY['zh-Hans'].messages },
+        'zh-Hans': { translation: STATIC_LOCALE_MESSAGES['zh-Hans'] },
       },
     })
     const message = getTerminalIntegrationStatusMessage(
@@ -88,13 +88,13 @@ describe('terminal integration status i18n', () => {
       'ipc_failed',
     ]
 
-    for (const [language, locale] of Object.entries(LOCALE_REGISTRY)) {
+    for (const [language, messages] of Object.entries(STATIC_LOCALE_MESSAGES)) {
       const instance = createInstance()
       await instance.init({
         lng: language,
         fallbackLng: false,
         interpolation: { escapeValue: false },
-        resources: { [language]: { translation: locale.messages } },
+        resources: { [language]: { translation: messages } },
       })
       for (const errorCode of codes) {
         const message = getTerminalIntegrationErrorMessage({
@@ -115,9 +115,9 @@ describe('terminal integration status i18n', () => {
 })
 
 it('a timed-out shell probe explains that the bundled CLI is present and the command check is unconfirmed', async () => {
-  for (const [language, locale] of Object.entries(LOCALE_REGISTRY)) {
+  for (const [language, messages] of Object.entries(STATIC_LOCALE_MESSAGES)) {
     const instance = createInstance()
-    await instance.init({ lng: language, fallbackLng: false, resources: { [language]: { translation: locale.messages } } })
+    await instance.init({ lng: language, fallbackLng: false, resources: { [language]: { translation: messages } } })
     const value = { ...status('repair_required'), shellCheck: { status: 'timeout' as const, timeoutMs: 4000 } }
     const message = getTerminalIntegrationStatusMessage(value, instance.t)
     expect(message).toBe(instance.t('settings.terminalFeatures.status.shellTimeout'))

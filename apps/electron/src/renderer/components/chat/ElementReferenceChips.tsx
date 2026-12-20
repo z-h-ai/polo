@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { MousePointerClick, X } from 'lucide-react'
 import type { WebElementReference } from '@polo-ai/core/types'
 import {
   Dialog,
@@ -60,7 +60,7 @@ export function ElementReferenceChips({ references, mode, onRemove }: {
               onClick={() => setPreview(reference)}
               className="inline-flex min-w-0 items-center gap-1 text-left transition-colors hover:text-foreground"
             >
-              <Icons.MousePointerClick className="h-3 w-3 shrink-0 text-accent" aria-hidden="true" />
+              <MousePointerClick className="h-3 w-3 shrink-0 text-accent" aria-hidden="true" />
               <span className="truncate">{elementReferenceChipLabel(reference)}</span>
             </button>
             {mode === 'draft' && onRemove && (
@@ -71,7 +71,7 @@ export function ElementReferenceChips({ references, mode, onRemove }: {
                 onClick={() => onRemove(reference.id)}
                 className="shrink-0 rounded-full text-muted-foreground transition-colors hover:text-foreground"
               >
-                <Icons.X className="h-3 w-3" aria-hidden="true" />
+                <X className="h-3 w-3" aria-hidden="true" />
               </button>
             )}
           </span>

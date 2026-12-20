@@ -154,4 +154,16 @@ describe('admin preload RPC chain', () => {
 
     expect(calls).toEqual([[RPC_CHANNELS.admin.REFRESH_BILLING, input]])
   })
+
+  it('POO-415: forwards the compute-selection warm-up to its channel with no arguments', async () => {
+    const invoke = mock(async () => ({ prefetched: true }))
+    const on = mock(() => () => {})
+    const api = buildAdminPreloadApi({ invoke, on })
+
+    await api.adminValidate()
+    await api.adminPrefetchComputeSelection()
+
+    expect(invoke).toHaveBeenNthCalledWith(1, RPC_CHANNELS.admin.VALIDATE)
+    expect(invoke).toHaveBeenNthCalledWith(2, RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION)
+  })
 })

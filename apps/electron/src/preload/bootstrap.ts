@@ -25,6 +25,13 @@ import { CHANNEL_MAP } from '../transport/channel-map'
 import { buildAdminPreloadApi } from './admin-api'
 import { createCallbackServer } from '@polo-ai/shared/auth/callback-server'
 import { CHATGPT_OAUTH_CONFIG } from '@polo-ai/shared/auth/chatgpt-oauth-config'
+// POO-422 (rule 02): every preload import below targets a CONCRETE leaf
+// module, never a barrel index — the `@polo-ai/server-core/transport` and
+// `../shared/types` barrels re-export the shared contract schema chain
+// (hundreds of zod schema constructions per preload frame). Capability
+// constants come from `capabilities.ts`; wire codes from the protocol
+// channels leaf; shell channels from the electron shell-channels leaf. The
+// remaining type-only needs use `import type`, which esbuild erases.
 import {
   CLIENT_OPEN_EXTERNAL,
   CLIENT_OPEN_PATH,
@@ -34,16 +41,14 @@ import {
   CLIENT_BROWSER_INVOKE,
   CLIENT_CREATOR_SKILL_COMMIT_CHECK,
   LOCAL_CLIENT_CAPABILITIES,
-} from '@polo-ai/server-core/transport'
-import type { ConfirmDialogSpec, FileDialogSpec, BrowserCapabilityRequest } from '@polo-ai/server-core/transport'
-import type { RpcClient } from '@polo-ai/server-core/transport'
+} from '@polo-ai/server-core/transport/capabilities'
+import type { ConfirmDialogSpec, FileDialogSpec } from '@polo-ai/server-core/transport/capabilities'
+import type { BrowserCapabilityRequest } from '@polo-ai/server-core/transport/browser-capability'
+import type { RpcClient } from '@polo-ai/server-core/transport/types'
 import type { RemoteServerConfig } from '@polo-ai/core/types'
-import {
-  RPC_CHANNELS,
-  SHELL_OPEN_PATH_CHANNEL,
-  SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL,
-  type ElectronAPI,
-} from '../shared/types'
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
+import { SHELL_OPEN_PATH_CHANNEL, SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL } from '../shared/shell-channels'
+import type { ElectronAPI } from '../shared/types'
 
 // ---------------------------------------------------------------------------
 // Client interface — common surface for both RoutedClient and WsRpcClient

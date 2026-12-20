@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import type { PcEntryDto, PcRelatedEntriesResponse } from '@polo-ai/shared/protocol'
 import { factsErrorKey, type PcScope } from './useProjectFacts'
 import { useRelatedEntries } from './useRelatedEntries'
@@ -97,8 +97,8 @@ export function RelatedEntriesBox({ scope, title, body, excludeEntryId }: Relate
                 data-testid={`pc-related-toggle-${hit.entryId}`}
               >
                 {expandedId === hit.entryId
-                  ? <Icons.ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  : <Icons.ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+                  ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
                 <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground" title={hit.title}>
                   {hit.title}
                 </span>

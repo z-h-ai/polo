@@ -25,7 +25,8 @@ import {
   GitBranch,
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
+import { PREVIEW_TEXT_THROTTLE_INTERVAL_MS, useThrottledValue } from '../../lib/useThrottledValue'
+import { Markdown, ShallowMemoMarkdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 import { Spinner } from '../ui/LoadingIndicator'
 import { type IslandTransitionConfig } from '../ui'
 import { AnnotationIslandMenu } from '../annotations/AnnotationIslandMenu'
@@ -583,6 +584,45 @@ function isResponseBuffering(response: ResponseContent | undefined): boolean {
   if (!response.isStreaming) return false
   const decision = shouldShowContent(response.text, response.isStreaming, response.streamStartTime)
   return !decision.shouldShow
+}
+
+/** POO-423 review r1: shallow structural equality for the annotation overlay
+ * geometry. Rects and chips are flat primitive records (annotation-core.ts /
+ * annotation-overlay-geometry.ts) with stable order, so per-field comparison
+ * is exact; a NaN coordinate would compare unequal (→ the safe direction:
+ * re-apply, never wrongly skip). Used to skip an unchanged overlay setState. */
+function isSameAnnotationOverlayRect(a: AnnotationOverlayRect, b: AnnotationOverlayRect): boolean {
+  return a.id === b.id
+    && a.left === b.left
+    && a.top === b.top
+    && a.width === b.width
+    && a.height === b.height
+    && a.color === b.color
+    && a.pendingFollowUp === b.pendingFollowUp
+    && a.sentFollowUp === b.sentFollowUp
+}
+
+function isSameAnnotationOverlayChip(a: AnnotationOverlayChip, b: AnnotationOverlayChip): boolean {
+  return a.id === b.id
+    && a.index === b.index
+    && a.left === b.left
+    && a.top === b.top
+    && a.pendingFollowUp === b.pendingFollowUp
+    && a.sentFollowUp === b.sentFollowUp
+}
+
+function isSameAnnotationOverlay(
+  a: { rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] },
+  b: { rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] },
+): boolean {
+  if (a.rects.length !== b.rects.length || a.chips.length !== b.chips.length) return false
+  return a.rects.every((rect, index) => {
+    const other = b.rects[index]
+    return other !== undefined && isSameAnnotationOverlayRect(rect, other)
+  }) && a.chips.every((chip, index) => {
+    const other = b.chips[index]
+    return other !== undefined && isSameAnnotationOverlayChip(chip, other)
+  })
 }
 
 // ============================================================================
@@ -1578,7 +1618,9 @@ function clearAnnotationMarks(root: HTMLElement): void {
   annotatedInlineCodeNodes.forEach((codeNode) => {
     codeNode.removeAttribute('data-ca-annotation-inline-code')
     codeNode.style.backgroundColor = ''
-    codeNode.style.boxShadow = ''
+    // POO-417 U3: the shadow suppression rides the attribute (see the marker
+    // rules in ../annotations/block-markers.css) — removing the attribute
+    // clears it.
   })
 
   const marks = root.querySelectorAll('span[data-ca-annotation-id]')
@@ -1653,7 +1695,8 @@ function applyTextHighlightRange(
     if (inlineCodeParent) {
       inlineCodeParent.setAttribute('data-ca-annotation-inline-code', 'true')
       inlineCodeParent.style.backgroundColor = annotationColorToCss(annotation.style?.color)
-      inlineCodeParent.style.boxShadow = 'none'
+      // POO-417 U3: shadow suppression moved to the renderer's CSS attribute
+      // rule — no inline box-shadow here anymore.
     }
 
     const mark = document.createElement('span')
@@ -1775,7 +1818,28 @@ export function ResponseCard({
   const { t } = useTranslation()
   // Throttled content for display - updates every CONTENT_THROTTLE_MS during streaming
   const [displayedText, setDisplayedText] = useState(text)
-  const lastUpdateRef = useRef(Date.now())
+  // performance.now (review L4, same as useThrottledValue): a monotonic clock
+  // — Date.now() jumping backward/forward would stretch/shorten the throttle
+  // window. Every read below MUST stay on the same clock. The anchor is STATE,
+  // not a ref (POO-423 review r1, same fix as useThrottledValue): the
+  // render-phase derivation is compared against committed state, and
+  // StrictMode's second render pass re-clones state but keeps a ref mutated
+  // by the first pass — with a ref anchor the second pass skipped the
+  // setState and the leading edge was lost.
+  const [lastAppliedAt, setLastAppliedAt] = useState(() => performance.now())
+  // POO-423 review r2 (H2): the pending trailing timer must land the LATEST
+  // landing, not the one it was armed for — a time-sliced commit can defer the
+  // effect cleanup past the timer's expiry, so the PREVIOUS landing's timer
+  // can fire after the next landing has already rendered; its closure value
+  // would flash the text back one landing for ~CONTENT_THROTTLE_MS. Mirror the
+  // prop and the anchor into refs the callback reads at fire time — same
+  // pattern as useThrottledValue's latestValueRef (mirroring a prop into a ref
+  // is idempotent, so StrictMode's double render cannot desync it). The anchor
+  // STATE itself stays the render derivation's comparison source (r1).
+  const latestTextRef = useRef(text)
+  latestTextRef.current = text
+  const lastAppliedAtRef = useRef(lastAppliedAt)
+  lastAppliedAtRef.current = lastAppliedAt
   // Copy to clipboard state
   const [copied, setCopied] = useState(false)
   // Fullscreen state
@@ -1894,10 +1958,25 @@ export function ResponseCard({
     }
   }, [activeAnnotationDetail, activeAnnotation, closeSelectionMenu])
 
+  // POO-423 review r1: skip the setState when the recomputed geometry is
+  // structurally unchanged. The effect's deps include text/displayedText, so
+  // it recomputes on EVERY text landing; an unconditional setState of a fresh
+  // object forced one extra root commit per landing (measured in the POO-423
+  // isolated harness: with the value-compare the landing window holds 1 root
+  // commit instead of 2). This removes ONE extra per-landing commit; the
+  // real-machine per-landing commit PAIR has its source at the ChatPage layer
+  // and is still being hunted separately — this does not fix that pair.
+  const lastOverlayRef = useRef<{ rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] }>({ rects: [], chips: [] })
+  const applyAnnotationOverlay = (next: { rects: AnnotationOverlayRect[]; chips: AnnotationOverlayChip[] }) => {
+    if (isSameAnnotationOverlay(lastOverlayRef.current, next)) return
+    lastOverlayRef.current = next
+    setAnnotationOverlay(next)
+  }
+
   useEffect(() => {
     const root = contentLayerRef.current
     if (!root) {
-      setAnnotationOverlay({ rects: [], chips: [] })
+      applyAnnotationOverlay({ rects: [], chips: [] })
       return
     }
 
@@ -1906,7 +1985,7 @@ export function ResponseCard({
       clearBlockAnnotationMarkers(root)
 
       if (!renderedAnnotations.length) {
-        setAnnotationOverlay({ rects: [], chips: [] })
+        applyAnnotationOverlay({ rects: [], chips: [] })
         return
       }
 
@@ -1920,7 +1999,7 @@ export function ResponseCard({
         applyBlockAnnotationMarker(root, annotation)
       }
 
-      setAnnotationOverlay({ rects: geometry.rects, chips: geometry.chips })
+      applyAnnotationOverlay({ rects: geometry.rects, chips: geometry.chips })
 
       if (process.env.NODE_ENV !== 'production' && geometry.unresolved.length > 0) {
         console.debug('[annotations] unresolved annotations', {
@@ -2462,31 +2541,68 @@ export function ResponseCard({
     />
   )
 
-  // Throttle content updates during streaming for performance
-  // Updates immediately when streaming ends to show final content
-  useEffect(() => {
-    if (!isStreaming) {
-      // Streaming ended - show final content immediately
-      setDisplayedText(text)
-      return
-    }
-
-    const now = Date.now()
-    const elapsed = now - lastUpdateRef.current
-
+  // Throttle content updates during streaming for performance.
+  // POO-423: the landing applies its text in the render derivation (the
+  // React-sanctioned state-adjustment pattern), not from an effect. Objective
+  // facts, measured in the POO-423 isolated harness (happy-dom, react-dom dev
+  // build, DevTools-hook commit counter): an effect-applied landing produced
+  // a follow-up root commit right after the landing's own, and the
+  // layout-effect path produced the nested `priority=1 via flushSyncCallbacks`
+  // signature. The stream-end final content and every landing at least
+  // CONTENT_THROTTLE_MS apart therefore land in the SAME commit that carried
+  // them. (The real-client per-landing commit pair has its source at the
+  // ChatPage layer and is tracked separately.)
+  if (!isStreaming) {
+    // Streaming ended - show final content immediately
+    if (displayedText !== text) setDisplayedText(text)
+  } else if (displayedText !== text) {
+    const now = performance.now()
+    const elapsed = now - lastAppliedAt
     if (elapsed >= BUFFER_CONFIG.CONTENT_THROTTLE_MS) {
-      // Enough time passed - update immediately
+      // Enough time passed - update immediately (leading edge, same commit)
       setDisplayedText(text)
-      lastUpdateRef.current = now
-    } else {
-      // Schedule update for remaining time
-      const timeout = setTimeout(() => {
-        setDisplayedText(text)
-        lastUpdateRef.current = Date.now()
-      }, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed)
-      return () => clearTimeout(timeout)
+      setLastAppliedAt(now)
     }
-  }, [text, isStreaming])
+  }
+  // The ≤300 ms trailing update is the only self-paced update and is arranged
+  // ONLY here, in an effect (a discarded render must not schedule timers).
+  // The effect re-runs per landing and re-schedules — the cleanup + reschedule
+  // semantics are unchanged. POO-423 review r1: when the derivation above
+  // already displayed the incoming landing (`displayedText === text`) there
+  // is nothing pending — do NOT arm a timer. A phantom timer no-ops on
+  // setDisplayedText but still re-anchors the clock, delaying the next
+  // landing by up to CONTENT_THROTTLE_MS (probe: a landing 300–600 ms after a
+  // leading edge showed up to 300 ms late).
+  // POO-423 review r2 (H1): do NOT bare-return when the flush-time elapsed has
+  // already crossed the window either. The render-phase clock read above can
+  // straddle anchor+CONTENT_THROTTLE_MS: the landing renders just inside the
+  // window while its commit's passive flush lands just after it (time-sliced
+  // commit, busy main thread). Base displayed the landing in that flush;
+  // bare-returning dropped it until the NEXT landing or stream end. Arm the
+  // timer with the delay CLAMPED at 0 — it fires on the next macrotask.
+  useEffect(() => {
+    if (!isStreaming) return
+    if (displayedText === text) return
+    const armedAt = lastAppliedAt
+    const elapsed = performance.now() - armedAt
+    const timeout = setTimeout(() => {
+      // r2 (H2): a newer landing may have rendered since this timer was
+      // armed (its cleanup deferred by time-slicing). If that landing's
+      // leading edge already re-anchored the clock, this stale timer owns
+      // nothing — no-op, same semantics as the F2 gate above.
+      if (lastAppliedAtRef.current !== armedAt) return
+      // Otherwise land the LATEST text via the prop mirror — never the
+      // arming-time closure value (that is what reverts new→old for one
+      // window when the stale timer survives into the next landing).
+      setDisplayedText((current) => {
+        // F2 gate, fire-time form: skip when the latest text is on screen.
+        if (current === latestTextRef.current) return current
+        return latestTextRef.current
+      })
+      setLastAppliedAt(performance.now())
+    }, Math.max(0, BUFFER_CONFIG.CONTENT_THROTTLE_MS - elapsed))
+    return () => clearTimeout(timeout)
+  }, [text, isStreaming, displayedText, lastAppliedAt])
 
   // Calculate buffering decision based on current text (not displayed text)
   const bufferDecision = useMemo(() => {
@@ -2698,7 +2814,13 @@ export function ResponseCard({
           className="pl-[22px] pr-4 py-3 text-sm"
         >
           <div ref={contentLayerRef} className="relative">
-            <Markdown
+            {/* POO-421 B3: the streaming body re-parses only when the throttled
+                displayedText actually changed — `displayedText` updates at most
+                every CONTENT_THROTTLE_MS, so the shallow memo skips the whole
+                markdown re-parse for the renders in between. The memo uses the
+                DEFAULT shallow comparison (never stale): unstable callbacks
+                here would just fall back to the previous per-render parse. */}
+            <ShallowMemoMarkdown
               mode="minimal"
               onUrlClick={onOpenSourceUrl ?? onOpenUrl}
               onFileClick={onOpenFile}
@@ -2706,7 +2828,7 @@ export function ResponseCard({
               onFactEntryClick={onFactEntryClick}
             >
               {displayedText}
-            </Markdown>
+            </ShallowMemoMarkdown>
             {annotationOverlayLayer}
           </div>
         </div>
@@ -2947,10 +3069,18 @@ export const TurnCard = React.memo(function TurnCard({
 
 
   // Compute preview text with cross-fade animation
-  const previewText = useMemo(
+  const rawPreviewText = useMemo(
     () => getPreviewText(activities, intent, isStreaming, !!response, isComplete),
     [activities, intent, isStreaming, response, isComplete]
   )
+  // POO-421 B4 (rule 09): while the turn streams the preview follows the
+  // streamed thinking content and used to change on EVERY chunk — each change
+  // remounted the crossfade `motion.span` (key={previewText}) and animated it
+  // frame by frame. Throttle to at most one change per 500 ms (leading edge,
+  // single trailing update with the latest value); the moment streaming ends
+  // the final text shows immediately. The crossfade animation itself is
+  // untouched.
+  const previewText = useThrottledValue(rawPreviewText, isStreaming, PREVIEW_TEXT_THROTTLE_INTERVAL_MS)
 
   // Sort activities by timestamp for correct chronological order
   // This handles the live streaming case (turn-utils sorts on flush for completed turns)
@@ -3572,6 +3702,29 @@ export const TurnCard = React.memo(function TurnCard({
   // binds late — same stale-callback hazard as onOpenSourceUrl.
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
+
+  // POO-416 review fix 2: once a completed card truly skips a render, every
+  // prop outside this comparator stays frozen at its LAST rendered value.
+  // The checks below cover the props that arrive late or flip while the
+  // card is complete — all cheap identity/primitive comparisons:
+  // - distillWriteDisabled: the POO-358 capability verdict lands after
+  //   mount; a frozen card would keep a historical distill card writable
+  //   (rule 16 violation) when the verdict says otherwise.
+  // - onDistillConfirm / onLoadRelated / onLoadRelatedEntry: a late project
+  //   binding swaps `undefined` for the host callbacks (ref-stable
+  //   identities inside useDistillEntries, so these only flip on the
+  //   binding itself).
+  // - sendMessageKey: the follow-up editor preference loads after mount;
+  //   a card mounted before the load kept the 'enter' default forever.
+  // - onBranch: the ChatDisplay handler reads state through a ref and keeps
+  //   a stable identity, so this only fires when the call-site
+  //   supportsBranching gate flips (branch affordance appears/disappears).
+  if (prev.distillWriteDisabled !== next.distillWriteDisabled) return false
+  if (prev.onDistillConfirm !== next.onDistillConfirm) return false
+  if (prev.onLoadRelated !== next.onLoadRelated) return false
+  if (prev.onLoadRelatedEntry !== next.onLoadRelatedEntry) return false
+  if (prev.sendMessageKey !== next.sendMessageKey) return false
+  if (prev.onBranch !== next.onBranch) return false
 
   // POO-331 S5 (D7 #3/#5): the transfer result row re-derives from the
   // transfer tool messages' RESULT — the「落定」rewrite re-delivers

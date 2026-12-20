@@ -28,6 +28,7 @@ import { permissionsConfigCache, type PermissionsContext } from '../permissions-
 import type { PermissionMode } from '../mode-types.ts';
 import type { PermissionManagerConfig, ToolPermissionResult } from './types.ts';
 import { FolderMemory } from './local-access-scope.ts';
+import { commandHead, splitCommandSegments } from './command-head.ts';
 
 const log = createLogger('permissions');
 
@@ -37,8 +38,10 @@ export type { ToolCheckResult, PermissionMode };
 /**
  * Dangerous commands that should always require permission in 'ask' mode.
  * These are never auto-allowed regardless of user configuration.
+ * POO-425: exported as the single source of truth — the remembered-grants
+ * `NO_PERSIST_COMMAND_WORDS` extends this list (and its tests assert that).
  */
-const DANGEROUS_COMMANDS = new Set([
+export const DANGEROUS_COMMANDS = new Set([
   'rm', 'rmdir', 'sudo', 'su', 'chmod', 'chown', 'chgrp',
   'mv', 'cp', 'dd', 'mkfs', 'fdisk', 'parted',
   'kill', 'killall', 'pkill',
@@ -303,14 +306,43 @@ export class PermissionManager {
    * Extract the base command (first word) from a bash command string.
    * Handles pipes, redirects, and other shell constructs.
    *
+   * POO-425 review B1: delegates to the shared real-head parser
+   * (`commandHead`) so the dangerous-word gate, the session whitelist key
+   * and the domain-extraction trigger all see the REAL first word —
+   * `time npm test` → `npm`, `sudo -u deploy git pull` → `git`,
+   * `timeout 10 rm` → `rm`. When the parser cannot resolve a head word
+   * (ambiguous, bare wrapper like `sudo -i`) or fails, the legacy
+   * first-token regex is the fallback (unchanged behavior).
+   *
+   * POO-425 review r2 高-1: the result is always the BASENAME of the head
+   * word — a path-spelled head (`/usr/bin/rm`, `/USR/BIN/ENV`) must hit the
+   * dangerous list and share the session whitelist key with its bare
+   * spelling. Case is preserved.
+   *
    * @param command - Full bash command
    * @returns Base command name
    */
   getBaseCommand(command: string): string {
     const trimmed = command.trim();
-    // Extract first word, handling common prefixes
+    const basenameOf = (word: string): string => word.split(/[\\/]/).pop() ?? word;
+    try {
+      const segment = splitCommandSegments(trimmed)[0] ?? trimmed;
+      const head = commandHead(segment);
+      if (!head.ambiguous) {
+        if (head.word !== undefined) {
+          return basenameOf(head.word);
+        }
+        // Deterministically headless (bare wrapper like `sudo -i` / `env`):
+        // the wrapper word itself is the effective program, so keep the
+        // FIRST RAW word — `sudo -i` must stay dangerous.
+        return basenameOf(trimmed.split(/\s+/)[0] ?? '');
+      }
+    } catch {
+      // Parser failure falls through to the legacy regex below.
+    }
+    // Ambiguous head: the legacy first-token fallback.
     const match = trimmed.match(/^(?:sudo\s+)?(\S+)/);
-    return match?.[1] ?? trimmed.split(/\s+/)[0] ?? '';
+    return basenameOf(match?.[1] ?? trimmed.split(/\s+/)[0] ?? '');
   }
 
   /**
@@ -394,7 +426,7 @@ export class PermissionManager {
    * @returns true only when the legacy target matches the canonical lookup key
    */
   canRememberForSession(input: {
-    promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | string;
+    promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | 'computer_search' | 'catastrophic_command' | string;
     toolName: string;
     command: string;
     baseCommand: string;

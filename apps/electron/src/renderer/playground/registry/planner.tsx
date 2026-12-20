@@ -27,7 +27,7 @@ import {
   StyledDropdownMenuContent,
   StyledDropdownMenuItem,
 } from '@/components/ui/styled-dropdown'
-import { TiptapMarkdownEditor } from '@polo-ai/ui'
+import { TiptapMarkdownEditor } from '@polo-ai/ui/tiptap'
 import { cn } from '@/lib/utils'
 import { getResizeGradientStyle } from '@/hooks/useResizeGradient'
 import {

@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { FolderClosed, MessageSquare } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { cn } from '@/lib/utils'
@@ -44,7 +45,7 @@ export function ProjectContextTabs({ value, onValueChange, className }: ProjectC
             className="gap-1.5 rounded-b-none border-b-2 border-transparent px-3 py-1.5 text-[13px] font-medium shadow-none data-[state=active]:rounded-none data-[state=active]:border-accent data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none"
             data-testid="pc-tab-messages"
           >
-            <Icons.MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+            <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
             {t('projectContext.tabs.messages')}
           </TabsTrigger>
           <TabsTrigger
@@ -52,7 +53,7 @@ export function ProjectContextTabs({ value, onValueChange, className }: ProjectC
             className="gap-1.5 rounded-b-none border-b-2 border-transparent px-3 py-1.5 text-[13px] font-medium shadow-none data-[state=active]:rounded-none data-[state=active]:border-accent data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none"
             data-testid="pc-tab-files"
           >
-            <Icons.FolderClosed className="h-3.5 w-3.5" aria-hidden="true" />
+            <FolderClosed className="h-3.5 w-3.5" aria-hidden="true" />
             {t('projectContext.tabs.files')}
           </TabsTrigger>
         </TabsList>
@@ -71,8 +72,8 @@ export function ProjectContextTabs({ value, onValueChange, className }: ProjectC
  */
 export function ProjectContextViewButtons({ value, onValueChange, className }: ProjectContextTabsProps) {
   const { t } = useTranslation()
-  const items: Array<{ tab: ProjectContextTab; testId: string; label: string; Icon: Icons.LucideIcon }> = [
-    { tab: 'files', testId: 'pc-tab-files', label: t('projectContext.tabs.files'), Icon: Icons.FolderClosed },
+  const items: Array<{ tab: ProjectContextTab; testId: string; label: string; Icon: LucideIcon }> = [
+    { tab: 'files', testId: 'pc-tab-files', label: t('projectContext.tabs.files'), Icon: FolderClosed },
   ]
   return (
     <div className={cn('flex items-center gap-1.5', className)} data-testid="pc-view-buttons" role="group" aria-label={t('projectContext.tabs.aria')}>

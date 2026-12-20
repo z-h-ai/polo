@@ -55,6 +55,8 @@ import {
 } from './atoms/browser-area'
 import { browserFindResultsAtom, browserInstancesMapAtom } from './atoms/browser-pane'
 import { activeElementPickingAtom } from './atoms/sidebar-browser'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles.
+import './fonts.css'
 import './index.css'
 
 // i18n before any React rendering — same explicit resolution as canvas-popout:
@@ -347,6 +349,7 @@ export function carrierPlatformActions(): PlatformActions {
     // module-level instance the entry sets up at import time); the Toaster is
     // mounted in the carrier bootstrap.
     onOpenFileExternal: (path: string) => {
+      // eslint-disable-next-line craft-links/no-direct-file-open -- this IS the carrier window's platform bridge — the context provider (App.tsx's counterpart in this standalone React root), not a consumer; there is no link interceptor here to route through (U6U7-r1/U9 design, see the doc block above).
       void window.electronAPI?.openFile(path).catch((error) => {
         // POO-304 (D1): error.message (English main-process prose) never
         // reaches the interface — one localized line, details in the log.
@@ -368,11 +371,12 @@ export function carrierPlatformActions(): PlatformActions {
 
 // ---------------------------------------------------------------------------
 // F3 (final review): the carrier is its OWN React root — the main window's
-// root is wrapped in Sentry.ErrorBoundary (main.tsx), this one had no boundary
-// at all, so a render throw in the shared chrome / file viewer blanked the
-// standalone window with no fallback and no log. A lightweight local boundary
-// (same shape as components/app-shell/input/InputErrorBoundary, minus Sentry —
-// the carrier must not pull the Sentry renderer in) shows a readable card
+// root is wrapped in an error boundary (main.tsx: RootErrorBoundary, POO-420),
+// this one had no boundary at all, so a render throw in the shared chrome /
+// file viewer blanked the standalone window with no fallback and no log. A
+// lightweight local boundary (same shape as
+// components/app-shell/input/InputErrorBoundary, minus error reporting — the
+// carrier must not pull the reporting facade in) shows a readable card
 // instead; the tabs stay alive in Main, so closing the window returns the
 // area to the right pane (Spec D6), which the copy says.
 // ---------------------------------------------------------------------------

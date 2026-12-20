@@ -1,5 +1,4 @@
 import * as React from 'react'
-import * as Icons from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import poloAppIcon from '../../../../resources/icon.png'
 import { cn } from '@/lib/utils'

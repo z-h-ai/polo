@@ -24,6 +24,7 @@ import type {
 } from '@polo-ai/shared/protocol'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { matchSearchQuery } from '@polo-ai/shared/search'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import {
@@ -48,11 +49,12 @@ import {
 
 /**
  * R3: the shared selected-row highlight for the three groups (project / space /
- * system). One module constant so the value — an arbitrary inset-shadow class
- * the shadow rule currently flags — is spelled exactly once; the named
- * utility class / allowlist cleanup is a tracked follow-up.
+ * system). One module constant so the value is spelled exactly once. The
+ * inset accent marker is the named `.inset-marker-accent` utility
+ * (renderer index.css, POO-417 U3) — the arbitrary-value class this used to
+ * inline was the tracked follow-up.
  */
-const selectedSkillRowClassName = 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+const selectedSkillRowClassName = 'bg-accent/[0.09] inset-marker-accent'
 
 export interface ProjectSkillsListPanelProps {
   scope: ProjectSkillsScope
@@ -187,35 +189,43 @@ export function ProjectSkillsListPanel({
 
   const normalizedQuery = searchQuery.trim().toLowerCase()
 
+  // POO-414 review fix: this page is itself a search surface, so its mount is
+  // the「面板打开」trigger — retry the preload if the startup idle prefetch
+  // failed, and recompute the three filtered lists once the pinyin tiers land.
+  const pinyinReadyBump = usePinyinMatcherRefresh(true)
+
   // POO-305 D8 (CMD-11): both lists screen through the SAME pinyin matcher as
   // the composer surfaces — name verbatim → initials → full pinyin, then the
   // description (verbatim). The slug keeps its raw-substring screen so
   // slug-style lookups keep working, and the original list order is kept.
   const filteredProjectSkills = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
     if (!normalizedQuery) return skills
     return skills.filter((s) =>
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [skills, searchQuery, normalizedQuery])
+  }, [skills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   const filteredSpaceSkills = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
     if (!normalizedQuery) return spaceSkills
     return spaceSkills.filter((s) =>
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [spaceSkills, searchQuery, normalizedQuery])
+  }, [spaceSkills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   // POO-403 U3: the system group screens through the SAME matcher as the
   // other groups so a search reaches the bundled skill too.
   const filteredSystemSkills = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
     if (!normalizedQuery) return systemSkills
     return systemSkills.filter((s) =>
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [systemSkills, searchQuery, normalizedQuery])
+  }, [systemSkills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   const handleToggleEnablement = useCallback(async (
     skillRefKind: ProjectSkillRefKind,

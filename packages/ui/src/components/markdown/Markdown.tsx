@@ -8,15 +8,15 @@ import remarkMath from 'remark-math'
 import 'katex/dist/katex.min.css'
 import { cn } from '../../lib/utils'
 import { CodeBlock, InlineCode } from './CodeBlock'
-import { MarkdownDiffBlock } from './MarkdownDiffBlock'
+import { LazyMarkdownDiffBlock } from './LazyMarkdownDiffBlock'
 import { MarkdownJsonBlock } from './MarkdownJsonBlock'
-import { MarkdownMermaidBlock } from './MarkdownMermaidBlock'
+import { LazyMarkdownMermaidBlock } from './LazyMarkdownMermaidBlock'
 import { MarkdownDatatableBlock } from './MarkdownDatatableBlock'
 import { MarkdownSpreadsheetBlock } from './MarkdownSpreadsheetBlock'
 import { MarkdownHtmlBlock } from './MarkdownHtmlBlock'
 import { MarkdownImageBlock } from './MarkdownImageBlock'
 import { MarkdownLatexBlock } from './MarkdownLatexBlock'
-import { MarkdownPdfBlock } from './MarkdownPdfBlock'
+import { LazyMarkdownPdfBlock } from './LazyMarkdownPdfBlock'
 import { MarkdownDocBlock } from './MarkdownDocBlock'
 import { preprocessLinks } from './linkify'
 import { classifyMarkdownLinkTarget, type MarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
@@ -160,6 +160,14 @@ interface CollapsibleContext {
   collapsedSections: Set<string>
   toggleSection: (id: string) => void
 }
+
+/**
+ * POO-421 B3: the rehype pipeline is content-independent, so it lives at
+ * module level — a fresh array per render defeated the shallow memo below
+ * (the streaming branch re-parsed the whole text on EVERY render even when
+ * the displayed text had not changed).
+ */
+const REHYPE_PLUGINS = [rehypeKatex, rehypeRaw]
 
 /**
  * Create custom components based on render mode.
@@ -435,7 +443,7 @@ function createComponents(
           const code = String(children).replace(/\n$/, '')
           // Diff code blocks → pierre/diffs for a proper diff viewer
           if (match?.[1] === 'diff') {
-            return wrapBlock('code', code, <MarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
+            return wrapBlock('code', code, <LazyMarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
           }
           // JSON code blocks → interactive tree viewer
           if (match?.[1] === 'json') {
@@ -455,7 +463,7 @@ function createComponents(
           }
           // PDF preview blocks → inline first page with expand to full viewer
           if (match?.[1] === 'pdf-preview' && isPreviewEnabled('pdf-preview')) {
-            return wrapBlock('pdf-preview', code, <MarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
+            return wrapBlock('pdf-preview', code, <LazyMarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
           }
           // Image preview blocks → inline image with expand to full viewer
           if (match?.[1] === 'image-preview' && isPreviewEnabled('image-preview')) {
@@ -490,7 +498,7 @@ function createComponents(
             return wrapBlock(
               'mermaid',
               code,
-              <MarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
+              <LazyMarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
               props.node?.position,
             )
           }
@@ -573,7 +581,7 @@ function createComponents(
         const code = String(children).replace(/\n$/, '')
         // Diff code blocks → pierre/diffs for a proper diff viewer
         if (match?.[1] === 'diff') {
-          return wrapBlock('code', code, <MarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
+          return wrapBlock('code', code, <LazyMarkdownDiffBlock code={code} className="my-2" />, props.node?.position)
         }
         // JSON code blocks → interactive tree viewer
         if (match?.[1] === 'json') {
@@ -593,7 +601,7 @@ function createComponents(
         }
         // PDF preview blocks → inline first page with expand to full viewer
         if (match?.[1] === 'pdf-preview' && isPreviewEnabled('pdf-preview')) {
-          return wrapBlock('pdf-preview', code, <MarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
+          return wrapBlock('pdf-preview', code, <LazyMarkdownPdfBlock code={code} className="my-2" />, props.node?.position)
         }
         // Image preview blocks → inline image with expand to full viewer
         if (match?.[1] === 'image-preview' && isPreviewEnabled('image-preview')) {
@@ -623,7 +631,7 @@ function createComponents(
           return wrapBlock(
             'mermaid',
             code,
-            <MarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
+            <LazyMarkdownMermaidBlock code={code} className="my-2" showExpandButton={!isFirstBlock} />,
             props.node?.position,
           )
         }
@@ -781,7 +789,7 @@ export function Markdown({
     <div className={cn('markdown-content', className)}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
-        rehypePlugins={[rehypeKatex, rehypeRaw]}
+        rehypePlugins={REHYPE_PLUGINS}
         components={components}
         urlTransform={markdownUrlTransform}
       >
@@ -818,6 +826,19 @@ export const MemoizedMarkdown = React.memo(
   }
 )
 MemoizedMarkdown.displayName = 'MemoizedMarkdown'
+
+/**
+ * POO-421 B3: memoized `Markdown` with the DEFAULT shallow comparison.
+ *
+ * Unlike `MemoizedMarkdown` above (which deliberately ignores the callback
+ * props for the historical-turn use case), this wrapper never goes stale:
+ * when a caller hands down unstable callbacks the memo simply bails to the
+ * pre-memo behavior (re-render), it never skips a prop change. Callers that
+ * benefit (the streaming response card) pass stable callbacks, so unchanged
+ * props skip the whole re-parse of `children`.
+ */
+export const ShallowMemoMarkdown = React.memo(Markdown)
+ShallowMemoMarkdown.displayName = 'ShallowMemoMarkdown'
 
 // Re-export for convenience
 export { CodeBlock, InlineCode } from './CodeBlock'

@@ -384,6 +384,7 @@ export interface SettingsMenuItem {
 const SETTINGS_ICONS: Record<SettingsSubpage, string> = {
   app: 'ToggleRight',
   'account-security': 'ShieldCheck',
+  'permission-grants': 'ShieldCheck',
   appearance: 'Palette',
   input: 'Keyboard',
   tools: 'Wrench',

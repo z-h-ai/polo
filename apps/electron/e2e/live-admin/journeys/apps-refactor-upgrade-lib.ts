@@ -115,7 +115,9 @@ export const UPGRADE_ENV = {
 /** 升级阶段用到的选择器（只收本阶段新用到的；其余复用 apps-refactor-lib 的 SELECTORS）。 */
 export const UPGRADE_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
-  homeAppsTitle: '[data-testid="home-apps-title"]',
+  // POO-430 Fix-B：home-apps-title 在 loading/失败相位被相位面抑制（U5），
+  // 落点判定改用始终渲染的首页根节点 home-app-hub（相位无关）。
+  homeHub: '[data-testid="home-app-hub"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
   homeMyAppsCount: '[data-testid="home-my-apps-count"]',
   homeMyAppCard: '[data-testid="home-myapp-card"]',
@@ -1758,7 +1760,7 @@ export async function detectLandingScreen(main: CdpSession): Promise<LandingScre
     const body = document.body ? (document.body.innerText || '') : ''
     return {
       login_step: Boolean(document.querySelector(${JSON.stringify(UPGRADE_SELECTORS.loginStep)})),
-      home_title: Boolean(document.querySelector(${JSON.stringify(UPGRADE_SELECTORS.homeAppsTitle)})),
+      home_title: Boolean(document.querySelector(${JSON.stringify(UPGRADE_SELECTORS.homeHub)})),
       space_select: Boolean(document.querySelector(${JSON.stringify(UPGRADE_SELECTORS.spaceSelectScreen)})),
       relogin_dialog: body.includes('登录状态已失效'),
     }

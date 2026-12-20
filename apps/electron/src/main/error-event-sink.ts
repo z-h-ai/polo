@@ -345,18 +345,24 @@ function countSignature(signature: string, now: number): void {
 
 /**
  * What produced the event, in the server's kind vocabulary (POL-358).
- * The mechanism names the two global handlers; a message-only capture is a
- * forwarded business failure (`forwardDiagRecord` reports those and nothing
- * else as messages); a `console.error` capture carries its arguments in
- * `extra`. A renderer exception is re-captured in this process without any
- * origin marker and lands as `uncaught_exception` — the server groups by
- * signature, so the kind only needs to be truthful, not exhaustive.
+ * The mechanism names the global handlers of the two processes — the
+ * renderer's browser SDK (`auto.browser.global_handlers.*`) and this
+ * process's node SDK (`auto.node.*`); a message-only capture is a forwarded
+ * business failure (`forwardDiagRecord` reports those and nothing else as
+ * messages); a `console.error` capture carries its arguments in `extra`.
+ * A renderer exception is re-captured in this process without any origin
+ * marker and lands as `uncaught_exception` — the server groups by signature,
+ * so the kind only needs to be truthful, not exhaustive.
  */
 function kindOf(event: SinkErrorEvent): ClientErrorEventPayload['kind'] {
   const first = event.exception?.values?.[0]
   const mechanism = first?.mechanism?.type
-  if (mechanism === 'onunhandledrejection') return 'unhandled_rejection'
-  if (mechanism === 'onuncaughtexception') return 'uncaught_exception'
+  if (mechanism === 'auto.browser.global_handlers.onunhandledrejection' || mechanism === 'auto.node.onunhandledrejection') {
+    return 'unhandled_rejection'
+  }
+  if (mechanism === 'onuncaughtexception' || mechanism === 'auto.node.onuncaughtexception' || mechanism === 'auto.browser.global_handlers.onerror') {
+    return 'uncaught_exception'
+  }
   if (first) {
     const extra = event.extra as { arguments?: unknown } | undefined
     if (Array.isArray(extra?.arguments)) return 'console_error'

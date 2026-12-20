@@ -44,19 +44,36 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, { get: () => () => 
 // --- The composer's editable stub: renders the REAL value prop, fires the
 // real onInput/onKeyDown/onInputChange props, and forwards the ref so the
 // composer's richInputRef reads live value/caret (a plain function component
-// drops the ref — the whole `$`/mention caret path reads it). ---
-const stubState = { value: '', caret: 0, focusCount: 0 }
+// drops the ref — the whole `$`/mention caret path reads it).
+// POO-414 review round 2: the stub mirrors the REAL RichTextInputHandle's
+// composition contract — a composing frame updates what the editor RENDERS
+// (DOM text + caret, visible ONLY through getRenderedInput) while the
+// committed `value`/`selectionStart` refs stay on the last confirmed frame. ---
+const stubState = { value: '', caret: 0, focusCount: 0, renderedValue: null as string | null, renderedCaret: null as number | null }
 const latestInputProps: { current: Record<string, ((...args: unknown[]) => unknown) | undefined> | null } = { current: null }
 
 const { forwardRef, useImperativeHandle } = await import('react')
 const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
-  latestInputProps.current = props as never
+  latestInputProps.current = {
+    ...(props as Record<string, ((...args: unknown[]) => unknown) | undefined>),
+    onCompositionInput: (value: unknown, caret: unknown) => {
+      // The editor side of the composition companion: the frame becomes what
+      // the editor draws; the composer's handler (hook feed) runs after.
+      stubState.renderedValue = value as string
+      stubState.renderedCaret = caret as number
+      ;(props.onCompositionInput as ((...args: unknown[]) => unknown) | undefined)?.(value, caret)
+    },
+  } as never
   useImperativeHandle(ref, () => ({
     focus: () => { stubState.focusCount++ },
     blur: () => {},
     setSelectionRange: (start: number) => { stubState.caret = start },
     get value() { return (props.value as string) ?? '' },
     get selectionStart() { return stubState.caret },
+    getRenderedInput: () => ({
+      value: stubState.renderedValue ?? ((props.value as string) ?? ''),
+      selectionStart: stubState.renderedCaret ?? stubState.caret,
+    }),
     getBoundingClientRect: () => ({ left: 20, top: 600, right: 620, bottom: 660, width: 600, height: 60, x: 20, y: 600, toJSON: () => ({}) }) as unknown as DOMRect,
     getCaretRect: () => ({ left: 40, top: 620, right: 41, bottom: 636, width: 1, height: 16, x: 40, y: 620, toJSON: () => ({}) }) as unknown as DOMRect,
     element: null,
@@ -171,10 +188,14 @@ function composerValue(): string {
   return (latestInputProps.current?.value as unknown as string) ?? stubState.value
 }
 
-/** Types into the composer through the real onInput path (value + caret). */
+/** Types into the composer through the real onInput path (value + caret).
+ * Normal input updates what the editor renders AND the committed frame —
+ * clear the composing-frame record so getRenderedInput tracks the value. */
 function typeComposerText(text: string, caret?: number) {
   stubState.value = text
   stubState.caret = caret ?? text.length
+  stubState.renderedValue = null
+  stubState.renderedCaret = null
   const props = latestInputProps.current
   act(() => {
     ;(props?.onInput as ((value: string, caret: number) => void) | undefined)?.(text, stubState.caret)
@@ -187,6 +208,8 @@ beforeEach(() => {
   stubState.value = ''
   stubState.caret = 0
   stubState.focusCount = 0
+  stubState.renderedValue = null
+  stubState.renderedCaret = null
   assetStub.openCalls.length = 0
   assetStub.closeCount = 0
   latestInputProps.current = null
@@ -314,6 +337,10 @@ describe('POO-402 「+」 扁平面板', () => {
 })
 
 describe('POO-306 `$` skill panel at the composer level', () => {
+  // POO-414 lazy-matcher semantics: this is the cold-start path — `fb` has NO
+  // substring hit, so while pinyin-pro is still loading the panel stays
+  // closed; the hook's preload kick + landing re-evaluation must upgrade the
+  // zero-row query into the pinyin result WITHOUT another keystroke.
   it('typing `$fb` opens the panel with 发布检查清单; Enter inserts the mention', async () => {
     harness()
     typeComposerText('$fb')
@@ -341,13 +368,16 @@ describe('POO-306 `$` skill panel at the composer level', () => {
     expect(handlers.submissions.length).toBe(1)
   })
 
-  it('typing after `$` filters through the pinyin matcher (fb)', () => {
+  // POO-414 lazy-matcher semantics: the first pinyin-only query waits for the
+  // landing upgrade (async); once the module is in, later filters are sync.
+  it('typing after `$` filters through the pinyin matcher (fb)', async () => {
     harness()
     typeComposerText('$fb')
-    expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单'))
     // Continue typing a different prefix — the panel tracks the filter.
     typeComposerText('$fb', 1)
     typeComposerText('$发', 2)
+    // The module landed above: filtering now runs on the sync substring tiers.
     expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单')
   })
 
@@ -428,6 +458,12 @@ describe('POO-306 `$` skill panel at the composer level', () => {
     expect(composerValue()).toBe('')
     expect(handlers.inputChanges).toEqual([])
   })
+
+  // NOTE: the 「加载中按 Esc，落地后不弹」 host-Esc case does NOT live here —
+  // by the time any `$fb` test runs, an earlier test in THIS process has
+  // already landed the shared pinyin module, so the zero-row armed window is
+  // unobservable and the case cannot discriminate. It runs in its own cold
+  // process: FreeFormInput.composer-esc.isolated.ts.
 })
 
 // ============================================================================
@@ -775,12 +811,15 @@ describe('P3-17 — `/` 面板按匹配层级排序', () => {
     // POO-402 U4: the skills group rides the same panel — scope the tier
     // order to the PROMPT rows (the `zb` query also matches the weekly-report
     // skill, which is correct behavior, not part of this ranking).
-    const promptRows = Array.from(document.querySelectorAll('[data-inline-menu] [data-selected]'))
+    // POO-414 lazy-matcher semantics: the verbatim `zb` name hit opens the
+    // panel on the substring tiers with ONE row; the pinyin-ranked rows join
+    // once the lazy module lands, so wait for the full tier set.
+    const promptRows = () => Array.from(document.querySelectorAll('[data-inline-menu] [data-selected]'))
       .filter(el => el.getAttribute('data-testid') === 'prompt-picker-row')
-    expect(promptRows).toHaveLength(3)
-    expect(promptRows[0]!.textContent).toContain('zb')
-    expect(promptRows[1]!.textContent).toContain('周报')
-    expect(promptRows[2]!.textContent).toContain('整理本周周报')
+    await waitFor(() => expect(promptRows()).toHaveLength(3))
+    expect(promptRows()[0]!.textContent).toContain('zb')
+    expect(promptRows()[1]!.textContent).toContain('周报')
+    expect(promptRows()[2]!.textContent).toContain('整理本周周报')
   })
 })
 

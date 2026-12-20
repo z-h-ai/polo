@@ -5,6 +5,8 @@ import { Check, Minimize2, NotebookPen } from 'lucide-react'
 import { Icon_Folder } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
 import { filterBySearchQuery } from '@polo-ai/shared/search'
+import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
+import { usePinyinLandingRerun } from '@/hooks/usePinyinLandingRerun'
 import {
   buildPromptTemplatesSection,
   matchSlashTrigger,
@@ -459,6 +461,10 @@ export function InlineSlashCommand({
   const listRef = React.useRef<HTMLDivElement>(null)
   const { t } = useTranslation()
   const [selectedIndex, setSelectedIndex] = React.useState(0)
+  // POO-414 review fix: fallback preload retry while the panel is open; the
+  // internal bump re-renders and filterSections recomputes with the pinyin
+  // tiers once the module lands mid-typing.
+  usePinyinMatcherRefresh(open || filter !== '')
   const filteredSections = filterSections(sections, filter)
   const flatItems = flattenSections(filteredSections)
   // POO-402 U4 (rule 12): card-anchored position, measured per open + filter
@@ -693,6 +699,11 @@ export interface SlashCommandInputElement {
   getCaretRect?: () => DOMRect | null
   value: string
   selectionStart: number
+  /** POO-414 review: what the editor draws RIGHT NOW (DOM text + caret) —
+   * during IME composition `value`/`selectionStart` still hold the last
+   * COMMITTED frame, so readers that must see composing text prefer this.
+   * Present on the real RichTextInputHandle; plain fixtures may omit it. */
+  getRenderedInput?: () => { value: string; selectionStart: number }
 }
 
 /**
@@ -763,6 +774,18 @@ export function useInlineSlashCommand({
   const [slashStart, setSlashStart] = React.useState(-1)
   // Store current input state for handleSelect
   const currentInputRef = React.useRef({ value: '', cursorPosition: 0 })
+
+  // POO-414: while pinyin-pro is still loading, a pinyin-only filter
+  // (`/zlbz`) screens to zero rows and the no-hits branch below closes the
+  // panel with the filter reset — the panel component's own
+  // usePinyinMatcherRefresh retry never activates for that query, so nothing
+  // re-evaluates it once the module lands. The shared hook arms on that
+  // zero-row trigger, kicks the idempotent preload, and re-runs the LIVE
+  // input through handleInputChange on landing (see usePinyinLandingRerun).
+  const { armLandingRerun, disarmLandingRerun, handleInputChangeRef } = usePinyinLandingRerun({
+    inputRef,
+    lastInputRef: currentInputRef,
+  })
 
   // Build sections from commands and folders
   const sections = React.useMemo((): SlashSection[] => {
@@ -855,11 +878,13 @@ export function useInlineSlashCommand({
 
       if (!hasFilteredItems) {
         // No results after filtering - close menu to allow normal Enter handling
+        armLandingRerun()
         setIsOpen(false)
         setFilter('')
         setSlashStart(-1)
         return
       }
+      disarmLandingRerun()
 
       const matchStart = textBeforeCursor.lastIndexOf('/')
       setSlashStart(matchStart)
@@ -877,11 +902,16 @@ export function useInlineSlashCommand({
 
       setIsOpen(true)
     } else {
+      disarmLandingRerun()
       setIsOpen(false)
       setFilter('')
       setSlashStart(-1)
     }
-  }, [inputRef, sections])
+  }, [inputRef, sections, armLandingRerun, disarmLandingRerun])
+
+  // The shared rerun fires from an effect gated on the landing tick only —
+  // keep its ref on the freshest handler closure (see usePinyinLandingRerun).
+  handleInputChangeRef.current = handleInputChange
 
   const handleSelectCommand = React.useCallback((commandId: SlashCommandId): string => {
     // Capture values BEFORE any state changes to avoid race conditions
@@ -967,11 +997,15 @@ export function useInlineSlashCommand({
     return result
   }, [slashStart])
 
+  // POO-414 review: an explicit dismiss must also disarm the pinyin-landing
+  // rerun — Esc while a zero-row query waits for the module otherwise lets
+  // the landing pop the panel anyway.
   const close = React.useCallback(() => {
+    disarmLandingRerun()
     setIsOpen(false)
     setFilter('')
     setSlashStart(-1)
-  }, [])
+  }, [disarmLandingRerun])
 
   return {
     isOpen,

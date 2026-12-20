@@ -30,6 +30,7 @@ import { EditPopover, EditButton, getEditConfig } from '@/components/ui/EditPopo
 import { getDocUrl } from '@polo-ai/shared/docs/doc-links'
 import { routes } from '@/lib/navigate'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
+import RememberedGrantsSection from './RememberedGrantsSection'
 
 export const meta: DetailsPageMeta = {
   navigator: 'settings',
@@ -318,6 +319,10 @@ export default function PermissionsSettingsPage() {
                       )}
                     </SettingsCard>
                   </SettingsSection>
+
+                  {/* Remembered grants (POO-425 U9): persistent「以后都不再问」
+                      entries, grouped by project/workspace, one-click delete. */}
+                  <RememberedGrantsSection />
                 </>
               )}
             </div>

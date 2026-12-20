@@ -62,6 +62,7 @@ import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
+import { peekProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
 import { getSessionTitle } from '@/utils/session'
 import { useShareSessionConfirm } from '@/hooks/useSessionConfirmDialogs'
@@ -528,6 +529,37 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     if (membersPanelHost.open) membersPanelHost.closePanel()
     else membersPanelHost.openPanel()
   }
+  // POO-430 U3: the home card ⋯ menu's「成员」lands here. The menu enqueues
+  // { projectId, intent: 'members', nonce, enqueuedAt } and enters the
+  // project; when THIS page is the entered project's conversation host (the
+  // tab was already open, or the menu entry just landed it) the intent is
+  // peeked here and the members panel opens. Matching runs against the
+  // SESSION-bound project (projectScope.projectId — the same project this
+  // page's roster and panel are scoped to): a background tab's ChatPage must
+  // never act on another project's intent even though the projects-bus
+  // active ref is global. The enterprise gate mirrors the panel host's own
+  // `enabled` — a personal space never receives the intent (the menu item is
+  // enterprise-only), and the consumer fails closed the same way regardless.
+  // POO-430 Fix-C: PEEK, don't consume — this is the surface the live
+  // journey's MEMBERS_PANEL_NOT_OPENED raced through: the first mount
+  // consumed + opened, then the project landing's remount/re-render dropped
+  // the open-panel state with the atom already cleared and nothing to
+  // recover from. Leaving the atom intact lets the remount re-run this
+  // effect (it depends on the intent object) and re-open the panel within
+  // the TTL; the module-level clock armed at enqueue retires the intent 10s
+  // after the click, so it never pops the panel on some LATER visit.
+  // POO-430 Fix-A: peek itself returns false for a TTL-expired intent (no
+  // panel, atom untouched) — residue never opens anything.
+  const panelIntent = useAtomValue(projectPanelIntentAtom)
+  React.useEffect(() => {
+    if (!panelIntent) return
+    if (activeProductSpace?.kind !== 'enterprise') return
+    if (!showProjectTabs || projectScope === null) return
+    if (projectScope.projectId !== panelIntent.projectId) return
+    if (peekProjectPanelIntent(store, panelIntent.projectId, 'members')) {
+      membersPanelHost.openPanel()
+    }
+  }, [activeProductSpace?.kind, membersPanelHost.openPanel, panelIntent, projectScope, showProjectTabs, store])
   // POO-196 R3 D13.1 + UB2 U11: the entry-in-flight fence. The PRIMARY gate
   // is the composer's synchronous admission callback (submitGate below — it
   // refuses INSIDE FreeFormInput before the draft clears/annotation markers),
@@ -564,6 +596,45 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     if (!account) return
     setSendNotices(notices => notices.filter(notice => !(notice.accountId === account && notice.draftKey === draftKey)))
   }, [productSpace?.accountId, setSendNotices])
+  // POO-421 B2 (rule 05): the composer's send adapter keeps ONE identity —
+  // ChatPage re-renders per streamed text delta (session atom), and an inline
+  // arrow here flowed into ChatDisplay's inputProps memo deps and re-rendered
+  // the composer per delta. Reads the page's `sessionId` (the loaded session
+  // object only ever contributes its id here — this branch renders only with
+  // a session) so a streaming delta does not re-create the callback.
+  const handleComposerSendMessage = React.useCallback((
+    message: string,
+    attachments?: import('../../shared/types').FileAttachment[],
+    skillSlugs?: string[],
+    elementReferences?: import('@polo-ai/core/types').WebElementReference[],
+    projectAssetRefs?: ProjectAssetMentionDraft[],
+  ) => {
+    // D13.1 entry fence (BACKSTOP): the composer's submitGate is
+    // the primary U11 gate and already refused before the draft
+    // cleared; this deep pending check keeps any path that might
+    // bypass the composer from delivering a send into the
+    // PREVIOUS scope. A refused send here keeps the draft.
+    if (entryPendingRef.current) {
+      toast.error(t('project.entry.scopeChanged'))
+      return
+    }
+    if (sessionId) {
+      // U11: an ACCEPTED send consumes this conversation's
+      // blocked-send notice marker — the guidance did its job.
+      clearSendNotice(sessionId)
+      // POO-358 review round 2 (M1 残留, rule 20): converge the
+      // project's capability answer at the turn boundary —
+      // fire-and-forget, and only a STALE/invalidated answer
+      // re-reads (a TTL-fresh one costs no wire call), so
+      // 「发送下一条消息即按新策略呈现」 without a forced
+      // per-send refresh.
+      if (projectScope) void convergeProjectCapabilities(projectScope)
+      onSendMessage(sessionId, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs)
+    }
+  }, [sessionId, clearSendNotice, projectScope, onSendMessage, t])
+  const handleComposerSourcesChange = React.useCallback((slugs: string[]) => {
+    onSessionSourcesChange?.(sessionId, slugs)
+  }, [onSessionSourcesChange, sessionId])
   // The composer's admission gate: refuses ONLY while an entry is in flight —
   // the draft belongs to ITS conversation and a failure/scope-mismatch is the
   // deep check's business, not the gate's.
@@ -630,28 +701,48 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   const projectDisplayName = liveActiveProjectName
     ?? (session as { projectContext?: { name?: string } } | null)?.projectContext?.name
     ?? (activeProductSpace?.kind === 'enterprise' ? activeProductSpace.name : '')
-  const projectMembersPanel = showProjectTabs && projectScope && productSpace && activeProductSpace?.kind === 'enterprise'
-    ? (
-      <ProjectMembersPanel
-        open={membersPanelHost.open}
-        mode={membersPanelHost.mode}
-        scope={{
-          accountId: productSpace.accountId,
-          // POO-383 review F6: same unified store key as the roster above.
-          workspaceId: projectScope.workspaceId,
-          productSpaceId: projectScope.productSpaceId,
-          organizationEnterpriseId: activeProductSpace.enterpriseId,
-          projectId: projectScope.projectId,
-        }}
-        projectName={projectDisplayName}
-        roster={membersRoster}
-        onClose={membersPanelHost.closePanel}
-        initialDirectory={membersPanelHost.directoryLanding}
-        onboardingOpen={membersPanelHost.onboardingAutoOpen}
-        onMembersChanged={membersRoster.reload}
-      />
-    )
-    : null
+  // POO-421 B2 (rule 06): the panel element is memoized on its true inputs —
+  // ChatPage re-renders per streamed text delta, and a fresh element here
+  // re-rendered the (static during streaming) members panel every time. The
+  // roster from useCollaborationRoster keeps a stable identity per scope key
+  // and the host callbacks are stable, so only a real open/close, scope,
+  // name or roster change rebuilds the element.
+  const projectMembersPanel = React.useMemo(() => (
+    showProjectTabs && projectScope && productSpace && activeProductSpace?.kind === 'enterprise'
+      ? (
+        <ProjectMembersPanel
+          open={membersPanelHost.open}
+          mode={membersPanelHost.mode}
+          scope={{
+            accountId: productSpace.accountId,
+            // POO-383 review F6: same unified store key as the roster above.
+            workspaceId: projectScope.workspaceId,
+            productSpaceId: projectScope.productSpaceId,
+            organizationEnterpriseId: activeProductSpace.enterpriseId,
+            projectId: projectScope.projectId,
+          }}
+          projectName={projectDisplayName}
+          roster={membersRoster}
+          onClose={membersPanelHost.closePanel}
+          initialDirectory={membersPanelHost.directoryLanding}
+          onboardingOpen={membersPanelHost.onboardingAutoOpen}
+          onMembersChanged={membersRoster.reload}
+        />
+      )
+      : null
+  ), [
+    showProjectTabs,
+    projectScope,
+    productSpace,
+    activeProductSpace,
+    membersPanelHost.open,
+    membersPanelHost.mode,
+    membersPanelHost.closePanel,
+    membersPanelHost.directoryLanding,
+    membersPanelHost.onboardingAutoOpen,
+    projectDisplayName,
+    membersRoster,
+  ])
   // P9 header entry (POO-208 re-adjudicated U7): 「成员 N」 with up to three
   // roster avatars, in the header's ghost system — no border, no fill, dimmed
   // at rest and full-strength on hover, same as the icon buttons beside it;
@@ -829,10 +920,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     () => workspaces.find((w) => w.id === activeWorkspaceId) || null,
     [workspaces, activeWorkspaceId]
   )
+  // POO-421 B2 (rule 05, review H1): keyed on the sessionId prop — the session
+  // OBJECT swaps identity on every streamed text commit, so keying this
+  // callback on `[session]` re-created it per commit, flowed into ChatDisplay's
+  // inputProps memo deps and re-rendered the memoized composer on every delta.
+  // The "session exists" guard keeps its exact semantics via a ref (the page
+  // only renders with this page's sessionId; skeleton mounts with no hydrated
+  // session atom still no-op).
+  const sessionRef = React.useRef<import('../../shared/types').Session | null>(null)
+  sessionRef.current = session
   const handleWorkingDirectoryChange = React.useCallback(async (path: string) => {
-    if (!session) return
-    await window.electronAPI.sessionCommand(session.id, { type: 'updateWorkingDirectory', dir: path })
-  }, [session])
+    if (!sessionRef.current) return
+    await window.electronAPI.sessionCommand(sessionId, { type: 'updateWorkingDirectory', dir: path })
+  }, [sessionId])
 
   const handleOpenFile = React.useCallback(
     // POO-366: the handler body lives in lib/chat-open-file-path (unit-owned)
@@ -1621,30 +1721,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
             <ChatDisplay
               ref={chatDisplayRef}
               session={session}
-              onSendMessage={(message, attachments, skillSlugs, elementReferences, projectAssetRefs) => {
-                // D13.1 entry fence (BACKSTOP): the composer's submitGate is
-                // the primary U11 gate and already refused before the draft
-                // cleared; this deep pending check keeps any path that might
-                // bypass the composer from delivering a send into the
-                // PREVIOUS scope. A refused send here keeps the draft.
-                if (entryPendingRef.current) {
-                  toast.error(t('project.entry.scopeChanged'))
-                  return
-                }
-                if (session) {
-                  // U11: an ACCEPTED send consumes this conversation's
-                  // blocked-send notice marker — the guidance did its job.
-                  clearSendNotice(session.id)
-                  // POO-358 review round 2 (M1 残留, rule 20): converge the
-                  // project's capability answer at the turn boundary —
-                  // fire-and-forget, and only a STALE/invalidated answer
-                  // re-reads (a TTL-fresh one costs no wire call), so
-                  // 「发送下一条消息即按新策略呈现」 without a forced
-                  // per-send refresh.
-                  if (projectScope) void convergeProjectCapabilities(projectScope)
-                  onSendMessage(session.id, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs)
-                }
-              }}
+              onSendMessage={handleComposerSendMessage}
               submitGate={submitGate}
               gateNotice={gateNotice}
               onOpenFile={handleOpenFile}
@@ -1671,11 +1748,11 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               sources={enabledSources}
               skills={skills}
               labels={labels}
-              onLabelsChange={(newLabels) => onSessionLabelsChange?.(sessionId, newLabels)}
+              onLabelsChange={handleLabelsChange}
               sessionStatuses={sessionStatuses}
               onSessionStatusChange={handleSessionStatusChange}
               workspaceId={activeWorkspaceId || undefined}
-              onSourcesChange={(slugs) => onSessionSourcesChange?.(sessionId, slugs)}
+              onSourcesChange={handleComposerSourcesChange}
               workingDirectory={workingDirectory}
               onWorkingDirectoryChange={handleWorkingDirectoryChange}
               sessionFolderPath={session?.sessionFolderPath}

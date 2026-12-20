@@ -5,6 +5,7 @@
  * which are shared by both agent backends (ClaudeAgent, PiAgent).
  */
 import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { homedir } from 'node:os';
 
 // ============================================================
 // Module mocks (must be before imports of the module under test)
@@ -57,13 +58,70 @@ mock.module('../../../utils/paths.ts', () => ({
 // Mock filesystem for config validation and skill qualification.
 // POO-365: the local-access classifier also reads this module — it probes
 // volume mount points (metadata only), so the mock keeps those probes inert
-// (no /Volumes entries, realpath = identity).
+// (no /Volumes entries, realpath = identity). POO-425: the catastrophic
+// detector's lstat probe reports every home-level entry as a directory.
 mock.module('node:fs', () => ({
   existsSync: (_path: string) => false,
   readFileSync: (_path: string) => '',
   realpathSync: (path: string) => path,
   readdirSync: (_path: string) => [] as string[],
   statSync: (_path: string) => ({ dev: 1, isFile: () => false, isDirectory: () => true }),
+  lstatSync: (_path: string) => ({ isFile: () => false, isDirectory: () => true }),
+}));
+
+// POO-425: the pipeline consults the project-level remembered-grants store
+// (location roots for step 1.5, file/command/tool hits for the ask-mode
+// ordinary card). Replace the file-backed singleton with an in-memory seam.
+let mockRememberedGrants: Array<{
+  scopeKey: string;
+  kind: string;
+  pattern: string;
+  label: string;
+  match?: 'prefix' | 'exact';
+}> = [];
+
+mock.module('../remembered-grants-store.ts', () => ({
+  rememberedGrantsStore: {
+    list: () => {
+      const byScope = new Map<string, { scopeKey: string; scopeKind: 'project' | 'workspace'; label: string; grants: typeof mockRememberedGrants }>();
+      for (const grant of mockRememberedGrants) {
+        let entry = byScope.get(grant.scopeKey);
+        if (!entry) {
+          entry = { scopeKey: grant.scopeKey, scopeKind: 'project', label: '测试项目', grants: [] };
+          byScope.set(grant.scopeKey, entry);
+        }
+        entry.grants.push(grant);
+      }
+      return [...byScope.values()];
+    },
+    hasFile: (scope: RememberedGrantScope, absPath: string) => {
+      const key = scopeKeyOf(scope);
+      const want = absPath.replace(/\/+$/, '').toLowerCase();
+      return mockRememberedGrants.some(
+        (grant) => grant.scopeKey === key && grant.kind === 'file'
+          && grant.pattern.replace(/\/+$/, '').toLowerCase() === want
+      );
+    },
+    hasCommand: (scope: RememberedGrantScope, command: string) => {
+      const key = scopeKeyOf(scope);
+      const grantKey = commandGrantKey(command);
+      if (!grantKey.pattern) return false;
+      return mockRememberedGrants.some((grant) => {
+        if (grant.scopeKey !== key || grant.kind !== 'command_prefix') return false;
+        if (grantKey.match === 'exact') return grant.match === 'exact' && grant.pattern === grantKey.pattern;
+        return (grant.match ?? 'prefix') === 'prefix' && grant.pattern === grantKey.pattern;
+      });
+    },
+    hasTool: (scope: RememberedGrantScope, toolName: string) =>
+      mockRememberedGrants.some(
+        (grant) => grant.scopeKey === scopeKeyOf(scope) && grant.kind === 'mcp_tool' && grant.pattern === toolName
+      ),
+    hasLocation: () => false,
+    add: () => {
+      throw new Error('rememberedGrantsStore.add is not supported by the pipeline-test mock');
+    },
+    remove: () => ({ removed: false }),
+  },
 }));
 
 // Mock config validators (used by validateConfigWrite + CLI redirect)
@@ -112,8 +170,10 @@ import {
   type PermissionManagerLike,
   type PrerequisiteManagerLike,
   type LocalAccessGuardInput,
+  type AskPromptMemory,
 } from '../pre-tool-use.ts';
-import { LOCAL_ACCESS_GUIDANCE } from '../local-access-scope.ts';
+import { normalizeAccessPath } from '../local-access-scope.ts';
+import { commandGrantKey, scopeKeyOf, type RememberedGrantScope } from '../remembered-grants.ts';
 
 // ============================================================
 // Test helpers
@@ -742,9 +802,12 @@ describe('runPreToolUseChecks', () => {
     it('does not prompt in allow-all mode', () => {
       mockEffectivePermissionMode = 'allow-all';
 
+      // POO-425 (L3): the catastrophic check moved ahead of the localAccess
+      // guard, so `rm -rf /` would now card here — this step-6 case uses a
+      // non-catastrophic command to pin "no ask card in allow-all".
       const result = runPreToolUseChecks(createInput({
         toolName: 'Bash',
-        input: { command: 'rm -rf /' },
+        input: { command: 'npm run build' },
         permissionMode: 'allow-all',
       }));
 
@@ -921,187 +984,143 @@ describe('runPreToolUseChecks', () => {
 });
 
 // ============================================================
-// POO-365: local file access scope guard (pipeline step 1.5)
+// POO-425: local access guard (pipeline step 1.5) — decision order:
+// (a) catastrophic command → (b) location classification
+// (personal_folder / computer_search / app_folder / other_project).
+// Attended = `allowAskingUser === true`; ONLY attended sessions consult
+// memory (session FolderMemory + project remembered grants).
 // ============================================================
 
-describe('POO-365 local file access scope guard', () => {
+describe('POO-425 local access guard (step 1.5)', () => {
   beforeEach(() => {
     mockEffectivePermissionMode = 'allow-all';
     mockShouldAllowToolInMode.mockReset();
     mockShouldAllowToolInMode.mockImplementation(() => ({ allowed: true, reason: '' }));
     mockIsReadOnlyBashCommandWithConfig.mockReset();
     mockIsReadOnlyBashCommandWithConfig.mockImplementation(() => false);
+    mockRememberedGrants = [];
   });
 
-  /** Minimal scope context — no designations, no memory, no asking gate. */
+  /**
+   * Minimal scope context — no designations, no memory; defaults to an
+   * ATTENDED session (`allowAskingUser: true`; pass `false` or drop the bit
+   * via `localAccess: {}` for the unattended rule-12 cases).
+   */
   function scopeContext(overrides?: Partial<LocalAccessGuardInput>): LocalAccessGuardInput {
     return { allowAskingUser: true, ...overrides };
   }
 
-  it('allow-all mode: a blanket home scan is blocked with the guidance reason', () => {
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'Bash',
-      input: { command: 'find ~ -iname "*host*"' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext(),
-    }));
+  /** Persistent-grant scope used by the project-memory tests. */
+  const REMEMBER_SCOPE: RememberedGrantScope = {
+    kind: 'project', productSpaceId: 'space-1', projectId: 'proj-1', label: '预算项目',
+  };
+  const CONTAINER_ROOT = '~/Library/Containers/com.example.app';
 
-    expect(result.type).toBe('block');
-    if (result.type === 'block') {
-      expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
-    }
-  });
+  function rememberGrant(kind: string, pattern: string, match?: 'prefix' | 'exact'): void {
+    mockRememberedGrants.push({
+      scopeKey: scopeKeyOf(REMEMBER_SCOPE), kind, pattern, label: pattern, ...(match ? { match } : {}),
+    });
+  }
 
-  it('app-data containers are silently blocked (rule 02: recursive = blanket guidance)', () => {
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'Bash',
-      input: { command: 'find ~/Library/CloudStorage -name x' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext(),
-    }));
+  // ----------------------------------------------------------
+  // (b) personal folders: no card in ANY mode while attended
+  // (decision 1 — the folder cards are gone; rule 02).
+  // ----------------------------------------------------------
 
-    expect(result.type).toBe('block');
-    if (result.type === 'block') {
-      expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
-    }
-  });
-
-  it('a non-recursive read inside app data is blocked with the app-data guidance', () => {
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'Bash',
-      input: { command: 'cat ~/Library/Containers/com.example.app/Data/file' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext(),
-    }));
-
-    expect(result.type).toBe('block');
-    if (result.type === 'block') {
-      expect(result.reason).toContain('another app or a cloud drive container');
-    }
-  });
-
-  it('first touch of a personal folder returns a local_folder_access prompt with folderKeys', () => {
+  it('allow-all + attended: Read of a personal folder is allowed without a card', () => {
+    const debugMessages: string[] = [];
     const result = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Downloads/report.pdf' },
       permissionMode: 'allow-all',
       localAccess: scopeContext(),
+      onDebug: (msg) => debugMessages.push(msg),
     }));
 
-    expect(result.type).toBe('prompt');
-    if (result.type === 'prompt') {
-      expect(result.promptType).toBe('local_folder_access');
-      expect(result.folderKeys).toEqual(['~/Downloads']);
-      expect(result.folderPaths).toEqual(['~/Downloads']);
-      // Rule 06/design point 6: the prompt carries the ~-expanded input (the
-      // pipeline's own step-5a expansion has not run at the guard's position).
-      expect(result.modifiedInput).toBeDefined();
-      expect(result.modifiedInput!.file_path).toBe('/Users/test/Downloads/report.pdf');
+    // The guard let the call through, so the pipeline continues into step 5a
+    // and returns the ~-expanded input as a modify — never a folder prompt.
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
     }
+    expect(debugMessages.some(m => m.includes('allowed without card'))).toBe(true);
+    // Lazy expansion: the ~ path is expanded exactly once (pipeline step 5a)
+    // and the "confirming" log never fires on the allowed path.
+    expect(debugMessages.filter(m => m.includes('Expanding path')).length).toBe(1);
+    expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
   });
 
-  it('a folder remembered for the session is allowed without a prompt', () => {
+  it('safe + attended: Bash ls of a personal folder is allowed without a card', () => {
+    mockEffectivePermissionMode = 'safe';
     const result = runPreToolUseChecks(createInput({
       toolName: 'Bash',
-      input: { command: 'find ~/Downloads -name x' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext({ rememberedFolders: ['~/Downloads'] }),
+      input: { command: 'ls ~/Downloads' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
     }));
 
     expect(result.type).toBe('allow');
   });
 
-  it('an explicitly designated path bypasses the confirm (rule 01)', () => {
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'Read',
-      input: { file_path: '~/Downloads/report.pdf' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext({ designatedPaths: ['~/Downloads'] }),
-    }));
-
-    // The guard allowed the call, so the pipeline continues into step 5a and
-    // returns the ~-expanded input as a modify — never a folder prompt.
-    expect(result.type).toBe('modify');
-    if (result.type === 'modify') {
-      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
-    }
-  });
-
-  it('path-shaped words of the current human message become designations via the store sink', () => {
-    const added: string[][] = [];
-    const designated = new Set<string>();
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'Read',
-      input: { file_path: '~/Downloads/report.pdf' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext({
-        currentTurnUserMessage: '请看这个文件 ~/Downloads/report.pdf 或者 /Users/someone/Downloads/other.txt',
-        addDesignatedPaths: (paths) => {
-          added.push(paths);
-          for (const p of paths) designated.add(p);
-        },
-        designatedPaths: {
-          has: (p: string) => designated.has(p),
-        },
-      }),
-    }));
-
-    // Designated → guard allow → pipeline continues with the ~ expansion.
-    expect(result.type).toBe('modify');
-    if (result.type === 'modify') {
-      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
-    }
-    expect(added.length).toBeGreaterThan(0);
-    expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/report.pdf'))).toBe(true);
-    expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/other.txt'))).toBe(true);
-  });
-
-  it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'mcp__session__call_llm',
-      input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Downloads/x.pdf' }] },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext(),
-    }));
-
-    // NOT call_llm_intercept — the folder card is the call's one card (rule 09).
-    expect(result.type).toBe('prompt');
-    if (result.type === 'prompt') {
-      expect(result.promptType).toBe('local_folder_access');
-      expect(result.folderKeys).toEqual(['~/Downloads']);
-    }
-  });
-
-  it('capability bit false: the pipeline still returns the prompt — the AGENT owns the unattended deny', () => {
+  it('ask + attended: Read of a personal folder is allowed without a card', () => {
+    mockEffectivePermissionMode = 'ask';
     const result = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Documents/a.md' },
-      permissionMode: 'allow-all',
-      localAccess: scopeContext({ allowAskingUser: false }),
-    }));
-
-    expect(result.type).toBe('prompt');
-    if (result.type === 'prompt') {
-      expect(result.promptType).toBe('local_folder_access');
-      expect(result.folderKeys).toEqual(['~/Documents']);
-    }
-  });
-
-  it('rule 09: in ask mode the guard prompt wins — no second bash card for the same call', () => {
-    mockEffectivePermissionMode = 'ask';
-
-    const result = runPreToolUseChecks(createInput({
-      toolName: 'Bash',
-      input: { command: 'cat ~/Documents/notes.md > /tmp/out.md' },
       permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
-    expect(result.type).toBe('prompt');
-    if (result.type === 'prompt') {
-      expect(result.promptType).toBe('local_folder_access');
-      expect(result.folderKeys).toEqual(['~/Documents']);
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Documents/a.md');
     }
+  });
+
+  it('external volume + attended: Read on /Volumes/Backup is allowed without a card in every mode', () => {
+    const allowAll = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '/Volumes/Backup/x.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+    expect(allowAll.type).toBe('allow');
+
+    mockEffectivePermissionMode = 'safe';
+    const safe = runPreToolUseChecks(createInput({
+      toolName: 'Glob',
+      input: { pattern: '*', path: '/Volumes/Backup' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+    // Deterministic: the absolute volume path needs no ~ expansion, so the
+    // call falls through to the plain allow result.
+    expect(safe.type).toBe('allow');
+  });
+
+  it('no localAccess input: the catastrophic check still runs (L3), the scope guard does not', () => {
+    // POO-425 (L3): the catastrophic check needs no scope context — legacy
+    // callers without `localAccess` still get the rule-09 card.
+    const catastrophic = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Documents' },
+      permissionMode: 'allow-all',
+    }));
+    expect(catastrophic.type).toBe('prompt');
+    if (catastrophic.type === 'prompt') {
+      expect(catastrophic.promptType).toBe('catastrophic_command');
+      expect(catastrophic.grant).toEqual({ session: false, project: false });
+    }
+
+    // Non-catastrophic commands flow through exactly as before (no scope
+    // guard → no location classification, no location card).
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~ -iname "*x*"' },
+      permissionMode: 'allow-all',
+    }));
+
+    expect(result.type).toBe('allow');
   });
 
   it('everyday paths stay untouched: workspace files and non-protected home dirs allow', () => {
@@ -1115,11 +1134,588 @@ describe('POO-365 local file access scope guard', () => {
     expect(result.type).toBe('allow');
   });
 
-  it('no localAccess input: legacy behavior — the guard does not run', () => {
+  // ----------------------------------------------------------
+  // (b) literal designation (rule 10): the classifier consults
+  // `recentUserMessages` — the pipeline passes them through verbatim.
+  // ----------------------------------------------------------
+
+  it('a path spelled in a recent user message designates for ATTENDED sessions only (Q2)', () => {
+    // POO-425 (Q2 ruling): unattended sessions never get the literal
+    // designation — rule 12 refuses ask-tier positions even when the user
+    // spelled the path earlier. The pipeline hands the classifier an empty
+    // recentUserMessages buffer while the structured sources keep applying.
+    const unattended = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        allowAskingUser: false,
+        recentUserMessages: ['请看这个文件 ~/Library/Containers/com.example.app/Data/file.txt'],
+      }),
+    }));
+
+    expect(unattended.type).toBe('prompt');
+    if (unattended.type === 'prompt') {
+      expect(unattended.promptType).toBe('local_folder_access');
+    }
+
+    // The same literal path in an attended session is 「用户亲手给的」 — no card.
+    const attended = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        allowAskingUser: true,
+        recentUserMessages: ['请看这个文件 ~/Library/Containers/com.example.app/Data/file.txt'],
+      }),
+    }));
+
+    expect(attended.type).toBe('modify');
+    if (attended.type === 'modify') {
+      expect(attended.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/file.txt');
+    }
+  });
+
+  it('a bare ~ in the message designates nothing — app data still asks when unattended', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ allowAskingUser: false, recentUserMessages: ['shell 里 cd ~ 是什么意思？'] }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.subject).toEqual({ kind: 'app_folder', app: 'com.example.app' });
+    }
+  });
+
+  it('prose glued after the file name keeps the whole spelling designated — attended (Q2 excludes unattended)', () => {
+    // Attended: the glued-prose spelling is still a literal appearance → no card.
+    const attended = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/报告.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        allowAskingUser: true,
+        recentUserMessages: ['读一下~/Library/Containers/com.example.app/Data/报告.pdf的内容，重点看第1章'],
+      }),
+    }));
+
+    expect(attended.type).toBe('modify');
+    if (attended.type === 'modify') {
+      expect(attended.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/报告.pdf');
+    }
+
+    // POO-425 (Q2): unattended sessions keep asking even for the exact path.
+    const unattended = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/报告.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        allowAskingUser: false,
+        recentUserMessages: ['读一下~/Library/Containers/com.example.app/Data/报告.pdf的内容，重点看第1章'],
+      }),
+    }));
+
+    expect(unattended.type).toBe('prompt');
+    if (unattended.type === 'prompt') {
+      expect(unattended.promptType).toBe('local_folder_access');
+    }
+  });
+
+  it('a CJK-glued Library spelling does not designate ~/Library — app data still asks when unattended', () => {
+    const mailContainer = `${homedir()}/Library/Containers/com.apple.mail/Data/y`;
     const result = runPreToolUseChecks(createInput({
       toolName: 'Bash',
-      input: { command: 'find ~ -iname "*x*"' },
+      input: { command: `cat ${mailContainer}` },
       permissionMode: 'allow-all',
+      localAccess: scopeContext({ allowAskingUser: false, recentUserMessages: ['帮我看一下 ~/Library缓存/x 的内容'] }),
+    }));
+
+    // `~/Library缓存` must not release `~/Library`: the Mail container read
+    // still gets the app-data card. POO-425 (M5): the known container rides
+    // its stable display-name ID.
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.subject).toEqual({ kind: 'app_folder', app: '邮件', appId: 'mail' });
+    }
+  });
+
+  it('a volume-prefixed home twin in the message does not designate the real Desktop', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: `${homedir()}/Desktop/其他.pdf` },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ allowAskingUser: false, recentUserMessages: [`帮我看/Volumes/备份盘${homedir()}/Desktop/x.pdf`] }),
+    }));
+
+    // `/Users/<home>/Desktop` is the tail of a longer path in the same
+    // whitespace segment — it never releases the real Desktop.
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Desktop']);
+    }
+  });
+
+  // ----------------------------------------------------------
+  // (b) app folders and other projects: the four-button card with
+  // `subject` / `grant` / `rememberKey`; memory hits pass silently.
+  // ----------------------------------------------------------
+
+  it('attended first touch of app data returns a local_folder_access card with subject and grant', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.subject).toEqual({ kind: 'app_folder', app: 'com.example.app' });
+      // No scope → the project level is not offered; the session level is.
+      expect(result.grant).toEqual({ session: true, project: false });
+      expect(result.rememberKey).toEqual({
+        kind: 'app_folder',
+        pattern: normalizeAccessPath(CONTAINER_ROOT),
+        label: 'com.example.app',
+      });
+      expect(result.folderKeys).toEqual([normalizeAccessPath(CONTAINER_ROOT)]);
+      expect(result.folderPaths).toEqual([normalizeAccessPath(CONTAINER_ROOT)]);
+      // Design point 6: the prompt carries the ~-expanded input.
+      expect(result.modifiedInput).toBeDefined();
+      expect(result.modifiedInput!.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/file.txt');
+    }
+  });
+
+  it('a session-scope grant offers the project level on the card (grant.project true)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      // POO-425 (M4): the card states what 「以后都不再问」 would remember.
+      expect(result.grant).toEqual({
+        session: true,
+        project: true,
+        projectTarget: { kind: 'app_folder', app: 'com.example.app' },
+      });
+      expect(result.rememberKey).toBeDefined();
+    }
+  });
+
+  it('an other-project read returns a card with the other_project subject', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: `cat ${homedir()}/Polo/项目文件/其他空间/预算项目/notes.md` },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.subject?.kind).toBe('other_project');
+      if (result.subject?.kind === 'other_project') {
+        expect(result.subject.project).toBe('预算项目');
+      }
+      expect(result.grant).toEqual({ session: true, project: false });
+      expect(result.rememberKey?.kind).toBe('project_files');
+    }
+  });
+
+  it('a folder remembered for the SESSION passes without a card', () => {
+    const base: Partial<PreToolUseInput> = {
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+    };
+    // Without memory: the card fires.
+    const without = runPreToolUseChecks(createInput({ ...base, localAccess: scopeContext() }));
+    expect(without.type).toBe('prompt');
+
+    // With the session folder memory holding the app folder root: no card.
+    const withMemory = runPreToolUseChecks(createInput({
+      ...base,
+      localAccess: scopeContext({ rememberedFolders: [CONTAINER_ROOT] }),
+    }));
+    expect(withMemory.type).toBe('modify');
+  });
+
+  it('a LOCATION grant remembered for the PROJECT passes without a card', () => {
+    rememberGrant('app_folder', CONTAINER_ROOT, undefined);
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    // The classifier consults the project-level location roots and allows.
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/file.txt');
+    }
+  });
+
+  it('call_llm attachments under an app container are prompted before the step-4 early return', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'mcp__session__call_llm',
+      input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Library/Containers/com.example.app/Data/x.pdf' }] },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    // NOT call_llm_intercept — the folder card is the call's one card (rule 09).
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.subject?.kind).toBe('app_folder');
+    }
+  });
+
+  // ----------------------------------------------------------
+  // (b) computer search: two-button card in every case; NO memory
+  // (session or project) ever covers it.
+  // ----------------------------------------------------------
+
+  it('a home sweep returns the computer_search card with grant {false,false}', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~ -iname "*host*"' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('computer_search');
+      expect(result.description).toBe('整台电脑');
+      expect(result.command).toBe('find ~ -iname "*host*"');
+      expect(result.grant).toEqual({ session: false, project: false });
+      expect(result.subject).toBeUndefined();
+    }
+  });
+
+  it('a catalog-parent sweep is a computer search too', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~/Library/CloudStorage -name x' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('computer_search');
+    }
+  });
+
+  it('project memory never covers a computer search', () => {
+    rememberGrant('app_folder', '~', undefined);
+    rememberGrant('project_files', '/', undefined);
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~ -name x' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('computer_search');
+    }
+  });
+
+  it('rule 09: in ask mode the guard prompt wins — no second bash card for a home sweep', () => {
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~ -name x' },
+      permissionMode: 'ask',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('computer_search');
+    }
+  });
+
+  // ----------------------------------------------------------
+  // (a) catastrophic commands: before every designation pass and
+  // every memory; two-button card; memory never applies.
+  // ----------------------------------------------------------
+
+  it('allow-all + attended: rm -rf of a home-level folder returns the catastrophic card', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Downloads' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('catastrophic_command');
+      expect(result.command).toBe('rm -rf ~/Downloads');
+      expect(result.description.length).toBeGreaterThan(0);
+      expect(result.grant).toEqual({ session: false, project: false });
+    }
+  });
+
+  it('catastrophic commands fire before any memory', () => {
+    rememberGrant('command_prefix', 'rm', undefined);
+    rememberGrant('app_folder', '~', undefined);
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('catastrophic_command');
+    }
+  });
+
+  it('a literal designation does not excuse a catastrophic command', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Documents' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ recentUserMessages: ['把 ~/Documents 清一下吧'] }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('catastrophic_command');
+    }
+  });
+
+  it('rm -rf ./build and rm file.txt are not catastrophic — they flow to the ask card', () => {
+    mockEffectivePermissionMode = 'ask';
+    const build = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ./build' },
+      permissionMode: 'ask',
+      localAccess: scopeContext(),
+    }));
+    expect(build.type).toBe('prompt');
+    if (build.type === 'prompt') {
+      expect(build.promptType).toBe('bash');
+      // `rm` is a no-persist first word: allow-once / deny only.
+      expect(build.grant).toEqual({ session: false, project: false });
+      expect(build.rememberKey).toBeUndefined();
+    }
+
+    const plainFile = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm file.txt' },
+      permissionMode: 'ask',
+      localAccess: scopeContext(),
+    }));
+    expect(plainFile.type).toBe('prompt');
+    if (plainFile.type === 'prompt') {
+      expect(plainFile.promptType).toBe('bash');
+      expect(plainFile.grant).toEqual({ session: false, project: false });
+    }
+
+    // In a non-ask mode both commands pass without any card.
+    mockEffectivePermissionMode = 'allow-all';
+    expect(runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ./build' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    })).type).toBe('allow');
+  });
+
+  it('plan mode: rm -rf ~/Downloads is intercepted by the MODE check before the catastrophic card', () => {
+    mockEffectivePermissionMode = 'safe';
+    mockShouldAllowToolInMode.mockImplementation((toolName, input, mode) => ({
+      allowed: false,
+      reason: `${String(toolName)} is not in the read-only allowlist (${String(mode)})`,
+    }));
+
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Downloads' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('block');
+  });
+
+  // ----------------------------------------------------------
+  // Rule 12: unattended sessions (capability bit false or missing)
+  // get the prompt for every restricted tier — and consult NO memory.
+  // ----------------------------------------------------------
+
+  it('unattended: a personal folder read still returns the legacy folder prompt', () => {
+    const missingBit = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'allow-all',
+      localAccess: {},
+    }));
+    expect(missingBit.type).toBe('prompt');
+    if (missingBit.type === 'prompt') {
+      expect(missingBit.promptType).toBe('local_folder_access');
+      expect(missingBit.folderKeys).toEqual(['~/Documents']);
+      expect(missingBit.subject).toBeUndefined();
+    }
+
+    const bitFalse = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+    expect(bitFalse.type).toBe('prompt');
+    if (bitFalse.type === 'prompt') {
+      expect(bitFalse.promptType).toBe('local_folder_access');
+    }
+  });
+
+  it('unattended: an app-folder read returns the prompt even with project grants present', () => {
+    rememberGrant('app_folder', CONTAINER_ROOT, undefined);
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ allowAskingUser: false, rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.subject).toEqual({ kind: 'app_folder', app: 'com.example.app' });
+    }
+  });
+
+  it('unattended: computer search and catastrophic commands still return prompts', () => {
+    const search = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'mdfind 主持稿' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+    expect(search.type).toBe('prompt');
+    if (search.type === 'prompt') {
+      expect(search.promptType).toBe('computer_search');
+    }
+
+    const catastrophic = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~' },
+      permissionMode: 'safe',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+    expect(catastrophic.type).toBe('prompt');
+    if (catastrophic.type === 'prompt') {
+      expect(catastrophic.promptType).toBe('catastrophic_command');
+    }
+  });
+
+  it('unattended: the ask-mode ordinary card ignores project memory too (rule 06)', () => {
+    rememberGrant('file', '/Users/test/report.md', undefined);
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Write',
+      input: { file_path: '/Users/test/report.md', content: 'x' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ allowAskingUser: false, rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    // The memory would cover this file for an ATTENDED session; the bit is
+    // false, so no memory is consulted and the ordinary card still fires.
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('file_write');
+    }
+  });
+
+  // ----------------------------------------------------------
+  // Fail-open (design point 5): a broken guard never breaks the pipeline.
+  // ----------------------------------------------------------
+
+  it('internal error in the memory lookup fails open — the call proceeds', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.example.app/Data/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        rememberedFolders: {
+          has: () => { throw new Error('memory exploded'); },
+        },
+      }),
+    }));
+
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Library/Containers/com.example.app/Data/file.txt');
+    }
+  });
+
+  // ----------------------------------------------------------
+  // Step 6 wiring through the full pipeline: the ask-mode ordinary
+  // card carries `grant` + `rememberKey` and honors project memory.
+  // ----------------------------------------------------------
+
+  it('ask + attended + scope: a remembered file grant suppresses the Write card', () => {
+    rememberGrant('file', '/Users/test/report.md', undefined);
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Write',
+      input: { file_path: '/Users/test/report.md', content: 'x' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('ask + attended + scope: a remembered command grant suppresses the Bash card', () => {
+    rememberGrant('command_prefix', 'npm install', undefined);
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'npm install left-pad' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('ask + attended + scope: a remembered tool grant suppresses the MCP card', () => {
+    rememberGrant('mcp_tool', 'mcp__linear__createIssue', undefined);
+    mockEffectivePermissionMode = 'ask';
+    // The MCP mutation probe must classify the tool as a mutation (blocked in
+    // safe mode) or the pipeline never reaches the prompt at all.
+    mockShouldAllowToolInMode.mockImplementation(
+      (_tool: string, _input: Record<string, unknown>, mode: string) =>
+        mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+    );
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'mcp__linear__createIssue',
+      input: { title: 'Bug' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ rememberedGrantScope: REMEMBER_SCOPE }),
+      activeSourceSlugs: ['linear'],
+      allSourceSlugs: ['linear'],
     }));
 
     expect(result.type).toBe('allow');
@@ -1148,6 +1744,9 @@ describe('shouldPromptInAskMode', () => {
     mockValidateConfigFileContent.mockImplementation(() => null);
     mockReadOnlyBashPatterns = [];
     mockPoloAiCliFlag = false;
+    // The step-1.5 describe's wiring tests push grants here; leaking them
+    // into THIS describe's memory-backed assertions suppresses cards.
+    mockRememberedGrants = [];
   });
 
   // --- File writes ---
@@ -1453,6 +2052,208 @@ describe('shouldPromptInAskMode', () => {
         workspaceRootPath: '/test',
         activeSourceSlugs: [],
       });
+
+      expect(result).toBeNull();
+    });
+  });
+
+  // ----------------------------------------------------------
+  // POO-425 (design point i): the ordinary card's grant buttons and
+  // remember key, plus the project-memory suppression (rule 06).
+  // ----------------------------------------------------------
+
+  describe('POO-425 grant + rememberKey + project memory', () => {
+    /** Minimal in-memory AskPromptMemory wired to the mock grant list. */
+    function askMemory(): AskPromptMemory {
+      const scope: RememberedGrantScope = {
+        kind: 'project', productSpaceId: 'space-1', projectId: 'proj-1', label: '预算项目',
+      };
+      return {
+        scope,
+        hasFile: (absPath) => mockRememberedGrants.some(
+          (grant) => grant.scopeKey === scopeKeyOf(scope) && grant.kind === 'file'
+            && grant.pattern.replace(/\/+$/, '').toLowerCase() === absPath.replace(/\/+$/, '').toLowerCase()
+        ),
+        hasCommand: (command) => {
+          const grantKey = commandGrantKey(command);
+          return mockRememberedGrants.some(
+            (grant) => grant.scopeKey === scopeKeyOf(scope) && grant.kind === 'command_prefix'
+              && grant.pattern === grantKey.pattern && (grantKey.match === 'exact') === (grant.match === 'exact')
+          );
+        },
+        hasTool: (toolName) => mockRememberedGrants.some(
+          (grant) => grant.scopeKey === scopeKeyOf(scope) && grant.kind === 'mcp_tool' && grant.pattern === toolName
+        ),
+      };
+    }
+
+    it('file_write card offers the file-level project grant and remember key', () => {
+      // POO-425 review L10: the project level needs a bound grant scope —
+      // these tests pass the in-memory scope via askMemory().
+      const result = shouldPromptInAskMode('Write', { file_path: '/Users/test/report.md', content: 'x' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      }, undefined, undefined, askMemory());
+
+      expect(result).not.toBeNull();
+      if (!result) return;
+      expect(result.grant).toEqual({
+        session: false, // stub has no canRememberForSession → false
+        project: true,
+        projectTarget: { kind: 'file', path: '/Users/test/report.md' },
+      });
+      expect(result.rememberKey).toEqual({ kind: 'file', pattern: '/Users/test/report.md', label: '/Users/test/report.md' });
+    });
+
+    it('file_write remembers the session level only when the PermissionManager says so', () => {
+      pm = createMockPermissionManager({ canRememberForSession: () => true });
+      const result = shouldPromptInAskMode('Write', { file_path: '/Users/test/a.md' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      }, undefined, undefined, askMemory());
+
+      expect(result?.grant?.session).toBe(true);
+      expect(result?.grant?.project).toBe(true);
+    });
+
+    it('bash card remembers the command class (multi-subcommand tools take two words)', () => {
+      const result = shouldPromptInAskMode('Bash', { command: 'npm install left-pad' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      }, undefined, undefined, askMemory());
+
+      expect(result?.promptType).toBe('bash');
+      expect(result?.grant?.project).toBe(true);
+      expect(result?.grant?.projectTarget).toEqual({ kind: 'command_prefix', command: 'npm install' });
+      expect(result?.rememberKey).toEqual({ kind: 'command_prefix', pattern: 'npm install', label: 'npm install' });
+    });
+
+    it('a multi-segment command is remembered only as an exact grant', () => {
+      const command = 'cat a.md > /tmp/out.md && echo done';
+      const result = shouldPromptInAskMode('Bash', { command }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      }, undefined, undefined, askMemory());
+
+      expect(result?.grant?.project).toBe(true);
+      expect(result?.grant?.projectTarget).toEqual({ kind: 'command_exact', command });
+      expect(result?.rememberKey).toEqual({ kind: 'command_prefix', pattern: command, label: command, match: 'exact' });
+    });
+
+    it('dangerous first words and shell wrappers get no project button', () => {
+      const rm = shouldPromptInAskMode('Bash', { command: 'rm -rf /tmp/build' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      });
+      expect(rm?.grant).toEqual({ session: false, project: false });
+      expect(rm?.rememberKey).toBeUndefined();
+
+      const bashC = shouldPromptInAskMode('Bash', { command: 'bash -c "echo hi > /tmp/x"' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      });
+      expect(bashC?.promptType).toBe('bash');
+      expect(bashC?.grant?.project).toBe(false);
+    });
+
+    it('mcp_mutation card offers the tool-level grant', () => {
+      mockShouldAllowToolInMode.mockImplementation(
+        (_tool: string, _input: Record<string, unknown>, mode: string) =>
+          mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+      );
+      const result = shouldPromptInAskMode('mcp__linear__createIssue', { title: 'Bug' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: ['linear'],
+      }, undefined, undefined, askMemory());
+
+      expect(result?.promptType).toBe('mcp_mutation');
+      expect(result?.grant).toEqual({
+        session: false,
+        project: true,
+        projectTarget: { kind: 'mcp_tool', tool: 'mcp__linear__createIssue' },
+      });
+      expect(result?.rememberKey).toEqual({
+        kind: 'mcp_tool', pattern: 'mcp__linear__createIssue', label: 'linear/createIssue',
+      });
+    });
+
+    it('api_mutation and admin_approval cards carry no grant', () => {
+      const api = shouldPromptInAskMode('api_github', { method: 'POST', path: '/repos' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: ['github'],
+      });
+      expect(api?.promptType).toBe('api_mutation');
+      expect(api?.grant).toBeUndefined();
+      expect(api?.rememberKey).toBeUndefined();
+
+      const admin = shouldPromptInAskMode('Bash', { command: 'brew install --cask firefox' }, pm, {
+        workspaceRootPath: '/test',
+        activeSourceSlugs: [],
+      });
+      expect(admin?.promptType).toBe('admin_approval');
+      expect(admin?.grant).toBeUndefined();
+      expect(admin?.rememberKey).toBeUndefined();
+    });
+
+    it('a remembered file grant auto-allows the Write card', () => {
+      const scope: RememberedGrantScope = {
+        kind: 'project', productSpaceId: 'space-1', projectId: 'proj-1', label: '预算项目',
+      };
+      mockRememberedGrants.push({
+        scopeKey: scopeKeyOf(scope), kind: 'file', pattern: '/Users/test/report.md', label: '/Users/test/report.md',
+      });
+      const result = shouldPromptInAskMode(
+        'Write', { file_path: '/Users/test/report.md', content: 'x' }, pm,
+        { workspaceRootPath: '/test', activeSourceSlugs: [] },
+        undefined, undefined, askMemory(),
+      );
+
+      expect(result).toBeNull();
+    });
+
+    it('a remembered command grant auto-allows the Bash card', () => {
+      const scope: RememberedGrantScope = {
+        kind: 'project', productSpaceId: 'space-1', projectId: 'proj-1', label: '预算项目',
+      };
+      mockRememberedGrants.push({
+        scopeKey: scopeKeyOf(scope), kind: 'command_prefix', pattern: 'npm install', label: 'npm install',
+      });
+      const result = shouldPromptInAskMode(
+        'Bash', { command: 'npm install left-pad' }, pm,
+        { workspaceRootPath: '/test', activeSourceSlugs: [] },
+        undefined, undefined, askMemory(),
+      );
+
+      expect(result).toBeNull();
+    });
+
+    it('a remembered tool grant auto-allows the MCP card', () => {
+      const scope: RememberedGrantScope = {
+        kind: 'project', productSpaceId: 'space-1', projectId: 'proj-1', label: '预算项目',
+      };
+      mockRememberedGrants.push({
+        scopeKey: scopeKeyOf(scope), kind: 'mcp_tool', pattern: 'mcp__linear__createIssue', label: 'linear/createIssue',
+      });
+      mockShouldAllowToolInMode.mockImplementation(
+        (_tool: string, _input: Record<string, unknown>, mode: string) =>
+          mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+      );
+      const result = shouldPromptInAskMode(
+        'mcp__linear__createIssue', { title: 'Bug' }, pm,
+        { workspaceRootPath: '/test', activeSourceSlugs: ['linear'] },
+        undefined, undefined, askMemory(),
+      );
+
+      expect(result).toBeNull();
+    });
+
+    it('session whitelist still wins before project memory (existing behavior)', () => {
+      pm = createMockPermissionManager({ isCommandWhitelisted: (cmd) => cmd === 'deploy' });
+      const result = shouldPromptInAskMode(
+        'Bash', { command: 'deploy prod' }, pm,
+        { workspaceRootPath: '/test', activeSourceSlugs: [] },
+        undefined, undefined, askMemory(),
+      );
 
       expect(result).toBeNull();
     });

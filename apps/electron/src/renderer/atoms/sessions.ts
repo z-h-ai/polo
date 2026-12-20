@@ -125,6 +125,68 @@ export function extractSessionMeta(session: Session): SessionMeta {
 }
 
 /**
+ * Field-by-field value equality for two SessionMeta values. Iterates the UNION
+ * of both objects' keys — a key present on only one side counts as a change —
+ * and compares object/array values by reference first, then by serialized
+ * value (tokenUsage, labels, enabledSourceSlugs, historyMigration … are
+ * rebuilt as new objects on every extraction, so reference equality alone
+ * would never hold).
+ */
+export function sessionMetaEquals(a: SessionMeta, b: SessionMeta): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)])
+  const prevRecord = a as unknown as Record<string, unknown>
+  const nextRecord = b as unknown as Record<string, unknown>
+  for (const key of keys) {
+    const prevValue = prevRecord[key]
+    const nextValue = nextRecord[key]
+    if (prevValue === nextValue) continue
+    // Different references: objects/arrays count as equal only when their
+    // serialized values match. Primitives that differ (or a missing vs present
+    // key) are a change. Conservative direction: when in doubt, report a
+    // change so the map still notifies exactly like before.
+    if (
+      prevValue && nextValue
+      && typeof prevValue === 'object' && typeof nextValue === 'object'
+      && JSON.stringify(prevValue) === JSON.stringify(nextValue)
+    ) continue
+    return false
+  }
+  return true
+}
+
+/**
+ * Minimal store surface commitSessionMetaIfChanged needs. A full Jotai store
+ * (useStore()) and an atom write function's get/set pair both satisfy it, so
+ * updateSessionAtom and App.tsx's direct-write paths share one implementation.
+ */
+interface SessionMetaCommitStore {
+  get: Getter
+  set: Setter
+}
+
+/**
+ * POO-416 C1: write `nextMeta` into the session metadata map ONLY when it
+ * differs field-by-field (sessionMetaEquals) from the entry already stored for
+ * `sessionId`. Text-streaming deltas only touch `messages`, so their metadata
+ * is value-identical: skipping the write keeps the `sessionMetaMapAtom` map —
+ * and every entry in it — identity-stable, and the direct subscribers of the
+ * map see no notification. When a field truly changed (rename, isProcessing,
+ * unread …), the map is rebuilt exactly once and notified as before.
+ */
+export function commitSessionMetaIfChanged(
+  store: SessionMetaCommitStore,
+  sessionId: string,
+  nextMeta: SessionMeta,
+): void {
+  const metaMap = store.get(sessionMetaMapAtom)
+  const existing = metaMap.get(sessionId)
+  if (existing && sessionMetaEquals(existing, nextMeta)) return
+  const newMetaMap = new Map(metaMap)
+  newMetaMap.set(sessionId, nextMeta)
+  store.set(sessionMetaMapAtom, newMetaMap)
+}
+
+/**
  * Atom family for individual session state
  * Each session gets its own atom - updates are isolated
  */
@@ -184,12 +246,10 @@ export const updateSessionAtom = atom(
     const newSession = updater(currentSession)
     set(sessionAtom, newSession)
 
-    // Also update metadata if session exists
+    // Also update metadata if session exists (POO-416 C1: value-compared —
+    // unchanged metadata leaves the map identity untouched)
     if (newSession) {
-      const metaMap = get(sessionMetaMapAtom)
-      const newMetaMap = new Map(metaMap)
-      newMetaMap.set(sessionId, extractSessionMeta(newSession))
-      set(sessionMetaMapAtom, newMetaMap)
+      commitSessionMetaIfChanged({ get, set }, sessionId, extractSessionMeta(newSession))
     }
   }
 )

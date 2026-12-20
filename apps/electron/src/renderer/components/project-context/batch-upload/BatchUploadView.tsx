@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { Check, ChevronLeft, CircleSlash, Loader2, X } from 'lucide-react'
 import { PC_BATCH_SUBMIT_MAX } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -43,7 +43,7 @@ function EntryStatusBadge({ entry }: { entry: BatchUploadEntry }) {
         data-testid="pc-batch-entry-status"
         data-status="uploading"
       >
-        <Icons.Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
         {percent !== null && (
           <span className="tabular-nums text-[11px]" data-testid="pc-batch-entry-progress">
             {percent}%
@@ -53,15 +53,15 @@ function EntryStatusBadge({ entry }: { entry: BatchUploadEntry }) {
     )
   }
   if (entry.status === 'success') {
-    return <Icons.Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="success" />
+    return <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="success" />
   }
   if (entry.status === 'failed') {
-    return <Icons.X className="h-3.5 w-3.5 text-destructive" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="failed" />
+    return <X className="h-3.5 w-3.5 text-destructive" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="failed" />
   }
   // A cancel is the user's own stop — neutral face, never the failure ✗.
   if (entry.status === 'cancelled') {
     return (
-      <Icons.CircleSlash
+      <CircleSlash
         className="h-3.5 w-3.5 text-muted-foreground"
         aria-label={t('projectContext.upload.batch.cancelled')}
         data-testid="pc-batch-entry-status"
@@ -108,7 +108,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
   if (scanning) {
     return (
       <div className="flex min-h-[220px] flex-col items-center justify-center gap-2" data-testid="pc-batch-scanning">
-        <Icons.Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-hidden="true" />
+        <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-hidden="true" />
         <p className="text-[13px] text-muted-foreground" role="status">
           {t(sourceKind === 'zip' ? 'projectContext.upload.batch.unpacking' : 'projectContext.upload.batch.scanning')}
         </p>
@@ -140,7 +140,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
             onClick={onBack}
             data-testid="pc-batch-back"
           >
-            <Icons.ChevronLeft className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+            <ChevronLeft className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
             {t('projectContext.upload.batch.back')}
           </Button>
         )}
@@ -266,7 +266,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
         <div className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground" role="status" data-testid="pc-batch-progress">
           {uploading && (
             <>
-              <Icons.Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
               <span className="truncate">
                 {t('projectContext.upload.batch.progress', { done: doneCount, total: doneCount + selectedCount })}
               </span>

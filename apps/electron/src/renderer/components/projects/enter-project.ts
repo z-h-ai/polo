@@ -324,8 +324,21 @@ export async function routeEnterpriseNewSessionToTarget(ports: {
  * NavigationProvider's project-landing invariant, keyed off the active
  * project THIS function publishes — one enforcement point instead of two
  * racing navigators (tab A ⇄ tab B switching never keeps the previous
- * project's conversation). */
-export async function enterProjectLightweight(accountId: string, project: LightweightProjectInput, store?: JotaiStore): Promise<ActiveProjectRef | null> {
+ * project's conversation).
+ *
+ * POO-430 U2 (home continue card): `options.targetSessionId` FORCES that
+ * landing to a specific conversation for ONE pass — the home「继续上次」
+ * click must open the project's most recent real conversation, not the
+ * stored selection. The target is parked in the one-shot map below and
+ * consumed by the landing invariant's next pass (see
+ * consumeProjectLandingTargetSession); every caller that omits the option
+ * keeps the exact stored-selection semantics. */
+export async function enterProjectLightweight(
+  accountId: string,
+  project: LightweightProjectInput,
+  store?: JotaiStore,
+  options?: { targetSessionId?: string },
+): Promise<ActiveProjectRef | null> {
   if (!accountOk(accountId) || !project.id || !project.organizationProductSpaceId) return null
   const ref = activeProjectRefOf(accountId, project)
   // Spec §10: entering a project OPENS ITS TAB (title = project name). The
@@ -354,6 +367,13 @@ export async function enterProjectLightweight(accountId: string, project: Lightw
     organizationProductSpaceId: project.organizationProductSpaceId,
     myRole: project.myRole,
   })
+  // POO-430 U2: park the forced landing target BEFORE the active project is
+  // published — the landing invariant's effect reads it on the pass this
+  // publish triggers. A failed publish (the early returns above) never
+  // reaches this, so no stale target is left behind for a later entry.
+  if (options?.targetSessionId) {
+    setProjectLandingTargetSession(project.id, options.targetSessionId)
+  }
   setActiveProject(ref)
   recordProjectVisit(accountId, project.id)
   return ref
@@ -361,6 +381,43 @@ export async function enterProjectLightweight(accountId: string, project: Lightw
 
 function accountOk(accountId: string): boolean {
   return accountId.trim().length > 0
+}
+
+// ── POO-430 U2 — the one-shot forced landing target ──────────────────────────
+// The home「继续上次」card enters a project AND lands its most recent real
+// conversation — not the project's stored selection. The landing is owned by
+// NavigationProvider's invariant (POO-205 C3), so the force cannot be a
+// second navigator: the entering call parks the target here, and the
+// invariant's NEXT pass consumes it (exactly once). A module-level map is the
+// right scope — the invariant lives in a different module and the target is
+// as ephemeral as the click; a renderer reload forgets it harmlessly (the
+// card click itself is equally gone).
+
+const pendingLandingTargetByProjectId = new Map<string, string>()
+
+/** Parks the one-shot landing target for a project (overwrites any earlier
+ * one — the LAST continue click wins). Only enterProjectLightweight writes. */
+export function setProjectLandingTargetSession(projectId: string, sessionId: string): void {
+  if (!projectId || !sessionId) return
+  pendingLandingTargetByProjectId.set(projectId, sessionId)
+}
+
+/**
+ * Consumes the parked target for a project — the read REMOVES it, so the
+ * invariant's next pass is the only one that ever sees it (the stored
+ * selection resumes from the following pass). Returns null when nothing is
+ * parked.
+ */
+export function consumeProjectLandingTargetSession(projectId: string): string | null {
+  const target = pendingLandingTargetByProjectId.get(projectId)
+  if (target === undefined) return null
+  pendingLandingTargetByProjectId.delete(projectId)
+  return target
+}
+
+/** Test-only: drop every parked landing target. */
+export function __resetProjectLandingTargetsForTests(): void {
+  pendingLandingTargetByProjectId.clear()
 }
 
 /**

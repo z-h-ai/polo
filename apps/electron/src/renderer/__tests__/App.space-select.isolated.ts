@@ -255,6 +255,9 @@ const electronApiExplicit: Record<string, unknown> = {
   adminValidate: async () => authenticated
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),
   // ClientHomeRouter mounts useCircleReturn; its B1 bridge probe reads these
@@ -766,6 +769,24 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
     await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     // 与登出同一条保记忆 teardown：会话结束、记忆保留，clearAccount 不参与。
+    expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
+    expect(productSpaceState.resetAccountState).toHaveBeenCalledWith(FIXTURE_ACCOUNT_ID)
+    expect(productSpaceState.clearAccount).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
+  })
+
+  it('POO-415：确定的 ACCOUNT_DISABLED 判定同样走 handleAdminAuthFailure 的会话结束流程，登录页携带禁用文案', async () => {
+    authenticated = true
+    armMemoryInvalidGate()
+    renderAppTree()
+    await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
+    // 生产接线：onAdminReauthRequired 订阅直达 handleAdminAuthFailure（同 epoch 用例的触发方式）。
+    await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' }) })
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+    // POO-314 review F1 的文案路径：登录步骤打开时带上禁用文案（处理办法是联系
+    // 管理员），而不是空白报错。
+    expect(screen.getByRole('alert').textContent).toContain(i18n.t('onboarding.adminLogin.accountDisabled'))
+    // 与 TOKEN_EXPIRED 同一条保记忆 teardown：会话结束、记忆保留，clearAccount 不参与。
     expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
     expect(productSpaceState.resetAccountState).toHaveBeenCalledWith(FIXTURE_ACCOUNT_ID)
     expect(productSpaceState.clearAccount).not.toHaveBeenCalled()

@@ -57,6 +57,11 @@ export const SETTINGS_PAGES = [
   // Polo scope — reached from the TopBar account menu (client shell).
   { id: 'app' as const, labelKey: 'settings.app.title', descriptionKey: 'settings.app.description', scope: 'polo' },
   { id: 'account-security' as const, labelKey: 'settings.accountSecurity.title', descriptionKey: 'settings.accountSecurity.description', scope: 'polo', requiresAdminLogin: true },
+  // POO-425: the Polo-scope view over the「以后都不再问」remembered grants
+  // (the same RememberedGrantsSection the assistant-scope permissions page
+  // mounts), so enterprise-space users — who cannot reach the assistant
+  // permissions page — can revoke persisted grants from the account menu.
+  { id: 'permission-grants' as const, labelKey: 'settings.permissionGrants.title', descriptionKey: 'settings.permissionGrants.description', scope: 'polo' },
   { id: 'appearance' as const, labelKey: 'settings.appearance.title', descriptionKey: 'settings.appearance.description', scope: 'polo' },
   { id: 'shortcuts' as const, labelKey: 'settings.shortcuts.title', descriptionKey: 'settings.shortcuts.description', scope: 'polo' },
   // server stays feature-flag gated and belongs to the Polo scope when enabled.

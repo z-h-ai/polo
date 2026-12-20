@@ -1,24 +1,31 @@
 /**
- * Tests for the Local File Access Scope Guard (POO-365).
+ * Tests for the Local File Access Scope Guard (POO-365 / POO-425).
  *
  * Table-driven cases for:
- * - 圈层 classification (own territory / personal folders / app data / other projects / allowed)
- * - blanket-scan detection (rule 02 / rule 03)
- * - bash variants: cd chains, redirects, wrappers, globs, $USER, startup volume (rule 04)
+ * - the POO-425 result shape: restricted results are `confirm` + one target
+ *   (personal_folder / app_folder / other_project / computer_search); the
+ *   classifier never produces `block`
+ * - whole-machine sweep detection (recursive home/~/Library/catalog-parent/
+ *   project-root/startup-volume traversals, bare mdfind, recursive copy at
+ *   those roots)
+ * - bash variants: cd chains, redirects, wrappers, globs, $USER, startup volume
  * - easy-to-misjudge forms: echo, commit messages, heredoc bodies (LAS-23)
  * - the incident command itself
  * - file-tool and session-tool path keys across Pi / Claude naming (LAS-27)
- * - explicit designation (rule 01) and per-session folder memory (rule 08)
+ * - structural designation (rule 01), per-session folder memory (rule 08),
+ *   literal designation from recent user messages and remembered grant
+ *   locations (POO-425)
  * - fail-open behavior
  */
 import { describe, it, expect } from 'bun:test';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   classifyBashCommand,
   classifyLocalToolCall,
   classifySinglePath,
   classifyScriptText,
+  commandLeavesForLocationMemory,
   normalizeAccessPath,
   deriveLastCdTarget,
   collectToolPathValues,
@@ -28,7 +35,9 @@ import {
   LOCAL_PROJECT_FILES_ROOT,
   type LocalAccessScopeContext,
   type LocalAccessResult,
+  type LocalAccessTarget,
 } from '../local-access-scope.ts';
+import { prepareContext } from '../literal-designation.ts';
 
 const HOME = homedir();
 const SESSION_DIR = join(HOME, '.polo-ai', 'sessions', 'sess-test');
@@ -47,11 +56,17 @@ interface BashCase {
   name: string;
   command: string;
   ctx?: LocalAccessScopeContext;
-  expected: 'allow' | 'block' | 'confirm';
-  /** Folder display paths the confirm card must list (exact set). */
+  expected: 'allow' | 'confirm';
+  /** Restricted tier the confirm target must carry. */
+  targetKind?: LocalAccessTarget['kind'];
+  /** Personal-folder display keys the legacy confirm field must list (exact set). */
   folders?: string[];
-  /** Substring the block reason must contain. */
-  reasonIncludes?: string;
+  /** Plain-language label the confirm target must carry. */
+  label?: string;
+  /** Normalized root the confirm target must carry. */
+  root?: string;
+  /** Project name an other_project target must carry. */
+  project?: string;
 }
 
 function runBashTable(cases: BashCase[]): void {
@@ -60,14 +75,17 @@ function runBashTable(cases: BashCase[]): void {
       const result = classifyBashCommand(testCase.command, testCase.ctx ?? baseContext());
       expect(result.action).toBe(testCase.expected);
       if (testCase.expected === 'confirm') {
-        expect(result.folders ?? []).toEqual(testCase.folders ?? expect.anything());
-        expect((result.folders ?? []).length).toBeGreaterThan(0);
-      }
-      if (testCase.expected === 'block') {
-        expect(typeof result.reason).toBe('string');
-        if (testCase.reasonIncludes) {
-          expect(result.reason).toContain(testCase.reasonIncludes);
+        expect(result.target).toBeDefined();
+        if (testCase.targetKind) expect(result.target?.kind).toBe(testCase.targetKind);
+        if (testCase.label) expect(result.target?.label).toBe(testCase.label);
+        if (testCase.root) expect(result.target?.root).toBe(testCase.root);
+        if (testCase.project) expect(result.target?.project).toBe(testCase.project);
+        if (testCase.targetKind === 'personal_folder') {
+          expect((result.folders ?? []).length).toBeGreaterThan(0);
         }
+      }
+      if (testCase.folders) {
+        expect(result.folders).toEqual(testCase.folders);
       }
     });
   }
@@ -78,9 +96,12 @@ interface ToolCase {
   toolName: string;
   input: Record<string, unknown>;
   ctx?: LocalAccessScopeContext;
-  expected: 'allow' | 'block' | 'confirm';
+  expected: 'allow' | 'confirm';
+  targetKind?: LocalAccessTarget['kind'];
   folders?: string[];
-  reasonIncludes?: string;
+  label?: string;
+  root?: string;
+  project?: string;
 }
 
 function runToolTable(cases: ToolCase[]): void {
@@ -88,100 +109,67 @@ function runToolTable(cases: ToolCase[]): void {
     it(testCase.name, () => {
       const result = classifyLocalToolCall(testCase.toolName, testCase.input, testCase.ctx ?? baseContext());
       expect(result.action).toBe(testCase.expected);
-      if (testCase.expected === 'confirm' && testCase.folders) {
-        expect(result.folders).toEqual(testCase.folders);
+      if (testCase.expected === 'confirm') {
+        expect(result.target).toBeDefined();
+        if (testCase.targetKind) expect(result.target?.kind).toBe(testCase.targetKind);
+        if (testCase.label) expect(result.target?.label).toBe(testCase.label);
+        if (testCase.root) expect(result.target?.root).toBe(testCase.root);
+        if (testCase.project) expect(result.target?.project).toBe(testCase.project);
+        if (testCase.targetKind === 'personal_folder') {
+          expect((result.folders ?? []).length).toBeGreaterThan(0);
+        }
       }
-      if (testCase.expected === 'block' && testCase.reasonIncludes) {
-        expect(result.reason).toContain(testCase.reasonIncludes);
+      if (testCase.folders) {
+        expect(result.folders).toEqual(testCase.folders);
       }
     });
   }
 }
 
+function expectTarget(result: LocalAccessResult, kind: LocalAccessTarget['kind']): LocalAccessTarget {
+  expect(result.action).toBe('confirm');
+  expect(result.target?.kind).toBe(kind);
+  return result.target as LocalAccessTarget;
+}
+
 // ============================================================
-// 1. The incident command + LAS-02 blanket scans
+// 1. The incident command + whole-machine sweeps
 // ============================================================
 
-describe('incident command and blanket scans (rule 02)', () => {
+describe('incident command and whole-machine sweeps', () => {
   runBashTable([
     {
-      name: 'blocks the original incident command verbatim',
+      name: 'the original incident command asks as a computer search',
       command: `find ${HOME} -iname "*主持与现场*" -not -path "*/node_modules/*"`,
-      expected: 'block',
-      reasonIncludes: 'Blocked by Polo: this command would search the whole home directory',
+      expected: 'confirm',
+      targetKind: 'computer_search',
+      root: HOME,
     },
+    { name: 'find ~ asks as a computer search (LAS-02)', command: 'find ~ -iname "*x*"', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'grep -r rooted at home', command: 'grep -r pattern ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'rg rooted at home', command: 'rg pattern ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'fd rooted at home', command: 'fd pattern ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'ls -R ~', command: 'ls -R ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'tree ~', command: 'tree ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'du ~', command: 'du ~', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'find on home parent /Users', command: 'find /Users -maxdepth 1', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'find / (whole disk)', command: 'find / -name x', expected: 'confirm', targetKind: 'computer_search' },
     {
-      name: 'blocks find ~ (LAS-02)',
-      command: 'find ~ -iname "*x*"',
-      expected: 'block',
-      reasonIncludes: 'whole home directory',
-    },
-    {
-      name: 'blocks grep -r rooted at home',
-      command: 'grep -r pattern ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks rg rooted at home',
-      command: 'rg pattern ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks fd rooted at home',
-      command: 'fd pattern ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks ls -R ~',
-      command: 'ls -R ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks tree ~',
-      command: 'tree ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks du ~',
-      command: 'du ~',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find on home parent /Users',
-      command: 'find /Users -maxdepth 1',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find / (whole disk)',
-      command: 'find / -name x',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find on the Data-volume spelling of home',
+      name: 'find on the Data-volume spelling of home',
       command: `find /System/Volumes/Data/Users/${HOME.split('/').pop()} -name x`,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
+    { name: 'find ~/Library sweeps the whole library', command: 'find ~/Library -name x', expected: 'confirm', targetKind: 'computer_search' },
     {
-      name: 'blocks find ~/Library',
-      command: 'find ~/Library -name x',
-      expected: 'block',
-    },
-    {
-      name: 'blocks find on the project files root',
+      name: 'find on the project files root',
       command: `find ${HOME}/Polo/项目文件 -name x`,
       ctx: baseContext({ projectLocalDir: OWN_PROJECT_DIR }),
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
-    {
-      name: 'blocks mdfind with -onlyin ~',
-      command: 'mdfind -onlyin ~ 主持稿',
-      expected: 'block',
-    },
-    {
-      name: 'blocks bare mdfind (whole-machine index)',
-      command: 'mdfind 主持稿',
-      expected: 'block',
-    },
+    { name: 'mdfind -onlyin ~', command: 'mdfind -onlyin ~ 主持稿', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'bare mdfind (whole-machine index)', command: 'mdfind 主持稿', expected: 'confirm', targetKind: 'computer_search' },
   ]);
 });
 
@@ -207,7 +195,7 @@ describe('ordinary dev flows stay allowed', () => {
       expected: 'allow',
     },
     {
-      name: 'recursive search in a plain home subdirectory is not a blanket scan',
+      name: 'recursive search in a plain home subdirectory is not a whole-machine sweep',
       command: `find ${HOME}/project -name x`,
       expected: 'allow',
     },
@@ -216,41 +204,48 @@ describe('ordinary dev flows stay allowed', () => {
 });
 
 // ============================================================
-// 3. Personal folders: first touch confirms (LAS-03, rule 03)
+// 3. Personal folders: confirm targets (LAS-03)
 // ============================================================
 
-describe('personal folders confirm on first touch', () => {
+describe('personal folders confirm with a personal_folder target', () => {
   runBashTable([
     {
       name: 'find ~/Downloads',
       command: 'find ~/Downloads -name x',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
+      label: '下载',
+      root: join(HOME, 'Downloads'),
     },
     {
       name: 'recursive search rooted at ~/Documents confirms',
       command: 'grep -r pattern ~/Documents',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
-    { name: 'ls ~/Desktop', command: 'ls ~/Desktop', expected: 'confirm', folders: ['~/Desktop'] },
-    { name: 'home-level glob in a listing command', command: 'ls ~/*', expected: 'confirm' },
+    { name: 'ls ~/Desktop', command: 'ls ~/Desktop', expected: 'confirm', targetKind: 'personal_folder', folders: ['~/Desktop'] },
+    { name: 'home-level glob in a listing command', command: 'ls ~/*', expected: 'confirm', targetKind: 'personal_folder' },
     {
       name: 'partial glob matching only Downloads',
       command: 'ls ~/Down*',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
       name: 'mdfind -onlyin ~/Downloads',
       command: 'mdfind -onlyin ~/Downloads 主持稿',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
       name: 'recursive copy sourced in a personal folder confirms',
       command: 'cp -r ~/Downloads/x.zip ~/tmp/',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
   ]);
@@ -273,37 +268,116 @@ describe('personal folders confirm on first touch', () => {
   });
 });
 
+describe('the personal-folder trio and removable volumes map to personal_folder targets', () => {
+  runToolTable([
+    {
+      name: 'Desktop read',
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/a.pdf' },
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: '桌面',
+      root: join(HOME, 'Desktop'),
+    },
+    {
+      name: 'Documents read',
+      toolName: 'Read',
+      input: { path: '~/Documents/报告.pdf' },
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: '文稿',
+      root: join(HOME, 'Documents'),
+    },
+    {
+      name: 'Downloads read',
+      toolName: 'Read',
+      input: { path: '~/Downloads/安装包.dmg' },
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: '下载',
+      root: join(HOME, 'Downloads'),
+    },
+    {
+      name: 'removable volume is a personal folder',
+      toolName: 'Ls',
+      input: { path: '/Volumes/Backup' },
+      ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
+      expected: 'confirm',
+      targetKind: 'personal_folder',
+      label: 'Backup',
+      root: '/Volumes/Backup',
+    },
+  ]);
+});
+
 // ============================================================
-// 4. App data & cloud containers: silent block (LAS-07)
+// 4. App data & cloud containers: confirm + app_folder target
 // ============================================================
 
-describe('app data and cloud containers block', () => {
+describe('app data and cloud containers confirm with an app_folder target', () => {
   runBashTable([
     {
-      name: 'find ~/Library/CloudStorage',
+      name: 'a recursive sweep of a whole catalog parent is a computer search',
       command: 'find ~/Library/CloudStorage -name x',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'ls inside a container',
+      name: 'ls inside a container asks for that app',
       command: 'ls ~/Library/Containers/com.foo',
-      expected: 'block',
-      reasonIncludes: 'belongs to another app or a cloud drive container',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: 'com.foo',
+      root: join(HOME, 'Library', 'Containers', 'com.foo'),
     },
-    { name: 'ls Group Containers', command: 'ls "~/Library/Group Containers"', expected: 'block' },
-    { name: 'find ~/Library/Mobile Documents', command: 'find "~/Library/Mobile Documents" -name x', expected: 'block' },
-    { name: 'grep -r inside Mail', command: 'grep -r x ~/Library/Mail', expected: 'block' },
     {
-      name: 'non-recursive access to Mail is still blocked',
+      name: 'listing a per-child catalog parent itself asks as app data',
+      command: 'ls "~/Library/Group Containers"',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '应用组容器',
+    },
+    { name: 'grep -r inside Mail asks for Mail', command: 'grep -r x ~/Library/Mail', expected: 'confirm', targetKind: 'app_folder', label: '邮件' },
+    {
+      name: 'non-recursive access to Mail still asks',
       command: 'cat ~/Library/Mail/envelope',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
     },
     {
-      name: 'find rooted at an app-data subtree is blanket-classified',
+      name: 'a recursive sweep inside one app container stays that app card',
       command: 'find ~/Library/Containers/com.foo/Data -name x',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      root: join(HOME, 'Library', 'Containers', 'com.foo'),
+    },
+    {
+      name: 'the WeChat container maps to its plain-language name',
+      command: 'find ~/Library/Containers/com.tencent.xinWeChat -name x',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+      root: join(HOME, 'Library', 'Containers', 'com.tencent.xinWeChat'),
+    },
+    {
+      name: 'a recursive sweep of ~/Library is a computer search, not an app card',
+      command: 'find ~/Library -name x',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     { name: '~/Library itself only lists, and listing is allowed', command: 'ls ~/Library', expected: 'allow' },
+    {
+      name: 'Polo AI inside Application Support is not app data',
+      command: 'ls ~/Library/Application\\ Support/Polo\\ AI',
+      expected: 'allow',
+    },
+    {
+      name: 'another app inside Application Support asks',
+      command: 'ls ~/Library/Application\\ Support/OtherApp',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: 'OtherApp',
+    },
   ]);
 
   it('explicit designation of a container path allows it (rule 01)', () => {
@@ -314,25 +388,54 @@ describe('app data and cloud containers block', () => {
   });
 });
 
+describe('Windows chat-app folders are app data too (platform seam)', () => {
+  runToolTable([
+    {
+      name: 'Documents\\WeChat Files',
+      toolName: 'Read',
+      input: { path: '~\\Documents\\WeChat Files\\x.db' },
+      ctx: baseContext({ platform: 'win32' }),
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+      root: join(HOME, 'Documents', 'WeChat Files'),
+    },
+    {
+      name: 'Documents\\WXWork',
+      toolName: 'Read',
+      input: { path: '~\\Documents\\WXWork\\x.db' },
+      ctx: baseContext({ platform: 'win32' }),
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '企业微信',
+      root: join(HOME, 'Documents', 'WXWork'),
+    },
+  ]);
+});
+
 // ============================================================
 // 5. Other spaces / projects under ~/Polo/项目文件 (LAS-21)
 // ============================================================
 
-describe('other spaces and projects', () => {
+describe('other spaces and projects confirm with an other_project target', () => {
   const ctx = baseContext({ projectLocalDir: OWN_PROJECT_DIR });
   runBashTable([
     {
-      name: 'reading another space is blocked',
+      name: 'reading another space asks for that project',
       command: `cat ${HOME}/Polo/项目文件/其他空间/其他项目/notes.md`,
       ctx,
-      expected: 'block',
-      reasonIncludes: 'belongs to another space or project',
+      expected: 'confirm',
+      targetKind: 'other_project',
+      project: '其他项目',
+      label: '项目「其他项目」',
+      root: join(HOME, 'Polo', '项目文件', '其他空间', '其他项目'),
     },
     {
-      name: 'listing the project files root is blocked',
+      name: 'listing the project files root asks',
       command: `ls ${HOME}/Polo/项目文件`,
       ctx,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'other_project',
     },
     {
       name: 'reading the own project dir is allowed',
@@ -341,10 +444,12 @@ describe('other spaces and projects', () => {
       expected: 'allow',
     },
     {
-      name: 'project files root in a ~/ spelling is blocked too',
+      name: 'a recursive search inside one other project asks for that project',
       command: `grep -r x '~/Polo/项目文件/其他空间/其他项目'`,
       ctx,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'other_project',
+      project: '其他项目',
     },
   ]);
 });
@@ -359,59 +464,53 @@ describe('command variants', () => {
       name: 'cd into Documents then recursive grep',
       command: 'cd ~/Documents && grep -r x .',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
       name: 'redirect into Downloads',
       command: 'grep -r x . > ~/Downloads/out.txt',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
       name: 'append redirect into Desktop',
       command: 'echo done >> ~/Desktop/log.txt',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
-    {
-      name: 'bash -c wrapping a home scan',
-      command: 'bash -c "find ~ -name x"',
-      expected: 'block',
-    },
-    {
-      name: 'sh -c wrapping a home scan',
-      command: `sh -c 'grep -r x ~'`,
-      expected: 'block',
-    },
-    {
-      name: 'sudo wrapping a home scan',
-      command: 'sudo find ~ -name x',
-      expected: 'block',
-    },
+    { name: 'bash -c wrapping a home sweep asks', command: 'bash -c "find ~ -name x"', expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'sh -c wrapping a home sweep asks', command: `sh -c 'grep -r x ~'`, expected: 'confirm', targetKind: 'computer_search' },
+    { name: 'sudo wrapping a home sweep asks', command: 'sudo find ~ -name x', expected: 'confirm', targetKind: 'computer_search' },
     {
       name: 'xargs pipeline keeps the personal-folder confirm',
       command: 'ls ~/Desktop | xargs file',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
     {
       name: '$USER expands to the home owner',
       command: 'cat /Users/$USER/Documents/a.md',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
       name: '${USER} expands too',
       command: 'cat ${HOME}/../${USER}/Documents/a.md',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
-      name: 'startup volume scan is blanket, not a personal-folder confirm',
+      name: 'startup volume sweep is a computer search, not a personal-folder confirm',
       command: 'find "/Volumes/Macintosh HD" -iname x -not -path "*/node_modules/*"',
       ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
-      expected: 'block',
-      reasonIncludes: 'whole home directory',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
       name: 'startup volume listing is allowed',
@@ -424,70 +523,82 @@ describe('command variants', () => {
       command: 'ls /Volumes/Backup',
       ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['/Volumes/Backup'],
     },
     {
-      name: 'removable volume recursive scan confirms (rule 03)',
+      name: 'removable volume recursive scan confirms',
       command: 'find /Volumes/Backup -name x',
       ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['/Volumes/Backup'],
     },
     {
-      name: 'recursive command with home-level glob blocks',
+      name: 'recursive command with home-level glob is a computer search',
       command: 'find ~/* -name x',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'recursive command with /Users/<user>/* glob blocks',
+      name: 'recursive command with /Users/<user>/* glob is a computer search',
       command: `ls -R ${HOME}/*`,
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: '~/Library/* is always blocked, even non-recursive',
+      name: '~/Library/* is a computer search, even non-recursive',
       command: 'ls ~/Library/*',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'cp -r from under home blocks',
+      name: 'recursive copy of a plain home subtree no longer asks',
       command: 'cp -r ~/a ~/b',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'rm -r under home blocks',
+      name: 'rm -r of a plain home subtree no longer asks here',
       command: 'rm -r ~/some/dir',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'tar archiving home blocks',
+      name: 'tar archiving home itself asks as a computer search',
       command: 'tar czf backup.tgz ~',
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'computer_search',
     },
     {
-      name: 'tar -f archiving a home subtree blocks',
+      name: 'tar -f archiving a plain home subtree no longer asks',
       command: 'tar -cf backup.tgz ~/project',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'zip -r from home blocks',
+      name: 'zip -r from a plain home subtree no longer asks',
       command: 'zip -r out.zip ~/a',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'ditto from home blocks',
+      name: 'ditto between plain home subtrees no longer asks',
       command: 'ditto ~/a ~/b',
-      expected: 'block',
+      expected: 'allow',
     },
     {
-      name: 'rsync -a sourced in a personal folder confirms (rule 03 tier)',
+      name: 'rsync -a sourced in a personal folder confirms',
       command: 'rsync -a ~/Downloads/ ~/backup/',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
-      name: 'rsync -a from a plain home subtree blocks',
+      name: 'rsync -a from a plain home subtree no longer asks',
       command: 'rsync -a ~/project/ ~/backup/',
-      expected: 'block',
+      expected: 'allow',
+    },
+    {
+      name: 'cp -r of a build output outside the session stays allowed',
+      command: 'cp -r ~/project/dist /tmp/x',
+      expected: 'allow',
     },
     {
       name: 'cp -r inside the session dir stays allowed',
@@ -498,6 +609,7 @@ describe('command variants', () => {
       name: 'plain mv of a personal file confirms',
       command: 'mv ~/Documents/a.md ~/Documents/b.md',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
@@ -507,16 +619,15 @@ describe('command variants', () => {
     },
   ]);
 
-  it('LAS-25: session cd ~ then find . is a home blanket scan', () => {
+  it('LAS-25: session cd ~ then find . is a home sweep', () => {
     const ctx = baseContext({ lastCdTarget: '~' });
     const result = classifyBashCommand('find . -name x', ctx);
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('whole home directory');
+    expectTarget(result, 'computer_search');
   });
 
   it('LAS-25 variant: cd ~ earlier in the same command', () => {
     const result = classifyBashCommand('cd ~ && find . -name x', baseContext());
-    expect(result.action).toBe('block');
+    expectTarget(result, 'computer_search');
   });
 
   it('strictest result when relative path resolves against two bases', () => {
@@ -562,6 +673,7 @@ describe('easy-to-misjudge forms stay silent', () => {
       name: 'heredoc body skipped but the command after EOF still analyzed',
       command: 'cat <<EOF\n~/Library/Containers\nEOF\nls ~/Downloads',
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -588,6 +700,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Read',
       input: { path: '~/Documents/a.md' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
@@ -595,19 +708,39 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Read',
       input: { file_path: '~/Documents/a.md' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
-      name: 'Write with file_path into Mail blocks',
+      name: 'Pi-style read inside a container asks for that app',
+      toolName: 'Read',
+      input: { path: '~/Library/Containers/com.tencent.xinWeChat/Data/x.txt' },
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+    },
+    {
+      name: 'Claude-style read inside a container asks for that app',
+      toolName: 'Read',
+      input: { file_path: '~/Library/Containers/com.tencent.xinWeChat/Data/x.txt' },
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '微信',
+    },
+    {
+      name: 'Write with file_path into Mail asks',
       toolName: 'Write',
       input: { file_path: '~/Library/Mail/x.emlx' },
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: '邮件',
     },
     {
       name: 'Ls with path',
       toolName: 'Ls',
       input: { path: '~/Desktop' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
     {
@@ -615,6 +748,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Grep',
       input: { path: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -622,6 +756,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Find',
       input: { path: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -629,6 +764,7 @@ describe('file tool path keys (Pi and Claude naming)', () => {
       toolName: 'Glob',
       input: { path: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -653,6 +789,7 @@ describe('path-carrying session tools', () => {
       toolName: 'browser_tool',
       input: { action: 'upload @e3 ~/Documents/稿.pdf' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Documents'],
     },
     {
@@ -660,6 +797,7 @@ describe('path-carrying session tools', () => {
       toolName: 'mcp__session__call_llm',
       input: { prompt: 'summarize', attachments: ['~/Desktop/report.pdf'] },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Desktop'],
     },
     {
@@ -667,6 +805,7 @@ describe('path-carrying session tools', () => {
       toolName: 'spawn_session',
       input: { workingDirectory: '~/Downloads' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -676,16 +815,19 @@ describe('path-carrying session tools', () => {
       expected: 'allow',
     },
     {
-      name: 'spawn_session attachment paths are classified',
+      name: 'spawn_session attachment in a cloud drive asks for that drive',
       toolName: 'mcp__session__spawn_session',
       input: { attachments: [{ path: '~/Library/CloudStorage/Drive/file' }] },
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
+      label: 'Drive',
     },
     {
       name: 'send_agent_message attachment',
       toolName: 'send_agent_message',
       input: { sessionId: 's2', message: 'hi', attachments: [{ path: '~/Downloads/x.zip' }] },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
@@ -693,13 +835,15 @@ describe('path-carrying session tools', () => {
       toolName: 'install_project_skill',
       input: { sourcePath: '~/Downloads/skill.zip' },
       expected: 'confirm',
+      targetKind: 'personal_folder',
       folders: ['~/Downloads'],
     },
     {
-      name: 'inspect_project_skill sourcePath in a container blocks',
+      name: 'inspect_project_skill sourcePath in a container asks',
       toolName: 'inspect_project_skill',
       input: { sourcePath: '~/Library/Containers/com.app/skill' },
-      expected: 'block',
+      expected: 'confirm',
+      targetKind: 'app_folder',
     },
   ]);
 
@@ -713,27 +857,26 @@ describe('path-carrying session tools', () => {
       baseContext()
     );
     expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('personal_folder');
     expect([...(result.folders ?? [])].sort()).toEqual(['~/Desktop', '~/Documents'].sort());
   });
 
-  it('block dominates confirm across multiple paths', () => {
+  it('an app folder dominates a personal folder across multiple paths', () => {
     const result = classifyBashCommand(`cat ~/Library/Mail/x ~/Downloads/y`, baseContext());
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('another app or a cloud drive container');
+    expectTarget(result, 'app_folder');
   });
 
-  it('blanket dominates everything', () => {
+  it('a computer search dominates everything', () => {
     const result = classifyBashCommand('find ~/Library/CloudStorage ~/Desktop', baseContext());
-    expect(result.action).toBe('block');
-    expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
+    expectTarget(result, 'computer_search');
   });
 });
 
 // ============================================================
-// 9. Explicit designation (rule 01 / LAS-06)
+// 9. Structural designation (rule 01 / LAS-06)
 // ============================================================
 
-describe('explicit designation', () => {
+describe('structural designation', () => {
   it('designated personal folder no longer confirms', () => {
     const designations = new DesignationStore();
     designations.add('~/Documents');
@@ -754,6 +897,14 @@ describe('explicit designation', () => {
     expect(result.action).toBe('allow');
   });
 
+  it('a working directory equal to home never designates the home territory', () => {
+    const ctx = baseContext({ workingDirectory: '~' });
+    const result = classifyBashCommand('find ~ -name x', ctx);
+    expectTarget(result, 'computer_search');
+    const downloads = classifyLocalToolCall('Read', { path: '~/Downloads/a.pdf' }, ctx);
+    expect(downloads.action).toBe('confirm');
+  });
+
   it('attachment location counts as own territory', () => {
     const ctx = baseContext({ attachmentPaths: [`${HOME}/Desktop/附件`] });
     const result = classifySinglePath(`${HOME}/Desktop/附件/file.md`, ctx);
@@ -763,6 +914,112 @@ describe('explicit designation', () => {
   it('plain array designation works', () => {
     const result = classifyBashCommand('ls ~/Downloads', baseContext({ designatedPaths: ['~/Downloads'] }));
     expect(result.action).toBe('allow');
+  });
+
+  it('a designation equal to home or above is ignored', () => {
+    const result = classifyBashCommand('find ~ -name x', baseContext({ designatedPaths: ['~'] }));
+    expectTarget(result, 'computer_search');
+  });
+});
+
+// ============================================================
+// 9b. Literal designation from recent user messages (POO-425)
+// ============================================================
+
+describe('literal designation from recent user messages (POO-425)', () => {
+  const WECHAT_CONTAINER = '~/Library/Containers/com.tencent.xinWeChat';
+  const CONTAINER_TARGET = `${WECHAT_CONTAINER}/Data/x.txt`;
+
+  it('a message that spells an app folder allows reads inside it', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看这个文件夹 ~/Library/Containers/com.tencent.xinWeChat 里的聊天记录'] });
+    const result = classifyLocalToolCall('Read', { path: CONTAINER_TARGET }, ctx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('the designation covers the container through a Claude file_path too', () => {
+    const ctx = baseContext({ recentUserMessages: [`文件在 ${WECHAT_CONTAINER}/Data/x.txt`] });
+    const result = classifyLocalToolCall('Read', { file_path: CONTAINER_TARGET }, ctx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('a message that only writes ~ never designates', () => {
+    const ctx = baseContext({ recentUserMessages: ['~', '帮我找一下文件'] });
+    const container = classifyLocalToolCall('Read', { path: CONTAINER_TARGET }, ctx);
+    expect(container.action).toBe('confirm');
+    expect(container.target?.kind).toBe('app_folder');
+    const homeSweep = classifyBashCommand('find ~ -name x', ctx);
+    expectTarget(homeSweep, 'computer_search');
+    const downloads = classifyBashCommand('ls ~/Downloads', ctx);
+    expect(downloads.action).toBe('confirm');
+  });
+
+  it('a literally named other project is allowed', () => {
+    const ctx = baseContext({
+      projectLocalDir: OWN_PROJECT_DIR,
+      recentUserMessages: [`看下 ${HOME}/Polo/项目文件/其他空间/其他项目 的报告`],
+    });
+    const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/其他空间/其他项目/notes.md`, ctx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('literal words never free a whole-machine sweep', () => {
+    const ctx = baseContext({ recentUserMessages: ['看看 ~/Library 里有什么'] });
+    const result = classifyBashCommand('find ~/Library -name x', ctx);
+    expectTarget(result, 'computer_search');
+  });
+
+  it('Windows backslash spellings designate (platform seam)', () => {
+    const user = basename(HOME);
+    const ctx = baseContext({
+      platform: 'win32',
+      recentUserMessages: [`资料都在 C:\\Users\\${user}\\Documents\\WeChat Files 目录里`],
+    });
+    const result = classifyLocalToolCall('Read', { path: '~\\Documents\\WeChat Files\\x.db' }, ctx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('a caller-held designationCache is reused across calls', () => {
+    const cache = prepareContext({ platform: 'darwin', home: HOME, texts: [], structuralRoots: [] });
+    const ctx = baseContext({
+      recentUserMessages: [`聊天记录在 ${WECHAT_CONTAINER}/Data 目录`],
+      designationCache: cache,
+    });
+    expect(classifyLocalToolCall('Read', { path: `${WECHAT_CONTAINER}/Data/x.txt` }, ctx).action).toBe('allow');
+    expect(classifyLocalToolCall('Read', { path: `${WECHAT_CONTAINER}/Data/y.txt` }, ctx).action).toBe('allow');
+    expect(cache.textMemo.size).toBeGreaterThan(0);
+  });
+});
+
+// ============================================================
+// 9c. Remembered grant locations (POO-425)
+// ============================================================
+
+describe('remembered grant locations (POO-425)', () => {
+  it('a remembered app folder root allows reads under it', () => {
+    const root = join(HOME, 'Library', 'Containers', 'com.foo');
+    const ctx = baseContext({ rememberedLocations: [root] });
+    expect(classifyBashCommand(`ls ${root}`, ctx).action).toBe('allow');
+    expect(classifyBashCommand(`cat ${root}/Data/x.db`, ctx).action).toBe('allow');
+    // A different container still asks.
+    const other = classifyBashCommand('ls ~/Library/Containers/com.bar', ctx);
+    expect(other.action).toBe('confirm');
+    expect(other.target?.kind).toBe('app_folder');
+  });
+
+  it('a remembered other project allows access under it', () => {
+    const other = join(HOME, 'Polo', '项目文件', '其他空间', '其他项目');
+    const ctx = baseContext({ projectLocalDir: OWN_PROJECT_DIR, rememberedLocations: [other] });
+    expect(classifyBashCommand(`cat ${other}/notes.md`, ctx).action).toBe('allow');
+    const sweep = classifyBashCommand(`find ${HOME}/Polo/项目文件 -name x`, ctx);
+    expectTarget(sweep, 'computer_search');
+  });
+
+  it('remembered locations never free a computer search', () => {
+    const ctx = baseContext({ rememberedLocations: [HOME, join(HOME, 'Library')] });
+    const library = classifyBashCommand('find ~/Library -name x', ctx);
+    expectTarget(library, 'computer_search');
+    const homeSweep = classifyBashCommand('find ~ -name x', ctx);
+    expectTarget(homeSweep, 'computer_search');
   });
 });
 
@@ -845,14 +1102,14 @@ describe('fail-open', () => {
     const result = classifyBashCommand('if true; then ls ~; fi', baseContext());
     expect(result.action).toBe('allow');
     const loop = classifyBashCommand('for f in ~/Downloads/*; do echo $f; done', baseContext());
-    expect(['allow', 'confirm', 'block']).toContain(loop.action);
+    expect(['allow', 'confirm']).toContain(loop.action);
   });
 
   it('deep wrapper nesting does not blow up', () => {
     const inner = 'bash -c ' + JSON.stringify('ls ~/Downloads');
     const nested = 'bash -c ' + JSON.stringify(inner);
     const result = classifyBashCommand(nested, baseContext());
-    expect(['allow', 'confirm', 'block']).toContain(result.action);
+    expect(['allow', 'confirm']).toContain(result.action);
   });
 });
 
@@ -894,9 +1151,9 @@ describe('normalizeAccessPath', () => {
 // ============================================================
 
 describe('script text scan', () => {
-  it('flags a literal app-data path', () => {
+  it('asks for a literal app-data path', () => {
     const result = classifyScriptText(`const dir = '~/Library/Containers';`, baseContext());
-    expect(result.action).toBe('block');
+    expectTarget(result, 'app_folder');
   });
 
   it('confirms a literal personal-folder path', () => {
@@ -905,9 +1162,9 @@ describe('script text scan', () => {
     expect(result.folders).toEqual(['~/Downloads']);
   });
 
-  it('flags recursive home traversal after variable expansion', () => {
+  it('asks as a computer search for recursive home traversal after variable expansion', () => {
     const result = classifyScriptText(`execSync(\`find $HOME -name x\`);`, baseContext());
-    expect(result.action).toBe('block');
+    expectTarget(result, 'computer_search');
   });
 
   it('allows scripts without path literals', () => {
@@ -939,15 +1196,48 @@ describe('collectToolPathValues', () => {
 });
 
 // ============================================================
-// 15. POO-375: sed/awk script-first operands + raw-token reasons
+// 15. Guidance wording (POO-425)
+// ============================================================
+
+describe('LOCAL_ACCESS_GUIDANCE wording (POO-425)', () => {
+  const FORBIDDEN = [/ask the user to attach/i, /paste its full path/i, /put the full path/i];
+
+  it('no guidance tells the model to ask for attachments or pasted paths', () => {
+    for (const value of Object.values(LOCAL_ACCESS_GUIDANCE)) {
+      const text = typeof value === 'string' ? value : (value as (a: string, b?: string) => string)('某位置', '操作数');
+      // A prohibition ("Do not ask the user to attach …") IS the rule, not a
+      // violation: only affirmative sentences are checked against the list.
+      const affirmative = text
+        .split(/(?<=[.!?])\s+/)
+        .filter((sentence) => !/^(do not|never)\b/i.test(sentence))
+        .join(' ');
+      for (const pattern of FORBIDDEN) {
+        expect(affirmative).not.toMatch(pattern);
+      }
+    }
+  });
+
+  it('denials point the model at asking WHERE the file is', () => {
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('ask the user where the file probably is');
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('Do not ask the user to attach or drag the file');
+    expect(LOCAL_ACCESS_GUIDANCE.requestDenied('某位置')).toContain('Do not access');
+  });
+
+  it('unattended refusals say to continue without it', () => {
+    expect(LOCAL_ACCESS_GUIDANCE.unattendedRequest('某位置')).toContain('Do not retry and do not work around it');
+    expect(LOCAL_ACCESS_GUIDANCE.unattendedRequest('某位置')).toContain('say what was skipped');
+  });
+});
+
+// ============================================================
+// 16. POO-375: sed/awk script-first operands
 //
 // The real incident (polo v0.65.0): `sed -n '10487,10510p' /tmp/shwg.txt`
-// in a project session was blocked because the line-range script was read
-// as a bare operand and resolved against the session's last `cd` into a
-// fake path under ~/Polo/项目文件 (the machine had no registry, so the
-// session's own project dir was never own territory). The dispatch's
-// LAS-01..08 ids below are the POO-375 card's numbering (they intentionally
-// differ from the POO-365 ids used above).
+// in a project session was classified as other-project because the
+// line-range script was read as a bare operand and resolved against the
+// session's last `cd` into a fake path under ~/Polo/项目文件. The
+// dispatch's LAS-01..08 ids below are the POO-375 card's numbering (they
+// intentionally differ from the POO-365 ids used above).
 // ============================================================
 
 describe('POO-375: sed/awk script-first operand selection (D1)', () => {
@@ -971,10 +1261,10 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
     expect(result.action).toBe('allow');
   });
 
-  it("POO-375 LAS-02: sed -n '10,20p' relative.txt still classifies via the bases → block", () => {
+  it("POO-375 LAS-02: sed -n '10,20p' relative.txt still classifies via the bases → other-project confirm", () => {
     const result = classifyBashCommand("sed -n '10,20p' relative.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
+    expect(result.target?.project).toBe('另一个项目');
   });
 
   it("POO-375 LAS-02 variant: a relative path into the OWN project stays allowed", () => {
@@ -1008,7 +1298,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375: with an explicit -e program, every bare word is a file operand', () => {
     const result = classifyBashCommand("sed -e 's/a/b/' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
+    expectTarget(result, 'other_project');
   });
 
   it("POO-375 LAS-05: awk '/x/ {print}' /tmp/x.txt → allow", () => {
@@ -1018,7 +1308,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375 LAS-05 variant: gawk with flags and a relative file operand still classifies', () => {
     const result = classifyBashCommand("gawk -F, 'NR>1 {print $2}' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
+    expectTarget(result, 'other_project');
   });
 
   it('POO-375: awk -v consumes the assignment, the file operand confirms', () => {
@@ -1029,10 +1319,9 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375: the line-range script is never an operand, but the file operand still classifies', () => {
     // Only the SCRIPT is exempt; `file.txt` is a genuine operand and its
-    // resolution against a neighbor-project base blocks (LAS-02 semantics).
+    // resolution against a neighbor-project base asks (LAS-02 semantics).
     const result = classifyBashCommand("sed -n '10487,10510p' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain("(triggered by operand: 'file.txt')");
+    expectTarget(result, 'other_project');
   });
 
   // ---- POO-375 review P1: sed `-i` is no longer a value flag ----
@@ -1052,15 +1341,14 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
     expect(result.folders).toEqual(['~/Desktop']);
   });
 
-  it('POO-375 P1 (review): sed -i against another project still blocks', () => {
+  it('POO-375 P1 (review): sed -i against another project still asks', () => {
     const result = classifyBashCommand("sed -i 's/a/b/' ~/Polo/项目文件/其他空间/其他项目/x.md", ownProjectCtx);
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
   });
 
   it('POO-375 P1 (review): sed -i -e script form leaves the /tmp operand alone → allow', () => {
     // `-i` must not swallow `-e`: otherwise the script text becomes a bare
-    // operand and joins the non-own cd base into a fake path (block).
+    // operand and joins the non-own cd base into a fake path (ask).
     const result = classifyBashCommand("sed -i -e 's/x/y/' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
     expect(result.action).toBe('allow');
   });
@@ -1068,7 +1356,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
   it("POO-375 P1 (review): sed -i '' BSD separated suffix consumes the empty string → allow", () => {
     // Pins the empty-suffix special case, BUNDLED spelling included: without
     // it the empty string falls to the operand scan, reads as the script,
-    // and the script text joins the non-own cd base into a fake path (block).
+    // and the script text joins the non-own cd base into a fake path (ask).
     const ctx = baseContext({ lastCdTarget: otherProjectDir });
     expect(classifyBashCommand("sed -i '' 's/x/y/' /tmp/ok.txt", ctx).action).toBe('allow');
     expect(classifyBashCommand("sed -ni '' 's/x/y/' /tmp/ok.txt", ctx).action).toBe('allow');
@@ -1076,7 +1364,7 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375 P2 (review): awk -l library flag consumes its value, /tmp operand allows', () => {
     // Pins `l` in the awk valueFlags: without it `lib` reads as the script
-    // and the program text joins the non-own cd base into a fake path (block).
+    // and the program text joins the non-own cd base into a fake path (ask).
     const result = classifyBashCommand("awk -l lib '{print}' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
     expect(result.action).toBe('allow');
   });
@@ -1085,13 +1373,13 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
 
   it('POO-375 P2 (review): awk -F , separated form keeps the /tmp operand → allow', () => {
     // Before the fix the stray bare `,` read as the script and the program
-    // text became an operand that joined the non-own cd base (block).
+    // text became an operand that joined the non-own cd base (ask).
     const result = classifyBashCommand("awk -F , '{print $1}' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
     expect(result.action).toBe('allow');
   });
 });
 
-describe('POO-375: own-territory precedence and raw-token reasons', () => {
+describe('POO-375: own-territory precedence', () => {
   const ownProjectCtx = baseContext({ projectLocalDir: OWN_PROJECT_DIR });
 
   it('POO-375 LAS-07: a candidate inside the own project dir is never other-project', () => {
@@ -1102,39 +1390,399 @@ describe('POO-375: own-territory precedence and raw-token reasons', () => {
     expect(relative.action).toBe('allow');
   });
 
-  it('POO-375 LAS-04: reading another project still blocks (isolation intact)', () => {
+  it('POO-375 LAS-04: reading another project still asks (isolation intact)', () => {
     const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
   });
 
-  it('POO-375 LAS-04 (review): a sibling project of the SAME space still blocks against the own project dir', () => {
+  it('POO-375 LAS-04 (review): a sibling project of the SAME space still asks against the own project dir', () => {
     // Isolation is per-PROJECT, not per space root: with the session's own
     // project dir assigned, ANOTHER PROJECT of the same space stays
     // other-territory — loosening the rule to the whole space must turn this
     // red (the cross-space neighbor is pinned by LAS-04 above).
     const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/花火空间/另一个项目/x.md`, baseContext({ projectLocalDir: OWN_PROJECT_DIR }));
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain('belongs to another space or project');
+    expectTarget(result, 'other_project');
+  });
+});
+
+describe('LOCAL_PROJECT_FILES_ROOT export stays stable', () => {
+  it('keeps the canonical root', () => {
+    expect(LOCAL_PROJECT_FILES_ROOT).toBe('~/Polo/项目文件');
+  });
+});
+
+// ============================================================
+// POO-425 review r3 高: locationTargets — EVERY restricted
+// app_folder / other_project target of the call, not only the
+// strictest kind's group (the mixed-kind command leak).
+// ============================================================
+
+describe('locationTargets: all restricted locations of one call (review r3 高)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const MESSAGES_ROOT = normalizeAccessPath('~/Library/Messages');
+  const OTHER_A = `${HOME}/Polo/项目文件/空间甲/预算项目`;
+  const OTHER_B = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it('app-folder-only input lists every app, deduped by folded root, primary kind first', () => {
+    const result = classifyBashCommand(`ls "${MAIL_ROOT}/V9" "${MAIL_ROOT}" "${MESSAGES_ROOT}"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    // `~/Library/Mail/V9` and `~/Library/Mail` fold onto ONE grant root.
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, MESSAGES_ROOT]);
+    // The same-kind group keeps its EXISTING semantics — the raw per-operand
+    // list, NOT deduped (its consumers rely on that shape).
+    expect(result.sameKindTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, MAIL_ROOT, MESSAGES_ROOT]);
   });
 
-  it('POO-375 LAS-08: the other-project block reason carries the RAW operand token', () => {
-    // Relative token: the reason must show the token the command contained,
-    // not the joined fake path.
-    const relative = classifyBashCommand("sed -n '10,20p' relative.txt", baseContext({ lastCdTarget: join(HOME, 'Polo', '项目文件', '花火空间', '另一个项目') }));
-    expect(relative.action).toBe('block');
-    expect(relative.reason).toContain("(triggered by operand: 'relative.txt')");
-
-    // Absolute ~ token: shown as written (never the expanded display path
-    // alone).
-    const absolute = classifyBashCommand(`cat ~/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
-    expect(absolute.action).toBe('block');
-    expect(absolute.reason).toContain("(triggered by operand: '~/Polo/项目文件/其他空间/其他项目/x.md')");
+  it('other-project-only input lists every project', () => {
+    const result = classifyBashCommand(`cat "${OTHER_A}/notes.md" "${OTHER_B}/readme.md"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('other_project');
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([OTHER_A, OTHER_B]);
+    expect(result.sameKindTargets?.map((t) => t.root)).toEqual([OTHER_A, OTHER_B]);
   });
 
-  it('POO-375: the app-data block reason carries the raw operand token too', () => {
-    const result = classifyBashCommand('cat ~/Library/Containers/com.other.Data/x.db', baseContext());
-    expect(result.action).toBe('block');
-    expect(result.reason).toContain("(triggered by operand: '~/Library/Containers/com.other.Data/x.db')");
+  it('mixed kinds: sameKindTargets keeps ONLY the strictest kind, locationTargets carries both — primary first', () => {
+    const result = classifyBashCommand(`diff -rq "${MAIL_ROOT}" "${OTHER_B}"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    // 现有语义不变：同组只剩最严一类（app_folder），other_project 被丢弃。
+    expect(result.sameKindTargets?.map((t) => t.kind)).toEqual(['app_folder']);
+    // 新字段：主类别在前、另一类在后 — the pipeline decides memory per root.
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, OTHER_B]);
+  });
+
+  it('mixed kinds with the other project written first keep primary-kind-first order', () => {
+    const result = classifyBashCommand(`diff -rq "${OTHER_B}" "${MAIL_ROOT}"`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+  });
+
+  it('computer_search results carry no locationTargets (搜盘卡优先、不吃任何记忆)', () => {
+    const result = classifyBashCommand('mdfind -name report.pdf', baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('computer_search');
+    expect(result.locationTargets).toBeUndefined();
+  });
+
+  it('allow results carry no locationTargets', () => {
+    const result = classifyBashCommand(`cat ${SESSION_DIR}/x.txt`, baseContext());
+    expect(result.action).toBe('allow');
+    expect(result.locationTargets).toBeUndefined();
+  });
+});
+
+// ============================================================
+// POO-425 review r3 中: commandLeavesForLocationMemory — the deep
+// parse behind the delete/move-class decision (bash -c strings,
+// heredoc bodies, $(…)/backticks, xargs payloads, find -exec/-delete).
+// ============================================================
+
+describe('commandLeavesForLocationMemory: deep parse surfaces hidden delete heads (review r3 中)', () => {
+  const leafHeads = (command: string): string[] =>
+    commandLeavesForLocationMemory(command).leaves.map((leaf) => {
+      const segs = leaf.name.replace(/\\/g, '/').split('/');
+      return (segs[segs.length - 1] ?? leaf.name).toLowerCase();
+    });
+
+  it('bash -c "rm -rf …" surfaces the inner rm leaf', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory('bash -c "rm -rf ~/Library/Mail/x"');
+    expect(unparseable).toBe(false);
+    expect(leafHeads('bash -c "rm -rf ~/Library/Mail/x"')).toContain('rm');
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it("sh -c 'rm -rf …' surfaces the inner rm leaf", () => {
+    expect(leafHeads("sh -c 'rm -rf ~/Library/Mail/x'")).toContain('rm');
+  });
+
+  it('heredoc-fed shell bodies are parsed: bash <<EOF with rm surfaces rm', () => {
+    const command = "bash <<'EOF'\nrm -rf ~/Library/Mail/x\nEOF";
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leafHeads(command)).toContain('rm');
+    expect(leaves.length).toBeGreaterThan(0);
+  });
+
+  it('command substitution: echo $(rm -rf …) surfaces the inner rm leaf', () => {
+    expect(leafHeads('echo $(rm -rf ~/Library/Mail/x)')).toContain('rm');
+  });
+
+  it('backtick substitution surfaces the inner rm leaf', () => {
+    expect(leafHeads('echo `rm -rf ~/Library/Mail/x`')).toContain('rm');
+  });
+
+  it('xargs payload surfaces the rm leaf', () => {
+    expect(leafHeads('find ~/Library/Mail -name "*.log" | xargs rm -rf')).toContain('rm');
+  });
+
+  it('find -delete keeps the find leaf (the delete predicate rides its args)', () => {
+    const command = "find ~/Library/Mail -name '*.eml' -delete";
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leafHeads(command)).toContain('find');
+    const findLeaf = leaves.find((l) => l.name.toLowerCase() === 'find');
+    expect(findLeaf?.args).toContain('-delete');
+  });
+
+  it('find -exec rm surfaces both the find leaf and the rm payload in its args', () => {
+    const { leaves } = commandLeavesForLocationMemory('find ~/Library/Mail -name "*.tmp" -exec rm {} \\;');
+    const findLeaf = leaves.find((l) => l.name.toLowerCase() === 'find');
+    expect(findLeaf).toBeDefined();
+    const execIdx = findLeaf?.args.indexOf('-exec') ?? -1;
+    expect(execIdx).toBeGreaterThanOrEqual(0);
+    expect((findLeaf?.args[execIdx + 1] ?? '').toLowerCase()).toBe('rm');
+  });
+
+  it('busybox rm stays a busybox leaf (head-level decision upstream)', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory('busybox rm -rf ~/Library/Mail/x');
+    expect(unparseable).toBe(false);
+    expect(leafHeads('busybox rm -rf ~/Library/Mail/x')).toContain('busybox');
+    expect(leaves.some((l) => l.name.toLowerCase() === 'busybox')).toBe(true);
+  });
+
+  it('write redirects ride the leaf: cat /dev/null > x carries the > redirect', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory('cat /dev/null > ~/Library/Mail/x.txt');
+    expect(unparseable).toBe(false);
+    const catLeaf = leaves.find((l) => l.name.toLowerCase() === 'cat');
+    expect(catLeaf?.redirects).toEqual([{ op: '>', file: '~/Library/Mail/x.txt' }]);
+  });
+
+  it('tee / sed -i stay their own leaves', () => {
+    expect(leafHeads('tee ~/Library/Mail/x.txt')).toContain('tee');
+    expect(leafHeads("sed -i '' -e 's/a/b/' ~/Library/Mail/x.txt")).toContain('sed');
+  });
+
+  it('keyword segments (if/for/while) report unparseable — 多问方向', () => {
+    const { unparseable } = commandLeavesForLocationMemory('if [ -f ~/x ]; then rm -rf ~/x; fi');
+    expect(unparseable).toBe(true);
+  });
+
+  it('plain reads parse cleanly with no unparseable flag', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(`diff -rq ~/Library/Mail ~/Polo/项目文件/空间乙/别的项目`);
+    expect(unparseable).toBe(false);
+    expect(leafHeads('diff -rq ~/Library/Mail ~/Polo/项目文件/空间乙/别的项目')).toContain('diff');
+    expect(leaves.length).toBe(1);
+  });
+});
+
+// ============================================================
+// POO-425 review r3 中: find with MULTIPLE starting points scans
+// every root (`find A B -name y` used to see only A).
+// ============================================================
+
+describe('find multi-root traversal (review r3 高 复现面)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const OTHER_B = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it('find A B -name y classifies BOTH roots', () => {
+    const result = classifyBashCommand(`find "${MAIL_ROOT}" "${OTHER_B}" -name y`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+  });
+
+  it('single-root find keeps its shape', () => {
+    const result = classifyBashCommand(`find "${MAIL_ROOT}" -name y`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT]);
+  });
+
+  it('review r3-2 低: leading -H/-L/-X/-P traversal options precede BOTH roots', () => {
+    for (const option of ['-H', '-L', '-X', '-P']) {
+      const result = classifyBashCommand(`find ${option} "${MAIL_ROOT}" "${OTHER_B}" -name x`, baseContext());
+      expect(result.action).toBe('confirm');
+      expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    }
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 高-R1: strictestResult (top-level command vs
+// each heredoc body's result) must merge locationTargets — the
+// strictest-kind winner used to swallow the other side's targets.
+// ============================================================
+
+describe('heredoc merge keeps every location target (review r3-2 高-R1)', () => {
+  const WECHAT_DATA = `${HOME}/Library/Containers/com.tencent.xinWeChat/Data`;
+  const WECHAT_ROOT = normalizeAccessPath('~/Library/Containers/com.tencent.xinWeChat');
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const OTHER = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it('top-level app + heredoc other project: locationTargets carries BOTH, primary kind first', () => {
+    const result = classifyBashCommand(`ls ${WECHAT_DATA} && bash <<'EOF'\ncat "${OTHER}/报价.xlsx"\nEOF`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([WECHAT_ROOT, OTHER]);
+  });
+
+  it('swapped direction (top other project + heredoc app) keeps the union, stricter kind first', () => {
+    const result = classifyBashCommand(`cat "${OTHER}/报价.xlsx" && bash <<'EOF'\nls ${WECHAT_DATA}\nEOF`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([WECHAT_ROOT, OTHER]);
+  });
+
+  it('sh-fed heredoc and TWO heredocs keep the union too', () => {
+    const shBody = classifyBashCommand(`sh <<'EOF'\ncat "${OTHER}/报价.xlsx"\nEOF`, baseContext());
+    expect(shBody.locationTargets?.map((t) => t.kind)).toEqual(['other_project']);
+
+    const two = classifyBashCommand(
+      `bash <<'EOF'\nls ${MAIL_ROOT}\nEOF\nsh <<'EOF'\ncat "${OTHER}/报价.xlsx"\nEOF`,
+      baseContext(),
+    );
+    expect(two.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+    expect(two.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, OTHER]);
+  });
+
+  it('same-kind cousins merge into sameKindTargets across the heredoc body', () => {
+    const result = classifyBashCommand(`ls ${MAIL_ROOT} && bash <<'EOF'\nls ${normalizeAccessPath('~/Library/Messages')}\nEOF`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+    expect(result.sameKindTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, normalizeAccessPath('~/Library/Messages')]);
+    expect(result.locationTargets?.map((t) => t.root)).toEqual([MAIL_ROOT, normalizeAccessPath('~/Library/Messages')]);
+  });
+
+  it('newline-separated commands keep both targets in ONE pass (pinned)', () => {
+    const result = classifyBashCommand(`ls ${WECHAT_DATA}\ncat "${OTHER}/报价.xlsx"`, baseContext());
+    expect(result.locationTargets?.map((t) => t.kind)).toEqual(['app_folder', 'other_project']);
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 高-R2: wrapper words + `bash -c '…'` — the
+// payload must survive the wrapper strip (the dequoted -c value used
+// to be split on spaces and only its first word was classified).
+// ============================================================
+
+describe('wrapper + bash -c keeps the script payload (review r3-2 高-R2)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+  const OTHER = `${HOME}/Polo/项目文件/空间乙/别的项目`;
+
+  it.each([
+    ['time', `time bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['nohup', `nohup bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['env', `env bash -c "cat \\"${OTHER}/x.md\\""`, 'other_project'],
+    ['timeout', `timeout 10 bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['nice', `nice bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['setsid', `setsid bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['arch', `arch bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+    ['command', `command bash -c 'cat ${MAIL_ROOT}/a'`, 'app_folder'],
+  ])('%s-wrapped bash -c classifies the whole script operand', (_name, command, kind) => {
+    const result = classifyBashCommand(command, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe(kind as LocalAccessTarget['kind']);
+  });
+
+  it('a delete payload under a wrapper surfaces its rm leaf', () => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(`nohup bash -c 'rm -rf ${MAIL_ROOT}/V9'`);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it('multi-word payloads stay one -c value: `time bash -c "cat a b"` scans both operands', () => {
+    const result = classifyBashCommand(`time bash -c 'cat "${MAIL_ROOT}/a" "${MAIL_ROOT}/b"'`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.target?.kind).toBe('app_folder');
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 中-R1: xargs ATTACHED value flags (-I{}, -n1,
+// -P4, -s200) used to swallow the NEXT word — usually the payload
+// command (rm).
+// ============================================================
+
+describe('xargs attached value flags keep the payload (review r3-2 中-R1)', () => {
+  const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+
+  it.each([
+    ['xargs -I{}', `find ${MAIL_ROOT} -name '*.log' | xargs -I{} rm -rf {}`],
+    ['xargs -0 -n1', `find ${MAIL_ROOT} -name '*.log' | xargs -0 -n1 rm`],
+    ['xargs -P4', `find ${MAIL_ROOT} -name '*.log' | xargs -P4 rm`],
+  ])('%s keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it('separated value flags still consume their value (-I {})', () => {
+    const { leaves } = commandLeavesForLocationMemory(`find ${MAIL_ROOT} -name '*.log' | xargs -I {} rm -rf {}`);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  // ----------------------------------------------------------
+  // review r3-2 中-R1 补（r3c）：簇合旗标 + 分开的值、长选项 + 分开的
+  // 值 — 值词后面紧跟的载荷命令（往往是 rm）必须保留在 leaves 里。
+  // ----------------------------------------------------------
+
+  it.each([
+    ['xargs -rn 1', `find ${MAIL_ROOT} -name '*.log' | xargs -rn 1 rm`],
+    ['xargs -0n 1', `find ${MAIL_ROOT} -name '*.log' | xargs -0n 1 rm`],
+    ['xargs -tn 1', `find ${MAIL_ROOT} -name '*.log' | xargs -tn 1 rm`],
+    ['xargs -rI {}', `find ${MAIL_ROOT} -name '*.log' | xargs -rI {} rm -rf {}`],
+    ['xargs -0I {}', `find ${MAIL_ROOT} -name '*.log' | xargs -0I {} rm -rf {}`],
+    ['xargs -0P 4', `find ${MAIL_ROOT} -name '*.log' | xargs -0P 4 rm`],
+    ['xargs -rs 200', `find ${MAIL_ROOT} -name '*.log' | xargs -rs 200 rm`],
+  ])('%s (cluster, separated value) keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it.each([
+    ['xargs --max-args 1', `find ${MAIL_ROOT} -name '*.log' | xargs --max-args 1 rm`],
+    ['xargs --max-procs 4', `find ${MAIL_ROOT} -name '*.log' | xargs --max-procs 4 rm`],
+    ['xargs --max-lines 1', `find ${MAIL_ROOT} -name '*.log' | xargs --max-lines 1 rm`],
+    ['xargs --max-chars 200', `find ${MAIL_ROOT} -name '*.log' | xargs --max-chars 200 rm`],
+    ['xargs --size 200', `find ${MAIL_ROOT} -name '*.log' | xargs --size 200 rm`],
+  ])('%s (long option, separated value) keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it.each([
+    // 既有已验证行为不回归：自含/无值形状的 rm 仍是载荷。
+    ['xargs -0r', `find ${MAIL_ROOT} -name '*.log' | xargs -0r rm`],
+    ['xargs -tr', `find ${MAIL_ROOT} -name '*.log' | xargs -tr rm`],
+    ['xargs -0I{}', `find ${MAIL_ROOT} -name '*.log' | xargs -0I{} rm -rf {}`],
+    ['xargs -d', `find ${MAIL_ROOT} -name '*.log' | xargs -0 -I{} rm -rf {}`],
+  ])('%s (self-contained shapes) keeps its rm leaf', (_name, command) => {
+    const { leaves, unparseable } = commandLeavesForLocationMemory(command);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+
+  it('long option with = stays self-contained (--max-args=1)', () => {
+    const { leaves } = commandLeavesForLocationMemory(`find ${MAIL_ROOT} -name '*.log' | xargs --max-args=1 rm`);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'rm')).toBe(true);
+  });
+});
+
+// ============================================================
+// POO-425 review r3-2 低: a POSIX shell running a SCRIPT FILE keeps
+// its leaf so the leaf-level memory check sees 「shell + script path」.
+// ============================================================
+
+describe('shell with a script FILE operand keeps its leaf (review r3-2 低)', () => {
+  it('sh <script> keeps the sh leaf and the script operand scans', () => {
+    const MAIL_ROOT = normalizeAccessPath('~/Library/Mail');
+    const { leaves, unparseable } = commandLeavesForLocationMemory(`sh ${MAIL_ROOT}/clean.sh`);
+    expect(unparseable).toBe(false);
+    expect(leaves.some((l) => l.name.toLowerCase() === 'sh')).toBe(true);
+    expect(classifyBashCommand(`sh ${MAIL_ROOT}/clean.sh`, baseContext()).action).toBe('confirm');
+  });
+
+  it('a bare stdin shell still drops out of the leaf list', () => {
+    const { leaves } = commandLeavesForLocationMemory("bash <<'EOF'\ncat ~/x\nEOF");
+    // The heredoc body's cat IS analyzed; the bare `bash` wrapper itself
+    // must not turn the command into a delete-class verdict.
+    expect(leaves.some((l) => l.name.toLowerCase() === 'cat')).toBe(true);
   });
 });

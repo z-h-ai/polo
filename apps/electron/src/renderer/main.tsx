@@ -1,118 +1,61 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { init as sentryInit } from '@sentry/electron/renderer'
-import * as Sentry from '@sentry/react'
-import { captureConsoleIntegration } from '@sentry/react'
 import { Provider as JotaiProvider, useAtomValue } from 'jotai'
 import { MotionConfig } from 'motion/react'
 import App from './App'
-import { CrashFallback } from './components/CrashFallback'
+import { RootErrorBoundary } from './components/RootErrorBoundary'
+import { installEarlyErrorHooks } from './lib/error-reporting'
 import { ThemeProvider } from './context/ThemeContext'
 import { windowWorkspaceIdAtom } from './atoms/sessions'
+import { BootFallbackNotice } from './components/BootFallbackNotice'
 import { Toaster } from '@/components/ui/sonner'
-import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
+import { loadChunkWithFreshUrl } from '@polo-ai/ui'
+import { setupI18nLazy, DEFAULT_UI_LANGUAGE } from '@polo-ai/shared/i18n'
+import { preloadPinyinMatcher } from '@polo-ai/shared/search'
 import { initReactI18next } from 'react-i18next'
+import { renderFatalI18nBootError, reportPostSettleBootFailure } from './lib/i18n-boot-fatal'
+import { scheduleIdleWork } from './lib/schedule-idle'
+// Self-hosted @font-face declarations (POO-414 R1) — before app styles so the
+// Inter / JetBrains Mono families are defined before any surface resolves them.
+import './fonts.css'
 import './index.css'
 
-// Initialize i18n before any React rendering. No LanguageDetector: navigator
-// probing would auto-cache an OS-derived language and mask the product
-// default. Resolution is explicit — stored user choice first, then the
-// POO-41 frozen product default (zh-Hans).
-setupI18n([initReactI18next])
+// POO-420 A2: the Sentry SDK no longer initializes at module scope (its chunk
+// sat in the first-screen static closure — ~125 KB, about 1.9% of it — and its
+// evaluation was part of the startup long task). It loads lazily once the app
+// is fully ready; the facade below captures and queues what is reported
+// before then (within per-kind caps, exceptions never evicted by console
+// records — round 2 A2 — and only while the reporting toggle allows it,
+// round 2 A4) and replays it after the load. The SDK options and the policies
+// around them live in `./lib/sentry-lazy` now.
+installEarlyErrorHooks()
 
+// POO-420 A3: no LanguageDetector and no synchronous setup here — the main
+// window loads ONLY the stored UI language (POO-41 product default zh-Hans)
+// plus the English fallback, through per-language lazy chunks; the other six
+// languages are fetched when a user switches to them. The explicit key read
+// below stays synchronous so the initial language is known before the lazy
+// init starts.
 const STORED_LANGUAGE_KEY = 'i18nextLng'
 // eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; also written by AppearanceSettingsPage on explicit change
 const storedLanguage = window.localStorage.getItem(STORED_LANGUAGE_KEY)
 if (!storedLanguage) {
   // eslint-disable-next-line polo-ai/no-localstorage -- persist the resolved default so restarts stay stable
-  window.localStorage.setItem(STORED_LANGUAGE_KEY, 'zh-Hans')
+  window.localStorage.setItem(STORED_LANGUAGE_KEY, DEFAULT_UI_LANGUAGE)
 }
-void i18n.changeLanguage(storedLanguage ?? 'zh-Hans')
 
-// Known-harmless console messages that should NOT be sent to Sentry.
-// These are dev-mode noise or expected warnings that aren't actionable.
-const IGNORED_CONSOLE_PATTERNS = [
-  // React StrictMode dev warnings about non-boolean DOM attributes
-  'Received `true` for a non-boolean attribute',
-  'Received `false` for a non-boolean attribute',
-  // Duplicate Shiki theme registration (expected on HMR reload)
-  'theme name already registered',
-]
+/** True when the initial language's pack failed and this session fell back to English. */
+let bootFellBackToEnglish = false
 
-/**
- * Console levels whose calls become breadcrumbs (POO-227). The browser SDK's
- * `Breadcrumbs` integration takes every level and has no `levels` option in
- * this SDK version (`@sentry/browser` `integrations/breadcrumbs.js`), and
- * `@sentry/react` exports no `consoleIntegration` to swap in — so the filter
- * sits in `beforeBreadcrumb`, which the SDK calls for every breadcrumb with
- * the console handler's own hint (`{ input, level }`, `level` being the
- * console method). The main process applies the same list through its own
- * console integration (`main/error-reporting.ts`).
- */
-const CONSOLE_BREADCRUMB_LEVELS: ReadonlyArray<string> = ['warn', 'error']
-
-// Initialize Sentry in the renderer process using the dual-init pattern.
-// Combines Electron IPC transport (sentryInit) with React error boundary support (sentryReactInit).
-// DSN and config are inherited from the main process init.
-//
-// captureConsoleIntegration promotes console.error calls into Sentry events,
-// giving Sentry the same rich context visible in DevTools without needing sourcemaps.
-//
-// NOTE: Source map upload is intentionally disabled — see main/index.ts for details.
-sentryInit(
-  {
-    integrations: [captureConsoleIntegration({ levels: ['error'] })],
-
-    beforeBreadcrumb(breadcrumb, hint) {
-      // POO-227: a console breadcrumb only for warnings and errors. The
-      // log/info lines this renderer prints are chatter, and each used to
-      // ride along with the next event although the settings copy promises
-      // the report carries no conversation content.
-      if (breadcrumb.category === 'console' && !CONSOLE_BREADCRUMB_LEVELS.includes(String((hint as { level?: unknown } | undefined)?.level))) {
-        return null
-      }
-      return breadcrumb
-    },
-
-    beforeSend(event) {
-      // Drop events matching known-harmless console patterns to avoid Sentry quota waste
-      const message = event.message || event.exception?.values?.[0]?.value || ''
-      if (IGNORED_CONSOLE_PATTERNS.some((pattern) => message.includes(pattern))) {
-        return null
-      }
-
-      // POO-222 K4 (OBS-RPT-03): scrub free text with the diagnostic log's
-      // redaction rules — exception and message text whole-line (they must
-      // not be truncated), breadcrumb messages likewise. The main process's
-      // transport is the final gate for these envelopes (they arrive over
-      // IPC, past this beforeSend).
-      if (event.message) event.message = redactDiagText(event.message)
-      for (const exception of event.exception?.values ?? []) {
-        if (exception.value) exception.value = redactDiagText(exception.value)
-      }
-
-      // POO-227 (P1): `extra` and the breadcrumb `data` are structured — a
-      // `console.error('… token=… password=…')` lands here verbatim as its
-      // `arguments` array, nested objects ride along in both. `redactDeep`
-      // redacts every string at any depth and replaces a field whose key
-      // names a credential, whatever its value (POO-227). The main process
-      // re-captures these events through its own beforeSend, which scrubs the
-      // same fields again; this pass is what keeps the text from crossing the
-      // IPC at all.
-      if (event.extra) event.extra = redactDeep(event.extra)
-      if (event.breadcrumbs) {
-        for (const breadcrumb of event.breadcrumbs) {
-          if (breadcrumb.message) breadcrumb.message = redactDiagText(breadcrumb.message)
-          if (breadcrumb.data) breadcrumb.data = redactDeep(breadcrumb.data)
-        }
-      }
-
-      return event
-    },
+const i18nReady = setupI18nLazy([initReactI18next], storedLanguage ?? DEFAULT_UI_LANGUAGE, {
+  // Review item 6: every language read goes through the repo's chunk-recovery
+  // loader — a failed fetch only really re-fetches under a fresh url
+  // (Chromium caches failed module fetches by url for the page lifetime).
+  wrapLoad: (load) => loadChunkWithFreshUrl(load),
+  onInitialLanguageFailed: () => {
+    bootFellBackToEnglish = true
   },
-  Sentry.init,
-)
+})
 
 /**
  * Root component - loads workspace ID for theme context and renders App
@@ -126,21 +69,52 @@ function Root() {
     <ThemeProvider activeWorkspaceId={workspaceId}>
       <App />
       <Toaster />
+      {/* Review item 6: the session fell back to English at boot — ONE
+          bilingual notice, fired from this sibling's mount effect (after the
+          Toaster above has subscribed; a same-tick `toast.warning` next to
+          `root.render()` never reaches sonner's subscribers and never
+          renders — see BootFallbackNotice). */}
+      <BootFallbackNotice fellBackToEnglish={bootFellBackToEnglish} />
     </ThemeProvider>
   )
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <Sentry.ErrorBoundary fallback={<CrashFallback />}>
-      {/* Review #4: consume the OS "reduce motion" setting for Framer Motion
-          too — "user" disables transform/layout animations (they finish
-          instantly) while the media query in index.css handles the CSS side. */}
-      <MotionConfig reducedMotion="user">
-        <JotaiProvider>
-          <Root />
-        </JotaiProvider>
-      </MotionConfig>
-    </Sentry.ErrorBoundary>
-  </React.StrictMode>
-)
+// Mount (and everything ordered after it) only once the initial language or
+// its English fallback is loaded — local-file chunks, millisecond-level,
+// with the A1 static placeholder on screen meanwhile. No keys ever render.
+// A rejected promise (review item 6: neither language loadable) mounts
+// nothing and renders the fatal bilingual page instead.
+void i18nReady.then(() => {
+  ReactDOM.createRoot(document.getElementById('root')!).render(
+    <React.StrictMode>
+      <RootErrorBoundary>
+        {/* Review #4: consume the OS "reduce motion" setting for Framer Motion
+            too — "user" disables transform/layout animations (they finish
+            instantly) while the media query in index.css handles the CSS side. */}
+        <MotionConfig reducedMotion="user">
+          <JotaiProvider>
+            <Root />
+          </JotaiProvider>
+        </MotionConfig>
+      </RootErrorBoundary>
+    </React.StrictMode>
+  )
+
+  // POO-414 R5: warm the pinyin matcher once startup settles, so CJK search
+  // upgrades from substring matching to the pinyin tiers without a visible miss
+  // window. Failure keeps substring mode; the search entries retry the preload
+  // via usePinyinMatcherRefresh (panel open / query typed), so a failed warm-up
+  // is no longer permanent.
+  scheduleIdleWork(() => {
+    void preloadPinyinMatcher().catch(() => {})
+  })
+}, (error: unknown) => {
+  renderFatalI18nBootError(error)
+}).catch((error: unknown) => {
+  // Round 2 C4: without this handler a throw from the mount path (or from
+  // the fatal-error page itself) still reached reporting — as an unhandled
+  // rejection via the facade's/SDK's `unhandledrejection` path — but nothing
+  // logged it locally and the rejection context was lost. This one must stay
+  // loud, locally and in reporting (see reportPostSettleBootFailure).
+  reportPostSettleBootFailure(error)
+})

@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import * as Icons from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -167,7 +167,7 @@ export function SaveToProjectDialogs({ controller }: SaveToProjectDialogsProps) 
                   {submitting
                     ? (
                         <span className="flex items-center gap-[6px]">
-                          <Icons.Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
                           {t('projectContext.upload.submitting')}
                         </span>
                       )
@@ -257,7 +257,7 @@ export function SaveToProjectDialogs({ controller }: SaveToProjectDialogsProps) 
                   {conflict.busy
                     ? (
                         <span className="flex items-center gap-[6px]">
-                          <Icons.Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
                           {t('projectContext.upload.submitting')}
                         </span>
                       )
