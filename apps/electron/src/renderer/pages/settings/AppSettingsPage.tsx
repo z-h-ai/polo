@@ -131,7 +131,7 @@ export default function AppSettingsPage() {
   const { t } = useTranslation()
   const store = useStore()
   const tabShell = useOptionalTabShell()
-  const { setMode, setColorTheme, setFont } = useTheme()
+  const { setThemePreferences } = useTheme()
   const appShell = useOptionalAppShellContext()
 
   // Power state
@@ -330,11 +330,12 @@ export default function AppSettingsPage() {
     try {
       await window.electronAPI.resetSettingsDefaults()
 
-      // Theme layer (same setters the appearance page uses): mode back to
-      // 跟随系统, font back to 系统, color theme back to the default preset.
-      setMode('system')
-      setFont('system')
-      setColorTheme('default')
+      // Theme layer: mode back to 跟随系统, font back to 系统, color theme
+      // back to the default preset — ONE merged write so the single save +
+      // broadcast carries all three NEW values (review-C H1: three single
+      // setters in the same tick each broadcast a half-old snapshot and the
+      // last one won, leaving mode/font at their old values).
+      setThemePreferences({ mode: 'system', colorTheme: 'default', font: 'system' })
 
       // Active workspace's permission defaults back to the shared constants
       // (same write path PermissionModeDefaultsSection uses), then let
@@ -367,7 +368,7 @@ export default function AppSettingsPage() {
     } finally {
       setIsResettingDefaults(false)
     }
-  }, [appShell, requestConfirm, setColorTheme, setFont, setMode, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, t])
+  }, [appShell, requestConfirm, setThemePreferences, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, t])
 
   return (
     <div className="h-full flex flex-col">
