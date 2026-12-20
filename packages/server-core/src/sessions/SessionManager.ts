@@ -251,6 +251,7 @@ import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntr
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
+import { startTurnTiming, type TurnTimingTracker } from './turn-timing'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -11811,6 +11812,13 @@ export class SessionManager implements ISessionManager {
     // Start perf span for entire sendMessage flow
     const sendSpan = perf.span('session.sendMessage', { sessionId })
 
+    // POO-437: one timing record per turn, emitted once at the terminal exit
+    // (complete / aborted / error) with durations and enums only. Gating on
+    // the reporting switch, the local diag write and the upload queue all
+    // live in the shared `recordTurnTiming`; `undefined` here simply means a
+    // runtime with no declared client identity, which records nothing.
+    const turnTiming = startTurnTiming(sessionId, myGeneration)
+
     // R31-5: the lifecycle state machine spans from the transition to
     // processing through ACTUAL agent/chat start — every post-confirm/
     // pre-chat failure clears this generation's processing state and
@@ -11873,7 +11881,12 @@ export class SessionManager implements ISessionManager {
         // class) or whose runtime is dead, so the getOrCreateAgent below
         // rebuilds it fresh from the session's current connection.
         await this.recoverAgentAfterTurnFailure(managed)
+        // POO-437: whether THIS send must spawn a fresh agent runtime — the
+        // `newSession` flag of the turn's timing record (and the reason its
+        // agent-ready phase is not definitionally 0).
+        const hadAgent = managed.agent != null
         resolvedAgent = await this.getOrCreateAgent(managed)
+        turnTiming?.noteNewSession(resolvedAgent !== null && !hadAgent)
       })
       if (resolvedAgent === null) {
         // The turn converges silently as deleted (the user message was
@@ -11884,6 +11897,7 @@ export class SessionManager implements ISessionManager {
       }
       agent = resolvedAgent
       sendSpan.mark('agent.ready')
+      turnTiming?.markAgentReady()
 
       // GENERATION BINDING: a freshly created
       // agent must carry the CURRENT turn's generation (the bump happened at
@@ -12159,6 +12173,15 @@ export class SessionManager implements ISessionManager {
       }
 
       sendSpan.mark('chat.starting')
+      // POO-437: the chat-start boundary, the turn's model family source, and
+      // whether the connection rides the admin-managed admission chain — the
+      // same notion `assistantBillingFor` uses (a desktop-managed CLI proxy
+      // owns its own billing, so it reads as `none` here).
+      turnTiming?.markChatStarting()
+      turnTiming?.noteAdminManagedConnection(
+        !this.cliAuthority?.desktopManaged && messageBackendContext.connection?.managedBy === 'admin',
+      )
+      turnTiming?.noteModel(messageBackendContext.resolvedModel)
       if (this.cliAuthority) { this.assertCliSessionOwned(managed.id); this.cliAuthority.assertConnection(messageBackendContext.connection) }
       const cliTurnOwnerToken = managed.runtimeOwnerToken
       cliChatOwnerToken = cliTurnOwnerToken
@@ -12207,9 +12230,29 @@ export class SessionManager implements ISessionManager {
       // goal_update tool_results against THIS snapshot, never against mutable
       // current state (a stale report cannot ride a newer turn).
       const goalTurnBinding = managed.goalRuntime?.turn
+      // POO-437: the debug-only perf span records the first text once (the
+      // mark call appends; every delta must not flood the marks array).
+      let firstTextMarked = false
 
       for await (const event of chatIterator) {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
+        // POO-437: the first-activity/first-text marks, the step count (one
+        // `pi_turn_anchor` per assistant step) and the surfaced model/HTTP
+        // failures. No thinking-activity event exists in this tree yet, so
+        // the first text delta is also the earliest activity — the "thinking
+        // progress" card (POO-436) will supply the earlier mark through
+        // `markFirstActivity`.
+        if (event.type === 'text_delta') {
+          if (!firstTextMarked) {
+            firstTextMarked = true
+            sendSpan.mark('chat.first_text')
+          }
+          turnTiming?.markFirstText()
+        } else if (event.type === 'pi_turn_anchor') {
+          turnTiming?.noteStep()
+        } else if (event.type === 'error' || event.type === 'typed_error') {
+          turnTiming?.noteHttpError()
+        }
         // Log events (skip noisy text_delta)
         if (event.type !== 'text_delta') {
           if (event.type === 'tool_start') {
@@ -12365,6 +12408,9 @@ export class SessionManager implements ISessionManager {
           }
 
           sendSpan.mark('chat.complete')
+          // POO-437: the turn's terminal exit — one record, deduped by the
+          // turn identity downstream.
+          turnTiming?.recordExit('complete')
           // POO-134 ICR-4: settle a DEFERRED candidate verification HERE — the
           // SDK turn has finished (no residual own-task execution) while
           // isProcessing is still true and the execution/admission lease is
@@ -12407,6 +12453,7 @@ export class SessionManager implements ISessionManager {
         sessionLog.info('Chat loop exited after explicit handoff/stop')
         sendSpan.mark('chat.exit.already_stopped')
         sendSpan.end()
+        turnTiming?.recordExit('aborted')
       } else if (managed.stopRequested) {
         sessionLog.info('Chat loop completed after stop request - events drained successfully')
         this.onProcessingStopped(sessionId, 'interrupted')
@@ -12449,6 +12496,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.aborted')
         sendSpan.setMetadata('abort_reason', reason || 'unknown')
         sendSpan.end()
+        turnTiming?.recordExit('aborted')
 
         // UI handoff paths (plan submission, auth request) handle their own cleanup
         // by setting isProcessing = false directly. All other abort reasons route
@@ -12467,6 +12515,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.error')
         sendSpan.setMetadata('error', error instanceof Error ? error.message : String(error))
         sendSpan.end()
+        turnTiming?.recordExit('error')
         this.sendEvent({
           type: 'error',
           sessionId,
@@ -12490,6 +12539,7 @@ export class SessionManager implements ISessionManager {
         sessionLog.info('Finally block cleanup - unexpected exit')
         sendSpan.mark('chat.unexpected_exit')
         sendSpan.end()
+        turnTiming?.recordExit('aborted')
         this.onProcessingStopped(sessionId, 'interrupted')
       }
       if (taskWakeMessage && this.sessions.get(sessionId) === managed) await this.flushSession(managed.id)
@@ -12502,6 +12552,7 @@ export class SessionManager implements ISessionManager {
       releaseAssistantStartExecutionVersion(sessionId, ownedStartVersion)
       sendSpan.mark('agent.error')
       sendSpan.end()
+      turnTiming?.recordExit('error')
       if (managed.processingGeneration === myGeneration) {
         sessionLog.error('Error during pre-agent send bootstrap:', error)
         if (this.cliAuthority) this.sendEvent({ type: 'error', sessionId, error: error instanceof Error ? error.message : 'Agent bootstrap failed' }, managed.workspace.id)

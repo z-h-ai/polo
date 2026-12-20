@@ -16,6 +16,9 @@ export {
   // diagnostics package and tests reference one spelling. The classifier
   // tells the wiring which segment was refused when the injection fails.
   setAdminClientIdentity,
+  // POO-437: the injected identity read back — the per-turn timing records
+  // stamp the app version and platform from this one source.
+  getAdminClientIdentity,
   classifyAdminClientIdentity,
   ADMIN_CLIENT_IDENTITY_HEADER_NAME,
   ADMIN_TRACE_ID_HEADER_NAME,

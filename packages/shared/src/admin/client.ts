@@ -850,6 +850,17 @@ export function setAdminClientIdentity(identity: AdminClientIdentity | null): bo
   return true;
 }
 
+/**
+ * POO-437: the injected process identity, `null` until
+ * `setAdminClientIdentity` ran (the desktop main process injects it at
+ * startup). Consumers that stamp records with the app version and platform —
+ * the per-turn timing records — read this instead of re-deriving the
+ * version; a `null` here is the signal that this runtime records nothing.
+ */
+export function getAdminClientIdentity(): AdminClientIdentity | null {
+  return adminClientIdentity;
+}
+
 /** `null` when the identity is acceptable, otherwise the segment class the
  * server would refuse: the version segment first, then platform/arch. */
 export function classifyAdminClientIdentity(identity: AdminClientIdentity): AdminClientIdentityRejection | null {
