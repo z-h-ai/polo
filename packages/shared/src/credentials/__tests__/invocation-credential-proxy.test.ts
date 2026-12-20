@@ -429,7 +429,7 @@ describe('POO-288: rejection tracing without request content', () => {
       },
       {
         managedPolicy: { allowedModels: ['allowed-model'] },
-        billing: { async beforeSend() { return { providerCorrelation: correlation, assertCurrent() {}, async complete() {} } } } as any,
+        billing: { async beforeSend() { return { providerCorrelation: correlation, assertCurrent() {}, async stage() {}, async settle() {} } } } as any,
       },
     )
     proxies.push(proxy)
@@ -598,7 +598,9 @@ describe('POO-288: rejection tracing without request content', () => {
         expect(response.status).toBe(502)
       }
       // Same (status, reason) signature: only the pass-through records land.
-      const lines = readDiagLines(filePath)
+      // (Each request also writes its W0 admission `ok:false` record before
+      // the rejection — read only the rejection family here.)
+      const lines = readDiagLines(filePath).filter(line => line.event === 'credential_proxy_rejected')
       expect(lines).toHaveLength(3)
       for (const line of lines) {
         expect(line).toMatchObject({ event: 'credential_proxy_rejected', status: 502, reason: 'unexpected admission' })
@@ -610,7 +612,7 @@ describe('POO-288: rejection tracing without request content', () => {
         budgetUsedByEvent: { credential_proxy_rejected: 3 },
       })
       flushCoalescedDiagEvents()
-      const flushed = readDiagLines(filePath)
+      const flushed = readDiagLines(filePath).filter(line => line.event === 'credential_proxy_rejected')
       expect(flushed).toHaveLength(4)
       expect(flushed[3]).toEqual({
         ts: expect.any(String),
@@ -644,7 +646,9 @@ describe('POO-288: rejection tracing without request content', () => {
       // text stays whole on both surfaces.
       const logged = String(errorSpy.mock.calls[0]![0])
       expect(logged).toBe(`${CONSOLE_PREFIX}Managed image references must be inline data URLs (data:image media type)`)
-      const [line] = readDiagLines(filePath)
+      // The W0 admission failure record precedes the rejection record; the
+      // fixed-text assertion below reads the rejection family only.
+      const [line] = readDiagLines(filePath).filter(row => row.event === 'credential_proxy_rejected')
       expect(line).toEqual({
         ts: expect.any(String),
         event: 'credential_proxy_rejected',
