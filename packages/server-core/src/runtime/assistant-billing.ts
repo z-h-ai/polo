@@ -80,6 +80,12 @@ export interface AssistantBillingTransport {
   /** POO-409 W1: interface discovery for the assistant admission protocol.
    * Optional — a transport without it negotiates the legacy two-step. */
   capabilities?(scope: AssistantBillingJournalScope, context?: ManagedBillingContext): Promise<AssistantBillingCapabilities>
+  /** POO-409 review H1: drop the cached capability answer for this scope. A
+   * negotiated v2 route answering 404/405 means Admin no longer serves that
+   * contract, so the transport must forget its bounded answer immediately
+   * instead of serving it for the rest of the 60s TTL. Optional — an
+   * in-memory transport without a cache simply omits it. */
+  invalidateCapabilities?(scope: AssistantBillingJournalScope): void
   /** POO-409 W1: one combined preparation (start + admission in one
    * idempotent round trip). Optional — only consulted when the discovered
    * preparation contract is advertised. */
@@ -102,6 +108,18 @@ export interface AssistantBillingTransport {
  * an equally terminal status; see finishAfterSettlement). */
 function isTerminalFinishOutcome(error: unknown): boolean {
   return error instanceof AdminError && error.errorCode === 'run_finalized' && error.status === 409
+}
+
+/** POO-409 review H1: an HTTP 404/405 from a NEGOTIATED v2 route (combined
+ * prepare, combined settle) means the deployment no longer serves that route
+ * — Admin was rolled back below the v2 contract while this client's capability
+ * cache still claimed it. It is never a statement about the run or the receipt:
+ * for a fresh prepare of a brand-new run, and for the run-scoped settlement
+ * route, "route missing" is the only honest reading, so the caller may retry
+ * the same attempt over the legacy path. A legacy `report`'s 404 ("no such
+ * request") keeps its existing, stricter semantics. */
+function isV2RouteGone(error: unknown): boolean {
+  return error instanceof AdminError && (error.status === 404 || error.status === 405)
 }
 
 /** POO-424 (review F6a): coalescing precedence when several terminal statuses
@@ -358,8 +376,11 @@ export class AssistantBillingCoordinator {
       // legacy timing safe. The deferred protocol journals its own `admitted/`
       // directory; every other shape keeps the legacy timing and root directory
       // untouched (old entries are never migrated or guessed at).
-      const deferred = combined && capabilities.recovery && this.admitted !== undefined
-      const journal = deferred ? this.admitted! : this.outbox
+      // POO-409 review H1: mutable — a v2 prepare answered 404/405 voids the
+      // deferred protocol's precondition (the prepare route no longer exists)
+      // and forces the legacy root journal for the fallback admission.
+      let deferred = combined && capabilities.recovery && this.admitted !== undefined
+      let journal = deferred ? this.admitted! : this.outbox
       assertActive()
       const runId = randomUUID(), requestId = randomUUID()
       const admission = { ...facts, productSpaceId: scope.productSpaceId, requestId }
@@ -409,9 +430,32 @@ export class AssistantBillingCoordinator {
           // for a run the server has not committed yet fails transiently and
           // stays tracked for a later retry).
           trackRun()
-          const prepared = billingAssistantPreparationResponseSchema.parse(await transport.prepare!(scope, runId, admission, context))
-          if (prepared.runId !== runId) throw new Error('Assistant preparation changed its original run')
-          admitted = prepared
+          try {
+            const prepared = billingAssistantPreparationResponseSchema.parse(await transport.prepare!(scope, runId, admission, context))
+            if (prepared.runId !== runId) throw new Error('Assistant preparation changed its original run')
+            admitted = prepared
+          } catch (error) {
+            // POO-409 review H1: a 404/405 from the negotiated prepare route
+            // means Admin was rolled back below the v2 contract — the route
+            // does not exist, so nothing was committed and the legacy two-step
+            // runs within this same attempt. The stale capability answer is
+            // invalidated so the next attempt negotiates freshly instead of
+            // riding the remaining TTL.
+            if (!isV2RouteGone(error)) throw error
+            transport.invalidateCapabilities?.(scope)
+            deferred = false
+            journal = this.outbox
+            await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
+            trackRun()
+            assertActive()
+            admitted = billingRuntimeAdmissionResponseSchema.parse(await transport.admit(scope, runId, admission, context))
+            // The deferred timing was already violated the moment the fallback's
+            // own network calls went out, so the intent is staged the earliest
+            // moment still available — right after the confirmed admission, in
+            // the legacy root directory. A failure above propagates to the
+            // catch below: nothing was staged, so there is nothing to discard.
+            stageIntent()
+          }
         } else {
           await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
           started = true
@@ -563,10 +607,24 @@ export class AssistantBillingCoordinator {
     // round trip reports the usage AND carries the terminal decision, so the
     // separate finish is no longer paid. The client banks a validated settled
     // acknowledgement when the run's closure was refused after the fact.
-    const combinedSettle = negotiated === true ? transport.settle : undefined
-    const ack = combinedSettle
-      ? await combinedSettle(scope, receipt.runId, { usage: receipt, status: receipt.outputDisposition === 'usable' ? 'completed' : 'unknown' })
-      : await transport.report(scope, receipt)
+    // POO-409 review H1: a 404/405 from the negotiated settle route (Admin
+    // rolled back) invalidates the stale capability answer and falls back to
+    // the legacy report within the same attempt; clearing the flag also
+    // re-enables the legacy finish below, which the legacy flow needs.
+    let combinedSettle = negotiated === true ? transport.settle : undefined
+    let ack: AssistantBillingSettlementAck
+    if (combinedSettle) {
+      try {
+        ack = await combinedSettle(scope, receipt.runId, { usage: receipt, status: receipt.outputDisposition === 'usable' ? 'completed' : 'unknown' })
+      } catch (error) {
+        if (!isV2RouteGone(error)) throw error
+        transport.invalidateCapabilities?.(scope)
+        combinedSettle = undefined
+        ack = await transport.report(scope, receipt)
+      }
+    } else {
+      ack = await transport.report(scope, receipt)
+    }
     const decision = decideBillingRecoverySuccess(ack, this.now())
     if (decision.action === 'keep_queued') return
     if (decision.action === 'pending_poll') {

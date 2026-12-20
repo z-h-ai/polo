@@ -50,6 +50,10 @@ export function createAssistantBillingTransport(
       context?.signal?.throwIfAborted()
       return readCapabilities(scope)
     }),
+    // POO-409 review H1: a v2 route answered 404/405 — forget the cached
+    // capability answer for this identity so the next attempt re-probes
+    // instead of riding the stale answer for the rest of the 60s window.
+    invalidateCapabilities: scope => { readCapabilities.invalidate(scope) },
     prepare: async (scope, runId, input, context) => observe('prepare', async () => {
       context?.signal?.throwIfAborted()
       const s = await session(scope)
