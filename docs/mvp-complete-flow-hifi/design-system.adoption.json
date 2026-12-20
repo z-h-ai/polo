@@ -148,7 +148,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx",
-      "sha256": "3726b4358f54bca59b37641faff39e29384d04ed91f93e3dbc8592fa5f34f7b1",
+      "sha256": "52fb100d29bfdf8c95e9f3dce3bd99a8bed2612de2dec64276d5e7df5e1b84c1",
       "role": "implementation",
       "scope": "基线场景注册表（组件画廊/登录/工作台整页/首页/圈子/助手/设置注册表子页+未登录独立态）；清单由真实模块求值机制化提取，与运行时集合强一致"
     },
@@ -166,7 +166,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx",
-      "sha256": "0e2062a7cd4d8c9d1a401dccc25c37a20c6d668acba052df7caae3db5a0dd206",
+      "sha256": "ca9e15d7296149084500c342859bd5c1c8d53f613e8c812f145df4f957aa958e",
       "role": "implementation",
       "scope": "受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）"
     },
