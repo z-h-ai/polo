@@ -535,9 +535,13 @@ export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }:
     ? t('chat.processing.thinkingElapsed', { elapsed: formatElapsed(thinkingElapsed) })
     : undefined
   const displayMessage = statusMessage || thinkingMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
-  // Stable crossfade identity: rotations fade on copy change; the thinking
-  // timer keeps ONE identity so per-second elapsed updates swap in place.
-  const crossfadeKey = statusMessage ? 'status' : isThinking ? 'thinking' : displayMessage
+  // Stable crossfade identity ONLY while the thinking progress is what's
+  // displayed: the timer keeps ONE identity so per-second elapsed updates
+  // swap in place. Status and rotation copy key on their own text so
+  // consecutive DIFFERENT messages still crossfade (POO-436 review: pinning
+  // 'status' killed that fade). A statusMessage wins the display, so it also
+  // owns the key while present.
+  const crossfadeKey = isThinking && !statusMessage ? 'thinking' : displayMessage
 
   return (
     <div className="flex items-center gap-2 px-3 py-1 -mb-1 text-[14px] text-muted-foreground">
