@@ -108,6 +108,16 @@ export function detectThinkingFamily(modelId: string): ThinkingFamily {
 }
 
 /**
+ * POO-435 (review L4): `thinkingFamily` arrives from user-configured
+ * connection data — a stale or malformed value must not erase a model's
+ * reasoning declaration. Anything that is not one of the three known
+ * families normalizes to undefined so id detection applies instead.
+ */
+export function normalizeThinkingFamily(value: unknown): ThinkingFamily | undefined {
+  return value === 'deepseek' || value === 'glm' || value === 'unknown' ? value : undefined;
+}
+
+/**
  * Backend-administered thinking policy (POL-398 contract). Arrives as an
  * optional top-level `thinkingPolicy` field on the admin llm-connections
  * response; absence means "no policy" and the built-in default applies.

@@ -3,6 +3,7 @@ import type { ModelDefinition } from '../../../../config/models.ts';
 import { getAllPiModels, getPiModelsForAuthProvider } from '../../../../config/models-pi.ts';
 import { getPiProviderBaseUrl } from '../../../../config/models-pi.ts';
 import { perModelImageInputOverride } from '../../../../config/llm-connections.ts';
+import { normalizeThinkingFamily } from '../../../thinking-levels.ts';
 
 // ── Copilot model types ────────────────────────────────────────────────
 type RawCopilotModel = {
@@ -251,12 +252,16 @@ export const piDriver: ProviderDriver = {
       // POO-435: the explicit per-model thinking family rides along so the Pi
       // model def declares reasoning/compat per family (detection from the
       // model id remains the fallback in buildCustomEndpointModelDef).
-      if (m.contextWindow || supportsImages !== undefined || m.thinkingFamily !== undefined) {
+      // Review L4: only a VALID family is propagated — a malformed value from
+      // user-configured connection data is dropped here so the model def
+      // falls back to id detection instead of losing its reasoning field.
+      const thinkingFamily = normalizeThinkingFamily(m.thinkingFamily);
+      if (m.contextWindow || supportsImages !== undefined || thinkingFamily !== undefined) {
         return {
           id: m.id,
           ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
           ...(supportsImages !== undefined ? { supportsImages } : {}),
-          ...(m.thinkingFamily !== undefined ? { thinkingFamily: m.thinkingFamily } : {}),
+          ...(thinkingFamily !== undefined ? { thinkingFamily } : {}),
         };
       }
       return m.id;

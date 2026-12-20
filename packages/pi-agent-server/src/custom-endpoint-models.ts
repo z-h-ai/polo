@@ -1,5 +1,5 @@
 import type { ThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
-import { detectThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
+import { detectThinkingFamily, normalizeThinkingFamily } from '../../shared/src/agent/thinking-levels.ts'
 import type { ThinkingLevelMap } from '@mariozechner/pi-ai'
 
 export type CustomEndpointInput = 'text' | 'image'
@@ -78,7 +78,11 @@ export function normalizeCustomEndpointModelEntry(model: CustomEndpointModelConf
     id: stripPiPrefix(model.id),
     ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
     ...(model.supportsImages !== undefined ? { supportsImages: model.supportsImages } : {}),
-    ...(model.thinkingFamily !== undefined ? { thinkingFamily: model.thinkingFamily } : {}),
+    // Review L4: only a VALID family rides through; a malformed value is
+    // dropped so the model def falls back to id detection.
+    ...(normalizeThinkingFamily(model.thinkingFamily) !== undefined
+      ? { thinkingFamily: model.thinkingFamily as ThinkingFamily }
+      : {}),
   }
 }
 
@@ -154,6 +158,11 @@ function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
       }
     case 'unknown':
       return { reasoning: false }
+    // Review L4: an out-of-contract family (untyped connection data) must
+    // behave like the unknown family — no reasoning, no thinking parameters —
+    // never a model definition that silently lost its reasoning field.
+    default:
+      return { reasoning: false }
   }
 }
 
@@ -175,7 +184,9 @@ export function buildCustomEndpointModelDef(
 ) {
   const supportsImages = overrides?.supportsImages ?? defaults?.supportsImages ?? false
   const input: CustomEndpointInput[] = supportsImages ? ['text', 'image'] : ['text']
-  const family = overrides?.thinkingFamily ?? detectThinkingFamily(id)
+  // Review L4: normalize the user-supplied family first — a malformed value
+  // falls back to id detection instead of erasing the reasoning declaration.
+  const family = normalizeThinkingFamily(overrides?.thinkingFamily) ?? detectThinkingFamily(id)
 
   return {
     id,

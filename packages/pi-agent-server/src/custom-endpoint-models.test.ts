@@ -165,6 +165,18 @@ describe('POO-435 per-family reasoning declarations', () => {
     })
     expect(normalizeCustomEndpointModelEntry('pi/y')).toEqual({ id: 'y' })
   })
+
+  it('an invalid thinkingFamily value falls back to id detection instead of dropping reasoning (review L4)', () => {
+    // Detection: deepseek id keeps its reasoning declaration…
+    expect(buildCustomEndpointModelDef('deepseek-flash', undefined, { thinkingFamily: 'banana' as never }))
+      .toMatchObject({ reasoning: true, compat: { thinkingFormat: 'deepseek' } })
+    // …and a non-matching id degrades to the unknown family, never to a
+    // model definition without a reasoning field at all.
+    const unknown = buildCustomEndpointModelDef('weird-id', undefined, { thinkingFamily: 42 as never })
+    expect(unknown.reasoning).toBe(false)
+    expect(unknown.compat).toBeUndefined()
+    expect(normalizeCustomEndpointModelEntry({ id: 'pi/x', thinkingFamily: 'banana' as never })).toEqual({ id: 'x' })
+  })
 })
 
 /**
