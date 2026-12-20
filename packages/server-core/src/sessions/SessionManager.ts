@@ -241,7 +241,7 @@ import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
 import type { SummarizeCallback } from '@polo-ai/shared/sources'
-import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
@@ -16735,11 +16735,14 @@ export class SessionManager implements ISessionManager {
    * marked policy-derived so a later policy sync (or a new agent build) may
    * re-resolve them; levels with an override are caller-owned.
    */
-  private resolveSessionThinkingLevel(managed: ManagedSession, modelId?: string): ThinkingLevel {
+  private resolveSessionThinkingLevel(managed: ManagedSession, modelId?: string, policy?: ThinkingPolicy): ThinkingLevel {
     const level = resolveEffectiveThinkingLevel({
       modelId: modelId ?? managed.model,
       callerLevel: managed.thinkingLevelOverride,
-      policy: getAdminThinkingPolicy(),
+      // Review L3: callers that resolve MANY sessions in one pass (the policy
+      // change loop) pass a pre-read policy so the synchronous config read
+      // happens once, not once per session.
+      policy: policy ?? getAdminThinkingPolicy(),
     })
     managed.thinkingLevel = level
     managed.thinkingLevelDerivedFromPolicy = managed.thinkingLevelOverride === undefined
@@ -16774,11 +16777,15 @@ export class SessionManager implements ISessionManager {
    * re-resolve on an explicit model switch / level set).
    */
   applyThinkingPolicyChange(): void {
+    // Review L3: ONE synchronous config read for the whole loop — the
+    // previous per-session read stretched the synchronous window linearly
+    // with the session count.
+    const policy = getAdminThinkingPolicy()
     for (const managed of this.sessions.values()) {
       if (managed.thinkingLevelOverride !== undefined) continue
       if (managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true) continue
       const previous = managed.thinkingLevel
-      const next = this.resolveSessionThinkingLevel(managed)
+      const next = this.resolveSessionThinkingLevel(managed, undefined, policy)
       if (next === previous) continue
       if (managed.agent) {
         try {
