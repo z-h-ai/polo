@@ -19,6 +19,7 @@ import type {
 } from '@polo-ai/shared/agent/core/remembered-grants'
 import { SettingsSection, SettingsCard } from '@/components/settings'
 import { Button } from '@/components/ui/button'
+import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 
 /** Key strings only — resolved via t() inside render (no module-level i18n). */
 const KIND_LABEL_KEYS: Record<RememberedGrantKind, string> = {
@@ -31,17 +32,23 @@ const KIND_LABEL_KEYS: Record<RememberedGrantKind, string> = {
 
 export default function RememberedGrantsSection() {
   const { t } = useTranslation()
+  const { requestConfirm, confirmElement } = useConfirmDialog()
 
   // null = still loading; [] = loaded and empty.
   const [groups, setGroups] = useState<RememberedGrantGroup[] | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
+  // POO-391 U7: grants a「全部清除」round failed to remove (kept in the list),
+  // null = no failed round to report.
+  const [clearFailedCount, setClearFailedCount] = useState<number | null>(null)
+  const [clearingAll, setClearingAll] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
       const list = await window.electronAPI?.listRememberedGrants?.()
       setGroups(Array.isArray(list) ? list : [])
       setLoadFailed(false)
+      setClearFailedCount(null)
     } catch (error) {
       console.error('[RememberedGrantsSection] load failed:', error)
       setLoadFailed(true)
@@ -74,11 +81,76 @@ export default function RememberedGrantsSection() {
     [grantKey, refresh, t],
   )
 
+  // POO-391 U7: clear everything in one go. Confirm first, then fire every
+  // delete in parallel (Promise.allSettled — no per-row serial waits); grants
+  // whose delete failed stay in the list and the failure is counted.
+  const handleClearAll = useCallback(async () => {
+    if (!groups || groups.length === 0) return
+    const confirmed = await requestConfirm({
+      testId: 'remembered-grants-clear-all-confirm',
+      title: t('settings.permissions.rememberedGrants.clearAllTitle'),
+      description: t('settings.permissions.rememberedGrants.clearAllBody'),
+      confirmLabel: t('settings.permissions.rememberedGrants.clearAllConfirm'),
+      destructive: true,
+    })
+    if (!confirmed) return
+    const snapshot = groups
+    const entries = snapshot.flatMap((group) =>
+      group.grants.map((grant) => ({ group, grant })),
+    )
+    setClearingAll(true)
+    setClearFailedCount(null)
+    try {
+      const results = await Promise.allSettled(
+        entries.map(({ group, grant }) =>
+          window.electronAPI?.deleteRememberedGrant?.(group.scopeKey, grant.kind, grant.pattern),
+        ),
+      )
+      const failedKeys = new Set(
+        entries
+          .filter((_entry, index) => results[index]?.status === 'rejected')
+          .map(({ group, grant }) => grantKey(group, grant)),
+      )
+      if (failedKeys.size === 0) {
+        setGroups([])
+      } else {
+        // Keep exactly the grants that failed; drop the emptied groups.
+        setGroups(
+          snapshot
+            .map((group) => ({
+              ...group,
+              grants: group.grants.filter((grant) => failedKeys.has(grantKey(group, grant))),
+            }))
+            .filter((group) => group.grants.length > 0),
+        )
+        setClearFailedCount(failedKeys.size)
+      }
+    } finally {
+      setClearingAll(false)
+    }
+  }, [groups, grantKey, requestConfirm, t])
+
   return (
     <SettingsSection
       title={t('settings.permissions.rememberedGrants.title')}
       description={t('settings.permissions.rememberedGrants.description')}
+      action={
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="remembered-grants-clear-all"
+          disabled={clearingAll || groups === null || groups.length === 0}
+          onClick={() => void handleClearAll()}
+        >
+          {t('settings.permissions.rememberedGrants.clearAll')}
+        </Button>
+      }
     >
+      {clearFailedCount !== null && (
+        <p data-testid="remembered-grants-clear-failed" className="pl-1 text-sm text-destructive">
+          {t('settings.permissions.rememberedGrants.clearAllPartialFailed', { count: clearFailedCount })}
+        </p>
+      )}
       <SettingsCard className="p-0">
         {loadFailed ? (
           <div className="px-4 py-3.5 text-sm text-muted-foreground">
@@ -144,6 +216,8 @@ export default function RememberedGrantsSection() {
           ))
         )}
       </SettingsCard>
+      {/* Clear-all confirmation — rendered through the shared dialog. */}
+      {confirmElement}
     </SettingsSection>
   )
 }

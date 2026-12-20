@@ -1196,12 +1196,16 @@ function AppShellContent({
   const [defaultPermissionMode, setDefaultPermissionMode] = React.useState<PermissionMode | undefined>(undefined)
 
   // Load workspace settings (for localMcpEnabled, permissionMode, and cyclablePermissionModes) on workspace change
-  React.useEffect(() => {
-    if (!activeWorkspaceId) return
-    let cancelled = false
+  // POO-391 U7: extracted into a repeatable callback so the settings page can
+  // trigger the same reload through AppShellContext.refreshWorkspacePermissionDefaults
+  // after saving new defaults (this effect keeps covering mount / switch).
+  const permissionDefaultsLoadSeqRef = React.useRef(0)
+  const loadWorkspacePermissionDefaults = React.useCallback((workspaceId: string | null) => {
+    if (!workspaceId) return
+    const loadSeq = ++permissionDefaultsLoadSeqRef.current
     setDefaultPermissionMode(undefined)
-    window.electronAPI.getWorkspaceSettings(activeWorkspaceId).then((settings) => {
-      if (cancelled) return
+    window.electronAPI.getWorkspaceSettings(workspaceId).then((settings) => {
+      if (loadSeq !== permissionDefaultsLoadSeqRef.current) return
       if (settings) {
         setLocalMcpEnabled(settings.localMcpEnabled ?? true)
         setDefaultPermissionMode(settings.permissionMode)
@@ -1211,11 +1215,14 @@ function AppShellContent({
         }
       }
     }).catch((err) => {
-      if (cancelled) return
+      if (loadSeq !== permissionDefaultsLoadSeqRef.current) return
       console.error('[Chat] Failed to load workspace settings:', err)
     })
-    return () => { cancelled = true }
-  }, [activeWorkspaceId])
+  }, [])
+
+  React.useEffect(() => {
+    loadWorkspacePermissionDefaults(activeWorkspaceId)
+  }, [activeWorkspaceId, loadWorkspacePermissionDefaults])
 
   // Reset UI state when workspace changes
   // This prevents stale search queries, focused items, and filter state from persisting
@@ -3580,6 +3587,11 @@ function AppShellContent({
     onSessionLabelsChange: handleSessionLabelsChange,
     enabledModes,
     defaultPermissionMode,
+    // POO-391 U7: settings page refresh channel — re-run the same workspace
+    // settings load the effect above performs, for the active workspace only.
+    refreshWorkspacePermissionDefaults: activeWorkspaceId
+      ? () => loadWorkspacePermissionDefaults(activeWorkspaceId)
+      : undefined,
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
     // Spec D5: the header entry lives entirely in the U4a component — hidden
@@ -3663,7 +3675,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, spaceDecision.form, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, loadWorkspacePermissionDefaults, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, spaceDecision.form, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {

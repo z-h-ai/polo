@@ -14,6 +14,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
 import { routes } from '@/lib/navigate'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
+import PermissionModeDefaultsSection from './PermissionModeDefaultsSection'
 import RememberedGrantsSection from './RememberedGrantsSection'
 
 export const meta: DetailsPageMeta = {
@@ -31,6 +32,10 @@ export default function PermissionGrantsSettingsPage() {
         <ScrollArea className="h-full">
           <div className="px-5 py-7 max-w-3xl mx-auto">
             <div className="space-y-8">
+              {/* POO-391 U7: the「AI 能自己做什么」defaults section sits above
+                  the remembered grants (spec §3.6 order). Hidden by itself when
+                  there is no active workspace. */}
+              <PermissionModeDefaultsSection />
               {/* POO-425: the shared「已记住的授权」section (list + per-row
                   revoke) — single implementation, no duplicate here. */}
               <RememberedGrantsSection />
