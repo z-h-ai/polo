@@ -149,6 +149,50 @@ describe('DeepLinkCallbackBridge', () => {
     expect(wc.messages).toHaveLength(1)
   })
 
+  it('releases the callback entry on a terminal action_unavailable error (review L1)', () => {
+    const wc = createWebContents()
+    webContentsById.set(42, wc)
+
+    expect(bridge.registerCallback('cb-87654321', 42)).toEqual({ ok: true })
+    bridge.handleActionResult({
+      callbackId: 'cb-87654321',
+      error: { code: 'action_unavailable', message: 'No accessible project in this space to open a new session' },
+    })
+
+    // The page got its error answer…
+    expect(wc.messages).toEqual([
+      {
+        origin: 'https://app.example',
+        payload: {
+          type: 'poloai:error',
+          callbackId: 'cb-87654321',
+          error: {
+            code: 'action_unavailable',
+            message: 'No accessible project in this space to open a new session',
+          },
+        },
+      },
+    ])
+    // …and the entry is FINAL: no session can ever exist for it, so the slot
+    // is freed instead of waiting out the TTL.
+    expect(bridge.getActiveCallbackCount(42)).toBe(0)
+    expect(bridge.registerCallback('cb-87654321', 42)).toEqual({ ok: true })
+  })
+
+  it('keeps the callback entry on a retriable error (review L1)', () => {
+    const wc = createWebContents()
+    webContentsById.set(42, wc)
+
+    bridge.registerCallback('callback-1', 42)
+    bridge.handleActionResult({
+      callbackId: 'callback-1',
+      error: { code: 'rate_limited', message: 'billing' },
+    })
+
+    expect(wc.messages).toHaveLength(1)
+    expect(bridge.getActiveCallbackCount(42)).toBe(1)
+  })
+
   it('drops action results from untrusted senders once a check is installed', () => {
     const wc = createWebContents()
     webContentsById.set(42, wc)

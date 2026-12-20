@@ -963,9 +963,9 @@ export function NavigationProvider({
   const routeEnterpriseNewSession = useCallback(async (
     prefillInput?: string,
     options?: { rethrowReadFailures?: boolean },
-  ): Promise<EnterpriseChatEntryOutcome | null> => {
+  ): Promise<{ outcome: EnterpriseChatEntryOutcome | null; enterPublished: unknown }> => {
     const scope = productSpaceContext
-    if (!scope) return null
+    if (!scope) return { outcome: null, enterPublished: undefined }
     // Destructured post-narrowing: the ports' closures would lose the
     // space-kind narrowing of scope.activeProductSpace.
     const { accountId, activeProductSpaceId } = scope
@@ -978,6 +978,11 @@ export function NavigationProvider({
     // pretending the directory is empty. The port still swallows it HERE (the
     // no-callback UI path — Home + the create/enter hint — must not change).
     let directoryReadError: unknown = null
+    // POO-433 (review L2): whether the LAST enterProject port call published
+    // the project. A 'project-empty' outcome with a FAILED publish means
+    // nothing landed — the callback branch must answer `action_unavailable`,
+    // never `awaiting_user`.
+    let enterPublished: unknown
     const outcome = await routeEnterpriseNewSessionToTarget({
       spaceKind: space.kind,
       getActiveProjectId: () => getActiveProjectRaw()?.projectId ?? null,
@@ -1027,7 +1032,11 @@ export function NavigationProvider({
         emptyIntentProjectIdRef.current = null
         landedProjectIdRef.current = null
       },
-      enterProject: candidate => enterProjectLightweight(accountId, candidate, store),
+      enterProject: async candidate => {
+        const ref = await enterProjectLightweight(accountId, candidate, store)
+        enterPublished = ref
+        return ref
+      },
       prefillInput,
       recordEmptyStatePrefill: (projectId, input) => {
         store.set(projectEmptyPrefillAtom, prev => ({
@@ -1044,7 +1053,7 @@ export function NavigationProvider({
     // `internal_error` instead of pretending "no projects"); the no-callback
     // path keeps swallowing, or the floating-promise rejection goes unhandled.
     if (directoryReadError != null && options?.rethrowReadFailures) throw directoryReadError
-    return outcome
+    return { outcome, enterPublished }
   }, [landProjectEmptyState, productSpaceContext, store, t, workspaceId])
 
   /** POO-240 U3 (P6/m1): the KNOWN-project tail of routeEnterpriseNewSessionToTarget,
@@ -1079,7 +1088,7 @@ export function NavigationProvider({
   // =========================================================================
 
   const handleActionNavigation = useCallback(
-    async (parsed: ParsedRoute, options?: { newPanel?: boolean; targetLaneId?: 'main' }) => {
+    async (parsed: ParsedRoute, options?: NavigateOptions) => {
       if (!workspaceId) return
 
       const callbackId = parsed.params.callbackId
@@ -1123,16 +1132,33 @@ export function NavigationProvider({
             // no-callbackId path below stays untouched.
             if (callbackId) {
               try {
-                const outcome = await routeEnterpriseNewSession(parsed.params.input, { rethrowReadFailures: true })
-                if (outcome === 'in-project-empty' || outcome === 'project-empty') {
+                const { outcome, enterPublished } = await routeEnterpriseNewSession(parsed.params.input, { rethrowReadFailures: true })
+                // POO-433 (review L2): 'project-empty' only counts as
+                // `awaiting_user` when the entry actually PUBLISHED the
+                // project — a failed publish landed nothing, so the page gets
+                // `action_unavailable`, never a waiting receipt.
+                const landedEmpty = outcome === 'in-project-empty'
+                  || (outcome === 'project-empty' && enterPublished != null)
+                if (landedEmpty) {
                   reportActionResult({ status: 'awaiting_user' })
                 } else {
+                  // POO-433 (review L4): when the space context never became
+                  // available the routing silently no-ops — the client now
+                  // reuses the existing generic「无法创建会话」toast instead
+                  // of staying silent.
+                  if (outcome === null) {
+                    toast.error(t('toast.failedToCreateSession'))
+                  }
                   reportActionError('action_unavailable', undefined, ACTION_UNAVAILABLE_MESSAGE)
                 }
               } catch (error) {
                 // Callers invoke this via floating promises — never rethrow,
                 // or the rejection goes unhandled.
-                reportActionError('internal_error', error)
+                console.error('[Navigation] committed-space new-session routing failed:', error)
+                // POO-433 (review L5): the page gets the fixed wire copy — the
+                // raw error text (e.g. a pmListProjects failure) stays in the
+                // log, never travels to the third-party page.
+                reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
               }
             } else {
               await routeEnterpriseNewSession(parsed.params.input)
@@ -1287,10 +1313,12 @@ export function NavigationProvider({
           } catch (error) {
             // Callers invoke this via floating promises (deep link listener,
             // pending navigation) — never rethrow, or the rejection goes unhandled.
+            console.error('[Navigation] new-session action failed:', error)
             if (callbackId) {
-              reportActionError('internal_error', error)
+              // POO-433 (review L5): fixed wire copy; the raw error stays in
+              // the log.
+              reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
             } else {
-              console.error('[Navigation] new-session action failed:', error)
               toast.error(t('toast.failedToCreateSession'))
             }
           }
@@ -1332,10 +1360,16 @@ export function NavigationProvider({
             // anything else (transport, persistence, …) is internal.
             const message = error instanceof Error ? error.message : String(error)
             const isSessionNotFound = /session\b[^]*\bnot found/i.test(message)
-            reportActionError(
-              isSessionNotFound ? 'session_not_found' : classifyActionCode(error),
-              error,
-            )
+            if (isSessionNotFound) {
+              reportActionError('session_not_found', error)
+            } else if (classifyActionCode(error) === 'rate_limited') {
+              reportActionError('rate_limited', error)
+            } else {
+              // POO-433 (review L5): internal_error carries the fixed wire
+              // copy; the raw error text only goes to the log.
+              console.error('[Navigation] send-message action failed:', error)
+              reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+            }
           }
           break
         }

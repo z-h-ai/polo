@@ -16,6 +16,15 @@ const DEFAULT_TTL_MS = 30 * 60 * 1000
 const DEFAULT_MAX_CALLBACKS_PER_WEB_CONTENTS = 8
 const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 1000
 
+/**
+ * POO-433 (review L1): action-result error codes that END the action. At least
+ * `action_unavailable` — the action was accepted but no session can ever be
+ * produced for this callback in this space. A terminal error with no session
+ * bound is final: the callback slot is released right away instead of holding
+ * it for the TTL. Retriable codes (rate_limited, …) keep the current behavior.
+ */
+const TERMINAL_ACTION_ERROR_CODES = new Set<PoloaiProtocolErrorCode>(['action_unavailable'])
+
 interface CallbackEntry {
   callbackId: string
   webContentsId: number
@@ -289,6 +298,18 @@ export class DeepLinkCallbackBridge {
         callbackId: result.callbackId,
         error: result.error,
       })
+      // POO-433 (review L1): a terminal error (at least action_unavailable)
+      // is FINAL — the page has its answer and no event stream can ever bind
+      // (no session exists). Release the slot right away, mirroring the
+      // awaiting_user ack below, so the page's per-webContents quota is freed
+      // instead of waiting out the TTL. Retriable errors keep the entry.
+      if (TERMINAL_ACTION_ERROR_CODES.has(result.error.code)) {
+        const boundSessionId = entry.sessionId
+        this.callbacks.delete(result.callbackId)
+        if (boundSessionId && !this.hasCallbackForSession(boundSessionId)) {
+          this.sessionOwners.delete(boundSessionId)
+        }
+      }
       return
     }
 

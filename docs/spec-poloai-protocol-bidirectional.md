@@ -284,6 +284,7 @@ Web App 收到 ack + 流式事件
 
 - `<webview>` 发生主导航或销毁 → 清理该 webContents 名下所有回调与事件订阅；
 - 会话收到 `complete` 后回调保留（支持多轮），但空闲超过 **30 分钟**（`lastActiveAt`）自动清理；
+- **终态回执立即释放回调**（POO-433 及其审查修正）：`status: 'awaiting_user'` 的 ack 发出后即删除该 callbackId 条目并释放名额；`action_unavailable` 的 `poloai:error` 同样立即释放。可重试错误（如 `rate_limited`）仍按空闲 TTL 清理。也就是说，宿主发出 `awaiting_user` 的 ack 后不会再为该 callbackId 派发任何事件；
 - 单个 webContents 同时活跃的 callbackId 上限 **8** 个，超出返回 `poloai:error`（`invalid_action`，message 说明超限）。
 
 ### 5.4 权限模式

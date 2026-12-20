@@ -46,7 +46,7 @@ function sidebarMenuUrl(): string {
   return 'poloai://action/new-session?window=focused'
 }
 
-async function openUrlViaHandler(url: string, options?: { origin?: 'internal' }): Promise<SentMessage[]> {
+async function openUrlViaHandler(url: string, options?: { origin?: 'internal' }): Promise<{ pushed: SentMessage[]; createdInitialDeepLink: string | undefined }> {
   const handlers = new Map<string, HandlerFn>()
   const pushed: SentMessage[] = []
 

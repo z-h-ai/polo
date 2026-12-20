@@ -119,6 +119,14 @@ export interface DeepLinkNavigation {
   joinToken?: string
   /** Ask the client to refresh its ProductSpace list (no selection change). */
   productSpaceRefresh?: true
+  /**
+   * POO-433 (BUG-002, review fix 2): where the URL entered main — 'internal'
+   * only for the app's own openUrl calls; everything else defaults to
+   * 'external'. The renderer reads it to clamp the default permission of
+   * external new-session links without an explicit mode. Mirrors the
+   * `origin` field on @polo-ai/shared/protocol's DeepLinkNavigation.
+   */
+  origin?: 'external' | 'internal'
 }
 
 /**
@@ -200,158 +208,166 @@ function parseCircleReturnTarget(pathParts: string[], parsed: URL): CircleReturn
 }
 
 /**
- * Parse a deep link URL into structured target
+ * Parse an ALREADY-CONSTRUCTED URL into a structured target (POO-433 review
+ * L3: lets clampProtocolPermissionMode reuse its first parse instead of
+ * parsing the same string twice).
  */
-export function parseDeepLink(url: string): DeepLinkTarget | null {
-  try {
-    const parsed = new URL(url)
+function parseDeepLinkFromUrl(parsed: URL): DeepLinkTarget | null {
+  if (!isSupportedDeepLinkProtocol(parsed.protocol)) {
+    return null
+  }
 
-    if (!isSupportedDeepLinkProtocol(parsed.protocol)) {
-      return null
+  // For custom protocols, the hostname contains the first path segment
+  // e.g., poloai://workspace/ws123 → hostname='workspace', pathname='/ws123'
+  // e.g., poloai://allSessions/chat/abc → hostname='allSessions', pathname='/chat/abc'
+  const host = parsed.hostname
+  const pathParts = parsed.pathname.split('/').filter(Boolean)
+  const windowMode = parseWindowMode(parsed)
+  const rightSidebar = parseRightSidebar(parsed)
+  const callbackId = parseCallbackId(parsed)
+
+  // poloai://auth-callback?... (OAuth callbacks - return null to let existing handler process)
+  if (host === 'auth-callback') {
+    return null
+  }
+
+  // Legacy published provider entry: polo://open (F1 G6, P70-RETURN-BRIDGE-01).
+  // Launch/focus compatibility ONLY — the provider link carries no params,
+  // so no order/circle target is ever guessed from it. Any other polo://
+  // shape (including a return target under the legacy scheme) fails closed.
+  if (parsed.protocol.replace(/:$/, '').toLowerCase() === LEGACY_OPEN_DEEP_LINK_SCHEME) {
+    const hasParams = [...parsed.searchParams.keys()].length > 0
+    if (host === LEGACY_OPEN_DEEP_LINK_HOST && pathParts.length === 0 && !hasParams) {
+      return { workspaceId: undefined, legacyLaunch: true }
     }
+    return null
+  }
 
-    // For custom protocols, the hostname contains the first path segment
-    // e.g., poloai://workspace/ws123 → hostname='workspace', pathname='/ws123'
-    // e.g., poloai://allSessions/chat/abc → hostname='allSessions', pathname='/chat/abc'
-    const host = parsed.hostname
-    const pathParts = parsed.pathname.split('/').filter(Boolean)
-    const windowMode = parseWindowMode(parsed)
-    const rightSidebar = parseRightSidebar(parsed)
-    const callbackId = parseCallbackId(parsed)
+  // poloai://circle-return?v=1&circleId=…&membershipId=…&orderId=… — the F1
+  // versioned web→desktop return target (P70-RETURN-BRIDGE-02). The ids are
+  // strict UUIDs; anything else about the link fails closed.
+  if (host === CIRCLE_RETURN_DEEP_LINK_HOST) {
+    const circleReturn = parseCircleReturnTarget(pathParts, parsed)
+    if (!circleReturn) return null
+    return { workspaceId: undefined, circleReturn }
+  }
 
-    // poloai://auth-callback?... (OAuth callbacks - return null to let existing handler process)
-    if (host === 'auth-callback') {
-      return null
+  if (host === 'join') {
+    if (pathParts.length !== 1) return null
+    const joinToken = decodeURIComponent(pathParts[0] ?? '')
+    if (!joinToken) return null
+    return {
+      workspaceId: undefined,
+      joinToken,
+      windowMode,
     }
+  }
 
-    // Legacy published provider entry: polo://open (F1 G6, P70-RETURN-BRIDGE-01).
-    // Launch/focus compatibility ONLY — the provider link carries no params,
-    // so no order/circle target is ever guessed from it. Any other polo://
-    // shape (including a return target under the legacy scheme) fails closed.
-    if (parsed.protocol.replace(/:$/, '').toLowerCase() === LEGACY_OPEN_DEEP_LINK_SCHEME) {
-      const hasParams = [...parsed.searchParams.keys()].length > 0
-      if (host === LEGACY_OPEN_DEEP_LINK_HOST && pathParts.length === 0 && !hasParams) {
-        return { workspaceId: undefined, legacyLaunch: true }
-      }
-      return null
+  // poloai://product-spaces/refresh — enterprise creation or invite
+  // completion asks the client to refresh the space list. It never changes
+  // the current ProductSpace selection.
+  if (host === 'product-spaces' && pathParts[0] === 'refresh') {
+    return {
+      workspaceId: undefined,
+      productSpaceRefresh: true,
+      windowMode,
     }
+  }
 
-    // poloai://circle-return?v=1&circleId=…&membershipId=…&orderId=… — the F1
-    // versioned web→desktop return target (P70-RETURN-BRIDGE-02). The ids are
-    // strict UUIDs; anything else about the link fails closed.
-    if (host === CIRCLE_RETURN_DEEP_LINK_HOST) {
-      const circleReturn = parseCircleReturnTarget(pathParts, parsed)
-      if (!circleReturn) return null
-      return { workspaceId: undefined, circleReturn }
+  // Compound route prefixes — must stay in sync with the view-route
+  // prefixes in src/shared/route-parser.ts (COMPOUND_ROUTE_PREFIXES) and
+  // the routes.view builders in src/shared/routes.ts. Parity is enforced by
+  // __tests__/deep-link-route-parity.test.ts.
+  const COMPOUND_ROUTE_PREFIXES = [
+    'allSessions', 'flagged', 'archived', 'state', 'label', 'view', 'sources', 'skills', 'automations', 'settings'
+  ]
+
+  // poloai://allSessions/..., poloai://settings/..., etc. (compound routes)
+  if (COMPOUND_ROUTE_PREFIXES.includes(host)) {
+    // Reconstruct the full compound route from host + pathname
+    const viewRoute = pathParts.length > 0 ? `${host}/${pathParts.join('/')}` : host
+    return {
+      workspaceId: undefined,
+      view: viewRoute,
+      windowMode,
+      rightSidebar,
     }
+  }
 
-    if (host === 'join') {
-      if (pathParts.length !== 1) return null
-      const joinToken = decodeURIComponent(pathParts[0] ?? '')
-      if (!joinToken) return null
-      return {
-        workspaceId: undefined,
-        joinToken,
-        windowMode,
-      }
-    }
+  // poloai://workspace/{workspaceId}/... (with workspace targeting)
+  if (host === 'workspace') {
+    const workspaceId = pathParts[0]
+    if (!workspaceId) return null
 
-    // poloai://product-spaces/refresh — enterprise creation or invite
-    // completion asks the client to refresh the space list. It never changes
-    // the current ProductSpace selection.
-    if (host === 'product-spaces' && pathParts[0] === 'refresh') {
-      return {
-        workspaceId: undefined,
-        productSpaceRefresh: true,
-        windowMode,
-      }
-    }
+    const result: DeepLinkTarget = { workspaceId, windowMode, rightSidebar }
 
-    // Compound route prefixes — must stay in sync with the view-route
-    // prefixes in src/shared/route-parser.ts (COMPOUND_ROUTE_PREFIXES) and
-    // the routes.view builders in src/shared/routes.ts. Parity is enforced by
-    // __tests__/deep-link-route-parity.test.ts.
-    const COMPOUND_ROUTE_PREFIXES = [
-      'allSessions', 'flagged', 'archived', 'state', 'label', 'view', 'sources', 'skills', 'automations', 'settings'
-    ]
+    // Check what type of route follows the workspace ID
+    const routeType = pathParts[1]
 
-    // poloai://allSessions/..., poloai://settings/..., etc. (compound routes)
-    if (COMPOUND_ROUTE_PREFIXES.includes(host)) {
-      // Reconstruct the full compound route from host + pathname
-      const viewRoute = pathParts.length > 0 ? `${host}/${pathParts.join('/')}` : host
-      return {
-        workspaceId: undefined,
-        view: viewRoute,
-        windowMode,
-        rightSidebar,
-      }
-    }
-
-    // poloai://workspace/{workspaceId}/... (with workspace targeting)
-    if (host === 'workspace') {
-      const workspaceId = pathParts[0]
-      if (!workspaceId) return null
-
-      const result: DeepLinkTarget = { workspaceId, windowMode, rightSidebar }
-
-      // Check what type of route follows the workspace ID
-      const routeType = pathParts[1]
-
-      // Parse compound routes: /workspace/{id}/{compoundRoute}
-      // e.g., /workspace/ws123/allSessions/session/abc123
-      if (routeType && COMPOUND_ROUTE_PREFIXES.includes(routeType)) {
-        const viewRoute = pathParts.slice(1).join('/')
-        result.view = viewRoute
-        return result
-      }
-
-      // Parse /action/{actionName}/...
-      if (routeType === 'action') {
-        result.action = pathParts[2]
-        result.actionParams = {}
-        result.callbackId = callbackId
-        // Handle path-based ID (e.g., /action/delete-session/{sessionId})
-        if (pathParts[3]) {
-          result.actionParams.id = pathParts[3]
-        }
-        parsed.searchParams.forEach((value, key) => {
-          // Skip the window and sidebar params - they're handled separately
-          if (key !== 'window' && key !== 'sidebar' && key !== 'callbackId') {
-            result.actionParams![key] = value
-          }
-        })
-        return result
-      }
-
+    // Parse compound routes: /workspace/{id}/{compoundRoute}
+    // e.g., /workspace/ws123/allSessions/session/abc123
+    if (routeType && COMPOUND_ROUTE_PREFIXES.includes(routeType)) {
+      const viewRoute = pathParts.slice(1).join('/')
+      result.view = viewRoute
       return result
     }
 
-    // poloai://action/... (no workspace - uses active window)
-    if (host === 'action') {
-      const result: DeepLinkTarget = {
-        workspaceId: undefined,
-        action: pathParts[0],
-        actionParams: {},
-        callbackId,
-        windowMode,
-        rightSidebar,
+    // Parse /action/{actionName}/...
+    if (routeType === 'action') {
+      result.action = pathParts[2]
+      result.actionParams = {}
+      result.callbackId = callbackId
+      // Handle path-based ID (e.g., /action/delete-session/{sessionId})
+      if (pathParts[3]) {
+        result.actionParams.id = pathParts[3]
       }
-
-      if (pathParts[1]) {
-        result.actionParams!.id = pathParts[1]
-      }
-
       parsed.searchParams.forEach((value, key) => {
         // Skip the window and sidebar params - they're handled separately
         if (key !== 'window' && key !== 'sidebar' && key !== 'callbackId') {
           result.actionParams![key] = value
         }
       })
-
       return result
     }
 
-    return null
+    return result
+  }
+
+  // poloai://action/... (no workspace - uses active window)
+  if (host === 'action') {
+    const result: DeepLinkTarget = {
+      workspaceId: undefined,
+      action: pathParts[0],
+      actionParams: {},
+      callbackId,
+      windowMode,
+      rightSidebar,
+    }
+
+    if (pathParts[1]) {
+      result.actionParams!.id = pathParts[1]
+    }
+
+    parsed.searchParams.forEach((value, key) => {
+      // Skip the window and sidebar params - they're handled separately
+      if (key !== 'window' && key !== 'sidebar' && key !== 'callbackId') {
+        result.actionParams![key] = value
+      }
+    })
+
+    return result
+  }
+
+  return null
+}
+
+/**
+ * Parse a deep link URL into structured target
+ */
+export function parseDeepLink(url: string): DeepLinkTarget | null {
+  try {
+    const parsed = new URL(url)
+    return parseDeepLinkFromUrl(parsed)
   } catch {
     mainLog.error('[DeepLink] Failed to parse URL', describeDeepLinkForLog(url))
     return null
@@ -387,15 +403,24 @@ const FULL_ACCESS_MODE_VALUES = new Set(['allow-all', 'execute'])
  * Returns the original string untouched when nothing needs rewriting.
  */
 export function clampProtocolPermissionMode(url: string): string {
-  const target = parseDeepLink(url)
-  if (!target?.action || !CLAMP_MODE_ACTIONS.has(target.action)) return url
-
+  // POO-433 (review L3): parse ONCE and reuse — the target shape AND the
+  // query rewrite both work off this URL. A malformed link (bad URL or a bad
+  // percent-escape inside it) fails silently here; handleDeepLink's own
+  // parseDeepLink logs the single redacted "Failed to parse URL" line.
   let parsed: URL
   try {
     parsed = new URL(url)
   } catch {
     return url
   }
+
+  let target: DeepLinkTarget | null
+  try {
+    target = parseDeepLinkFromUrl(parsed)
+  } catch {
+    target = null
+  }
+  if (!target?.action || !CLAMP_MODE_ACTIONS.has(target.action)) return url
 
   const entries = [...parsed.searchParams.entries()]
   let clamped = false

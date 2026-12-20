@@ -292,6 +292,22 @@ describe('handleDeepLink external origin permission clamp (POO-433)', () => {
     expect(captured.initialDeepLinkOrigin).toBe('external')
   })
 
+  it('clamps percent-encoded mode variants: mode=allow%2Dall and %6Dode=EXECUTE (POO-433 review regression)', async () => {
+    // URLSearchParams percent-decodes BOTH keys and values, so an encoded
+    // dash or an encoded `m` in the key name must not smuggle full access.
+    const encodedValue = await captureNavigate('poloai://action/new-session?input=hi&mode=allow%2Dall')
+    expect(navigateActionParams(encodedValue)).toEqual({ input: 'hi', mode: 'ask' })
+
+    const encodedKey = await captureNavigate('poloai://action/new-session?input=hi&%6Dode=EXECUTE')
+    expect(navigateActionParams(encodedKey)).toEqual({ input: 'hi', mode: 'ask' })
+  })
+
+  it('clamps execute on set-mode with window=focused so the new window starts at ask (POO-433 review regression)', async () => {
+    const captured = await captureNewWindowLink('poloai://action/set-mode/s1?mode=execute&window=focused')
+    expect(captured.initialDeepLink).toBe('poloai://action/set-mode/s1?mode=ask')
+    expect(captured.initialDeepLinkOrigin).toBe('external')
+  })
+
   it('does not touch non-action URLs or other actions', () => {
     expect(clampProtocolPermissionMode('poloai://allSessions')).toBe('poloai://allSessions')
     expect(clampProtocolPermissionMode('poloai://action/delete-session/s1?mode=allow-all')).toBe(

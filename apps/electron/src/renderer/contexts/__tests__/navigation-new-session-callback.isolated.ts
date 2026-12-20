@@ -37,6 +37,9 @@ const CALLBACK_ID = 'cb-12345678'
 const PROJECT_ID = 'pj-callback-1'
 /** Pins the fixed wire copy of the new `action_unavailable` code. */
 const ACTION_UNAVAILABLE_MESSAGE = 'No accessible project in this space to open a new session'
+/** POO-433 (review L5): internal_error carries this fixed wire copy; the raw
+ * error text only goes to the (console) log. */
+const INTERNAL_ERROR_MESSAGE = 'The desktop client could not complete this action'
 
 interface Receipt {
   callbackId: string
@@ -235,19 +238,30 @@ describe('navigation new-session callbackId receipt (POO-433)', () => {
     expect(createSessionCalls).toHaveLength(0)
   })
 
-  it('committed space + NON-D18 directory read failure: internal_error carrying the real message', async () => {
+  it('committed space + NON-D18 directory read failure: internal_error with the FIXED wire copy (review L5)', async () => {
     const store = mountProvider({
       pmListProjects: mock(async () => {
         throw new Error('directory read failed')
       }),
     })
+    const consoleErrors: unknown[][] = []
+    const originalConsoleError = console.error
+    console.error = (...args: unknown[]) => { consoleErrors.push(args) }
 
-    await dispatchRoute(`action/new-session?input=hi&callbackId=${CALLBACK_ID}`)
+    try {
+      await dispatchRoute(`action/new-session?input=hi&callbackId=${CALLBACK_ID}`)
+    } finally {
+      console.error = originalConsoleError
+    }
 
     expect(receipts).toHaveLength(1)
     const receipt = receipts[0]!
     expect(receipt.error?.code).toBe('internal_error')
-    expect(receipt.error?.message).toBe('directory read failed')
+    // Review L5: the raw pmListProjects error text NEVER travels to the page.
+    expect(receipt.error?.message).toBe(INTERNAL_ERROR_MESSAGE)
+    expect(receipt.error?.message).not.toContain('directory read failed')
+    // …it went to the log instead.
+    expect(consoleErrors.some(args => String(args.flat().join(' ')).includes('directory read failed'))).toBe(true)
     expect(Object.hasOwn(receipt, 'status')).toBe(false)
     expect(createSessionCalls).toHaveLength(0)
     // The no-callback UI outcome is unchanged: Home + the create/enter hint.
@@ -281,6 +295,41 @@ describe('navigation new-session callbackId receipt (POO-433)', () => {
 
     expect(receipts).toHaveLength(1)
     expect(receipts[0]).toEqual({ callbackId: CALLBACK_ID, sessionId: 'session-new' })
+  })
+  it('committed space INSIDE the project tab: in-project-empty also answers awaiting_user (review regression)', async () => {
+    const store = mountProvider({
+      pmListProjects: async () => { throw new Error('should not read the directory from an active project') },
+    })
+
+    // Activate the project tab AND publish the active project — the routing
+    // takes the zero-read `in-project-empty` branch.
+    const { openProjectTabAtom } = await import('@/atoms/tab-browser')
+    const { activeProjectRefOf, setActiveProject } = await import('@/components/projects/projects-bus')
+    store.set(openProjectTabAtom, {
+      projectId: PROJECT_ID,
+      name: '回调项目',
+      organizationProductSpaceId: PERSONAL_SPACE_ID,
+      myRole: 'owner',
+    } as never)
+    setActiveProject(activeProjectRefOf(ACCOUNT_ID, {
+      id: PROJECT_ID,
+      organizationProductSpaceId: PERSONAL_SPACE_ID,
+      name: '回调项目',
+      myRole: 'owner',
+    }))
+
+    await dispatchRoute(`action/new-session?input=hi&send=true&callbackId=${CALLBACK_ID}`)
+
+    expect(receipts).toHaveLength(1)
+    const receipt = receipts[0]!
+    expect(receipt.callbackId).toBe(CALLBACK_ID)
+    expect(receipt.status).toBe('awaiting_user')
+    expect(Object.hasOwn(receipt, 'sessionId')).toBe(false)
+    expect(createSessionCalls).toHaveLength(0)
+    // The input reached the ACTIVE project's composer prefill (no tab open).
+    const prefill = store.get(projectEmptyPrefillAtom)
+    expect(prefill?.input).toBe('hi')
+    expect(prefill?.draftKey).toContain(PROJECT_ID)
   })
 })
 
