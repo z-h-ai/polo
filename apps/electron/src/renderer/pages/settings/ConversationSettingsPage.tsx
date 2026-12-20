@@ -171,11 +171,15 @@ interface CapabilityToggleProps {
   remoteDisabledText: string
   checked: boolean
   remoteDisabled: boolean
+  /** Review-B: the gate query has not answered yet — render disabled (never
+   * as「可用且开」) until the real state lands. */
+  pendingGate?: boolean
   onCheckedChange: (checked: boolean) => void
 }
 
 /** Capability toggle with the admin gate applied: disabled, forced off, and
- * the copy swapped to 「已由管理员关闭」 (marker element only while gated). */
+ * the copy swapped to 「已由管理员关闭」 (marker element only while gated).
+ * While the gate query is pending the row is disabled but keeps its own copy. */
 function CapabilityToggle({
   suffix,
   gateId,
@@ -184,6 +188,7 @@ function CapabilityToggle({
   remoteDisabledText,
   checked,
   remoteDisabled,
+  pendingGate = false,
   onCheckedChange,
 }: CapabilityToggleProps) {
   const row = (
@@ -192,7 +197,7 @@ function CapabilityToggle({
         label={label}
         description={remoteDisabled ? remoteDisabledText : description}
         checked={remoteDisabled ? false : checked}
-        disabled={remoteDisabled}
+        disabled={remoteDisabled || pendingGate}
         onCheckedChange={onCheckedChange}
       />
     </div>
@@ -228,6 +233,10 @@ export default function ConversationSettingsPage() {
 
   // Remote capability gates (true = the admin disabled that capability).
   const [capabilityGates, setCapabilityGates] = useState<{ inline: boolean; canvas: boolean }>({ inline: false, canvas: false })
+  // Review-B: until the gate query answers, the three capability toggles must
+  // not present as「可用且开」— they render disabled; the answer re-enables
+  // them (a failed query also re-enables: fail open to local control).
+  const [capabilityGatesLoaded, setCapabilityGatesLoaded] = useState(false)
 
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
@@ -264,22 +273,29 @@ export default function ConversationSettingsPage() {
         setCapabilityGates(await window.electronAPI.getCapabilityGates())
       } catch (error) {
         console.error('Failed to load capability gates:', error)
+      } finally {
+        setCapabilityGatesLoaded(true)
       }
     }
     load()
   }, [])
 
   // Optimistic atom write with honest rollback: the control moves at once; a
-  // failed write flips it back to the persisted state and toasts.
+  // failed write flips it back and toasts. Review-B: the rollback restores
+  // ONLY the keys this save touched — a whole-snapshot restore would revert
+  // an earlier field that a concurrent later save had already persisted.
   const saveInputSetting = useCallback(async (patch: Partial<InputSettings>, persist: () => Promise<void> | void) => {
     const store = getDefaultStore()
     const previous = store.get(inputSettingsAtom)
+    const previousTouchedFields = Object.fromEntries(
+      Object.keys(patch).map((key) => [key, previous[key]]),
+    ) as Partial<InputSettings>
     store.set(inputSettingsAtom, { ...previous, ...patch })
     try {
       await persist()
     } catch (error) {
       console.warn('[ConversationSettingsPage] save failed:', error)
-      store.set(inputSettingsAtom, previous)
+      store.set(inputSettingsAtom, { ...store.get(inputSettingsAtom), ...previousTouchedFields })
       toast.error(t('common.failed'))
     }
   }, [t])
@@ -358,11 +374,9 @@ export default function ConversationSettingsPage() {
           <div className="px-5 py-7 max-w-3xl mx-auto">
             <div className="space-y-8">
 
-              {/* Input */}
-              <SettingsSection
-                title={t("settings.conversation.inputSection")}
-                description={t("settings.conversation.description")}
-              >
+              {/* Input — no group description: the section title alone covers
+                  it (review-B: the old description was the whole page's copy). */}
+              <SettingsSection title={t("settings.conversation.inputSection")}>
                 <SettingsCard>
                   <SettingsRow label={t("settings.conversation.sendMessage")}>
                     <div data-testid="conversation-send-key">
@@ -403,6 +417,7 @@ export default function ConversationSettingsPage() {
                     remoteDisabledText={t("settings.conversation.remoteDisabled")}
                     checked={generativeUiInlineEnabled}
                     remoteDisabled={capabilityGates.inline}
+                    pendingGate={!capabilityGatesLoaded}
                     onCheckedChange={handleGenerativeUiInlineChange}
                   />
                   <CapabilityToggle
@@ -413,6 +428,7 @@ export default function ConversationSettingsPage() {
                     remoteDisabledText={t("settings.conversation.remoteDisabled")}
                     checked={generativeUiCanvasEnabled}
                     remoteDisabled={capabilityGates.canvas}
+                    pendingGate={!capabilityGatesLoaded}
                     onCheckedChange={handleGenerativeUiCanvasChange}
                   />
                   <CapabilityToggle
@@ -422,6 +438,7 @@ export default function ConversationSettingsPage() {
                     remoteDisabledText={t("settings.conversation.remoteDisabled")}
                     checked={browserToolEnabled}
                     remoteDisabled={false}
+                    pendingGate={!capabilityGatesLoaded}
                     onCheckedChange={handleBrowserToolChange}
                   />
                 </SettingsCard>
