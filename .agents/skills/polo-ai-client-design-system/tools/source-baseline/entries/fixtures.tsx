@@ -439,6 +439,31 @@ export function installBaselineApiFixtures(api: Record<string, unknown>) {
   api.updateWorkspaceSetting = () => Promise.resolve()
   api.writePreferences = () => Promise.resolve({ success: true })
   api.writeWorkspaceImage = () => Promise.resolve()
+  // POO-391 settings pages (the four React.lazy pages: profile /
+  // notifications / conversation / about): stock answers for their capability
+  // probes and toggles so the new baseline scenes render the pages' normal
+  // bodies instead of their thin-client fallbacks. Deterministic values only;
+  // writes complete in-memory like the toggles above.
+  api.getCapabilityGates = () => Promise.resolve({ inline: true, canvas: false })
+  api.getNotificationSoundEnabled = () => Promise.resolve(true)
+  api.setNotificationSoundEnabled = () => Promise.resolve()
+  api.getNotificationSupport = () => Promise.resolve(true)
+  api.showNotification = () => Promise.resolve()
+  api.getAutoUpdateEnabled = () => Promise.resolve(true) // the product default (shared/config/storage.ts)
+  api.setAutoUpdateEnabled = () => Promise.resolve()
+  api.getErrorReportingEnabled = () => Promise.resolve(true)
+  api.setErrorReportingEnabled = () => Promise.resolve()
+  api.openUrl = () => Promise.resolve()
+  // Diagnostics facts (the「关于与帮助」page's collapsed section): no admin
+  // service configured — adminUrl stays null, so the terms/privacy rows hide
+  // and the connectivity probe reports not_configured honestly.
+  api.supportDiagnosticsInfo = () => Promise.resolve({
+    app: { version: 'baseline', build: 'dev', os: 'darwin', osRelease: 'baseline', arch: 'arm64', packaged: false },
+    adminUrl: null,
+    diagLog: { enabled: true, path: '/baseline/.polo-ai/logs/diag.log' },
+    credentialStore: { status: 'ready' },
+    connectivity: { status: 'not_configured' },
+  })
   // Silent "file missing" — the icon loaders treat null as fallback (types.ts
   // says Promise<string>, production IPC also returns null for missing files).
   api.readWorkspaceImage = () => Promise.resolve(null as never)
