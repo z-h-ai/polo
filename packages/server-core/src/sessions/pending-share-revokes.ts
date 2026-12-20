@@ -22,8 +22,9 @@
  * run fully offline against a stub.
  */
 
+import { randomUUID } from 'crypto'
 import { join } from 'path'
-import { mkdir, open, readdir, readFile, rename, unlink } from 'fs/promises'
+import { chmod, mkdir, open, readdir, readFile, rename, rm, unlink } from 'fs/promises'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getViewerUrl } from '@polo-ai/shared/branding'
 import { CONSOLE_LOGGER, createScopedLogger, type Logger } from '../runtime'
@@ -98,6 +99,8 @@ export function pendingShareRevokeFilePath(root: string, shareId: string): strin
   return join(root, `${shareId}.json`)
 }
 
+type RevokeWarnLog = Pick<RevokeLogger, 'warn'>
+
 function parseRecord(raw: string, shareId: string): PendingShareRevokeRecord | null {
   let value: unknown
   try {
@@ -127,33 +130,72 @@ function parseRecord(raw: string, shareId: string): PendingShareRevokeRecord | n
   }
 }
 
-/** Atomic write: temp file (0600) + fsync + rename. Directory created 0700. */
+/**
+ * Atomic write, following the repo convention (creator-skills/ledger.ts,
+ * runtime-discovery.ts): temp file named `<file>.<pid>.<uuid>.tmp` created
+ * exclusively with 'wx', 0600 file, 0700 directory (tightened even when the
+ * directory pre-exists with wider permissions), fsync file before rename,
+ * fsync directory after rename, and the temp file removed on ANY failure so
+ * no token-bearing residue is ever left behind.
+ */
 export async function writePendingShareRevokeRecord(root: string, record: PendingShareRevokeRecord): Promise<void> {
   assertValidShareId(record.shareId)
   await mkdir(root, { recursive: true, mode: 0o700 })
+  // A pre-existing directory may be wider than 0700 (created by an older
+  // version or by hand) — tighten it; these files carry the write token.
+  if (process.platform !== 'win32') await chmod(root, 0o700)
   const file = pendingShareRevokeFilePath(root, record.shareId)
-  const temp = `${file}.tmp`
-  const handle = await open(temp, 'w', 0o600)
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
+    // 'wx' — exclusive create: two concurrent writers for the same shareId
+    // never clobber each other's temp file; the rename is still last-wins.
+    handle = await open(temp, 'wx', 0o600)
     await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8')
     await handle.sync()
-  } finally {
     await handle.close()
+    handle = undefined
+    if (process.platform !== 'win32') await chmod(temp, 0o600)
+    await rename(temp, file)
+    // Make the rename itself durable.
+    const directoryHandle = await open(root, 'r')
+    try {
+      await directoryHandle.sync()
+    } finally {
+      await directoryHandle.close()
+    }
+  } catch (error) {
+    await handle?.close().catch(() => {})
+    await rm(temp, { force: true })
+    throw error
   }
-  await rename(temp, file)
 }
 
-export async function readPendingShareRevokeRecord(root: string, shareId: string): Promise<PendingShareRevokeRecord | null> {
+export async function readPendingShareRevokeRecord(
+  root: string,
+  shareId: string,
+  log?: RevokeWarnLog,
+): Promise<PendingShareRevokeRecord | null> {
   let raw: string
   try {
     raw = await readFile(pendingShareRevokeFilePath(root, shareId), 'utf8')
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    // Unreadable (EISDIR, EACCES, …) — warn with the shareId only, never the
+    // file content: the content carries the write token.
+    log?.warn(`Cannot read pending-share-revoke record: shareId=${shareId}`)
     return null
   }
-  return parseRecord(raw, shareId)
+  const record = parseRecord(raw, shareId)
+  if (!record) {
+    // Corrupt or written by an unknown version — same discipline: shareId
+    // only, no file content in the message.
+    log?.warn(`Ignoring corrupt or unknown-version pending-share-revoke record: shareId=${shareId}`)
+  }
+  return record
 }
 
-export async function listPendingShareRevokeRecords(root: string): Promise<PendingShareRevokeRecord[]> {
+export async function listPendingShareRevokeRecords(root: string, log?: RevokeWarnLog): Promise<PendingShareRevokeRecord[]> {
   let names: string[]
   try {
     names = await readdir(root)
@@ -165,17 +207,33 @@ export async function listPendingShareRevokeRecords(root: string): Promise<Pendi
     if (!name.endsWith('.json')) continue
     const shareId = name.slice(0, -'.json'.length)
     if (!SHARE_ID_PATTERN.test(shareId)) continue
-    const record = await readPendingShareRevokeRecord(root, shareId)
+    const record = await readPendingShareRevokeRecord(root, shareId, log)
     if (record) records.push(record)
   }
   return records
 }
 
+/**
+ * Terminal-state removal. Also sweeps leftover `<shareId>.*.tmp` residue from
+ * crashed writers — a temp file still holds the write token, so a settled
+ * share must not leave one behind.
+ */
 export async function deletePendingShareRevokeRecord(root: string, shareId: string): Promise<void> {
   try {
     await unlink(pendingShareRevokeFilePath(root, shareId))
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+  }
+  let names: string[]
+  try {
+    names = await readdir(root)
+  } catch {
+    return
+  }
+  const tempPrefix = `${shareId}.`
+  for (const name of names) {
+    if (!name.startsWith(tempPrefix) || !name.endsWith('.tmp')) continue
+    await rm(join(root, name), { force: true }).catch(() => { /* best-effort sweep */ })
   }
 }
 
@@ -210,7 +268,10 @@ export class PendingShareRevokeQueue {
   private started = false
   private stopped = false
   private flushing = false
-  private rerunRequested = false
+  /** Flush requests that arrived while a pass was in flight (single-flight accumulation). */
+  private rerunRequest: { shareIds: Set<string> | null; ignoreDueTime: boolean } | null = null
+  /** Set when a pass hit a record-processing error — the re-arm delay gets a floor to avoid hot-looping on a persistent fault. */
+  private lastPassErrored = false
   private timer: ReturnType<typeof setTimeout> | null = null
 
   constructor(deps: PendingShareRevokeDeps = {}) {
@@ -260,23 +321,55 @@ export class PendingShareRevokeQueue {
   /**
    * Single-flight flush pass. Runtime passes only touch DUE records;
    * `ignoreDueTime` (startup flush) retries everything — a boot is a retry
-   * point of its own.
+   * point of its own. A flush arriving while a pass is in flight is NOT
+   * dropped: its shareIds and ignoreDueTime are accumulated and a follow-up
+   * pass runs with the merged request once the current one ends. The retry
+   * timer is re-armed in `finally` — whether or not this pass threw — so the
+   * chain never dies on an error.
    */
   async flushOnce(options: { shareIds?: string[]; ignoreDueTime?: boolean } = {}): Promise<void> {
     if (this.flushing) {
-      this.rerunRequested = true
+      this.accumulateRerun(options)
       return
     }
     this.flushing = true
+    this.lastPassErrored = false
     try {
-      do {
-        this.rerunRequested = false
-        await this.runPass(options)
-      } while (this.rerunRequested)
+      let current: { shareIds?: string[]; ignoreDueTime?: boolean } = options
+      let hasRerun = true
+      while (hasRerun) {
+        this.rerunRequest = null
+        this.lastPassErrored = false
+        await this.runPass(current)
+        // runPass 里并发的 flushOnce 会重新写入 rerunRequest（单飞累积）——
+        // 用显式类型打断 TS 对「上面刚置 null」的收窄。
+        const accumulated = this.rerunRequest as { shareIds: Set<string> | null; ignoreDueTime: boolean } | null
+        hasRerun = accumulated !== null
+        current = accumulated
+          ? {
+              shareIds: accumulated.shareIds ? [...accumulated.shareIds] : undefined,
+              ignoreDueTime: accumulated.ignoreDueTime || undefined,
+            }
+          : { }
+      }
     } finally {
       this.flushing = false
+      // Re-arm regardless of how the pass ended; a pass that errored re-arms
+      // with at least the base backoff so a persistent fault (read-only dir,
+      // full disk, …) cannot turn this into a hot loop.
+      if (this.started && !this.stopped) this.armTimer(this.lastPassErrored ? RETRY_BACKOFF_BASE_MS : 0)
     }
-    if (this.started && !this.stopped) this.armTimer()
+  }
+
+  /** Merge a flush request that arrived during an in-flight pass. */
+  private accumulateRerun(options: { shareIds?: string[]; ignoreDueTime?: boolean }): void {
+    const existing = this.rerunRequest ?? { shareIds: null, ignoreDueTime: false }
+    this.rerunRequest = {
+      shareIds: options.shareIds
+        ? new Set([...(existing.shareIds ?? []), ...options.shareIds])
+        : existing.shareIds,
+      ignoreDueTime: existing.ignoreDueTime || options.ignoreDueTime === true,
+    }
   }
 
   /** Startup flush + retry timer chain. Idempotent. */
@@ -284,7 +377,11 @@ export class PendingShareRevokeQueue {
     if (this.started) return
     this.started = true
     this.stopped = false
-    void this.flushOnce({ ignoreDueTime: true }).catch(() => { /* flushed again by the timer */ })
+    void this.flushOnce({ ignoreDueTime: true }).catch((error) => {
+      // Never swallow silently: the timer chain re-arms from the finally
+      // above, but the startup failure itself must be visible.
+      this.log.warn(`Startup pending-share-revoke flush failed; the retry timer will take over: ${error instanceof Error ? error.message : String(error)}`)
+    })
   }
 
   stop(): void {
@@ -299,12 +396,20 @@ export class PendingShareRevokeQueue {
   private async runPass(options: { shareIds?: string[]; ignoreDueTime?: boolean }): Promise<void> {
     const root = this.rootDir()
     const records = options.shareIds
-      ? (await Promise.all(options.shareIds.map((shareId) => readPendingShareRevokeRecord(root, shareId))))
-        .filter((record): record is PendingShareRevokeRecord => record !== null)
-      : await listPendingShareRevokeRecords(root)
+      ? (await Promise.all(options.shareIds.map((shareId) => readPendingShareRevokeRecord(root, shareId, this.log))))
+          .filter((record): record is PendingShareRevokeRecord => record !== null)
+      : await listPendingShareRevokeRecords(root, this.log)
     for (const record of records) {
       if (!options.ignoreDueTime && record.nextAttemptAt > this.now()) continue
-      await this.attemptRecord(record)
+      // One record's post-processing I/O (read-only dir, ENOSPC, Windows
+      // EPERM/EBUSY on rename/unlink, …) must never take down the pass:
+      // log shareId + error message and keep going with the rest.
+      try {
+        await this.attemptRecord(record)
+      } catch (error) {
+        this.lastPassErrored = true
+        this.log.warn(`Pending share revoke post-processing failed; record kept for retry: shareId=${record.shareId} — ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 
@@ -322,9 +427,26 @@ export class PendingShareRevokeQueue {
     const { status } = await this.sendRevoke(record.shareId, record.writeToken)
     const attempts = record.attempts + 1
 
-    if (status !== null && isTerminalRevokeStatus(status)) {
+    if (status !== null && status >= 200 && status < 300) {
       await deletePendingShareRevokeRecord(root, record.shareId)
-      this.log.info(`Share revoke settled (${status === 404 ? 'share already gone' : 'confirmed'}): shareId=${record.shareId} status=${status}`)
+      this.log.info(`Share revoke settled (confirmed): shareId=${record.shareId} status=${status}`)
+      return
+    }
+
+    // 404 no longer trusts a single response: gateways and deploy windows can
+    // 404 a DELETE while the share is still being served. Confirm with a
+    // read-back before declaring the share gone — GET 404 terminates; GET 200
+    // (share still active) and GET failures (unknown) both keep the record
+    // for the next round.
+    if (status === 404) {
+      const presence = await this.sendSharePresenceCheck(record.shareId)
+      if (presence.status === 404) {
+        await deletePendingShareRevokeRecord(root, record.shareId)
+        this.log.info(`Share revoke settled (share already gone, confirmed by read-back): shareId=${record.shareId} status=404`)
+        return
+      }
+      await this.persistRetry(root, record, { attempts, unauthorized: 0, lastStatus: 404 }, nowMs)
+      this.warnFailureStatusChange(record, 404, attempts)
       return
     }
 
@@ -357,18 +479,21 @@ export class PendingShareRevokeQueue {
   }
 
   /**
-   * Warn only on the FIRST failure of a record and when the failure status
-   * changes; steady-state repeats stay at debug so long outages don't spam
-   * the log. Messages carry shareId + status only — never the token.
+   * Warn only on the FIRST failure of a record (attempts === 1 — network
+   * errors keep `lastStatus` null, so it cannot distinguish "never failed"
+   * from "failed with a network error") and when the failure status changes;
+   * steady-state repeats stay at debug so a continuous outage logs ONE warn,
+   * not one per retry. Messages carry shareId + status only — never the
+   * token.
    */
   private warnFailureStatusChange(record: PendingShareRevokeRecord, status: number | null, attempts: number): void {
     const statusLabel = status === null ? 'network-error' : String(status)
-    if (record.lastStatus === null) {
+    if (attempts === 1) {
       this.log.warn(`Share revoke failed (attempt ${attempts}), queued for retry: shareId=${record.shareId} status=${statusLabel}`)
       return
     }
     if (record.lastStatus !== status) {
-      this.log.warn(`Share revoke failure status changed: shareId=${record.shareId} status=${statusLabel} (was ${record.lastStatus})`)
+      this.log.warn(`Share revoke failure status changed: shareId=${record.shareId} status=${statusLabel} (was ${record.lastStatus === null ? 'network-error' : record.lastStatus})`)
       return
     }
     this.log.debug(`Share revoke retry failed: shareId=${record.shareId} status=${statusLabel}`)
@@ -389,7 +514,20 @@ export class PendingShareRevokeQueue {
     }
   }
 
-  private armTimer(): void {
+  /** Read-back after a DELETE 404: 200 = share still served (retryable), 404 = gone, failure = unknown (retryable). */
+  private async sendSharePresenceCheck(shareId: string): Promise<{ status: number | null }> {
+    try {
+      const response = await this.fetchImpl(`${this.viewerUrl()}/s/api/${shareId}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      })
+      return { status: response.status }
+    } catch {
+      return { status: null }
+    }
+  }
+
+  private armTimer(minDelayMs = 0): void {
     if (!this.started || this.stopped) return
     if (this.timer) {
       clearTimeout(this.timer)
@@ -397,21 +535,37 @@ export class PendingShareRevokeQueue {
     }
     void this.nextDueDelayMs().then((delay) => {
       if (delay === null || !this.started || this.stopped) return
-      const timer = setTimeout(() => {
+      // Floor (post-error passes) and cap: Node clamps setTimeout delays above
+      // 2^31-1 ms down to 1ms, which would hot-loop; the due-time check in the
+      // pass makes an early wake-up a cheap no-op.
+      const effectiveDelay = Math.min(Math.max(delay, minDelayMs), RETRY_BACKOFF_MAX_MS)
+      // Clear any timer that appeared while the delay was being computed, so
+      // exactly one timer is ever pending.
+      if (this.timer) {
+        clearTimeout(this.timer)
         this.timer = null
-        void this.flushOnce().catch(() => { /* stays queued for the next tick */ })
-      }, delay)
+      }
+      const timer = setTimeout(() => {
+        if (this.timer === timer) this.timer = null
+        void this.flushOnce().catch((error) => {
+          // The pass itself keeps records on disk; stay quiet-but-visible and
+          // let the finally in flushOnce re-arm the chain.
+          this.log.warn(`Pending share revoke flush failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      }, effectiveDelay)
       // Never keep the process alive for a pending revoke retry.
       timer.unref?.()
       this.timer = timer
-    }).catch(() => { /* transient fs error; next flush re-arms */ })
+    }).catch((error) => {
+      this.log.warn(`Failed to schedule the next pending-share-revoke retry: ${error instanceof Error ? error.message : String(error)}`)
+    })
   }
 
   private async nextDueDelayMs(): Promise<number | null> {
-    const records = await listPendingShareRevokeRecords(this.rootDir())
+    const records = await listPendingShareRevokeRecords(this.rootDir(), this.log)
     if (records.length === 0) return null
     const nowMs = this.now()
     const earliest = Math.min(...records.map((record) => record.nextAttemptAt))
-    return Math.max(0, earliest - nowMs)
+    return Math.min(Math.max(0, earliest - nowMs), RETRY_BACKOFF_MAX_MS)
   }
 }

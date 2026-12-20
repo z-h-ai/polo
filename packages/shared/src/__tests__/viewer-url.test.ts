@@ -57,6 +57,24 @@ describe('getViewerUrl', () => {
     expect(getViewerUrl()).toBe(VIEWER_URL)
   })
 
+  // 打包判定是失败方向安全的：只有未设置/空串/'0'/'false'（不分大小写、
+  // 可带空白）算未打包；其余任何取值一律按打包处理、忽略覆盖。
+  it("POLO_AI_IS_PACKAGED 取 'TRUE'/'True'/'yes'/' 1' 等未知值时一律按打包、忽略覆盖", () => {
+    process.env.POLO_AI_VIEWER_URL = 'http://127.0.0.1:8787'
+    for (const value of ['TRUE', 'True', 'yes', ' 1', 'TRUE ', 'on', 'packaged']) {
+      process.env.POLO_AI_IS_PACKAGED = value
+      expect(getViewerUrl()).toBe(VIEWER_URL)
+    }
+  })
+
+  it("POLO_AI_IS_PACKAGED 为空串/'0'/'false'（不分大小写）视为未打包，回环覆盖生效", () => {
+    process.env.POLO_AI_VIEWER_URL = 'http://127.0.0.1:8787'
+    for (const value of ['', '0', 'false', 'FALSE', 'False', ' false ']) {
+      process.env.POLO_AI_IS_PACKAGED = value
+      expect(getViewerUrl()).toBe('http://127.0.0.1:8787')
+    }
+  })
+
   it('非回环主机名忽略覆盖', () => {
     delete process.env.POLO_AI_IS_PACKAGED
     process.env.POLO_AI_VIEWER_URL = 'https://app.polo.z-h-ai.com'

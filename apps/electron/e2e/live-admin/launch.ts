@@ -32,6 +32,8 @@ import {
   type CdpSession,
 } from './cdp.ts'
 import { startFakeAdmin, type FakeAdminHandle } from './fake-admin.ts'
+// POO-432: 与产品侧 getViewerUrl() 共用同一份回环覆盖判定，避免两处规则漂移。
+import { parseLoopbackViewerOverride } from '@polo-ai/shared/branding'
 
 // ------------------------------------------------------------------ 类型
 
@@ -418,22 +420,24 @@ export function validateInstanceRoot(root: string | undefined): string | undefin
 /**
  * --viewer-url 校验（POO-432，参数错退出码 2）：只接受回环 origin——
  * http://127.0.0.1:<端口>、http://localhost:<端口> 或 http://[::1]:<端口>，
- * 必带显式端口，不带路径/查询/锚点。与产品侧 getViewerUrl()
- * （packages/shared/src/branding.ts）的覆盖门槛刻意一致：客户端只在
- * 未打包且覆盖值是回环时才采用 POLO_AI_VIEWER_URL，非回环地址写进环境
- * 也会被静默忽略，所以启动器直接拒绝，验收不会误以为覆盖生效。
+ * 必带显式端口，不带路径/查询/锚点。判定本体抽在产品侧共用的
+ * parseLoopbackViewerOverride（packages/shared/src/branding.ts），两边共用
+ * 一份规则：客户端只在未打包且覆盖值是回环时才采用 POLO_AI_VIEWER_URL，
+ * 非回环地址写进环境也会被静默忽略，所以启动器直接拒绝，验收不会误以为
+ * 覆盖生效。
  */
 export function validateViewerUrl(value: string | undefined): string | undefined {
   const raw = value?.trim()
   if (!raw) return undefined
-  let parsed: URL
-  try {
-    parsed = new URL(raw)
-  } catch {
-    throw new LiveAdminError('USAGE_ERROR', `--viewer-url 不是合法地址：${raw}`, 2)
-  }
-  const loopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
-  if (parsed.protocol !== 'http:' || !loopback || parsed.port === '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+  const parsed = parseLoopbackViewerOverride(raw)
+  if (parsed === null) {
+    let isMalformed = false
+    try {
+      new URL(raw)
+    } catch {
+      isMalformed = true
+    }
+    if (isMalformed) throw new LiveAdminError('USAGE_ERROR', `--viewer-url 不是合法地址：${raw}`, 2)
     throw new LiveAdminError(
       'USAGE_ERROR',
       `--viewer-url 只接受回环 origin（http://127.0.0.1:<端口>、http://localhost:<端口>、http://[::1]:<端口>），收到：${raw}`,
@@ -441,7 +445,7 @@ export function validateViewerUrl(value: string | undefined): string | undefined
       '产品侧只对未打包 + 回环覆盖生效；验收分享撤销请先起本机 stub（apps/electron/e2e/share-revoke-dlink/local-stub.ts）。',
     )
   }
-  return parsed.origin
+  return parsed
 }
 
 /**
