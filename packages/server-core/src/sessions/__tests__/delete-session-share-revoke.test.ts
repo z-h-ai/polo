@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createManagedSession, SessionManager } from '../SessionManager.ts'
@@ -149,6 +149,8 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     seededSessionIds.clear()
     await new Promise((r) => setTimeout(r, 650))
     stub.stop()
+    // (e)(f) 可能把配置目录设成只读——先恢复权限再清理
+    try { chmodSync(configDir, 0o700) } catch { /* already gone */ }
     rmSync(workspaceRoot, { recursive: true, force: true })
     rmSync(configDir, { recursive: true, force: true })
     if (ORIGINAL_ENV.POLO_AI_CONFIG_DIR === undefined) delete process.env.POLO_AI_CONFIG_DIR
@@ -248,27 +250,23 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     return pendingShareRevokeFilePath(resolvePendingShareRevokesRoot(configDir), shareId)
   }
 
-  function installFailingPersist(target: SessionManager): { persistAttempts: number } {
-    const state = { persistAttempts: 0 }
-    ;(target as unknown as { getPendingShareRevokes: () => unknown }).getPendingShareRevokes = () => ({
-      enqueue: async () => {
-        state.persistAttempts++
-        throw new Error('disk full (injected)')
-      },
-      attemptDirectRevoke: async (shareId: string, writeToken: string | null): Promise<{ status: number | null }> => {
-        try {
-          const response = await fetch(`${stub.origin}/s/api/${shareId}`, {
-            method: 'DELETE',
-            headers: writeToken ? { 'X-Polo-Share-Token': writeToken } : undefined,
-            signal: AbortSignal.timeout(5000),
-          })
-          return { status: response.status }
-        } catch {
-          return { status: null }
-        }
-      },
-    })
-    return state
+  /**
+   * 真实失败注入（审查修正项 4）：不再手写 mock 替换队列——直接把配置目录设为
+   * 只读，真实 enqueue 的 mkdir/rename 会以 EACCES 失败。返回恢复函数，测试
+   * 必须在结束时恢复权限，否则 afterEach 的 rmSync 无法清目录。
+   */
+  function makeConfigDirUnwritable(): () => void {
+    if (process.platform === 'win32') {
+      throw new Error('chmod-based persist-failure injection is not supported on win32')
+    }
+    chmodSync(configDir, 0o500)
+    return () => {
+      try {
+        chmodSync(configDir, 0o700)
+      } catch {
+        /* 目录已不存在 */
+      }
+    }
   }
 
   it('(a) 在线 204：存储删除，无待撤销记录', async () => {
@@ -283,30 +281,56 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     expect(deleteLog[0]?.status).toBe(204)
   })
 
-  it('(b) 断网 503：删除完成、记录含令牌；新建 SessionManager 冲刷后记录消失且带同一令牌', async () => {
-    const { sharedId, token } = seedSharedSession('rvk-offline')
+  it('(b) 断网 503：真实分享落盘 → 新建 SessionManager 水合 → 删除完成、记录含令牌；冲刷后记录消失且带同一令牌', async () => {
+    // 审查修正项 4(b)：不再往内存 map 塞分享状态。走真实路径：
+    // ① 未分享会话文件落盘；② sm.shareToViewer 经 stub 真实分享（ managed 拿到
+    // sharedId/令牌并由 updateSessionMetadata 落盘）；③ 全新 SessionManager 用
+    // 启动同款 loadSessionsFromDisk 从磁盘水合；④ 在水合出的记录上删除。
+    const sessionId = 'rvk-offline'
+    seedUnsharedSession(sessionId)
+    const shareResult = await sm.shareToViewer(sessionId)
+    expect(shareResult.success).toBe(true)
+    const shared = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get(sessionId) as unknown as { sharedId: string; sharedWriteToken: string }
+    const sharedId = shared.sharedId
+    const token = shared.sharedWriteToken
+    expect(sharedId).toBeTruthy()
+    expect(token).toBeTruthy()
+    expect(stub.deletes.length).toBe(0) // 分享是 POST，不产生 DELETE
+
     stub.setOffline(true)
-    await sm.deleteSession('rvk-offline')
-
-    // 删除正常完成
-    expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.has('rvk-offline')).toBe(false)
-    expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-offline'))).toBe(false)
-    // stub 收到 1 次 DELETE（503）
-    expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 503, token }])
-    // 记录落盘，含令牌，权限 0600
-    expect(existsSync(recordPath(sharedId))).toBe(true)
-    const record = await readPendingShareRevokeRecord(resolvePendingShareRevokesRoot(configDir), sharedId)
-    expect(record?.writeToken).toBe(token)
-    expect(record?.shareId).toBe(sharedId)
-    expect(statSync(recordPath(sharedId)).mode & 0o777).toBe(0o600)
-    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(true)
-
-    // 新建 SessionManager：启动冲刷把记录重发出去（同一令牌），随后记录消失
-    stub.setOffline(false)
-    stub.resetDeletes()
-    const sm2 = new SessionManager()
-    sm2.startPendingShareRevokes()
+    const workspace = {
+      id: 'ws_test',
+      name: 'Test Workspace',
+      rootPath: workspaceRoot,
+      createdAt: Date.now(),
+    } as never
+    const sm2 = new SessionManager({ workspace })
     try {
+      // 启动同款水合（loadSessionsFromDisk）：分享字段必须从磁盘上来
+      ;(sm2 as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk()
+      const hydrated = (sm2 as unknown as { sessions: Map<string, unknown> }).sessions.get(sessionId) as unknown as { sharedId?: string; sharedWriteToken?: string }
+      expect(hydrated?.sharedId).toBe(sharedId)
+      expect(hydrated?.sharedWriteToken).toBe(token)
+
+      await sm2.deleteSession(sessionId)
+
+      // 删除正常完成
+      expect((sm2 as unknown as { sessions: Map<string, unknown> }).sessions.has(sessionId)).toBe(false)
+      expect(existsSync(getSessionFilePath(workspaceRoot, sessionId))).toBe(false)
+      // stub 收到 1 次 DELETE（503）
+      expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 503, token }])
+      // 记录落盘，含令牌，权限 0600
+      expect(existsSync(recordPath(sharedId))).toBe(true)
+      const record = await readPendingShareRevokeRecord(resolvePendingShareRevokesRoot(configDir), sharedId)
+      expect(record?.writeToken).toBe(token)
+      expect(record?.shareId).toBe(sharedId)
+      expect(statSync(recordPath(sharedId)).mode & 0o777).toBe(0o600)
+      expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(true)
+
+      // 启动冲刷把记录重发出去（同一令牌），随后记录消失
+      stub.setOffline(false)
+      stub.resetDeletes()
+      sm2.startPendingShareRevokes()
       await waitForCondition(() => !existsSync(recordPath(sharedId)))
       const second = stub.deletes.filter((d) => d.shareId === sharedId)
       expect(second.length).toBe(1)
@@ -314,6 +338,9 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
       expect(second[0]?.token).toBe(token)
     } finally {
       sm2.stopPendingShareRevokes()
+      try {
+        ;((sm2 as unknown as { sessionStorage: { persistenceQueue: { cancel: (id: string) => void } } }).sessionStorage.persistenceQueue).cancel(sessionId)
+      } catch { /* ignore */ }
     }
   })
 
@@ -348,19 +375,20 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     expect(stub.deletes.length).toBe(0)
   })
 
-  it('(e) 落盘失败 + 断网：声明前拒绝，会话仍在列表，文件与令牌完好，无墓碑', async () => {
+  it('(e) 落盘失败（真实只读配置目录）+ 断网：声明前拒绝，会话仍在列表，文件与令牌完好，无墓碑', async () => {
     const { sharedId, token } = seedSharedSession('rvk-persist-fail')
-    const persist = installFailingPersist(sm)
     stub.setOffline(true)
+    const restore = makeConfigDirUnwritable()
 
     let errorMessage: string | null = null
     try {
       await sm.deleteSession('rvk-persist-fail')
     } catch (error) {
       errorMessage = error instanceof Error ? error.message : String(error)
+    } finally {
+      restore()
     }
     expect(errorMessage).not.toBeNull()
-    expect(persist.persistAttempts).toBe(1)
 
     // 会话仍在列表（未声明删除）
     const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('rvk-persist-fail') as unknown as { questionLifecycleTombstone?: unknown } | undefined
@@ -370,25 +398,28 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     const header = readSessionHeader(getSessionFilePath(workspaceRoot, 'rvk-persist-fail'))
     expect(header?.sharedWriteToken).toBe(token)
     expect(header?.sharedId).toBe(sharedId)
-    // 无墓碑记录（落盘失败，从未写出）
+    // 真实 enqueue 失败：无墓碑记录，目录也从未建出
     expect(existsSync(recordPath(sharedId))).toBe(false)
+    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(false)
     // 立即撤销试了一次（断网 503），未终结
     expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 503, token }])
     // 错误信息不含令牌
     expect(errorMessage).not.toContain(token)
   })
 
-  it('(f) 落盘失败 + 在线：立即撤销终结，照常删除，无残留记录', async () => {
+  it('(f) 落盘失败（真实只读配置目录）+ 在线：立即撤销终结，照常删除，无残留记录', async () => {
     const { sharedId, token } = seedSharedSession('rvk-persist-ok')
-    const persist = installFailingPersist(sm)
     stub.setOffline(false)
+    const restore = makeConfigDirUnwritable()
 
     await sm.deleteSession('rvk-persist-ok')
+    restore()
 
-    expect(persist.persistAttempts).toBe(1)
+    // 真实 enqueue 失败（目录从未写出）
+    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(false)
+    expect(existsSync(recordPath(sharedId))).toBe(false)
     expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.has('rvk-persist-ok')).toBe(false)
     expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-persist-ok'))).toBe(false)
-    expect(existsSync(recordPath(sharedId))).toBe(false)
     expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 204, token }])
     expect(token.length).toBeGreaterThan(0)
   })
