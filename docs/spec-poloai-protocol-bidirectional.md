@@ -32,7 +32,7 @@ created: 2026-07-07
 - **请求方向不变**：Web App 仍通过 `poloai://` URL 发起请求（`will-navigate` / `window.open` 拦截），零依赖、零 SDK；
 - **新增响应通道**：主进程通过 `webContents.fromId(webContentsId).executeJavaScript()` 向 `<webview>` 页面派发 `window.postMessage()`，把执行结果（ack）和会话流式事件（text_delta / complete / error 等）回传给 Web App；
 - 请求与响应通过 Web App 自己生成的 `callbackId` 关联；
-- **完全向后兼容**：不带 `callbackId` 的 URL 行为与现在完全一致。
+- **向后兼容**：不带 `callbackId` 的 URL 行为与现在完全一致（POO-433 的 §5.4 权限降级除外）。
 
 ### 1.3 非目标
 
@@ -64,8 +64,9 @@ poloai://action/send-message/{sessionId}?input=<encoded>&callbackId=<uuid>   ←
 interface PoloaiProtocolMessage {
   type: 'poloai:ack' | 'poloai:event' | 'poloai:error'
   callbackId: string
-  // type === 'poloai:ack'：action 已受理
-  result?: { sessionId?: string }
+  // type === 'poloai:ack'：action 已受理；status === 'awaiting_user'（POO-433）：
+  // 已受理但不会创建会话（见 §2.4），无 sessionId，之后不会有任何 poloai:event
+  result?: { sessionId?: string; status?: 'awaiting_user' }
   // type === 'poloai:event'：会话流式事件（白名单过滤后）
   event?: {
     type: 'text_delta' | 'text_complete' | 'tool_start' | 'tool_result' | 'complete' | 'error' | 'interrupted'
@@ -87,6 +88,7 @@ interface PoloaiProtocolMessage {
 | `invalid_action` | action 不存在或参数非法 |
 | `session_not_found` | send-message 指向的会话不存在或不属于该回调源 |
 | `not_authorized` | 会话非本 webContents 通过协议创建，拒绝操作 |
+| `action_unavailable` | 动作已受理但当前空间无法产生会话：已登录空间没有可进入的项目（POO-433） |
 | `internal_error` | 其余执行异常 |
 
 ### 2.3 Web App 端完整用法示例
@@ -147,6 +149,12 @@ function createPoloaiConversation({ onDelta, onDone, onError }) {
 
     supported = true
     if (msg.type === 'poloai:ack') {
+      if (msg.result?.status === 'awaiting_user') {
+        // POO-433：已受理但不会创建会话（已登录空间把输入放入项目输入框）——
+        // 之后不会有任何 poloai:event，接入方应就此结束等待。
+        off()
+        return
+      }
       sessionId = msg.result?.sessionId ?? sessionId
       return
     }
@@ -244,7 +252,7 @@ Web App 收到 ack + 流式事件
 ### 4.4 `apps/electron/src/renderer/contexts/NavigationContext.tsx`
 
 - `handleActionNavigation()`：
-  - `new-session` 分支执行后，若 actionParams 带 callbackId，通过新 IPC `deeplink:action-result` 回报 `{ callbackId, sessionId }`；失败回报 error；
+  - `new-session` 分支执行后，若 actionParams 带 callbackId，通过新 IPC `deeplink:action-result` 回报 `{ callbackId, sessionId }`；失败回报 error；已登录（已提交）空间不创建会话——落在项目空态时回报 `{ callbackId, status: 'awaiting_user' }`（无 sessionId，之后不会有事件，POO-433），没有可进入的项目回报 `action_unavailable`，路由过程抛错回报 `internal_error`；不带 callbackId 时行为与从前一致；
   - 新增 `send-message` 分支：校验后调用现有 `sendMessage` API，同样回报结果。
 
 ### 4.5 `packages/shared/src/protocol/`（channels / dto）
@@ -280,7 +288,7 @@ Web App 收到 ack + 流式事件
 
 ### 5.4 权限模式
 
-- 通过协议创建的会话默认 `permissionMode: 'safe'`；URL 里的 `mode=` 参数对协议来源**不放行 `allow-all`**（静默降级为 `ask`），避免网页诱导执行任意命令；
+- 通过协议创建的会话默认 `permissionMode: 'safe'`；协议来源的 URL 带 `allow-all` 或其规范名 `execute` **一律降级为 `ask`，不论是否带 `callbackId`，适用于 `new-session` 与 `set-mode`**（POO-433：降级在主进程 `handleDeepLink` 按来源判定，`window=` 新窗口同样生效）；应用内部派发（编辑弹层等经 OPEN_URL 进入的第一方 URL）不属于协议来源，不降级；
 - 会话在宿主 UI 中正常可见（不使用 `hidden`），用户可随时接管、审批或终止。
 
 ### 5.5 Web App 侧校验建议（写入文档）
@@ -290,8 +298,9 @@ Web App 收到 ack + 流式事件
 
 ## 6. 兼容性
 
-- 不带 `callbackId`：解析、路由、执行全部走现有路径，行为零变化；
+- 不带 `callbackId`：解析、路由、执行全部走现有路径，除 §5.4 权限降级（POO-433）外行为一致；
 - 旧版本桌面端收到带 `callbackId` 的 URL：多余查询参数被忽略，退化为单向（Web App 收不到回调即知宿主不支持，文档建议加超时探测）；
+- 旧版本 Web App 收到带 `status: 'awaiting_user'` 的 ack（POO-433）：既有接入方只读 `result.sessionId`（缺席则保持原值），不报错也不挂起；建议接入方收到该状态即结束等待，之后不会有任何事件；
 - `POLO_AI_DEEPLINK_SCHEME` 环境变量多实例机制不受影响。
 
 ## 7. 测试计划
@@ -305,8 +314,9 @@ Web App 收到 ack + 流式事件
   2. 用 `send-message` 追加第二轮 → 继续收流；
   3. 另开一个 Web App 用他人 sessionId 调 `send-message` → 收到 `not_authorized`；
   4. 流式过程中刷新/跳转页面 → 主进程无报错，订阅被清理；
-  5. 不带 callbackId 的老 URL → 行为与现在一致；
-  6. URL 带 `mode=allow-all` → 实际会话为 `ask` 模式。
+  5. 不带 callbackId 的老 URL → 行为与现在一致（§5.4 权限降级除外）；
+  6. URL 带 `mode=allow-all` 或 `mode=execute` → 实际会话为 `ask` 模式，不论是否带 callbackId、也适用于 `set-mode` 与 `window=` 新窗口（POO-433）；应用自身的编辑弹层（内部来源）仍为完全访问；
+  7. 已登录（已提交）空间发 `new-session?...&callbackId=X` → 立即收到 `poloai:ack` 且 `result.status="awaiting_user"`、无 sessionId，其后无 `poloai:event`（POO-433）；没有可进入的项目 → 收到 `action_unavailable`。
 
 ## 8. 验收标准
 
