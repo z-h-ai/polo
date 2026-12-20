@@ -10,6 +10,7 @@ import type { EventSink } from '@polo-ai/server-core/transport'
 import { mainLog, isDebugMode } from './logger'
 import { runTerminalCommandDialog } from './terminal-command-dialog'
 import { getTerminalIntegrationErrorMessage, getTerminalIntegrationStatusMessage } from '../shared/terminal-integration'
+import { getUpdateCheckFeedbackMessage } from './update-check-feedback'
 import { resetZoom, stepZoom } from './ui-zoom'
 
 type ClientResolver = (webContentsId: number) => string | undefined
@@ -66,11 +67,8 @@ async function runMenuCheckForUpdates(): Promise<void> {
     const { checkForUpdates } = await import('./auto-update')
     const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
     const info = await checkForUpdates({ autoDownload: getAutoUpdateEnabled() })
-    const message = info.downloadState === 'error' && !info.available
-      ? i18n.t('settings.about.menuCheckFailed')
-      : !info.available
-        ? i18n.t('settings.about.menuCheckUpToDate')
-        : i18n.t('settings.about.menuCheckUpdateAvailable', { version: info.latestVersion })
+    // Review-B M3: the three-state outcome copy is a pure, unit-tested helper.
+    const message = getUpdateCheckFeedbackMessage(info, i18n.t)
     const options: Electron.MessageBoxOptions = {
       type: 'info',
       title: i18n.t('settings.about.checkForUpdates'),

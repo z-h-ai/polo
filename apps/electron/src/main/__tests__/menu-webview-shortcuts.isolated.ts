@@ -48,11 +48,20 @@ mock.module('../logger', () => ({
   isDebugMode: false,
 }))
 
+// Review-B M3: a seam so the「检查更新」flow test can hold a check mid-flight.
+let checkForUpdatesImpl: (opts: unknown) => Promise<unknown> = async () => ({ available: false })
 mock.module('../auto-update', () => ({
   getUpdateInfo: () => ({ available: false, downloadState: 'idle', latestVersion: '0.0.0' }),
   installUpdate: async () => {},
-  checkForUpdates: async () => ({ available: false }),
+  checkForUpdates: (opts: unknown) => checkForUpdatesImpl(opts),
 }))
+// runMenuCheckForUpdates reads the persisted toggle through this dynamic import.
+mock.module('@polo-ai/shared/config', () => ({
+  getAutoUpdateEnabled: () => true,
+}))
+
+const { i18n, setupI18n } = await import('@polo-ai/shared/i18n')
+setupI18n()
 
 const { matchWebviewMenuShortcut, matchBrowserAreaShortcut, createApplicationMenu, setCanvasGuestShortcutWiring } = await import('../menu')
 const { RPC_CHANNELS } = await import('../../shared/types')
@@ -456,6 +465,57 @@ describe('POO-265 U6U7 r1: canvas guest / carrier-page area-shortcut dispatch (d
     handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
     expect(preventDefault).not.toHaveBeenCalled()
     expect(dispatched).toEqual([])
+  })
+})
+
+describe('POO-391 review-B M3: menu「检查更新…」in-flight gray-out and restore', () => {
+  /** The most recently built「检查更新」item (label identifies it). */
+  function latestUpdateMenuItem(): Record<string, unknown> {
+    for (const template of [...builtTemplates].reverse()) {
+      for (const menu of template) {
+        const submenu = menu.submenu as Array<Record<string, unknown>> | undefined
+        if (!Array.isArray(submenu)) continue
+        const item = submenu.find((it) =>
+          it.label === i18n.t('menu.checkForUpdatesEllipsis') || it.label === i18n.t('common.checking'))
+        if (item) return item
+      }
+    }
+    throw new Error('no「检查更新」item was built')
+  }
+
+  it('while a check runs the item is disabled「Checking...」, afterwards it restores enabled', async () => {
+    builtTemplates.length = 0
+    createApplicationMenu({} as never)
+    // rebuildMenu builds asynchronously (dynamic imports precede the build).
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const idle = latestUpdateMenuItem()
+    expect(idle.label).toBe(i18n.t('menu.checkForUpdatesEllipsis'))
+    expect(idle.enabled).toBe(true)
+
+    // Hold the check mid-flight; the menu must rebuild once with the grayed
+    //「Checking...」item BEFORE the outcome is known.
+    let releaseCheck: (() => void) | null = null
+    checkForUpdatesImpl = () => new Promise((resolve) => {
+      releaseCheck = () => resolve({ available: false })
+    })
+    const click = idle.click as () => Promise<void>
+    const running = click()
+
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const inFlight = latestUpdateMenuItem()
+    expect(inFlight.label).toBe(i18n.t('common.checking'))
+    expect(inFlight.enabled).toBe(false)
+    // A re-click while in flight is a no-op (the guard returns early).
+    ;(inFlight.click as () => Promise<void>)()
+
+    // Finish the check: the outcome dialog resolves and a final rebuild
+    // restores the enabled「检查更新…」item.
+    releaseCheck?.()
+    await running
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const restored = latestUpdateMenuItem()
+    expect(restored.label).toBe(i18n.t('menu.checkForUpdatesEllipsis'))
+    expect(restored.enabled).toBe(true)
   })
 })
 
