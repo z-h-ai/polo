@@ -1,0 +1,203 @@
+/**
+ * POO-391 U5 — the `settings:resetDefaults` main-process handler (isolated:
+ * config storage and every Electron side-effect module are doubles; nothing
+ * touches the real config.json or OS state).
+ *
+ * Proven contracts:
+ * - the fixed reset key set is DELETED from the stored config (never-set
+   semantics); keys outside the set are preserved verbatim;
+ * - the main-process side effects run in order with their default (off)
+ *   arguments: keep-awake off, proxy off, login item off (skipped on
+ *   unsupported platforms), UI zoom reset;
+ * - the freshest input triple is pushed on `input:changed` `{ to: 'all' }`
+ *   (same channel/payload as U3's write handlers);
+ * - any failing step rejects the RPC (the renderer shows resetFailed).
+ */
+import { describe, expect, it, mock, beforeEach } from 'bun:test'
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+
+// ── doubles ──────────────────────────────────────────────────────────────────
+
+// Storage double: an in-memory "config.json" the handler mutates in place.
+let storedConfig: Record<string, unknown>
+mock.module('@polo-ai/shared/config/storage', () => ({
+  updateStoredConfig: (update: (config: Record<string, unknown>) => unknown) => {
+    update(storedConfig)
+    return true
+  },
+  getAutoCapitalisation: () => storedConfig.autoCapitalisation ?? false,
+  getSendMessageKey: () => storedConfig.sendMessageKey ?? 'enter',
+  getSpellCheck: () => storedConfig.spellCheck ?? false,
+}))
+
+const keepAwakeCalls: boolean[] = []
+mock.module('../../power-manager', () => ({
+  setKeepAwakeSetting: (enabled: boolean) => { keepAwakeCalls.push(enabled) },
+}))
+
+const proxyCalls: unknown[] = []
+let proxyShouldThrow = false
+mock.module('../../network-proxy', () => ({
+  updateConfiguredProxySettings: async (settings: unknown) => {
+    if (proxyShouldThrow) throw new Error('proxy session exploded')
+    proxyCalls.push(settings)
+  },
+}))
+
+const loginItem = {
+  supported: true,
+  failFirstSet: false,
+  setCalls: [] as boolean[],
+}
+mock.module('../../login-item', () => ({
+  isLaunchAtLoginSupported: () => loginItem.supported,
+  setLaunchAtLogin: (enabled: boolean) => {
+    if (loginItem.setCalls.length === 0 && loginItem.failFirstSet) {
+      loginItem.failFirstSet = false
+      throw new Error('login item write exploded')
+    }
+    loginItem.setCalls.push(enabled)
+  },
+}))
+
+const zoomResets = { count: 0 }
+mock.module('../../ui-zoom', () => ({
+  resetZoom: () => { zoomResets.count += 1 },
+}))
+
+// ── harness ──────────────────────────────────────────────────────────────────
+
+const registered = new Map<string, (...args: unknown[]) => Promise<unknown>>()
+const pushes: Array<{ channel: string; target: unknown; payload: unknown }> = []
+
+const serverDouble = {
+  handle: (channel: string, fn: (...args: unknown[]) => Promise<unknown>) => {
+    registered.set(channel, fn)
+  },
+  push: (channel: string, target: unknown, payload: unknown) => {
+    pushes.push({ channel, target, payload })
+  },
+}
+
+const { registerSettingsGuiHandlers } = await import('../settings')
+
+/** A config with every reset key set AND untouched keys that must survive. */
+function seedConfig(): void {
+  storedConfig = {
+    // reset keys (all present, all non-default to prove deletion)
+    notificationsEnabled: false,
+    notificationSoundEnabled: false,
+    keepAwakeWhileRunning: true,
+    networkProxy: { enabled: true, httpProxy: 'http://proxy:8080' },
+    sendMessageKey: 'cmd-enter',
+    spellCheck: true,
+    autoCapitalisation: true,
+    browserToolEnabled: false,
+    generativeUiInlineEnabled: false,
+    generativeUiCanvasEnabled: false,
+    richToolDescriptions: false,
+    colorTheme: 'dracula',
+    uiZoomLevel: 1.224,
+    // outside the reset set — MUST survive verbatim
+    autoUpdateEnabled: false,
+    dismissedUpdateVersion: '0.80.0',
+    errorReportingEnabled: false,
+    gitBashPath: 'C:\\Git\\bin',
+    workspaces: [{ id: 'ws-1', rootPath: '/tmp/demo' }],
+    activeWorkspaceId: 'ws-1',
+    tabBrowser: { installedApps: [] },
+  }
+}
+
+function callReset(): Promise<unknown> {
+  const handler = registered.get(RPC_CHANNELS.settings.RESET_DEFAULTS)
+  if (!handler) throw new Error('resetDefaults handler not registered')
+  return handler(undefined)
+}
+
+beforeEach(() => {
+  seedConfig()
+  keepAwakeCalls.length = 0
+  proxyCalls.length = 0
+  proxyShouldThrow = false
+  loginItem.supported = true
+  loginItem.setCalls = []
+  zoomResets.count = 0
+  pushes.length = 0
+  registered.clear()
+  registerSettingsGuiHandlers(serverDouble as never, {} as never)
+})
+
+describe('settings:resetDefaults', () => {
+  it('deletes exactly the reset key set and preserves everything else', async () => {
+    await callReset()
+
+    for (const key of [
+      'notificationsEnabled',
+      'notificationSoundEnabled',
+      'keepAwakeWhileRunning',
+      'networkProxy',
+      'sendMessageKey',
+      'spellCheck',
+      'autoCapitalisation',
+      'browserToolEnabled',
+      'generativeUiInlineEnabled',
+      'generativeUiCanvasEnabled',
+      'richToolDescriptions',
+      'colorTheme',
+      'uiZoomLevel',
+    ]) {
+      expect(Object.hasOwn(storedConfig, key)).toBe(false)
+    }
+    // Untouched keys survive verbatim.
+    expect(storedConfig.autoUpdateEnabled).toBe(false)
+    expect(storedConfig.dismissedUpdateVersion).toBe('0.80.0')
+    expect(storedConfig.errorReportingEnabled).toBe(false)
+    expect(storedConfig.gitBashPath).toBe('C:\\Git\\bin')
+    expect(storedConfig.workspaces).toEqual([{ id: 'ws-1', rootPath: '/tmp/demo' }])
+    expect(storedConfig.activeWorkspaceId).toBe('ws-1')
+    expect(storedConfig.tabBrowser).toEqual({ installedApps: [] })
+  })
+
+  it('runs every main-process side effect with its default (off) value', async () => {
+    await callReset()
+
+    expect(keepAwakeCalls).toEqual([false])
+    expect(proxyCalls).toEqual([{ enabled: false }])
+    expect(loginItem.setCalls).toEqual([false])
+    expect(zoomResets.count).toBe(1)
+  })
+
+  it('pushes the freshest input triple on input:changed to all windows', async () => {
+    await callReset()
+
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.channel).toBe(RPC_CHANNELS.input.CHANGED)
+    expect(pushes[0]!.target).toEqual({ to: 'all' })
+    // The keys were just deleted → the getters report the shipped defaults.
+    expect(pushes[0]!.payload).toEqual({
+      autoCapitalisation: false,
+      sendMessageKey: 'enter',
+      spellCheck: false,
+    })
+  })
+
+  it('skips the login-item side effect on unsupported platforms', async () => {
+    loginItem.supported = false
+    await callReset()
+
+    expect(loginItem.setCalls).toEqual([])
+    expect(keepAwakeCalls).toEqual([false])
+    expect(zoomResets.count).toBe(1)
+  })
+
+  it('rejects when a side effect fails (proxy session)', async () => {
+    proxyShouldThrow = true
+    await expect(callReset()).rejects.toThrow('proxy session exploded')
+  })
+
+  it('rejects when the login-item write fails', async () => {
+    loginItem.failFirstSet = true
+    await expect(callReset()).rejects.toThrow('login item write exploded')
+  })
+})

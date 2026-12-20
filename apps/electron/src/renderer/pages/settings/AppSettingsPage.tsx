@@ -1,30 +1,49 @@
 /**
- * AppSettingsPage
+ * AppSettingsPage —「通用」(POO-391 U5)
  *
- * Client-shell (Polo scope) app-level settings that apply across all workspaces.
+ * Client-shell (Polo scope) app-level settings that apply across all
+ * workspaces, in four groups:
+ * - 启动: launch at login (packaged darwin/win32 builds only; the OS
+ *   login-item registry is the single source of truth — no config key)
+ * - 屏幕: keep screen awake while running
+ * - 网络: network proxy (explicit save/reset, the ONLY non-instant group)
+ * - 恢复: restore default settings (config key deletion + main-process side
+ *   effects via `settings:resetDefaults`, then the renderer resets its own
+ *   theme / workspace-permission / shared-atom layers)
  *
- * Settings:
- * - Notifications
- * - Power (keep awake while running)
- * - Network (proxy)
- * - About (version, updates)
+ * The former「通知」and「关于」sections moved to their own pages
+ * (NotificationsSettingsPage / AboutSettingsPage, POO-391 U2/U6).
  *
- * Note: AI settings (connections, model, thinking) are admin-managed and not editable here.
- * Note: Appearance settings (theme, font) have been moved to AppearanceSettingsPage.
- * Note: AI tool capabilities (browser tool, generative UI, rich tool descriptions)
- *       have been moved to ToolsSettingsPage (assistant scope).
+ * Unsaved proxy edits: the leave guard seam (settingsLeaveGuardAtom) asks
+ * 「放弃未保存的修改？」 before a category switch / 返回 / tab close; and the
+ * dirty form is kept in a module-level draft so switching to another TAB
+ * (which unmounts this page — no guard seam there) still restores it on the
+ * way back (派发方裁决 6). The guard ALWAYS clears itself on unmount so the
+ * settings tab can never deadlock.
+ *
+ * Note: Appearance settings (theme, font, UI size) live in
+ * AppearanceSettingsPage; AI tool capabilities moved to ToolsSettingsPage.
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useSetAtom, useStore } from 'jotai'
+import { toast } from 'sonner'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Button } from '@/components/ui/button'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
+import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { routes } from '@/lib/navigate'
 import { Spinner } from '@polo-ai/ui'
+import {
+  DEFAULT_CYCLABLE_PERMISSION_MODES,
+  DEFAULT_PERMISSION_MODE,
+} from '@polo-ai/shared/agent/modes'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import type { NetworkProxySettings } from '../../../shared/types'
+import { isValidSettingsSubpage } from '../../../shared/settings-registry'
+import { SETTINGS_TAB_ID } from '../../../shared/tab-browser-types'
 
 import {
   SettingsSection,
@@ -34,9 +53,12 @@ import {
   SettingsToggle,
   SettingsInput,
 } from '@/components/settings'
-import { useUpdateChecker } from '@/hooks/useUpdateChecker'
-import { ReportProblemDialog } from '@/components/support/ReportProblemDialog'
-import { isReportProblemAvailable } from '@/components/support/availability'
+import { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom } from '@/atoms/app-settings'
+import { settingsLeaveGuardAtom, settingsTabDrilledAtom, type SettingsLeaveIntent } from '@/atoms/settings-navigation'
+import { settingsTabSubpageAtom } from '@/atoms/tab-browser'
+import { useOptionalTabShell } from '@/context/TabShellContext'
+import { useTheme } from '@/context/ThemeContext'
+import { useOptionalAppShellContext } from '@/context/AppShellContext'
 
 export const meta: DetailsPageMeta = {
   navigator: 'settings',
@@ -60,6 +82,14 @@ const EMPTY_PROXY_FORM: ProxyFormState = {
   httpsProxy: '',
   noProxy: '',
 }
+
+/**
+ * 派发方裁决 6: unsaved proxy edits survive switching to another TAB — the
+ * page unmounts there and the leave-guard seams never fire, so the dirty
+ * form is parked here and re-applied on remount (「重置」/「保存」/「放弃修改」
+ * all clear it). Module-level on purpose: it must outlive the component.
+ */
+let proxyFormDraft: ProxyFormState | null = null
 
 function toProxyFormState(settings?: NetworkProxySettings): ProxyFormState {
   if (!settings) return EMPTY_PROXY_FORM
@@ -99,75 +129,107 @@ function validateProxyUrl(url: string): string | undefined {
 
 export default function AppSettingsPage() {
   const { t } = useTranslation()
-
-  // Notifications state
-  const [notificationsEnabled, setNotificationsEnabled] = useState(true)
+  const store = useStore()
+  const tabShell = useOptionalTabShell()
+  const { setMode, setColorTheme, setFont } = useTheme()
+  const appShell = useOptionalAppShellContext()
 
   // Power state
   const [keepAwakeEnabled, setKeepAwakeEnabled] = useState(false)
+
+  // Launch at login — the row stays hidden until the main process reports
+  // this build/platform as supported (dev builds and linux never show it).
+  const [launchSupported, setLaunchSupported] = useState(false)
+  const [launchAtLogin, setLaunchAtLoginState] = useState(false)
 
   // Proxy state
   const [proxyForm, setProxyForm] = useState<ProxyFormState>(EMPTY_PROXY_FORM)
   const [savedProxyForm, setSavedProxyForm] = useState<ProxyFormState>(EMPTY_PROXY_FORM)
   const [proxyError, setProxyError] = useState<string | undefined>()
   const [isSavingProxy, setIsSavingProxy] = useState(false)
+  // Until the stored settings arrive the draft sync must not run: the
+  // initial EMPTY↔EMPTY mount would wipe a draft parked by a previous mount.
+  const [proxyHydrated, setProxyHydrated] = useState(false)
 
-  // Auto-update state (Check Now / Update Ready only shown in Electron, not WebUI)
-  const isElectron = window.electronAPI.getRuntimeEnvironment() === 'electron'
-  // POO-226: the About card carries the one-click report entry; the dialog
-  // stays mounted so a kept draft survives closing it.
-  const reportProblemAvailable = isReportProblemAvailable()
-  const [reportOpen, setReportOpen] = useState(false)
-  const updateChecker = useUpdateChecker()
-  const [isCheckingForUpdates, setIsCheckingForUpdates] = useState(false)
+  // Restore defaults
+  const [isResettingDefaults, setIsResettingDefaults] = useState(false)
 
-  const handleCheckForUpdates = useCallback(async () => {
-    setIsCheckingForUpdates(true)
-    try {
-      await updateChecker.checkForUpdates()
-    } finally {
-      setIsCheckingForUpdates(false)
-    }
-  }, [updateChecker])
+  const setNotificationsEnabledInStore = useSetAtom(notificationsEnabledAtom)
+  const setInputSettingsInStore = useSetAtom(inputSettingsAtom)
+  const setUiZoomLevelInStore = useSetAtom(uiZoomLevelAtom)
+  const setLeaveGuard = useSetAtom(settingsLeaveGuardAtom)
+
+  const { requestConfirm, confirmElement } = useConfirmDialog()
+
+  // Proxy dirty tracking (JSON compare kept from the pre-POO-391 page).
+  const isProxyDirty = useMemo(() => {
+    return JSON.stringify(proxyForm) !== JSON.stringify(savedProxyForm)
+  }, [proxyForm, savedProxyForm])
+
+  // Latest saved form for the guard's discard path without re-registering
+  // the guard on every keystroke.
+  const savedProxyFormRef = useRef(savedProxyForm)
+  savedProxyFormRef.current = savedProxyForm
 
   // Load settings on mount
   const loadSettings = useCallback(async () => {
-    if (!window.electronAPI) return
+    if (!window.electronAPI) {
+      setProxyHydrated(true)
+      return
+    }
     try {
-      const [notificationsOn, keepAwakeOn, proxySettings] = await Promise.all([
-        window.electronAPI.getNotificationsEnabled(),
+      const [keepAwakeOn, proxySettings, loginItem] = await Promise.all([
         window.electronAPI.getKeepAwakeWhileRunning(),
         window.electronAPI.getNetworkProxySettings(),
+        window.electronAPI.getLaunchAtLogin(),
       ])
-      setNotificationsEnabled(notificationsOn)
       setKeepAwakeEnabled(keepAwakeOn)
+      setLaunchSupported(loginItem.supported)
+      setLaunchAtLoginState(loginItem.enabled)
       const form = toProxyFormState(proxySettings)
-      setProxyForm(form)
       setSavedProxyForm(form)
+      // 裁决 6: a draft parked by a previous mount wins over the saved form,
+      // so the unsaved bar (重置/保存) reappears immediately.
+      setProxyForm(proxyFormDraft ?? form)
     } catch (error) {
       console.error('Failed to load settings:', error)
+    } finally {
+      setProxyHydrated(true)
     }
   }, [])
 
   useEffect(() => {
-    loadSettings()
+    void loadSettings()
   }, [loadSettings])
 
-  const handleNotificationsEnabledChange = useCallback(async (enabled: boolean) => {
-    setNotificationsEnabled(enabled)
-    await window.electronAPI.setNotificationsEnabled(enabled)
-  }, [])
+  // Draft sync: dirty form → parked, clean form → cleared. Runs only after
+  // hydration (see proxyHydrated above).
+  useEffect(() => {
+    if (!proxyHydrated) return
+    proxyFormDraft = isProxyDirty ? proxyForm : null
+  }, [proxyHydrated, isProxyDirty, proxyForm])
 
   const handleKeepAwakeEnabledChange = useCallback(async (enabled: boolean) => {
     setKeepAwakeEnabled(enabled)
     await window.electronAPI.setKeepAwakeWhileRunning(enabled)
   }, [])
 
-  // Proxy handlers
-  const isProxyDirty = useMemo(() => {
-    return JSON.stringify(proxyForm) !== JSON.stringify(savedProxyForm)
-  }, [proxyForm, savedProxyForm])
+  // Optimistic flip, reverted when the main process rejects the write or the
+  // read-back disagrees — the switch never keeps a state that is not (or was
+  // not) registered with the OS.
+  const handleLaunchAtLoginChange = useCallback(async (enabled: boolean) => {
+    const previous = launchAtLogin
+    setLaunchAtLoginState(enabled)
+    try {
+      await window.electronAPI.setLaunchAtLogin(enabled)
+    } catch (error) {
+      console.error('Failed to change launch-at-login:', error)
+      setLaunchAtLoginState(previous)
+      toast.error(t('settings.general.launchAtLoginFailed'))
+    }
+  }, [launchAtLogin, t])
 
+  // Proxy handlers
   const handleSaveProxy = useCallback(async () => {
     // Validate URLs
     const httpErr = validateProxyUrl(proxyForm.httpProxy)
@@ -186,6 +248,7 @@ export default function AppSettingsPage() {
       const form = toProxyFormState(persisted)
       setProxyForm(form)
       setSavedProxyForm(form)
+      proxyFormDraft = null
     } catch (error) {
       // Error-feedback friendliness: the visible copy is always a stable,
       // pre-localized kind (never a raw error.message). The raw diagnostic
@@ -198,9 +261,113 @@ export default function AppSettingsPage() {
   }, [proxyForm])
 
   const handleResetProxy = useCallback(() => {
+    proxyFormDraft = null
     setProxyForm(savedProxyForm)
     setProxyError(undefined)
   }, [savedProxyForm])
+
+  // POO-391 U5 seam: while the proxy form is dirty the guard holds the three
+  // leave paths of the settings TAB (category switch / 返回 / tab close),
+  // asks, and — on「放弃修改」— drops the draft, clears itself and replays
+  // the held leave. 「继续编辑」(or dismissing the dialog) does nothing.
+  const proxyLeaveGuard = useCallback((leave: SettingsLeaveIntent) => {
+    void requestConfirm({
+      testId: 'general-proxy-dirty-confirm',
+      title: t('settings.general.proxyDirtyTitle'),
+      description: t('settings.general.proxyDirtyBody'),
+      confirmLabel: t('settings.general.proxyDirtyDiscard'),
+      cancelLabel: t('settings.general.proxyDirtyContinue'),
+      destructive: true,
+    }).then((discard) => {
+      if (!discard) return
+      proxyFormDraft = null
+      setProxyForm(savedProxyFormRef.current)
+      setProxyError(undefined)
+      // Clear self FIRST so the replay cannot re-enter the guard.
+      setLeaveGuard(null)
+      const targetSubpage = leave.subpage ?? ''
+      if (leave.kind === 'subpage' && isValidSettingsSubpage(targetSubpage)) {
+        store.set(settingsTabSubpageAtom, targetSubpage)
+      } else if (leave.kind === 'back') {
+        store.set(settingsTabDrilledAtom, false)
+      } else if (leave.kind === 'close') {
+        // The only close seam lives in the settings tab host; outside it
+        // (legacy navigator surface) there is nothing to replay.
+        tabShell?.closeTab(SETTINGS_TAB_ID)
+      }
+    })
+  }, [requestConfirm, setLeaveGuard, store, tabShell, t])
+
+  // Register while dirty, clear when clean — the cleanup ALSO fires on
+  // unmount, so an unmount can never leave the settings tab deadlocked.
+  useEffect(() => {
+    if (!isProxyDirty) {
+      setLeaveGuard(null)
+      return undefined
+    }
+    setLeaveGuard(proxyLeaveGuard)
+    return () => {
+      setLeaveGuard(null)
+    }
+  }, [isProxyDirty, proxyLeaveGuard, setLeaveGuard])
+
+  // 恢复默认设置: confirm → main process deletes the reset key set and runs
+  // its side effects (any failure rejects → resetFailed) → the renderer
+  // resets its own layers (theme mode/font/color theme, the active
+  // workspace's permission defaults, the three shared atoms) → resetDone.
+  // Never touched: language, preferences.json, error reporting, remembered
+  // grants, dismissed updates, auto-update, tab list.
+  const handleResetDefaults = useCallback(async () => {
+    const confirmed = await requestConfirm({
+      testId: 'general-reset-confirm',
+      title: t('settings.general.resetConfirmTitle'),
+      description: t('settings.general.resetConfirmBody'),
+      confirmLabel: t('settings.general.resetConfirmAction'),
+      destructive: true,
+    })
+    if (!confirmed) return
+    setIsResettingDefaults(true)
+    try {
+      await window.electronAPI.resetSettingsDefaults()
+
+      // Theme layer (same setters the appearance page uses): mode back to
+      // 跟随系统, font back to 系统, color theme back to the default preset.
+      setMode('system')
+      setFont('system')
+      setColorTheme('default')
+
+      // Active workspace's permission defaults back to the shared constants
+      // (same write path PermissionModeDefaultsSection uses), then let
+      // AppShell reload them so new conversations pick the defaults up.
+      const workspaceId = appShell?.activeWorkspaceId ?? null
+      if (workspaceId) {
+        await window.electronAPI.updateWorkspaceSetting(workspaceId, 'permissionMode', DEFAULT_PERMISSION_MODE)
+        await window.electronAPI.updateWorkspaceSetting(workspaceId, 'cyclablePermissionModes', [...DEFAULT_CYCLABLE_PERMISSION_MODES])
+        void appShell?.refreshWorkspacePermissionDefaults?.()
+      }
+
+      // Shared atoms (mirror the shipped config defaults; the notification
+      // master switch also gates the chat surfaces immediately).
+      setNotificationsEnabledInStore(true)
+      setInputSettingsInStore({ autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
+      setUiZoomLevelInStore(null)
+
+      // This page's own rows land on their defaults too.
+      setKeepAwakeEnabled(false)
+      setLaunchAtLoginState(false)
+      proxyFormDraft = null
+      setProxyForm(EMPTY_PROXY_FORM)
+      setSavedProxyForm(EMPTY_PROXY_FORM)
+      setProxyError(undefined)
+
+      toast.success(t('settings.general.resetDone'))
+    } catch (error) {
+      console.error('Failed to reset settings:', error)
+      toast.error(t('settings.general.resetFailed'))
+    } finally {
+      setIsResettingDefaults(false)
+    }
+  }, [appShell, requestConfirm, setColorTheme, setFont, setMode, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, t])
 
   return (
     <div className="h-full flex flex-col">
@@ -209,24 +376,28 @@ export default function AppSettingsPage() {
         <ScrollArea className="h-full">
           <div className="px-5 py-7 max-w-3xl mx-auto">
             <div className="space-y-8">
-              {/* Notifications */}
-              <SettingsSection title={t("settings.notifications.title")}>
-                <SettingsCard>
-                  <SettingsToggle
-                    label={t("settings.notifications.desktopNotifications")}
-                    description={t("settings.notifications.desktopNotificationsDesc")}
-                    checked={notificationsEnabled}
-                    onCheckedChange={handleNotificationsEnabledChange}
-                  />
-                </SettingsCard>
-              </SettingsSection>
+              {/* Startup — packaged darwin/win32 builds only */}
+              {launchSupported && (
+                <SettingsSection title={t("settings.general.groupStartup")}>
+                  <SettingsCard>
+                    <div data-testid="general-launch-at-login">
+                      <SettingsToggle
+                        label={t("settings.general.launchAtLogin")}
+                        description={t("settings.general.launchAtLoginDesc")}
+                        checked={launchAtLogin}
+                        onCheckedChange={(enabled) => { void handleLaunchAtLoginChange(enabled) }}
+                      />
+                    </div>
+                  </SettingsCard>
+                </SettingsSection>
+              )}
 
-              {/* Power */}
-              <SettingsSection title={t("settings.power.title")}>
+              {/* Screen */}
+              <SettingsSection title={t("settings.general.groupScreen")}>
                 <SettingsCard>
                   <SettingsToggle
                     label={t("settings.power.keepScreenAwake")}
-                    description={t("settings.power.keepScreenAwakeDesc")}
+                    description={t("settings.general.keepScreenAwakeDesc")}
                     checked={keepAwakeEnabled}
                     onCheckedChange={handleKeepAwakeEnabledChange}
                   />
@@ -302,69 +473,26 @@ export default function AppSettingsPage() {
                 </SettingsCard>
               </SettingsSection>
 
-              {/* About */}
-              <SettingsSection title={t("settings.about.title")}>
+              {/* Restore */}
+              <SettingsSection title={t("settings.general.groupRestore")}>
                 <SettingsCard>
-                  <SettingsRow label={t("settings.about.version")}>
-                    <div className="flex items-center gap-2">
-                      <span className="text-muted-foreground">
-                        {updateChecker.updateInfo?.currentVersion ?? t("common.loading")}
-                      </span>
-                      {isElectron && updateChecker.isDownloading && updateChecker.updateInfo?.latestVersion && (
-                        <div className="flex items-center gap-2 text-muted-foreground text-sm">
-                          <Spinner className="w-3 h-3" />
-                          <span>{t("settings.about.downloading", { version: updateChecker.updateInfo.latestVersion, percent: updateChecker.downloadProgress })}</span>
-                        </div>
-                      )}
-                    </div>
-                  </SettingsRow>
-                  {isElectron && (
-                    <SettingsRow label={t("settings.about.checkForUpdates")}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={handleCheckForUpdates}
-                        disabled={isCheckingForUpdates}
-                      >
-                        {isCheckingForUpdates ? (
-                          <>
-                            <Spinner className="mr-1.5" />
-                            {t("common.checking")}
-                          </>
-                        ) : (
-                          t("settings.about.checkNow")
-                        )}
-                      </Button>
-                    </SettingsRow>
-                  )}
-                  {isElectron && updateChecker.isReadyToInstall && updateChecker.updateInfo?.latestVersion && (
-                    <SettingsRow label={t("settings.about.updateReady")}>
-                      <Button
-                        size="sm"
-                        onClick={updateChecker.installUpdate}
-                      >
-                        {t("settings.about.restartToUpdate", { version: updateChecker.updateInfo.latestVersion })}
-                      </Button>
-                    </SettingsRow>
-                  )}
-                  {reportProblemAvailable && (
-                    <SettingsRow
-                      label={t("settings.diagnostics.help")}
-                      description={t("settings.diagnostics.reportProblemHint")}
+                  <SettingsRow
+                    label={t("settings.general.resetDefaults")}
+                    description={t("settings.general.resetDefaultsDesc")}
+                  >
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-testid="general-reset-defaults"
+                      disabled={isResettingDefaults}
+                      onClick={() => { void handleResetDefaults() }}
                     >
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        data-testid="settings-about-report-problem"
-                        onClick={() => setReportOpen(true)}
-                      >
-                        {t("settings.diagnostics.reportProblem")}
-                      </Button>
-                    </SettingsRow>
-                  )}
+                      {t("settings.general.resetDefaults")}
+                    </Button>
+                  </SettingsRow>
                 </SettingsCard>
               </SettingsSection>
-              <ReportProblemDialog open={reportOpen} onOpenChange={setReportOpen} />
+              {confirmElement}
             </div>
           </div>
         </ScrollArea>

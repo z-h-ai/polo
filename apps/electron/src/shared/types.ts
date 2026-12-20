@@ -1879,6 +1879,14 @@ export interface ElectronAPI {
   getKeepAwakeWhileRunning(): Promise<boolean>
   setKeepAwakeWhileRunning(enabled: boolean): Promise<void>
 
+  // POO-391 U5: launch-at-login. `supported` gates the whole settings row
+  // (packaged darwin/win32 only); `enabled` is the OS login-item state.
+  getLaunchAtLogin(): Promise<{ supported: boolean; enabled: boolean }>
+  /** Writes the login item and re-reads it; a mismatch or a thrown write rejects. */
+  setLaunchAtLogin(enabled: boolean): Promise<void>
+  /** POO-391 U5: restore-default-settings (config key deletion + main-process side effects). */
+  resetSettingsDefaults(): Promise<void>
+
   // Tools settings
   getBrowserToolEnabled(): Promise<boolean>
   setBrowserToolEnabled(enabled: boolean): Promise<void>

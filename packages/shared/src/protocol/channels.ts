@@ -416,6 +416,10 @@ export const RPC_CHANNELS = {
     GET_SERVER_CONFIG: 'settings:getServerConfig',
     SET_SERVER_CONFIG: 'settings:setServerConfig',
     GET_SERVER_STATUS: 'settings:getServerStatus',
+    /** POO-391 U5: restore-default-settings. Deletes the fixed reset key set
+     * and runs the main-process side effects (keep-awake, proxy, login item,
+     * UI zoom); the renderer resets the theme/workspace-atom layers. */
+    RESET_DEFAULTS: 'settings:resetDefaults',
   },
   pi: {
     GET_API_KEY_PROVIDERS: 'pi:getApiKeyProviders',
@@ -730,6 +734,13 @@ export const RPC_CHANNELS = {
   power: {
     GET_KEEP_AWAKE: 'power:getKeepAwake',
     SET_KEEP_AWAKE: 'power:setKeepAwake',
+  },
+  /** POO-391 U5: launch-at-login. The OS login-item registry is the only
+   * source of truth (no config key); GET reports support AND the current
+   * state, SET writes and re-reads (mismatch throws). */
+  launchAtLogin: {
+    GET: 'launchAtLogin:get',
+    SET: 'launchAtLogin:set',
   },
   appearance: {
     GET_RICH_TOOL_DESCRIPTIONS: 'appearance:getRichToolDescriptions',
