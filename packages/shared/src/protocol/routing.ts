@@ -297,6 +297,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.menu.PASTE,
   RPC_CHANNELS.menu.SELECT_ALL,
 
+  // uiZoom — POO-391 U4: the persisted UI zoom truth lives in THIS Electron
+  // main process (window zoomLevel clamp + config.json write + per-window
+  // application). A remote workspace server can't reach any of it.
+  RPC_CHANNELS.uiZoom.GET,
+  RPC_CHANNELS.uiZoom.SET,
+  RPC_CHANNELS.uiZoom.CHANGED,
+
   // deeplink — local deep link handling
   RPC_CHANNELS.deeplink.NAVIGATE,
   RPC_CHANNELS.deeplink.ACTION_RESULT,

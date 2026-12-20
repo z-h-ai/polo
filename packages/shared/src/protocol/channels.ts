@@ -187,6 +187,15 @@ export const RPC_CHANNELS = {
     PASTE: 'menu:paste',
     SELECT_ALL: 'menu:selectAll',
   },
+  // POO-391 U4: persisted UI zoom (「界面大小」). Main-process only — the zoom
+  // truth lives in the Electron main process (window-zoom clamp range, config
+  // persistence, per-window application), so all three stay LOCAL_ONLY.
+  uiZoom: {
+    GET: 'uiZoom:get',
+    SET: 'uiZoom:set',
+    /** Main → renderer push after every zoom change (payload: the new level). */
+    CHANGED: 'uiZoom:changed',
+  },
   deeplink: {
     NAVIGATE: 'deeplink:navigate',
     ACTION_RESULT: 'deeplink:action-result',

@@ -1933,6 +1933,13 @@ export interface ElectronAPI {
   menuZoomOut(): Promise<void>
   menuZoomReset(): Promise<void>
   menuToggleDevTools(): Promise<void>
+  // UI zoom (POO-391 U4) — persisted zoom truth in the main process.
+  /** `null` = the key was never written (system default 100%). */
+  getUiZoomLevel(): Promise<number | null>
+  /** Validates + clamps, applies to every main window, persists and broadcasts. Resolves with the applied level. */
+  setUiZoomLevel(level: number): Promise<number>
+  /** Main → renderer push after every zoom change (payload: the new level). */
+  onUiZoomChange(callback: (level: number) => void): () => void
   menuUndo(): Promise<void>
   menuRedo(): Promise<void>
   menuCut(): Promise<void>
