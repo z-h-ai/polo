@@ -78,7 +78,14 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
     const warnings: string[] = []
 
     try {
-      // 1. Delete the reset key set (names mirror StoredConfig; verified 2026-12-20).
+      // 1. UI zoom back to 100% FIRST: resetZoom persists the level it
+      // applies, so running it after the key deletion below would re-write
+      // `uiZoomLevel: 0` and lose the「从未设置」semantics the deletion exists
+      // to restore (review-C).
+      const { resetZoom } = await import('../ui-zoom')
+      resetZoom()
+
+      // 2. Delete the reset key set (names mirror StoredConfig; verified 2026-12-20).
       storage.updateStoredConfig(config => {
         delete config.notificationsEnabled
         delete config.notificationSoundEnabled
@@ -95,14 +102,14 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
         delete config.uiZoomLevel
       })
 
-      // 2. Main-process side effects.
+      // 3. Remaining main-process side effects.
       const { setKeepAwakeSetting } = await import('../power-manager')
       setKeepAwakeSetting(false)
 
       const { updateConfiguredProxySettings } = await import('../network-proxy')
       // The default (off) proxy state: disabled with no endpoints. The storage
       // setter deletes the key entirely when everything is empty, so this
-      // cannot resurrect a networkProxy entry step 1 removed.
+      // cannot resurrect a networkProxy entry step 2 removed.
       await updateConfiguredProxySettings({ enabled: false })
 
       // Best-effort (review-C M3): a login item that refuses to unregister is
@@ -117,11 +124,8 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
           console.error('[settings:resetDefaults] login-item unregister failed:', error)
         }
       }
-
-      const { resetZoom } = await import('../ui-zoom')
-      resetZoom()
     } finally {
-      // 3. Push the freshest input triple (same channel/payload as U3's write
+      // 4. Push the freshest input triple (same channel/payload as U3's write
       // handlers) so open composers pick up the reset immediately — even when
       // a step above failed and the RPC is about to reject (review-C M3).
       server.push(RPC_CHANNELS.input.CHANGED, { to: 'all' }, {

@@ -26,6 +26,7 @@ import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 let storedConfig: Record<string, unknown>
 mock.module('@polo-ai/shared/config/storage', () => ({
   updateStoredConfig: (update: (config: Record<string, unknown>) => unknown) => {
+    resetOrder.push('delete-keys')
     update(storedConfig)
     return true
   },
@@ -64,9 +65,18 @@ mock.module('../../login-item', () => ({
   },
 }))
 
+// The zoom double mimics the real resetZoom: it PERSISTS level 0 into the
+// stored config (exactly what setZoomLevel → setUiZoomLevel does), so the
+// tests can pin the handler's ordering — the key deletion must run AFTER the
+// zoom reset or it would lose the「从未设置」semantics (review-C).
 const zoomResets = { count: 0 }
+const resetOrder: string[] = []
 mock.module('../../ui-zoom', () => ({
-  resetZoom: () => { zoomResets.count += 1 },
+  resetZoom: () => {
+    zoomResets.count += 1
+    resetOrder.push('reset-zoom')
+    storedConfig.uiZoomLevel = 0
+  },
 }))
 
 // ── harness ──────────────────────────────────────────────────────────────────
@@ -127,6 +137,7 @@ beforeEach(() => {
   loginItem.supported = true
   loginItem.setCalls = []
   zoomResets.count = 0
+  resetOrder.length = 0
   pushes.length = 0
   registered.clear()
   registerSettingsGuiHandlers(serverDouble as never, {} as never)
@@ -193,6 +204,16 @@ describe('settings:resetDefaults', () => {
     expect(loginItem.setCalls).toEqual([])
     expect(keepAwakeCalls).toEqual([false])
     expect(zoomResets.count).toBe(1)
+  })
+
+  it('resets the zoom BEFORE deleting the keys — the persisted level 0 is removed again', async () => {
+    await callReset()
+
+    // review-C: resetZoom persists `uiZoomLevel: 0`; the deletion must come
+    // afterwards or the final config keeps a 0 instead of the「从未设置」
+    // (key absent) state the renderer's null atom mirrors.
+    expect(resetOrder).toEqual(['reset-zoom', 'delete-keys'])
+    expect(Object.hasOwn(storedConfig, 'uiZoomLevel')).toBe(false)
   })
 
   it('rejects when a side effect fails (proxy session) — but the input push still went out', async () => {
