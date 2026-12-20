@@ -18,6 +18,13 @@
  * the first press (1.1 vs 1.0954), so per the plan's alignment clause ("步长
  * 不一致就把共享步进改成与原生角色一致的缩放级别步进，两条路径共用") both
  * paths now share this zoom-level step.
+ *
+ * POO-391 review-A: since U4, zooming routes exclusively through ui-zoom.ts
+ * (the single executor applies to every main window and persists), so the
+ * per-contents helpers below (`zoomContentsIn` / `zoomContentsOut` /
+ * `resetContentsZoom`) have NO production callers any more — only
+ * `__tests__/window-zoom.isolated.ts` exercises them. The exports stay (the
+ * tests import them); do not hand them to new production code.
  */
 
 export const ZOOM_LEVEL_STEP = 0.5
