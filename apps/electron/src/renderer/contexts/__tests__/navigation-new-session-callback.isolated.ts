@@ -130,8 +130,8 @@ function mountProvider(options?: {
     pmListProjects: options?.pmListProjects ?? (async () => ({ projects: [] })),
     sendMessage: mock(async () => {}),
   } as unknown as typeof window.electronAPI
-  const onCreateSession = async (workspaceId: string, createOptions: Record<string, unknown>) => {
-    createSessionCalls.push({ workspaceId, options: createOptions })
+  const onCreateSession = async (workspaceId: string, createOptions?: Record<string, unknown>) => {
+    createSessionCalls.push({ workspaceId, options: createOptions ?? {} })
     return { id: 'session-new' } as never
   }
   store.set(committedSpaceKindAtom, options?.committedSpaceKind !== undefined ? options.committedSpaceKind : 'personal')
@@ -141,7 +141,7 @@ function mountProvider(options?: {
     children: createElement(NavigationProvider, {
       workspaceId: 'ws-1',
       workspaceSlug: 'ws',
-      onCreateSession,
+      onCreateSession: onCreateSession as never,
       children: null,
     }),
   }))
