@@ -594,6 +594,15 @@ export function formatPreferencesForPrompt(): string {
 
   if (prefs.timezone) {
     lines.push(`- Timezone: ${prefs.timezone}`);
+  } else {
+    // POO-391: no explicit timezone set — tell the AI the computer's current
+    // system timezone so relative times ("tomorrow", "next Monday") still
+    // resolve. When the platform cannot resolve one, output no timezone line
+    // (previous behaviour).
+    const systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (systemTimezone) {
+      lines.push(`- Timezone: ${systemTimezone}`);
+    }
   }
 
   if (prefs.location) {
