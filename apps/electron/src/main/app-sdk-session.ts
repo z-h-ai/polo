@@ -27,7 +27,10 @@ import { parseProviderCorrelation } from '@polo-ai/shared/admin/provider-observa
 import { resolveBackendRuntimePaths } from '@polo-ai/shared/agent/backend/internal/runtime-resolver'
 import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-contract'
 import { isCallerLevelAllowed, parseThinkingPolicy, resolveEffectiveThinkingLevel, type ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
-import { startSdkTurnTiming, type TurnTimingExitKind } from '@polo-ai/server-core/sessions'
+// POO-437: deep import on purpose - the sessions barrel pulls SessionManager
+// (and its whole shared-config surface) into every module graph that loads
+// this file; the tracker module alone is what the timing records need.
+import { startSdkTurnTiming, type TurnTimingExitKind } from '@polo-ai/server-core/sessions/turn-timing'
 import { getAdminThinkingPolicy, getLlmConnection, type LlmConnection } from '@polo-ai/shared/config'
 import {
   getCredentialManager,
