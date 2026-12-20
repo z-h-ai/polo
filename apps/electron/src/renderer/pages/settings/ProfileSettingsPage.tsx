@@ -75,30 +75,32 @@ function parsePreferences(json: string): ProfileFormState {
   }
 }
 
-// Serialize form state to JSON. `timezone` is only written when the
-// platform still resolves it: an unrecognized legacy value (or an explicit
-// "follow system" choice) leaves the field out, so the next save replaces it.
+// Serialize form state to JSON. All five user-editable fields are ALWAYS
+// present (POO-391 review-A H2): the write handler merges payloads, so an
+// omitted key would keep its stored value — a wiped field is therefore
+// expressed as an empty string (or an all-empty location) and the handler
+// deletes the stored key. `timezone` serializes as '' when the platform no
+// longer resolves it: an unrecognized legacy value (or an explicit "follow
+// system" choice) is dropped on the next save.
 function serializePreferences(state: ProfileFormState): string {
-  const prefs: Record<string, unknown> = {}
-
-  if (state.name) prefs.name = state.name
-
   const timezone = state.timezone.trim()
-  if (timezone && isValidTimezoneInput(timezone)) {
-    prefs.timezone = timezone
+  const prefs: Record<string, unknown> = {
+    name: state.name,
+    timezone: timezone && isValidTimezoneInput(timezone) ? timezone : '',
+    location: { city: state.city, country: state.country },
+    notes: state.notes,
+    updatedAt: Date.now(),
   }
-
-  if (state.city || state.country) {
-    const location: Record<string, string> = {}
-    if (state.city) location.city = state.city
-    if (state.country) location.country = state.country
-    prefs.location = location
-  }
-
-  if (state.notes) prefs.notes = state.notes
-  prefs.updatedAt = Date.now()
 
   return JSON.stringify(prefs, null, 2)
+}
+
+// Dirty-check identity of the form: the five field VALUES only. `updatedAt`
+// changes on every serialize, so comparing whole payloads made the unmount
+// flush rewrite the file even with no edits — erasing device-local state the
+// old whole-file write dropped (POO-391 review-A H2).
+function formValuesKey(state: ProfileFormState): string {
+  return JSON.stringify([state.name, state.timezone, state.city, state.country, state.notes])
 }
 
 export default function ProfileSettingsPage() {
@@ -129,10 +131,13 @@ export default function ProfileSettingsPage() {
         const result = await window.electronAPI.readPreferences()
         const parsed = parsePreferences(result.content)
         setFormState(parsed)
-        lastSavedRef.current = serializePreferences(parsed)
+        lastSavedRef.current = formValuesKey(parsed)
       } catch (err) {
         console.error('Failed to load stored user preferences:', err)
         setFormState(emptyFormState)
+        // A failed read must never turn the unmount flush into a wipe: treat
+        // the empty form as "already saved" so no write happens.
+        lastSavedRef.current = formValuesKey(emptyFormState)
       } finally {
         setIsLoading(false)
         // Mark initial load as complete after a short delay
@@ -160,7 +165,7 @@ export default function ProfileSettingsPage() {
         const json = serializePreferences(formState)
         const result = await window.electronAPI.writePreferences(json)
         if (result.success) {
-          lastSavedRef.current = json
+          lastSavedRef.current = formValuesKey(formState)
           // Recovered from an earlier failure — clear the error quietly
           setSaveError(false)
         } else {
@@ -190,9 +195,11 @@ export default function ProfileSettingsPage() {
         clearTimeout(saveTimeoutRef.current)
       }
 
-      // Check if there are unsaved changes and save immediately
-      const currentJson = serializePreferences(formStateRef.current)
-      if (lastSavedRef.current !== currentJson && !isInitialLoadRef.current) {
+      // Check if there are unsaved changes and save immediately. The
+      // comparison is the five field values only — never the timestamp, so a
+      // no-edit visit does not rewrite the file.
+      if (formValuesKey(formStateRef.current) !== lastSavedRef.current && !isInitialLoadRef.current) {
+        const currentJson = serializePreferences(formStateRef.current)
         // Fire and forget - we can't await in cleanup
         window.electronAPI.writePreferences(currentJson).catch((err) => {
           console.error('Failed to save preferences on unmount:', err)
@@ -216,13 +223,18 @@ export default function ProfileSettingsPage() {
   const userLabel = user?.displayName || user?.username || ''
   const userInitial = userLabel.trim().charAt(0)
   const activeSpace = useOptionalProductSpaceContext()?.activeProductSpace ?? null
+  const spaceLabel = activeSpace
+    ? `${activeSpace.name}（${activeSpace.kind === 'enterprise' ? t('settings.profile.spaceKindEnterprise') : t('settings.profile.spaceKindPersonal')}）`
+    : ''
+  // No active space → show only「账号：<账号名>」: the accountLine template in
+  // every locale is "… {{account}} · {{space}}", so an empty space would leave
+  // a dangling「·」— drop it instead of rendering one (POO-391 review-A H2).
   const accountMeta = user
-    ? t('settings.profile.accountLine', {
-        account: user.username,
-        space: activeSpace
-          ? `${activeSpace.name}（${activeSpace.kind === 'enterprise' ? t('settings.profile.spaceKindEnterprise') : t('settings.profile.spaceKindPersonal')}）`
-          : '',
-      })
+    ? (spaceLabel
+        ? t('settings.profile.accountLine', { account: user.username, space: spaceLabel })
+        : t('settings.profile.accountLine', { account: user.username, space: '' })
+            .replace(/\s*·\s*$/, '')
+            .trimEnd())
     : ''
 
   // "Follow system" display: a stored timezone the platform no longer

@@ -64,24 +64,28 @@ function parsePreferences(json: string): PreferencesFormState {
   }
 }
 
-// Serialize form state to JSON
+// Serialize form state to JSON. All five user-editable fields are ALWAYS
+// present (POO-391 review-A H2): the write handler merges payloads, so an
+// omitted key would keep its stored value — a wiped field is therefore
+// expressed as an empty string (or an all-empty location) and the handler
+// deletes the stored key.
 function serializePreferences(state: PreferencesFormState): string {
-  const prefs: Record<string, unknown> = {}
-
-  if (state.name) prefs.name = state.name
-  if (state.timezone) prefs.timezone = state.timezone
-
-  if (state.city || state.country) {
-    const location: Record<string, string> = {}
-    if (state.city) location.city = state.city
-    if (state.country) location.country = state.country
-    prefs.location = location
+  const prefs: Record<string, unknown> = {
+    name: state.name,
+    timezone: state.timezone,
+    location: { city: state.city, country: state.country },
+    notes: state.notes,
+    updatedAt: Date.now(),
   }
 
-  if (state.notes) prefs.notes = state.notes
-  prefs.updatedAt = Date.now()
-
   return JSON.stringify(prefs, null, 2)
+}
+
+// Dirty-check identity of the form: the five field VALUES only. `updatedAt`
+// changes on every serialize, so comparing whole payloads made the unmount
+// flush rewrite the file even with no edits (POO-391 review-A H2).
+function formValuesKey(state: PreferencesFormState): string {
+  return JSON.stringify([state.name, state.timezone, state.city, state.country, state.notes])
 }
 
 export default function PreferencesPage() {
@@ -116,10 +120,13 @@ export default function PreferencesPage() {
         const parsed = parsePreferences(result.content)
         setFormState(parsed)
         setPreferencesPath(result.path)
-        lastSavedRef.current = serializePreferences(parsed)
+        lastSavedRef.current = formValuesKey(parsed)
       } catch (err) {
         console.error('Failed to load stored user preferences:', err)
         setFormState(emptyFormState)
+        // A failed read must never turn the unmount flush into a wipe: treat
+        // the empty form as "already saved" so no write happens.
+        lastSavedRef.current = formValuesKey(emptyFormState)
       } finally {
         setIsLoading(false)
         // Mark initial load as complete after a short delay
@@ -147,7 +154,7 @@ export default function PreferencesPage() {
         const json = serializePreferences(formState)
         const result = await window.electronAPI.writePreferences(json)
         if (result.success) {
-          lastSavedRef.current = json
+          lastSavedRef.current = formValuesKey(formState)
           // Recovered from an earlier failure — clear the error quietly
           setSaveError(false)
         } else {
@@ -177,9 +184,11 @@ export default function PreferencesPage() {
         clearTimeout(saveTimeoutRef.current)
       }
 
-      // Check if there are unsaved changes and save immediately
-      const currentJson = serializePreferences(formStateRef.current)
-      if (lastSavedRef.current !== currentJson && !isInitialLoadRef.current) {
+      // Check if there are unsaved changes and save immediately. The
+      // comparison is the five field values only — never the timestamp, so a
+      // no-edit visit does not rewrite the file.
+      if (formValuesKey(formStateRef.current) !== lastSavedRef.current && !isInitialLoadRef.current) {
+        const currentJson = serializePreferences(formStateRef.current)
         // Fire and forget - we can't await in cleanup
         window.electronAPI.writePreferences(currentJson).catch((err) => {
           console.error('Failed to save preferences on unmount:', err)

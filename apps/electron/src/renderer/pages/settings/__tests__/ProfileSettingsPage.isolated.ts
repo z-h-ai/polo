@@ -144,6 +144,14 @@ describe('ProfileSettingsPage account card visibility', () => {
     renderPage()
     expect(await screen.findByTestId('profile-account-name').then((el) => el.textContent)).toBe('wang')
   })
+
+  it('POO-391 review-A H2: no active space — the meta line has no dangling "·"', async () => {
+    activeProductSpace = null
+    renderPage()
+    const meta = await screen.findByTestId('profile-account-meta').then((el) => el.textContent ?? '')
+    expect(meta).toBe('Account: wang')
+    expect(meta).not.toContain('·')
+  })
 })
 
 describe('ProfileSettingsPage form echo and auto-save', () => {
@@ -179,7 +187,7 @@ describe('ProfileSettingsPage form echo and auto-save', () => {
     expect(JSON.parse(storedContent).name).toBe('Tester')
   })
 
-  it('saving "follow system" writes no timezone field', async () => {
+  it('POO-391 review-A H2: switching to "follow system" serializes the timezone as an empty string (the handler deletes the key)', async () => {
     renderPage()
     const select = (await screen.findByTestId('timezone-select')) as HTMLSelectElement
     expect(select.value).toBe('Asia/Shanghai')
@@ -189,8 +197,31 @@ describe('ProfileSettingsPage form echo and auto-save', () => {
       expect(writeCount).toBe(1)
     }, { timeout: 3000 })
     const saved = JSON.parse(storedContent)
-    expect(saved.timezone).toBeUndefined()
+    expect(saved.timezone).toBe('')
     expect(saved.name).toBe('Tester')
+  })
+
+  it('POO-391 review-A H2: no edits — unmount writes nothing', async () => {
+    renderPage()
+    await screen.findByLabelText('Name')
+    // Wait out the initial-load grace period with zero field changes
+    await sleep(150)
+    cleanup()
+    // Outlast what a debounced or unmount flush would need to fire
+    await sleep(700)
+    expect(writeCount).toBe(0)
+    expect(storedContent).toBe(JSON.stringify({ name: 'Tester', timezone: 'Asia/Shanghai', notes: 'original' }))
+  })
+
+  it('POO-391 review-A H2: clearing the name serializes it as an empty string (the handler deletes the key)', async () => {
+    renderPage()
+    const name = await screen.findByLabelText('Name')
+    await sleep(150)
+    fireEvent.change(name, { target: { value: '' } })
+    await waitFor(() => {
+      expect(writeCount).toBe(1)
+    }, { timeout: 3000 })
+    expect(JSON.parse(storedContent).name).toBe('')
   })
 
   it('shows an unrecognized stored timezone as "follow system"', async () => {
