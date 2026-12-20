@@ -105,6 +105,15 @@ import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink,
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
+// POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
+// PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
+import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
+import {
+  hasWarmPiSubprocess,
+  prewarmPiSubprocess,
+  WARM_PI_PROFILE_MANAGED_DESKTOP,
+  type WarmPiSpawnSpec,
+} from '@polo-ai/shared/agent/pi-warm-process'
 import { fingerprintOwnerToken, getSessionScopedToolCallbacks, getSessionScopedToolCallbackGuard, getSessionScopedToolCallbackLease, unregisterSessionScopedToolCallbacksIf, unregisterSessionScopedToolCallbacksIfOwner, unregisterSessionScopedToolGuardIf, type SessionScopedToolCallbackLease, type SessionScopedToolCallbackGuard } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
 import { HostActionConfirmationGate } from '@polo-ai/shared/agent/assistant-host-tools'
 import {
@@ -114,6 +123,7 @@ import {
   createBackendFromResolvedContext,
   cleanupSourceRuntimeArtifacts,
   providerTypeToAgentProvider,
+  resolveBackendRuntimePaths,
   type AgentBackend,
   type BackendHostRuntimeContext,
   type PostInitResult,
@@ -7599,6 +7609,67 @@ export class SessionManager implements ISessionManager {
       } catch (error) {
         sessionLog.warn(`refreshConnectionRuntime failed for ${managed.id}: ${error instanceof Error ? error.message : error}`)
       }
+    }
+  }
+
+  /**
+   * POO-438: pre-spawn ONE managed-desktop assistant subprocess so the first
+   * send of a new conversation can adopt it instead of paying the cold
+   * process start. Best-effort by contract: no session exists yet, so the
+   * spawn spec mirrors what a managed-desktop session's spawn would produce
+   * (same runtime paths, same env shape) minus every session-specific entry;
+   * anything that differs at send time — env overrides, Bedrock AWS env, a
+   * custom endpoint, an un-managed connection — simply fails the fingerprint
+   * match and takes the normal spawn path. An existing warm child for the
+   * SAME spec is kept (no kill/respawn churn on repeated mounts); the pool's
+   * TTL and app-quit dispose own its lifetime.
+   */
+  prewarmManagedDesktopAssistant(): void {
+    const spec = this.buildManagedDesktopWarmSpawnSpec()
+    if (!spec) return
+    // Keep the current warm child when it already matches — repeated mounts
+    // of the new-conversation page must not recycle a healthy subprocess.
+    if (hasWarmPiSubprocess(spec)) return
+    prewarmPiSubprocess(spec)
+    sessionLog.info('Prewarmed managed-desktop assistant subprocess')
+  }
+
+  /**
+   * POO-438: the spawn spec a managed-desktop Pi session would produce,
+   * minus the session-specific entries. Session dir is deliberately absent
+   * (fingerprint-excluded on both sides; the init handshake re-binds the
+   * adopted child), env overrides are absent (a session that sets any
+   * mismatches and spawns fresh), and AWS env is empty (Bedrock-managed
+   * sessions mismatch through AWS_BEDROCK_FORCE_HTTP1).
+   */
+  private buildManagedDesktopWarmSpawnSpec(): WarmPiSpawnSpec | null {
+    if (!_platform) return null
+    try {
+      const resolvedPaths = resolveBackendRuntimePaths(buildBackendHostRuntimeContext())
+      const piServerPath = resolvedPaths.piServerPath
+      if (!piServerPath) return null
+      const nodePath = resolvedPaths.nodeRuntimePath || process.execPath
+      // Same arg shape as PiAgent.spawnSubprocess: the entry path, with the
+      // network interceptor preloaded when the runtime carries a bundle.
+      const args = [piServerPath]
+      if (resolvedPaths.interceptorBundlePath) {
+        args.unshift('--require', resolvedPaths.interceptorBundlePath)
+      }
+      const debug = process.argv.includes('--debug') || process.env.POLO_AI_DEBUG === '1'
+      const env = buildPiSubprocessEnvironment({
+        invocationScoped: false,
+        awsEnv: {},
+        debug,
+        // Managed desktop strips inherited ANTHROPIC_*/OPENAI_* so the
+        // subprocess routes exclusively through the invocation credential
+        // proxy — identical to the send-time shape (customEndpoint or
+        // managedBilling both strip).
+        stripCredentialEnv: true,
+      })
+      return { nodePath, args, env, profile: WARM_PI_PROFILE_MANAGED_DESKTOP }
+    } catch {
+      // Unresolvable runtime paths — no prewarm; sends take the cold path.
+      return null
     }
   }
 

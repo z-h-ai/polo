@@ -43,6 +43,12 @@ export interface ISessionManager {
   cleanup(): Promise<void>
   setEventSink(sink: EventSink): void
   flushAllSessions(): Promise<void>
+  /**
+   * POO-438: best-effort pre-spawn of ONE managed-desktop assistant
+   * subprocess for this server (single slot, TTL-managed). No payload, no
+   * result; every failure is swallowed inside.
+   */
+  prewarmManagedDesktopAssistant(): void
 
   // ---------------------------------------------------------------------------
   // Session CRUD

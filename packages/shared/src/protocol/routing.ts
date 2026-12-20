@@ -655,6 +655,11 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.MARK_ALL_READ,
   RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED,
   RPC_CHANNELS.sessions.CREATE,
+  // POO-438: the warm assistant subprocess must be pre-spawned on the SAME
+  // server the first sessions.CREATE and the agent spawn will run on — same
+  // routing class as CREATE (and admin.PREFETCH_COMPUTE_SELECTION): each
+  // server warms its own machine's single slot for its own sessions.
+  RPC_CHANNELS.sessions.PREWARM_AGENT,
   RPC_CHANNELS.sessions.CREATE_EDIT_POPOVER_SESSION,
   RPC_CHANNELS.sessions.DELETE,
   RPC_CHANNELS.sessions.GET_MESSAGES,

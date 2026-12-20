@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { resolveEffectiveConnectionSlug } from '@config/llm-connections'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
 import { PanelLeft } from 'lucide-react'
@@ -144,7 +145,7 @@ export function ProjectConversationEmptyState({
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
     isSessionListOverlayMode, isSessionListOverlayOpen, isSessionListRestoreDisabled, onToggleSessionListOverlay,
     onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton,
-    enabledModes, defaultPermissionMode } = useAppShellContext()
+    enabledModes, defaultPermissionMode, llmConnections, workspaceDefaultLlmConnection } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -269,6 +270,29 @@ export function ProjectConversationEmptyState({
   useEffect(() => {
     maybePrefetch()
   }, [maybePrefetch, accountId, productSpaceId])
+
+  // POO-438: while the user is still reading/typing here, pre-spawn ONE
+  // managed-desktop assistant subprocess on the server so the first send can
+  // adopt it instead of paying the cold process start. Fired only for the
+  // managed-desktop shape — the effective connection is admin-managed and NOT
+  // a custom endpoint; a new conversation has no session yet, so there are no
+  // per-session env overrides, and this surface is never an app-SDK session
+  // or an automation. Every other shape (and any server-side mismatch, e.g.
+  // Bedrock AWS env) fails the fingerprint gate server-side and spawns cold.
+  // Fire-and-forget like the prefetch above; the server keeps a healthy warm
+  // child when one already matches, so re-fires are cheap no-ops.
+  const prewarmEligible = useMemo(() => {
+    const connections = llmConnections ?? []
+    const effectiveSlug = resolveEffectiveConnectionSlug(undefined, workspaceDefaultLlmConnection, connections)
+    const connection = connections.find(c => c.slug === effectiveSlug)
+    return !!connection
+      && connection.managedBy === 'admin'
+      && !connection.customEndpoint
+  }, [llmConnections, workspaceDefaultLlmConnection])
+  useEffect(() => {
+    if (!prewarmEligible) return
+    void window.electronAPI.prewarmAgent?.().catch(() => {})
+  }, [prewarmEligible])
 
   // The panel host (push/drawer + suspension) and the P9 entry roster — the
   // empty state has no session, so no tool pane can occupy the right column.

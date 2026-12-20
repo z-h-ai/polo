@@ -225,6 +225,8 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY,
   RPC_CHANNELS.sessions.MARK_ALL_READ,
   RPC_CHANNELS.sessions.CREATE,
+  // POO-438: best-effort prewarm of the managed-desktop assistant subprocess.
+  RPC_CHANNELS.sessions.PREWARM_AGENT,
   RPC_CHANNELS.sessions.CREATE_EDIT_POPOVER_SESSION,
   RPC_CHANNELS.sessions.DELETE,
   RPC_CHANNELS.sessions.GET_MESSAGES,
@@ -417,6 +419,20 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     // atomic transition to processing), so no inactive stale record can be
     // left behind by a path that bypasses that protocol.
     return session
+  })
+
+  // POO-438: prewarm ONE managed-desktop assistant subprocess for this
+  // server's own sessions. Deliberately NO scope fences — the warm child is
+  // not business data (no payload in, no data out), it binds no session, and
+  // adoption is fingerprint-gated per send; a stale caller must not be able
+  // to break it, and it must not break the caller either. Best-effort: any
+  // failure is swallowed (logged) and the next send spawns cold.
+  server.handle(RPC_CHANNELS.sessions.PREWARM_AGENT, async () => {
+    try {
+      sessionManager.prewarmManagedDesktopAssistant()
+    } catch (error) {
+      log.warn(`assistant subprocess prewarm failed (continuing): ${error instanceof Error ? error.message : error}`)
+    }
   })
 
   // Dedicated, trusted creation path for the renderer Edit Popover session.

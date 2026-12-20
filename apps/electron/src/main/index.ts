@@ -107,6 +107,8 @@ import { ensureToolIcons, ensurePresetThemes } from '@polo-ai/shared/config'
 import { setBundledAssetsRoot } from '@polo-ai/shared/utils'
 import { initializeBackendHostRuntime } from '@polo-ai/shared/agent/backend'
 import { setPowerShellValidatorRoot } from '@polo-ai/shared/agent'
+// POO-438: the warm assistant subprocess slot must not outlive the app.
+import { disposeWarmPiSubprocess } from '@polo-ai/shared/agent/pi-warm-process'
 import { handleDeepLink } from './deep-link'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { findDeepLinkArgument } from './deep-link-argv'
@@ -1797,6 +1799,10 @@ app.on('will-quit', () => {
 })
 app.on('before-quit', (event) => {
   if (beforeQuitCleanup.isExitAllowed()) return
+  // POO-438: kill the prewarmed assistant subprocess on every quit path —
+  // synchronous, cannot cancel the quit, and must run before the
+  // sessionManager-less early return below.
+  disposeWarmPiSubprocess()
   const mustStopLocalApps = hasLocalAppRuntimeManager()
   if (!sessionManager && !mustStopLocalApps) {
     windowManager?.setAppQuitting(true)

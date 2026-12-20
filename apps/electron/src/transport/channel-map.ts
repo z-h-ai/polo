@@ -31,6 +31,11 @@ export const CHANNEL_MAP = {
   markAllSessionsRead: invoke(RPC_CHANNELS.sessions.MARK_ALL_READ),
   getSessionMessages: invoke(RPC_CHANNELS.sessions.GET_MESSAGES),
   createSession: invoke(RPC_CHANNELS.sessions.CREATE),
+  // POO-438: fire-and-forget prewarm of ONE managed-desktop assistant
+  // subprocess — the renderer calls it when a project's new-conversation
+  // page mounts; the server side swallows every failure (best-effort by
+  // design).
+  prewarmAgent: invoke(RPC_CHANNELS.sessions.PREWARM_AGENT),
   createEditPopoverSession: invoke(RPC_CHANNELS.sessions.CREATE_EDIT_POPOVER_SESSION),
   deleteSession: invoke(RPC_CHANNELS.sessions.DELETE),
   sendMessage: invoke(RPC_CHANNELS.sessions.SEND_MESSAGE),
