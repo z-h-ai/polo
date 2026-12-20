@@ -1298,7 +1298,15 @@ export function NavigationProvider({
                     // answers latch the banner, the draft stays recoverable.
                     onApplySendFailure?.(session.id, error, parsed.params.input!, sendAttempt)
                     if (callbackId) {
-                      reportActionError(classifyActionCode(error), error)
+                      if (classifyActionCode(error) === 'rate_limited') {
+                        reportActionError('rate_limited', error)
+                      } else {
+                        // POO-433 (review L-A): internal_error carries the
+                        // fixed wire copy — the raw error text only goes to
+                        // the log, never to the third-party page.
+                        console.error('[Navigation] initial deep-link send failed:', error)
+                        reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+                      }
                     } else {
                       console.warn('[Navigation] Failed to send initial deep-link message:', error)
                     }

@@ -46,7 +46,7 @@ function sidebarMenuUrl(): string {
   return 'poloai://action/new-session?window=focused'
 }
 
-async function openUrlViaHandler(url: string, options?: { origin?: 'internal' }): Promise<{ pushed: SentMessage[]; createdInitialDeepLink: string | undefined }> {
+async function openUrlViaHandler(url: string, options?: { origin?: 'internal' }): Promise<{ pushed: SentMessage[]; createdInitialDeepLink: string | undefined; createdInitialDeepLinkOrigin: 'external' | 'internal' | undefined }> {
   const handlers = new Map<string, HandlerFn>()
   const pushed: SentMessage[] = []
 
@@ -69,6 +69,7 @@ async function openUrlViaHandler(url: string, options?: { origin?: 'internal' })
   }
 
   let createdInitialDeepLink: string | undefined
+  let createdInitialDeepLinkOrigin: 'external' | 'internal' | undefined
   const window = {
     isMinimized: () => false,
     restore: () => {},
@@ -88,9 +89,10 @@ async function openUrlViaHandler(url: string, options?: { origin?: 'internal' })
     getWorkspaceForWindow: () => 'ws-1',
     getClientIdForWindow: (webContentsId: number) => webContentsId === 22 ? 'client-1' : undefined,
     // window=focused links (SidebarMenu「新窗口新对话」) create a new window
-    // carrying the deep link verbatim.
-    createWindow: (createOptions: { initialDeepLink?: string }) => {
+    // carrying the deep link AND its origin verbatim.
+    createWindow: (createOptions: { initialDeepLink?: string; initialDeepLinkOrigin?: 'external' | 'internal' }) => {
       createdInitialDeepLink = createOptions.initialDeepLink
+      createdInitialDeepLinkOrigin = createOptions.initialDeepLinkOrigin
       return { ...window, webContents: { ...window.webContents, id: 66 } }
     },
   } as unknown as WindowManager
@@ -120,7 +122,7 @@ async function openUrlViaHandler(url: string, options?: { origin?: 'internal' })
   if (!handler) throw new Error('OPEN_URL handler not registered')
 
   await handler({ clientId: 'client-1' }, url, options)
-  return { pushed, createdInitialDeepLink }
+  return { pushed, createdInitialDeepLink, createdInitialDeepLinkOrigin }
 }
 
 describe('OPEN_URL internal-origin deep links (POO-433)', () => {
@@ -137,11 +139,15 @@ describe('OPEN_URL internal-origin deep links (POO-433)', () => {
   })
 
   it('routes an internal deep link that carries no mode at all (SidebarMenu shape)', async () => {
-    const { createdInitialDeepLink } = await openUrlViaHandler(sidebarMenuUrl(), { origin: 'internal' })
+    const { createdInitialDeepLink, createdInitialDeepLinkOrigin } = await openUrlViaHandler(sidebarMenuUrl(), { origin: 'internal' })
 
     // window=focused opens a NEW window whose initial deep link is the URL
-    // verbatim (window param stripped as before).
+    // verbatim (window param stripped as before)…
     expect(createdInitialDeepLink).toBe('poloai://action/new-session')
+    // …and the INTERNAL origin rides along (review L-C): dropping it would
+    // make window-manager tag the payload 'external' and the new window's
+    // un-committed new-session would clamp an allow-all default down to ask.
+    expect(createdInitialDeepLinkOrigin).toBe('internal')
   })
 
   it('treats a missing second argument as external: markdown-content mode=allow-all is clamped to ask', async () => {

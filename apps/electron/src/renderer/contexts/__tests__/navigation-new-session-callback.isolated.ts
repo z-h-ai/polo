@@ -121,6 +121,7 @@ function visibleProjectRow() {
 function mountProvider(options?: {
   committedSpaceKind?: 'personal' | 'enterprise' | null
   pmListProjects?: (input: Record<string, unknown>) => Promise<unknown>
+  sendMessage?: (...args: unknown[]) => Promise<void>
 }): ReturnType<typeof getDefaultStore> {
   const store = getDefaultStore()
   receipts = []
@@ -131,7 +132,7 @@ function mountProvider(options?: {
     sendDeepLinkActionResult: (result: Receipt) => { receipts.push(result) },
     getSessions: async () => [],
     pmListProjects: options?.pmListProjects ?? (async () => ({ projects: [] })),
-    sendMessage: mock(async () => {}),
+    sendMessage: options?.sendMessage ?? mock(async () => {}),
   } as unknown as typeof window.electronAPI
   const onCreateSession = async (workspaceId: string, createOptions?: Record<string, unknown>) => {
     createSessionCalls.push({ workspaceId, options: createOptions ?? {} })
@@ -296,6 +297,40 @@ describe('navigation new-session callbackId receipt (POO-433)', () => {
     expect(receipts).toHaveLength(1)
     expect(receipts[0]).toEqual({ callbackId: CALLBACK_ID, sessionId: 'session-new' })
   })
+
+  it('UN-committed space + callbackId + first auto-send FAILS: internal_error carries the FIXED wire copy (review L-A)', async () => {
+    mountProvider({
+      committedSpaceKind: null,
+      sendMessage: mock(async () => { throw new Error('boom raw transport detail') }),
+    })
+    const consoleErrors: unknown[][] = []
+    const originalConsoleError = console.error
+    console.error = (...args: unknown[]) => { consoleErrors.push(args) }
+
+    try {
+      await dispatchRoute(
+        `action/new-session?input=hi&send=true&mode=allow-all&callbackId=${CALLBACK_ID}`,
+        400,
+      )
+    } finally {
+      console.error = originalConsoleError
+    }
+
+    // The session was still created (the send is the failing step): receipt #1
+    // is the session ack, receipt #2 the send-failure error.
+    expect(createSessionCalls).toHaveLength(1)
+    expect(receipts).toHaveLength(2)
+    expect(receipts[0]).toEqual({ callbackId: CALLBACK_ID, sessionId: 'session-new' })
+    const receipt = receipts[1]!
+    expect(receipt.callbackId).toBe(CALLBACK_ID)
+    expect(receipt.error?.code).toBe('internal_error')
+    // Review L-A: the raw send error text NEVER travels to the page…
+    expect(receipt.error?.message).toBe(INTERNAL_ERROR_MESSAGE)
+    expect(receipt.error?.message).not.toContain('boom raw transport detail')
+    // …it went to the log instead.
+    expect(consoleErrors.some(args => String(args.flat().join(' ')).includes('boom raw transport detail'))).toBe(true)
+  })
+
   it('committed space INSIDE the project tab: in-project-empty also answers awaiting_user (review regression)', async () => {
     const store = mountProvider({
       pmListProjects: async () => { throw new Error('should not read the directory from an active project') },

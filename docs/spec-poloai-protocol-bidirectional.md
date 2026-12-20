@@ -252,7 +252,7 @@ Web App 收到 ack + 流式事件
 ### 4.4 `apps/electron/src/renderer/contexts/NavigationContext.tsx`
 
 - `handleActionNavigation()`：
-  - `new-session` 分支执行后，若 actionParams 带 callbackId，通过新 IPC `deeplink:action-result` 回报 `{ callbackId, sessionId }`；失败回报 error；已登录（已提交）空间不创建会话——落在项目空态时回报 `{ callbackId, status: 'awaiting_user' }`（无 sessionId，之后不会有事件，POO-433），没有可进入的项目回报 `action_unavailable`，路由过程抛错回报 `internal_error`；不带 callbackId 时行为与从前一致；
+  - `new-session` 分支执行后，若 actionParams 带 callbackId，通过新 IPC `deeplink:action-result` 回报 `{ callbackId, sessionId }`；失败回报 error；已登录（已提交）空间不创建会话——落在项目空态时回报 `{ callbackId, status: 'awaiting_user' }`（无 sessionId，之后不会有事件，POO-433），没有可进入的项目回报 `action_unavailable`，路由过程抛错回报 `internal_error`；**项目入口发布失败（enterProject 返回 null，POO-433 审查修正）同样回报 `action_unavailable`**——此时没有落在任何项目空态，绝不能回 `awaiting_user`；不带 callbackId 时行为与从前一致；
   - 新增 `send-message` 分支：校验后调用现有 `sendMessage` API，同样回报结果。
 
 ### 4.5 `packages/shared/src/protocol/`（channels / dto）
@@ -291,7 +291,7 @@ Web App 收到 ack + 流式事件
 
 - 链接带**显式 `mode`** 时按降级规则：协议来源的 URL 带 `allow-all` 或其规范名 `execute` **一律降级为 `ask`，不论是否带 `callbackId`，适用于 `new-session` 与 `set-mode`**（POO-433：降级在主进程 `handleDeepLink` 按来源判定，`window=` 新窗口同样生效）；
 - 链接**不带 `mode` 或 `mode` 非法**（缺失、空串、未知值如 `yolo`）时（POO-433 审查修正，未提交空间）：不再隐式继承出厂默认的完全访问——会话使用**用户自己的默认权限**（工作区默认 → 全局默认），但当该默认是完全访问（`allow-all`）时**降为 `ask`**（与显式 `allow-all` 的降级目标一致）；默认为 `safe` / `ask` 的用户不受影响；读取默认权限失败时也按 `ask` 处理。已提交空间不建会话（走项目空态路由），不受此条影响；
-- 应用内部派发（编辑弹层、侧栏「新窗口新对话」等——渲染层经 `openUrl(url, { origin: 'internal' })` **显式声明**的第一方 URL）不属于协议来源，既不降级也不适用默认权限上限；其余一切入口（系统 open-url、标签页 webview、对话内容里的 `poloai://` 链接、second-instance 参数）以及未声明 internal 的 `openUrl` 调用都按协议来源处理；
+- 应用内部派发（编辑弹层、侧栏「新窗口新对话」等——渲染层经 `openUrl(url, { origin: 'internal' })` **显式声明**的第一方 URL）不属于协议来源，既不降级也不适用默认权限上限；其余一切入口（系统 open-url、标签页 webview、应用窗口内导航、对话内容里的 `poloai://` 链接、second-instance 参数）以及未声明 internal 的 `openUrl` 调用都按协议来源处理；
 - 会话在宿主 UI 中正常可见（不使用 `hidden`），用户可随时接管、审批或终止。
 
 ### 5.5 Web App 侧校验建议（写入文档）
@@ -303,6 +303,7 @@ Web App 收到 ack + 流式事件
 
 - 不带 `callbackId`：解析、路由、执行全部走现有路径，除 §5.4 权限降级（POO-433）外行为一致；
 - **行为变化（POO-433 审查修正）**：旧的不带 `mode` 的 `new-session` 链接在**未提交空间**，对默认权限为完全访问（`allow-all`）的用户，会话权限从 `allow-all` 变为 `ask`；默认为 `safe` 的用户行为不变。带显式 `mode` 的链接不受影响（`allow-all`/`execute` 本就降为 `ask`）；
+- **行为变化（POO-433 审查修正）**：`internal_error` 的 `error.message` 改为固定文案（`The desktop client could not complete this action`）——原始错误文本（如目录读取失败详情）只进宿主日志，不再回给网页；错误码本身不变，接入方按既有 `onError(message)` 分支处理即可；
 - 旧版本桌面端收到带 `callbackId` 的 URL：多余查询参数被忽略，退化为单向（Web App 收不到回调即知宿主不支持，文档建议加超时探测）；
 - 旧版本 Web App 收到带 `status: 'awaiting_user'` 的 ack（POO-433）：既有接入方只读 `result.sessionId`（缺席则保持原值），不会报错；**收到该状态即应结束等待**（之后不会有任何事件）——若封装在 ack 之后仍继续等待事件，会一直等到自身的超时；
 - `POLO_AI_DEEPLINK_SCHEME` 环境变量多实例机制不受影响。

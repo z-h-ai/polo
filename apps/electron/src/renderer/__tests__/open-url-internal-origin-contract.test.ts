@@ -1,19 +1,26 @@
 /**
- * POO-433 (BUG-002) — source contract: `origin: 'internal'` on
- * `window.electronAPI.openUrl(url, { origin: 'internal' })` is the one switch
- * that exempts a poloai:// URL from the protocol-source permission clamp in
- * main's handleDeepLink. It is only meaningful for URLs THE APP ITSELF
- * assembled (new-session links the renderer builds — today: the EditPopover
- * mode picker, the sidebar「新窗口新对话」, the playground sample prompt).
- * Externally given URLs passed through (markdown links, webview fallbacks,
- * OAuth/share/admin URLs) must stay unlabeled — the OPEN_URL handler treats a
- * missing/unknown origin as external and clamps mode=allow-all/execute to ask.
+ * POO-433 (BUG-002) — source contract for the protocol-source permission
+ * clamp. `origin: 'internal'` is the one switch that exempts a poloai:// URL
+ * from the clamp in main's handleDeepLink, so every way it can reach the
+ * handler is pinned here:
  *
- * This scan pins the EXACT set of internal call sites across the renderer and
- * packages/ui non-test sources. A new `origin: 'internal'` call site (or a
- * moved one) must update ALLOWED_INTERNAL_OPEN_URL_FILES here explicitly —
- * that review friction is the point: every new internal claim is a decision
- * to keep full access for some link, and it must be one the app assembled.
+ *   1. `origin: 'internal'` literals anywhere in non-test code (not just
+ *      openUrl(...) call sites — an options object built in a variable, an
+ *      aliased helper, anything) must sit in the allow list;
+ *   2. direct references to `RPC_CHANNELS.shell.OPEN_URL` (a hand-rolled
+ *      `client.invoke(...)` could smuggle `{ origin: 'internal' }` past the
+ *      renderer) must sit in the allow list;
+ *   3. `handleDeepLink(...)` calls under apps/electron/src/main whose
+ *      argument list names `origin` must sit in the allow list.
+ *
+ * Allow list: the app-assembled new-session dispatch points (EditPopover,
+ * SidebarMenu「新窗口新对话」, the playground sample prompt), the OPEN_URL RPC
+ * handler (the only code allowed to FORWARD the renderer's flag), plus the
+ * two structural exceptions documented below (the transport channel-map entry
+ * that IS the sanctioned proxy mapping, and handleDeepLink's own declaration).
+ * A new entry must update this test explicitly — that review friction is the
+ * point: every new internal claim is a decision to keep full access for some
+ * link, and it must be one the app assembled.
  *
  * Run per-file: `bun test ./apps/electron/src/renderer/__tests__/open-url-internal-origin-contract.test.ts`
  */
@@ -22,15 +29,27 @@ import { describe, expect, it } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const RENDERER_DIR = join(import.meta.dir, '..')
-const UI_DIR = join(import.meta.dir, '../../../../../packages/ui/src')
+const REPO_ROOT = join(import.meta.dir, '../../../../..')
+const SCAN_DIRS = [
+  join(REPO_ROOT, 'apps/electron/src'),
+  join(REPO_ROOT, 'packages/ui/src'),
+]
 
-/** The app-assembled new-session dispatch points (see the header comment). */
-const ALLOWED_INTERNAL_OPEN_URL_FILES = [
-  'apps/electron/src/renderer/components/ui/EditPopover.tsx',
-  'apps/electron/src/renderer/components/app-shell/SidebarMenu.tsx',
-  'apps/electron/src/renderer/playground/registry/browser-ui.tsx',
-].map(relative => join(import.meta.dir, '../../../../..', relative))
+const EDIT_POPOVER = join(REPO_ROOT, 'apps/electron/src/renderer/components/ui/EditPopover.tsx')
+const SIDEBAR_MENU = join(REPO_ROOT, 'apps/electron/src/renderer/components/app-shell/SidebarMenu.tsx')
+const BROWSER_UI = join(REPO_ROOT, 'apps/electron/src/renderer/playground/registry/browser-ui.tsx')
+const OPEN_URL_HANDLER = join(REPO_ROOT, 'apps/electron/src/main/handlers/system.ts')
+/** Structural exception: the transport entry that IS the sanctioned proxy mapping. */
+const OPEN_URL_CHANNEL_MAP = join(REPO_ROOT, 'apps/electron/src/transport/channel-map.ts')
+/** Structural exception: handleDeepLink's own declaration names `origin` in its signature. */
+const DEEP_LINK_MODULE = join(REPO_ROOT, 'apps/electron/src/main/deep-link.ts')
+
+const ALLOWED_INTERNAL_ORIGIN_FILES = [EDIT_POPOVER, SIDEBAR_MENU, BROWSER_UI, OPEN_URL_HANDLER]
+const ALLOWED_OPEN_URL_CHANNEL_FILES = [OPEN_URL_CHANNEL_MAP, OPEN_URL_HANDLER]
+// The handler forwards a `deepLinkOrigin` VARIABLE (already vetted by the
+// literal scan above) — an inline `origin` in a handleDeepLink call anywhere
+// else is flagged.
+const ALLOWED_HANDLE_DEEP_LINK_ORIGIN_FILES = [DEEP_LINK_MODULE]
 
 function walk(dir: string, acc: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
@@ -49,10 +68,22 @@ function walk(dir: string, acc: string[] = []): string[] {
   return acc
 }
 
-/** Extract the argument text of every `openUrl(...)` call via paren balance. */
-function openUrlArgumentSpans(source: string): string[] {
+/**
+ * Strip comments so a doc comment MENTIONING `origin: 'internal'` is not
+ * mistaken for a claim. Heuristic (documented): block comments go first;
+ * line comments start at a `//` NOT preceded by `:` (so `https://…` in a
+ * string survives).
+ */
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/([^:])\/\/[^\n]*/g, '$1')
+}
+
+/** Argument text of every `name(...)` call/declaration via paren balance. */
+function callArgumentSpans(source: string, name: string): string[] {
   const spans: string[] = []
-  const callPattern = /\bopenUrl\s*\(/g
+  const callPattern = new RegExp(`\\b${name}\\s*\\(`, 'g')
   for (const match of source.matchAll(callPattern)) {
     let depth = 1
     let index = match.index + match[0].length
@@ -68,28 +99,68 @@ function openUrlArgumentSpans(source: string): string[] {
   return spans
 }
 
-describe('POO-433: openUrl origin internal call sites (source contract)', () => {
-  it('renderer + packages/ui declare origin internal in exactly the allowed files', () => {
-    const offenders: string[] = []
-    const internalFiles = new Set<string>()
-    const repoRoot = join(import.meta.dir, '../../../../..')
-    for (const file of [...walk(RENDERER_DIR), ...walk(UI_DIR)]) {
-      const source = readFileSync(file, 'utf8')
-      const internalCalls = openUrlArgumentSpans(source)
-        .filter(args => /origin:\s*['"]internal['"]/.test(args))
-      if (internalCalls.length === 0) continue
-      internalFiles.add(file)
-      if (!ALLOWED_INTERNAL_OPEN_URL_FILES.includes(file)) {
-        offenders.push(`${file.replace(repoRoot, '')} (${internalCalls.length} internal openUrl call(s) not in the allow list)`)
-      }
+interface Violation {
+  file: string
+  kind: string
+}
+
+function scan(): Violation[] {
+  const violations: Violation[] = []
+  for (const file of SCAN_DIRS.flatMap(dir => walk(dir))) {
+    const code = stripComments(readFileSync(file, 'utf8'))
+
+    if (/\borigin:\s*['"]internal['"]/.test(code) && !ALLOWED_INTERNAL_ORIGIN_FILES.includes(file)) {
+      violations.push({ file, kind: 'origin: \'internal\' literal outside the allow list' })
     }
 
-    expect(offenders).toEqual([])
+    if (/RPC_CHANNELS\.shell\.OPEN_URL\b/.test(code) && !ALLOWED_OPEN_URL_CHANNEL_FILES.includes(file)) {
+      violations.push({ file, kind: 'direct shell.OPEN_URL reference outside the allow list' })
+    }
 
-    // The allow list must also stay EXACT — a file that stopped dispatching
-    // internal URLs is removed from the list in the same change.
-    const missing = ALLOWED_INTERNAL_OPEN_URL_FILES.filter(expected => !internalFiles.has(expected))
-    expect(missing).toEqual([])
-    expect([...internalFiles].sort()).toEqual([...ALLOWED_INTERNAL_OPEN_URL_FILES].sort())
+    if (
+      file.startsWith(join(REPO_ROOT, 'apps/electron/src/main'))
+      && callArgumentSpans(code, 'handleDeepLink').some(args => /\borigin\b/.test(args))
+      && !ALLOWED_HANDLE_DEEP_LINK_ORIGIN_FILES.includes(file)
+    ) {
+      violations.push({ file, kind: 'handleDeepLink call passing an origin outside the allow list' })
+    }
+  }
+  return violations
+}
+
+function expectAllowListExact(actual: Set<string>, expected: string[], label: string): string[] {
+  // The allow list must also stay EXACT — a file that stopped making the
+  // claim is removed from the list in the same change.
+  const missing = expected.filter(path => !actual.has(path))
+  if (missing.length > 0) {
+    return [`${label}: allow-list entries no longer making the claim → ${missing.map(p => p.replace(REPO_ROOT, '')).join(', ')}`]
+  }
+  return []
+}
+
+describe('POO-433: internal-origin claims are pinned to the allow list (source contract)', () => {
+  it('origin literals, shell.OPEN_URL references and handleDeepLink origins all sit in the allow lists', () => {
+    const violations = scan()
+    expect(violations.map(v => `${v.file.replace(REPO_ROOT, '')} → ${v.kind}`)).toEqual([])
+
+    // Exactness checks (only meaningful when there are no violations above).
+    const internalOriginFiles = new Set<string>()
+    const openUrlChannelFiles = new Set<string>()
+    const handleDeepLinkOriginFiles = new Set<string>()
+    for (const file of SCAN_DIRS.flatMap(dir => walk(dir))) {
+      const code = stripComments(readFileSync(file, 'utf8'))
+      if (/\borigin:\s*['"]internal['"]/.test(code)) internalOriginFiles.add(file)
+      if (/RPC_CHANNELS\.shell\.OPEN_URL\b/.test(code)) openUrlChannelFiles.add(file)
+      if (
+        file.startsWith(join(REPO_ROOT, 'apps/electron/src/main'))
+        && callArgumentSpans(code, 'handleDeepLink').some(args => /\borigin\b/.test(args))
+      ) handleDeepLinkOriginFiles.add(file)
+    }
+    const exactness = [
+      ...expectAllowListExact(internalOriginFiles, ALLOWED_INTERNAL_ORIGIN_FILES, 'origin literals'),
+      ...expectAllowListExact(openUrlChannelFiles, ALLOWED_OPEN_URL_CHANNEL_FILES, 'shell.OPEN_URL references'),
+      ...expectAllowListExact(handleDeepLinkOriginFiles, ALLOWED_HANDLE_DEEP_LINK_ORIGIN_FILES, 'handleDeepLink origins'),
+    ]
+    expect(exactness).toEqual([])
   })
 })

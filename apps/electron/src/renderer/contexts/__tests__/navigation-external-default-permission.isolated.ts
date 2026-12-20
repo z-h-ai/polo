@@ -53,20 +53,27 @@ const { projectEmptyPrefillAtom } = await import('@/atoms/project-entry')
 
 let createSessionCalls: Array<{ workspaceId: string; options: Record<string, unknown> }> = []
 let deepLinkNavListener: ((nav: Record<string, unknown>) => void) | null = null
+let receipts: Array<Record<string, unknown>> = []
+/** Set by mountProvider when it renders with isReady:false — flips the SAME
+ * provider instance back to ready (the pending-navigation replay). */
+let rerenderReadyRef: (() => void) | null = null
 
 function mountProvider(options?: {
   getWorkspaceSettings?: () => Promise<unknown>
+  isReady?: boolean
 }): ReturnType<typeof getDefaultStore> {
   const store = getDefaultStore()
   createSessionCalls = []
   deepLinkNavListener = null
+  receipts = []
+  rerenderReadyRef = null
   window.electronAPI = {
     ...window.electronAPI,
     onDeepLinkNavigate: (cb: (nav: Record<string, unknown>) => void) => {
       deepLinkNavListener = cb
       return () => {}
     },
-    sendDeepLinkActionResult: () => {},
+    sendDeepLinkActionResult: (result: Record<string, unknown>) => { receipts.push(result) },
     getSessions: async () => [],
     getWorkspaceSettings: options?.getWorkspaceSettings ?? (async () => ({ permissionMode: 'allow-all' })),
     sendMessage: mock(async () => {}),
@@ -78,15 +85,23 @@ function mountProvider(options?: {
   // UN-committed space: only here does the legacy direct creation run.
   store.set(committedSpaceKindAtom, null)
   store.set(activeTabIdAtom, 'some-other-tab')
-  render(createElement(I18nextProvider, {
+  const isReady = options?.isReady ?? true
+  const providerElement = (ready: boolean) => createElement(I18nextProvider, {
     i18n,
     children: createElement(NavigationProvider, {
       workspaceId: 'ws-1',
       workspaceSlug: 'ws',
       onCreateSession: onCreateSession as never,
+      isReady: ready,
       children: null,
     }),
-  }))
+  })
+  const { rerender } = render(providerElement(isReady))
+  if (!isReady) {
+    // L-C③: the SAME mounted provider flips to ready — the queued deep link
+    // replays through the pending-navigation effect with its options intact.
+    rerenderReadyRef = () => rerender(providerElement(true))
+  }
   return store
 }
 
@@ -193,5 +208,35 @@ describe('external new-session links without a mode are capped at ask (POO-433 r
     await dispatchInAppRoute('action/new-session?input=hi')
 
     expect(createdPermissionMode()).toBeUndefined()
+  })
+
+  it('external + callbackId + NO mode → permissionMode ask AND the session ack (review L-C②)', async () => {
+    mountProvider()
+
+    await dispatchNav(newSessionNav({
+      actionParams: { input: 'hi', callbackId: 'cb-12345678' },
+      origin: 'external',
+    }))
+
+    // The clamp applies in the callbackId branch too…
+    expect(createdPermissionMode()).toBe('ask')
+    // …and the action still reports its session.
+    expect(receipts).toEqual([{ callbackId: 'cb-12345678', sessionId: 'session-new' }])
+  })
+
+  it('external + no mode arriving BEFORE the renderer is ready: the pending replay keeps the origin (review L-C③)', async () => {
+    mountProvider({ isReady: false })
+
+    await dispatchNav(newSessionNav({ actionParams: { input: 'hi' }, origin: 'external' }), 60)
+    // Not ready yet — the deep link is QUEUED, nothing created.
+    expect(createSessionCalls).toHaveLength(0)
+
+    // The same mounted provider becomes ready; the queued entry replays.
+    rerenderReadyRef!()
+    await new Promise(resolve => setTimeout(resolve, 120))
+
+    // If the replay dropped the origin, this would be undefined (no clamp) —
+    // 'ask' proves the 'external' marker survived the pending round-trip.
+    expect(createdPermissionMode()).toBe('ask')
   })
 })
