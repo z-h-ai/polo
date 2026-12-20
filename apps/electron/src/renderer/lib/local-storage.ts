@@ -60,6 +60,11 @@ export const KEYS = {
   // What's New
   whatsNewLastSeenVersion: 'whats-new-last-seen-version',
 
+  // Update checker (POO-391 U6) — the version already surfaced by the
+  //「发现新版本」startup notice; read/written raw via hooks/useUpdateChecker.ts
+  // so the notice fires once per version across app restarts
+  updateAvailableNoticeVersion: 'polo.updateAvailableNotice.version',
+
   // Home onboarding guide (POO-430 U1) — one-shot dismissal/ack state, see
   // lib/home-onboarding.ts (same pattern as whatsNewLastSeenVersion above)
   homeOnboardingGuide: 'home-onboarding-guide',

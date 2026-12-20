@@ -21,6 +21,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import { getRaw, KEYS, setRaw } from '../lib/local-storage'
 import type { UpdateInfo } from '../../shared/types'
 
 interface UseUpdateCheckerResult {
@@ -121,24 +122,18 @@ export function resolveManualCheckOutcome(info: UpdateInfo): ManualCheckOutcome 
 // ── module-level renderer state (survives page switches, per app run) ────────
 
 // Review-B (spec §3.9「同一版本只提醒一次」): the noticed version persists in
-// the renderer-layer localStorage so the corner「发现新版本」notice fires once
-// per version ACROSS app restarts, not once per run.
-const AVAILABLE_NOTICE_STORAGE_KEY = 'polo.updateAvailableNotice.version'
+// the renderer-layer localStorage (via the centralized local-storage util, so
+// the key is registered in KEYS instead of a hook-local magic string) and the
+// corner「发现新版本」notice fires once per version ACROSS app restarts, not
+// once per run.
+const AVAILABLE_NOTICE_STORAGE_KEY = KEYS.updateAvailableNoticeVersion
 
 function readNoticedUpdateVersion(): string | null {
-  try {
-    return window.localStorage.getItem(AVAILABLE_NOTICE_STORAGE_KEY)
-  } catch {
-    return null // storage unavailable (private mode, hardened webviews)
-  }
+  return getRaw(AVAILABLE_NOTICE_STORAGE_KEY)
 }
 
 function markUpdateVersionNoticed(version: string): void {
-  try {
-    window.localStorage.setItem(AVAILABLE_NOTICE_STORAGE_KEY, version)
-  } catch {
-    // Ignore — the notice degrades to once-per-run, never to spamming.
-  }
+  setRaw(AVAILABLE_NOTICE_STORAGE_KEY, version)
 }
 
 // Review-B: the corner notice is the STARTUP auto-check's feedback channel.

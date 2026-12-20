@@ -3,7 +3,8 @@
  * 只提醒一次」). The REAL useUpdateChecker hook is mounted on a probe with
  * electronAPI doubles:
  * - the STARTUP auto-check's discovery toasts once, and the noticed version
- *   persists in localStorage (key `polo.updateAvailableNotice.version`) so a
+ *   persists in localStorage (key `craft-polo.updateAvailableNotice.version`,
+ *   the centralized-KEYS form of `polo.updateAvailableNotice.version`) so a
  *   remount — a stand-in for the next app start — never re-toasts it;
  * - a NEW version toasts again;
  * - a broadcast arriving while a manual check is in flight (About page /
@@ -31,6 +32,11 @@ mock.module('sonner', () => ({
 
 const { i18n, setupI18n } = await import('@polo-ai/shared/i18n')
 setupI18n()
+
+// The noticed-version key as the hook actually stores it (the local-storage
+// util prefixes registered KEYS with 'craft-').
+const { getKeyString, KEYS } = await import('../../lib/local-storage')
+const NOTICE_STORAGE_KEY = getKeyString(KEYS.updateAvailableNoticeVersion)
 
 // ── electronAPI double ───────────────────────────────────────────────────────
 type UpdateInfoShape = { available: boolean; downloadState: string; latestVersion: string | null; downloadProgress?: number }
@@ -103,7 +109,7 @@ describe('「发现新版本」corner notice (review-B: startup-only, once per v
     mount()
     await waitFor(() => expect(noticeCalls()).toHaveLength(1))
     expect(noticeCalls()[0]).toBe(i18n.t('settings.about.updateAvailableNotice', { version: '9.9.9' }))
-    expect(window.localStorage.getItem('polo.updateAvailableNotice.version')).toBe('9.9.9')
+    expect(window.localStorage.getItem(NOTICE_STORAGE_KEY)).toBe('9.9.9')
 
     // A re-broadcast of the SAME version in this run stays silent too.
     await fireBroadcast(AVAILABLE_V9)
@@ -112,7 +118,7 @@ describe('「发现新版本」corner notice (review-B: startup-only, once per v
   })
 
   it('a remount (next app start) does not re-toast the noticed version', async () => {
-    window.localStorage.setItem('polo.updateAvailableNotice.version', '9.9.9')
+    window.localStorage.setItem(NOTICE_STORAGE_KEY, '9.9.9')
     initialInfo = AVAILABLE_V9
     mount()
     await waitFor(() => expect(hookResult).not.toBeNull())
@@ -122,12 +128,12 @@ describe('「发现新版本」corner notice (review-B: startup-only, once per v
   })
 
   it('a NEW version toasts again', async () => {
-    window.localStorage.setItem('polo.updateAvailableNotice.version', '9.9.9')
+    window.localStorage.setItem(NOTICE_STORAGE_KEY, '9.9.9')
     initialInfo = AVAILABLE_V10
     mount()
     await waitFor(() => expect(noticeCalls()).toHaveLength(1))
     expect(noticeCalls()[0]).toContain('10.0.0')
-    expect(window.localStorage.getItem('polo.updateAvailableNotice.version')).toBe('10.0.0')
+    expect(window.localStorage.getItem(NOTICE_STORAGE_KEY)).toBe('10.0.0')
     cleanup()
   })
 
@@ -143,7 +149,7 @@ describe('「发现新版本」corner notice (review-B: startup-only, once per v
     expect(noticeCalls()).toHaveLength(0)
     // The suppressed version is NOT marked — a later startup check may still
     // tell the user about it.
-    expect(window.localStorage.getItem('polo.updateAvailableNotice.version')).toBeNull()
+    expect(window.localStorage.getItem(NOTICE_STORAGE_KEY)).toBeNull()
     cleanup()
   })
 })
