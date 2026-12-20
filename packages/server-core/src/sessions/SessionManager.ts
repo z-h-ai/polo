@@ -1060,6 +1060,15 @@ interface ManagedSession {
   isProcessing: boolean
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
   stopRequested?: boolean
+  /**
+   * POO-439: title generation deferred OFF the send path. sendMessage only
+   * registers the pending generation; the first streamed text of the turn
+   * (or, when the turn never streams text, the turn's end in
+   * onProcessingStopped) consumes it — exactly once per turn — so the title
+   * request no longer races the first token for the model/admission slot.
+   * Runtime-only, never persisted (pickSessionFields whitelist).
+   */
+  pendingTitleGeneration?: { userMessage: string }
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
@@ -11623,9 +11632,14 @@ export class SessionManager implements ISessionManager {
               title: initialTitle,
             }, managed.workspace.id)
 
-            // Generate AI title asynchronously using agent's SDK
-            // (waits briefly for agent creation if needed)
-            this.generateTitle(managed, message)
+            // POO-439: register the AI title as PENDING instead of firing it
+            // here. Firing at send time raced the first token for the model
+            // and the billing admission slot, slowing down first paint. The
+            // pending generation is consumed once per turn — at the turn's
+            // first streamed text, or at the turn's end when no text ever
+            // arrived (see consumePendingTitleGeneration). The truncated
+            // initial title above remains the fallback if generation fails.
+            managed.pendingTitleGeneration = { userMessage: message }
           }
         }
 
@@ -12988,6 +13002,11 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-439 fallback timing: a turn that never streamed any text still gets
+    // its deferred AI title at the turn's end (no-op when the first-text
+    // trigger already consumed it — consumePendingTitleGeneration is
+    // exactly-once per turn).
+    this.consumePendingTitleGeneration(managed)
     // POO-424: a turn that did not complete normally leaves its in-flight
     // billing runs interrupted — close them so they stop occupying the
     // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
@@ -16781,6 +16800,22 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-439: consume the deferred title generation — at most once per turn.
+   * Called from the turn's first streamed text (processEvent text_delta) and,
+   * as the fallback for a turn that never streamed text, from
+   * onProcessingStopped. Clearing the flag BEFORE firing keeps the trigger
+   * exactly-once even if both paths race. Failure inside generateTitle is
+   * already swallowed there (no retry; the truncated initial title stays).
+   */
+  private consumePendingTitleGeneration(managed: ManagedSession): void {
+    const pending = managed.pendingTitleGeneration
+    if (!pending) return
+    managed.pendingTitleGeneration = undefined
+    sessionLog.info(`Triggering deferred title generation for session ${managed.id}`)
+    void this.generateTitle(managed, pending.userMessage)
+  }
+
+  /**
    * Generate an AI title for a session from the user's first message.
    * Uses the agent's generateTitle() method which handles provider-specific SDK calls.
    * If no agent exists, creates a temporary one using the session's connection.
@@ -16944,6 +16979,10 @@ export class SessionManager implements ISessionManager {
 
     switch (event.type) {
       case 'text_delta':
+        // POO-439: the turn's first streamed text releases the title
+        // generation that sendMessage deferred (once per turn) — it runs
+        // only AFTER the first token is already on its way to the renderer.
+        this.consumePendingTitleGeneration(managed)
         managed.streamingText += event.text
         // Queue delta for batched sending (performance: reduces IPC from 50+/sec to ~20/sec)
         this.queueDelta(sessionId, workspaceId, event.text, event.turnId)
