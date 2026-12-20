@@ -270,6 +270,21 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
       if (!next || typeof next !== 'object' || Array.isArray(next)) {
         throw new Error('Preferences must be a JSON object')
       }
+      // POO-391 review-C: loadPreferences() swallows a read/parse failure and
+      // answers {} (its other callers want a best-effort read). HERE that
+      // fallback would degrade this merge write into a whole-file replacement
+      // of a corrupt stored file — detect the case and refuse the write.
+      const path = getPreferencesPath()
+      if (existsSync(path)) {
+        try {
+          JSON.parse(readFileSync(path, 'utf-8'))
+        } catch (cause) {
+          return {
+            success: false,
+            error: `Stored preferences file at ${path} is unreadable or corrupt; refusing the merge write: ${cause instanceof Error ? cause.message : String(cause)}`,
+          }
+        }
+      }
       const current = loadPreferences()
       const merged: Record<string, unknown> = { ...current }
       for (const [key, value] of Object.entries(next)) {
@@ -279,7 +294,6 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
           merged[key] = value
         }
       }
-      const path = getPreferencesPath()
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(path, JSON.stringify(merged, null, 2), 'utf-8')
       return { success: true }

@@ -34,7 +34,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Button } from '@/components/ui/button'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
-import { routes } from '@/lib/navigate'
+import { navigate, routes } from '@/lib/navigate'
 import { Spinner } from '@polo-ai/ui'
 import {
   DEFAULT_CYCLABLE_PERMISSION_MODES,
@@ -42,7 +42,7 @@ import {
 } from '@polo-ai/shared/agent/modes'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import type { NetworkProxySettings } from '../../../shared/types'
-import { isValidSettingsSubpage } from '../../../shared/settings-registry'
+import { getSettingsPageScope, isValidSettingsSubpage } from '../../../shared/settings-registry'
 import { SETTINGS_TAB_ID } from '../../../shared/tab-browser-types'
 
 import {
@@ -55,7 +55,7 @@ import {
 } from '@/components/settings'
 import { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom, workspacePermissionDefaultsRefresherAtom } from '@/atoms/app-settings'
 import { settingsLeaveGuardAtom, settingsTabDrilledAtom, type SettingsLeaveIntent } from '@/atoms/settings-navigation'
-import { settingsTabSubpageAtom } from '@/atoms/tab-browser'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useOptionalTabShell } from '@/context/TabShellContext'
 import { useTheme } from '@/context/ThemeContext'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
@@ -131,7 +131,7 @@ export default function AppSettingsPage() {
   const { t } = useTranslation()
   const store = useStore()
   const tabShell = useOptionalTabShell()
-  const { setMode, setColorTheme, setFont } = useTheme()
+  const { setThemePreferences } = useTheme()
   const appShell = useOptionalAppShellContext()
 
   // Power state
@@ -147,8 +147,10 @@ export default function AppSettingsPage() {
   const [savedProxyForm, setSavedProxyForm] = useState<ProxyFormState>(EMPTY_PROXY_FORM)
   const [proxyError, setProxyError] = useState<string | undefined>()
   const [isSavingProxy, setIsSavingProxy] = useState(false)
-  // Until the stored settings arrive the draft sync must not run: the
-  // initial EMPTY↔EMPTY mount would wipe a draft parked by a previous mount.
+  // Until a SUCCESSFUL load the draft sync must not run: the initial
+  // EMPTY↔EMPTY mount would wipe a draft parked by a previous mount, and a
+  // FAILED load leaves form and saved values empty — clearing the draft
+  // there would drop unsaved edits that are still parked (review-C).
   const [proxyHydrated, setProxyHydrated] = useState(false)
 
   // Restore defaults
@@ -171,7 +173,9 @@ export default function AppSettingsPage() {
   const savedProxyFormRef = useRef(savedProxyForm)
   savedProxyFormRef.current = savedProxyForm
 
-  // Load settings on mount
+  // Load settings on mount. Only a SUCCESSFUL read enables the draft sync
+  // (review-C): with no electronAPI there is nothing to load and the empty
+  // form IS the truth, but a thrown read must leave the parked draft alone.
   const loadSettings = useCallback(async () => {
     if (!window.electronAPI) {
       setProxyHydrated(true)
@@ -191,10 +195,9 @@ export default function AppSettingsPage() {
       // 裁决 6: a draft parked by a previous mount wins over the saved form,
       // so the unsaved bar (重置/保存) reappears immediately.
       setProxyForm(proxyFormDraft ?? form)
+      setProxyHydrated(true)
     } catch (error) {
       console.error('Failed to load settings:', error)
-    } finally {
-      setProxyHydrated(true)
     }
   }, [])
 
@@ -287,7 +290,16 @@ export default function AppSettingsPage() {
       setLeaveGuard(null)
       const targetSubpage = leave.subpage ?? ''
       if (leave.kind === 'subpage' && isValidSettingsSubpage(targetSubpage)) {
-        store.set(settingsTabSubpageAtom, targetSubpage)
+        // review-C: replay through the page's public navigation instead of a
+        // bare subpage-atom write — the host's own handleSelect classifies
+        // assistant-scope categories (「打开助手面并导航」) and IGNORES them
+        // once inside a committed space; the navigate handler in TabShell
+        // opens/focuses the settings tab with the requested category.
+        const inCommittedSpace = store.get(committedSpaceKindAtom) !== null
+        const assistantScoped = getSettingsPageScope(targetSubpage) === 'assistant'
+        if (!(inCommittedSpace && assistantScoped)) {
+          navigate(routes.view.settings(targetSubpage))
+        }
       } else if (leave.kind === 'back') {
         store.set(settingsTabDrilledAtom, false)
       } else if (leave.kind === 'close') {
@@ -312,9 +324,14 @@ export default function AppSettingsPage() {
   }, [isProxyDirty, proxyLeaveGuard, setLeaveGuard])
 
   // 恢复默认设置: confirm → main process deletes the reset key set and runs
-  // its side effects (any failure rejects → resetFailed) → the renderer
-  // resets its own layers (theme mode/font/color theme, the active
-  // workspace's permission defaults, the three shared atoms) → resetDone.
+  // its side effects (hard failures reject → resetFailed; the login-item
+  // step is best-effort and comes back as warnings) → the renderer resets
+  // its own layers (theme mode/font/color theme, the active workspace's
+  // permission defaults) → resetDone. The `finally` re-reads this page's
+  // rows and forces the three shared atoms to the shipped defaults NO MATTER
+  // how the middle steps went: the config side of the reset already happened
+  // in the main process, so the UI must never keep claiming the old state
+  // (review-C M3).
   // Never touched: language, preferences.json, error reporting, remembered
   // grants, dismissed updates, auto-update, tab list.
   const handleResetDefaults = useCallback(async () => {
@@ -328,13 +345,17 @@ export default function AppSettingsPage() {
     if (!confirmed) return
     setIsResettingDefaults(true)
     try {
-      await window.electronAPI.resetSettingsDefaults()
+      // Typed as void in the protocol (shared/types.ts); the main process
+      // actually answers { ok: true, warnings } — read the warnings off the
+      // runtime value without widening the shared type.
+      const result = await window.electronAPI.resetSettingsDefaults() as unknown as { warnings?: string[] } | undefined
 
-      // Theme layer (same setters the appearance page uses): mode back to
-      // 跟随系统, font back to 系统, color theme back to the default preset.
-      setMode('system')
-      setFont('system')
-      setColorTheme('default')
+      // Theme layer: mode back to 跟随系统, font back to 系统, color theme
+      // back to the default preset — ONE merged write so the single save +
+      // broadcast carries all three NEW values (review-C H1: three single
+      // setters in the same tick each broadcast a half-old snapshot and the
+      // last one won, leaving mode/font at their old values).
+      setThemePreferences({ mode: 'system', colorTheme: 'default', font: 'system' })
 
       // Active workspace's permission defaults back to the shared constants
       // (same write path PermissionModeDefaultsSection uses), then let
@@ -348,12 +369,6 @@ export default function AppSettingsPage() {
         store.get(workspacePermissionDefaultsRefresherAtom)?.run()
       }
 
-      // Shared atoms (mirror the shipped config defaults; the notification
-      // master switch also gates the chat surfaces immediately).
-      setNotificationsEnabledInStore(true)
-      setInputSettingsInStore({ autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
-      setUiZoomLevelInStore(null)
-
       // This page's own rows land on their defaults too.
       setKeepAwakeEnabled(false)
       setLaunchAtLoginState(false)
@@ -363,13 +378,27 @@ export default function AppSettingsPage() {
       setProxyError(undefined)
 
       toast.success(t('settings.general.resetDone'))
+      // Partial failure (review-C M3): the reset came back with warnings —
+      // say so next to the success toast (only source today: the OS login
+      // item could not be unregistered).
+      if (result?.warnings?.length) {
+        toast.warning(t('settings.general.launchAtLoginFailed'))
+      }
     } catch (error) {
       console.error('Failed to reset settings:', error)
       toast.error(t('settings.general.resetFailed'))
     } finally {
+      // The rows follow the ACTUAL config (a late renderer step can fail
+      // while the config side already reset), and the shared atoms always
+      // land on the shipped defaults (review-C M3).
+      proxyFormDraft = null
+      await loadSettings()
+      setNotificationsEnabledInStore(true)
+      setInputSettingsInStore({ autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
+      setUiZoomLevelInStore(null)
       setIsResettingDefaults(false)
     }
-  }, [appShell, requestConfirm, setColorTheme, setFont, setMode, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, store, t])
+  }, [appShell, loadSettings, requestConfirm, setThemePreferences, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, store, t])
 
   return (
     <div className="h-full flex flex-col">

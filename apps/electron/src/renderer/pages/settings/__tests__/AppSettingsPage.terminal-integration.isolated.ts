@@ -56,6 +56,7 @@ mock.module('@/components/ui/button', () => ({
 mock.module('@/lib/navigate', () => ({
   TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { settings: () => '/settings/app' } },
+  navigate: () => {},
 }))
 mock.module('@/components/settings', () => ({
   SettingsCard: ({ children }: { children?: ReactNode }) =>

@@ -24,6 +24,13 @@ interface ThemeContextType {
   /** Set app-level default color theme */
   setColorTheme: (theme: string) => void
   setFont: (font: FontFamily) => void
+  /**
+   * Write all three app-level preferences in ONE step: one save, one
+   * broadcast, all three values new (POO-391 review-C H1 — calling the three
+   * single setters in a row broadcast a half-old snapshot each, and the last
+   * one won, so mode/font never actually restored).
+   */
+  setThemePreferences: (preferences: { mode: ThemeMode; colorTheme: string; font: FontFamily }) => void
 
   // Workspace-level theme override
   /** Active workspace ID (null if no workspace context) */
@@ -463,6 +470,22 @@ export function ThemeProvider({
     }
   }, [mode, colorTheme])
 
+  // POO-391 review-C H1: one merged write for surfaces that move all three
+  // preferences together (恢复默认设置). One save, ONE broadcast whose three
+  // values are all the new ones — never the per-setter sequence that made
+  // every listener apply three half-old snapshots (last one won).
+  const setThemePreferences = useCallback((preferences: { mode: ThemeMode; colorTheme: string; font: FontFamily }) => {
+    setModeState(preferences.mode)
+    setColorThemeState(preferences.colorTheme)
+    setFontState(preferences.font)
+    // An explicit「恢复默认」is a user action, exactly like the single
+    // setters treat an explicit change.
+    saveTheme({ ...preferences, isUserOverride: true })
+    if (!isExternalUpdate.current && window.electronAPI?.broadcastThemePreferences) {
+      window.electronAPI.broadcastThemePreferences({ ...preferences })
+    }
+  }, [])
+
   // Set workspace-specific color theme override
   const setWorkspaceColorTheme = useCallback((newTheme: string | null) => {
     if (!activeWorkspaceId) return
@@ -496,6 +519,7 @@ export function ThemeProvider({
         setMode,
         setColorTheme,
         setFont,
+        setThemePreferences,
 
         // Workspace-level theme override
         activeWorkspaceId,

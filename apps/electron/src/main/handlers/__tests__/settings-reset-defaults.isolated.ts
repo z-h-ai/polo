@@ -10,8 +10,12 @@
  *   arguments: keep-awake off, proxy off, login item off (skipped on
  *   unsupported platforms), UI zoom reset;
  * - the freshest input triple is pushed on `input:changed` `{ to: 'all' }`
- *   (same channel/payload as U3's write handlers);
- * - any failing step rejects the RPC (the renderer shows resetFailed).
+ *   (same channel/payload as U3's write handlers) — in `finally`, so even a
+ *   failing run delivers it (review-C M3);
+ * - a failing login-item write does NOT abort the remaining steps: it comes
+ *   back as a warning in `{ ok, warnings }` (review-C M3);
+ * - any OTHER failing step still rejects the RPC (the renderer shows
+ *   resetFailed).
  */
 import { describe, expect, it, mock, beforeEach } from 'bun:test'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
@@ -22,6 +26,7 @@ import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 let storedConfig: Record<string, unknown>
 mock.module('@polo-ai/shared/config/storage', () => ({
   updateStoredConfig: (update: (config: Record<string, unknown>) => unknown) => {
+    resetOrder.push('delete-keys')
     update(storedConfig)
     return true
   },
@@ -60,9 +65,18 @@ mock.module('../../login-item', () => ({
   },
 }))
 
+// The zoom double mimics the real resetZoom: it PERSISTS level 0 into the
+// stored config (exactly what setZoomLevel → setUiZoomLevel does), so the
+// tests can pin the handler's ordering — the key deletion must run AFTER the
+// zoom reset or it would lose the「从未设置」semantics (review-C).
 const zoomResets = { count: 0 }
+const resetOrder: string[] = []
 mock.module('../../ui-zoom', () => ({
-  resetZoom: () => { zoomResets.count += 1 },
+  resetZoom: () => {
+    zoomResets.count += 1
+    resetOrder.push('reset-zoom')
+    storedConfig.uiZoomLevel = 0
+  },
 }))
 
 // ── harness ──────────────────────────────────────────────────────────────────
@@ -115,6 +129,12 @@ function callReset(): Promise<unknown> {
   return handler(undefined)
 }
 
+function callLaunchAtLoginSet(enabled: boolean): Promise<unknown> {
+  const handler = registered.get(RPC_CHANNELS.launchAtLogin.SET)
+  if (!handler) throw new Error('launchAtLogin SET handler not registered')
+  return handler(undefined, enabled)
+}
+
 beforeEach(() => {
   seedConfig()
   keepAwakeCalls.length = 0
@@ -123,6 +143,7 @@ beforeEach(() => {
   loginItem.supported = true
   loginItem.setCalls = []
   zoomResets.count = 0
+  resetOrder.length = 0
   pushes.length = 0
   registered.clear()
   registerSettingsGuiHandlers(serverDouble as never, {} as never)
@@ -191,13 +212,53 @@ describe('settings:resetDefaults', () => {
     expect(zoomResets.count).toBe(1)
   })
 
-  it('rejects when a side effect fails (proxy session)', async () => {
-    proxyShouldThrow = true
-    await expect(callReset()).rejects.toThrow('proxy session exploded')
+  it('resets the zoom BEFORE deleting the keys — the persisted level 0 is removed again', async () => {
+    await callReset()
+
+    // review-C: resetZoom persists `uiZoomLevel: 0`; the deletion must come
+    // afterwards or the final config keeps a 0 instead of the「从未设置」
+    // (key absent) state the renderer's null atom mirrors.
+    expect(resetOrder).toEqual(['reset-zoom', 'delete-keys'])
+    expect(Object.hasOwn(storedConfig, 'uiZoomLevel')).toBe(false)
   })
 
-  it('rejects when the login-item write fails', async () => {
+  it('rejects when a side effect fails (proxy session) — but the input push still went out', async () => {
+    proxyShouldThrow = true
+    await expect(callReset()).rejects.toThrow('proxy session exploded')
+    // review-C M3: the input:changed push lives in `finally`, so open
+    // composers learn about the reset even when the RPC rejects.
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.channel).toBe(RPC_CHANNELS.input.CHANGED)
+  })
+
+  it('a failing login-item write becomes a warning and does NOT interrupt zoom reset or the push', async () => {
     loginItem.failFirstSet = true
-    await expect(callReset()).rejects.toThrow('login item write exploded')
+    const result = await callReset() as { ok: boolean; warnings: string[] }
+
+    // Best-effort (review-C M3): the RPC SUCCEEDS with a warning…
+    expect(result.ok).toBe(true)
+    expect(result.warnings).toHaveLength(1)
+    expect(result.warnings[0]).toContain('login item write exploded')
+    // …and the two steps after the login item still ran.
+    expect(zoomResets.count).toBe(1)
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.payload).toEqual({
+      autoCapitalisation: false,
+      sendMessageKey: 'enter',
+      spellCheck: false,
+    })
+  })
+})
+
+describe('launchAtLogin SET (POO-391 review-C: platform gate)', () => {
+  it('writes through the login-item module on a supported platform', async () => {
+    await callLaunchAtLoginSet(true)
+    expect(loginItem.setCalls).toEqual([true])
+  })
+
+  it('rejects WITHOUT touching the OS on an unsupported platform/build', async () => {
+    loginItem.supported = false
+    await expect(callLaunchAtLoginSet(true)).rejects.toThrow('not supported on this platform/build')
+    expect(loginItem.setCalls).toEqual([])
   })
 })
