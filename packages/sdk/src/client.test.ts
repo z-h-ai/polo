@@ -592,6 +592,9 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
     { limits: { turnTimeoutMs: 1_800_001 } },
     { tools: [{ name: '1bad', description: 'x', parameters: {} }] },
     { compaction: { instructions: 'x'.repeat(4097) } },
+    // POO-435: unknown thinking levels are rejected client-side.
+    { thinkingLevel: 'louder' },
+    { thinkingLevel: 3 },
   ]) {
     await expect(polo.session.create(bad as any)).rejects.toMatchObject({ code: 'invalid_request' })
   }
@@ -599,6 +602,8 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
 
   const session = await polo.session.create({
     projectDir: 'projects/demo',
+    // POO-435: an explicit thinking level rides the whitelist to the host.
+    thinkingLevel: 'high',
     hostTools: ['file_sandbox', 'image_batch', 'preview_screenshot', 'publish_airdrop'],
     tools: [
       {
@@ -615,6 +620,8 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
   expect(session.bundledSkills).toEqual([sampleSkill])
   // Handler function must be stripped before IPC wire input.
   expect('handler' in createdInputs[0].tools[0]).toBe(false)
+  // POO-435: the explicit thinking level reaches the host untouched.
+  expect(createdInputs[0].thinkingLevel).toBe('high')
 
   const seenEvents: string[] = []
   const turn = session.prompt('trigger-tool')

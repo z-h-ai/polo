@@ -26,7 +26,8 @@ import { createInterface } from 'node:readline'
 import { parseProviderCorrelation } from '@polo-ai/shared/admin/provider-observation'
 import { resolveBackendRuntimePaths } from '@polo-ai/shared/agent/backend/internal/runtime-resolver'
 import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-contract'
-import { getLlmConnection, type LlmConnection } from '@polo-ai/shared/config'
+import { isCallerLevelAllowed, parseThinkingPolicy, resolveEffectiveThinkingLevel, type ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { getAdminThinkingPolicy, getLlmConnection, type LlmConnection } from '@polo-ai/shared/config'
 import {
   getCredentialManager,
   startInvocationCredentialProxy,
@@ -42,6 +43,7 @@ import {
 import type {
   BundledSkillSummary,
   PoloErrorCode,
+  PoloThinkingLevel,
   SessionCreateInput,
   SessionEvent,
   SessionEventEnvelope,
@@ -127,6 +129,8 @@ export interface SessionBackendCreateArgs {
   bundledSkillsDir: string | null
   enableFileSandboxTools?: boolean
   model?: string
+  /** POO-435: the caller's explicit thinking level (allowed by the policy or absent). */
+  thinkingLevel?: PoloThinkingLevel
   compactionInstructions?: string
   proxyTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
 }
@@ -407,6 +411,7 @@ export class AppSdkSessionManager {
         bundledSkillsDir: loadedSkills.skillsDir,
         enableFileSandboxTools,
         ...(input.model ? { model: input.model } : {}),
+        ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
         ...(input.compaction?.instructions ? { compactionInstructions: input.compaction.instructions } : {}),
         proxyTools,
       })
@@ -1122,6 +1127,25 @@ export function createPiSandboxBackendFactory(
       )
     }
 
+    // POO-435: an explicitly requested thinking level must be allowed by the
+    // backend policy — creation FAILS with a stable code instead of silently
+    // downgrading. Without a caller level the effective level follows the
+    // policy (per-model → policy default), else the built-in default ('max'):
+    // the App no longer hard-codes "no thinking". The stored policy is
+    // re-parsed leniently so a corrupt value counts as "no policy".
+    const storedPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    if (args.thinkingLevel !== undefined && storedPolicy && !isCallerLevelAllowed(storedPolicy, args.thinkingLevel)) {
+      throw new AppSdkSessionError(
+        'thinking_level_not_allowed',
+        `thinking level "${args.thinkingLevel}" is not allowed by the backend thinking policy`,
+      )
+    }
+    const effectiveThinkingLevel: ThinkingLevel = resolveEffectiveThinkingLevel({
+      modelId: selectedModel,
+      callerLevel: args.thinkingLevel,
+      policy: storedPolicy,
+    })
+
     const apiKey = await resolveApiKey(conn.slug)
     if (!apiKey) {
       throw new AppSdkSessionError('host_auth_failed', 'missing LLM API credential')
@@ -1445,7 +1469,9 @@ export function createPiSandboxBackendFactory(
         apiKey: proxy.capability,
         model: selectedModel,
         cwd: args.projectRootDir,
-        thinkingLevel: 'off',
+        // POO-435: the resolved effective level (policy / built-in default /
+        // allowed caller override) — no longer hard-coded 'off'.
+        thinkingLevel: effectiveThinkingLevel,
         workspaceRootPath: args.projectRootDir,
         sessionId: args.sessionId,
         sessionPath: ephemeralSessionDir,
