@@ -42,6 +42,7 @@ import type {
   QuestionResolvedEvent,
   UsageUpdateEvent,
   GoalProjectionEvent,
+  ThinkingActivityEvent,
   Effect,
 } from '../types'
 import type { Message } from '../../../shared/types'
@@ -105,6 +106,7 @@ export function handleComplete(
         messages: updatedMessages,
         isProcessing: false,
         currentStatus: undefined,  // Clear any lingering status
+        thinkingSince: undefined,  // POO-436: clear any open thinking timer
         // Update tokenUsage from complete event (for real-time context counter updates)
         tokenUsage: event.tokenUsage ?? session.tokenUsage,
         // Update hasUnread flag from main process (state machine for NEW badge)
@@ -158,6 +160,7 @@ export function handleError(
         messages: [...messagesWithFailedTools, errorMessage],
         isProcessing: false,
         currentStatus: undefined,  // Clear any lingering status
+        thinkingSince: undefined,  // POO-436: clear any open thinking timer
       },
       streaming: null,
     },
@@ -209,6 +212,7 @@ export function handleTypedError(
         messages: [...messagesWithFailedTools, errorMessage],
         isProcessing: false,
         currentStatus: undefined,  // Clear any lingering status
+        thinkingSince: undefined,  // POO-436: clear any open thinking timer
       },
       streaming: null,
     },
@@ -375,6 +379,7 @@ export function handleInterrupted(
         isProcessing: false,
         messages,
         currentStatus: undefined,  // Clear any lingering status
+        thinkingSince: undefined,  // POO-436: clear any open thinking timer
       },
       streaming: null,
       // POO-421: the message this interruption settled is the legitimate
@@ -382,6 +387,33 @@ export function handleInterrupted(
       lateDeltaTarget,
     },
     effects,
+  }
+}
+
+/**
+ * POO-436: handle thinking_activity — content-free thinking progress.
+ *
+ * `start` opens a stretch (thinkingSince = now); `end` closes it. The timer
+ * is transient renderer state on the session (never persisted, never
+ * transmitted) and is additionally cleared by every turn-end path
+ * (complete / interrupted / error / typed_error) so a lost `end` cannot hang
+ * the "深度思考中 · 已 N 秒" indicator.
+ */
+export function handleThinkingActivity(
+  state: SessionState,
+  event: ThinkingActivityEvent
+): ProcessResult {
+  const { session, streaming } = state
+
+  return {
+    state: {
+      session: {
+        ...session,
+        thinkingSince: event.phase === 'start' ? Date.now() : undefined,
+      },
+      streaming,
+    },
+    effects: [],
   }
 }
 
