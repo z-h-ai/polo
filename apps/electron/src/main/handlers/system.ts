@@ -17,6 +17,7 @@ import { describeDeepLinkForLog } from '../deep-link-log'
 import { resetZoom, setUiZoomBridge, setZoomLevel, stepZoom } from '../ui-zoom'
 import { captureCircleReturnAccountView, getCircleReturnCandidateStore } from '../circle-return-candidate-store'
 import {
+  pushTyped,
   requestClientOpenExternal,
   requestClientOpenPath,
   requestClientShowInFolder,
@@ -401,7 +402,7 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   // in sync across windows and restarts. Wire the bridge once here, next to
   // the menu/notification sinks' consumers.
   setUiZoomBridge({
-    broadcast: (level) => { server.push(RPC_CHANNELS.uiZoom.CHANGED, { to: 'all' }, level) },
+    broadcast: (level) => { pushTyped(server, RPC_CHANNELS.uiZoom.CHANGED, { to: 'all' }, level) },
     getMainWindows: () => windowManager?.getMainWindowWebContents() ?? [],
   })
 

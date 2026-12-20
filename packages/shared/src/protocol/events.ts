@@ -59,6 +59,14 @@ export interface BroadcastEventMap {
   [RPC_CHANNELS.update.AVAILABLE]: [info: UpdateInfo]
   [RPC_CHANNELS.update.DOWNLOAD_PROGRESS]: [progress: number]
 
+  // UI zoom broadcast (global, POO-391 U4: every zoom path — menu, shortcut,
+  // settings — rebroadcasts the applied level so windows stay in sync)
+  [RPC_CHANNELS.uiZoom.CHANGED]: [level: number]
+
+  // Input settings broadcast (global, POO-391 U3: pushed after every
+  // input-settings write; payload = the renderer's inputSettingsAtom shape)
+  [RPC_CHANNELS.input.CHANGED]: [settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }]
+
   // Badge broadcasts (global)
   [RPC_CHANNELS.badge.DRAW]: [data: { count: number; iconDataUrl: string }]
   [RPC_CHANNELS.badge.DRAW_WINDOWS]: [data: { count: number }]

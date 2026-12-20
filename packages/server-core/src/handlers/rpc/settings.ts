@@ -45,7 +45,7 @@ const VALID_THINKING_LEVELS_LIST = THINKING_LEVEL_IDS.map(id => `'${id}'`).join(
 import { getWorkspaceOrThrow } from '@polo-ai/server-core/handlers'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
-import { requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
+import { pushTyped, requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
 import { isValidWorkingDirectory } from '../../utils/path-validation'
 
 export const HANDLED_CHANNELS = [
@@ -390,11 +390,11 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   // triple to every window (`input:changed`, target `{ to: 'all' }`, payload
   // shape = the renderer's inputSettingsAtom). Other main-process handlers
   // that change these keys (e.g. settings:resetDefaults) must push the SAME
-  // channel with the SAME payload via server.push — no other wiring needed.
+  // channel with the SAME payload via pushTyped — no other wiring needed.
   const pushInputSettingsChanged = (): void => {
     void import('@polo-ai/shared/config/storage').then(
       ({ getAutoCapitalisation, getSendMessageKey, getSpellCheck }) => {
-        server.push(RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
+        pushTyped(server, RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
           autoCapitalisation: getAutoCapitalisation(),
           sendMessageKey: getSendMessageKey(),
           spellCheck: getSpellCheck(),
