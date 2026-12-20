@@ -25,6 +25,7 @@ import { describe, expect, it, mock, beforeEach } from 'bun:test'
 const updaterHandlers = new Map<string, Array<(arg: unknown) => void>>()
 const updaterFlags: { autoDownloadAtCheck: Array<boolean> } = { autoDownloadAtCheck: [] }
 let downloadUpdateShouldFail = false
+let downloadUpdateCalls = 0
 let resolveDownload: (() => void) | null = null
 
 const autoUpdaterDouble = {
@@ -43,6 +44,7 @@ const autoUpdaterDouble = {
     return { updateInfo: { version: '9.9.9' } }
   },
   async downloadUpdate() {
+    downloadUpdateCalls += 1
     if (downloadUpdateShouldFail) throw new Error('download exploded')
     // The real API resolves only when the download finishes; keep it pending
     // until the test resolves it, then emit the downloaded event.
@@ -104,6 +106,7 @@ function applyUserToggle(enabled: boolean): void {
 // not-available event, like a clean launch.
 beforeEach(() => {
   resolveDownload = null
+  downloadUpdateCalls = 0
   fire('update-not-available', { version: '0.81.0' })
 })
 
@@ -193,6 +196,28 @@ describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
     // And installing it explicitly still works (the user asked for it).
     await autoUpdate.installUpdate()
     expect(autoUpdaterDouble.quitAndInstall).toHaveBeenCalled()
+  })
+
+  it('a second downloadUpdate() while one is in flight does not re-enter the updater (review-B M2)', async () => {
+    // Precondition: toggle off, a check has found v9.9.9 ('available').
+    applyUserToggle(false)
+    await autoUpdate.checkForUpdatesOnLaunch()
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('available')
+
+    const first = autoUpdate.downloadUpdate()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(autoUpdate.getUpdateInfo().downloadState).toBe('downloading')
+
+    // The double-click second call is a no-op: same in-flight info reported,
+    // no second autoUpdater.downloadUpdate() issued.
+    const second = await autoUpdate.downloadUpdate()
+    expect(second.downloadState).toBe('downloading')
+    expect(downloadUpdateCalls).toBe(1)
+
+    resolveDownload?.()
+    const info = await first
+    expect(info.downloadState).toBe('ready')
+    expect(downloadUpdateCalls).toBe(1)
   })
 
   it('the persisted toggle write lands in config before the mode is re-applied (handler contract)', () => {

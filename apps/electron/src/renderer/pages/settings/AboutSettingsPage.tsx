@@ -260,6 +260,7 @@ export default function AboutSettingsPage() {
                         size="sm"
                         data-testid="about-download-install"
                         onClick={() => { void updateChecker.downloadUpdate() }}
+                        disabled={updateChecker.updateInfo?.downloadState === 'downloading'}
                       >
                         {t('settings.about.downloadAndInstall')}
                       </Button>

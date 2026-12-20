@@ -426,6 +426,12 @@ export async function downloadUpdate(): Promise<UpdateInfo> {
     // Already downloaded (previous session or a finished run) — nothing to do.
     return getUpdateInfo()
   }
+  if (updateInfo.downloadState === 'downloading') {
+    // Review-B M2: a download is already in flight — a second click (double
+    // click on「下载并安装」) must not start a second concurrent
+    // autoUpdater.downloadUpdate(); report the in-flight state instead.
+    return getUpdateInfo()
+  }
   if (!updateInfo.available || !updateInfo.latestVersion) {
     throw new Error('No update available to download')
   }
