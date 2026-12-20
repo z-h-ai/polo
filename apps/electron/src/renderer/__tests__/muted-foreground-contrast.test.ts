@@ -111,11 +111,14 @@ describe('muted-foreground token clears WCAG AA in each mode', () => {
     expect(ratio).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
   })
 
-  it('workbench material scope: muted alias resolves to the §13.14 value ≥ 4.5:1 on the canonical canvas', () => {
+  it('workbench hosts publish no muted pin — secondary text inherits the theme-derived token; the §13.14 material literal stays ≥ 4.5:1 on the canonical canvas', () => {
     const style = createClientWorkbenchStyle(base, review)
-    expect(style['--muted-foreground']).toBe('var(--client-material-fg-muted)')
-    // Resolve the alias against the canonical canvas (the adapter inherits
-    // base colors from the theme instead of publishing them since POO-434).
+    // POO-434 复审 L3/UIO1-03: no host-scope --muted-foreground alias — the
+    // inherited theme value rules every light host (preset themes recolor it;
+    // the default light theme lands on index.css's 65% derivation).
+    expect(style['--muted-foreground']).toBeUndefined()
+    // The marker-gated material rules keep their §13.14 literal, and it must
+    // still hold AA on the canonical canvas.
     const materialMuted = style['--client-material-fg-muted']!
     expect(materialMuted).toMatch(/^#[0-9a-f]{6}$/i)
     const canvas = base.match(/--background:\s*([^;]+);/)?.[1]!.trim()!
@@ -138,8 +141,29 @@ describe('POO-434 quiet-paper token rules in the renderer stylesheet', () => {
     // 卡片/按钮/输入框/工具条：--shadow-minimal 与 .shadow-middle 是细线。
     expect(indexCss).toContain('--shadow-minimal:\n    rgba(0, 0, 0, 0) 0px 0px 0px 0px,\n    rgba(0, 0, 0, 0) 0px 0px 0px 0px,\n    rgba(var(--foreground-rgb), var(--shadow-border-opacity)) 0px 0px 0px 1px;')
     expect(indexCss).toContain('.shadow-middle {\n    box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), var(--shadow-border-opacity));\n  }')
-    // 浮层保留很轻投影（不落回 0 阴影）。
-    expect(indexCss).toContain('--shadow-modal-small:')
+    // 浮层保留很轻投影（L5(b)：断言真实数值——blur 层的 alpha 与位移
+    // 不为零，而不是只断言令牌存在）。
     expect(indexCss).toContain('.popover-styled {')
+    const modalSmall = indexCss.match(/--shadow-modal-small:\s*((?:[^\n;]+\n?)+?);/)?.[1]
+    expect(modalSmall).toBeTruthy()
+    // Hairline ring layer.
+    expect(modalSmall).toMatch(/rgba\(var\(--foreground-rgb\), 0\.06\) 0px 0px 0px 1px/)
+    // At least one blur layer with a non-zero alpha AND a non-zero offset:
+    // the light projection the floating layers are contractually owed.
+    // Alphas may be literals or `calc(var(--shadow-blur-opacity) * F)` —
+    // evaluated here against the declared opacity so the number asserted is
+    // the number rendered.
+    const blurOpacity = Number(indexCss.match(/--shadow-blur-opacity:\s*([\d.]+)/)?.[1])
+    expect(blurOpacity).toBeGreaterThan(0)
+    const layers = modalSmall!.matchAll(/rgba\(0, 0, 0, ([^)]+(?:\)[^,]*)?)\) 0px (-?[\d.]+)px (-?[\d.]+)px (-?[\d.]+)px/g)
+    const evaluated = [...layers].map((m) => {
+      const alphaRaw = m[1]!
+      const alpha = alphaRaw.startsWith('calc')
+        ? Number(alphaRaw.match(/([\d.]+)\s*\)\s*$/)?.[1]) * blurOpacity
+        : Number(alphaRaw)
+      return { alpha, y: Number(m[2]), blur: Number(m[3]), spread: Number(m[4]) }
+    })
+    expect(evaluated.length).toBeGreaterThan(0)
+    expect(evaluated.some(l => l.alpha > 0 && (l.y > 0 || l.blur > 0 || l.spread > 0))).toBe(true)
   })
 })

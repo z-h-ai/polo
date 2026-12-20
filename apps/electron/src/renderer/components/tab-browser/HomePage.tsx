@@ -2054,18 +2054,7 @@ export function HomePage({ onEnterProject }: {
             onPanelIntent={handleCardPanelIntent}
           />
           {/* POO-434 U2 (Q14-A): 项目不要图标 — the 40px color tile is gone
-          entirely (no initial block, no substitute icon). The「已打开」dot
-          moves to the CARD's top-right corner, beside (not under) the ⋯
-          menu: the menu button occupies right-[10px..38px] top-[10px..38px],
-          so the 8px dot sits at right-[44px], vertically centered with it
-          (top-[20px]). */}
-          {continueIsCurrent && (
-            <span
-              data-testid="home-project-current"
-              aria-hidden="true"
-              className="absolute right-[44px] top-[20px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
-            />
-          )}
+          entirely (no initial block, no substitute icon). */}
           <div className="min-w-0 flex-1">
             <p className="m-0 text-[12px] font-semibold leading-[1.5] text-accent">
               {t('home.continue.kicker')}
@@ -2082,6 +2071,18 @@ export function HomePage({ onEnterProject }: {
                 : t('home.continue.empty')}
             </p>
           </div>
+          {/* 复审 M6: in this horizontal card the top-right corner is the
+          primary button's, so the「已打开」dot rides IN FLOW between the text
+          block and the right cluster — the card's gap keeps real spacing on
+          both sides instead of pressing on the button (the absolute corner
+          spot the work cards use would land on the button here). */}
+          {continueIsCurrent && (
+            <span
+              data-testid="home-project-current"
+              aria-hidden="true"
+              className="size-[8px] shrink-0 self-center rounded-full bg-accent ring-2 ring-surface"
+            />
+          )}
           <div className="flex shrink-0 items-center gap-[12px]">
             {/* The member fallback (enterprise rows only, and only when the
             directory actually knows a >1 count — a lone member learns nothing
@@ -2452,7 +2453,10 @@ export function HomePage({ onEnterProject }: {
                           menu (the menu occupies right-[10px..38px]
                           top-[10px..38px]; the dot sits at right-[44px],
                           vertically centered with it at top-[20px]). The
-                          card's aria-label stays the pure project name. */}
+                          card's aria-label stays the pure project name.
+                          复审 M6: the title row reserves the right band
+                          (pr-[44px]) so a long first line ends before the
+                          dot — and before the hover-revealed ⋯ menu. */}
                           {isCurrent && (
                             <span
                               data-testid="home-project-current"
@@ -2462,7 +2466,7 @@ export function HomePage({ onEnterProject }: {
                           )}
                           <div className="flex items-start gap-[10px]">
                             <div className="min-w-0 flex-1">
-                              <h3 className="m-0 line-clamp-2 text-[15px] font-bold leading-[1.35]">
+                              <h3 className="m-0 line-clamp-2 pr-[44px] text-[15px] font-bold leading-[1.35]">
                                 {entry.name}
                               </h3>
                               {/* The purpose line: whatever the directory

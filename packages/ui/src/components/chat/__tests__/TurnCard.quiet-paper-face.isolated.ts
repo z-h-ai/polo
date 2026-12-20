@@ -89,8 +89,12 @@ const mountCard = (props: {
   return h(PlatformProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement, null, card)
 }
 
-/** 回复卡容器（完成态与流式共用同一张「白面加细边」的脸）。 */
-const faceContainer = () => document.querySelector('div[class*="bg-surface"]') as HTMLElement | null
+/** 回复卡容器（完成态与流式共用同一张「白面加细边」的脸）。
+ * 复审 L5(c): the selector pins the container's own class signature — a
+ * plain `[class*="bg-surface"]` would also match an inner descendant that
+ * merely carries the class. */
+const faceContainer = () =>
+  document.querySelector('div.bg-surface.border.border-border.rounded-lg') as HTMLElement | null
 
 /** 安静纸面契约：白面 + 细边、无阴影、类名不越白名单/刻度。 */
 const expectQuietPaperFace = (label: string) => {

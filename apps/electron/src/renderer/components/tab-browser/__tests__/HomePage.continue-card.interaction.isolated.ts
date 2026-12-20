@@ -406,6 +406,48 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(screen.getByTestId('home-continue-card').textContent).toContain('5 位成员')
   })
 
+  it('复审 M6：已打开圆点在横卡里以流内兄弟落在文本与主按钮之间（shrink-0 + 卡片 gap 留距，不压按钮）', async () => {
+    installProjectDirectory([projectSummary('pj-continue', '连续项目')])
+    installSessions([
+      sessionMeta({
+        id: 's-real',
+        projectId: 'pj-continue',
+        name: '最近的会话',
+        preview: '最近的会话',
+        lastFinalMessageId: 'm1',
+        lastMessageAt: Date.now() - 2 * HOUR_MS,
+        createdAt: Date.now() - 3 * DAY_MS,
+      }),
+    ])
+    setActiveProject({
+      accountId: ACCOUNT_ID,
+      organizationProductSpaceId: CURRENT_ORG_ID,
+      organizationEnterpriseId: ORG_ENTERPRISE_ID,
+      projectId: 'pj-continue',
+      name: '连续项目',
+      myRole: 'member',
+    })
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-continue-card')).toBeTruthy())
+
+    const cardEl = screen.getByTestId('home-continue-card')
+    const dot = cardEl.querySelector('[data-testid="home-project-current"]')
+    expect(dot).toBeTruthy()
+    expect(dot?.className).toContain('bg-accent')
+    expect(dot?.className).toContain('ring-surface')
+    // In-flow sibling with shrink-0: the card's gap-[14px] keeps real spacing
+    // on both sides. The work cards' absolute corner spot (right-[44px]) is
+    // exactly ON the primary button in this horizontal layout — it must NOT
+    // reappear here.
+    expect(dot?.className).toContain('shrink-0')
+    expect(dot?.className).not.toContain('absolute')
+    expect(dot?.className).not.toContain('right-[44px]')
+    // Document order: text block → dot → right cluster (the button).
+    const actionButton = cardEl.querySelector('[data-testid="home-continue-action"]')
+    expect(actionButton).toBeTruthy()
+    expect(dot!.compareDocumentPosition(actionButton!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('无真实会话（atom 未加载/项目为空）：最后一行为空态文案，主按钮为「开始对话」，无成员兜底（memberCount=1）', async () => {
     installProjectDirectory([projectSummary('pj-lonely', '孤项目', { memberCount: 1 })])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
@@ -531,8 +573,8 @@ describe('POO-430 U2 — 继续上次横卡', () => {
   })
 })
 
-describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对话数 / 成员数）', () => {
-  it('tile 首字与背景色、已打开圆点在 tile 角上、purpose 空卡留等高空行、上次行有则显示无则不渲染', async () => {
+describe('POO-430 U2 — 工作卡新增行（简介行 / 上次行 / 对话数 / 成员数）', () => {
+  it('无 tile（POO-434 U2 项目不要图标）、purpose 空卡留等高空行、上次行有则显示无则不渲染', async () => {
     installProjectDirectory([
       projectSummary('pj-a', '资料库甲', { purpose: '区域销售资料' }),
       projectSummary('pj-b', '安控项目乙'),

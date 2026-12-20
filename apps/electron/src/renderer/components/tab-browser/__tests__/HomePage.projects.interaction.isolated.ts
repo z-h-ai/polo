@@ -553,7 +553,7 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
   // POO-430 U2: the visible role badge AND the constant「进入项目」label are
   // retired too — the whole card stays the single activation target (the
   // role returns only with the U3 hover menu tooltip).
-  it('R8: a manager project card has NO settings button, NO role badge and NO enter label — the tile + name + counts carry the face', async () => {
+  it('R8: a manager project card has NO settings button, NO role badge and NO enter label — name + counts carry the face (no tile since POO-434 U2)', async () => {
     installProjectDirectory([
       projectSummary('pj-owner', '华东区资料库', { myRole: 'manager' }),
     ])
@@ -627,6 +627,10 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     expect(enteredDot?.className).toContain('top-[20px]')
     expect(enteredDot?.className).toContain('bg-accent')
     expect(enteredDot?.className).toContain('ring-surface')
+    // 复审 M6: the title row reserves that same right band (44px) so a long
+    // first line ends before the dot AND before the hover-revealed ⋯ menu.
+    const enteredTitle = card('pj-entered').querySelector('h3')
+    expect(enteredTitle?.className).toContain('pr-[44px]')
     expect(card('pj-entered').querySelector('[data-testid="home-project-menu"]')).toBeTruthy()
     expect(card('pj-other').querySelector('[data-testid="home-project-current"]')).toBeNull()
 

@@ -35,7 +35,13 @@ describe('canonical workbench CSS consumption', () => {
     expect(style['--primary-foreground']).toBe('var(--accent-foreground)')
     expect(style['--ring']).toBe('var(--accent)')
     expect(style['--foreground-10']).toBe('var(--fg-10)')
-    expect(style['--muted-foreground']).toBe('var(--client-material-fg-muted)')
+    // POO-434 复审 L3/UIO1-03: secondary text is NOT pinned here anymore —
+    // the hosts publish no --muted-foreground, so it inherits the theme-
+    // derived value from the renderer root (preset themes recolor it; the
+    // §13.14 literal survives only as --client-material-fg-muted for the
+    // marker-gated material rules).
+    expect(style['--muted-foreground']).toBeUndefined()
+    expect(style['--client-material-fg-muted']).toMatch(/^#/)
     expect(style['--shadow-xs']).toBe('var(--shadow-minimal)')
     expect(style['--shadow-modal-small']).toBe('var(--shadow-panel)')
   })

@@ -197,8 +197,10 @@
   --muted-foreground: var(--foreground-50);
   --card: var(--background);
   --card-foreground: var(--foreground);
-  /* POO-434: elevated dark card surface (fallback for the share page,
-     matching the renderer's dark --surface). */
+  /* POO-434: elevated dark card surface (fallback for the share page).
+     复审 L3: actual value is oklch(0.26 0.005 270) — the ui package's own
+     cool dark step, NOT the renderer's warm oklch(0.235 0.005 80); the share
+     page runs outside the Electron theme cascade. */
   --surface: oklch(0.26 0.005 270);
   --popover: var(--background);
   --popover-foreground: var(--foreground);
@@ -254,6 +256,9 @@ html[data-font="inter"] {
   /* === LEGACY COMPATIBILITY === */
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  /* POO-434 复审 M5: bg-surface was an empty class without this bridge —
+     TurnCard paints its quiet-paper white face with it on the share page. */
+  --color-surface: var(--surface);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
   --color-secondary: var(--secondary);

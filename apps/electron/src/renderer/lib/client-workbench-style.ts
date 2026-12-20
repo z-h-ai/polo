@@ -65,12 +65,14 @@ export function createClientWorkbenchStyle(base: string, review: string): Workbe
   if (!tokens['--shadow-panel']) {
     throw new Error('Incomplete current workbench source tokens')
   }
-  // POO-434: the semantic muted alias binds to the Spec §13.14 material
-  // muted foreground (#60636a, ≥4.5:1 on the #fbfbfa canvas) in the default
-  // light host. When the material scope is inactive (custom light themes)
-  // the reference unresolves and the property inherits the theme-derived
-  // --muted-foreground from the renderer root. fg-40/fg-50 stay available
-  // for decorative and disabled semantics at their call sites.
+  // POO-434 复审 L3/UIO1-03: the hosts publish NO --muted-foreground of their
+  // own — secondary text inherits the theme-derived value from the renderer
+  // root (`color-mix` per themeToCSS / index.css), so preset themes recolor
+  // it (UIO1-03 派生色跟随主题) and the default light theme falls back to
+  // index.css's derived value (same visual weight as the former §13.14
+  // #60636a pin, ≥4.5:1 on the warm canvas). The §13.14 literal stays
+  // available as --client-material-fg-muted for the marker-gated material
+  // rules only; fg-40/fg-50 remain for decorative/disabled call sites.
   if (!tokens['--client-material-fg-muted']) {
     throw new Error('Missing workbench source muted foreground token')
   }
@@ -87,7 +89,7 @@ export function createClientWorkbenchStyle(base: string, review: string): Workbe
     '--foreground-dimmed': 'var(--foreground-80)',
     '--card': 'var(--surface)', '--card-foreground': 'var(--foreground)',
     '--popover': 'var(--surface)', '--popover-foreground': 'var(--foreground)',
-    '--muted': 'var(--fg-5)', '--muted-foreground': 'var(--client-material-fg-muted)',
+    '--muted': 'var(--fg-5)',
     '--secondary': 'var(--fg-5)', '--secondary-foreground': 'var(--foreground)',
     '--primary': 'var(--accent)', '--primary-foreground': 'var(--accent-foreground)',
     '--input': 'var(--border)', '--ring': 'var(--accent)',
