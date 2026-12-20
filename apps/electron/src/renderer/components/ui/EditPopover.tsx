@@ -1155,7 +1155,10 @@ export function EditPopover({
     // Navigate in same window by omitting window=focused parameter
     const url = `poloai://action/new-session?input=${encodedInput}&send=true&mode=${permissionMode}&badges=${encodedBadges}${workdirParam}${modelParam}${systemPromptParam}`
 
-    window.electronAPI.openUrl(url)
+    // POO-433: the URL is assembled HERE (it may carry mode=allow-all for the
+    // user's own edit request) — declared internal so the protocol-source
+    // clamp in handleDeepLink leaves the chosen mode alone.
+    window.electronAPI.openUrl(url, { origin: 'internal' })
     setOpen(false)
   }, [context, displayLabel, workingDirectory, model, systemPromptPreset, permissionMode, setOpen])
 

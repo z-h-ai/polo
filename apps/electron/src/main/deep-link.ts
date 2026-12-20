@@ -380,9 +380,9 @@ const FULL_ACCESS_MODE_VALUES = new Set(['allow-all', 'execute'])
  * access. `safe` / `explore` / `ask` / unknown values pass through unchanged;
  * non-action URLs and other actions pass through unchanged. `parseDeepLink`
  * itself is NOT touched: the app's own EditPopover dispatches first-party
- * `mode=allow-all` URLs through the same parser (via the OPEN_URL handler,
- * which declares them `internal`), so the clamp lives at the handleDeepLink
- * boundary only.
+ * `mode=allow-all` URLs through the same parser (the renderer passes
+ * `{ origin: 'internal' }` to `openUrl` and the OPEN_URL handler forwards it),
+ * so the clamp lives at the handleDeepLink boundary only.
  *
  * Returns the original string untouched when nothing needs rewriting.
  */
@@ -451,10 +451,12 @@ function buildDeepLinkWithoutWindowParam(url: string): string {
  * POO-433 (BUG-002): `options.origin` declares where the URL entered the main
  * process. Every caller defaults to `'external'` (system open-url, tab-pane
  * webviews, in-app navigations, second-instance args) and gets the
- * full-access permission clamp applied; only the OPEN_URL RPC handler — the
- * app's own EditPopover path — declares `'internal'` and keeps its URL
- * verbatim. Defaulting to external means an unlabeled entry point fails safe
- * (clamped), never unsafe.
+ * full-access permission clamp applied. `'internal'` is opt-in from the
+ * renderer: only `window.electronAPI.openUrl(url, { origin: 'internal' })`
+ * calls — the app's own assembled URLs (EditPopover's mode=allow-all
+ * new-session, the sidebar new-window new-session), forwarded verbatim by the
+ * OPEN_URL RPC handler — keep their URL verbatim. Defaulting to external means
+ * an unlabeled entry point fails safe (clamped), never unsafe.
  */
 export async function handleDeepLink(
   url: string,

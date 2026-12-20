@@ -290,10 +290,11 @@ describe('handleDeepLink external origin permission clamp (POO-433)', () => {
 })
 
 // ===========================================================================
-// POO-433: INTERNAL origin — the app's own dispatch path (OPEN_URL /
-// EditPopover) declares origin:'internal' and keeps mode=allow-all verbatim.
-// (The OPEN_URL-handler-shaped variant lives in
-// handlers/__tests__/open-url-internal-origin.test.ts.)
+// POO-433: INTERNAL origin — opt-in from the renderer: the app's own
+// assembled URLs are dispatched via openUrl(url, { origin: 'internal' }) and
+// the OPEN_URL RPC handler forwards that flag (see
+// handlers/__tests__/open-url-internal-origin.test.ts). Internal keeps
+// mode=allow-all verbatim.
 // ===========================================================================
 describe('handleDeepLink internal origin keeps full access (POO-433)', () => {
   it('keeps mode=allow-all when origin is internal', async () => {

@@ -1,12 +1,13 @@
 /**
- * POO-433 (BUG-002): the OPEN_URL RPC handler is the app's OWN dispatch path —
- * EditPopover (`apps/electron/src/renderer/components/ui/EditPopover.tsx`)
- * sends first-party `poloai://action/new-session?...&mode=allow-all` URLs
- * through `window.electronAPI.openUrl(...)`. Those must keep full access:
- * the handler declares `origin: 'internal'` so the protocol-source clamp in
- * handleDeepLink does not downgrade them. (A browser page has no preload and
- * cannot reach this RPC; every other entry into handleDeepLink stays
- * `external` and is clamped — see __tests__/deep-link-routing.test.ts.)
+ * POO-433 (BUG-002): the OPEN_URL RPC handler forwards a renderer-supplied
+ * `{ origin: 'internal' }` second argument to handleDeepLink — ONLY for URLs
+ * the app itself assembled (EditPopover's mode=allow-all new-session, the
+ * sidebar new-window new-session). Every other call shape — no second
+ * argument (markdown links in chat content, externally given URLs passed
+ * through) or an unknown origin value — keeps the DEFAULT 'external' origin,
+ * where handleDeepLink clamps mode=allow-all/execute to ask. (A browser page
+ * has no preload and cannot reach this RPC, so it can never claim internal —
+ * see __tests__/deep-link-routing.test.ts for the external-origin clamp.)
  */
 import { describe, expect, it, mock } from 'bun:test'
 import type { RpcServer } from '@polo-ai/server-core/transport'
@@ -35,7 +36,17 @@ function editPopoverUrl(): string {
   return `poloai://action/new-session?input=${encodedInput}&send=true&mode=allow-all&badges=${encodedBadges}&workdir=none`
 }
 
-async function openUrlInternal(url: string): Promise<SentMessage[]> {
+/** A chat-content link shape: same action, mode=allow-all, assembled by a page. */
+function markdownContentUrl(): string {
+  return 'poloai://action/new-session?input=x&send=true&mode=allow-all'
+}
+
+/** The SidebarMenu「新窗口新对话」shape (no mode, window=focused). */
+function sidebarMenuUrl(): string {
+  return 'poloai://action/new-session?window=focused'
+}
+
+async function openUrlViaHandler(url: string, options?: { origin?: 'internal' }): Promise<SentMessage[]> {
   const handlers = new Map<string, HandlerFn>()
   const pushed: SentMessage[] = []
 
@@ -57,6 +68,7 @@ async function openUrlInternal(url: string): Promise<SentMessage[]> {
     },
   }
 
+  let createdInitialDeepLink: string | undefined
   const window = {
     isMinimized: () => false,
     restore: () => {},
@@ -75,6 +87,12 @@ async function openUrlInternal(url: string): Promise<SentMessage[]> {
     getLastActiveWindow: () => window,
     getWorkspaceForWindow: () => 'ws-1',
     getClientIdForWindow: (webContentsId: number) => webContentsId === 22 ? 'client-1' : undefined,
+    // window=focused links (SidebarMenu「新窗口新对话」) create a new window
+    // carrying the deep link verbatim.
+    createWindow: (createOptions: { initialDeepLink?: string }) => {
+      createdInitialDeepLink = createOptions.initialDeepLink
+      return { ...window, webContents: { ...window.webContents, id: 66 } }
+    },
   } as unknown as WindowManager
 
   const deps: HandlerDeps = {
@@ -101,13 +119,13 @@ async function openUrlInternal(url: string): Promise<SentMessage[]> {
   const handler = handlers.get(RPC_CHANNELS.shell.OPEN_URL)
   if (!handler) throw new Error('OPEN_URL handler not registered')
 
-  await handler({ clientId: 'client-1' }, url)
-  return pushed
+  await handler({ clientId: 'client-1' }, url, options)
+  return { pushed, createdInitialDeepLink }
 }
 
 describe('OPEN_URL internal-origin deep links (POO-433)', () => {
-  it('keeps mode=allow-all for an EditPopover-shaped new-session URL', async () => {
-    const pushed = await openUrlInternal(editPopoverUrl())
+  it('keeps mode=allow-all only when the renderer explicitly declares origin internal (EditPopover shape)', async () => {
+    const { pushed } = await openUrlViaHandler(editPopoverUrl(), { origin: 'internal' })
 
     expect(pushed).toHaveLength(1)
     expect(pushed[0]?.channel).toBe(RPC_CHANNELS.deeplink.NAVIGATE)
@@ -117,11 +135,30 @@ describe('OPEN_URL internal-origin deep links (POO-433)', () => {
     expect(navigation.actionParams).toMatchObject({ mode: 'allow-all', send: 'true' })
   })
 
-  it('still routes internal deep links that carry no mode at all', async () => {
-    const pushed = await openUrlInternal('poloai://action/new-session?input=hello')
+  it('routes an internal deep link that carries no mode at all (SidebarMenu shape)', async () => {
+    const { createdInitialDeepLink } = await openUrlViaHandler(sidebarMenuUrl(), { origin: 'internal' })
+
+    // window=focused opens a NEW window whose initial deep link is the URL
+    // verbatim (window param stripped as before).
+    expect(createdInitialDeepLink).toBe('poloai://action/new-session')
+  })
+
+  it('treats a missing second argument as external: markdown-content mode=allow-all is clamped to ask', async () => {
+    const { pushed } = await openUrlViaHandler(markdownContentUrl())
 
     expect(pushed).toHaveLength(1)
     const [navigation] = pushed[0]!.args as [Record<string, unknown>]
-    expect(navigation.actionParams).toEqual({ input: 'hello' })
+    expect(navigation.actionParams).toMatchObject({ mode: 'ask' })
+  })
+
+  it('treats an unknown origin value as external (fail safe)', async () => {
+    const { pushed } = await openUrlViaHandler(
+      markdownContentUrl(),
+      { origin: 'totally-unknown' } as unknown as { origin?: 'internal' },
+    )
+
+    expect(pushed).toHaveLength(1)
+    const [navigation] = pushed[0]!.args as [Record<string, unknown>]
+    expect(navigation.actionParams).toMatchObject({ mode: 'ask' })
   })
 })
