@@ -382,8 +382,12 @@ export interface SettingsMenuItem {
  * Only icons need to be defined here - page data comes from settings-registry
  */
 const SETTINGS_ICONS: Record<SettingsSubpage, string> = {
+  profile: 'UserRound',
   app: 'ToggleRight',
   'account-security': 'ShieldCheck',
+  notifications: 'Bell',
+  conversation: 'MessageSquare',
+  about: 'Info',
   'permission-grants': 'ShieldCheck',
   appearance: 'Palette',
   input: 'Keyboard',
@@ -401,14 +405,18 @@ const SETTINGS_ICONS: Record<SettingsSubpage, string> = {
 /**
  * Visible settings pages - derived from settings-registry (single source of
  * truth). Order is determined by SETTINGS_PAGES in settings-registry.ts.
- * Feature-gated pages (server) and pages hidden from users (messaging, POO-121)
- * are filtered out here; everything downstream derives from this list.
+ * Feature-gated pages (server) and pages hidden from users (messaging POO-121;
+ * diagnostics POO-391 — merged into「关于与帮助」) are filtered out here;
+ * everything downstream derives from this list.
  */
 export const SETTINGS_ITEMS: SettingsMenuItem[] = SETTINGS_PAGES
   .filter(page => page.id !== 'server' || FEATURE_FLAGS.embeddedServer)
   // POO-121: messaging is still being iterated on — keep the page registered
   // but out of every settings navigator. To re-list it, delete this line.
   .filter(page => page.id !== 'messaging')
+  // POO-391: diagnostics lives inside「关于与帮助」now — keep the page
+  // registered (old deep links still resolve) but out of every navigator.
+  .filter(page => page.id !== 'diagnostics')
   .map(page => ({
     id: page.id,
     labelKey: page.labelKey,
@@ -437,8 +445,14 @@ export function getSettingsItemsForScope(scope: SettingsScope, isAdminLoggedIn: 
  * from every navigator (messaging is still iterating; server is flag-gated)
  * must not come back through a direct deep link either — an unlisted subpage
  * resolves to the bare-settings default.
+ *
+ * POO-391 exception: `diagnostics` keeps a valid page ID but is hidden from
+ * every navigator because its content merged into「关于与帮助」— old
+ * `settings/diagnostics` deep links resolve to `about` (where the U6 unit
+ * re-exports the diagnostics sections) instead of the bare default.
  */
 export function resolveRenderableSettingsSubpage(subpage: SettingsSubpage): SettingsSubpage {
+  if (subpage === 'diagnostics') return 'about'
   return SETTINGS_ITEMS.some(item => item.id === subpage) ? subpage : DEFAULT_SETTINGS_SUBPAGE
 }
 

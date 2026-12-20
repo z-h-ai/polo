@@ -55,20 +55,29 @@ export interface SettingsPageDefinition {
  */
 export const SETTINGS_PAGES = [
   // Polo scope — reached from the TopBar account menu (client shell).
-  { id: 'app' as const, labelKey: 'settings.app.title', descriptionKey: 'settings.app.description', scope: 'polo' },
+  // POO-391: nine user-facing categories, account first, one thing per page.
+  // Order here is the navigator order for the Polo scope.
+  { id: 'profile' as const, labelKey: 'settings.profile.title', descriptionKey: 'settings.profile.description', scope: 'polo' },
   { id: 'account-security' as const, labelKey: 'settings.accountSecurity.title', descriptionKey: 'settings.accountSecurity.description', scope: 'polo', requiresAdminLogin: true },
+  { id: 'notifications' as const, labelKey: 'settings.notifications.title', descriptionKey: 'settings.notifications.description', scope: 'polo' },
+  { id: 'appearance' as const, labelKey: 'settings.appearance.title', descriptionKey: 'settings.appearance.description', scope: 'polo' },
+  { id: 'conversation' as const, labelKey: 'settings.conversation.title', descriptionKey: 'settings.conversation.description', scope: 'polo' },
   // POO-425: the Polo-scope view over the「以后都不再问」remembered grants
   // (the same RememberedGrantsSection the assistant-scope permissions page
   // mounts), so enterprise-space users — who cannot reach the assistant
   // permissions page — can revoke persisted grants from the account menu.
   { id: 'permission-grants' as const, labelKey: 'settings.permissionGrants.title', descriptionKey: 'settings.permissionGrants.description', scope: 'polo' },
-  { id: 'appearance' as const, labelKey: 'settings.appearance.title', descriptionKey: 'settings.appearance.description', scope: 'polo' },
+  { id: 'app' as const, labelKey: 'settings.app.title', descriptionKey: 'settings.app.description', scope: 'polo' },
   { id: 'shortcuts' as const, labelKey: 'settings.shortcuts.title', descriptionKey: 'settings.shortcuts.description', scope: 'polo' },
   // server stays feature-flag gated and belongs to the Polo scope when enabled.
   { id: 'server' as const, labelKey: 'settings.server.title', descriptionKey: 'settings.server.description', scope: 'polo' },
-  // POO-226: version/build, service connectivity, credential file and log
-  // location — reachable without an account so a user who cannot log in can
-  // still report what this device shows.
+  // POO-391: merges the former「关于」and「诊断」pages; POO-226 reachability
+  // without an account is kept (version/build, service connectivity,
+  // credential file and log location, report a problem).
+  { id: 'about' as const, labelKey: 'settings.about.title', descriptionKey: 'settings.about.description', scope: 'polo' },
+  // POO-391: diagnostics keeps a valid page ID (old `settings/diagnostics`
+  // deep links resolve to `about` via resolveRenderableSettingsSubpage) but
+  // is no longer listed in any navigator — see menu-schema.ts.
   { id: 'diagnostics' as const, labelKey: 'settings.diagnostics.title', descriptionKey: 'settings.diagnostics.description', scope: 'polo' },
   // Assistant scope — reached from the assistant sidebar Settings entry.
   { id: 'input' as const, labelKey: 'settings.input.title', descriptionKey: 'settings.input.description', scope: 'assistant' },
@@ -109,10 +118,10 @@ export function getSettingsPage(id: SettingsSubpage): SettingsPageDefinition {
 
 /**
  * Default subpage used when a settings route carries no subpage (bare
- * `settings`). Kept in sync with MainContentPanel's `subpage ?? 'app'`
- * fallback so the navigator and the content panel never disagree.
+ * `settings`) or an unknown subpage. POO-391: opening settings lands on the
+ * first category,「个人信息」.
  */
-export const DEFAULT_SETTINGS_SUBPAGE: SettingsSubpage = 'app'
+export const DEFAULT_SETTINGS_SUBPAGE: SettingsSubpage = 'profile'
 
 /**
  * Landing subpage for the assistant-scope settings entry in the sidebar

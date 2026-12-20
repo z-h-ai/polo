@@ -261,7 +261,8 @@ describe('⌘2…⌘9 (POO-392 U3 + U1 model)', () => {
     await fireKey({ key: '2', metaKey: true })
 
     expect(getDefaultStore().get(activeTabIdAtom)).toBe(SETTINGS_TAB_ID)
-    expect(getDefaultStore().get(settingsTabSubpageAtom)).toBe('app')
+    // POO-391: the default category is the first Polo category,「个人信息」.
+    expect(getDefaultStore().get(settingsTabSubpageAtom)).toBe('profile')
   })
 
   it('⌘3 walks the second strip tab', async () => {
@@ -335,7 +336,8 @@ describe('reactivateTab context contract (POO-392 U3)', () => {
 
     await act(async () => { shellReactivate?.(SETTINGS_TAB_ID) })
 
-    expect(getDefaultStore().get(settingsTabSubpageAtom)).toBe('app')
+    // POO-391: the reactivation default is the first Polo category.
+    expect(getDefaultStore().get(settingsTabSubpageAtom)).toBe('profile')
     expect(getDefaultStore().get(activeTabIdAtom)).toBe(SETTINGS_TAB_ID)
     expect(getDefaultStore().get(openTabsAtom).map((tab) => tab.id)).toEqual([POLO_TAB.id, SETTINGS_TAB_ID])
   })

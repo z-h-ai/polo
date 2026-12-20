@@ -16,6 +16,8 @@ import {
   type TabInstance,
 } from '../../shared/tab-browser-types'
 import { DEFAULT_SETTINGS_SUBPAGE, type SettingsSubpage } from '../../shared/settings-registry'
+import { resolveRenderableSettingsSubpage } from '../../shared/menu-schema'
+import { settingsRevealAtom } from './settings-navigation'
 
 export const installedAppsAtom = atom<AppDefinition[]>(normalizeInstalledApps([]))
 
@@ -294,11 +296,23 @@ export const openAdminConsoleTabAtom = atom(
  * An omitted/undefined subpage keeps the tab's current category (so a bare
  * ⌘, never resets the user's place); the tab never persists (see
  * SETTINGS_TAB), so no extra scope keying is needed.
+ *
+ * POO-391: an explicit `diagnostics` write is normalized to「关于与帮助」
+ * (`about`) with a one-shot reveal intent for its diagnostics section — the
+ * old `settings/diagnostics` deep links land there. Any other explicit
+ * category clears a stale reveal.
  */
 export const openSettingsTabAtom = atom(
   null,
   (get, set, subpage?: SettingsSubpage) => {
-    if (subpage) set(settingsTabSubpageAtom, subpage)
+    if (subpage) {
+      set(settingsTabSubpageAtom, resolveRenderableSettingsSubpage(subpage))
+      if (subpage === 'diagnostics') {
+        set(settingsRevealAtom, { subpage: 'about', section: 'diagnostics' })
+      } else {
+        set(settingsRevealAtom, null)
+      }
+    }
     if (!get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)) {
       // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
       // [Home, ...visible tabs] and must not renumber mid-session).

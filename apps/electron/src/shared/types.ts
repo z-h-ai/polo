@@ -2243,7 +2243,7 @@ export type SessionFilter =
  * Settings subpage options - re-exported from settings-registry (single source of truth)
  */
 export type { SettingsSubpage } from './settings-registry'
-import { isValidSettingsSubpage, type SettingsSubpage } from './settings-registry'
+import { isValidSettingsSubpage, DEFAULT_SETTINGS_SUBPAGE, type SettingsSubpage } from './settings-registry'
 
 /**
  * Sessions navigation state
@@ -2423,7 +2423,7 @@ export const parseNavigationStateKey = (key: string): NavigationState | null => 
     if (isValidSettingsSubpage(subpage)) {
       return { navigator: 'settings', subpage }
     }
-    return { navigator: 'settings', subpage: 'app' }
+    return { navigator: 'settings', subpage: DEFAULT_SETTINGS_SUBPAGE }
   }
 
   // Handle sessions
