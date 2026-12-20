@@ -24,7 +24,7 @@
 
 import { randomUUID } from 'crypto'
 import { join } from 'path'
-import { chmod, mkdir, open, readdir, readFile, rename, rm, unlink } from 'fs/promises'
+import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 'fs/promises'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getViewerUrl } from '@polo-ai/shared/branding'
 import { CONSOLE_LOGGER, createScopedLogger, type Logger } from '../runtime'
@@ -72,6 +72,8 @@ export interface PendingShareRevokeDeps {
   rootDir?: string | (() => string)
   timeoutMs?: number
   log?: RevokeLogger
+  /** Extras for the record write (test injection for the directory fsync). */
+  write?: PendingShareRevokeWriteOptions
 }
 
 // ============================================================
@@ -100,6 +102,17 @@ export function pendingShareRevokeFilePath(root: string, shareId: string): strin
 }
 
 type RevokeWarnLog = Pick<RevokeLogger, 'warn'>
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** 写记录的可注入项（对齐 ledger.ts 的 dependencies 惯例；仅测试需要）。 */
+export interface PendingShareRevokeWriteOptions {
+  log?: RevokeWarnLog
+  /** 测试注入点：目录 fsync 步骤；默认打开目录句柄 fsync。无论成败都不影响写入结果。 */
+  syncDirectory?: (directory: string) => Promise<void>
+}
 
 function parseRecord(raw: string, shareId: string): PendingShareRevokeRecord | null {
   let value: unknown
@@ -137,13 +150,28 @@ function parseRecord(raw: string, shareId: string): PendingShareRevokeRecord | n
  * directory pre-exists with wider permissions), fsync file before rename,
  * fsync directory after rename, and the temp file removed on ANY failure so
  * no token-bearing residue is ever left behind.
+ *
+ * Strictness split: file create/write/sync and the rename are STRICT — a
+ * failure there rejects the write (invariant P treats it as "not persisted").
+ * The chmod tightening and the post-rename directory fsync are BEST-EFFORT —
+ * the record is already durably renamed at that point, so their failure only
+ * warns (shareId + error message) and never rejects the write.
  */
-export async function writePendingShareRevokeRecord(root: string, record: PendingShareRevokeRecord): Promise<void> {
+export async function writePendingShareRevokeRecord(
+  root: string,
+  record: PendingShareRevokeRecord,
+  options: PendingShareRevokeWriteOptions = {},
+): Promise<void> {
   assertValidShareId(record.shareId)
   await mkdir(root, { recursive: true, mode: 0o700 })
   // A pre-existing directory may be wider than 0700 (created by an older
   // version or by hand) — tighten it; these files carry the write token.
-  if (process.platform !== 'win32') await chmod(root, 0o700)
+  // Best-effort: an over-wide dir is not a reason to reject a persisted record.
+  if (process.platform !== 'win32') {
+    await chmod(root, 0o700).catch((error) => {
+      options.log?.warn(`Cannot tighten pending-share-revokes directory permissions: shareId=${record.shareId} — ${errorMessageOf(error)}`)
+    })
+  }
   const file = pendingShareRevokeFilePath(root, record.shareId)
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`
   let handle: Awaited<ReturnType<typeof open>> | undefined
@@ -155,20 +183,48 @@ export async function writePendingShareRevokeRecord(root: string, record: Pendin
     await handle.sync()
     await handle.close()
     handle = undefined
-    if (process.platform !== 'win32') await chmod(temp, 0o600)
-    await rename(temp, file)
-    // Make the rename itself durable.
-    const directoryHandle = await open(root, 'r')
-    try {
-      await directoryHandle.sync()
-    } finally {
-      await directoryHandle.close()
+    if (process.platform !== 'win32') {
+      await chmod(temp, 0o600).catch((error) => {
+        options.log?.warn(`Cannot tighten pending-share-revoke record permissions: shareId=${record.shareId} — ${errorMessageOf(error)}`)
+      })
     }
+    await rename(temp, file)
   } catch (error) {
     await handle?.close().catch(() => {})
-    await rm(temp, { force: true })
+    // Never let the cleanup mask the original failure.
+    await rm(temp, { force: true }).catch(() => { /* temp cleanup is best-effort */ })
     throw error
   }
+  // The rename already durably published the record — make the directory
+  // entry itself durable best-effort: a failure here must not reject the
+  // enqueue (deleteSession would otherwise refuse a deletion it can retry).
+  try {
+    if (options.syncDirectory) {
+      await options.syncDirectory(root)
+    } else {
+      const directoryHandle = await open(root, 'r')
+      try {
+        await directoryHandle.sync()
+      } finally {
+        await directoryHandle.close()
+      }
+    }
+  } catch (error) {
+    options.log?.warn(`Cannot fsync pending-share-revokes directory (record is already written): shareId=${record.shareId} — ${errorMessageOf(error)}`)
+  }
+}
+
+/**
+ * Process-level warn dedup: a corrupt/unreadable record would otherwise warn
+ * once per retry pass (every 30s–5min) for the same shareId. Warn once per
+ * process instead. Bounded by distinct shareIds, which are small.
+ */
+const unreadableRecordWarned = new Set<string>()
+
+function warnUnreadableRecordOnce(log: RevokeWarnLog | undefined, shareId: string, reason: string): void {
+  if (unreadableRecordWarned.has(shareId)) return
+  unreadableRecordWarned.add(shareId)
+  log?.warn(`${reason}: shareId=${shareId}`)
 }
 
 export async function readPendingShareRevokeRecord(
@@ -183,14 +239,14 @@ export async function readPendingShareRevokeRecord(
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
     // Unreadable (EISDIR, EACCES, …) — warn with the shareId only, never the
     // file content: the content carries the write token.
-    log?.warn(`Cannot read pending-share-revoke record: shareId=${shareId}`)
+    warnUnreadableRecordOnce(log, shareId, 'Cannot read pending-share-revoke record')
     return null
   }
   const record = parseRecord(raw, shareId)
   if (!record) {
     // Corrupt or written by an unknown version — same discipline: shareId
     // only, no file content in the message.
-    log?.warn(`Ignoring corrupt or unknown-version pending-share-revoke record: shareId=${shareId}`)
+    warnUnreadableRecordOnce(log, shareId, 'Ignoring corrupt or unknown-version pending-share-revoke record')
   }
   return record
 }
@@ -213,10 +269,15 @@ export async function listPendingShareRevokeRecords(root: string, log?: RevokeWa
   return records
 }
 
+/** Only sweep temp files older than this — a fresh one may belong to a concurrent in-flight writer. */
+const TMP_SWEEP_MIN_AGE_MS = 60_000
+
 /**
  * Terminal-state removal. Also sweeps leftover `<shareId>.*.tmp` residue from
  * crashed writers — a temp file still holds the write token, so a settled
- * share must not leave one behind.
+ * share must not leave one behind. Only files older than TMP_SWEEP_MIN_AGE_MS
+ * are swept: a freshly created temp file may belong to a concurrent in-flight
+ * writer for the same share.
  */
 export async function deletePendingShareRevokeRecord(root: string, shareId: string): Promise<void> {
   try {
@@ -233,23 +294,20 @@ export async function deletePendingShareRevokeRecord(root: string, shareId: stri
   const tempPrefix = `${shareId}.`
   for (const name of names) {
     if (!name.startsWith(tempPrefix) || !name.endsWith('.tmp')) continue
-    await rm(join(root, name), { force: true }).catch(() => { /* best-effort sweep */ })
+    const tempPath = join(root, name)
+    try {
+      const stats = await stat(tempPath)
+      if (Date.now() - stats.mtimeMs < TMP_SWEEP_MIN_AGE_MS) continue
+    } catch {
+      continue // vanishing mid-sweep — the owner (or a prior sweep) removed it
+    }
+    await rm(tempPath, { force: true }).catch(() => { /* best-effort sweep */ })
   }
 }
 
 // ============================================================
 // Classification helpers
 // ============================================================
-
-/**
- * Raw-response classification: 2xx (confirmed revoked) and 404 (share gone)
- * are the service-level terminal responses. NOTE: a DELETE 404 alone does NOT
- * settle a revoke — runRevokeRound additionally requires a confirming 404
- * read-back; callers must decide via `settled`, not this predicate.
- */
-export function isTerminalRevokeStatus(status: number): boolean {
-  return (status >= 200 && status < 300) || status === 404
-}
 
 export function backoffDelayForAttempts(attempts: number): number {
   const exponent = Math.max(0, attempts - 1)
@@ -269,6 +327,7 @@ export class PendingShareRevokeQueue {
   private readonly rootDir: () => string
   private readonly timeoutMs: number
   private readonly log: RevokeLogger
+  private readonly writeOptions: PendingShareRevokeWriteOptions
 
   private started = false
   private stopped = false
@@ -290,6 +349,7 @@ export class PendingShareRevokeQueue {
     this.rootDir = typeof rootDir === 'string' ? () => rootDir : rootDir
     this.timeoutMs = deps.timeoutMs ?? REVOKE_ATTEMPT_TIMEOUT_MS
     this.log = deps.log ?? SHARE_REVOKE_LOG
+    this.writeOptions = deps.write ?? {}
   }
 
   /**
@@ -311,7 +371,7 @@ export class PendingShareRevokeQueue {
       nextAttemptAt: nowMs,
       lastStatus: existing?.lastStatus ?? null,
     }
-    await writePendingShareRevokeRecord(root, record)
+    await writePendingShareRevokeRecord(root, record, { ...this.writeOptions, log: this.log })
   }
 
   /**
@@ -322,13 +382,14 @@ export class PendingShareRevokeQueue {
    * also report 404. GET 200 (share still active) or a failed read-back leave
    * the round unsettled.
    */
-  private async runRevokeRound(shareId: string, writeToken: string | null): Promise<{ settled: boolean; status: number | null }> {
+  private async runRevokeRound(shareId: string, writeToken: string | null): Promise<{ settled: boolean; status: number | null; readBackStatus?: number | null }> {
     const { status } = await this.sendRevoke(shareId, writeToken)
     if (status !== null && status >= 200 && status < 300) return { settled: true, status }
     if (status === 404) {
       const presence = await this.sendSharePresenceCheck(shareId)
       if (presence.status === 404) return { settled: true, status: 404 }
-      return { settled: false, status: 404 }
+      // Unconfirmed 404 — carry the read-back status for the retry log.
+      return { settled: false, status: 404, readBackStatus: presence.status }
     }
     return { settled: false, status }
   }
@@ -339,7 +400,7 @@ export class PendingShareRevokeQueue {
    * read-back confirmation). No record is read or written; the caller decides
    * on `settled` and must NOT re-derive terminality from the raw status.
    */
-  async attemptDirectRevoke(shareId: string, writeToken: string | null): Promise<{ settled: boolean; status: number | null }> {
+  async attemptDirectRevoke(shareId: string, writeToken: string | null): Promise<{ settled: boolean; status: number | null; readBackStatus?: number | null }> {
     return this.runRevokeRound(shareId, writeToken)
   }
 
@@ -389,10 +450,17 @@ export class PendingShareRevokeQueue {
   /** Merge a flush request that arrived during an in-flight pass. */
   private accumulateRerun(options: { shareIds?: string[]; ignoreDueTime?: boolean }): void {
     const existing = this.rerunRequest ?? { shareIds: null, ignoreDueTime: false }
+    // Either side being a FULL request (no shareIds — startup flush) forces
+    // the merged rerun to stay FULL; a targeted request must never downgrade
+    // a full one. Two targeted requests union. ignoreDueTime merges by OR so
+    // a startup request cannot lose its retry-everything semantics.
+    const shareIds = options.shareIds === undefined
+      ? null
+      : existing.shareIds === null
+        ? null
+        : new Set([...existing.shareIds, ...options.shareIds])
     this.rerunRequest = {
-      shareIds: options.shareIds
-        ? new Set([...(existing.shareIds ?? []), ...options.shareIds])
-        : existing.shareIds,
+      shareIds,
       ignoreDueTime: existing.ignoreDueTime || options.ignoreDueTime === true,
     }
   }
@@ -449,7 +517,7 @@ export class PendingShareRevokeQueue {
       return
     }
 
-    const { settled, status } = await this.runRevokeRound(record.shareId, record.writeToken)
+    const { settled, status, readBackStatus } = await this.runRevokeRound(record.shareId, record.writeToken)
     const attempts = record.attempts + 1
 
     if (settled) {
@@ -474,7 +542,7 @@ export class PendingShareRevokeQueue {
     // GET failed = unknown), plus 429 / 408 / 5xx / network error / timeout —
     // retryable. A non-401 failure resets the consecutive-401 counter.
     await this.persistRetry(root, record, { attempts, unauthorized: 0, lastStatus: status }, nowMs)
-    this.warnFailureStatusChange(record, status, attempts)
+    this.warnFailureStatusChange(record, status, attempts, readBackStatus)
   }
 
   private async persistRetry(
@@ -484,7 +552,7 @@ export class PendingShareRevokeQueue {
     nowMs: number,
   ): Promise<void> {
     const nextAttemptAt = nowMs + backoffDelayForAttempts(fields.attempts)
-    await writePendingShareRevokeRecord(root, { ...record, ...fields, nextAttemptAt })
+    await writePendingShareRevokeRecord(root, { ...record, ...fields, nextAttemptAt }, { ...this.writeOptions, log: this.log })
   }
 
   /**
@@ -492,20 +560,23 @@ export class PendingShareRevokeQueue {
    * errors keep `lastStatus` null, so it cannot distinguish "never failed"
    * from "failed with a network error") and when the failure status changes;
    * steady-state repeats stay at debug so a continuous outage logs ONE warn,
-   * not one per retry. Messages carry shareId + status only — never the
-   * token.
+   * not one per retry. An unconfirmed 404 carries the read-back status in the
+   * message. Messages carry shareId + status only — never the token.
    */
-  private warnFailureStatusChange(record: PendingShareRevokeRecord, status: number | null, attempts: number): void {
+  private warnFailureStatusChange(record: PendingShareRevokeRecord, status: number | null, attempts: number, readBackStatus?: number | null): void {
     const statusLabel = status === null ? 'network-error' : String(status)
+    const readBackLabel = status === 404 && readBackStatus !== undefined
+      ? ` (read-back ${readBackStatus === null ? 'failed' : readBackStatus})`
+      : ''
     if (attempts === 1) {
-      this.log.warn(`Share revoke failed (attempt ${attempts}), queued for retry: shareId=${record.shareId} status=${statusLabel}`)
+      this.log.warn(`Share revoke failed (attempt ${attempts}), queued for retry: shareId=${record.shareId} status=${statusLabel}${readBackLabel}`)
       return
     }
     if (record.lastStatus !== status) {
-      this.log.warn(`Share revoke failure status changed: shareId=${record.shareId} status=${statusLabel} (was ${record.lastStatus === null ? 'network-error' : record.lastStatus})`)
+      this.log.warn(`Share revoke failure status changed: shareId=${record.shareId} status=${statusLabel}${readBackLabel} (was ${record.lastStatus === null ? 'network-error' : record.lastStatus})`)
       return
     }
-    this.log.debug(`Share revoke retry failed: shareId=${record.shareId} status=${statusLabel}`)
+    this.log.debug(`Share revoke retry failed: shareId=${record.shareId} status=${statusLabel}${readBackLabel}`)
   }
 
   private async sendRevoke(shareId: string, writeToken: string | null): Promise<{ status: number | null }> {
@@ -516,7 +587,11 @@ export class PendingShareRevokeQueue {
         headers: writeToken ? { 'X-Polo-Share-Token': writeToken } : undefined,
         signal: AbortSignal.timeout(this.timeoutMs),
       })
-      return { status: response.status }
+      const { status } = response
+      // The payload is never consumed — cancel the body so a large response
+      // does not keep downloading in the background.
+      await response.body?.cancel().catch(() => { /* already closed or locked */ })
+      return { status }
     } catch {
       // Network error / timeout — classified as retryable (status null).
       return { status: null }
@@ -530,7 +605,9 @@ export class PendingShareRevokeQueue {
         method: 'GET',
         signal: AbortSignal.timeout(this.timeoutMs),
       })
-      return { status: response.status }
+      const { status } = response
+      await response.body?.cancel().catch(() => { /* already closed or locked */ })
+      return { status }
     } catch {
       return { status: null }
     }

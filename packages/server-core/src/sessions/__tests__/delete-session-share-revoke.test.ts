@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createManagedSession, SessionManager } from '../SessionManager.ts'
 import {
   PENDING_SHARE_REVOKES_DIR_NAME,
+  PendingShareRevokeQueue,
   pendingShareRevokeFilePath,
   readPendingShareRevokeRecord,
   resolvePendingShareRevokesRoot,
@@ -39,6 +40,9 @@ import { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvi
 //       by the fallback) → deletion refuses, session + token stay
 //   (h) persist failure + DELETE 404 confirmed by GET read-back 404 →
 //       settles, delete proceeds, no residual record
+//   (i) directory fsync fails (best-effort write tail) → enqueue still
+//       resolves, record counts as persisted, offline delete completes and
+//       leaves the retry record
 
 const TEST_ACCOUNT_ID = 'account-rvk'
 const TEST_SPACE_ID = 'space-personal'
@@ -282,22 +286,35 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
   }
 
   /**
-   * 真实失败注入（审查修正项 4）：不再手写 mock 替换队列——直接把配置目录设为
-   * 只读，真实 enqueue 的 mkdir/rename 会以 EACCES 失败。返回恢复函数，测试
-   * 必须在结束时恢复权限，否则 afterEach 的 rmSync 无法清目录。
+   * 真实失败注入（审查修正项 4/7）：不再手写 mock 替换队列——在配置目录下放
+   * 一个名为 pending-share-revokes 的普通文件，让真实 enqueue 的 mkdir 以
+   * EEXIST 失败。对 root 与 Windows 都成立，不依赖 chmod 语义。返回恢复函数，
+   * 测试结束必须恢复，否则 afterEach 的 rmSync 无法清目录。
    */
-  function makeConfigDirUnwritable(): () => void {
-    if (process.platform === 'win32') {
-      throw new Error('chmod-based persist-failure injection is not supported on win32')
-    }
-    chmodSync(configDir, 0o500)
+  function installPersistFailure(): () => void {
+    writeFileSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME), '', { mode: 0o600 })
     return () => {
       try {
-        chmodSync(configDir, 0o700)
+        unlinkSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))
       } catch {
-        /* 目录已不存在 */
+        /* already gone */
       }
     }
+  }
+
+  /**
+   * 复检项中 1 的注入：换上一个真实队列，仅注入目录 fsync 抛错（写入的尽力
+   * 而为尾部）。enqueue 必须照常 resolve，记录视为已落盘。
+   */
+  function installQueueWithFailingDirSync(target: SessionManager): void {
+    ;(target as unknown as { pendingShareRevokesQueue: PendingShareRevokeQueue | null }).pendingShareRevokesQueue =
+      new PendingShareRevokeQueue({
+        write: {
+          syncDirectory: async () => {
+            throw new Error('EIO: injected directory fsync failure')
+          },
+        },
+      })
   }
 
   it('(a) 在线 204：存储删除，无待撤销记录', async () => {
@@ -406,10 +423,16 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     expect(stub.deletes.length).toBe(0)
   })
 
-  it('(e) 落盘失败（真实只读配置目录）+ 断网：声明前拒绝，会话仍在列表，文件与令牌完好，无墓碑', async () => {
+  it('(e) 落盘失败（pending-share-revokes 被普通文件占位）+ 断网：声明前拒绝，会话仍在列表，文件与令牌完好，无墓碑', async () => {
     const { sharedId, token } = seedSharedSession('rvk-persist-fail')
     stub.setOffline(true)
-    const restore = makeConfigDirUnwritable()
+    const restore = installPersistFailure()
+
+    // 注入有效性自证：占位普通文件让真实 enqueue 的 mkdir 以 EEXIST 失败
+    //（对 root 与 Windows 都成立，不依赖 chmod 语义）
+    await expect(
+      new PendingShareRevokeQueue({ rootDir: resolvePendingShareRevokesRoot(configDir) }).enqueue({ shareId: sharedId, writeToken: token }),
+    ).rejects.toThrow(/EEXIST/)
 
     let errorMessage: string | null = null
     try {
@@ -420,6 +443,7 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
       restore()
     }
     expect(errorMessage).not.toBeNull()
+    expect(errorMessage).toContain('did not settle')
 
     // 会话仍在列表（未声明删除）
     const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('rvk-persist-fail') as unknown as { questionLifecycleTombstone?: unknown } | undefined
@@ -429,36 +453,33 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
     const header = readSessionHeader(getSessionFilePath(workspaceRoot, 'rvk-persist-fail'))
     expect(header?.sharedWriteToken).toBe(token)
     expect(header?.sharedId).toBe(sharedId)
-    // 真实 enqueue 失败：无墓碑记录，目录也从未建出
+    // 真实 enqueue 失败：无墓碑记录
     expect(existsSync(recordPath(sharedId))).toBe(false)
-    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(false)
     // 立即撤销试了一次（断网 503），未终结
     expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 503, token }])
     // 错误信息不含令牌
     expect(errorMessage).not.toContain(token)
   })
 
-  it('(f) 落盘失败（真实只读配置目录）+ 在线：立即撤销终结，照常删除，无残留记录', async () => {
+  it('(f) 落盘失败（pending-share-revokes 被普通文件占位）+ 在线：立即撤销终结，照常删除，无残留记录', async () => {
     const { sharedId, token } = seedSharedSession('rvk-persist-ok')
     stub.setOffline(false)
-    const restore = makeConfigDirUnwritable()
+    const restore = installPersistFailure()
 
     await sm.deleteSession('rvk-persist-ok')
     restore()
 
-    // 真实 enqueue 失败（目录从未写出）
-    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(false)
+    // 真实 enqueue 失败 → 立即撤销 204 终结 → 照常删除，无残留记录
     expect(existsSync(recordPath(sharedId))).toBe(false)
     expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.has('rvk-persist-ok')).toBe(false)
     expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-persist-ok'))).toBe(false)
     expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 204, token }])
-    expect(token.length).toBeGreaterThan(0)
   })
 
   it('(g) 落盘失败 + DELETE 谎报 404 而 GET 读回 200：立即撤销未终结，声明前拒绝删除，会话与令牌保留', async () => {
     const { sharedId, token } = seedSharedSession('rvk-persist-404live')
     stub.setDeleteSays404(true) // 分享仍在服务（GET 读回 200），DELETE 却 404
-    const restore = makeConfigDirUnwritable()
+    const restore = installPersistFailure()
 
     let errorMessage: string | null = null
     try {
@@ -490,15 +511,34 @@ describe('deleteSession × share-revoke queue (local stub viewer + temp config d
   it('(h) 落盘失败 + DELETE 404 且 GET 读回 404：立即撤销终结，照常删除，无残留记录', async () => {
     const { sharedId, token } = seedSharedSession('rvk-persist-404gone')
     stub.forget(sharedId) // 分享真没了：DELETE 404 且 GET 读回 404
-    const restore = makeConfigDirUnwritable()
+    const restore = installPersistFailure()
 
     await sm.deleteSession('rvk-persist-404gone')
     restore()
 
-    expect(existsSync(join(configDir, PENDING_SHARE_REVOKES_DIR_NAME))).toBe(false)
     expect(existsSync(recordPath(sharedId))).toBe(false)
     expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.has('rvk-persist-404gone')).toBe(false)
     expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-persist-404gone'))).toBe(false)
     expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 404, token }])
+  })
+
+  it('(i) 目录 fsync 抛错（尽力而为）：enqueue 不拒绝、记录视为已落盘，断网下删除照常进行并留下重试记录', async () => {
+    const { sharedId, token } = seedSharedSession('rvk-fsync-degraded')
+    stub.setOffline(true)
+    installQueueWithFailingDirSync(sm)
+
+    // 修复前：目录 fsync 抛错 → enqueue reject → 不变式 P 回退撤销 → 断网未
+    // 终结 → 声明前拒绝删除。修复后：fsync 尽力而为，记录已落盘，删除照常。
+    await sm.deleteSession('rvk-fsync-degraded')
+
+    expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.has('rvk-fsync-degraded')).toBe(false)
+    expect(existsSync(getSessionFilePath(workspaceRoot, 'rvk-fsync-degraded'))).toBe(false)
+    // 记录已落盘待重试（断网 503 未终结）
+    expect(existsSync(recordPath(sharedId))).toBe(true)
+    const record = await readPendingShareRevokeRecord(resolvePendingShareRevokesRoot(configDir), sharedId)
+    expect(record?.writeToken).toBe(token)
+    expect(record?.shareId).toBe(sharedId)
+    expect(statSync(recordPath(sharedId)).mode & 0o777).toBe(0o600)
+    expect(stub.deletes.filter((d) => d.shareId === sharedId)).toEqual([{ shareId: sharedId, status: 503, token }])
   })
 })

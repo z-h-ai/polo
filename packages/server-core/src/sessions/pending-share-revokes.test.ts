@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import {
   MAX_UNAUTHORIZED_ATTEMPTS,
   PENDING_SHARE_REVOKE_MAX_AGE_MS,
@@ -11,7 +11,6 @@ import {
   RETRY_BACKOFF_BASE_MS,
   RETRY_BACKOFF_MAX_MS,
   backoffDelayForAttempts,
-  isTerminalRevokeStatus,
   pendingShareRevokeFilePath,
   readPendingShareRevokeRecord,
   writePendingShareRevokeRecord,
@@ -147,16 +146,15 @@ describe('pending-share-revokes', () => {
       }
       expect(calls[0]?.token).toBe(TOKEN)
       expect(await readPendingShareRevokeRecord(root, 'share-abc123')).toBeNull()
-      expect(isTerminalRevokeStatus(status)).toBe(true)
     }
   })
 
-  it('404 残余风险：GET 读回 200（分享仍在服务）或 GET 失败都保留记录重试', async () => {
+  it('404 残余风险：GET 读回 200（分享仍在服务）或 GET 失败都保留记录重试，warn 带读回状态码', async () => {
     // 场景 1：DELETE 404 + GET 200 → 保留（网关谎报 404）
     {
       await writePendingShareRevokeRecord(root, makeRecord())
       const methods: string[] = []
-      let getStatus = 200
+      const { calls, log } = captureLog()
       const queue = new PendingShareRevokeQueue({
         rootDir: root,
         viewerUrl: 'http://127.0.0.1:8787',
@@ -164,10 +162,10 @@ describe('pending-share-revokes', () => {
           const method = String(init?.method ?? 'GET')
           methods.push(method)
           if (method === 'DELETE') return new Response(null, { status: 404 })
-          return new Response(null, { status: getStatus })
+          return new Response(null, { status: 200 })
         }),
         now: () => 1_000_000,
-        log: SILENT_LOG,
+        log,
       })
       await queue.flushOnce()
       expect(methods).toEqual(['DELETE', 'GET'])
@@ -175,10 +173,13 @@ describe('pending-share-revokes', () => {
       expect(kept).not.toBeNull()
       expect(kept?.attempts).toBe(1)
       expect(kept?.lastStatus).toBe(404)
+      // 未确认的 404 日志带上读回状态码
+      expect(serializeLog(calls.filter((l) => l.level === 'warn'))).toContain('(read-back 200)')
     }
     // 场景 2：DELETE 404 + GET 抛错（读回失败）→ 保留，下一轮再判
     {
       await writePendingShareRevokeRecord(root, makeRecord())
+      const { calls, log } = captureLog()
       const queue = new PendingShareRevokeQueue({
         rootDir: root,
         viewerUrl: 'http://127.0.0.1:8787',
@@ -187,12 +188,13 @@ describe('pending-share-revokes', () => {
           throw new Error('read-back down')
         }),
         now: () => 1_000_000,
-        log: SILENT_LOG,
+        log,
       })
       await queue.flushOnce()
       const kept = await readPendingShareRevokeRecord(root, 'share-abc123')
       expect(kept).not.toBeNull()
       expect(kept?.attempts).toBe(1)
+      expect(serializeLog(calls.filter((l) => l.level === 'warn'))).toContain('(read-back failed)')
     }
   })
 
@@ -527,7 +529,7 @@ describe('pending-share-revokes', () => {
     expect(kept?.lastStatus).toBeNull()
   })
 
-  it('损坏或未知版本的记录文件：warn 只含 shareId，不含文件内容', async () => {
+  it('损坏或未知版本的记录文件：warn 只含 shareId、不含文件内容，且进程内同一 shareId 只 warn 一次', async () => {
     await writeFileSync(pendingShareRevokeFilePath(root, 'share-bad00001'), JSON.stringify({ v: 2, shareId: 'share-bad00001', writeToken: TOKEN }), 'utf8')
     const { calls, log } = captureLog()
     const queue = new PendingShareRevokeQueue({
@@ -538,7 +540,10 @@ describe('pending-share-revokes', () => {
       log,
     })
     await queue.flushOnce()
+    await queue.flushOnce() // 第二个重试周期：同一 shareId 不得重复 warn
     const serialized = serializeLog(calls)
+    const warns = calls.filter((l) => l.level === 'warn')
+    expect(warns.length).toBe(1)
     expect(serialized).toContain('share-bad00001')
     expect(serialized).not.toContain(TOKEN)
     expect(serialized).not.toContain('"v"')
@@ -585,10 +590,15 @@ describe('pending-share-revokes', () => {
     expect(names).toContain('share-abc123.json')
   })
 
-  it('终态删除记录时顺带清理 `<shareId>.*.tmp` 残留（残留含令牌，不得遗留）', async () => {
+  it('终态删除记录时顺带清理 `<shareId>.*.tmp` 残留：旧残留（>60s）清掉，在途新文件不动', async () => {
     await writePendingShareRevokeRecord(root, makeRecord())
-    const residue = join(root, `share-abc123.json.${process.pid}.deadbeef.tmp`)
-    writeFileSync(residue, JSON.stringify(makeRecord()), 'utf8')
+    // 旧残留（崩溃遗留，mtime 回拨 120s）：含令牌，终态时必须清掉
+    const oldResidue = join(root, `share-abc123.json.${process.pid}.deadbeef.tmp`)
+    writeFileSync(oldResidue, JSON.stringify(makeRecord()), 'utf8')
+    utimesSync(oldResidue, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000))
+    // 新残留：可能属于同一 shareId 的并发在途写者，终态清理不得碰它
+    const freshResidue = join(root, `share-abc123.json.${process.pid}.cafebabe.tmp`)
+    writeFileSync(freshResidue, JSON.stringify(makeRecord()), 'utf8')
     const queue = new PendingShareRevokeQueue({
       rootDir: root,
       viewerUrl: 'http://127.0.0.1:8787',
@@ -599,17 +609,20 @@ describe('pending-share-revokes', () => {
     await queue.flushOnce()
     expect(await readPendingShareRevokeRecord(root, 'share-abc123')).toBeNull()
     const names = await readdir(root)
-    expect(names.filter((n) => n.endsWith('.tmp'))).toEqual([])
+    expect(names).not.toContain(basename(oldResidue))
+    expect(names).toContain(basename(freshResidue))
   })
 
   // ---------------------------------------------------------- 定时器链与单飞
 
   it('定时器链（注入时钟）：到期后由重挂的定时器唤醒冲刷', async () => {
-    // 注入时钟与真实时间同步流逝：记录 40ms 后到期 → 手动 flushOnce 跳过并挂
-    // 40ms 定时器 → 定时器唤醒时记录已到期并被处理。
+    // 注入时钟与真实时间同步流逝。手动置 started（等价 start() 但不触发启动
+    // 冲刷），记录是在 flushOnce 之前就位但未到期的——本轮跳过并按剩余延迟
+    // 重挂定时器，唤醒只能来自重挂的定时器：armTimer 若是空函数，fetch 永远
+    // 不会发生，本用例必然超时（复检项 2：旧写法经 start() 先冲刷掉了记录，
+    // 换成空 armTimer 也能过）。
     const base = 1_000_000
     const t0 = Date.now()
-    await writePendingShareRevokeRecord(root, makeRecord({ nextAttemptAt: base + 40 }))
     let fetchCalls = 0
     const queue = new PendingShareRevokeQueue({
       rootDir: root,
@@ -621,7 +634,8 @@ describe('pending-share-revokes', () => {
       now: () => base + (Date.now() - t0),
       log: SILENT_LOG,
     })
-    queue.start() // 空目录启动：不挂定时器
+    ;(queue as unknown as { started: boolean }).started = true
+    await writePendingShareRevokeRecord(root, makeRecord({ nextAttemptAt: base + 40 }))
     await queue.flushOnce() // 未到期 → 跳过；finally 里按剩余延迟重挂定时器
     expect(fetchCalls).toBe(0)
     await waitForCondition(() => fetchCalls >= 1)
@@ -754,6 +768,122 @@ describe('pending-share-revokes', () => {
     expect(fetched).toEqual(['share-dueaa01', 'share-future02'])
     expect(await readPendingShareRevokeRecord(root, 'share-dueaa01')).toBeNull()
     expect(await readPendingShareRevokeRecord(root, 'share-future02')).toBeNull()
+  })
+
+  // 单飞合并（复检项 3）：任一侧是全量/启动请求，合并结果必须是全量（并带上
+  // ignoreDueTime），不能被另一侧的定向范围降级。三种到达顺序各验一条。
+  function makeGatedQueue(log: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void; debug: (...args: unknown[]) => void }, gateShareId: string, gate: Promise<void>) {
+    const fetched: string[] = []
+    const queue = new PendingShareRevokeQueue({
+      rootDir: root,
+      viewerUrl: 'http://127.0.0.1:8787',
+      fetch: (async (input: any) => {
+        const shareId = String(input).split('/').pop()!
+        fetched.push(shareId)
+        if (shareId === gateShareId) await gate
+        return new Response(null, { status: 204 })
+      }),
+      now: () => 1_000_000,
+      log,
+    })
+    return { queue, fetched }
+  }
+
+  it('单飞合并顺序一（定向在前、启动全量在后）：合并保持全量 + ignoreDueTime，未到期记录也被补跑', async () => {
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-dueaa01', nextAttemptAt: 1_000_000 }))
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-futbbb02', nextAttemptAt: 9_000_000 }))
+    let releaseFetch: (() => void) | null = null
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve
+    })
+    const { queue, fetched } = makeGatedQueue(SILENT_LOG, 'share-dueaa01', gate)
+    const first = queue.flushOnce({ shareIds: ['share-dueaa01'], ignoreDueTime: true })
+    await new Promise((r) => setTimeout(r, 30))
+    const second = queue.flushOnce({ ignoreDueTime: true }) // 全量启动请求
+    releaseFetch!()
+    await Promise.all([first, second])
+    // 若合并被降级成定向 ['share-dueaa01']，已删的 aaa 之外什么都不会补跑，
+    // 未到期的 bbb 只有在保持全量 + ignoreDueTime 时才会被重发。
+    await waitForCondition(() => fetched.includes('share-futbbb02'))
+    expect(fetched).toEqual(['share-dueaa01', 'share-futbbb02'])
+    expect(await readPendingShareRevokeRecord(root, 'share-dueaa01')).toBeNull()
+    expect(await readPendingShareRevokeRecord(root, 'share-futbbb02')).toBeNull()
+  })
+
+  it('单飞合并顺序二（全量在前、定向+ignore 在后）：合并保持全量，两个未到期记录都被补跑', async () => {
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-dueaa01', nextAttemptAt: 1_000_000 }))
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-futbbb02', nextAttemptAt: 9_000_000 }))
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-futccc03', nextAttemptAt: 9_000_000 }))
+    let releaseFetch: (() => void) | null = null
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve
+    })
+    const { queue, fetched } = makeGatedQueue(SILENT_LOG, 'share-dueaa01', gate)
+    const first = queue.flushOnce() // 全量、无 ignore：只有到期的 aaa 会被处理（卡在 gate 上）
+    await new Promise((r) => setTimeout(r, 30))
+    const second = queue.flushOnce({ shareIds: ['share-futbbb02'], ignoreDueTime: true }) // 定向 + ignore
+    releaseFetch!()
+    await Promise.all([first, second])
+    // 合并必须是全量 + ignoreDueTime：bbb、ccc 两个未到期记录都被补跑。
+    // 若被降级成定向 ['share-futbbb02']，ccc 不会被发。
+    await waitForCondition(() => fetched.includes('share-futccc03'))
+    // readdir 顺序不保证字母序，按集合断言
+    expect([...fetched].sort()).toEqual(['share-dueaa01', 'share-futbbb02', 'share-futccc03'])
+    for (const shareId of ['share-dueaa01', 'share-futbbb02', 'share-futccc03']) {
+      expect(await readPendingShareRevokeRecord(root, shareId)).toBeNull()
+    }
+  })
+
+  it('单飞合并顺序三（定向在前、全量无 ignore 在后）：合并保持全量、不忽略到期时间', async () => {
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-dueaa01', nextAttemptAt: 1_000_000 }))
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-futbbb02', nextAttemptAt: 9_000_000 }))
+    await writePendingShareRevokeRecord(root, makeRecord({ shareId: 'share-dueccc03', nextAttemptAt: 1_000_000 }))
+    let releaseFetch: (() => void) | null = null
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve
+    })
+    const { queue, fetched } = makeGatedQueue(SILENT_LOG, 'share-dueaa01', gate)
+    const first = queue.flushOnce({ shareIds: ['share-dueaa01'] }) // 定向、无 ignore
+    await new Promise((r) => setTimeout(r, 30))
+    const second = queue.flushOnce() // 全量、无 ignore
+    releaseFetch!()
+    await Promise.all([first, second])
+    // 合并被降级成定向 ['share-dueaa01'] 时，已删的 aaa 之外什么都不会补跑；
+    // 正确的全量合并会补跑到期但不在定向列表里的 ccc，而未到期的 bbb 仍跳过。
+    await waitForCondition(() => fetched.includes('share-dueccc03'))
+    expect(fetched).toEqual(['share-dueaa01', 'share-dueccc03'])
+    expect(await readPendingShareRevokeRecord(root, 'share-dueaa01')).toBeNull()
+    expect(await readPendingShareRevokeRecord(root, 'share-dueccc03')).toBeNull()
+    expect(await readPendingShareRevokeRecord(root, 'share-futbbb02')).not.toBeNull()
+  })
+
+  it('目录 fsync 抛错（尽力而为）：enqueue 不拒绝、记录已落盘，warn 只含 shareId；后续冲刷照常终结记录', async () => {
+    const { calls, log } = captureLog()
+    const queue = new PendingShareRevokeQueue({
+      rootDir: root,
+      viewerUrl: 'http://127.0.0.1:8787',
+      fetch: (async () => new Response(null, { status: 204 })),
+      now: () => 1_000_000,
+      log,
+      write: {
+        syncDirectory: async () => {
+          throw new Error('EIO: injected directory fsync failure')
+        },
+      },
+    })
+    // 修复前：目录 fsync 抛错会 reject enqueue → 不变式 P 视为落盘失败。
+    // 修复后：fsync 尽力而为，写入已由 rename 落定，不因它拒绝。
+    await expect(queue.enqueue({ shareId: 'share-abc123', writeToken: TOKEN })).resolves.toBeUndefined()
+    expect(await readPendingShareRevokeRecord(root, 'share-abc123')).not.toBeNull()
+    const warns = calls.filter((l) => l.level === 'warn')
+    expect(warns.length).toBe(1)
+    const warnText = serializeLog(warns)
+    expect(warnText).toContain('share-abc123')
+    expect(warnText).toContain('EIO')
+    expect(warnText).not.toContain(TOKEN)
+    // 记录生命周期照常：冲刷 204 → 终态删除
+    await queue.flushOnce()
+    expect(await readPendingShareRevokeRecord(root, 'share-abc123')).toBeNull()
   })
 
   it('定时器延迟封顶 RETRY_BACKOFF_MAX_MS（避免 Node 把超长延迟压成 1ms 造成热循环）', async () => {

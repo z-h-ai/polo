@@ -37,6 +37,12 @@ const { buildQuestionFixtures } = await import('./request-user-input-fixtures.ts
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } = await import('../runtime/product-space-executions')
 const { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } = await import('../handlers/rpc/trusted-product-space-account')
 
+// POO-432 门禁：CONFIG_DIR 与 config-defaults.json 的路径是 import 期解析的。
+// 只在「导入时 POLO_AI_CONFIG_DIR 已经设置」（即本次进程已隔离）才允许
+// beforeEach 补写 defaults；未隔离的门禁下 CONFIG_DIR 指向真实 ~/.polo-ai，
+// 绝不能写。在所有 import 完成后立即捕获，避免被测试内的改动污染。
+const IMPORT_TIME_CONFIG_DIR_ENV = process.env.POLO_AI_CONFIG_DIR
+
 const TEST_ACCOUNT_ID = 'account-a'
 const TEST_SPACE_ID = 'space-personal'
 
@@ -81,11 +87,11 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
     originalConfigDirEnv = process.env.POLO_AI_CONFIG_DIR
     process.env.POLO_AI_CONFIG_DIR = configRoot
     // POO-432 门禁要求本文件在隔离 POLO_AI_CONFIG_DIR 下可跑。CONFIG_DIR 与
-    // config-defaults.json 的路径是 import 期解析的，指向外层隔离目录；空目录
-    // 缺 config-defaults.json 会让冷加载路径上的 loadConfigDefaults 抛错
-    // （agent 恢复失败，用例误报）。只在缺失时写入 fallback defaults——真实
-    // ~/.polo-ai 恒有该文件，这个分支不会触碰它。
-    if (!existsSync(join(CONFIG_DIR, 'config-defaults.json'))) {
+    // config-defaults.json 的路径是 import 期解析的；隔离空目录缺该文件时，
+    // 冷加载路径上的 loadConfigDefaults 会抛错（agent 恢复失败，用例误报）。
+    // 仅当导入时已隔离才补写 fallback defaults；未隔离时不写，避免碰真实
+    // ~/.polo-ai（其 config-defaults.json 本就存在，不会走这个分支）。
+    if (IMPORT_TIME_CONFIG_DIR_ENV !== undefined && !existsSync(join(CONFIG_DIR, 'config-defaults.json'))) {
       mkdirSync(CONFIG_DIR, { recursive: true })
       writeFileSync(join(CONFIG_DIR, 'config-defaults.json'), `${JSON.stringify(FALLBACK_CONFIG_DEFAULTS, null, 2)}\n`, 'utf-8')
     }

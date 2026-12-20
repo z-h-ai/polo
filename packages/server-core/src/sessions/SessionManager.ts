@@ -10475,13 +10475,13 @@ export class SessionManager implements ISessionManager {
     }
     // Same round decision as the queue (settled = 2xx, or 404 confirmed by
     // read-back) — a gateway's bare 404 must not settle a public link.
-    const { settled, status } = await queue.attemptDirectRevoke(shareId, managed.sharedWriteToken ?? null)
+    const { settled, status, readBackStatus } = await queue.attemptDirectRevoke(shareId, managed.sharedWriteToken ?? null)
     if (settled) {
       sessionLog.info(`Immediate share revoke settled before deletion of session ${managed.id}: shareId=${shareId} status=${status}`)
       return
     }
     throw new Error(
-      `Cannot delete session ${managed.id}: its public share (${shareId}) could not be queued for revocation — persist failed and the immediate revoke did not settle (status ${status ?? 'network-error'}${status === 404 ? ', unconfirmed by read-back' : ''}). The session was kept.`
+      `Cannot delete session ${managed.id}: its public share (${shareId}) could not be queued for revocation — persist failed and the immediate revoke did not settle (status ${status ?? 'network-error'}${status === 404 ? `, unconfirmed by read-back (GET ${readBackStatus === null ? 'failed' : readBackStatus})` : ''}). The session was kept.`
     )
   }
 
