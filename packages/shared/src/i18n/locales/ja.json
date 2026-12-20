@@ -3393,7 +3393,7 @@
   "settings.diagnostics.diagLogDisabled": "無効",
   "settings.diagnostics.errorReporting": "エラーレポートを送信",
   "settings.diagnostics.errorReportingChangeFailed": "設定を変更できませんでした。",
-  "settings.diagnostics.errorReportingDesc": "オンにすると、未処理の例外・ログインの失敗・前回の異常終了が、アプリのバージョン、システム情報、復元できないアカウントコードとともに送信されます。レポートにパスワード、認証コード、トークン、鍵、電話番号、会話の内容は含まれず、スクリーンショットも送られません。いつでもここでオフにでき、すぐに反映されます。",
+  "settings.diagnostics.errorReportingDesc": "オンにすると、未処理の例外・ログインの失敗・前回の異常終了が、アプリのバージョン、システム情報、復元できないアカウントコードとともに送信されます。レポートにパスワード、認証コード、トークン、鍵、電話番号、会話の内容は含まれず、スクリーンショットも送られません。いつでもここでオフにでき、すぐに反映されます。会話の各ターンでは、匿名の計測記録も1件送信されます。内容は時間と回数のみで、会話の内容は含まれません。",
   "settings.diagnostics.errorReportingSection": "エラーレポート",
   "settings.diagnostics.feedbackSection": "フィードバック",
   "settings.diagnostics.help": "お困りですか？",

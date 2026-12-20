@@ -3411,7 +3411,7 @@
   "settings.diagnostics.diagLogDisabled": "Wyłączony",
   "settings.diagnostics.errorReporting": "Wysyłaj raporty błędów",
   "settings.diagnostics.errorReportingChangeFailed": "Nie udało się zmienić ustawienia.",
-  "settings.diagnostics.errorReportingDesc": "Po włączeniu nieobsłużone błędy, nieudane logowania oraz nieprawidłowe zakończenie poprzedniego uruchomienia są zgłaszane wraz z wersją aplikacji, systemem i nieodwracalnym kodem konta. Raporty nigdy nie zawierają haseł, kodów weryfikacyjnych, tokenów, kluczy, numerów telefonu ani treści rozmów, a także zrzutów ekranu. Można to wyłączyć w każdej chwili — zmiana działa natychmiast.",
+  "settings.diagnostics.errorReportingDesc": "Po włączeniu nieobsłużone błędy, nieudane logowania oraz nieprawidłowe zakończenie poprzedniego uruchomienia są zgłaszane wraz z wersją aplikacji, systemem i nieodwracalnym kodem konta. Raporty nigdy nie zawierają haseł, kodów weryfikacyjnych, tokenów, kluczy, numerów telefonu ani treści rozmów, a także zrzutów ekranu. Można to wyłączyć w każdej chwili — zmiana działa natychmiast. Każda tura rozmowy wysyła również jeden anonimowy rekord pomiaru czasu — tylko czasy i liczniki, nigdy treści rozmów.",
   "settings.diagnostics.errorReportingSection": "Raportowanie błędów",
   "settings.diagnostics.feedbackSection": "Opinie",
   "settings.diagnostics.help": "Potrzebujesz pomocy?",
