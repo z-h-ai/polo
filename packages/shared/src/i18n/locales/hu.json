@@ -693,6 +693,7 @@
   "chat.processing.spinningUp": "Felpörög...",
   "chat.processing.stirring": "Kevergetem...",
   "chat.processing.thinking": "Gondolkodom...",
+  "chat.processing.thinkingElapsed": "Mélyen gondolkodik · {{elapsed}}",
   "chat.processing.ticking": "Ketyeg...",
   "chat.processing.trucking": "Halad...",
   "chat.processing.warmingUp": "Bemelegítés...",

@@ -693,6 +693,7 @@
   "chat.processing.spinningUp": "启动中...",
   "chat.processing.stirring": "脑力激荡...",
   "chat.processing.thinking": "思考中...",
+  "chat.processing.thinkingElapsed": "深度思考中 · 已 {{elapsed}}",
   "chat.processing.ticking": "按部就班...",
   "chat.processing.trucking": "持续推进...",
   "chat.processing.warmingUp": "预热中...",

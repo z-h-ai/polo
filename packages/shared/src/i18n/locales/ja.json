@@ -693,6 +693,7 @@
   "chat.processing.spinningUp": "起動中...",
   "chat.processing.stirring": "かき立て中...",
   "chat.processing.thinking": "考え中...",
+  "chat.processing.thinkingElapsed": "深く思考中 · {{elapsed}}",
   "chat.processing.ticking": "チクタク...",
   "chat.processing.trucking": "まっしぐら...",
   "chat.processing.warmingUp": "ウォームアップ中...",

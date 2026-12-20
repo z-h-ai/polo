@@ -693,6 +693,7 @@
   "chat.processing.spinningUp": "Startet...",
   "chat.processing.stirring": "Rührt...",
   "chat.processing.thinking": "Denkt...",
+  "chat.processing.thinkingElapsed": "Denkt in der Tiefe · {{elapsed}}",
   "chat.processing.ticking": "Tickt...",
   "chat.processing.trucking": "Unterwegs...",
   "chat.processing.warmingUp": "Wärmt auf...",
