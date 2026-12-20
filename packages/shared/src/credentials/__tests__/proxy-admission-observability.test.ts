@@ -179,3 +179,26 @@ test('six successes inside the window coalesce; a rejection among them always la
     await proxy.close()
   } finally { await proxyClose(upstream) }
 }, 20000)
+
+test('four rejections in one coalescing window all land verbatim (never folded, never budget-sampled)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-proxy-observability-failures-')); dirs.push(dir)
+  enableDiagLog({ filePath: join(dir, 'logs', 'diag.log') })
+  const upstream = await withUpstream()
+  try {
+    const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: upstream.url, credential: 'fixture-private-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] }, {
+      billing: { async beforeSend() { throw Object.assign(new Error('No credit'), { errorCode: 'insufficient_credit' }) } },
+    })
+    // POO-409 re-review N3: a burst of ok:false admission records through the
+    // real proxy — every one lands verbatim while the ok:true family folds.
+    for (let index = 0; index < 4; index += 1) {
+      const body = await send(proxy, { messages: [] })
+      expect(body).toContain('POLO_INSUFFICIENT_CREDIT')
+    }
+    flushCoalescedDiagEvents()
+    const failures = admissionRecords().filter(row => row.ok === false)
+    expect(failures).toHaveLength(4)
+    expect(failures.every(row => typeof row.suppressedCount !== 'number')).toBe(true)
+    expect(failures.every(row => row.errorCode === 'insufficient_credit')).toBe(true)
+    await proxy.close()
+  } finally { await proxyClose(upstream) }
+}, 20000)
