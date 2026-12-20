@@ -92,6 +92,8 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_INLINE_ENABLED,
   RPC_CHANNELS.tools.GET_GENERATIVE_UI_CANVAS_ENABLED,
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED,
+  // POO-391 U3: remote-disable bits from the cached /api/capabilities state.
+  RPC_CHANNELS.tools.GET_CAPABILITY_GATES,
   RPC_CHANNELS.settings.GET_NETWORK_PROXY,
   RPC_CHANNELS.dialog.OPEN_FOLDER,
   RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS,
@@ -359,6 +361,23 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   // Input Settings
   // ============================================================
 
+  // POO-391 U3: after every input-settings write, broadcast the freshest
+  // triple to every window (`input:changed`, target `{ to: 'all' }`, payload
+  // shape = the renderer's inputSettingsAtom). Other main-process handlers
+  // that change these keys (e.g. settings:resetDefaults) must push the SAME
+  // channel with the SAME payload via server.push — no other wiring needed.
+  const pushInputSettingsChanged = (): void => {
+    void import('@polo-ai/shared/config/storage').then(
+      ({ getAutoCapitalisation, getSendMessageKey, getSpellCheck }) => {
+        server.push(RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
+          autoCapitalisation: getAutoCapitalisation(),
+          sendMessageKey: getSendMessageKey(),
+          spellCheck: getSpellCheck(),
+        })
+      },
+    )
+  }
+
   // Get auto-capitalisation setting
   server.handle(RPC_CHANNELS.input.GET_AUTO_CAPITALISATION, async () => {
     const { getAutoCapitalisation } = await import('@polo-ai/shared/config/storage')
@@ -369,6 +388,7 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.input.SET_AUTO_CAPITALISATION, async (_ctx, enabled: boolean) => {
     const { setAutoCapitalisation } = await import('@polo-ai/shared/config/storage')
     setAutoCapitalisation(enabled)
+    pushInputSettingsChanged()
   })
 
   // Get send message key setting
@@ -381,6 +401,7 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.input.SET_SEND_MESSAGE_KEY, async (_ctx, key: 'enter' | 'cmd-enter') => {
     const { setSendMessageKey } = await import('@polo-ai/shared/config/storage')
     setSendMessageKey(key)
+    pushInputSettingsChanged()
   })
 
   // Get spell check setting
@@ -393,6 +414,7 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.input.SET_SPELL_CHECK, async (_ctx, enabled: boolean) => {
     const { setSpellCheck } = await import('@polo-ai/shared/config/storage')
     setSpellCheck(enabled)
+    pushInputSettingsChanged()
   })
 
   // ============================================================
@@ -509,6 +531,16 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED, async (_ctx, enabled: boolean) => {
     const { setGenerativeUiCanvasEnabled } = await import('@polo-ai/shared/config/storage')
     setGenerativeUiCanvasEnabled(enabled)
+  })
+
+  // POO-391 U3: expose the cached /api/capabilities remote-disable bits so
+  // the settings UI can show admin-disabled capabilities as off + disabled.
+  server.handle(RPC_CHANNELS.tools.GET_CAPABILITY_GATES, async () => {
+    const { isGenerativeUiRemoteInlineDisabled, isGenerativeUiRemoteCanvasDisabled } = await import('@polo-ai/shared/config/generative-ui')
+    return {
+      inline: isGenerativeUiRemoteInlineDisabled(),
+      canvas: isGenerativeUiRemoteCanvasDisabled(),
+    }
   })
 
   // ============================================================
