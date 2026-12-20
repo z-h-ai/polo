@@ -242,6 +242,7 @@ import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
 import type { SummarizeCallback } from '@polo-ai/shared/sources'
 import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
@@ -1155,15 +1156,20 @@ interface ManagedSession {
   // Thinking level for this session ('off', 'think', 'max')
   thinkingLevel?: ThinkingLevel
   // POO-435: the caller-specified level (app / automation / spawn / explicit
-  // set), kept separately from the effective `thinkingLevel` above. Runtime
-  // and creation input only — not persisted; after a reload a session has no
-  // override and its stored level re-follows the resolution rules.
+  // set), kept separately from the effective `thinkingLevel` above. Recorded
+  // only when the current backend policy allows it and persisted (review M1)
+  // so spawn inherits the caller's intent across restarts.
   thinkingLevelOverride?: ThinkingLevel
-  // POO-435: whether `thinkingLevel` was produced by the resolution rules
-  // (safe to re-resolve when the backend policy changes or a new agent is
-  // built). Legacy persisted levels loaded from an old session header stay
-  // unmarked and are preserved as-is (only the old default 'medium' is
-  // re-resolved, at load time). Runtime-only, not persisted.
+  // POO-435 (review M1): persisted origin of the stored `thinkingLevel` —
+  // 'caller' (override owns it, kept as stored) or 'policy' (produced by the
+  // resolution rules, re-resolved on policy change / agent build). Absent on
+  // records written before this field: those follow the legacy load rules
+  // (only the old default 'medium' is re-resolved; other stored values stay
+  // frozen). Restored in createManagedSession from the on-disk header.
+  thinkingLevelOrigin?: ThinkingLevelOrigin
+  // POO-435: runtime mirror of `thinkingLevelOrigin` (true ⇔ policy-derived).
+  // Recomputed at hydration from the persisted origin — the persisted field
+  // itself stays the source of truth across restarts.
   thinkingLevelDerivedFromPolicy?: boolean
   // System prompt preset for mini agents ('default' | 'mini')
   systemPromptPreset?: 'default' | 'mini' | string
@@ -1781,22 +1787,38 @@ export function createManagedSession(
     // TODO: Remove legacy 'think' normalization after old persisted session
     // headers have realistically aged out across upgrades.
     const normalizedThinkingLevel = normalizeThinkingLevel(sourceFields.thinkingLevel)
+    // POO-435 (review M1): a persisted origin stamps the stored level as
+    // caller-owned ('caller') or rule/policy-derived ('policy'). Records
+    // written before the field existed have neither origin nor override.
+    const origin = sourceFields.thinkingLevelOrigin
+    const hasOrigin = origin === 'caller' || origin === 'policy'
     if (normalizedThinkingLevel) {
-      // POO-435: 'medium' was the pre-2026-12 built-in default and no UI
-      // could ever set it deliberately (POL-48 removed the picker), so a
-      // stored 'medium' without a caller override counts as "unspecified" —
-      // drop it here and let the first agent build re-resolve under the
-      // current rules (built-in 'max', or the backend policy levels).
-      // Any other stored level is kept exactly as persisted.
+      // 'medium' was the pre-2026-12 built-in default and no UI could ever
+      // set it deliberately (POL-48 removed the picker), so a stored
+      // 'medium' WITHOUT an origin/override counts as "unspecified" — drop
+      // it here and let the first agent build re-resolve under the current
+      // rules (built-in 'max', or the backend policy levels). A 'medium'
+      // stamped origin:'policy' is a LIVE policy value and is kept. Any
+      // other stored level with an origin is kept exactly as persisted
+      // (caller origin: frozen; policy origin: re-resolved on policy change
+      // / agent build); legacy levels without an origin keep the old
+      // behavior (kept frozen, only 'medium' re-resolves).
       const hasOverride = 'thinkingLevelOverride' in sourceFields
         && sourceFields.thinkingLevelOverride !== undefined
-      if (isLegacyDefaultThinkingLevel(normalizedThinkingLevel) && !hasOverride) {
+      if (!hasOrigin && !hasOverride && isLegacyDefaultThinkingLevel(normalizedThinkingLevel)) {
         delete sourceFields.thinkingLevel
       } else {
         sourceFields.thinkingLevel = normalizedThinkingLevel
+        if (hasOrigin) {
+          sourceFields.thinkingLevelDerivedFromPolicy = origin === 'policy'
+        }
       }
     } else {
+      // Invalid stored level: drop it (and any stale origin/override) so the
+      // agent build re-resolves under the current rules.
       delete sourceFields.thinkingLevel
+      delete sourceFields.thinkingLevelOrigin
+      delete sourceFields.thinkingLevelOverride
     }
   }
 
@@ -6375,8 +6397,10 @@ export class SessionManager implements ISessionManager {
       thinkingLevel: effectiveThinkingLevel,
       thinkingLevelOverride: callerThinkingLevelOverride,
       // Levels resolved here follow the policy/rules and may be re-resolved
-      // when the policy changes or a new agent is built.
+      // when the policy changes or a new agent is built. The persisted origin
+      // (review M1) keeps that distinction alive across restarts.
       thinkingLevelDerivedFromPolicy: callerThinkingLevelOverride === undefined,
+      thinkingLevelOrigin: callerThinkingLevelOverride !== undefined ? 'caller' : 'policy',
       systemPromptPreset: options?.systemPromptPreset,
       enabledSourceSlugs: defaultEnabledSourceSlugs,
       branchFromMessageId: validatedBranch?.sourceMessageId,
@@ -16708,6 +16732,9 @@ export class SessionManager implements ISessionManager {
     })
     managed.thinkingLevel = level
     managed.thinkingLevelDerivedFromPolicy = managed.thinkingLevelOverride === undefined
+    // Review M1: persist the level's origin so a reload restores the same
+    // semantics (caller-owned levels stay; policy-derived ones re-resolve).
+    managed.thinkingLevelOrigin = managed.thinkingLevelOverride !== undefined ? 'caller' : 'policy'
     return level
   }
 
@@ -18399,6 +18426,10 @@ export class SessionManager implements ISessionManager {
         }
         // Clear thinking level so the session inherits the workspace default
         storedSession.thinkingLevel = undefined
+        // The origin/override describe the cleared level — drop them with it
+        // so the imported fork re-resolves under the current rules (review M1).
+        storedSession.thinkingLevelOrigin = undefined
+        storedSession.thinkingLevelOverride = undefined
         // Clear working directory — the source path won't exist on a different server.
         // The user can set a new cwd after the session is transferred.
         storedSession.workingDirectory = undefined
