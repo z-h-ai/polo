@@ -39,6 +39,8 @@ export interface LaunchOptions {
   adminUrl?: string
   fakeAdmin?: boolean
   accountProfile?: string
+  /** --viewer-url：分享服务地址覆盖（仅回环 origin）；写入子进程环境 POLO_AI_VIEWER_URL。 */
+  viewerUrl?: string
   instance?: number
   /** --instance-root：实例根目录；指定后实例目录是 `<root>/instance-<N>`（缺省仍在 tmpdir 下）。 */
   instanceRoot?: string
@@ -414,6 +416,35 @@ export function validateInstanceRoot(root: string | undefined): string | undefin
 }
 
 /**
+ * --viewer-url 校验（POO-432，参数错退出码 2）：只接受回环 origin——
+ * http://127.0.0.1:<端口>、http://localhost:<端口> 或 http://[::1]:<端口>，
+ * 必带显式端口，不带路径/查询/锚点。与产品侧 getViewerUrl()
+ * （packages/shared/src/branding.ts）的覆盖门槛刻意一致：客户端只在
+ * 未打包且覆盖值是回环时才采用 POLO_AI_VIEWER_URL，非回环地址写进环境
+ * 也会被静默忽略，所以启动器直接拒绝，验收不会误以为覆盖生效。
+ */
+export function validateViewerUrl(value: string | undefined): string | undefined {
+  const raw = value?.trim()
+  if (!raw) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new LiveAdminError('USAGE_ERROR', `--viewer-url 不是合法地址：${raw}`, 2)
+  }
+  const loopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+  if (parsed.protocol !== 'http:' || !loopback || parsed.port === '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+    throw new LiveAdminError(
+      'USAGE_ERROR',
+      `--viewer-url 只接受回环 origin（http://127.0.0.1:<端口>、http://localhost:<端口>、http://[::1]:<端口>），收到：${raw}`,
+      2,
+      '产品侧只对未打包 + 回环覆盖生效；验收分享撤销请先起本机 stub（apps/electron/e2e/share-revoke-dlink/local-stub.ts）。',
+    )
+  }
+  return parsed.origin
+}
+
+/**
  * 实例目录：--instance-root 指定时为 <root>/instance-<N>；否则
  * <POLO_LIVE_ADMIN_BASE 或 tmpdir()/polo-ai-e2e>/live-admin/<仓库根 sha256 前 8>/instance-<N>。
  */
@@ -508,7 +539,7 @@ export function parseCliArgs(argv: string[]): { command: 'launch' | 'stop'; opti
   const instanceRoot = validateInstanceRoot(flags.get('instance-root') ?? undefined)
 
   if (command === 'stop') {
-    for (const flag of ['admin-url', 'fake-admin', 'account', 'debug-port']) {
+    for (const flag of ['admin-url', 'fake-admin', 'account', 'debug-port', 'viewer-url']) {
       if (flags.has(flag)) {
         throw new LiveAdminError('USAGE_ERROR', `stop 子命令不接受 --${flag}`, 2)
       }
@@ -548,10 +579,13 @@ export function parseCliArgs(argv: string[]): { command: 'launch' | 'stop'; opti
       throw new LiveAdminError('USAGE_ERROR', `--debug-port 必须在 1 到 65535 之间，收到：${debugPort}`, 2)
     }
   }
+  // POO-432：分享服务地址覆盖（仅回环 origin），非法值在解析期就拒。
+  const viewerUrl = validateViewerUrl(flags.get('viewer-url') ?? undefined)
   const options: LaunchOptions = {
     adminUrl,
     fakeAdmin,
     accountProfile: flags.get('account') ?? undefined,
+    viewerUrl,
     instance,
     instanceRoot,
     repoRoot: flags.get('repo-root') ?? undefined,
@@ -953,6 +987,11 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
   const profileName = options.fakeAdmin ? 'fake' : options.accountProfile ?? ''
   await loadAccountProfile(profileName)
 
+  // 2.6) 分享服务地址覆盖（POO-432）：程序化调用不经 parseCliArgs，这里同样只放行
+  // 回环 origin；生效值写入子进程环境 POLO_AI_VIEWER_URL（buildChildEnv 会剥掉外层
+  // 的 POLO_AI_*，因此必须在隔离环境建好之后写入）。
+  const viewerUrl = validateViewerUrl(options.viewerUrl)
+
   // 3) 实例号与目录（--instance-root 指定时实例目录是 <root>/instance-<N>；程序化调用
   // 不经 parseCliArgs，这里再校验一次 UNSAFE）。
   const instance = options.instance ?? INSTANCE_DEFAULT
@@ -1084,6 +1123,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
 
     // 12) 起客户端（detached，脱离后仍存活）。
     const childEnv = buildChildEnv(process.env as Record<string, string | undefined>, instanceDir, instance)
+    if (viewerUrl) childEnv.POLO_AI_VIEWER_URL = viewerUrl
     const stdoutPath = join(runDir, 'client-stdout.log')
     stderrPath = join(runDir, 'client-stderr.log')
     const stdoutFd = openSync(stdoutPath, 'a', 0o600)
