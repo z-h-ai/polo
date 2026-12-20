@@ -2077,6 +2077,20 @@ export default function App() {
     window.electronAPI.getAppTheme().then(setAppTheme)
   }, [appState, loadSessionsFromServer, resolveDefaultConnectionSlug, refreshAdminUser])
 
+  // POO-391 review-A (M1 multi-window): the notifications switch lives in the
+  // shared config, so another window's change must land here too — re-read it
+  // into the atom whenever THIS window regains focus (same single source as
+  // the app-ready hydration above). Listener is removed on unmount.
+  useEffect(() => {
+    const syncNotificationsOnFocus = () => {
+      window.electronAPI.getNotificationsEnabled().then(setNotificationsEnabled).catch(() => {})
+    }
+    window.addEventListener('focus', syncNotificationsOnFocus)
+    return () => {
+      window.removeEventListener('focus', syncNotificationsOnFocus)
+    }
+  }, [setNotificationsEnabled])
+
   // Subscribe to theme change events (live updates when theme.json changes)
   useEffect(() => {
     const cleanupApp = window.electronAPI.onAppThemeChange((theme) => {
