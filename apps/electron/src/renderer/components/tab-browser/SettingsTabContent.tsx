@@ -32,7 +32,7 @@ import { resolveRenderableSettingsSubpage } from '../../../shared/menu-schema'
 import { getSettingsPage, getSettingsPageScope, type SettingsSubpage } from '../../../shared/settings-registry'
 import { navigate, routes } from '@/lib/navigate'
 import { committedSpaceKindAtom, settingsTabSubpageAtom } from '@/atoms/tab-browser'
-import { settingsLeaveGuardAtom, settingsTabDrilledAtom } from '@/atoms/settings-navigation'
+import { settingsLeaveGuardAtom, settingsRevealAtom, settingsTabDrilledAtom } from '@/atoms/settings-navigation'
 import { POLO_APP_DEFINITION } from '../../../shared/tab-browser-types'
 import { useTabShell } from '@/context/TabShellContext'
 import { EscapeInterruptProvider } from '@/context/EscapeInterruptContext'
@@ -117,6 +117,17 @@ function SettingsTabContentInner() {
   // either — same single source as MainContentPanel.
   const page = resolveRenderableSettingsSubpage(subpage)
   const SettingsPageComponent = getSettingsPageComponent(page)
+
+  // POO-391 review-B: a reveal intent (e.g. the old `settings/diagnostics`
+  // deep link pointing at「关于与帮助」) that arrives while its target page is
+  // NOT the selected one — the first-entry lazy chunk lost the race — must
+  // not linger until the NEXT visit to that page. Host-side backstop: drop it
+  // as soon as the selected subpage is no longer the intent's target.
+  useEffect(() => {
+    if (page === 'about') return
+    const reveal = store.get(settingsRevealAtom)
+    if (reveal?.subpage === 'about') store.set(settingsRevealAtom, null)
+  }, [page, store])
 
   const handleSelect = (next: SettingsSubpage) => {
     // POO-391 U5 seam: an unsaved-changes guard intercepts the category
