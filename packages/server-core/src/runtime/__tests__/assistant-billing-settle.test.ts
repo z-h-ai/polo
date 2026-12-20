@@ -109,12 +109,31 @@ describe('single round trip assistant settlement', () => {
     const before = Date.now()
     await lease.settle()
     // One successful request, but not a settlement: the entry stays queued on
-    // its own ≥60s GET clock and no finish is paid.
+    // its own ≥60s GET clock and the receipt is never re-posted. POO-409
+    // re-review R1: the answer carries no server-side `run` closure, so the
+    // client still owns the finish — this registry-less lease has a
+    // single-request run (over once its own settle answered), so exactly one
+    // legacy finish goes out alongside the banked poll.
     const entries = f.outbox.entries(scope.accountId, scope.adminOrigin)
     expect(entries).toHaveLength(1)
     expect(entries[0]!.recovery?.pendingPoll).toBe(true)
     expect(entries[0]!.recovery?.nextPollAt).toBeGreaterThanOrEqual(before + BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS)
     expect(entries[0]!.recovery?.nextPollAt).toBeLessThanOrEqual(Date.now() + BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS)
+    expect(f.events.filter(e => e[0] === 'finish')).toEqual([['finish', scope, lease.runId, { status: 'completed' }]])
+    expect(lease.settlement()).toBe('pending')
+  })
+
+  test('a pending answer that carries the server-side run closure pays no finish', async () => {
+    const f = setup()
+    f.setSettleAnswer({ settlement: 'pending', run: { runId: 'pending-run', status: 'running' } })
+    const lease = await f.coordinator().hooks(scope, () => true).beforeSend(facts)
+    await lease.stage(result)
+    await lease.settle()
+    const entries = f.outbox.entries(scope.accountId, scope.adminOrigin)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.recovery?.pendingPoll).toBe(true)
+    // The server closed (or owns the closure of) the run in this round trip —
+    // no client-side finish may fight it.
     expect(f.events.filter(e => e[0] === 'finish')).toHaveLength(0)
     expect(lease.settlement()).toBe('pending')
   })
