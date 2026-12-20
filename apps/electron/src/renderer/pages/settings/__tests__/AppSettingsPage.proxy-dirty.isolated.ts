@@ -135,16 +135,20 @@ type ProxySettings = { enabled: boolean; httpProxy?: string; httpsProxy?: string
 let savedProxy: ProxySettings
 let setNetworkProxyCalls: ProxySettings[]
 let launchAtLoginFailure: boolean
+const launchSetCalls: boolean[] = []
+/** The login-item answer the page reads on mount (unsupported by default). */
+const launchItem = { supported: false, enabled: false }
 
 function setElectronApi(): void {
   ;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI = {
     getKeepAwakeWhileRunning: async () => false,
-    getLaunchAtLogin: async () => ({ supported: false, enabled: false }),
+    getLaunchAtLogin: async () => ({ ...launchItem }),
     getNetworkProxySettings: async () => savedProxy,
     getRuntimeEnvironment: () => 'electron',
     resetSettingsDefaults: async () => {},
     setKeepAwakeWhileRunning: async () => {},
-    setLaunchAtLogin: async () => {
+    setLaunchAtLogin: async (enabled: boolean) => {
+      launchSetCalls.push(enabled)
       if (launchAtLoginFailure) throw new Error('login item exploded')
     },
     setNetworkProxySettings: async (settings: ProxySettings) => {
@@ -182,6 +186,9 @@ beforeEach(async () => {
   savedProxy = { enabled: false }
   setNetworkProxyCalls = []
   launchAtLoginFailure = false
+  launchSetCalls.length = 0
+  launchItem.supported = false
+  launchItem.enabled = false
   setElectronApi()
   store.set(settingsLeaveGuardAtom, null)
   store.set(committedSpaceKindAtom, null)
@@ -348,6 +355,45 @@ describe('the guard asks and replays on 放弃修改', () => {
     expect(store.get(settingsTabSubpageAtom)).toBe('app')
     expect(proxyToggle().getAttribute('data-checked')).toBe('true')
     expect(screen.getByRole('button', { name: 'Reset' })).toBeTruthy()
+  })
+})
+
+describe('launch-at-login row (uses the failure/toast scaffolding)', () => {
+  it('renders when the platform is supported and writes through on toggle', async () => {
+    launchItem.supported = true
+    await renderPage()
+    expect(screen.getByTestId('general-launch-at-login')).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle:Launch at login'))
+    })
+    await waitFor(() => {
+      expect(launchSetCalls).toEqual([true])
+    })
+    // Optimistic flip sticks (the double did not fail).
+    expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('true')
+    expect(toastErrors).toEqual([])
+  })
+
+  it('stays hidden on an unsupported platform', async () => {
+    await renderPage()
+    expect(screen.queryByTestId('general-launch-at-login')).toBeNull()
+    expect(screen.queryByTestId('toggle:Launch at login')).toBeNull()
+  })
+
+  it('a failed write flips the switch back and toasts launchAtLoginFailed', async () => {
+    launchItem.supported = true
+    launchAtLoginFailure = true
+    await renderPage()
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle:Launch at login'))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('false')
+    })
+    expect(launchSetCalls).toEqual([true])
+    expect(toastErrors).toEqual(["Couldn't change launch-at-login; try again later."])
   })
 })
 
