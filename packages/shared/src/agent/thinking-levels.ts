@@ -4,7 +4,9 @@
  * Six-tier thinking system for extended reasoning:
  * - OFF: No extended thinking (disabled)
  * - Low: Light reasoning, faster responses
- * - Medium: Balanced speed and reasoning (default)
+ * - Medium: Balanced speed and reasoning (legacy pre-POO-435 default — a
+ *   stored 'medium' counts as "unspecified"; the built-in default is now
+ *   {@link DEFAULT_THINKING_LEVEL}, i.e. `max`)
  * - High: Deep reasoning for complex tasks
  * - XHigh: Extra-high reasoning — Anthropic's recommended level for Opus 4.7 agentic/coding work
  * - Max: Maximum effort reasoning

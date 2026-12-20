@@ -31,7 +31,7 @@ export interface SessionOptions {
 export const defaultSessionOptions: SessionOptions = {
   // POO-363 规则 01: default to the shared default mode (完全访问)
   permissionMode: DEFAULT_PERMISSION_MODE,
-  thinkingLevel: DEFAULT_THINKING_LEVEL, // Default to 'medium' level
+  thinkingLevel: DEFAULT_THINKING_LEVEL, // Shared built-in default ('max' since POO-435)
 }
 
 /** Type for partial updates to session options */

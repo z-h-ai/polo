@@ -17968,9 +17968,11 @@ export class SessionManager implements ISessionManager {
     // POO-435: fail the run loudly when the explicitly configured level is not
     // allowed by the backend policy — never silently downgrade. Runs land in
     // the automation history as failures (see the onPromptsReady allSettled
-    // handler), so the reason is recorded, not swallowed.
+    // handler), so the reason is recorded, not swallowed. The stored policy
+    // is re-parsed leniently (same as app-sdk-session): a corrupt value
+    // counts as "no policy" instead of being trusted shape-unchecked.
     const automationCallerLevel = normalizeThinkingLevel(thinkingLevel)
-    const thinkingPolicy = getAdminThinkingPolicy()
+    const thinkingPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
     if (automationCallerLevel && thinkingPolicy && !isCallerLevelAllowed(thinkingPolicy, automationCallerLevel)) {
       const reason = `THINKING_LEVEL_NOT_ALLOWED: automation requested thinking level "${automationCallerLevel}" which the backend thinking policy does not allow`
       sessionLog.warn(`[Automations] ${reason}`)
