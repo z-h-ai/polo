@@ -15,13 +15,32 @@ const appOn = mock((name: string, handler: (...args: unknown[]) => void) => {
   appListeners.set(name, handlers)
 })
 const menuSetApplicationMenu = mock(() => {})
+// Captures every template handed to Menu.buildFromTemplate so tests can
+// assert on the built menu items (accelerators, visibility, clicks).
+const builtTemplates: Array<Record<string, unknown>[]> = []
+
+// POO-391 review-A H1: the zoom items' clicks route through the ui-zoom
+// executor — mocked here so the click assertions observe the calls.
+const stepZoomMock = mock((_direction: 'in' | 'out') => 0)
+const resetZoomMock = mock(() => 0)
 
 mock.module('electron', () => ({
   app: { on: appOn, isPackaged: true },
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: menuSetApplicationMenu },
+  Menu: {
+    buildFromTemplate: (template: Record<string, unknown>[]) => {
+      builtTemplates.push(template)
+      return {}
+    },
+    setApplicationMenu: menuSetApplicationMenu,
+  },
   shell: { openExternal: () => {} },
   BrowserWindow: { getFocusedWindow: () => focusedWindow },
   dialog: { showMessageBox: async () => ({ response: 0 }) },
+}))
+
+mock.module('../ui-zoom', () => ({
+  stepZoom: stepZoomMock,
+  resetZoom: resetZoomMock,
 }))
 
 mock.module('../logger', () => ({
@@ -437,5 +456,62 @@ describe('POO-265 U6U7 r1: canvas guest / carrier-page area-shortcut dispatch (d
     handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
     expect(preventDefault).not.toHaveBeenCalled()
     expect(dispatched).toEqual([])
+  })
+})
+
+describe('POO-391 review-A H1: zoom menu accelerators', () => {
+  /** The submenu that contains the CmdOrCtrl+Plus zoom-in item. */
+  function zoomSubmenu(): Array<Record<string, unknown>> {
+    createApplicationMenu({} as never)
+    for (const template of builtTemplates) {
+      for (const menu of template) {
+        const submenu = menu.submenu as Array<Record<string, unknown>> | undefined
+        if (Array.isArray(submenu) && submenu.some((item) => item.accelerator === 'CmdOrCtrl+Plus')) {
+          return submenu
+        }
+      }
+    }
+    throw new Error('no submenu with a CmdOrCtrl+Plus item was built')
+  }
+
+  it('zoom-in uses a plain string accelerator, followed by a hidden CmdOrCtrl+= twin with the same click', () => {
+    const submenu = zoomSubmenu()
+    const index = submenu.findIndex((item) => item.accelerator === 'CmdOrCtrl+Plus')
+    const zoomIn = submenu[index]!
+    // Electron 39 accepts only strings — the previous array cast registered
+    // an empty keyEquivalent and every zoom-in shortcut was dead on macOS.
+    expect(typeof zoomIn.accelerator).toBe('string')
+    expect(zoomIn.accelerator).toBe('CmdOrCtrl+Plus')
+    expect(zoomIn.visible).toBeUndefined()
+
+    const twin = submenu[index + 1]!
+    expect(twin.accelerator).toBe('CmdOrCtrl+=')
+    expect(twin.visible).toBe(false)
+    // Same click: the twin is purely an extra accelerator registration.
+    expect(twin.click).toBe(zoomIn.click)
+  })
+
+  it('zoom-out and reset keep their string accelerators', () => {
+    const submenu = zoomSubmenu()
+    const zoomOut = submenu.find((item) => item.accelerator === 'CmdOrCtrl+-')!
+    const resetZoomItem = submenu.find((item) => item.accelerator === 'CmdOrCtrl+0')!
+    expect(typeof zoomOut.accelerator).toBe('string')
+    expect(typeof resetZoomItem.accelerator).toBe('string')
+  })
+
+  it('the three zoom clicks still route through the ui-zoom executor', () => {
+    stepZoomMock.mockClear()
+    resetZoomMock.mockClear()
+    const submenu = zoomSubmenu()
+    const zoomIn = submenu.find((item) => item.accelerator === 'CmdOrCtrl+Plus')! as { click: () => void }
+    const zoomOut = submenu.find((item) => item.accelerator === 'CmdOrCtrl+-')! as { click: () => void }
+    const resetZoomItem = submenu.find((item) => item.accelerator === 'CmdOrCtrl+0')! as { click: () => void }
+
+    zoomIn.click()
+    expect(stepZoomMock).toHaveBeenCalledWith('in')
+    zoomOut.click()
+    expect(stepZoomMock).toHaveBeenCalledWith('out')
+    resetZoomItem.click()
+    expect(resetZoomMock).toHaveBeenCalledTimes(1)
   })
 })

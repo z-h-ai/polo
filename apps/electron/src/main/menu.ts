@@ -230,14 +230,14 @@ export async function rebuildMenu(): Promise<void> {
     // Edit menu (from shared schema)
     {
       label: i18n.t(EDIT_MENU.labelKey),
-      submenu: EDIT_MENU.items.map(toElectronMenuItem),
+      submenu: EDIT_MENU.items.flatMap(toElectronMenuItem),
     },
 
     // View menu (from shared schema + dev-only items)
     {
       label: i18n.t(VIEW_MENU.labelKey),
       submenu: [
-        ...VIEW_MENU.items.map(toElectronMenuItem),
+        ...VIEW_MENU.items.flatMap(toElectronMenuItem),
         // Dev tools — available in dev mode or when started with --debug
         ...(!app.isPackaged || isDebugMode ? [
           { type: 'separator' as const },
@@ -280,7 +280,7 @@ export async function rebuildMenu(): Promise<void> {
     {
       label: i18n.t(WINDOW_MENU.labelKey),
       submenu: [
-        ...WINDOW_MENU.items.map(toElectronMenuItem),
+        ...WINDOW_MENU.items.flatMap(toElectronMenuItem),
         ...(isMac ? [
           { type: 'separator' as const },
           { role: 'front' as const }
@@ -672,7 +672,7 @@ function installWebviewMenuShortcutForwarding(): void {
 /**
  * Converts a MenuItem from the shared schema to Electron MenuItemConstructorOptions.
  */
-function toElectronMenuItem(item: MenuItem): Electron.MenuItemConstructorOptions {
+function toElectronMenuItem(item: MenuItem): Electron.MenuItemConstructorOptions | Electron.MenuItemConstructorOptions[] {
   if (item.type === 'separator') {
     return { type: 'separator' }
   }
@@ -691,19 +691,28 @@ function toElectronMenuItem(item: MenuItem): Electron.MenuItemConstructorOptions
         : item.role === 'zoomOut'
           ? () => stepZoom('out')
           : () => resetZoom()
-      // Zoom-in additionally registers CmdOrCtrl+= — `=` is the unshifted
-      // `+` key on most layouts (same dual-shape as the area shortcuts).
-      // Electron's runtime accepts an ARRAY of accelerators per item
-      // (multi-accelerator support, electron/electron#11172); the typings
-      // were never widened past `Accelerator = string`, hence the cast.
+      // POO-391 review-A H1: Electron 39 only accepts a STRING accelerator —
+      // the array cast below it used to register an empty native keyEquivalent,
+      // leaving every zoom-in shortcut (⌘+, ⇧⌘=, ⌘=) dead on macOS.
       const accelerator = item.role === 'zoomIn'
-        ? ['CmdOrCtrl+Plus', 'CmdOrCtrl+='] as unknown as string
+        ? 'CmdOrCtrl+Plus'
         : item.role === 'zoomOut' ? 'CmdOrCtrl+-' : 'CmdOrCtrl+0'
-      return {
+      const zoomItem: Electron.MenuItemConstructorOptions = {
         label: i18n.t(item.labelKey),
         accelerator,
         click: zoomClick,
       }
+      if (item.role !== 'zoomIn') return zoomItem
+      // Zoom-in additionally registers CmdOrCtrl+= on a HIDDEN twin item —
+      // `=` is the unshifted `+` key on most layouts (same dual-shape as the
+      // area shortcuts). One accelerator per item; the twin shares the click.
+      const equalsItem: Electron.MenuItemConstructorOptions = {
+        label: i18n.t(item.labelKey),
+        accelerator: 'CmdOrCtrl+=',
+        visible: false,
+        click: zoomClick,
+      }
+      return [zoomItem, equalsItem]
     }
     // Use Electron's built-in role - it handles accelerators automatically
     return { role: item.role as Electron.MenuItemConstructorOptions['role'] }
