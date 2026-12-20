@@ -10,6 +10,7 @@ import type { EventSink } from '@polo-ai/server-core/transport'
 import { mainLog, isDebugMode } from './logger'
 import { runTerminalCommandDialog } from './terminal-command-dialog'
 import { getTerminalIntegrationErrorMessage, getTerminalIntegrationStatusMessage } from '../shared/terminal-integration'
+import { resetZoom, stepZoom } from './ui-zoom'
 
 type ClientResolver = (webContentsId: number) => string | undefined
 
@@ -634,6 +635,33 @@ function toElectronMenuItem(item: MenuItem): Electron.MenuItemConstructorOptions
   }
 
   if (item.type === 'role') {
+    // POO-391 U4: the three zoom roles become explicit items. Electron's
+    // `zoom-changed` event only fires for gesture zoom (F6), so the native
+    // roles' zooming can never be persisted; these clicks run the same
+    // ui-zoom executor as the menu.ZOOM_* RPC handlers (apply to all main
+    // windows, persist, broadcast). The action registry's zoom handlers are
+    // disabled on macOS, so there is no double-step. Windows/Linux keep the
+    // renderer registry → RPC path (the native menu is null there).
+    if (item.role === 'zoomIn' || item.role === 'zoomOut' || item.role === 'resetZoom') {
+      const zoomClick = item.role === 'zoomIn'
+        ? () => stepZoom('in')
+        : item.role === 'zoomOut'
+          ? () => stepZoom('out')
+          : () => resetZoom()
+      // Zoom-in additionally registers CmdOrCtrl+= — `=` is the unshifted
+      // `+` key on most layouts (same dual-shape as the area shortcuts).
+      // Electron's runtime accepts an ARRAY of accelerators per item
+      // (multi-accelerator support, electron/electron#11172); the typings
+      // were never widened past `Accelerator = string`, hence the cast.
+      const accelerator = item.role === 'zoomIn'
+        ? ['CmdOrCtrl+Plus', 'CmdOrCtrl+='] as unknown as string
+        : item.role === 'zoomOut' ? 'CmdOrCtrl+-' : 'CmdOrCtrl+0'
+      return {
+        label: i18n.t(item.labelKey),
+        accelerator,
+        click: zoomClick,
+      }
+    }
     // Use Electron's built-in role - it handles accelerators automatically
     return { role: item.role as Electron.MenuItemConstructorOptions['role'] }
   }

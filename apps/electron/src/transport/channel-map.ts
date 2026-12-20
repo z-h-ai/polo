@@ -669,6 +669,11 @@ export const CHANNEL_MAP = {
   menuPaste: invoke(RPC_CHANNELS.menu.PASTE),
   menuSelectAll: invoke(RPC_CHANNELS.menu.SELECT_ALL),
 
+  // UI zoom (POO-391 U4) — persisted zoom truth in the main process
+  getUiZoomLevel: invoke(RPC_CHANNELS.uiZoom.GET),
+  setUiZoomLevel: invoke(RPC_CHANNELS.uiZoom.SET),
+  onUiZoomChange: listener(RPC_CHANNELS.uiZoom.CHANGED),
+
   // Browser pane management
   'browserPane.create': invoke(RPC_CHANNELS.browserPane.CREATE),
   'browserPane.destroy': invoke(RPC_CHANNELS.browserPane.DESTROY),

@@ -14,7 +14,7 @@ import type { HandlerDeps } from './handler-deps'
 import { createMainWindowWithOutcome } from '../new-window-launch'
 import { mainLog } from '../logger'
 import { describeDeepLinkForLog } from '../deep-link-log'
-import { zoomContentsIn, zoomContentsOut, resetContentsZoom } from '../window-zoom'
+import { resetZoom, setUiZoomBridge, setZoomLevel, stepZoom } from '../ui-zoom'
 import { captureCircleReturnAccountView, getCircleReturnCandidateStore } from '../circle-return-candidate-store'
 import {
   requestClientOpenExternal,
@@ -61,6 +61,9 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.menu.ZOOM_IN,
   RPC_CHANNELS.menu.ZOOM_OUT,
   RPC_CHANNELS.menu.ZOOM_RESET,
+  // POO-391 U4: persisted UI zoom (「界面大小」) — main-process only channels.
+  RPC_CHANNELS.uiZoom.GET,
+  RPC_CHANNELS.uiZoom.SET,
   RPC_CHANNELS.menu.TOGGLE_DEV_TOOLS,
   RPC_CHANNELS.menu.UNDO,
   RPC_CHANNELS.menu.REDO,
@@ -361,22 +364,35 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
     }
   })
 
-  server.handle(RPC_CHANNELS.menu.ZOOM_IN, async (ctx) => {
-    if (!windowManager) return
-    const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) zoomContentsIn(win.webContents)
+  // POO-391 U4: all zoom paths run through the single ui-zoom executor —
+  // apply to every MAIN window (aux windows untouched), persist to config
+  // and broadcast `uiZoom:changed`, so menu/shortcut/settings changes stay
+  // in sync across windows and restarts. Wire the bridge once here, next to
+  // the menu/notification sinks' consumers.
+  setUiZoomBridge({
+    broadcast: (level) => { server.push(RPC_CHANNELS.uiZoom.CHANGED, { to: 'all' }, level) },
+    getMainWindows: () => windowManager?.getMainWindowWebContents() ?? [],
   })
 
-  server.handle(RPC_CHANNELS.menu.ZOOM_OUT, async (ctx) => {
-    if (!windowManager) return
-    const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) zoomContentsOut(win.webContents)
+  server.handle(RPC_CHANNELS.menu.ZOOM_IN, async () => {
+    stepZoom('in')
   })
 
-  server.handle(RPC_CHANNELS.menu.ZOOM_RESET, async (ctx) => {
-    if (!windowManager) return
-    const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) resetContentsZoom(win.webContents)
+  server.handle(RPC_CHANNELS.menu.ZOOM_OUT, async () => {
+    stepZoom('out')
+  })
+
+  server.handle(RPC_CHANNELS.menu.ZOOM_RESET, async () => {
+    resetZoom()
+  })
+
+  server.handle(RPC_CHANNELS.uiZoom.GET, async () => {
+    const { getUiZoomLevel } = await import('@polo-ai/shared/config/storage')
+    return getUiZoomLevel()
+  })
+
+  server.handle(RPC_CHANNELS.uiZoom.SET, async (_ctx, level: number) => {
+    return setZoomLevel(level)
   })
 
   server.handle(RPC_CHANNELS.menu.TOGGLE_DEV_TOOLS, async (ctx) => {
