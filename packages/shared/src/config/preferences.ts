@@ -581,8 +581,16 @@ export function formatPreferencesForPrompt(): string {
   const langEntry = LOCALE_REGISTRY[langCode];
   const langName = langEntry?.nativeName ?? 'English';
 
-  if (Object.keys(prefs).length === 0 ||
-      (!prefs.name && !prefs.timezone && !prefs.location && !prefs.notes && langCode === 'en')) {
+  // POO-391: "follow system" is the timezone default, so even users who
+  // never touched the profile page must get the computer's system timezone
+  // in the prompt for relative times ("tomorrow", "next Monday") to resolve.
+  // An explicit timezone always wins; otherwise the system timezone is used;
+  // only when there is neither is there any reason to emit the block at all.
+  const hasExplicitPreferences = Boolean(
+    prefs.name || prefs.timezone || prefs.location || prefs.notes,
+  );
+  const systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (!hasExplicitPreferences && !systemTimezone) {
     return '';
   }
 
@@ -594,6 +602,8 @@ export function formatPreferencesForPrompt(): string {
 
   if (prefs.timezone) {
     lines.push(`- Timezone: ${prefs.timezone}`);
+  } else if (systemTimezone) {
+    lines.push(`- Timezone: ${systemTimezone}`);
   }
 
   if (prefs.location) {
