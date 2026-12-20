@@ -1,5 +1,5 @@
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
-import type { RpcServer } from '@polo-ai/server-core/transport'
+import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from './handler-deps'
 
 export const GUI_HANDLED_CHANNELS = [
@@ -134,7 +134,7 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
       // 4. Push the freshest input triple (same channel/payload as U3's write
       // handlers) so open composers pick up the reset immediately — even when
       // a step above failed and the RPC is about to reject (review-C M3).
-      server.push(RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
+      pushTyped(server, RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
         autoCapitalisation: storage.getAutoCapitalisation(),
         sendMessageKey: storage.getSendMessageKey(),
         spellCheck: storage.getSpellCheck(),
