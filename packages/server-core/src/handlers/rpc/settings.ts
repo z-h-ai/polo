@@ -100,6 +100,24 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT,
 ] as const
 
+/**
+ * POO-391 review-A H2: a user preference field the writer explicitly CLEARED.
+ * The settings pages serialize a wiped field as an empty value — omission
+ * from the payload no longer means "delete" (it means "keep the stored
+ * value"), so empty name/timezone/notes and an empty or all-empty location
+ * are the only keys this handler removes.
+ */
+function isClearedPreferenceValue(key: string, value: unknown): boolean {
+  if (key === 'name' || key === 'timezone' || key === 'notes') {
+    return value === '' || value === null
+  }
+  if (key === 'location' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const parts = Object.values(value as Record<string, unknown>)
+    return parts.length === 0 || parts.every(part => part === '' || part === null)
+  }
+  return false
+}
+
 export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): void {
   // ============================================================
   // Settings - Default Thinking Level (App-Level)
@@ -239,38 +257,31 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
     return { content: readFileSync(path, 'utf-8'), exists: true, path }
   })
 
-  // Write user preferences file (validates JSON before saving)
+  // Write user preferences file (validates JSON before saving).
+  // POO-391 review-A H2: MERGE semantics — the payload is a partial update,
+  // never a whole-file replacement. Every key absent from the payload keeps
+  // its stored value, so a narrow writer (diff viewer settings, the profile
+  // page's five fields) can no longer erase device-local state such as
+  // productSpaceContextStorage, defaultProjectEntry or the organization
+  // storage. `updatedAt` simply follows the payload's value.
   server.handle(RPC_CHANNELS.preferences.WRITE, async (_, content: string) => {
     try {
       const next = JSON.parse(content) as Record<string, unknown>
       if (!next || typeof next !== 'object' || Array.isArray(next)) {
         throw new Error('Preferences must be a JSON object')
       }
-      // Existing broad writers predate device-local launcher and Admin
-      // organization state. Preserve those hidden fields so editing user
-      // preferences cannot erase them.
       const current = loadPreferences()
-      if (
-        next.homeRecentApps === undefined
-        && current.homeRecentApps !== undefined
-      ) {
-        next.homeRecentApps = current.homeRecentApps
-      }
-      if (
-        next.homeQuickAccess === undefined
-        && current.homeQuickAccess !== undefined
-      ) {
-        next.homeQuickAccess = current.homeQuickAccess
-      }
-      if (
-        next.organizationContextStorage === undefined
-        && current.organizationContextStorage !== undefined
-      ) {
-        next.organizationContextStorage = current.organizationContextStorage
+      const merged: Record<string, unknown> = { ...current }
+      for (const [key, value] of Object.entries(next)) {
+        if (isClearedPreferenceValue(key, value)) {
+          delete merged[key]
+        } else {
+          merged[key] = value
+        }
       }
       const path = getPreferencesPath()
       mkdirSync(dirname(path), { recursive: true })
-      writeFileSync(path, JSON.stringify(next, null, 2), 'utf-8')
+      writeFileSync(path, JSON.stringify(merged, null, 2), 'utf-8')
       return { success: true }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
