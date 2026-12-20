@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { useAtomValue } from 'jotai'
+import { getDefaultStore, useAtomValue } from 'jotai'
 import { useTranslation } from "react-i18next"
 import { toast } from 'sonner'
 import { Command as CommandPrimitive } from 'cmdk'
@@ -109,6 +109,59 @@ import {
   stripPiPrefixForDisplay,
 } from './model-picker-helpers'
 import { useModelVisionToggle } from './useModelVisionToggle'
+import { inputSettingsAtom, type InputSettings } from '@/atoms/app-settings'
+
+// POO-391 U3: the input settings used to be read ONCE at mount by every
+// composer/chat surface, so a settings change only landed after switching
+// conversations. They now live in `inputSettingsAtom`; this module-level
+// loader hydrates it exactly once (concurrent callers share one request) and
+// the `input:changed` push keeps it fresh for writes from any settings page
+// (any window) and for main-process-initiated changes. Every chat surface
+// that needs the values calls `ensureInputSettingsLoaded()` and then simply
+// reads the atom.
+let inputSettingsHydration: Promise<void> | null = null
+
+function applyInputSettings(settings: InputSettings): void {
+  getDefaultStore().set(inputSettingsAtom, {
+    autoCapitalisation: settings.autoCapitalisation,
+    sendMessageKey: settings.sendMessageKey ?? 'enter',
+    spellCheck: settings.spellCheck,
+  })
+}
+
+let inputSettingsPushWired = false
+function wireInputSettingsPush(): void {
+  if (inputSettingsPushWired) return
+  inputSettingsPushWired = true
+  window.electronAPI?.onInputSettingsChange?.((settings) => {
+    applyInputSettings(settings)
+  })
+}
+
+export function ensureInputSettingsLoaded(): Promise<void> {
+  wireInputSettingsPush()
+  if (inputSettingsHydration) return inputSettingsHydration
+  const api = window.electronAPI
+  if (!api?.getAutoCapitalisation) {
+    // No transport (tests / webui): nothing to load — leave the atom at its
+    // defaults and let a LATER call retry (the transport may appear after
+    // first mount in embedded/test environments).
+    return Promise.resolve()
+  }
+  inputSettingsHydration = (async () => {
+    try {
+      const [autoCapitalisation, sendMessageKey, spellCheck] = await Promise.all([
+        api.getAutoCapitalisation(),
+        api.getSendMessageKey(),
+        api.getSpellCheck(),
+      ])
+      applyInputSettings({ autoCapitalisation, sendMessageKey, spellCheck })
+    } catch (error) {
+      console.error('Failed to load input settings:', error)
+    }
+  })()
+  return inputSettingsHydration
+}
 
 function formatFollowUpChipText(text: string, fallback: string, maxLength = 50): string {
   const normalized = text.replace(/\s+/g, ' ').trim()
@@ -443,12 +496,17 @@ export function FreeFormInput({
     t("chatInput.placeholder.sidebar", { key: cmdKey }),
   ], [t])
 
-  // Input settings (loaded from config). `sendMessageKey` is declared early:
-  // it is the AUTHORITATIVE preference the project composer's stable
-  // placeholder (U13) mirrors — never a second copy of the setting.
-  const [autoCapitalisation, setAutoCapitalisation] = React.useState(true)
-  const [sendMessageKey, setSendMessageKey] = React.useState<'enter' | 'cmd-enter'>('enter')
-  const [spellCheck, setSpellCheck] = React.useState(false)
+  // Input settings (POO-391 U3): live in the shared `inputSettingsAtom` —
+  // hydrated once via ensureInputSettingsLoaded() and kept fresh by the
+  // `input:changed` push, so a settings change lands in every OPEN composer
+  // immediately (no conversation switch or remount). `sendMessageKey` is
+  // read early: it is the AUTHORITATIVE preference the project composer's
+  // stable placeholder (U13) mirrors — never a second copy of the setting.
+  const inputSettings = useAtomValue(inputSettingsAtom)
+  const { autoCapitalisation, sendMessageKey, spellCheck } = inputSettings
+  React.useEffect(() => {
+    void ensureInputSettingsLoaded()
+  }, [])
   // U13: the project composer's「输入帮助」face. Open state only — the rows
   // below are derived from the REAL platform/preference capabilities each
   // render, never stored.
@@ -751,28 +809,6 @@ export function FreeFormInput({
   const [sourceDropdownOpen, setSourceDropdownOpen] = React.useState(false)
   const [isFocused, setIsFocused] = React.useState(false)
   const [inputMaxHeight, setInputMaxHeight] = React.useState(540)
-
-  // Input settings state lives with the composer's top-level declarations
-  // above (sendMessageKey feeds the U13 project placeholder); this effect
-  // loads the persisted values into it.
-  React.useEffect(() => {
-    const loadInputSettings = async () => {
-      if (!window.electronAPI) return
-      try {
-        const [autoCapEnabled, sendKey, spellCheckEnabled] = await Promise.all([
-          window.electronAPI.getAutoCapitalisation(),
-          window.electronAPI.getSendMessageKey(),
-          window.electronAPI.getSpellCheck(),
-        ])
-        setAutoCapitalisation(autoCapEnabled)
-        setSendMessageKey(sendKey ?? 'enter')
-        setSpellCheck(spellCheckEnabled)
-      } catch (error) {
-        console.error('Failed to load input settings:', error)
-      }
-    }
-    loadInputSettings()
-  }, [])
 
   // Double-Esc interrupt: show warning overlay on first Esc, interrupt on second
   const { showEscapeOverlay } = useEscapeInterrupt()

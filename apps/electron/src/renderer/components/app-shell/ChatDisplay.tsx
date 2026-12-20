@@ -45,6 +45,7 @@ import { clearGenUiToolInputDeltasForSession } from "@polo-ai/ui/chat/genuiToolI
 // store) + the row actions type the TurnCard mounts pass through.
 import { useAtomValue } from "jotai"
 import { chatTransferProgressAtomFamily } from "@/atoms/chat-transfer-progress"
+import { inputSettingsAtom } from "@/atoms/app-settings"
 import type { ChatTransferRowActions } from "@polo-ai/ui/chat/ChatTransferRow"
 import { useFocusZone } from "@/hooks/keyboard"
 import { useTheme } from "@/hooks/useTheme"
@@ -931,7 +932,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   const prevSessionIdForCommitScrollRef = React.useRef<string | null>(null)
   const internalTextareaRef = React.useRef<RichTextInputHandle>(null)
   const textareaRef = externalTextareaRef || internalTextareaRef
-  const [sendMessageKey, setSendMessageKey] = useState<'enter' | 'cmd-enter'>('enter')
+  // POO-391 U3: the send key for the inline follow-up composer follows the
+  // shared `inputSettingsAtom` (kept fresh by the `input:changed` push), so a
+  // settings change lands here without a conversation switch. Hydration is
+  // owned by the composer's module-level ensureInputSettingsLoaded() — this
+  // surface always co-mounts with the composer, so it never duplicates the
+  // request and never imports the (much heavier) composer module.
+  const sendMessageKey = useAtomValue(inputSettingsAtom).sendMessageKey
   const [openAnnotationRequest, setOpenAnnotationRequest] = React.useState<{
     messageId: string
     annotationId: string
@@ -1088,28 +1095,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       textareaRef.current?.focus()
     }
   }, [session?.id, isFocused, isSearchModeActive, isFocusedPanel])
-
-  useEffect(() => {
-    let isMounted = true
-
-    const loadSendMessageKey = async () => {
-      if (!window.electronAPI) return
-
-      try {
-        const key = await window.electronAPI.getSendMessageKey()
-        if (!isMounted) return
-        setSendMessageKey(key ?? 'enter')
-      } catch (error) {
-        console.error('Failed to load send message key for follow-up view:', error)
-      }
-    }
-
-    loadSendMessageKey()
-
-    return () => {
-      isMounted = false
-    }
-  }, [])
 
   // Reset match state when session or search query changes
   useEffect(() => {
