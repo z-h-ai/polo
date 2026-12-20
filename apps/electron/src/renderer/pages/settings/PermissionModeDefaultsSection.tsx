@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import { Check } from 'lucide-react'
 import {
   DEFAULT_CYCLABLE_PERMISSION_MODES,
@@ -22,6 +23,7 @@ import {
 } from '@polo-ai/shared/agent/modes'
 import { SettingsCard, SettingsRadioCard, SettingsRadioGroup, SettingsSection } from '@/components/settings'
 import { settingsUI } from '@/components/settings/SettingsUIConstants'
+import { workspacePermissionDefaultsRefresherAtom } from '@/atoms/app-settings'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
 
 /** Display order + per-mode copy keys (internal identifiers, lowercase). */
@@ -49,7 +51,9 @@ export default function PermissionModeDefaultsSection() {
   const { t } = useTranslation()
   const appShell = useOptionalAppShellContext()
   const workspaceId = appShell?.activeWorkspaceId ?? null
-  const refreshDefaults = appShell?.refreshWorkspacePermissionDefaults
+  // POO-391 review-B (H1): the settings tab renders outside AppShell's provider
+  // subtree — the refresh channel rides the app-level atom, not the context.
+  const permissionDefaultsRefresher = useAtomValue(workspacePermissionDefaultsRefresherAtom)
 
   // null = still loading the saved defaults (render nothing until resolved).
   const [defaultMode, setDefaultMode] = useState<PermissionMode | null>(null)
@@ -97,7 +101,7 @@ export default function PermissionModeDefaultsSection() {
       void (async () => {
         try {
           await window.electronAPI?.updateWorkspaceSetting(workspaceId, 'permissionMode', next)
-          void refreshDefaults?.()
+          void permissionDefaultsRefresher?.run()
         } catch (error) {
           console.error('[PermissionModeDefaultsSection] save permissionMode failed:', error)
           setDefaultMode(previous)
@@ -105,7 +109,7 @@ export default function PermissionModeDefaultsSection() {
         }
       })()
     },
-    [workspaceId, defaultMode, refreshDefaults],
+    [workspaceId, defaultMode, permissionDefaultsRefresher],
   )
 
   const handleToggleCycle = useCallback(
@@ -127,7 +131,7 @@ export default function PermissionModeDefaultsSection() {
       void (async () => {
         try {
           await window.electronAPI?.updateWorkspaceSetting(workspaceId, 'cyclablePermissionModes', next)
-          void refreshDefaults?.()
+          void permissionDefaultsRefresher?.run()
         } catch (error) {
           console.error('[PermissionModeDefaultsSection] save cyclablePermissionModes failed:', error)
           setCycles(previous)
@@ -135,7 +139,7 @@ export default function PermissionModeDefaultsSection() {
         }
       })()
     },
-    [workspaceId, cycles, refreshDefaults],
+    [workspaceId, cycles, permissionDefaultsRefresher],
   )
 
   // No active workspace (or still loading it) → the whole section stays hidden.

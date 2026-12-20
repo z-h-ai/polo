@@ -93,6 +93,7 @@ import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
 import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
+import { workspacePermissionDefaultsRefresherAtom } from "@/atoms/app-settings"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { activateTabAtom, committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { invalidateProjectCapabilities } from '@/components/project-context/useProjectAssets'
@@ -1197,7 +1198,7 @@ function AppShellContent({
 
   // Load workspace settings (for localMcpEnabled, permissionMode, and cyclablePermissionModes) on workspace change
   // POO-391 U7: extracted into a repeatable callback so the settings page can
-  // trigger the same reload through AppShellContext.refreshWorkspacePermissionDefaults
+  // trigger the same reload through workspacePermissionDefaultsRefresherAtom
   // after saving new defaults (this effect keeps covering mount / switch).
   const permissionDefaultsLoadSeqRef = React.useRef(0)
   const loadWorkspacePermissionDefaults = React.useCallback((workspaceId: string | null) => {
@@ -1223,6 +1224,21 @@ function AppShellContent({
   React.useEffect(() => {
     loadWorkspacePermissionDefaults(activeWorkspaceId)
   }, [activeWorkspaceId, loadWorkspacePermissionDefaults])
+
+  // POO-391 review-B (H1): publish the same reload through the app-level atom
+  // so the settings TAB (rendered outside AppShell's provider subtree) and the
+  // general page's reset-defaults can trigger it after a successful save.
+  // Object-wrapped (never a bare function — jotai would run it as an updater).
+  // Cleared on unmount / without an active workspace.
+  const setPermissionDefaultsRefresher = useSetAtom(workspacePermissionDefaultsRefresherAtom)
+  React.useEffect(() => {
+    setPermissionDefaultsRefresher(
+      activeWorkspaceId
+        ? { run: () => loadWorkspacePermissionDefaults(activeWorkspaceId) }
+        : null,
+    )
+    return () => { setPermissionDefaultsRefresher(null) }
+  }, [activeWorkspaceId, loadWorkspacePermissionDefaults, setPermissionDefaultsRefresher])
 
   // Reset UI state when workspace changes
   // This prevents stale search queries, focused items, and filter state from persisting
@@ -3587,11 +3603,6 @@ function AppShellContent({
     onSessionLabelsChange: handleSessionLabelsChange,
     enabledModes,
     defaultPermissionMode,
-    // POO-391 U7: settings page refresh channel — re-run the same workspace
-    // settings load the effect above performs, for the active workspace only.
-    refreshWorkspacePermissionDefaults: activeWorkspaceId
-      ? () => loadWorkspacePermissionDefaults(activeWorkspaceId)
-      : undefined,
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
     // Spec D5: the header entry lives entirely in the U4a component — hidden
@@ -3675,7 +3686,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, loadWorkspacePermissionDefaults, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, spaceDecision.form, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, spaceDecision.form, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {

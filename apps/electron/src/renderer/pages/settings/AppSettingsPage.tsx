@@ -53,7 +53,7 @@ import {
   SettingsToggle,
   SettingsInput,
 } from '@/components/settings'
-import { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom } from '@/atoms/app-settings'
+import { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom, workspacePermissionDefaultsRefresherAtom } from '@/atoms/app-settings'
 import { settingsLeaveGuardAtom, settingsTabDrilledAtom, type SettingsLeaveIntent } from '@/atoms/settings-navigation'
 import { settingsTabSubpageAtom } from '@/atoms/tab-browser'
 import { useOptionalTabShell } from '@/context/TabShellContext'
@@ -343,7 +343,9 @@ export default function AppSettingsPage() {
       if (workspaceId) {
         await window.electronAPI.updateWorkspaceSetting(workspaceId, 'permissionMode', DEFAULT_PERMISSION_MODE)
         await window.electronAPI.updateWorkspaceSetting(workspaceId, 'cyclablePermissionModes', [...DEFAULT_CYCLABLE_PERMISSION_MODES])
-        void appShell?.refreshWorkspacePermissionDefaults?.()
+        // POO-391 review-B (H1): AppShell publishes the reload into the
+        // app-level atom — the settings tab sits outside its provider subtree.
+        store.get(workspacePermissionDefaultsRefresherAtom)?.run()
       }
 
       // Shared atoms (mirror the shipped config defaults; the notification
@@ -367,7 +369,7 @@ export default function AppSettingsPage() {
     } finally {
       setIsResettingDefaults(false)
     }
-  }, [appShell, requestConfirm, setColorTheme, setFont, setMode, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, t])
+  }, [appShell, requestConfirm, setColorTheme, setFont, setMode, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, store, t])
 
   return (
     <div className="h-full flex flex-col">

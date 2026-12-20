@@ -28,3 +28,15 @@ export const inputSettingsAtom = atom<InputSettings>({
 /** POO-391 U4: persisted UI zoom level. `null` = never written (system
  * default 100%); see getUiZoomLevel/setUiZoomLevel in config/storage.ts. */
 export const uiZoomLevelAtom = atom<number | null>(null)
+
+/**
+ * POO-391 review-B (H1): app-level refresh channel for the ACTIVE workspace's
+ * permission defaults. AppShell owns the reload (it holds the loaded state and
+ * the request fencing), but the settings TAB renders OUTSIDE AppShell's own
+ * provider subtree — the settings pages can only reach an App-level context
+ * that does not carry the callback. AppShell publishes `{ run }` here on mount
+ * / workspace switch and clears it on unmount; pages invoke `run` after a
+ * successful save. Object-wrapped on purpose: jotai treats a bare function
+ * written to an atom as an updater and would call it immediately.
+ */
+export const workspacePermissionDefaultsRefresherAtom = atom<{ run: () => void } | null>(null)
