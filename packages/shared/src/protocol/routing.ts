@@ -346,6 +346,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.notification.NAVIGATE,
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
+  // POO-391 U2: sound toggle and device support live in this device's config /
+  // OS — the settings page reads them locally.
+  RPC_CHANNELS.notification.GET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.SET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.GET_SUPPORT,
 
   // errorReporting — the "send error reports" toggle lives in this device's
   // config and gates this device's reporting transport (POO-222 K4).

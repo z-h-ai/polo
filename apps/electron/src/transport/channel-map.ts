@@ -595,6 +595,9 @@ export const CHANNEL_MAP = {
   showNotification: invoke(RPC_CHANNELS.notification.SHOW),
   getNotificationsEnabled: invoke(RPC_CHANNELS.notification.GET_ENABLED),
   setNotificationsEnabled: invoke(RPC_CHANNELS.notification.SET_ENABLED),
+  getNotificationSoundEnabled: invoke(RPC_CHANNELS.notification.GET_SOUND_ENABLED),
+  setNotificationSoundEnabled: invoke(RPC_CHANNELS.notification.SET_SOUND_ENABLED),
+  getNotificationSupport: invoke(RPC_CHANNELS.notification.GET_SUPPORT),
 
   // Error reporting (POO-222 K4)
   getErrorReportingEnabled: invoke(RPC_CHANNELS.errorReporting.GET_ENABLED),

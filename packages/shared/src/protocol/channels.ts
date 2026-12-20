@@ -688,6 +688,11 @@ export const RPC_CHANNELS = {
     NAVIGATE: 'notification:navigate',
     GET_ENABLED: 'notification:getEnabled',
     SET_ENABLED: 'notification:setEnabled',
+    /** POO-391 U2: whether reminders play a sound (config `notificationSoundEnabled`). */
+    GET_SOUND_ENABLED: 'notification:getSoundEnabled',
+    SET_SOUND_ENABLED: 'notification:setSoundEnabled',
+    /** POO-391 U2: whether this device supports system notifications at all. */
+    GET_SUPPORT: 'notification:getSupport',
   },
   errorReporting: {
     /** POO-222 K4 (OBS-RPT-02): state of the "send error reports" toggle. */
