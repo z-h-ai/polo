@@ -25,6 +25,7 @@ import {
   type ToolExecutionPolicy,
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
+import { createPoloRetrySettingsManager, isInFlightLimitRejection } from './retry-policy.ts';
 
 // Pi SDK
 import {
@@ -650,6 +651,10 @@ async function ensureSession(): Promise<AgentSession> {
   }
 
   // Set model if specified
+  // POO-439: converge the retry layers — dialogue ≤2 × 0.5s, model-call 0.
+  // The manager mirrors the SDK's implicit default storage, so this changes
+  // no pre-existing write path; the overrides are memory-only.
+  sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir);
   if (initConfig.model) {
     try {
       const piModel = resolveRuntimePiModel(modelRegistry, initConfig.model, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
@@ -1219,6 +1224,11 @@ async function queryLlm(
       }
     }
 
+    // POO-439: the ephemeral (mini-completion) sessions get the same
+    // converged retry policy as the main session — dialogue ≤2 × 0.5s,
+    // model-call 0 — so auxiliary calls cannot multiply admissions either.
+    ephemeralOptions.settingsManager = createPoloRetrySettingsManager(resolvedCwd(), ephemeralOptions.agentDir);
+
     const { session: ephemeralSession } = await createAgentSession(ephemeralOptions);
 
     // Pi SDK ignores options.model for ephemeral sessions (same issue as options.tools).
@@ -1270,6 +1280,13 @@ async function queryLlm(
             .map((c) => c.text!)
             .join('');
         }
+      }
+      // POO-439: same definitive-rejection rule as the main session — an
+      // in-flight-limit answer must not spin the dialogue-layer retry
+      // (every retry re-occupies an in-flight slot). See handleSessionEvent.
+      if (event.type === 'auto_retry_start' && isInFlightLimitRejection(event.errorMessage)) {
+        debugLog('[queryLlm] In-flight-limit rejection: cancelling the auto retry');
+        setTimeout(() => { try { ephemeralSession.abortRetry(); } catch { /* session already disposed */ } }, 0);
       }
       if (event.type === 'agent_end') {
         completionResolve();
@@ -1501,6 +1518,18 @@ function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnCo
         toolMetadata,
       };
     }
+  }
+
+  // POO-439: the in-flight-limit rejection (409 + POLO_IN_FLIGHT_LIMIT
+  // sentinel) is a DEFINITIVE admission verdict, but its localized copy
+  // ("Too many requests in progress…") matches the dialogue layer's
+  // retryable-error regex. Cancel that retry (on a macrotask, because the
+  // SDK arms its abortable retry sleep right after this event is emitted):
+  // every retry would re-occupy an in-flight slot; failing immediately lets
+  // the sentinel reach the user with the clear localized copy at once.
+  if (event.type === 'auto_retry_start' && isInFlightLimitRejection(event.errorMessage)) {
+    debugLog('In-flight-limit rejection: cancelling the dialogue-layer auto retry');
+    setTimeout(() => { try { piSession?.abortRetry(); } catch { /* session already disposed */ } }, 0);
   }
 
   // Forward all events to main process
