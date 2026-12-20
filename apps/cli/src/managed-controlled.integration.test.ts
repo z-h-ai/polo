@@ -158,10 +158,23 @@ test('controlled real CLI → desktop Broker/proxy → Admin/Provider: personal+
       expect(v2State.providerCalls).toBe(2)
       expect(v2State.billing.map((hop: any) => hop.kind)).toEqual(['prepare', 'settle', 'prepare', 'settle'])
       // Settle happens after the provider response ended: each settle hop
-      // carries the provider-end stamp of its own request.
-      for (const settleHop of v2State.billing.filter((hop: any) => hop.kind === 'settle')) {
+      // carries the provider-end stamp of its own request. POO-409 re-review
+      // N4: the provider-stream end is NECESSARILY earlier than the
+      // child-facing response.end(), so the provider stamp alone cannot kill a
+      // settle moved before response.end(). The proxy's admission record
+      // stamps the child-facing end itself (`endedAt`, right after
+      // response.end() and before the post-end settle) — the settle hop must
+      // arrive at the admin after THAT moment of its own request.
+      const settleHops = v2State.billing.filter((hop: any) => hop.kind === 'settle')
+      const admissions = v2State.admissions.filter((row: any) => row.ok === true && typeof row.endedAt === 'number')
+      expect(settleHops).toHaveLength(2)
+      expect(admissions).toHaveLength(2)
+      for (const [index, settleHop] of settleHops.entries()) {
         expect(settleHop.at).toBeGreaterThanOrEqual(settleHop.providerEndedAt)
         expect(settleHop.at - settleHop.providerEndedAt).toBeLessThan(10000)
+        expect(settleHop.at).toBeGreaterThanOrEqual(admissions[index]!.endedAt)
+        expect(admissions[index]!.settledAt).toBeGreaterThanOrEqual(admissions[index]!.endedAt)
+        expect(admissions[index]!.endedAt).toBeGreaterThanOrEqual(admissions[index]!.stageAt)
       }
       // Legacy journal timing: the intent is already durably staged in the
       // ROOT journal when the prepare arrives, and the deferred `admitted/`

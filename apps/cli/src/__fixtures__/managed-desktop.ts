@@ -1,12 +1,23 @@
 // Controlled desktop control plane: real Admin coordinator, Broker, proxy and
 // billing outbox. Only the HTTP Admin/Provider are fixtures; no Electron UI.
-import { mkdir, writeFile, readFile, readdir } from 'node:fs/promises'
+import { mkdir, writeFile, readFile, readdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { adminNewApiConnection } from '../../../../packages/shared/src/config/__fixtures__/admin-newapi'
 const root = resolve(process.argv[2]!)
 process.env.POLO_AI_CONFIG_DIR = root
 process.env.HOME = root
 process.env.POLO_AI_RUNTIME_DISCOVERY_FILE = join(root, 'runtime/electron.json')
+// POO-409 re-review N4: the proxy's `credential_proxy_admission` record stamps
+// the epoch ms of the child-facing response end (`endedAt`, stamped right
+// after `response.end()` and before the post-end settle). The diag log lives
+// OUTSIDE the fixture root so the secrets walk never sees it, and its
+// admission records are exposed through /fixture/state so the integration
+// journey can assert settle-after-child-end end to end.
+const diagDir = await mkdtemp(join(tmpdir(), 'polo-managed-diag-'))
+const diagLogPath = join(diagDir, 'diag.log')
+const { enableDiagLog } = await import('@polo-ai/shared/diagnostics')
+enableDiagLog({ filePath: diagLogPath })
 const accountId = crypto.randomUUID(), personal = crypto.randomUUID(), enterprise = crypto.randomUUID(), enterpriseId = crypto.randomUUID()
 // POO-409 review M2: `v2` argv (or control flag) makes this fixture advertise
 // the assistant admission protocol v2 — preparation and settlement ONLY, never
@@ -81,7 +92,9 @@ const admin = Bun.serve({ port: 0, async fetch(req) {
       return rows
     }
     const outbox = [...await journalRows('.', 'root'), ...await journalRows('admitted', 'admitted')]
-    return Response.json({ providerCalls, providerResponseEndedAt, advertisedConfig, billing, bodies: providerBodies, secretsOnDisk, space, accountId, personal, enterprise, outbox, missingRoutes, executions: executionState() })
+    const diagText = await readFile(diagLogPath, 'utf8').catch(() => '')
+    const admissions = diagText.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line) as Record<string, unknown> } catch { return undefined } }).filter((row): row is Record<string, unknown> => row !== undefined && row.event === 'credential_proxy_admission')
+    return Response.json({ providerCalls, providerResponseEndedAt, advertisedConfig, billing, bodies: providerBodies, secretsOnDisk, space, accountId, personal, enterprise, outbox, missingRoutes, admissions, executions: executionState() })
   }
   // POO-409 W1: the client probes the assistant billing capability versions on
   // the PUBLIC auth config before every admission, and the probe deliberately
@@ -179,7 +192,6 @@ control = async value => {
   if (value.denied !== undefined) denied = value.denied
   if (value.receiptFailure !== undefined) receiptFailure = value.receiptFailure
   if (value.hold !== undefined) hold = value.hold
-  if (value.v2 !== undefined) v2 = value.v2
   if (value.switch) {
     const stopped = await execution.stopRegisteredProductSpaceExecutionsForSpace(accountId, space)
     if (!stopped.ok) return { stopped }
@@ -251,5 +263,5 @@ async function probes() {
   } finally { a.destroy(); b.destroy(); renderer.destroy(); await owner.release(); await deleteCliThread(record) }
 }
 console.log(JSON.stringify({ ready: true, admin: `http://127.0.0.1:${admin.port}`, personal, enterprise }))
-process.on('SIGTERM', async () => { await shutdownCliManagedBrokers(); server.close(); provider.stop(true); admin.stop(true); process.exit(0) })
+process.on('SIGTERM', async () => { await shutdownCliManagedBrokers(); server.close(); provider.stop(true); admin.stop(true); await rm(diagDir, { recursive: true, force: true }).catch(() => {}); process.exit(0) })
 await new Promise(() => {})
