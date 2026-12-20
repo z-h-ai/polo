@@ -337,6 +337,52 @@ describe('the guard asks and replays on 放弃修改', () => {
     expect(closeTabCalls).toEqual(['settings'])
   })
 
+  it('放弃修改 clears the parked draft across a remount (the edits do not come back)', async () => {
+    await renderPage()
+    await makeDirty()
+
+    await act(async () => {
+      ;(currentGuard() as (leave: { kind: string; subpage?: string }) => void)({ kind: 'subpage', subpage: 'appearance' })
+    })
+    expect(await screen.findByTestId('general-proxy-dirty-confirm')).toBeTruthy()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    })
+    await act(async () => {})
+
+    cleanup()
+    await act(async () => {})
+
+    // The discard cleared the module draft: the fresh mount shows the saved
+    // form, no unsaved bar, no guard (review-C 测试补缺).
+    await renderPage()
+    expect(proxyToggle().getAttribute('data-checked')).toBe('false')
+    expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull()
+    expect(currentGuard()).toBeNull()
+  })
+
+  it('Esc (dismiss) cancels: no replay, the guard and the dirty form stay', async () => {
+    await renderPage()
+    await makeDirty()
+
+    await act(async () => {
+      ;(currentGuard() as (leave: { kind: string; subpage?: string }) => void)({ kind: 'subpage', subpage: 'appearance' })
+    })
+    const dialog = await screen.findByTestId('general-proxy-dirty-confirm')
+    await act(async () => {
+      fireEvent.keyDown(dialog, { key: 'Escape' })
+    })
+    await act(async () => {})
+
+    // Nothing left: guard held, no navigation traffic, edits intact.
+    expect(screen.queryByTestId('general-proxy-dirty-confirm')).toBeNull()
+    expect(typeof currentGuard()).toBe('function')
+    expect(navigateCalls).toEqual([])
+    expect(store.get(settingsTabSubpageAtom)).toBe('app')
+    expect(proxyToggle().getAttribute('data-checked')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeTruthy()
+  })
+
   it('cancel (继续编辑) keeps the guard and the dirty form — nothing leaves', async () => {
     await renderPage()
     await makeDirty()
