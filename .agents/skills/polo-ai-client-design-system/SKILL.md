@@ -33,7 +33,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 
 ## Sources
 
-- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `37acaa3a9a088ac7857c4dd3a2f8615f0b5b88834caa79c5eecf4e1b95ba1c64`
+- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `82f8c669bcb9ef379ebcc1f3d0f45d628a0f3cddf56a35d7b7cee99d9864d73a`
 - `.agents/skills/polo-ai-client-design-system/references/foundations.md` — authority; 本次原型提取与消费边界；明确确认/实现事实/待复看范围; SHA-256 `64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d`
 - `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css` — authority; b82fa1e5 基础样式，按最新原型逐字节提取；当前外层工作台样式维护源; SHA-256 `f5989b11a9d848ae4d0d5471b6bdb70ef9bf3c3a40e1a40990b343af84387c32`
 - `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css` — authority; 导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费; SHA-256 `154164af6ececa6498aea44f4d1ce43c0ef708f02d6ecb7491851aacb19ed9b1`

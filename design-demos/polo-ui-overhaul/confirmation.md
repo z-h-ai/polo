@@ -1,7 +1,7 @@
-# POO-434「安静纸面」对比图出图方法（U0 现状图 / U1 新版图）
+# POO-434「安静纸面」对比图出图方法（U0 现状图 / U1 新版图 / 最终版 after/）
 
-本目录存放第 1 批「安静纸面」的前后对比图。两批图用**完全相同**的方法生成，
-只改令牌源再再生基线，因此像素差异可归因于 U1 的令牌改动。
+本目录存放第 1 批「安静纸面」的前后对比图。各批图用**完全相同**的方法生成，
+只改令牌/组件源再再生基线，因此像素差异可归因于对应单元的改动。
 
 ## 出图方法
 
@@ -25,6 +25,9 @@ bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-over
 
 # U1 新版图（U1 令牌改动 + 基线再生完成后）
 bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/after-u1 --tag after-
+
+# 最终版 6 张（U4 回复卡/外壳 + 裁定 A/B 全部落地、基线再生完成后）
+bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/after --tag after-
 ```
 
 可选参数：`--scenes home,chat,settings`、`--modes light,dark`、`--width/--height`。
@@ -77,3 +80,41 @@ Plan U6 的 6 步命令外，还需两步再生 Skill 绑定（否则 `check_des
 - `capture.js` — 截图工具（唯一手工维护文件）
 - `before/` — U0 现状图 6 张（1440×900 PNG）
 - `after-u1/` — U1 新版图 6 张（同一方法）
+- `after-u2/` — U2 首页落位后首页浅/深 2 张（同一方法）
+- `after/` — 最终版 6 张（U4 + 裁定 A/B 全部落地后，同一方法）
+
+## 最终版（after/）再生与目检记录（U4/U6，2026-12-20）
+
+再生链（Plan U6 顺序 + confirmation.md 绑定刷新，全部 exit 0）：
+
+1. `bun run --cwd packages/shared build`
+2. `python3 .agents/skills/polo-ai-client-design-system/tools/build-token-preview.py`
+3. 绑定刷新：本轮唯一哈希变化的绑定源是 `docs/client-journey-review/spec.md`
+   （U6 追加 §13.15「安静纸面」），把新 SHA-256 更新进
+   `docs/mvp-complete-flow-hifi/design-system.adoption.json` 后跑
+   `python3 ~/.agents/skills/design-system-adopt/scripts/adopt.py
+   docs/mvp-complete-flow-hifi/design-system.adoption.json --repo . --output
+   .agents/skills/polo-ai-client-design-system --update`（再生 SKILL.md 与
+   references/design-system.json，各只变一行哈希）；
+4. `env VITE_BIN="$PWD/node_modules/.bin/vite" POLO_ELECTRON_ROOT="$PWD" python3 docs/mvp-complete-flow-hifi/tools/build_review.py`
+5. `python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py`（35 场景落位）
+6. `python3 docs/mvp-complete-flow-hifi/tools/check_design_system.py` → exit 0
+7. `python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py --check` → exit 0
+
+逐张目检结论（对照 Plan UIO1-01/02/07/09/11）：
+
+- `after-home-light.png`：暖白纸底、墨黑字；三步上手卡白面细边无阴影；顶栏实色平涂、
+  首页页签白片无阴影；问候语 26px 半粗、行高 1.25 无紧排（UIO1-01/07/11 ✓）。
+  项目区「无法加载项目」为基线 fixtures 既有缺口（见下「偏离」第 3 条），before/after 条件一致。
+- `after-home-dark.png`：暖黑底，卡片暗面细边，层级清楚、文字可读（UIO1-02 ✓）。
+- `after-chat-light.png`：回复白卡（`--surface`）加一条细边，无阴影/发光/渐变；
+  用户消息气泡不变（UIO1-09 ✓）。
+- `after-chat-dark.png`：回复卡抬亮暖黑面 + 细边，代码块/页脚/输入层级清楚（UIO1-02/09 ✓）；
+  视口底部的灰带是 capture 视口高于内容所致，与 after-u1 完全一致的既有现象。
+- `after-settings-light.png` / `after-settings-dark.png`：设置卡白面/暗面细边、平涂无阴影
+  （UIO1-01/02 ✓）；场景外围灰底是 settings 注册表子页场景自身画布，与 after-u1 逐像素同源，非本卡回归。
+- 观察项（非样式回归）：对话页输入框占位提示是动态提示语，两次运行选中的提示不同
+  （after-u1 为「输入 @ 提及文件…」，本轮为「按 ⌘ + B 切换侧栏」）；样式面完全一致。
+
+留给隔离实例验收（本工具截不出，见 Plan 工程决策 7）：应用页、分类导航浮层
+（U3 让位带主开关）、半透明纸底（窗口 `vibrancy`）三类真机截图。
