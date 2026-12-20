@@ -109,7 +109,7 @@ describe('createManagedSession', () => {
  * change according to the PERSISTED origin of their stored level.
  */
 describe('applyThinkingPolicyChange across a restart', () => {
-  let sm: SessionManager
+  let sm: InstanceType<typeof SessionManager>
 
   beforeEach(() => {
     sm = new SessionManager()

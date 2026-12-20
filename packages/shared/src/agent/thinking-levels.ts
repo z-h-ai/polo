@@ -66,6 +66,22 @@ export const THINKING_LEVELS: readonly ThinkingLevelDefinition[] = [
 export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'max';
 
 /**
+ * POO-435 (review M4): auxiliary (helper) calls are pinned to thinking OFF —
+ * exactly the pre-POO-435 behavior, where reasoning:false clamped every
+ * request to off. Orchestrator decision 2026-12-20: no cost/latency change
+ * for helper traffic. Pinned paths:
+ * - session title generation (SessionManager.generateTitle, incl. its
+ *   temporary agent),
+ * - the remote-transfer migration summary agent,
+ * - ephemeral queryLlm sessions (mini completions for titles / MCP /
+ *   migration summaries, and call_llm queries).
+ * NOT pinned: pi's own compaction summary — see the comment at the compact
+ * handler in packages/pi-agent-server/src/session-server.ts for why it
+ * cannot be pinned without reaching into pi-coding-agent internals.
+ */
+export const HELPER_THINKING_LEVEL: ThinkingLevel = 'off';
+
+/**
  * How a custom-endpoint model family expects thinking to be sent on the wire
  * (POO-435). Verified against the staging gateway on 2026-12-20:
  * - `deepseek`: pi-ai sends `thinking: { type: 'enabled' | 'disabled' }` plus

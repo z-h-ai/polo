@@ -78,6 +78,7 @@ import { handleLargeResponse, estimateTokens, tokenLimitFor } from '../../shared
 import { withTimeout, LLM_QUERY_TIMEOUT_MS } from '../../shared/src/agent/llm-tool.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../../shared/src/agent/llm-tool.ts';
 import { PI_TOOL_NAME_MAP, THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts';
+import { HELPER_THINKING_LEVEL } from '../../shared/src/agent/thinking-levels.ts';
 import { getDefaultSummarizationModel } from '../../shared/src/config/models.ts';
 import { createWebFetchTool } from './tools/web-fetch.ts';
 import { resolveSearchProvider } from './tools/search/resolve-provider.ts';
@@ -1201,6 +1202,10 @@ async function queryLlm(
       tools: [],
       sessionManager: PiSessionManager.inMemory(),
       model: piModel,
+      // POO-435 (review M4): helper calls (mini completions for titles /
+      // summaries, call_llm queries) stay pinned to thinking off — without
+      // this the pi default ('medium') leaks into every auxiliary call.
+      thinkingLevel: THINKING_TO_PI[HELPER_THINKING_LEVEL],
     };
 
     // POO-134 verification isolation: `tools: []` alone is only an allowlist —
@@ -1825,6 +1830,26 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
     // before starting a manual one. waitForCompaction has its own timeout
     // fallback so we don't deadlock on a stuck subprocess.
     await waitForCompaction(session);
+    // POO-435 (review M4): pi's compaction summary inherits the SESSION's
+    // current thinking level — AgentSession.compact() passes this.thinkingLevel
+    // into compact(), which sends `reasoning` only when the level is a
+    // non-off value, so a Polo max/xhigh session now compacts WITH thinking.
+    // Pinning it to off from here is NOT possible without reaching into
+    // pi-coding-agent internals:
+    // - session.setThinkingLevel('off') would append thinking_level_change
+    //   entries to the persisted .pi-sessions history, flip pi's PERSISTED
+    //   settings default (setDefaultThinkingLevel) and emit change events —
+    //   twice (set + restore), with a crash window leaving the user default
+    //   at 'off'; the same session state is also read by auto-compaction,
+    //   which this handler cannot wrap.
+    // - calling pi's exported compact(preparation, ..., 'off') directly would
+    //   mean reimplementing AgentSession's compaction pipeline (preparation,
+    //   session-file rewrite, result bookkeeping) against dependency
+    //   internals.
+    // Neither is acceptable for a dependency we do not patch, so the
+    // compaction summary keeps inheriting the session level; whether it
+    // should think is left as a separate product decision (orchestrator
+    // 2026-12-20).
     const result = await session.compact(msg.customInstructions ?? initConfig?.compactionInstructions);
     send({
       type: 'compact_result',

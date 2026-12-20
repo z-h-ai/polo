@@ -241,7 +241,7 @@ import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
 import type { SummarizeCallback } from '@polo-ai/shared/sources'
-import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
@@ -16846,6 +16846,10 @@ export class SessionManager implements ISessionManager {
             id: `title-${managed.id}`,
             workspaceRootPath: managed.workspace.rootPath,
             llmConnection: managed.llmConnection,
+            // POO-435 (review M4): the title agent is a helper call — pinned
+            // to thinking off (without an explicit level it would inherit
+            // the built-in 'max' default).
+            thinkingLevel: HELPER_THINKING_LEVEL,
             createdAt: Date.now(),
             lastUsedAt: Date.now(),
           },
@@ -18085,6 +18089,10 @@ export class SessionManager implements ISessionManager {
         session: {
           id: `${managed.id}-remote-transfer-summary`,
           workspaceRootPath,
+          // POO-435 (review M4): the migration-summary agent is a helper
+          // call — pinned to thinking off (otherwise it would inherit the
+          // built-in 'max' default).
+          thinkingLevel: HELPER_THINKING_LEVEL,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
           workingDirectory: managed.workingDirectory,
