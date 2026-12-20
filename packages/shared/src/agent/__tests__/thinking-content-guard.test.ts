@@ -23,8 +23,8 @@ import { toolMetadataStore } from '../../interceptor-common.ts';
 // Deep import is intentional: `convertMessages` is not re-exported from the
 // pi-ai index. If the export path moves, THIS test failing is the signal to
 // re-check the carry-back behavior, not to drop the guard.
-import { convertMessages } from '@mariozechner/pi-ai/openai-completions';
-import type { Context, Model, OpenAICompletionsCompat } from '@mariozechner/pi-ai';
+import { convertMessages, streamOpenAICompletions } from '@mariozechner/pi-ai/openai-completions';
+import type { AssistantMessage, Context, Model, OpenAICompletionsCompat } from '@mariozechner/pi-ai';
 
 const SECRET = 'CLASSIFIED-REASONING-do-not-show-42';
 
@@ -86,6 +86,51 @@ describe('thinking content guard (POO-436)', () => {
     rmSync(sessionDir, { recursive: true, force: true });
   });
 
+  const model: Model<'openai-completions'> = {
+    id: 'guard-model',
+    name: 'Guard Model',
+    api: 'openai-completions',
+    provider: 'polo-guard',
+    baseUrl: 'https://guard.invalid/v1',
+    reasoning: true,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 131_072,
+    maxTokens: 8_192,
+  };
+
+  // POO-436 (review): the resolved compat type pi-ai passes to
+  // `convertMessages` is not exported, so mirror it structurally from the
+  // real family config (`Omit<Required<...>>` of `OpenAICompletionsCompat`,
+  // minus the one field pi-ai itself keeps optional). The literal below is
+  // therefore fully type-checked — a pi-ai rename, new required field or
+  // type change now fails the typecheck instead of silently passing.
+  type ResolvedOpenAICompletionsCompat = Omit<
+    Required<OpenAICompletionsCompat>,
+    'cacheControlFormat'
+  > & { cacheControlFormat?: OpenAICompletionsCompat['cacheControlFormat'] };
+
+  const compat: ResolvedOpenAICompletionsCompat = {
+    supportsStore: false,
+    supportsDeveloperRole: false,
+    supportsReasoningEffort: true,
+    supportsUsageInStreaming: true,
+    maxTokensField: 'max_tokens',
+    requiresToolResultName: false,
+    requiresAssistantAfterToolResult: false,
+    // Thinking travels as reasoning_content, NOT as text blocks — this is
+    // the branch the carry-back depends on.
+    requiresThinkingAsText: false,
+    requiresReasoningContentOnAssistantMessages: false,
+    thinkingFormat: 'openai',
+    openRouterRouting: {},
+    vercelGatewayRouting: {},
+    zaiToolStream: false,
+    supportsStrictMode: true,
+    sendSessionAffinityHeaders: false,
+    supportsLongCacheRetention: true,
+  };
+
   describe('adapter never leaks thinking text', () => {
     it('emits only content-free progress events for a full thinking stream', () => {
       const events = feedThinkingStream(adapter);
@@ -129,42 +174,9 @@ describe('thinking content guard (POO-436)', () => {
   });
 
   describe('pi-ai convertMessages carry-back contract', () => {
-    const model: Model<'openai-completions'> = {
-      id: 'guard-model',
-      name: 'Guard Model',
-      api: 'openai-completions',
-      provider: 'polo-guard',
-      baseUrl: 'https://guard.invalid/v1',
-      reasoning: true,
-      input: ['text'],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 131_072,
-      maxTokens: 8_192,
-    };
-
-    // Full resolved compat (all fields required except cacheControlFormat).
-    const compat: OpenAICompletionsCompat & Record<string, never> = {
-      supportsStore: false,
-      supportsDeveloperRole: false,
-      supportsReasoningEffort: true,
-      supportsUsageInStreaming: true,
-      maxTokensField: 'max_tokens',
-      requiresToolResultName: false,
-      requiresAssistantAfterToolResult: false,
-      // Thinking travels as reasoning_content, NOT as text blocks — this is
-      // the branch the carry-back depends on.
-      requiresThinkingAsText: false,
-      requiresReasoningContentOnAssistantMessages: false,
-      thinkingFormat: 'openai',
-      supportsStrictMode: true,
-      supportsLongCacheRetention: true,
-    } as never;
-
     function convert(history: Context['messages']): any[] {
       const context: Context = { messages: history };
-      // The resolved compat type is not exported; the parameter type keeps
-      // the cast honest — a signature change fails the typecheck.
-      return convertMessages(model, context, compat as Parameters<typeof convertMessages>[2]) as any[];
+      return convertMessages(model, context, compat) as any[];
     }
 
     it('assistant history with thinking blocks converts to reasoning_content on the wire', () => {
@@ -218,10 +230,12 @@ describe('thinking content guard (POO-436)', () => {
     });
 
     // Observed pi-ai behavior, pinned as context: an assistant message with
-    // ONLY a thinking block (no text, no tool calls) is dropped entirely by
-    // openai-completions' convertMessages. Real Pi streams always pair the
-    // thinking block with following text or tool calls, so the carry-back
-    // contract above covers the shapes that occur.
+    // ONLY a thinking block (no text, no tool calls) is dropped ENTIRELY by
+    // openai-completions' convertMessages. Such messages do occur in real
+    // streams — the user pressing Stop mid-thinking, a provider error, or a
+    // truncated response all end the turn before any text or tool call
+    // starts. The wholesale drop is harmless: there is no answer to carry
+    // back, and pi-ai resurrects no partial thinking content on the wire.
     it('thinking-only assistant history without text or tool calls is skipped by pi-ai', () => {
       const now = Date.now();
       const output = convert([
@@ -241,6 +255,57 @@ describe('thinking content guard (POO-436)', () => {
 
       const assistant = output.filter((m: any) => m.role === 'assistant');
       expect(assistant).toHaveLength(0);
+    });
+  });
+
+  // POO-436 (review): the convertMessages contract above is only half of the
+  // carry-back. The STREAM side must stamp `thinkingSignature` onto the
+  // thinking block it builds (openai-completions uses the reasoning field
+  // name, e.g. 'reasoning_content') — convertMessages keys on that signature
+  // when re-addressing the reasoning. If a pi-ai upgrade stops stamping, the
+  // carry-back dies silently while the contract tests above stay green (they
+  // construct the block by hand). This drives the REAL stream() with a
+  // mocked fetch (no network) so that regression turns red here.
+  describe('pi-ai stream stamps thinkingSignature for carry-back', () => {
+    const PRISTINE_FETCH = globalThis.fetch;
+    afterEach(() => {
+      globalThis.fetch = PRISTINE_FETCH;
+    });
+
+    it('a real stream() run stamps thinkingSignature onto its thinking block', async () => {
+      const chunks = [
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'guard-model', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: SECRET }, finish_reason: null }] },
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'guard-model', choices: [{ index: 0, delta: { content: 'The answer.' }, finish_reason: null }] },
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'guard-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      ];
+      const sse = [...chunks.map(chunk => `data: ${JSON.stringify(chunk)}`), 'data: [DONE]', ''].join('\n\n');
+      globalThis.fetch = (async () => new Response(sse, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+
+      const stream = streamOpenAICompletions(
+        model,
+        { messages: [{ role: 'user', content: 'Think about this.', timestamp: Date.now() }] },
+        { apiKey: 'test-key' },
+      );
+      const final: AssistantMessage = await stream.result();
+
+      const thinkingBlocks = final.content.filter(b => b.type === 'thinking') as Array<{ thinking: string; thinkingSignature?: string }>;
+      expect(thinkingBlocks).toHaveLength(1);
+      const thinkingBlock = thinkingBlocks[0]!;
+      expect(thinkingBlock.thinking).toBe(SECRET);
+      // The linchpin: without this tag convertMessages (contract above)
+      // drops the reasoning on the wire.
+      expect(thinkingBlock.thinkingSignature).toBe('reasoning_content');
+
+      // Round-trip: the message the stream produced carries its reasoning
+      // back through convertMessages, exactly as replayed history would.
+      const wire = convertMessages(model, { messages: [final] }, compat) as any[];
+      const assistant = wire.filter((m: any) => m.role === 'assistant');
+      expect(assistant).toHaveLength(1);
+      expect(assistant[0].reasoning_content).toBe(SECRET);
+      expect(assistant[0].content).toBe('The answer.');
     });
   });
 });
