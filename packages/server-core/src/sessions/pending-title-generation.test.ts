@@ -22,7 +22,7 @@ const TEST_SPACE_ID = 'space-title'
 describe('deferred title generation timing (POO-439)', () => {
   let tmpRoot: string
   let sm: InstanceType<typeof import('./SessionManager').SessionManager>
-  let generateTitle: ReturnType<typeof jest.fn>
+  let generateTitle: { mock: { calls: unknown[][] } }
   const seededSessionIds = new Set<string>()
 
   beforeEach(() => {
@@ -35,8 +35,11 @@ describe('deferred title generation timing (POO-439)', () => {
     sm.setEventSink(((_channel: string, _target: unknown, _event: Record<string, unknown>) => {}) as never)
     // The timing contract is about WHEN generateTitle fires; its body (agent
     // polling, temporary headless agents) is out of scope here.
-    generateTitle = jest.spyOn(sm as unknown as { generateTitle: unknown }, 'generateTitle' as never)
-      .mockImplementation(() => Promise.resolve()) as unknown as ReturnType<typeof jest.fn>
+    const spy = jest.spyOn(
+      sm as unknown as { generateTitle: (managed: unknown, userMessage: string) => Promise<null> },
+      'generateTitle',
+    ).mockImplementation(() => Promise.resolve(null))
+    generateTitle = spy as unknown as { mock: { calls: unknown[][] } }
   })
 
   afterEach(async () => {
@@ -78,7 +81,7 @@ describe('deferred title generation timing (POO-439)', () => {
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
       messages: [],
-      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
     } as StoredSession
     writeSessionJsonl(filePath, stored)
 
