@@ -165,7 +165,7 @@ test('BREC-06: a successful live settlement records channel success and reopens 
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(1)
   const lease = await h.coordinator.hooks(scope, () => true).beforeSend(facts)
-  await lease.complete(liveResult)
+  await lease.stage(liveResult); await lease.settle()
   expect(h.reports).toHaveLength(2)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(3)

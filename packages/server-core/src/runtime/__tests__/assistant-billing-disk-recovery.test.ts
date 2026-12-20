@@ -20,7 +20,7 @@ test('temporary receipt write failure retains the original final usage for recov
     }))
     const lease = await coordinator.hooks(scope, () => true).beforeSend({ model: 'deepseek-chat', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.example/v1', credentialFingerprint: 'a'.repeat(64) })
     const result = { inputTokens: 12, outputTokens: 4, provenance: 'provider_final' as const, outputDisposition: 'usable' as const, actualModel: 'deepseek-chat', providerObservation: { version: 1 as const, state: 'observed' as const, providerRequestId: 'original-request', responseStatus: 200 } }
-    await expect(lease.complete(result)).rejects.toThrow('ENOSPC')
+    await expect(lease.stage(result)).rejects.toThrow('ENOSPC')
     fail = false; await coordinator.recover(scope.accountId, scope.adminOrigin)
     expect(reported).toHaveLength(1)
     expect(reported[0]).toMatchObject(result)

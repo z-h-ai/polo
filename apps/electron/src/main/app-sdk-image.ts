@@ -254,12 +254,14 @@ export type ImageHttpFetch = (url: string, init: RequestInit) => Promise<Respons
  * POO-286 D6: admission decision that may carry the managed-billing lease
  * members. App-side decisions only provide `providerCorrelation`; the
  * main-assistant billing coordinator's lease also provides `assertCurrent` and
- * `complete`, which the executor forwards so the run's receipt is staged and
- * settled inside the trusted billing boundary instead of being dropped.
+ * the POO-409 W6 `stage`/`settle` pair, which the executor forwards so the
+ * run's receipt is durably staged inside the trusted billing boundary and
+ * settled after the response instead of being dropped.
  */
 export interface ImageBillingAdmissionDecision extends HostLlmAdmissionDecision {
   assertCurrent?: () => void
-  complete?: (result: ManagedBillingResult) => Promise<void>
+  stage?: (result: ManagedBillingResult) => Promise<void>
+  settle?: () => Promise<void>
 }
 
 /**
@@ -636,15 +638,16 @@ export function createElectronAppImageExecutor(options: {
                   return {
                     providerCorrelation: correlation,
                     assertCurrent,
-                    complete: async result => {
+                    stage: async result => {
                       observedBillingResult = result
-                      // POO-286 D6: forward the settlement receipt to the
-                      // billing decision. Without this the main-assistant
-                      // lease never stages its outbox receipt, the run would
-                      // only settle through the recovery sweep, and lease
-                      // settlement visibility would stay `unknown` forever.
-                      await decision?.complete?.(result)
+                      // POO-286 D6: forward the staged receipt to the billing
+                      // decision. Without this the main-assistant lease never
+                      // stages its outbox receipt, the run would only settle
+                      // through the recovery sweep, and lease settlement
+                      // visibility would stay `unknown` forever.
+                      await decision?.stage?.(result)
                     },
+                    settle: async () => { await decision?.settle?.() },
                   }
                 },
               },

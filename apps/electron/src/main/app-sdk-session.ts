@@ -1234,7 +1234,11 @@ export function createPiSandboxBackendFactory(
                     }
                     assertConnectionCurrent()
                   },
-                  complete: async result => {
+                  // POO-409 W6: the App session path records and releases the
+                  // step atomically at stage time (the old combined complete
+                  // semantics); its settlement already rode that round trip, so
+                  // the post-response settle step is a no-op here.
+                  stage: async result => {
                     const completion = (async () => {
                       try {
                         const stepSettlement = await billing.recordStepUsage(runIdForStep, stepRequestId, result)
@@ -1247,6 +1251,7 @@ export function createPiSandboxBackendFactory(
                     void completion.finally(() => pendingStepCompletions.delete(completion))
                     await completion
                   },
+                  settle: async () => {},
                 }
               },
             }

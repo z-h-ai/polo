@@ -16,7 +16,16 @@ export type ManagedBillingResult = Omit<BillingRuntimeUsageInput, 'productSpaceI
 export interface ManagedBillingLease {
   providerCorrelation: ProviderCorrelationV1
   assertCurrent(): void
-  complete(result: ManagedBillingResult): Promise<void>
+  /** POO-409 W6: persist the final observation durably (fsync). When it
+   * resolves, the receipt is journaled and settlement visibility reads
+   * `pending`. A disk failure throws and keeps the exact facts pending in
+   * memory for the recovery sweep — never pretend an unjournaled receipt is
+   * safe, even when provider output was already streamed. */
+  stage(result: ManagedBillingResult): Promise<void>
+  /** POO-409 W6: the network settlement. The caller invokes it at most once,
+   * after the consumer has received the response, so the billing channel can
+   * never delay the output. It must no-op unless `stage` resolved. */
+  settle(): Promise<void>
 }
 /** Trusted Host callbacks only; never serialized to the model subprocess. */
 export interface ManagedBillingContext { signal?: AbortSignal }

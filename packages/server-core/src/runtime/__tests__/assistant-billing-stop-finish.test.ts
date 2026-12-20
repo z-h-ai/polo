@@ -685,6 +685,74 @@ test('round-2 M3: a sweep whose finish attempt is answered 409 (another instance
   } finally { disableDiagLog() }
 })
 
+test('merge re-check: a stop landing while the combined prepare is in flight still finalises the run (no orphan)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-recheck-prepare-window-')); dirs.push(dir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const finishes: FinishEvent[] = []
+  let releasePrepare: () => void = () => {}
+  const prepareGate = new Promise<void>(resolve => { releasePrepare = resolve })
+  const correlation = { request: { requestId: '', state: 'admitted' as const, providerCorrelation: { header: 'X-Polo-Request-Id' as const, nonce: 'a'.repeat(32) } }, idempotent: false }
+  const transport: AssistantBillingTransport = {
+    capabilities: async () => ({ preparation: true, recovery: false, settlement: false }),
+    prepare: async (_s, runId, input) => {
+      await prepareGate
+      return { ...correlation, request: { ...correlation.request, requestId: input.requestId }, runId }
+    },
+    start: async () => {},
+    admit: async (_s, _runId, input) => ({ ...correlation, request: { ...correlation.request, requestId: input.requestId } }),
+    report: async () => ({ settlement: 'confirmed' }),
+    inspect: async () => ({ settlement: 'pending' }),
+    finish: async (s, runId, input) => {
+      // A real Admin refuses a second terminal PATCH on the run our stop
+      // already closed with run_finalized 409.
+      if (finishes.length > 0) throw finalized409()
+      finishes.push([s, runId, input])
+    },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport)
+  const runs = new AssistantBillingSessionRunRegistry()
+  const sending = coordinator.hooks(scope, () => true, runs).beforeSend(facts)
+  // The run is tracked BEFORE the prepare round trip goes out (the merged
+  // ordering): wait for it, then land the user's stop inside the window.
+  while (runs.activeRunIds().length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+  const runId = runs.activeRunIds()[0]!
+  expect(await runs.finishRun(runId, 'cancelled')).toBe(true)
+  expect(finishes).toEqual([[scope, runId, { status: 'cancelled' }]])
+  // The prepare then answers; the admitted request's own completion must not
+  // orphan the run or re-finish it. The stub answers the settlement path's
+  // finish with run_finalized 409 — the run our stop already closed — which
+  // the finishAfterSettlement tolerance absorbs silently, so exactly ONE
+  // terminal PATCH carries 'cancelled' and nothing stays tracked.
+  releasePrepare()
+  const lease = await sending
+  await lease.complete(interruptedResult)
+  expect(finishes).toEqual([[scope, runId, { status: 'cancelled' }]])
+  expect(runs.activeRunIds()).toHaveLength(0)
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('merge re-check: the startup sweep also scans the deferred admitted/ journal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-assistant-recheck-sweep-')); dirs.push(dir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  const admitted = new BillingOutbox<AssistantBillingJournalScope>(join(dir, 'admitted'))
+  const legacyOrphan = randomUUID(), deferredOrphan = randomUUID()
+  outbox.stageAdmission(scope, legacyOrphan, admissionOf(randomUUID()))
+  // A deferred-protocol entry a crashed process left behind (the prepare had
+  // answered, so the intent was staged into admitted/ after confirmation).
+  admitted.stageAdmission(scope, deferredOrphan, admissionOf(randomUUID()))
+  const finishes: FinishEvent[] = []
+  const transport: AssistantBillingTransport = {
+    start: async () => {}, admit: async () => { throw new Error('never') }, report: async () => ({ settlement: 'confirmed' }), inspect: async () => ({ settlement: 'confirmed' }),
+    finish: async (s, runId, input) => { finishes.push([s, runId, input]) },
+  }
+  const coordinator = new AssistantBillingCoordinator(outbox, () => transport, Date.now, Math.random, admitted)
+  expect(await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)).toEqual({ swept: 2, failed: 0, remaining: 0 })
+  expect(finishes.map(([, runId]) => runId).sort()).toEqual([legacyOrphan, deferredOrphan].sort())
+  // The sweep ledger covers both journals: no entry is re-PATCHed.
+  expect(await coordinator.sweepOrphanedRuns(scope.accountId, scope.adminOrigin)).toEqual({ swept: 0, failed: 0, remaining: 0 })
+  expect(finishes).toHaveLength(2)
+})
+
 test('round-2 M4: a synchronously-throwing finisher clears the attempt — the second finish retries on the wire', async () => {
   const f = setup('pending')
   const runs = new AssistantBillingSessionRunRegistry()

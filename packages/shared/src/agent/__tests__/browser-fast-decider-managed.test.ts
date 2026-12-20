@@ -53,7 +53,8 @@ async function fixture(options: { denied?: boolean; missing?: boolean; unmanaged
         return {
           providerCorrelation: { header: 'X-Polo-Request-Id', nonce: crypto.randomUUID().replaceAll('-', '') },
           assertCurrent() { if (!current) throw new Error('revoked') },
-          async complete(result) { await options.settlementBarrier; receipts.push(result) },
+          async stage(result) { await options.settlementBarrier; receipts.push(result) },
+          async settle() {},
         }
       },
     },

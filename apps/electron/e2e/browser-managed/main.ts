@@ -83,7 +83,7 @@ async function main() {
     }))
     billing = coordinator.hooks({ subjectKind: 'polo_assistant', adminOrigin: live.adminUrl, accountId: live.accountId, productSpaceId: live.productSpaceId }, () => true)
   } else {
-    billing = { beforeSend: async () => ({ providerCorrelation: { header: 'X-Polo-Request-Id', nonce: crypto.randomUUID().replaceAll('-', '') }, assertCurrent() {}, complete: async () => {} }) }
+    billing = { beforeSend: async () => ({ providerCorrelation: { header: 'X-Polo-Request-Id', nonce: crypto.randomUUID().replaceAll('-', '') }, assertCurrent() {}, stage: async () => {}, settle: async () => {} }) }
   }
   const observed: ManagedBillingHooks = { beforeSend: async facts => {
     const admission: any = { model: facts.model, transportBaseUrl: facts.transportBaseUrl }
@@ -91,7 +91,7 @@ async function main() {
     let lease: Awaited<ReturnType<typeof billing.beforeSend>>
     try { lease = await billing.beforeSend(facts); admission.status = 'admitted' }
     catch (e: any) { admission.status = 'rejected'; admission.errorCode = e.errorCode ?? e.code ?? 'unknown'; admission.httpStatus = e.status; throw e }
-    return { ...lease, complete: async result => { receipts.push(result); await lease.complete(result) } }
+    return { ...lease, stage: async result => { receipts.push(result); await lease.stage(result) }, settle: () => lease.settle() }
   } }
   const decider = createBrowserFastDecider({ resolveTransport: async () => ({ connection, billing: observed, assertCurrent() {} }), resolveApiKey: async () => credential,
     getConfig: () => ({ enabled: true, timeoutMs: Number(process.env.POO113_TIMEOUT_MS ?? 3000) }) })
