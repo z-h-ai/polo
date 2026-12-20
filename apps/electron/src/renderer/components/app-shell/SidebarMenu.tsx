@@ -92,7 +92,10 @@ export function SidebarMenu({
   // New Session: only shows "Open in New Window"
   if (type === 'newSession') {
     return (
-      <MenuItem onClick={() => window.electronAPI.openUrl('poloai://action/new-session?window=focused')}>
+      // POO-433: the app assembled this link itself — declared internal so it
+      // keeps the user's own default permission mode instead of the
+      // protocol-source clamp for external links.
+      <MenuItem onClick={() => window.electronAPI.openUrl('poloai://action/new-session?window=focused', { origin: 'internal' })}>
         <AppWindow className="h-3.5 w-3.5" />
         <span className="flex-1">{t("sidebarMenu.openInNewWindow")}</span>
       </MenuItem>

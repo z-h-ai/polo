@@ -49,7 +49,7 @@ import {
   type ParsedRoute,
 } from '../../shared/route-parser'
 import { routes, type Route, type ViewRoute } from '../../shared/routes'
-import { parsePermissionMode } from '@polo-ai/shared/agent/mode-types'
+import { parsePermissionMode, DEFAULT_PERMISSION_MODE, type PermissionMode } from '@polo-ai/shared/agent/mode-types'
 import { isInsufficientCreditError, isPeriodQuotaError } from '@/lib/quota-error'
 import { NAVIGATE_EVENT, type NavigateOptions } from '../lib/navigate'
 import { normalizePanelRouteForReconcile } from './navigation-reconcile'
@@ -93,6 +93,7 @@ import {
   routeEnterpriseNewSessionToTarget,
   selectProjectSessionByProjectId,
   shouldLandProject,
+  type EnterpriseChatEntryOutcome,
   type EnterpriseChatEntryProject,
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
@@ -127,6 +128,39 @@ function classifyActionCode(error: unknown): 'rate_limited' | 'internal_error' {
   return (isInsufficientCreditError(error) || isPeriodQuotaError(error))
     ? 'rate_limited'
     : 'internal_error'
+}
+
+/**
+ * POO-433: fixed wire copy for the new `action_unavailable` code — the
+ * space routing worked, but no project could be opened for the session, so
+ * no session (and no further events) will exist for this callback.
+ */
+const ACTION_UNAVAILABLE_MESSAGE = 'No accessible project in this space to open a new session'
+
+/**
+ * POO-433 (review fix 2): fixed wire copy for `internal_error` — the original
+ * error text (e.g. a raw pmListProjects failure) goes to the LOG only, never
+ * to the third-party page.
+ */
+const INTERNAL_ERROR_MESSAGE = 'The desktop client could not complete this action'
+
+/**
+ * POO-433 (BUG-002, review fix 2): the DEFAULT permission for an EXTERNAL
+ * new-session link with no usable mode. The user's own workspace default is
+ * kept — but a full-access default (factory `allow-all`) is capped at `ask`,
+ * the same target an explicit `mode=allow-all` already gets from the
+ * main-process clamp; `safe`/`ask` defaults pass through untouched. Any read
+ * failure (RPC throw, no settings) fails safe at `ask`.
+ */
+async function resolveExternalDefaultPermissionMode(workspaceId: string): Promise<PermissionMode> {
+  try {
+    const settings = await window.electronAPI.getWorkspaceSettings(workspaceId)
+    const base = settings?.permissionMode ?? DEFAULT_PERMISSION_MODE
+    return base === 'allow-all' ? 'ask' : base
+  } catch (error) {
+    console.warn('[Navigation] Failed to read the workspace default permission for an external new-session link:', error)
+    return 'ask'
+  }
 }
 
 // Re-export navigation state types for consumers
@@ -314,8 +348,10 @@ export function NavigationProvider({
   // Flag: workspace switch was triggered by popstate (URL already correct)
   const isPopstateSwitchRef = useRef(false)
 
-  // Queue navigation if not ready yet
-  const pendingNavigationRef = useRef<ParsedRoute | null>(null)
+  // Queue navigation if not ready yet. POO-433: the queued entry carries the
+  // navigate options too, so a deep link's `deeplinkOrigin` survives until the
+  // replay below (a bare ParsedRoute would lose it).
+  const pendingNavigationRef = useRef<{ parsed: ParsedRoute; options?: NavigateOptions } | null>(null)
 
   // Suppress auto-select for one cycle (used by skipAutoSelect to prevent the effect from re-selecting)
   const suppressAutoSelectRef = useRef(false)
@@ -924,9 +960,12 @@ export function NavigationProvider({
    * are armed BEFORE the tab activates, so reopening the most recent project
    * (tab closed or open-but-not-focused) can no longer race the landing
    * invariant's transition into the project's latest conversation. */
-  const routeEnterpriseNewSession = useCallback(async (prefillInput?: string): Promise<void> => {
+  const routeEnterpriseNewSession = useCallback(async (
+    prefillInput?: string,
+    options?: { rethrowReadFailures?: boolean },
+  ): Promise<{ outcome: EnterpriseChatEntryOutcome | null; enterPublished: unknown }> => {
     const scope = productSpaceContext
-    if (!scope) return
+    if (!scope) return { outcome: null, enterPublished: undefined }
     // Destructured post-narrowing: the ports' closures would lose the
     // space-kind narrowing of scope.activeProductSpace.
     const { accountId, activeProductSpaceId } = scope
@@ -934,7 +973,17 @@ export function NavigationProvider({
     // D18: whether the (failed) directory read was the not-serving-personal
     // verdict — abortToHome reads it to pick the hint copy.
     let personalProjectsUnsupported = false
-    await routeEnterpriseNewSessionToTarget({
+    // POO-433 (BUG-002): a non-D18 read failure is NOT "no projects" — record
+    // it so the deep-link caller can answer `internal_error` instead of
+    // pretending the directory is empty. The port still swallows it HERE (the
+    // no-callback UI path — Home + the create/enter hint — must not change).
+    let directoryReadError: unknown = null
+    // POO-433 (review L2): whether the LAST enterProject port call published
+    // the project. A 'project-empty' outcome with a FAILED publish means
+    // nothing landed — the callback branch must answer `action_unavailable`,
+    // never `awaiting_user`.
+    let enterPublished: unknown
+    const outcome = await routeEnterpriseNewSessionToTarget({
       spaceKind: space.kind,
       getActiveProjectId: () => getActiveProjectRaw()?.projectId ?? null,
       getActiveTab: () => store.get(activeTabAtom),
@@ -965,6 +1014,7 @@ export function NavigationProvider({
           // keeps the create/enter hint.
           personalProjectsUnsupported = space.kind === 'personal'
             && isPersonalProjectsUnsupportedError(readRpcErrorCode(error))
+          if (!personalProjectsUnsupported) directoryReadError = error
           return []
         }
       },
@@ -982,7 +1032,11 @@ export function NavigationProvider({
         emptyIntentProjectIdRef.current = null
         landedProjectIdRef.current = null
       },
-      enterProject: candidate => enterProjectLightweight(accountId, candidate, store),
+      enterProject: async candidate => {
+        const ref = await enterProjectLightweight(accountId, candidate, store)
+        enterPublished = ref
+        return ref
+      },
       prefillInput,
       recordEmptyStatePrefill: (projectId, input) => {
         store.set(projectEmptyPrefillAtom, prev => ({
@@ -993,6 +1047,13 @@ export function NavigationProvider({
       },
       landEmptyState: landProjectEmptyState,
     })
+    // POO-433: re-emit the recorded read failure AFTER the routing completed —
+    // Home + the hint toast have already been applied, so the UI outcome is
+    // unchanged. ONLY a callbackId caller opts in (it can answer
+    // `internal_error` instead of pretending "no projects"); the no-callback
+    // path keeps swallowing, or the floating-promise rejection goes unhandled.
+    if (directoryReadError != null && options?.rethrowReadFailures) throw directoryReadError
+    return { outcome, enterPublished }
   }, [landProjectEmptyState, productSpaceContext, store, t, workspaceId])
 
   /** POO-240 U3 (P6/m1): the KNOWN-project tail of routeEnterpriseNewSessionToTarget,
@@ -1027,7 +1088,7 @@ export function NavigationProvider({
   // =========================================================================
 
   const handleActionNavigation = useCallback(
-    async (parsed: ParsedRoute, options?: { newPanel?: boolean; targetLaneId?: 'main' }) => {
+    async (parsed: ParsedRoute, options?: NavigateOptions) => {
       if (!workspaceId) return
 
       const callbackId = parsed.params.callbackId
@@ -1035,15 +1096,20 @@ export function NavigationProvider({
         if (!callbackId) return
         window.electronAPI.sendDeepLinkActionResult({ callbackId, ...result })
       }
-      const reportActionError = (code: NonNullable<DeepLinkActionResult['error']>['code'], error?: unknown) => {
+      const reportActionError = (
+        code: NonNullable<DeepLinkActionResult['error']>['code'],
+        error?: unknown,
+        message?: string,
+      ) => {
         reportActionResult({
           error: {
             code,
             // U4: a latch-blocked send has no thrown error — the code speaks
             // for itself.
-            message: error instanceof Error
-              ? error.message
-              : error != null ? String(error) : code,
+            message: message
+              ?? (error instanceof Error
+                ? error.message
+                : error != null ? String(error) : code),
           },
         })
       }
@@ -1057,26 +1123,84 @@ export function NavigationProvider({
           // account, pre-hydration) keeps the legacy direct creation. No
           // empty session is ever persisted (R3 存量空会话不删).
           if (store.get(committedSpaceKindAtom) !== null) {
-            await routeEnterpriseNewSession(parsed.params.input)
+            // POO-433 (BUG-002): a callbackId caller used to wait out the
+            // full 30-minute bridge TTL here (nothing was ever reported).
+            // Answer immediately and exactly once: landed on a project empty
+            // state → `awaiting_user` (input placed, no session, no events
+            // will follow); no accessible project (or no routable scope) →
+            // `action_unavailable`; routing threw → `internal_error`. The
+            // no-callbackId path below stays untouched.
+            if (callbackId) {
+              try {
+                const { outcome, enterPublished } = await routeEnterpriseNewSession(parsed.params.input, { rethrowReadFailures: true })
+                // POO-433 (review L2): 'project-empty' only counts as
+                // `awaiting_user` when the entry actually PUBLISHED the
+                // project — a failed publish landed nothing, so the page gets
+                // `action_unavailable`, never a waiting receipt.
+                const landedEmpty = outcome === 'in-project-empty'
+                  || (outcome === 'project-empty' && enterPublished != null)
+                if (landedEmpty) {
+                  reportActionResult({ status: 'awaiting_user' })
+                } else {
+                  // POO-433 (review L4): when the space context never became
+                  // available the routing silently no-ops — the client now
+                  // reuses the existing generic「无法创建会话」toast instead
+                  // of staying silent.
+                  if (outcome === null) {
+                    toast.error(t('toast.failedToCreateSession'))
+                  }
+                  reportActionError('action_unavailable', undefined, ACTION_UNAVAILABLE_MESSAGE)
+                }
+              } catch (error) {
+                // Callers invoke this via floating promises — never rethrow,
+                // or the rejection goes unhandled.
+                console.error('[Navigation] committed-space new-session routing failed:', error)
+                // POO-433 (review L5): the page gets the fixed wire copy — the
+                // raw error text (e.g. a pmListProjects failure) stays in the
+                // log, never travels to the third-party page.
+                reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+              }
+            } else {
+              await routeEnterpriseNewSession(parsed.params.input)
+            }
             break
           }
           try {
             const createOptions: import('../../shared/types').CreateSessionOptions = {}
+            // POO-433 (BUG-002, review fix 2): is this link from OUTSIDE the
+            // app? Only the deep-link listener sets `deeplinkOrigin` (from
+            // main's payload; main already defaults to external and an absent
+            // payload field fails safe the same way). In-app `navigate()`
+            // callers (⌘N, empty states, sample prompts) leave it unset and
+            // keep the normal resolution chain.
+            const isExternalDispatch = options?.deeplinkOrigin === 'external'
+            // A mode param only counts as EXPLICIT when it parses: missing,
+            // empty, or an unknown value (e.g. `yolo`) is no mode at all.
+            const parsedMode = parsed.params.mode ? parsePermissionMode(parsed.params.mode) : null
             if (callbackId) {
-              const parsedMode = parsed.params.mode ? parsePermissionMode(parsed.params.mode) : null
               if (parsedMode === 'allow-all') {
                 createOptions.permissionMode = 'ask'
               } else if (parsedMode) {
                 createOptions.permissionMode = parsedMode
+              } else if (isExternalDispatch) {
+                // POO-433 (review fix 2): an EXTERNAL link with no usable mode
+                // used to inherit the resolution chain — whose factory default
+                // is full access (`allow-all`). Keep the USER'S OWN default but
+                // cap it at `ask` (same target as an explicit allow-all);
+                // `safe` users are unaffected.
+                createOptions.permissionMode = await resolveExternalDefaultPermissionMode(workspaceId)
               }
-              // POO-363 规则 03/05: with callbackId but NO mode param, leave
-              // permissionMode unset so the normal resolution chain applies
-              // (workspace default → global default), not a hardcoded mode.
-            } else if (parsed.params.mode) {
-              const parsedMode = parsePermissionMode(parsed.params.mode)
-              if (parsedMode) {
-                createOptions.permissionMode = parsedMode
-              }
+              // else (internal / in-app dispatch, no mode): POO-363 规则 03/05
+              // — leave permissionMode unset so the normal resolution chain
+              // applies (workspace default → global default), not a hardcoded
+              // mode.
+            } else if (parsedMode) {
+              // Explicit mode on a no-callbackId link: main already clamped
+              // allow-all/execute → ask for external sources.
+              createOptions.permissionMode = parsedMode
+            } else if (isExternalDispatch) {
+              // POO-433 (review fix 2): same external default cap as above.
+              createOptions.permissionMode = await resolveExternalDefaultPermissionMode(workspaceId)
             }
             if (parsed.params.workdir) {
               createOptions.workingDirectory = parsed.params.workdir as 'user_default' | 'none' | string
@@ -1174,7 +1298,15 @@ export function NavigationProvider({
                     // answers latch the banner, the draft stays recoverable.
                     onApplySendFailure?.(session.id, error, parsed.params.input!, sendAttempt)
                     if (callbackId) {
-                      reportActionError(classifyActionCode(error), error)
+                      if (classifyActionCode(error) === 'rate_limited') {
+                        reportActionError('rate_limited', error)
+                      } else {
+                        // POO-433 (review L-A): internal_error carries the
+                        // fixed wire copy — the raw error text only goes to
+                        // the log, never to the third-party page.
+                        console.error('[Navigation] initial deep-link send failed:', error)
+                        reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+                      }
                     } else {
                       console.warn('[Navigation] Failed to send initial deep-link message:', error)
                     }
@@ -1189,10 +1321,12 @@ export function NavigationProvider({
           } catch (error) {
             // Callers invoke this via floating promises (deep link listener,
             // pending navigation) — never rethrow, or the rejection goes unhandled.
+            console.error('[Navigation] new-session action failed:', error)
             if (callbackId) {
-              reportActionError('internal_error', error)
+              // POO-433 (review L5): fixed wire copy; the raw error stays in
+              // the log.
+              reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
             } else {
-              console.error('[Navigation] new-session action failed:', error)
               toast.error(t('toast.failedToCreateSession'))
             }
           }
@@ -1234,10 +1368,16 @@ export function NavigationProvider({
             // anything else (transport, persistence, …) is internal.
             const message = error instanceof Error ? error.message : String(error)
             const isSessionNotFound = /session\b[^]*\bnot found/i.test(message)
-            reportActionError(
-              isSessionNotFound ? 'session_not_found' : classifyActionCode(error),
-              error,
-            )
+            if (isSessionNotFound) {
+              reportActionError('session_not_found', error)
+            } else if (classifyActionCode(error) === 'rate_limited') {
+              reportActionError('rate_limited', error)
+            } else {
+              // POO-433 (review L5): internal_error carries the fixed wire
+              // copy; the raw error text only goes to the log.
+              console.error('[Navigation] send-message action failed:', error)
+              reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+            }
           }
           break
         }
@@ -1340,7 +1480,7 @@ export function NavigationProvider({
       }
 
       if (!isReady) {
-        pendingNavigationRef.current = parsed
+        pendingNavigationRef.current = { parsed, options }
         return
       }
 
@@ -1586,12 +1726,12 @@ export function NavigationProvider({
       const pending = pendingNavigationRef.current
       pendingNavigationRef.current = null
 
-      if (pending.type === 'action') {
-        handleActionNavigation(pending)
+      if (pending.parsed.type === 'action') {
+        handleActionNavigation(pending.parsed, pending.options)
         return
       }
 
-      const routeStr = `${pending.name}${pending.id ? `/${pending.id}` : ''}`
+      const routeStr = `${pending.parsed.name}${pending.parsed.id ? `/${pending.parsed.id}` : ''}`
       const navState = parseRouteToNavigationState(routeStr)
       if (navState) {
         const resolved = resolveAutoSelection(navState)
@@ -1638,7 +1778,14 @@ export function NavigationProvider({
           })
           return
         }
-        navigate(route as Route)
+        // POO-433 (BUG-002): main tags every deeplink:navigate payload with the
+        // origin the URL entered main by (missing → external, fail safe). The
+        // un-committed new-session branch reads it to clamp the default
+        // permission for external links; in-app navigate() callers never set
+        // it and keep the normal resolution chain.
+        navigate(route as Route, {
+          deeplinkOrigin: nav.origin === 'internal' ? 'internal' : 'external',
+        })
       }
     })
 

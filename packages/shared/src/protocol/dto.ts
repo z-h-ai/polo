@@ -1513,6 +1513,16 @@ export interface DeepLinkNavigation {
   joinToken?: string
   /** ProductSpace list refresh signal from poloai://product-spaces/refresh. */
   productSpaceRefresh?: true
+  /**
+   * POO-433 (BUG-002): where the URL entered main. `'internal'` = the app's
+   * own assembled link (openUrl's opt-in `{ origin: 'internal' }`); every
+   * other entry into main defaults to `'external'` — the renderer reads this
+   * to clamp the effective session permission for external new-session links
+   * without an explicit mode (the app's default, when it is full access, is
+   * downgraded to `ask`). Internal IPC field, optional: a payload without it
+   * is treated as `'external'` (fail safe).
+   */
+  origin?: 'external' | 'internal'
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,15 +1548,29 @@ export type PoloaiProtocolErrorCode =
   | 'capability_denied'
   | 'payload_too_large'
   | 'rate_limited'
+  // POO-433 (BUG-002): the action was accepted but cannot produce a session in
+  // this space — e.g. `new-session` in a committed space with no accessible
+  // project. Distinct from `invalid_action` (bad request) and from
+  // `internal_error` (something threw): the routing itself worked.
+  | 'action_unavailable'
 
 export interface PoloaiProtocolError {
   code: PoloaiProtocolErrorCode
   message: string
 }
 
+/**
+ * POO-433 (BUG-002): terminal ack status for an action that was ACCEPTED but
+ * will not create a session. `awaiting_user` means the input was placed (e.g.
+ * the committed-space project composer) and no session — therefore no further
+ * `poloai:event` stream — will ever exist for this callbackId.
+ */
+export type DeepLinkActionAwaitStatus = 'awaiting_user'
+
 export interface DeepLinkActionResult {
   callbackId: string
   sessionId?: string
+  status?: DeepLinkActionAwaitStatus
   error?: PoloaiProtocolError
 }
 
@@ -1579,7 +1603,7 @@ export interface PoloaiProtocolEvent {
 export interface PoloaiProtocolMessage {
   type: 'poloai:ack' | 'poloai:event' | 'poloai:error'
   callbackId: string
-  result?: { sessionId?: string; eventId?: string }
+  result?: { sessionId?: string; eventId?: string; status?: DeepLinkActionAwaitStatus }
   event?: PoloaiProtocolEvent
   error?: PoloaiProtocolError
 }

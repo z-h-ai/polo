@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "8d4d94a71cd2e293e3d5664524cb12d657359bd85aa216c19d806749d2f59876"
+    "entries/baseline.html": "12b6bb5121511ab6ca533ac02a56a1908924d5a7110ea728f2f3f25ae88a4f36"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "234e660d931de264535c118bd98118152fdb181e44b6122531ffc5a22fcd277b",
+  "input_fingerprint": "f18047fbc22beb41d7b286c50f75368ead1ffe350a123c797283bda350e11ca5",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -1328,7 +1328,7 @@
       "packages/core/src/utils/debug.ts": "21ee44fc3a6a81de7c9e01d8d78403d6a4f926da483693dced5228e27434921a",
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
-      "packages/shared/dist/product-spaces/index.browser.mjs": "531aaa9ada7c4e85339ccca84681bf2232d730eca9f6fe3f1b42897cd59cfe30",
+      "packages/shared/dist/product-spaces/index.browser.mjs": "2b431a1907c0f1f08352428e31e1c887416e2ecb66d3dc621b71c53df48c96f2",
       "packages/shared/package.json": "89f230b4245d253533cbbe298d5569528db4008c2949fc18c488da17c4da2be1",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
@@ -1862,7 +1862,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "68578e0c8984dfb8a48ef7dff243783063dbb1a1",
+    "head": "842ffa0e07790eb8d2ffbd6112cd132147a4b325",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

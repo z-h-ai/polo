@@ -65,17 +65,17 @@ function createTestHarness(overrides?: { workspaceId?: string | null }) {
 }
 
 describe('registerSystemCoreHandlers OPEN_URL', () => {
-  it('routes poloai action links internally via deeplink:navigate', async () => {
+  it('routes poloai action links internally via deeplink:navigate and keeps mode=allow-all (POO-433: headless has no protocol-source clamp)', async () => {
     const { openUrl, ctx, invokeClientCalls, pushCalls } = createTestHarness()
 
-    await openUrl(ctx, 'poloai://action/new-session?input=sg&send=true')
+    await openUrl(ctx, 'poloai://action/new-session?input=sg&send=true&mode=allow-all')
 
     expect(invokeClientCalls).toHaveLength(0)
     expect(pushCalls).toHaveLength(1)
     expect(pushCalls[0]).toEqual({
       channel: RPC_CHANNELS.deeplink.NAVIGATE,
       target: { to: 'client', clientId: 'client-1' },
-      args: [{ action: 'new-session', actionParams: { input: 'sg', send: 'true' } }],
+      args: [{ action: 'new-session', actionParams: { input: 'sg', send: 'true', mode: 'allow-all' } }],
     })
   })
 

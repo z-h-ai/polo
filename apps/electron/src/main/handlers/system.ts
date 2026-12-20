@@ -227,7 +227,7 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
   })
 
   // Shell operations - open URL in external browser (or handle poloai:// internally)
-  server.handle(RPC_CHANNELS.shell.OPEN_URL, async (ctx, url: string) => {
+  server.handle(RPC_CHANNELS.shell.OPEN_URL, async (ctx, url: string, options?: { origin?: 'internal' }) => {
     try {
       const classification = classifyExternalUrl(url)
       if (classification.kind === 'dangerous') {
@@ -242,7 +242,18 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
         if (!windowManager) return
         const { handleDeepLink } = await import('../deep-link')
         const resolver = (wcId: number) => windowManager.getClientIdForWindow(wcId)
-        const result = await handleDeepLink(url, windowManager, server.push.bind(server), resolver, ctx.clientId)
+        // POO-433: origin is OPT-IN from the renderer — only a call that
+        // explicitly passed `{ origin: 'internal' }` as openUrl's second
+        // argument (the app's OWN assembled URLs: EditPopover's mode=allow-all
+        // new-session, the sidebar new-window new-session) is forwarded as
+        // internal so the protocol-source permission clamp in handleDeepLink
+        // does not downgrade it. Everything else — no second argument, an
+        // unknown value — is a PROTOCOL-source URL (markdown links in chat
+        // content, externally given URLs passed through) and keeps the default
+        // 'external' origin. Browser pages have no preload and cannot reach
+        // this RPC, so they can never claim internal.
+        const deepLinkOrigin = options?.origin === 'internal' ? { origin: 'internal' as const } : undefined
+        const result = await handleDeepLink(url, windowManager, server.push.bind(server), resolver, ctx.clientId, undefined, deepLinkOrigin)
         deps.platform.logger.info('[OPEN_URL] Deep link result', logContext, { success: result.success })
         return
       }
