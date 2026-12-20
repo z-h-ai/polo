@@ -26,6 +26,7 @@ import {
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager, isInFlightLimitRejection } from './retry-policy.ts';
+import { stripMessageSnapshot } from './event-forwarding.ts';
 
 // Pi SDK
 import {
@@ -1422,6 +1423,14 @@ function extractToolExecutionMetadata(args: Record<string, unknown> | undefined)
 function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnContext): void {
   try { promptTurns.assert(originalTurn); } catch { return; }
   let forwardedEvent: OutboundAgentEvent = event;
+
+  // POO-439: message_update no longer carries the full partial-message
+  // snapshot (it grew with every delta — long replies re-shipped their
+  // whole text per event). Only `assistantMessageEvent` is forwarded; see
+  // event-forwarding.ts for the consumer search behind this.
+  if (event.type === 'message_update') {
+    forwardedEvent = stripMessageSnapshot(event as Record<string, unknown>) as unknown as OutboundAgentEvent;
+  }
 
   // Log API errors for debugging and attach provider-native turn anchor for branch cutoffs.
   if (event.type === 'message_end') {
