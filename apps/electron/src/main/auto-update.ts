@@ -493,6 +493,14 @@ export async function installUpdate(): Promise<void> {
   // Set flag to prevent force exit from breaking electron-updater's shutdown sequence
   __isUpdating = true
 
+  // Review-B: the user explicitly clicked「重启以更新」— installing on quit is
+  // exactly their intent. With autoInstallOnAppQuit left false (the
+  // auto-update toggle OFF), electron-updater's MacUpdater/NSIS path waits for
+  // Squirrel to fetch the update AGAIN before quitting — a multi-second stall
+  // after the click. Arming the flag before quitAndInstall() makes the quit
+  // install the already-downloaded update directly.
+  autoUpdater.autoInstallOnAppQuit = true
+
   // Diagnostic correlation with before-quit's [update-flow] log. If these
   // window counts diverge, electron-updater is destroying windows between
   // here and before-quit firing — confirms the multi-window restore bug.

@@ -27,6 +27,9 @@ const updaterFlags: { autoDownloadAtCheck: Array<boolean> } = { autoDownloadAtCh
 let downloadUpdateShouldFail = false
 let downloadUpdateCalls = 0
 let resolveDownload: (() => void) | null = null
+// Review-B: records `autoInstallOnAppQuit` AS SEEN by each quitAndInstall()
+// call — the armed-before-quit ordering assertion reads it.
+const quitInstallFlagAtCall: boolean[] = []
 
 const autoUpdaterDouble = {
   autoDownload: true,
@@ -51,7 +54,7 @@ const autoUpdaterDouble = {
     await new Promise<void>(resolve => { resolveDownload = resolve })
     for (const handler of updaterHandlers.get('update-downloaded') ?? []) handler({ version: '9.9.9' })
   },
-  quitAndInstall: mock(() => {}),
+  quitAndInstall: mock(() => { quitInstallFlagAtCall.push(autoUpdaterDouble.autoInstallOnAppQuit) }),
 }
 
 mock.module('electron-updater', () => ({ autoUpdater: autoUpdaterDouble }))
@@ -112,6 +115,7 @@ beforeEach(() => {
   downloadUpdateShouldFail = false
   setAutoUpdateEnabledCalls.length = 0
   updaterFlags.autoDownloadAtCheck.length = 0
+  quitInstallFlagAtCall.length = 0
   rebuildCalls.count = 0
   storedAutoUpdateEnabled = true
   autoUpdate.setAutoUpdateMode(true)
@@ -209,8 +213,14 @@ describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
     const info: UpdateInfo = await downloadPromise
     expect(info.downloadState).toBe('ready')
     // And installing it explicitly still works (the user asked for it).
+    // Review-B: installUpdate ARMS autoInstallOnAppQuit BEFORE quitAndInstall
+    // — with the toggle off, electron-updater would otherwise wait for
+    // Squirrel to download the update again during the quit (multi-second
+    // stall after「重启以更新」). The flag-at-call record proves the order.
     await autoUpdate.installUpdate()
     expect(autoUpdaterDouble.quitAndInstall).toHaveBeenCalled()
+    expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(true)
+    expect(quitInstallFlagAtCall).toEqual([true])
   })
 
   it('a second downloadUpdate() while one is in flight does not re-enter the updater (review-B M2)', async () => {
