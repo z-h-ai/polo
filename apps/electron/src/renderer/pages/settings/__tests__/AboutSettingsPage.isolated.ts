@@ -20,7 +20,7 @@ import type { ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { getDefaultStore } from 'jotai'
-import type { UpdateInfo } from '../../../shared/types'
+import type { UpdateInfo } from '../../../../shared/types'
 import type { SupportDiagnosticsInfo } from '@polo-ai/shared/support'
 
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
