@@ -512,16 +512,19 @@ export class AssistantBillingCoordinator {
             transport.invalidateCapabilities?.(scope)
             deferred = false
             journal = this.outbox
+            // POO-409 re-review N1: the intent is staged BEFORE any network
+            // call of the fallback. The deferred timing was already violated
+            // the moment the fallback's own network calls go out, so the
+            // earliest durable moment is here: a legacy start whose result is
+            // unknown and whose compensation finish is offline still leaves a
+            // TRACKED journal entry for recovery instead of an untracked
+            // orphan run. Idempotent — the non-deferred timing staged it
+            // before the prepare already.
+            stageIntent()
             await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
             trackRun()
             assertActive()
             admitted = billingRuntimeAdmissionResponseSchema.parse(await transport.admit(scope, runId, admission, context))
-            // The deferred timing was already violated the moment the fallback's
-            // own network calls went out, so the intent is staged the earliest
-            // moment still available — right after the confirmed admission, in
-            // the legacy root directory. A failure above propagates to the
-            // catch below: nothing was staged, so there is nothing to discard.
-            stageIntent()
           }
         } else {
           await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
