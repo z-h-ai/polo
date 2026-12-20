@@ -36,6 +36,7 @@ import { settingsLeaveGuardAtom, settingsTabDrilledAtom } from '@/atoms/settings
 import { POLO_APP_DEFINITION } from '../../../shared/tab-browser-types'
 import { useTabShell } from '@/context/TabShellContext'
 import { EscapeInterruptProvider } from '@/context/EscapeInterruptContext'
+import { SettingsPageBoundary } from '@/components/settings-page-boundary'
 
 /** Same compact line the assistant shell uses (AppShell MOBILE_THRESHOLD). */
 const COMPACT_QUERY = '(max-width: 767px)'
@@ -190,9 +191,11 @@ function SettingsTabContentInner() {
         {header}
         <div className="min-h-0 flex-1">
           {drilled ? (
-            <Suspense fallback={settingsPageFallback}>
-              <SettingsPageComponent />
-            </Suspense>
+            <SettingsPageBoundary>
+              <Suspense fallback={settingsPageFallback}>
+                <SettingsPageComponent />
+              </Suspense>
+            </SettingsPageBoundary>
           ) : (
             <SettingsNavigator selectedSubpage={subpage} onSelectSubpage={handleSelect} />
           )}
@@ -235,9 +238,11 @@ function SettingsTabContentInner() {
           borderBottomRightRadius: RADIUS_INNER,
         }}
       >
-        <Suspense fallback={settingsPageFallback}>
-          <SettingsPageComponent />
-        </Suspense>
+        <SettingsPageBoundary>
+          <Suspense fallback={settingsPageFallback}>
+            <SettingsPageComponent />
+          </Suspense>
+        </SettingsPageBoundary>
       </div>
     </div>
   )
