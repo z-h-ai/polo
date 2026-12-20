@@ -614,6 +614,9 @@ export const CHANNEL_MAP = {
   setSendMessageKey: invoke(RPC_CHANNELS.input.SET_SEND_MESSAGE_KEY),
   getSpellCheck: invoke(RPC_CHANNELS.input.GET_SPELL_CHECK),
   setSpellCheck: invoke(RPC_CHANNELS.input.SET_SPELL_CHECK),
+  // POO-391 U3: main → renderer push so open composers pick up writes from
+  // settings pages (any window) and main-process resets immediately.
+  onInputSettingsChange: listener(RPC_CHANNELS.input.CHANGED),
 
   // Power settings
   getKeepAwakeWhileRunning: invoke(RPC_CHANNELS.power.GET_KEEP_AWAKE),
@@ -630,6 +633,9 @@ export const CHANNEL_MAP = {
   setGenerativeUiInlineEnabled: invoke(RPC_CHANNELS.tools.SET_GENERATIVE_UI_INLINE_ENABLED),
   getGenerativeUiCanvasEnabled: invoke(RPC_CHANNELS.tools.GET_GENERATIVE_UI_CANVAS_ENABLED),
   setGenerativeUiCanvasEnabled: invoke(RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED),
+  // POO-391 U3: cached /api/capabilities remote-disable bits for the
+  // conversation page's capability toggles.
+  getCapabilityGates: invoke(RPC_CHANNELS.tools.GET_CAPABILITY_GATES),
 
   // Prompt caching & context
   getExtendedPromptCache: invoke(RPC_CHANNELS.caching.GET_EXTENDED_PROMPT_CACHE),
