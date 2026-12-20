@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
+import { pendingShareRevokeFilePath, resolvePendingShareRevokesRoot } from './pending-share-revokes.ts'
 import * as serverCoreDomain from '@polo-ai/server-core/domain'
 
 // Fault injection for releaseBrowserOwnershipOnForcedStop — must be installed
@@ -59,6 +60,11 @@ const TEST_SPACE_ID = 'space-personal'
 
 describe('request_user_input race + fault coverage (restored from b5bd957f)', () => {
   let tmpRoot: string
+  // POO-432: the delete flow persists a pending-share-revoke record under
+  // POLO_AI_CONFIG_DIR (resolved at call time). Every test here must run
+  // against a temp config dir — never the real ~/.polo-ai.
+  let configRoot: string
+  let originalConfigDirEnv: string | undefined
   let sm: InstanceType<typeof import('./SessionManager').SessionManager>
   let events: Array<Record<string, unknown>>
   let flushCalls: number
@@ -69,6 +75,9 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
 
   beforeEach(() => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'sm-question-races-'))
+    configRoot = mkdtempSync(join(tmpdir(), 'sm-question-races-config-'))
+    originalConfigDirEnv = process.env.POLO_AI_CONFIG_DIR
+    process.env.POLO_AI_CONFIG_DIR = configRoot
     sm = new SessionManager()
     events = []
     flushCalls = 0
@@ -97,6 +106,9 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
     seededSessionIds.clear()
     await new Promise(r => setTimeout(r, 650))
     rmSync(tmpRoot, { recursive: true, force: true })
+    rmSync(configRoot, { recursive: true, force: true })
+    if (originalConfigDirEnv === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = originalConfigDirEnv
   })
 
   afterAll(() => {
@@ -438,6 +450,15 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
     await sm.respondToQuestion('r-del-window', makeAnswerResolution(request))
     expect(agentInitCalls).toBe(1)
 
+    // POO-432: respondToQuestion swaps the managed record (the freshly built
+    // one carries no share state), which silently dropped the seeded sharedId
+    // — the deletion never actually crossed the revoke window. Re-stamp the
+    // CURRENT map entry so the delete below genuinely runs the share-revoke
+    // path (and, since POO-432, persists a pending-share-revoke record).
+    const liveManaged = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('r-del-window') as unknown as { sharedId?: string; sharedUrl?: string }
+    liveManaged.sharedId = 'share-123'
+    liveManaged.sharedUrl = 'https://viewer.example.com/s/share-123'
+
     // Slow external I/O: the share revoke stalls for 1400ms inside
     // deleteSession — the delete promise stays unresolved PAST the 1000ms
     // retry expiry, so this test genuinely crosses the window in which the
@@ -464,6 +485,10 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
       await new Promise(r => setTimeout(r, 1500))
       expect(agentInitCalls).toBe(1)
       expect(events.filter(e => e.type === 'error').length).toBe(errorEventsMidWindow)
+      // POO-432: the revoke stalled (offline), so the pending-share-revoke
+      // record for share-123 MUST still exist in the temp config dir — the
+      // retry queue takes over from here (and never from the real ~/.polo-ai).
+      expect(existsSync(pendingShareRevokeFilePath(resolvePendingShareRevokesRoot(configRoot), 'share-123'))).toBe(true)
     } finally {
       globalThis.fetch = realFetch
     }
