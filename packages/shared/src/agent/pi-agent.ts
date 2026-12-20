@@ -161,6 +161,10 @@ import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
 // POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
 import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
+// POO-438: managed-desktop spawns may adopt the prewarmed subprocess; the
+// adoption outcome lands in the diagnostic log as a boolean-only mark.
+import { writeDiagEvent } from '../diagnostics/diag-log.ts';
+import { acquirePiSubprocess, WARM_PI_PROFILE_MANAGED_DESKTOP } from './pi-warm-process.ts';
 import { getPermissionModeDiagnostics } from './mode-manager.ts';
 
 // POO-349 U2b: context-on-demand gating. The interceptor-support predicate
@@ -1079,12 +1083,33 @@ export class PiAgent extends BaseAgent {
       stripCredentialEnv: isCustomEndpointMode || !!this.config.managedBilling,
     });
 
-    // Spawn the subprocess
-    const child = spawn(nodePath, args, {
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: childEnv,
-    });
+    // Spawn the subprocess — or adopt the POO-438 warm child when this is a
+    // managed-desktop-shaped spawn. Adoption is gated three ways: the spawn
+    // shape must be a managed desktop session (never CLI-scoped, never
+    // custom-endpoint, never un-managed), the prewarmed child's fingerprint
+    // (nodePath/args/env minus session-specific entries + profile tag) must
+    // match, and the child must still be alive. Anything else — or nothing
+    // prewarmed — takes the exact pre-existing spawn path below: zero
+    // regression. The adopted child receives the SAME `init` message as a
+    // fresh one (its session dir / cwd were placeholders and are re-bound by
+    // the init handshake), so nothing downstream can tell the difference.
+    const warmProfile = (!invocationScoped && !isCustomEndpointMode && !!this.config.managedBilling)
+      ? WARM_PI_PROFILE_MANAGED_DESKTOP
+      : null;
+    let child: ChildProcess | null = null;
+    if (warmProfile) {
+      child = acquirePiSubprocess({ nodePath, args, env: childEnv, profile: warmProfile });
+      // POO-438 acceptance mark — boolean only: did THIS send's agent start
+      // on the prewarmed subprocess (true) or fall back to a fresh spawn?
+      writeDiagEvent({ event: 'agent_warm_adopted', adopted: child !== null });
+    }
+    if (!child) {
+      child = spawn(nodePath, args, {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: childEnv,
+      });
+    }
 
     this.subprocess = child;
 

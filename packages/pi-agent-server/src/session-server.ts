@@ -1511,6 +1511,15 @@ function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnCo
 // Command Handlers
 // ============================================================
 
+/**
+ * POO-438: global key the interceptor bundle installs its session-dir
+ * redirect under. MUST stay in sync with POLO_WARM_ADOPT_BRIDGE_GLOBAL in
+ * packages/shared/src/interceptor-common.ts — this entry cannot import that
+ * module (top-level log side effects, and the --require'd interceptor bundle
+ * is a separate esbuild world, so an import would address a dead copy).
+ */
+const POLO_WARM_ADOPT_BRIDGE_GLOBAL = '__poloInterceptorSetSessionDir';
+
 async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promise<void> {
   if (initConfig?.toolExecutionPolicy === 'managed-file-only' && msg.toolExecutionPolicy !== 'managed-file-only') throw new Error(MANAGED_TOOL_UNSUPPORTED);
   if (initConfig?.toolExecutionPolicy === 'app-sandbox' && msg.toolExecutionPolicy !== 'app-sandbox') throw new Error(APP_SANDBOX_TOOL_UNSUPPORTED);
@@ -1527,6 +1536,30 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   }
 
   initConfig = msg;
+
+  // POO-438: an adopted warm subprocess started with a placeholder environment
+  // (no POLO_AI_SESSION_DIR — a prewarmed child cannot know a session dir
+  // yet) and the spawner's working directory. Re-bind BOTH to THIS session
+  // before anything session-scoped is derived. `process.cwd()` consumers and
+  // the interceptor bundle's api-error/tool-metadata paths follow from here;
+  // a fresh-spawned child is unaffected (it already carries the real dir in
+  // its env and its spawn cwd matches, and re-init through this same path is
+  // today's supported re-initialization contract).
+  if (typeof msg.cwd === 'string' && msg.cwd.length > 0) {
+    try {
+      if (process.cwd() !== msg.cwd) process.chdir(msg.cwd);
+    } catch (error) {
+      debugLog(`Failed to chdir to init cwd (continuing with resolved paths): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (msg.sessionPath) {
+    // The interceptor bundle lives in a separate esbuild world and reads its
+    // session dir at import time — the preload-installed bridge is the only
+    // in-band channel. Absent bridge (no interceptor bundle) = nothing to
+    // redirect.
+    const bridge = (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL];
+    if (typeof bridge === 'function') (bridge as (dir: string) => void)(msg.sessionPath);
+  }
 
   // POO-348 U2a: defense in depth — a fresh init always starts from the
   // registry's "unset" (no filtering) state, whatever a previous session left.

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   getLastApiError,
+  installWarmAdoptBridge,
+  POLO_WARM_ADOPT_BRIDGE_GLOBAL,
   setStoredError,
   toolMetadataStore,
 } from '../interceptor-common.ts';
@@ -19,6 +21,8 @@ describe('interceptor-common', () => {
 
   afterEach(() => {
     toolMetadataStore._clearForTesting();
+    // POO-438: the warm-adopt bridge global must not leak across cases.
+    delete (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL];
     rmSync(sessionDirA, { recursive: true, force: true });
     rmSync(sessionDirB, { recursive: true, force: true });
   });
@@ -70,5 +74,34 @@ describe('interceptor-common', () => {
     const persisted = JSON.parse(readFileSync(join(sessionDirA, 'tool-metadata.json'), 'utf-8')) as Record<string, unknown>;
     expect(persisted.existingTool).toBeDefined();
     expect(persisted.newTool).toBeDefined();
+  });
+
+  // POO-438: the warm-adopt bridge — the interceptor bundle exposes its
+  // session-dir redirect to the pi-server entry under this global, and the
+  // init handshake calls it. After install, calling the global must re-point
+  // the SAME module instance's _sessionDir (api-error + tool-metadata paths).
+  it('the warm-adopt bridge global redirects the interceptor session dir after install', () => {
+    installWarmAdoptBridge();
+    const redirect = (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL];
+    expect(typeof redirect).toBe('function');
+
+    (redirect as (dir: string) => void)(sessionDirA);
+    setStoredError({
+      status: 401,
+      statusText: 'Unauthorized',
+      message: 'warm-adopt bridge lands here',
+      timestamp: Date.now(),
+    });
+    expect(existsSync(join(sessionDirA, 'api-error.json'))).toBe(true);
+    expect(getLastApiError()?.status).toBe(401);
+  });
+
+  it('the warm-adopt bridge install is idempotent and never clobbers an existing hook', () => {
+    let calls = 0;
+    (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL] = () => { calls += 1 };
+    installWarmAdoptBridge();
+    installWarmAdoptBridge();
+    (globalThis as unknown as Record<string, unknown>)[POLO_WARM_ADOPT_BRIDGE_GLOBAL]!(sessionDirB);
+    expect(calls).toBe(1);
   });
 });

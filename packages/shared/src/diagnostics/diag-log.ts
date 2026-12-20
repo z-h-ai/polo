@@ -160,6 +160,10 @@ const EVENT_FIELDS = {
   // code (ENOTDIR, EACCES, …) produced by the entry's pure extractor — the
   // raw message never crosses the handoff.
   compile_cache_status: ['status', 'dir', 'reason'],
+  // POO-438: whether a managed-desktop send's agent started on the prewarmed
+  // assistant subprocess (`adopted: true`) or fell back to a fresh spawn
+  // (`adopted: false`). Boolean only — no paths, no fingerprints.
+  agent_warm_adopted: ['adopted'],
 } as const;
 
 /**
