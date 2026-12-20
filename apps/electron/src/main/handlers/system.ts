@@ -52,6 +52,9 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.notification.SHOW,
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
+  RPC_CHANNELS.notification.GET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.SET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.GET_SUPPORT,
   RPC_CHANNELS.menu.QUIT,
   RPC_CHANNELS.menu.NEW_WINDOW,
   RPC_CHANNELS.window.GET_LAUNCH_CONTEXT,
@@ -435,11 +438,26 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.notification.SET_ENABLED, async (_ctx, enabled: boolean) => {
     const { setNotificationsEnabled } = await import('@polo-ai/shared/config/storage')
     setNotificationsEnabled(enabled)
+    // POO-391 U2: no main-process confirmation here — the renderer shows the
+    // "notifications on" confirmation in the UI language once the write lands.
+  })
 
-    if (enabled) {
-      const { showNotification } = await import('../notifications')
-      showNotification('Notifications enabled', 'You will be notified when tasks complete.', '', '')
-    }
+  // POO-391 U2: notification sound toggle (read live by showNotification).
+  server.handle(RPC_CHANNELS.notification.GET_SOUND_ENABLED, async () => {
+    const { getNotificationSoundEnabled } = await import('@polo-ai/shared/config/storage')
+    return getNotificationSoundEnabled()
+  })
+
+  server.handle(RPC_CHANNELS.notification.SET_SOUND_ENABLED, async (_ctx, enabled: boolean) => {
+    const { setNotificationSoundEnabled } = await import('@polo-ai/shared/config/storage')
+    setNotificationSoundEnabled(enabled)
+  })
+
+  // POO-391 U2: whether this device supports system notifications at all —
+  // the settings page grays the toggles out when it doesn't.
+  server.handle(RPC_CHANNELS.notification.GET_SUPPORT, async () => {
+    const { Notification } = await import('electron')
+    return Notification.isSupported()
   })
 
   // Error reporting toggle (POO-222 K4, OBS-RPT-02). The apply + persist pair

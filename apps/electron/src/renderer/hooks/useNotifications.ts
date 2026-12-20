@@ -8,6 +8,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { Session } from '../../shared/types'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 
@@ -140,6 +141,9 @@ export function useNotifications({
 }: UseNotificationsOptions): UseNotificationsResult {
   const [isWindowFocused, setIsWindowFocused] = useState(true)
   const onNavigateToSessionRef = useRef(onNavigateToSession)
+  // POO-391 U2: notification copy is composed in the renderer, in the UI
+  // language — the main process never localizes.
+  const { t } = useTranslation()
 
   // Check once whether this server has GUI notification channels (headless servers don't)
   const hasGuiChannels = useMemo(
@@ -226,16 +230,16 @@ export function useNotifications({
     if (!hasGuiChannels) return
 
     // Get session title for notification
-    const title = session.name || 'New message'
+    const title = session.name || t('chat.newConversationTitle')
 
     // Get message preview (truncate if needed)
-    let body = messagePreview || 'Polo AI has a new message for you'
+    let body = messagePreview || t('chat.newMessageBody')
     if (body.length > 100) {
       body = body.substring(0, 97) + '...'
     }
 
     window.electronAPI.showNotification(title, body, workspaceId, session.id)
-  }, [enabled, isWindowFocused, workspaceId, hasGuiChannels])
+  }, [enabled, isWindowFocused, workspaceId, hasGuiChannels, t])
 
   return {
     isWindowFocused,

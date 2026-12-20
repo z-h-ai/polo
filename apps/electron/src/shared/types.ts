@@ -1850,6 +1850,10 @@ export interface ElectronAPI {
   showNotification(title: string, body: string, workspaceId: string, sessionId: string): Promise<void>
   getNotificationsEnabled(): Promise<boolean>
   setNotificationsEnabled(enabled: boolean): Promise<void>
+  // POO-391 U2: notification sound toggle and device support
+  getNotificationSoundEnabled(): Promise<boolean>
+  setNotificationSoundEnabled(enabled: boolean): Promise<void>
+  getNotificationSupport(): Promise<boolean>
 
   // Error reporting (POO-222 K4)
   getErrorReportingEnabled(): Promise<boolean>
