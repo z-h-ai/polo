@@ -27,6 +27,10 @@ import { routes } from '@/lib/navigate'
 import { Monitor, Sun, Moon } from 'lucide-react'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import type { ToolIconMapping } from '../../../shared/types'
+// POO-391 review-A: one shared scale ↔ zoomLevel conversion (the main
+// process's ui-zoom.ts re-exports the same module), so both sides compare
+// equal 3-decimal preset values.
+import { UI_ZOOM_PRESET_LEVELS, scalePercentForLevel } from '../../../shared/ui-zoom-levels'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { uiZoomLevelAtom } from '@/atoms/app-settings'
 import { useUiZoomLevel } from '@/hooks/useUiZoomLevel'
@@ -51,16 +55,8 @@ export const meta: DetailsPageMeta = {
 // ============================================
 // Interface size (POO-391 U4)
 // ============================================
-
-/** Chromium zoomLevel for a scale factor, 3 decimals — mirrors the main
- * process's ui-zoom.ts exactly so both sides compare equal values. */
-function zoomLevelForScale(scale: number): number {
-  return Math.round((Math.log(scale) / Math.log(1.2)) * 1000) / 1000
-}
-
-/** The four 「界面大小」 presets: 小 90% · 标准 100% · 大 125% · 特大 150%. */
-const UI_SIZE_SCALES = [0.9, 1, 1.25, 1.5] as const
-const UI_SIZE_LEVELS: readonly number[] = UI_SIZE_SCALES.map(scale => zoomLevelForScale(scale))
+// The preset levels and the percent conversion come from the shared
+// ui-zoom-levels module (imported above) — no local copy any more.
 
 // ============================================
 // Tool Icons Table
@@ -160,18 +156,18 @@ export default function AppearanceSettingsPage() {
   const showDarkOnlyNotice = mode === 'light' && isDarkOnlyTheme
 
   const uiSizeOptions = useMemo(() => [
-    { value: String(UI_SIZE_LEVELS[0]), label: t('settings.appearance.uiSizeSmall') },
-    { value: String(UI_SIZE_LEVELS[1]), label: t('settings.appearance.uiSizeStandard') },
-    { value: String(UI_SIZE_LEVELS[2]), label: t('settings.appearance.uiSizeLarge') },
-    { value: String(UI_SIZE_LEVELS[3]), label: t('settings.appearance.uiSizeXlarge') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[0]), label: t('settings.appearance.uiSizeSmall') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[1]), label: t('settings.appearance.uiSizeStandard') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[2]), label: t('settings.appearance.uiSizeLarge') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[3]), label: t('settings.appearance.uiSizeXlarge') },
   ], [t])
 
   // A ⌘±-stepped level sits between presets: no segment highlights and the
   // custom percentage shows instead (SettingsSegmentedControl matches by
   // strict equality, so any off-preset value leaves every button unselected).
-  const uiSizeOnPreset = uiZoomLevel !== null && UI_SIZE_LEVELS.includes(uiZoomLevel)
+  const uiSizeOnPreset = uiZoomLevel !== null && UI_ZOOM_PRESET_LEVELS.includes(uiZoomLevel)
   const uiSizePercent = uiZoomLevel !== null
-    ? Math.round(Math.pow(1.2, uiZoomLevel) * 100)
+    ? scalePercentForLevel(uiZoomLevel)
     : null
 
   // Optimistic switch, honest rollback: the segment moves immediately; if
