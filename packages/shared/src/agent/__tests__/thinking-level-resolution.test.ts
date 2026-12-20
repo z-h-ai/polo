@@ -182,6 +182,17 @@ describe('resolveEffectiveThinkingLevel', () => {
     expect(resolveEffectiveThinkingLevel({ policy })).toBe('high')
   })
 
+  it('rule 2: a model id colliding with an Object.prototype name falls through to the policy', () => {
+    // A plain `models` object inherits from Object.prototype, so a lookup for
+    // e.g. 'constructor' would otherwise return the inherited function and
+    // hand it back as a "thinking level". Only own entries may match.
+    for (const trap of ['constructor', 'toString', 'hasOwnProperty']) {
+      const resolved = resolveEffectiveThinkingLevel({ policy, modelId: trap })
+      expect(THINKING_LEVEL_IDS).toContain(resolved)
+      expect(resolved).toBe('high')
+    }
+  })
+
   it('rule 2: callers cannot override when the policy denies it', () => {
     const locked = parseThinkingPolicy({ version: 1, defaultLevel: 'xhigh', models: { 'deepseek-flash': 'low' } })
     expect(resolveEffectiveThinkingLevel({ callerLevel: 'off', policy: locked, modelId: 'deepseek-flash' })).toBe('low')

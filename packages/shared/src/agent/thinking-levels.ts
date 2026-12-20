@@ -235,7 +235,13 @@ export function resolveEffectiveThinkingLevel(input: EffectiveThinkingLevelInput
     return callerLevel;
   }
   if (policy) {
-    const modelLevel = input.modelId !== undefined ? policy.models?.[input.modelId] : undefined;
+    // Own-property check only (review nit): `models` is a plain object, so a
+    // model id like 'constructor' or 'toString' would otherwise resolve to
+    // the inherited Object.prototype member instead of falling through.
+    const modelLevel =
+      input.modelId !== undefined && policy.models !== undefined && Object.hasOwn(policy.models, input.modelId)
+        ? policy.models[input.modelId]
+        : undefined;
     if (modelLevel) return modelLevel;
     return policy.defaultLevel;
   }
