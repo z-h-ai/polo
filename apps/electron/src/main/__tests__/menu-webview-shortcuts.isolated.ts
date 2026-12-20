@@ -493,10 +493,11 @@ describe('POO-391 review-B M3: menu「检查更新…」in-flight gray-out and r
     expect(idle.enabled).toBe(true)
 
     // Hold the check mid-flight; the menu must rebuild once with the grayed
-    //「Checking...」item BEFORE the outcome is known.
-    let releaseCheck: (() => void) | null = null
+    //「Checking...」item BEFORE the outcome is known. (Holder object on
+    // purpose — a plain `let` never sees the async executor's assignment.)
+    const holder: { release: (() => void) | null } = { release: null }
     checkForUpdatesImpl = () => new Promise((resolve) => {
-      releaseCheck = () => resolve({ available: false })
+      holder.release = () => resolve({ available: false })
     })
     const click = idle.click as () => Promise<void>
     const running = click()
@@ -510,7 +511,7 @@ describe('POO-391 review-B M3: menu「检查更新…」in-flight gray-out and r
 
     // Finish the check: the outcome dialog resolves and a final rebuild
     // restores the enabled「检查更新…」item.
-    releaseCheck?.()
+    holder.release?.()
     await running
     await new Promise((resolve) => setTimeout(resolve, 5))
     const restored = latestUpdateMenuItem()

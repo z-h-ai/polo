@@ -288,7 +288,7 @@ export default function ConversationSettingsPage() {
     const store = getDefaultStore()
     const previous = store.get(inputSettingsAtom)
     const previousTouchedFields = Object.fromEntries(
-      Object.keys(patch).map((key) => [key, previous[key]]),
+      (Object.keys(patch) as Array<keyof InputSettings>).map((key) => [key, previous[key]]),
     ) as Partial<InputSettings>
     store.set(inputSettingsAtom, { ...previous, ...patch })
     try {

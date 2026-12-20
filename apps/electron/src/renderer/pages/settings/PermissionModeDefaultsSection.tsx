@@ -143,7 +143,7 @@ export default function PermissionModeDefaultsSection() {
       void (async () => {
         try {
           await window.electronAPI?.updateWorkspaceSetting(workspaceId, 'cyclablePermissionModes', next)
-          lastPersistedRef.current = { mode: defaultMode, cycles: next }
+          lastPersistedRef.current = { mode: defaultMode ?? lastPersistedRef.current?.mode ?? DEFAULT_PERMISSION_MODE, cycles: next }
           void permissionDefaultsRefresher?.run()
         } catch (error) {
           console.error('[PermissionModeDefaultsSection] save cyclablePermissionModes failed:', error)
