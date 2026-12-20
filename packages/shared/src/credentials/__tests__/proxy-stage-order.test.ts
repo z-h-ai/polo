@@ -22,7 +22,7 @@ afterEach(() => {
 const correlation = { header: 'X-Polo-Request-Id' as const, nonce: 'a'.repeat(32) }
 
 /** A lease that records its own call order and can hold or fail each step. */
-function recordingLease(control: { holdSettle?: Promise<void>; failStage?: Error } = {}) {
+function recordingLease(control: { holdStage?: Promise<void>; holdSettle?: Promise<void>; failStage?: Error } = {}) {
   const ops: string[] = []
   const staged: unknown[] = []
   return {
@@ -32,6 +32,7 @@ function recordingLease(control: { holdSettle?: Promise<void>; failStage?: Error
     assertCurrent() {},
     async stage(result: unknown) {
       ops.push('stage')
+      await control.holdStage
       if (control.failStage) throw control.failStage
       staged.push(result)
     },
@@ -76,11 +77,13 @@ async function waitFor(predicate: () => boolean, what: string): Promise<void> {
 }
 
 test('stage precedes the response end and settle only completes after it', async () => {
+  let releaseStage!: () => void
+  const holdStage = new Promise<void>(resolve => { releaseStage = resolve })
   let releaseSettle!: () => void
   const holdSettle = new Promise<void>(resolve => { releaseSettle = resolve })
   let releaseUpstream!: () => void
   const holdUpstream = new Promise<void>(resolve => { releaseUpstream = resolve })
-  const lease = recordingLease({ holdSettle })
+  const lease = recordingLease({ holdStage, holdSettle })
   // One shared timeline for the lease steps and the child's own response
   // lifecycle, so the order is read off one array instead of guessed.
   const timeline = lease.ops as string[]
@@ -106,6 +109,16 @@ test('stage precedes the response end and settle only completes after it', async
     releaseUpstream()
     await waitFor(() => timeline.includes('stage'), 'the durable stage')
     expect(timeline[1]).toBe('stage')
+    // POO-409 review L4: the stage is HELD here. While the proxy is parked
+    // inside its durable stage, the child's response must NOT have ended —
+    // the end can only happen after the stage resolves. This makes the
+    // ordering assertion itself fail if the stage is moved after
+    // response.end() (the mutated code would push 'child-end' before 'stage'
+    // can even start), instead of surviving on the secondary write-after-end
+    // check alone.
+    expect(timeline).not.toContain('child-end')
+    releaseStage()
+    await waitFor(() => lease.staged.length > 0, 'the held stage to record its receipt')
     expect(lease.staged[0]).toMatchObject({ outputDisposition: 'usable', terminalReason: 'transport_complete' })
     // The response ends while the settle is still held: the child never waits
     // on the billing channel, and close() keeps waiting for the settle.
