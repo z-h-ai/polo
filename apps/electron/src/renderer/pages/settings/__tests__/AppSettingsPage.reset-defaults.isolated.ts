@@ -130,15 +130,12 @@ const { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom } = await i
 const store = getDefaultStore()
 
 /**
- * The ACTUAL device config the main process has already reset before the
- * renderer continues (keep-awake off, login item off, proxy gone) — this is
- * what a re-read must report even when a later renderer step fails.
+ * The ACTUAL device config, as the main-process getters would report it:
+ * BEFORE `resetSettingsDefaults` the device runs non-defaults; the reset
+ * flips `configReset` and afterwards the getters report the reset truth —
+ * exactly the re-read contract the page's `finally` relies on (review-C M3).
  */
-let deviceAfterReset: {
-  keepAwakeOn: boolean
-  loginItem: { supported: boolean; enabled: boolean }
-  proxy: { enabled: boolean }
-}
+let configReset = false
 let resetResult: { ok: boolean; warnings?: string[] } | undefined
 let resetShouldReject = false
 const updateWorkspaceSettingCalls: Array<{ workspaceId: string; key: string; value: unknown }> = []
@@ -146,9 +143,9 @@ let failPermissionDefaultsWrite = false
 
 function setElectronApi(): void {
   ;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI = {
-    getKeepAwakeWhileRunning: async () => deviceAfterReset.keepAwakeOn,
-    getLaunchAtLogin: async () => deviceAfterReset.loginItem,
-    getNetworkProxySettings: async () => deviceAfterReset.proxy,
+    getKeepAwakeWhileRunning: async () => !configReset,
+    getLaunchAtLogin: async () => (configReset ? { supported: true, enabled: false } : { supported: true, enabled: true }),
+    getNetworkProxySettings: async () => (configReset ? { enabled: false } : { enabled: true, httpProxy: 'http://proxy:8080' }),
     getRuntimeEnvironment: () => 'electron',
     updateWorkspaceSetting: async (workspaceId: string, key: string, value: unknown) => {
       updateWorkspaceSettingCalls.push({ workspaceId, key, value })
@@ -158,6 +155,7 @@ function setElectronApi(): void {
     },
     resetSettingsDefaults: async () => {
       if (resetShouldReject) throw new Error('reset exploded')
+      configReset = true
       return resetResult
     },
     setKeepAwakeWhileRunning: async () => {},
@@ -185,13 +183,9 @@ async function resetThroughDialog(): Promise<void> {
 }
 
 beforeEach(() => {
-  // BEFORE the reset the device still runs non-defaults; the doubles report
-  // the post-reset truth (as the real getters would after resetDefaults).
-  deviceAfterReset = {
-    keepAwakeOn: false,
-    loginItem: { supported: true, enabled: false },
-    proxy: { enabled: false },
-  }
+  // The device starts with NON-default rows; the reset (in the double) flips
+  // the flag so a re-read reports the reset truth.
+  configReset = false
   resetResult = undefined
   resetShouldReject = false
   updateWorkspaceSettingCalls.length = 0
@@ -250,5 +244,41 @@ describe('M3: shared atoms land on their defaults after the reset', () => {
       spellCheck: false,
     })
     expect(store.get(uiZoomLevelAtom)).toBeNull()
+  })
+})
+
+describe('M3: a partial failure still leaves every row in sync with the ACTUAL config', () => {
+  it('a failing permission-defaults write toasts resetFailed while the rows follow the re-read config', async () => {
+    appShellBridge.activeWorkspaceId = 'ws-1'
+    failPermissionDefaultsWrite = true
+    await renderPage()
+
+    // Before the reset the device rows are non-defaults.
+    expect(screen.getByTestId('toggle:Keep screen awake').getAttribute('data-checked')).toBe('true')
+    expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('true')
+    expect(screen.getByTestId('toggle:Use proxy').getAttribute('data-checked')).toBe('true')
+
+    await resetThroughDialog()
+
+    // The failed renderer step surfaces the failure, not success.
+    expect(toastErrors).toEqual(["Couldn't reset to defaults; try again."])
+    expect(toastSuccesses).toEqual([])
+    // …but the config side already reset: the `finally` re-read makes every
+    // row follow the ACTUAL config (no「看着没改其实改了」the other way round).
+    expect(screen.getByTestId('toggle:Keep screen awake').getAttribute('data-checked')).toBe('false')
+    expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('false')
+    expect(screen.getByTestId('toggle:Use proxy').getAttribute('data-checked')).toBe('false')
+    expect(store.get(notificationsEnabledAtom)).toBe(true)
+    expect(store.get(uiZoomLevelAtom)).toBeNull()
+  })
+
+  it('a warning from the main process adds a toast next to the success one', async () => {
+    resetResult = { ok: true, warnings: ['launchAtLogin: write did not stick'] }
+    await renderPage()
+    await resetThroughDialog()
+
+    expect(toastSuccesses).toEqual(['Defaults restored.'])
+    expect(toastWarnings).toEqual(["Couldn't change launch-at-login; try again later."])
+    expect(toastErrors).toEqual([])
   })
 })

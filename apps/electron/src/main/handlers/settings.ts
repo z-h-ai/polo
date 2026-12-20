@@ -63,54 +63,74 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
   // effects the renderer cannot reach (keep-awake cache, proxy session,
   // login item, UI zoom). The renderer afterwards resets its own layers
   // (theme mode/font/color theme, workspace permission defaults, the three
-  // shared atoms). ANY failure rejects → the UI shows resetFailed.
+  // shared atoms). A hard failure (config write, keep-awake, proxy, zoom)
+  // still rejects → the UI shows resetFailed.
+  //
+  // POO-391 review-C M3: the login-item step is best-effort — a failed write
+  // is reported as a warning in the return value instead of aborting the
+  // remaining steps, and the `input:changed` push runs in `finally` so open
+  // composers pick up the reset even on a partial failure.
   //
   // Never touched: language, ~/.polo-ai/preferences.json, errorReportingEnabled,
   // dismissedUpdateVersion, autoUpdateEnabled, remembered grants, tabBrowser.
   server.handle(RPC_CHANNELS.settings.RESET_DEFAULTS, async () => {
     const storage = await import('@polo-ai/shared/config/storage')
+    const warnings: string[] = []
 
-    // 1. Delete the reset key set (names mirror StoredConfig; verified 2026-12-20).
-    storage.updateStoredConfig(config => {
-      delete config.notificationsEnabled
-      delete config.notificationSoundEnabled
-      delete config.keepAwakeWhileRunning
-      delete config.networkProxy
-      delete config.sendMessageKey
-      delete config.spellCheck
-      delete config.autoCapitalisation
-      delete config.browserToolEnabled
-      delete config.generativeUiInlineEnabled
-      delete config.generativeUiCanvasEnabled
-      delete config.richToolDescriptions
-      delete config.colorTheme
-      delete config.uiZoomLevel
-    })
+    try {
+      // 1. Delete the reset key set (names mirror StoredConfig; verified 2026-12-20).
+      storage.updateStoredConfig(config => {
+        delete config.notificationsEnabled
+        delete config.notificationSoundEnabled
+        delete config.keepAwakeWhileRunning
+        delete config.networkProxy
+        delete config.sendMessageKey
+        delete config.spellCheck
+        delete config.autoCapitalisation
+        delete config.browserToolEnabled
+        delete config.generativeUiInlineEnabled
+        delete config.generativeUiCanvasEnabled
+        delete config.richToolDescriptions
+        delete config.colorTheme
+        delete config.uiZoomLevel
+      })
 
-    // 2. Main-process side effects — each may throw; the first failure aborts.
-    const { setKeepAwakeSetting } = await import('../power-manager')
-    setKeepAwakeSetting(false)
+      // 2. Main-process side effects.
+      const { setKeepAwakeSetting } = await import('../power-manager')
+      setKeepAwakeSetting(false)
 
-    const { updateConfiguredProxySettings } = await import('../network-proxy')
-    // The default (off) proxy state: disabled with no endpoints. The storage
-    // setter deletes the key entirely when everything is empty, so this
-    // cannot resurrect a networkProxy entry step 1 removed.
-    await updateConfiguredProxySettings({ enabled: false })
+      const { updateConfiguredProxySettings } = await import('../network-proxy')
+      // The default (off) proxy state: disabled with no endpoints. The storage
+      // setter deletes the key entirely when everything is empty, so this
+      // cannot resurrect a networkProxy entry step 1 removed.
+      await updateConfiguredProxySettings({ enabled: false })
 
-    const { isLaunchAtLoginSupported, setLaunchAtLogin } = await import('../login-item')
-    if (isLaunchAtLoginSupported()) {
-      setLaunchAtLogin(false)
+      // Best-effort (review-C M3): a login item that refuses to unregister is
+      // a warning, not a reason to skip the zoom reset or the input push.
+      const { isLaunchAtLoginSupported, setLaunchAtLogin } = await import('../login-item')
+      if (isLaunchAtLoginSupported()) {
+        try {
+          setLaunchAtLogin(false)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          warnings.push(`launchAtLogin: ${message}`)
+          console.error('[settings:resetDefaults] login-item unregister failed:', error)
+        }
+      }
+
+      const { resetZoom } = await import('../ui-zoom')
+      resetZoom()
+    } finally {
+      // 3. Push the freshest input triple (same channel/payload as U3's write
+      // handlers) so open composers pick up the reset immediately — even when
+      // a step above failed and the RPC is about to reject (review-C M3).
+      server.push(RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
+        autoCapitalisation: storage.getAutoCapitalisation(),
+        sendMessageKey: storage.getSendMessageKey(),
+        spellCheck: storage.getSpellCheck(),
+      })
     }
 
-    const { resetZoom } = await import('../ui-zoom')
-    resetZoom()
-
-    // 3. Push the freshest input triple (same channel/payload as U3's write
-    // handlers) so open composers pick up the reset immediately.
-    server.push(RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
-      autoCapitalisation: storage.getAutoCapitalisation(),
-      sendMessageKey: storage.getSendMessageKey(),
-      spellCheck: storage.getSpellCheck(),
-    })
+    return { ok: true, warnings }
   })
 }

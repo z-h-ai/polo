@@ -312,9 +312,14 @@ export default function AppSettingsPage() {
   }, [isProxyDirty, proxyLeaveGuard, setLeaveGuard])
 
   // 恢复默认设置: confirm → main process deletes the reset key set and runs
-  // its side effects (any failure rejects → resetFailed) → the renderer
-  // resets its own layers (theme mode/font/color theme, the active
-  // workspace's permission defaults, the three shared atoms) → resetDone.
+  // its side effects (hard failures reject → resetFailed; the login-item
+  // step is best-effort and comes back as warnings) → the renderer resets
+  // its own layers (theme mode/font/color theme, the active workspace's
+  // permission defaults) → resetDone. The `finally` re-reads this page's
+  // rows and forces the three shared atoms to the shipped defaults NO MATTER
+  // how the middle steps went: the config side of the reset already happened
+  // in the main process, so the UI must never keep claiming the old state
+  // (review-C M3).
   // Never touched: language, preferences.json, error reporting, remembered
   // grants, dismissed updates, auto-update, tab list.
   const handleResetDefaults = useCallback(async () => {
@@ -328,7 +333,10 @@ export default function AppSettingsPage() {
     if (!confirmed) return
     setIsResettingDefaults(true)
     try {
-      await window.electronAPI.resetSettingsDefaults()
+      // Typed as void in the protocol (shared/types.ts); the main process
+      // actually answers { ok: true, warnings } — read the warnings off the
+      // runtime value without widening the shared type.
+      const result = await window.electronAPI.resetSettingsDefaults() as unknown as { warnings?: string[] } | undefined
 
       // Theme layer: mode back to 跟随系统, font back to 系统, color theme
       // back to the default preset — ONE merged write so the single save +
@@ -347,12 +355,6 @@ export default function AppSettingsPage() {
         void appShell?.refreshWorkspacePermissionDefaults?.()
       }
 
-      // Shared atoms (mirror the shipped config defaults; the notification
-      // master switch also gates the chat surfaces immediately).
-      setNotificationsEnabledInStore(true)
-      setInputSettingsInStore({ autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
-      setUiZoomLevelInStore(null)
-
       // This page's own rows land on their defaults too.
       setKeepAwakeEnabled(false)
       setLaunchAtLoginState(false)
@@ -362,13 +364,27 @@ export default function AppSettingsPage() {
       setProxyError(undefined)
 
       toast.success(t('settings.general.resetDone'))
+      // Partial failure (review-C M3): the reset came back with warnings —
+      // say so next to the success toast (only source today: the OS login
+      // item could not be unregistered).
+      if (result?.warnings?.length) {
+        toast.warning(t('settings.general.launchAtLoginFailed'))
+      }
     } catch (error) {
       console.error('Failed to reset settings:', error)
       toast.error(t('settings.general.resetFailed'))
     } finally {
+      // The rows follow the ACTUAL config (a late renderer step can fail
+      // while the config side already reset), and the shared atoms always
+      // land on the shipped defaults (review-C M3).
+      proxyFormDraft = null
+      await loadSettings()
+      setNotificationsEnabledInStore(true)
+      setInputSettingsInStore({ autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
+      setUiZoomLevelInStore(null)
       setIsResettingDefaults(false)
     }
-  }, [appShell, requestConfirm, setThemePreferences, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, t])
+  }, [appShell, loadSettings, requestConfirm, setThemePreferences, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, t])
 
   return (
     <div className="h-full flex flex-col">

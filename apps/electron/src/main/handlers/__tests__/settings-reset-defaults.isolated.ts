@@ -10,8 +10,12 @@
  *   arguments: keep-awake off, proxy off, login item off (skipped on
  *   unsupported platforms), UI zoom reset;
  * - the freshest input triple is pushed on `input:changed` `{ to: 'all' }`
- *   (same channel/payload as U3's write handlers);
- * - any failing step rejects the RPC (the renderer shows resetFailed).
+ *   (same channel/payload as U3's write handlers) — in `finally`, so even a
+ *   failing run delivers it (review-C M3);
+ * - a failing login-item write does NOT abort the remaining steps: it comes
+ *   back as a warning in `{ ok, warnings }` (review-C M3);
+ * - any OTHER failing step still rejects the RPC (the renderer shows
+ *   resetFailed).
  */
 import { describe, expect, it, mock, beforeEach } from 'bun:test'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
@@ -191,13 +195,30 @@ describe('settings:resetDefaults', () => {
     expect(zoomResets.count).toBe(1)
   })
 
-  it('rejects when a side effect fails (proxy session)', async () => {
+  it('rejects when a side effect fails (proxy session) — but the input push still went out', async () => {
     proxyShouldThrow = true
     await expect(callReset()).rejects.toThrow('proxy session exploded')
+    // review-C M3: the input:changed push lives in `finally`, so open
+    // composers learn about the reset even when the RPC rejects.
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.channel).toBe(RPC_CHANNELS.input.CHANGED)
   })
 
-  it('rejects when the login-item write fails', async () => {
+  it('a failing login-item write becomes a warning and does NOT interrupt zoom reset or the push', async () => {
     loginItem.failFirstSet = true
-    await expect(callReset()).rejects.toThrow('login item write exploded')
+    const result = await callReset() as { ok: boolean; warnings: string[] }
+
+    // Best-effort (review-C M3): the RPC SUCCEEDS with a warning…
+    expect(result.ok).toBe(true)
+    expect(result.warnings).toHaveLength(1)
+    expect(result.warnings[0]).toContain('login item write exploded')
+    // …and the two steps after the login item still ran.
+    expect(zoomResets.count).toBe(1)
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.payload).toEqual({
+      autoCapitalisation: false,
+      sendMessageKey: 'enter',
+      spellCheck: false,
+    })
   })
 })
