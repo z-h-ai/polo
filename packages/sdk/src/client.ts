@@ -481,6 +481,10 @@ export const polo = Object.freeze({
       try {
         const resolved = await sessionHost()
         member = resolved.member
+        // Older hosts reject unknown keys with invalid_request, so additive fields
+        // are forwarded only when the host advertises their feature flag (same
+        // convention as `model` above).
+        if (!resolved.info.features?.includes('thinking_level')) delete wireInput.thinkingLevel
         const data = unwrap(await member.create(wireInput))
         if (!isSessionCreateResult(data)) throw new PoloError('unsupported_host')
         created = data

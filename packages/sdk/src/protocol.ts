@@ -59,6 +59,10 @@ export type HostFeature =
   | 'single_query' | 'cancel' | 'status' | 'storage' | 'publish' | 'model_selection'
   | 'image_generation' | 'vision_input' | 'storage_binary' | 'publish_binary'
   | 'session' | 'app_skills'
+  // POO-435 (review M5): a host without this feature never sees
+  // `thinkingLevel` — the client drops the field instead of tripping the
+  // older host's unknown-key `invalid_request`.
+  | 'thinking_level'
 export interface HostInfo { protocolVersion: 1; features: readonly HostFeature[] }
 export type Reply<T> = { ok: true; data: T } | { ok: false; error: { code: PoloErrorCode; settlement?: Settlement } }
 export interface StorageEntry { path: string; kind: 'file' | 'dir'; bytes: number; modifiedAt: number }
@@ -177,7 +181,9 @@ export interface SessionCreateInput {
    * thinking policy allows caller overrides and the level is in the allowed
    * set; otherwise session creation fails with `thinking_level_not_allowed`
    * (never a silent downgrade). Omitted → the backend policy, then the
-   * built-in default (currently `max` — thinking stays on).
+   * built-in default (currently `max` — thinking stays on). Sent only when
+   * the host lists the `thinking_level` feature; an older host receives the
+   * create request WITHOUT this key (graceful downgrade, review M5).
    */
   thinkingLevel?: PoloThinkingLevel
   useBundledSkills?: boolean
