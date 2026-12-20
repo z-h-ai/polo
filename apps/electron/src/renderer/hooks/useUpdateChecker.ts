@@ -129,11 +129,20 @@ export function resolveManualCheckOutcome(info: UpdateInfo): ManualCheckOutcome 
 const AVAILABLE_NOTICE_STORAGE_KEY = KEYS.updateAvailableNoticeVersion
 
 function readNoticedUpdateVersion(): string | null {
-  return getRaw(AVAILABLE_NOTICE_STORAGE_KEY)
+  try {
+    return getRaw(AVAILABLE_NOTICE_STORAGE_KEY)
+  } catch {
+    return null // storage unavailable (private mode, hardened webviews) — degrade to once-per-run
+  }
 }
 
 function markUpdateVersionNoticed(version: string): void {
-  setRaw(AVAILABLE_NOTICE_STORAGE_KEY, version)
+  try {
+    setRaw(AVAILABLE_NOTICE_STORAGE_KEY, version)
+  } catch {
+    // Ignore — the notice degrades to once-per-run, never to spamming, and
+    // never skips the「已下载好 → 提示重启安装」handling that follows.
+  }
 }
 
 // Review-B: the corner notice is the STARTUP auto-check's feedback channel.

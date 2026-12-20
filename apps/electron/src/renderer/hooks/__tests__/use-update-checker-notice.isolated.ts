@@ -93,6 +93,44 @@ function noticeCalls(): string[] {
 const AVAILABLE_V9 = { available: true, downloadState: 'available', latestVersion: '9.9.9' }
 const AVAILABLE_V10 = { available: true, downloadState: 'available', latestVersion: '10.0.0' }
 
+/**
+ * Swap in a storage whose reads or writes throw (private mode / hardened
+ * webview), for BOTH `window` and the bare global the local-storage util
+ * resolves — happy-dom's Storage instance ignores per-method patches and the
+ * `localStorage` accessor is readonly, so shadow it with defineProperty.
+ */
+function shadowStorage(target: object, value: unknown): () => void {
+  const hadOwn = Object.prototype.hasOwnProperty.call(target, 'localStorage')
+  const descriptor = hadOwn ? Object.getOwnPropertyDescriptor(target, 'localStorage') : undefined
+  Object.defineProperty(target, 'localStorage', { configurable: true, writable: true, value })
+  return () => {
+    if (hadOwn && descriptor) Object.defineProperty(target, 'localStorage', descriptor)
+    else delete (target as { localStorage?: unknown }).localStorage
+  }
+}
+
+async function withThrowingStorage(mode: 'read' | 'write', run: () => Promise<void>): Promise<void> {
+  const backing = new Map<string, string>()
+  const throwing = {
+    get length() { return backing.size },
+    key: (index: number) => [...backing.keys()][index] ?? null,
+    clear: () => backing.clear(),
+    removeItem: (key: string) => { backing.delete(key) },
+    getItem: mode === 'read'
+      ? () => { throw new Error('storage unavailable') }
+      : (key: string) => backing.get(key) ?? null,
+    setItem: mode === 'write'
+      ? () => { throw new Error('storage unavailable') }
+      : (key: string, value: string) => { backing.set(key, value) },
+  }
+  const restore = [shadowStorage(window, throwing), shadowStorage(globalThis, throwing)]
+  try {
+    await run()
+  } finally {
+    for (const undo of restore) undo()
+  }
+}
+
 beforeEach(() => {
   window.localStorage.clear()
   toastInfo.mockClear()
@@ -134,6 +172,36 @@ describe('「发现新版本」corner notice (review-B: startup-only, once per v
     await waitFor(() => expect(noticeCalls()).toHaveLength(1))
     expect(noticeCalls()[0]).toContain('10.0.0')
     expect(window.localStorage.getItem(NOTICE_STORAGE_KEY)).toBe('10.0.0')
+    cleanup()
+  })
+
+  // Storage-unavailable degradation (POO-391 U-last): getRaw/setRaw do not
+  // swallow — the hook's own try/catch must keep the notice lifecycle intact.
+  // These two run BEFORE the manual-check test below: that test leaves the
+  // module-level `manualCheckInFlight` flag raised (its check promise never
+  // settles), which would short-circuit the notice branch here.
+  it('a throwing localStorage read degrades — the「已下载好」step still toasts restart-install', async () => {
+    await withThrowingStorage('read', async () => {
+      mount()
+      await waitFor(() => expect(broadcastListeners.length).toBeGreaterThan(0))
+      await fireBroadcast(AVAILABLE_V9)
+      await waitFor(() => expect(noticeCalls()).toHaveLength(1))
+      // The discovery's next lifecycle step — the download completes — still
+      // runs its「提示重启安装」toast (a failed read must not skip it).
+      await fireBroadcast({ available: true, downloadState: 'ready', latestVersion: '9.9.9' })
+      await waitFor(() => expect(noticeCalls()).toHaveLength(2))
+      expect(noticeCalls()[1]).toBe(i18n.t('toast.updateReady', { version: '9.9.9' }))
+    })
+    cleanup()
+  })
+
+  it('a throwing localStorage write never propagates — the notice still toasts', async () => {
+    await withThrowingStorage('write', async () => {
+      initialInfo = AVAILABLE_V9
+      mount()
+      await waitFor(() => expect(noticeCalls()).toHaveLength(1))
+      expect(noticeCalls()[0]).toBe(i18n.t('settings.about.updateAvailableNotice', { version: '9.9.9' }))
+    })
     cleanup()
   })
 
