@@ -2325,7 +2325,7 @@ export function HomePage({ onEnterProject }: {
                             type="button"
                             data-testid="home-project-client-update"
                             className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
-                            onClick={() => navigate(routes.view.settings('app'))}
+                            onClick={() => navigate(routes.view.settings('about'))}
                           >
                             {t('home.projects.clientUpdateAction')}
                           </button>

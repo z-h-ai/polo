@@ -916,7 +916,13 @@ export interface UpdateInfo {
   available: boolean
   currentVersion: string
   latestVersion: string | null
-  downloadState: 'idle' | 'downloading' | 'ready' | 'installing' | 'error'
+  /**
+   * POO-391 U6: `'available'` means a new version was found but NOT downloaded
+   * — the auto-update toggle is off, so the check ran with autoDownload:false.
+   * The About page then offers「下载并安装」(update:download). `'downloading'`
+   * keeps its old meaning: the current check is allowed to auto-download.
+   */
+  downloadState: 'idle' | 'available' | 'downloading' | 'ready' | 'installing' | 'error'
   downloadProgress: number
   error?: string
 }

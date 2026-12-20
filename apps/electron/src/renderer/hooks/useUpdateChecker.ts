@@ -4,9 +4,17 @@
  * Manages auto-update state for the Electron app.
  * - Listens for update availability broadcasts from main process
  * - Tracks download progress
- * - Provides methods to check for updates and install
+ * - Provides methods to check for updates, download (auto-update off) and install
  * - Shows toast notification when update is ready
  * - Persistent dismissal across app restarts (per version)
+ *
+ * POO-391 U6: a failed check is reported as a failure (before this fix the
+ * main process swallowed check errors into available=false and the renderer
+ * mis-reported them as「已是最新版本」); a check with no update toasts
+ * toast.checkUpdatesUpToDate; with the auto-update toggle off, a background
+ * check that finds a new version toasts an auto-dismissing notice once per
+ * version (the About page's own row is the feedback for a manual check); a
+ * download failure toasts toast.updateDownloadFailed.
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react'
@@ -27,6 +35,8 @@ interface UseUpdateCheckerResult {
   downloadProgress: number
   /** Check for updates manually */
   checkForUpdates: () => Promise<void>
+  /** Download the found update (auto-update off —「下载并安装」) */
+  downloadUpdate: () => Promise<void>
   /** Install the downloaded update and restart */
   installUpdate: () => Promise<void>
 }
@@ -77,6 +87,42 @@ export function classifyUpdateFailure(error: unknown, action: UpdateFailureActio
   }
 }
 
+export interface ManualCheckOutcome {
+  /** Toast title key — the whole feedback for this outcome. */
+  titleKey: string
+}
+
+/**
+ * POO-391 U6: the toast copy for a completed manual「检查更新」(or null when
+ * the page's own rows are the feedback).
+ *
+ * Failure must be decided BEFORE availability: the main process swallows check
+ * errors into `downloadState: 'error'` with `available: false`, so a naive
+ * `!available → up to date` branch mis-reported a failed check as success.
+ * A found update whose download then failed points at
+ * toast.updateDownloadFailed (the corner toast for the download failure has
+ * already fired from the broadcast path — no duplicate here).
+ */
+export function resolveManualCheckOutcome(info: UpdateInfo): ManualCheckOutcome | null {
+  if (info.downloadState === 'error') {
+    return info.available ? null : { titleKey: 'toast.checkUpdatesFailed' }
+  }
+  if (!info.available) {
+    return { titleKey: 'toast.checkUpdatesUpToDate' }
+  }
+  return null // available + downloading/ready — the page rows are the feedback
+}
+
+// ── module-level renderer state (survives page switches, per app run) ────────
+
+// The「发现新版本」corner notice fires once per version.
+let availableNoticeShownForVersion: string | null = null
+// The download-failed toast fires once per version.
+let downloadFailedToastedForVersion: string | null = null
+// True while a user-initiated check is in flight — its broadcasts must not
+// trigger the corner notice (the page's row is the feedback).
+let manualCheckInFlight = false
+
 export function useUpdateChecker(): UseUpdateCheckerResult {
   const { t } = useTranslation()
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
@@ -126,9 +172,42 @@ export function useUpdateChecker(): UseUpdateCheckerResult {
     }
   }, [t])
 
+  // Download the found update manually (auto-update toggle off)
+  const downloadUpdate = useCallback(async () => {
+    try {
+      await window.electronAPI.downloadUpdate()
+    } catch (error) {
+      console.error('[useUpdateChecker] Download failed:', error)
+      // The failure broadcast below will not fire for a thrown IPC error, so
+      // the retry-later copy belongs here.
+      toast.error(t('toast.updateDownloadFailed'))
+    }
+  }, [t])
+
   // Load initial state and check if update ready
   useEffect(() => {
     const checkAndNotify = async (info: UpdateInfo) => {
+      // POO-391 U6: a download failure is a toast (once per version), whether
+      // it happened after a background or an explicit check.
+      if (info.available && info.downloadState === 'error' && info.latestVersion
+        && downloadFailedToastedForVersion !== info.latestVersion) {
+        downloadFailedToastedForVersion = info.latestVersion
+        toast.error(t('toast.updateDownloadFailed'))
+      }
+
+      // POO-391 U6: with the auto-update toggle off, a background check that
+      // finds a new version leaves it 'available' (nothing downloads) — tell
+      // the user once per version with an auto-dismissing notice. A manual
+      // check from the About page stays silent here (its row is the feedback).
+      if (info.downloadState === 'available' && info.latestVersion
+        && !manualCheckInFlight
+        && availableNoticeShownForVersion !== info.latestVersion) {
+        availableNoticeShownForVersion = info.latestVersion
+        toast.info(t('settings.about.updateAvailableNotice', { version: info.latestVersion }), {
+          duration: 6000,
+        })
+      }
+
       if (!info.available || !info.latestVersion) return
       if (info.downloadState !== 'ready') return
 
@@ -163,33 +242,42 @@ export function useUpdateChecker(): UseUpdateCheckerResult {
       cleanupAvailable()
       cleanupProgress()
     }
-  }, [showUpdateToast, installUpdate])
+  }, [showUpdateToast, installUpdate, t])
 
   // Check for updates manually
   const checkForUpdates = useCallback(async () => {
+    // Broadcasts fired by this check must not trigger the corner「发现新版本」
+    // notice — the About page's own row is the feedback.
+    manualCheckInFlight = true
     try {
       const info = await window.electronAPI.checkForUpdates()
       setUpdateInfo(info)
 
-      if (!info.available) {
-        toast.success(t('toast.upToDate'), {
-          description: t('toast.versionIsLatest', { version: info.currentVersion }),
-          duration: 3000,
-        })
+      // POO-391 U6: failure first, then "no update" — never read `!available`
+      // as success while the check errored.
+      const outcome = resolveManualCheckOutcome(info)
+      if (outcome) {
+        if (outcome.titleKey === 'toast.checkUpdatesFailed') {
+          toast.error(t(outcome.titleKey))
+        } else {
+          toast.success(t(outcome.titleKey), {
+            duration: 3000,
+          })
+        }
       } else if (info.downloadState === 'ready' && info.latestVersion) {
         // If already ready, show toast (clear any previous dismissal since user explicitly checked)
         shownToastVersionRef.current = null // Reset so toast can show again
         showUpdateToast(info.latestVersion, installUpdate)
       }
     } catch (error) {
-      // Friendly failure copy: what happened + what to do next. Raw detail stays in console.
+      // IPC-level failure (the main-process check errors reach the state
+      // branch above): same honest failure copy.
       console.error('[useUpdateChecker] Check failed:', error)
-      const copy = classifyUpdateFailure(error, 'check')
-      toast.error(t(copy.titleKey), {
-        description: t(copy.descKey),
-      })
+      toast.error(t('toast.checkUpdatesFailed'))
+    } finally {
+      manualCheckInFlight = false
     }
-  }, [showUpdateToast, installUpdate])
+  }, [showUpdateToast, installUpdate, t])
 
   return {
     updateInfo,
@@ -198,6 +286,7 @@ export function useUpdateChecker(): UseUpdateCheckerResult {
     isReadyToInstall: updateInfo?.downloadState === 'ready',
     downloadProgress: updateInfo?.downloadProgress ?? 0,
     checkForUpdates,
+    downloadUpdate,
     installUpdate,
   }
 }

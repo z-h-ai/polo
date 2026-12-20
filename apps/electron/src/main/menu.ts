@@ -51,6 +51,44 @@ function openTerminalCommandDialog(): Promise<void> {
   return terminalCommandDialog
 }
 
+// POO-391 U6 (裁决 7): the app-menu「检查更新…」click reports back natively —
+// the item grays out (label「检查中…」) while the check runs, then a
+// dialog tells the outcome (up to date / new version / check failed).
+let menuCheckInProgress = false
+
+async function runMenuCheckForUpdates(): Promise<void> {
+  if (menuCheckInProgress) return
+  menuCheckInProgress = true
+  try {
+    // Rebuild so the item renders disabled「检查中…」(the flag is read at
+    // template build time).
+    await rebuildMenu()
+    const { checkForUpdates } = await import('./auto-update')
+    const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    const info = await checkForUpdates({ autoDownload: getAutoUpdateEnabled() })
+    const message = info.downloadState === 'error' && !info.available
+      ? i18n.t('settings.about.menuCheckFailed')
+      : !info.available
+        ? i18n.t('settings.about.menuCheckUpToDate')
+        : i18n.t('settings.about.menuCheckUpdateAvailable', { version: info.latestVersion })
+    const options: Electron.MessageBoxOptions = {
+      type: 'info',
+      title: i18n.t('settings.about.checkForUpdates'),
+      message,
+      buttons: [i18n.t('common.ok')],
+    }
+    const focused = BrowserWindow.getFocusedWindow()
+    if (focused) {
+      await dialog.showMessageBox(focused, options)
+    } else {
+      await dialog.showMessageBox(options)
+    }
+  } finally {
+    menuCheckInProgress = false
+    await rebuildMenu()
+  }
+}
+
 /**
  * Creates and sets the application menu for macOS.
  * Includes only relevant items for the Polo AI app.
@@ -98,7 +136,7 @@ export async function rebuildMenu(): Promise<void> {
   }
 
   // Get current update state
-  const { getUpdateInfo, installUpdate, checkForUpdates } = await import('./auto-update')
+  const { getUpdateInfo, installUpdate } = await import('./auto-update')
   const updateInfo = getUpdateInfo()
   const updateReady = updateInfo.available && updateInfo.downloadState === 'ready'
 
@@ -111,9 +149,14 @@ export async function rebuildMenu(): Promise<void> {
         }
       }
     : {
-        label: i18n.t("menu.checkForUpdatesEllipsis"),
+        // POO-391 U6 (裁决 7): the click reports its outcome natively; while a
+        // check runs the item grays out as「检查中…」.
+        label: menuCheckInProgress
+          ? i18n.t('common.checking')
+          : i18n.t("menu.checkForUpdatesEllipsis"),
+        enabled: !menuCheckInProgress,
         click: async () => {
-          await checkForUpdates({ autoDownload: true })
+          await runMenuCheckForUpdates()
         }
       }
 

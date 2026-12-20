@@ -155,6 +155,12 @@ export const RPC_CHANNELS = {
     GET_DISMISSED: 'update:getDismissed',
     AVAILABLE: 'update:available',
     DOWNLOAD_PROGRESS: 'update:downloadProgress',
+    // POO-391 U6: the「自动更新」toggle (config key autoUpdateEnabled) and the
+    // manual download for when it is off — found updates stay in the
+    // 'available' state until the user clicks download on the About page.
+    GET_AUTO_UPDATE_ENABLED: 'update:getAutoUpdateEnabled',
+    SET_AUTO_UPDATE_ENABLED: 'update:setAutoUpdateEnabled',
+    DOWNLOAD: 'update:download',
   },
   shell: {
     OPEN_URL: 'shell:openUrl',

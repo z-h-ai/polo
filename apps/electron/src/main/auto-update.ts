@@ -23,6 +23,7 @@ import { mainLog } from './logger'
 import {
   getDismissedUpdateVersion,
   clearDismissedUpdateVersion,
+  getAutoUpdateEnabled,
 } from '@polo-ai/shared/config'
 import { readJsonFileSync } from '@polo-ai/shared/utils/files'
 import { RPC_CHANNELS, type UpdateInfo } from '../shared/types'
@@ -126,11 +127,42 @@ function broadcastDownloadProgress(progress: number): void {
 
 // ─── Configure electron-updater ───────────────────────────────────────────────
 
-// Auto-download updates in the background after detection
-autoUpdater.autoDownload = true
+/**
+ * POO-391 U6: the「自动更新」toggle (config key `autoUpdateEnabled`, default
+ * on) drives both updater flags:
+ * - ON (default): today's behavior verbatim — checks download in the
+ *   background and install on app quit.
+ * - OFF: launch/settings checks pass `autoDownload:false`, so a found update
+ *   stays in the new `'available'` state until the user clicks「下载并安装」
+ *   on the About page; nothing installs on quit. A download already in flight
+ *   when the user turns the switch off is NOT canceled — it just no longer
+ *   installs on quit.
+ */
+function applyAutoUpdateMode(enabled: boolean): void {
+  autoUpdater.autoDownload = enabled
+  autoUpdater.autoInstallOnAppQuit = enabled
+}
 
-// Install on app quit (if update is downloaded but user hasn't clicked "Restart")
-autoUpdater.autoInstallOnAppQuit = true
+// Startup: apply the stored toggle before the first launch check runs.
+applyAutoUpdateMode(getAutoUpdateEnabled())
+
+/**
+ * Re-apply the updater mode after the user flips the「自动更新」toggle
+ * (called by the update:setAutoUpdateEnabled handler).
+ */
+export function setAutoUpdateMode(enabled: boolean): void {
+  mainLog.info(`[auto-update] Auto-update ${enabled ? 'enabled' : 'disabled'} by user`)
+  applyAutoUpdateMode(enabled)
+}
+
+/**
+ * Whether the CURRENT check is allowed to auto-download. `checkForUpdates`
+ * records it per call and the `update-available` handler reads it to decide
+ * between `'downloading'` (allowed) and the new `'available'` (not allowed) —
+ * the event fires while the check promise is still in flight, so the flag is
+ * always the one recorded for the check that triggered it.
+ */
+let currentCheckAllowsDownload = true
 
 // Use the logger for electron-updater internal logging
 autoUpdater.logger = {
@@ -183,7 +215,10 @@ autoUpdater.on('update-available', (info) => {
     ...updateInfo,
     available: true,
     latestVersion: info.version,
-    downloadState: 'downloading',
+    // POO-391 U6: with the toggle off this check ran autoDownload:false — the
+    // update is only announced ('available'), not fetched. With the toggle on
+    // this stays 'downloading', exactly as before.
+    downloadState: currentCheckAllowsDownload ? 'downloading' : 'available',
     downloadProgress: 0,
   }
   broadcastUpdateInfo()
@@ -331,6 +366,10 @@ function checkForExistingDownload(): { exists: boolean; version?: string } {
 export async function checkForUpdates(options: CheckOptions = {}): Promise<UpdateInfo> {
   const { autoDownload = true } = options
 
+  // POO-391 U6: record what THIS check may do, for the update-available
+  // handler (it fires while this call is still awaiting the updater).
+  currentCheckAllowsDownload = autoDownload
+
   // Temporarily override autoDownload for this check if needed
   // (e.g., manual check from settings shouldn't auto-download on metered connections)
   const previousAutoDownload = autoUpdater.autoDownload
@@ -370,6 +409,47 @@ export async function checkForUpdates(options: CheckOptions = {}): Promise<Updat
   } finally {
     // Restore previous autoDownload setting
     autoUpdater.autoDownload = previousAutoDownload
+  }
+
+  return getUpdateInfo()
+}
+
+/**
+ * POO-391 U6: start downloading an update the user asked for explicitly
+ * (「下载并安装」on the About page, offered only while the toggle is off and
+ * the state is `'available'`). From here on the flow is identical to the
+ * auto-download path: progress broadcasts, then `update-downloaded` flips the
+ * state to `'ready'`.
+ */
+export async function downloadUpdate(): Promise<UpdateInfo> {
+  if (updateInfo.downloadState === 'ready') {
+    // Already downloaded (previous session or a finished run) — nothing to do.
+    return getUpdateInfo()
+  }
+  if (!updateInfo.available || !updateInfo.latestVersion) {
+    throw new Error('No update available to download')
+  }
+
+  mainLog.info(`[auto-update] Manual download requested for v${updateInfo.latestVersion}`)
+
+  updateInfo = {
+    ...updateInfo,
+    downloadState: 'downloading',
+    downloadProgress: 0,
+  }
+  broadcastUpdateInfo()
+
+  try {
+    await autoUpdater.downloadUpdate()
+  } catch (error) {
+    mainLog.error('[auto-update] Manual download failed:', error)
+    updateInfo = {
+      ...updateInfo,
+      downloadState: 'error',
+      error: error instanceof Error ? error.message : 'Download failed',
+    }
+    broadcastUpdateInfo()
+    throw error
   }
 
   return getUpdateInfo()
@@ -434,7 +514,7 @@ export async function installUpdate(): Promise<void> {
  * Result of update check on launch
  */
 export interface UpdateOnLaunchResult {
-  action: 'none' | 'skipped' | 'ready' | 'downloading'
+  action: 'none' | 'skipped' | 'ready' | 'downloading' | 'available'
   reason?: string
   version?: string | null
 }
@@ -443,12 +523,15 @@ export interface UpdateOnLaunchResult {
  * Check for updates on app launch.
  * - Checks immediately (no delay)
  * - Respects dismissed version (skips notification but allows manual check)
- * - Auto-downloads if update available
+ * - POO-391 U6: downloads only when the「自动更新」toggle allows it; with the
+ *   toggle off a found update stays 'available' (the About page surfaces it
+ *   and the renderer toasts once per version).
  */
 export async function checkForUpdatesOnLaunch(): Promise<UpdateOnLaunchResult> {
-  mainLog.info('[auto-update] Checking for updates on launch...')
+  const autoDownload = getAutoUpdateEnabled()
+  mainLog.info(`[auto-update] Checking for updates on launch (autoDownload: ${autoDownload})...`)
 
-  const info = await checkForUpdates({ autoDownload: true })
+  const info = await checkForUpdates({ autoDownload })
 
   if (!info.available) {
     return { action: 'none' }
@@ -463,6 +546,11 @@ export async function checkForUpdatesOnLaunch(): Promise<UpdateOnLaunchResult> {
 
   if (info.downloadState === 'ready') {
     return { action: 'ready', version: info.latestVersion }
+  }
+
+  if (info.downloadState === 'available') {
+    // Toggle off — nothing downloads; the renderer notifies the user.
+    return { action: 'available', version: info.latestVersion }
   }
 
   // Download in progress — will notify when ready via update-downloaded event

@@ -258,6 +258,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.update.GET_DISMISSED,
   RPC_CHANNELS.update.AVAILABLE,
   RPC_CHANNELS.update.DOWNLOAD_PROGRESS,
+  // POO-391 U6: auto-update toggle reads/writes and the manual download —
+  // this device's updater state, never workspace-proxied.
+  RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.DOWNLOAD,
 
   // releaseNotes — local app info
   RPC_CHANNELS.releaseNotes.GET,
