@@ -401,9 +401,17 @@ export async function checkForUpdates(options: CheckOptions = {}): Promise<Updat
     }
   } catch (error) {
     mainLog.error('[auto-update] Check failed:', error)
+    // Review-B: a failed re-check must not wipe an earlier「已发现未下载」
+    // discovery — keep the 'available' state (and its version) so the About
+    // page's「下载并安装」row survives and the renderer does not mis-report
+    // the failure as a download failure. Only a check with nothing
+    // previously discovered lands in the 'error' state.
+    const keepAvailable = updateInfo.downloadState === 'available'
+      && updateInfo.available
+      && Boolean(updateInfo.latestVersion)
     updateInfo = {
       ...updateInfo,
-      downloadState: 'error',
+      downloadState: keepAvailable ? 'available' : 'error',
       error: error instanceof Error ? error.message : 'Check failed',
     }
   } finally {
