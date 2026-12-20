@@ -91,16 +91,19 @@ export interface StoredConfig {
   activeSessionId: string | null;  // Currently active session (primary scope)
   // Notifications
   notificationsEnabled?: boolean;  // Desktop notifications for task completion (default: true)
+  notificationSoundEnabled?: boolean;  // Play a sound with desktop notifications (POO-391, default: true)
   // Error reporting (POO-222 K4 / OBS-RPT-02): send uncaught exceptions and
   // business failures to the build-time-configured reporting endpoint
   // (default: true, product decision 2026-11-29).
   errorReportingEnabled?: boolean;
   // Appearance
   colorTheme?: string;  // ID of selected preset theme (e.g., 'dracula', 'nord'). Default: 'default'
+  uiZoomLevel?: number;  // POO-391: persisted UI zoom level. Absent = never written; getUiZoomLevel() returns null then (system default 100%)
   // Auto-update
+  autoUpdateEnabled?: boolean;  // POO-391: download updates in the background and install on quit (default: true)
   dismissedUpdateVersion?: string;  // Version that user dismissed (skip notifications for this version)
   // Input settings
-  autoCapitalisation?: boolean;  // Auto-capitalize first letter when typing (default: true)
+  autoCapitalisation?: boolean;  // Auto-capitalize first letter when typing (POO-391 default: false, was true)
   sendMessageKey?: 'enter' | 'cmd-enter';  // Key to send messages (default: 'enter')
   spellCheck?: boolean;  // Enable spell check in input (default: false)
   // Power settings
@@ -219,8 +222,15 @@ export const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
   description: 'Default configuration values for Polo AI',
   defaults: {
     notificationsEnabled: true,
+    // POO-391: notification sound ships on; auto-update stays on (the U6 off
+    // state only changes download/install behaviour); uiZoomLevel is
+    // deliberately ABSENT — never written means the read returns null (100%).
+    notificationSoundEnabled: true,
+    autoUpdateEnabled: true,
     colorTheme: 'default',
-    autoCapitalisation: true,
+    // POO-391: auto-capitalisation ships off (default-value change, the only
+    // one in POO-391 per Spec §4 rule 6).
+    autoCapitalisation: false,
     sendMessageKey: 'enter',
     spellCheck: false,
     keepAwakeWhileRunning: false,
@@ -517,6 +527,28 @@ export function getNotificationsEnabled(): boolean {
 export function setNotificationsEnabled(enabled: boolean): void {
   updateStoredConfig(config => {
     config.notificationsEnabled = enabled;
+  });
+}
+
+/**
+ * POO-391: get whether notifications play a sound.
+ * Defaults to true if not set.
+ */
+export function getNotificationSoundEnabled(): boolean {
+  const config = loadStoredConfig();
+  if (config?.notificationSoundEnabled !== undefined) {
+    return config.notificationSoundEnabled;
+  }
+  const defaults = loadConfigDefaults();
+  return defaults.defaults.notificationSoundEnabled;
+}
+
+/**
+ * POO-391: set whether notifications play a sound.
+ */
+export function setNotificationSoundEnabled(enabled: boolean): void {
+  updateStoredConfig(config => {
+    config.notificationSoundEnabled = enabled;
   });
 }
 
@@ -1928,6 +1960,67 @@ export function getColorTheme(): string {
 export function setColorTheme(themeId: string): void {
   updateStoredConfig(config => {
     config.colorTheme = themeId;
+  });
+}
+
+// ============================================
+// UI Zoom Level (POO-391)
+// ============================================
+
+/**
+ * POO-391: get the persisted UI zoom level.
+ * Returns null when the key was never written — the system default (100%)
+ * applies; a written value is the Electron zoomLevel for the persisted
+ * percentage. Callers decide how to render null (no persistence yet).
+ */
+export function getUiZoomLevel(): number | null {
+  const config = loadStoredConfig();
+  if (config?.uiZoomLevel !== undefined) {
+    return config.uiZoomLevel;
+  }
+  const defaults = loadConfigDefaults();
+  return defaults.defaults.uiZoomLevel ?? null;
+}
+
+/**
+ * POO-391: persist the UI zoom level.
+ * Write null to return to the never-written state (forget the level).
+ */
+export function setUiZoomLevel(level: number | null): void {
+  updateStoredConfig(config => {
+    if (level === null) {
+      delete config.uiZoomLevel;
+      return;
+    }
+    config.uiZoomLevel = level;
+  });
+}
+
+// ============================================
+// Auto-Update
+// ============================================
+
+/**
+ * POO-391: get whether automatic updates download in the background and
+ * install on quit. Defaults to true if not set — when false, the app still
+ * checks for updates but the user downloads/installs manually (About page).
+ */
+export function getAutoUpdateEnabled(): boolean {
+  const config = loadStoredConfig();
+  if (config?.autoUpdateEnabled !== undefined) {
+    return config.autoUpdateEnabled;
+  }
+  const defaults = loadConfigDefaults();
+  return defaults.defaults.autoUpdateEnabled;
+}
+
+/**
+ * POO-391: set whether automatic updates download in the background and
+ * install on quit.
+ */
+export function setAutoUpdateEnabled(enabled: boolean): void {
+  updateStoredConfig(config => {
+    config.autoUpdateEnabled = enabled;
   });
 }
 
