@@ -14,8 +14,12 @@
  * - Hex: #8b5cf6, #8b5cf6cc
  * - RGB: rgb(139, 92, 246), rgba(139, 92, 246, 0.8)
  * - HSL: hsl(262, 83%, 58%)
- * - OKLCH: oklch(0.58 0.22 293) (recommended)
+ * - OKLCH: oklch(0.58 0.22 293)
  * - Named: purple, rebeccapurple
+ *
+ * POO-434 复审 M4: 自定义主题请用 hex 或 rgb()，其它格式（hsl()/oklch()/命名色）
+ * 不参与派生——themeToCSS 解析不了基色时不输出 --muted-foreground 与
+ * --surface，沿用 index.css 的值（内置 DEFAULT_THEME 的 oklch 深色即走此路）。
  */
 export type CSSColor = string;
 
@@ -242,6 +246,17 @@ export function contrastRatioOver(color: ParsedColor, backdrop: ParsedColor): nu
   return (hi + 0.05) / (lo + 0.05);
 }
 
+/** Opaque composite of `fg` (any alpha) over an opaque backdrop — the channels
+ * the screen actually shows for a translucent color painted on it. */
+function compositeOver(fg: ParsedColor, backdrop: ParsedColor): ParsedColor {
+  return {
+    r: Math.round(fg.r * fg.a + backdrop.r * (1 - fg.a)),
+    g: Math.round(fg.g * fg.a + backdrop.g * (1 - fg.a)),
+    b: Math.round(fg.b * fg.a + backdrop.b * (1 - fg.a)),
+    a: 1,
+  };
+}
+
 /** Linear interpolation between two opaque colors in sRGB space (the same
  * interpolation `color-mix(in srgb, …)` performs for opaque inputs). */
 function mixChannels(
@@ -256,6 +271,45 @@ function mixChannels(
   };
 }
 
+/**
+ * POO-434 复审 M2: what `color-mix(in srgb, var(--foreground) keep%,
+ * var(--background))` RENDERS on `backdrop`, exactly. CSS color-mix
+ * premultiplies: the result keeps an alpha of `keep*fgA + (1-keep)` and its
+ * channels divide by that alpha, so composited over a backdrop the effective
+ * per-channel value is
+ * `fg*keep*fgA + bg*(1-keep) + backdrop*keep*(1-fgA)`.
+ * For an opaque foreground this collapses to the plain fg/bg mix (the backdrop
+ * term vanishes); for a translucent one (#dbd7caee) it is the only faithful
+ * reading — the fg fades toward whatever it sits on.
+ */
+function renderedMixChannel(
+  fgChannel: number,
+  fgAlpha: number,
+  bgChannel: number,
+  backdropChannel: number,
+  keep: number
+): number {
+  return (
+    fgChannel * keep * fgAlpha +
+    bgChannel * (1 - keep) +
+    backdropChannel * keep * (1 - fgAlpha)
+  );
+}
+
+function renderedMixOver(
+  fg: ParsedColor,
+  bg: ParsedColor,
+  backdrop: ParsedColor,
+  keep: number
+): ParsedColor {
+  return {
+    r: Math.round(renderedMixChannel(fg.r, fg.a, bg.r, backdrop.r, keep)),
+    g: Math.round(renderedMixChannel(fg.g, fg.a, bg.g, backdrop.g, keep)),
+    b: Math.round(renderedMixChannel(fg.b, fg.a, bg.b, backdrop.b, keep)),
+    a: 1,
+  };
+}
+
 // WCAG AA for normal text; the derivation walks with a small margin so the
 // browser's own color-mix evaluation (premultiplied alpha for translucent
 // foregrounds) cannot land below the line on rounding.
@@ -266,47 +320,99 @@ const AA_DERIVE_MARGIN = 4.6;
 const MUTED_RETENTION_STEPS = [55, 60, 65, 70, 75, 80, 85, 90, 95];
 
 /**
- * POO-434 安静纸面: derive the theme's secondary-text color from its own
- * foreground/background. Emits a `color-mix` string referencing the injected
- * theme variables (so it keeps following previews), at the strongest muting
- * that still measures ≥4.5:1. When the theme's own body color already fails
- * AA against its background — or either color cannot be resolved to a solid
- * (scenic translucent canvases, exotic formats) — the foreground itself is
- * used and the text is never faded further.
+ * POO-434 复审 M1/M2/M4: derive the theme's secondary-text color from its own
+ * foreground/background, verified against BOTH faces the color lands on — the
+ * canvas (--background) and the derived card face (--surface, M1) — at the
+ * strongest muting that measures ≥4.5:1 on both, with a translucent
+ * foreground premultiplied onto each backdrop before comparing (M2).
+ *
+ * Returns null when the theme's colors cannot be resolved to channels at all
+ * (oklch/hsl/named formats — M4): the caller then emits NO --muted-foreground
+ * and index.css's own derived value applies. Returns 'var(--foreground)' when
+ * the canvas is translucent (scenic glass — no measurable canvas) or the
+ * theme's own body color already fails AA on either face: the text is never
+ * faded further.
  */
 function deriveMutedForegroundValue(
-  background: CSSColor | undefined,
-  foreground: CSSColor | undefined
-): string {
-  if (!foreground) return 'var(--foreground)';
-  const fg = parseThemeColor(foreground);
-  const bg = background ? parseThemeColor(background) : null;
-  if (!fg || !bg || bg.a < 1) return 'var(--foreground)';
-  if (contrastRatioOver(fg, bg) < AA_NORMAL_TEXT) return 'var(--foreground)';
-  for (const keep of MUTED_RETENTION_STEPS) {
-    const mixed = mixChannels(fg, bg, keep / 100);
-    const mixedColor: ParsedColor = { ...mixed, a: 1 };
-    if (contrastRatioOver(mixedColor, bg) >= AA_DERIVE_MARGIN) {
-      return `color-mix(in srgb, var(--foreground) ${keep}%, var(--background))`;
+  colors: ThemeColors & SurfaceColors,
+  isDark: boolean,
+  surface: ParsedColor | null
+): string | null {
+  const fg = colors.foreground ? parseThemeColor(colors.foreground) : null;
+  const bg = colors.background ? parseThemeColor(colors.background) : null;
+  if (!fg || !bg) return null;
+  if (bg.a < 1) return 'var(--foreground)';
+  const backdrops: ParsedColor[] = surface && surface.a >= 1 ? [bg, surface] : [bg];
+  for (const backdrop of backdrops) {
+    if (contrastRatioOver(fg, backdrop) < AA_NORMAL_TEXT) return 'var(--foreground)';
+  }
+  for (const keepPercent of MUTED_RETENTION_STEPS) {
+    const keep = keepPercent / 100;
+    const clears = backdrops.every((backdrop) => {
+      const rendered = renderedMixOver(fg, bg, backdrop, keep);
+      return contrastRatioOver(rendered, backdrop) >= AA_DERIVE_MARGIN;
+    });
+    if (clears) {
+      return `color-mix(in srgb, var(--foreground) ${keepPercent}%, var(--background))`;
     }
   }
   return 'var(--foreground)';
 }
 
 /**
- * POO-434 安静纸面: derive the elevated card surface from the theme's own
- * background — one visible step toward white in light mode, one subtle step
- * toward the foreground in dark mode. An explicit paper color wins; a
- * translucent canvas (scenic glass) falls back to --paper so glass panels
- * stay glass.
+ * POO-434 复审 M3(b): the derived card surface for the muted-contrast check —
+ * the opaque channels the emitted `--surface` value actually renders as on
+ * the theme's canvas. null when no solid card face can be derived (unparsable
+ * colors, translucent canvas), in which case the surface leg is skipped.
+ */
+function deriveSurfaceColor(
+  colors: ThemeColors & SurfaceColors,
+  isDark: boolean
+): ParsedColor | null {
+  const bg = colors.background ? parseThemeColor(colors.background) : null;
+  if (!bg || bg.a < 1) return null;
+  if (colors.paper) {
+    const paper = parseThemeColor(colors.paper);
+    if (!paper) return null;
+    return paper.a < 1 ? compositeOver(paper, bg) : paper;
+  }
+  const fg = colors.foreground ? parseThemeColor(colors.foreground) : null;
+  if (!fg) return null;
+  if (isDark) {
+    // The emitted 6% mix premultiplied and rendered on the canvas (M2 math).
+    const keep = 0.06;
+    return {
+      r: Math.round(fg.r * keep * fg.a + bg.r * (1 - keep * fg.a)),
+      g: Math.round(fg.g * keep * fg.a + bg.g * (1 - keep * fg.a)),
+      b: Math.round(fg.b * keep * fg.a + bg.b * (1 - keep * fg.a)),
+      a: 1,
+    };
+  }
+  // Light: 60% background toward white (both opaque — the plain mix).
+  return {
+    r: Math.round(bg.r * 0.6 + 255 * 0.4),
+    g: Math.round(bg.g * 0.6 + 255 * 0.4),
+    b: Math.round(bg.b * 0.6 + 255 * 0.4),
+    a: 1,
+  };
+}
+
+/**
+ * POO-434 安静纸面, 复审 M3(b)/M4: derive the elevated card surface from the
+ * theme's own background — one visible step toward white in light mode, one
+ * subtle step toward the foreground in dark mode. An explicit paper color
+ * wins. Returns null (emit NOTHING — index.css's own opaque --surface
+ * applies) when the background cannot be resolved to channels (M4, oklch/
+ * hsl/named) or is translucent: a scenic glass canvas must not get a derived
+ * 40%-translucent black card, the pre-existing opaque face stays (M3(b)).
  */
 function deriveSurfaceValue(
   colors: ThemeColors & SurfaceColors,
   isDark: boolean
-): string {
+): string | null {
   if (colors.paper) return 'var(--paper)';
   const bg = colors.background ? parseThemeColor(colors.background) : null;
-  if (!bg || bg.a < 1) return 'var(--paper)';
+  if (!bg || bg.a < 1) return null;
   return isDark
     ? 'color-mix(in srgb, var(--foreground) 6%, var(--background))'
     : 'color-mix(in srgb, var(--background) 60%, white)';
@@ -366,9 +472,18 @@ export function themeToCSS(theme: ThemeOverrides, isDark: boolean = false): stri
 
   // POO-434 安静纸面: theme-derived secondary text and card surface. Both
   // emit theme-relative color-mix strings (or var() fallbacks), so they keep
-  // following the injected theme variables at use time.
-  vars.push(`--muted-foreground: ${deriveMutedForegroundValue(colors.background, colors.foreground)};`);
-  vars.push(`--surface: ${deriveSurfaceValue(colors, isDark)};`);
+  // following the injected theme variables at use time. 复审 M3(b)/M4: a
+  // derivation that cannot be grounded (unparsable colors, translucent
+  // scenic canvas for --surface) emits NOTHING and index.css's own value
+  // applies — never a wrong guess.
+  const derivedSurface = deriveSurfaceValue(colors, isDark);
+  if (derivedSurface) {
+    vars.push(`--surface: ${derivedSurface};`);
+  }
+  const derivedMuted = deriveMutedForegroundValue(colors, isDark, deriveSurfaceColor(colors, isDark));
+  if (derivedMuted) {
+    vars.push(`--muted-foreground: ${derivedMuted};`);
+  }
 
   // Surface color variables (fall back to background if not set)
   // These enable fine-grained control over specific UI regions
