@@ -1,0 +1,64 @@
+# POO-434「安静纸面」对比图出图方法（U0 现状图 / U1 新版图）
+
+本目录存放第 1 批「安静纸面」的前后对比图。两批图用**完全相同**的方法生成，
+只改令牌源再再生基线，因此像素差异可归因于 U1 的令牌改动。
+
+## 出图方法
+
+用系统无头 Chrome（`--headless=new --remote-debugging-port`）+ 本目录 `capture.js`
+（Bun 原生 WebSocket 驱动的最小 CDP 客户端）打开设计规范当前实现基线
+`.agents/skills/polo-ai-client-design-system/assets/source-baseline/entries/baseline.html`
+的场景页（`?scene=<ID>&pure=1`，file:// 直接可开），以 `Emulation.setDeviceMetricsOverride`
+钉 1440×900 视口、`Emulation.setEmulatedMedia` 钉 `prefers-color-scheme`，等场景就绪后
+`Page.captureScreenshot`（clip + `captureBeyondViewport: true` 强制按当前 DOM 重新渲染）
+存为 PNG。
+
+深色**不走仓库代码开关**：`prefers-color-scheme: dark` 走产品 `ThemeProvider` 的
+system 分支（`window.matchMedia`，ThemeContext.tsx:99-104），与真机行为同一路径，
+浅色同理钉 `light`，两态都确定性。
+
+## 复现命令（仓库根）
+
+```bash
+# U0 现状图（改动前，基线 main@a2c10a926）
+bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/before --tag before-
+
+# U1 新版图（U1 令牌改动 + 基线再生完成后）
+bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/after-u1 --tag after-
+```
+
+可选参数：`--scenes home,chat,settings`、`--modes light,dark`、`--width/--height`。
+整页需求用大视口一次截（如 `--height 4000`），**不要滚动后截图**——无头 Chrome
+对滚动后截图会出空白，本工具从不滚动。
+
+## 场景映射（assets/source-baseline/baseline-manifest.json）
+
+| 输出名 | 场景 ID | 内容 |
+|---|---|---|
+| `*-home-*.png` | `workspace-home` | 工作台整页·首页路由（真实 TabShell + ClientHomeRouter） |
+| `*-chat-*.png` | `assistant-conversation` | ChatDisplay 会话流·正常态（App.tsx renderPolo 同装配） |
+| `*-settings-*.png` | `settings-app` | 设置注册表 app 子页 |
+
+## 与理想方法的偏离（均为基线既有缺口，截图工具侧绕开，未改任何仓库文件）
+
+1. **`workspace-assistant-tab` 场景不可复现**：其 Polo 标签页要等
+   `TabShellProvider` 异步 hydrate 后 `openApp`（scenes.tsx 的
+   `NavigateOnceToPoloTab`），与 restore 重置存在竞争，同一 URL 多次运行
+   「Polo 标签页是否处于激活态」结果不一致。对话页改用直接挂载的
+   `assistant-conversation` 场景（同一真实 ChatDisplay 装配，稳定）。
+2. **文档期 shim**：playground mock 的 `electronAPI` 缺 `onMenuCloseTab`
+   （TabShell.tsx:304 直调，基线生成时未做浏览器运行时验证），场景 React 树
+   会崩。`capture.js` 用 `Page.addScriptToEvaluateOnNewDocument` 在页面脚本前
+   拦截 `window.electronAPI` 赋值，把缺失的 `onMenu*` 订阅补成 no-op（返回
+   退订函数）。只补交互监听，不改视觉路径。
+3. **首页项目区显示「无法加载项目」**：基线 fixtures 未覆盖 `pm:listProjects`
+   （HomePage 项目数据源），属既有 fixture 缺口。before/after 条件一致，不影响
+   令牌对比。
+4. **Shiki 高亮警告**：生成 bundle 内 `__VITE_PRELOAD__ is not defined`，代码块
+   无高亮着色，为基线既有问题，before/after 条件一致。
+
+## 文件
+
+- `capture.js` — 截图工具（唯一手工维护文件）
+- `before/` — U0 现状图 6 张（1440×900 PNG）
+- `after-u1/` — U1 新版图 6 张（同一方法）
