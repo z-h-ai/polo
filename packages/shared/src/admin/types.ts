@@ -740,6 +740,41 @@ export interface ClientErrorsReceipt {
   rejected: number;
 }
 
+/**
+ * POO-437: one per-turn timing record, exactly what the desktop sends to
+ * polo-admin's `POST /api/client-timings`. Numbers and enum values only —
+ * the shape mirrors `TurnTimingRecord` (packages/shared/src/diagnostics)
+ * structurally, without importing it: the admin surface must stay importable
+ * from the renderer bundle, and the diagnostics entry pulls `node:fs`.
+ * The client validates against the diagnostics whitelist before queueing, so
+ * a record that reaches this type is already bounded.
+ */
+export interface ClientTimingRecord {
+  v: 1;
+  appVersion: string;
+  /** `<os>/<arch>` (e.g. `darwin/arm64`). */
+  platform: string;
+  sessionKind: 'desktop' | 'sdk';
+  billing: 'none' | 'legacy' | 'v2';
+  newSession: boolean;
+  modelFamily: 'deepseek' | 'glm' | 'unknown';
+  stopReason: 'end_turn' | 'tool_use' | 'aborted' | 'error' | 'unknown';
+  sendToAgentReadyMs: number;
+  agentReadyToChatStartingMs: number;
+  chatStartingToFirstActivityMs: number;
+  chatStartingToFirstTextMs: number;
+  totalMs: number;
+  steps: number;
+  retries: number;
+  httpErrors: number;
+}
+
+/** The 202 answer's body of the timings endpoint: counts only. */
+export interface ClientTimingsReceipt {
+  accepted: number;
+  rejected: number;
+}
+
 /** POO-326: which embedded console a handoff ticket/capability refers to. */
 export type ConsoleHandoffTarget = 'enterprise' | 'creator';
 

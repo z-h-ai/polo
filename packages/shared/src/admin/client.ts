@@ -429,6 +429,8 @@ import {
   CONSOLE_HANDOFF_ERROR_CODES,
   type ClientErrorEventPayload,
   type ClientErrorsReceipt,
+  type ClientTimingRecord,
+  type ClientTimingsReceipt,
   type SupportReportRateLimitWindow,
 } from './types.ts';
 import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
@@ -650,6 +652,13 @@ export const DEFAULT_ADMIN_REQUEST_TIMEOUT_MS = 15_000;
 // nothing echoed back. Tolerant on the surface, closed on the shape: extra
 // fields pass, missing or non-numeric counts fail the parse.
 const CLIENT_ERRORS_RECEIPT_SCHEMA = z.object({
+  accepted: z.number(),
+  rejected: z.number(),
+}).passthrough();
+
+// POO-437: the 202 body of `POST /api/client-timings` — the same two-count
+// shape, so the reading discipline above carries over unchanged.
+const CLIENT_TIMINGS_RECEIPT_SCHEMA = z.object({
   accepted: z.number(),
   rejected: z.number(),
 }).passthrough();
@@ -1410,6 +1419,32 @@ export class AdminClient {
     const parsed = CLIENT_ERRORS_RECEIPT_SCHEMA.safeParse(response);
     if (!parsed.success) {
       throw new AdminError('Admin client-errors response is invalid', 'SERVER_ERROR');
+    }
+    return parsed.data;
+  }
+
+  /**
+   * POO-437: upload per-turn timing records to polo-admin's lightweight
+   * `POST /api/client-timings` — deliberately NOT the client-errors endpoint,
+   * which groups and rate-limits by error signature and is the wrong home for
+   * routine statistics. The records carry durations, counts and enum values
+   * only (validated against the diagnostics whitelist before they were
+   * queued); they are not account-bound, so like `submitClientErrors` this
+   * goes out anonymously with `redirect: 'manual'` — following a redirect
+   * could carry the batch to another origin. The answer is a 202 count pair;
+   * anything else fails as an ordinary AdminError — in particular a 404 from
+   * an admin that predates the timings endpoint is the caller's signal to
+   * back off, not an error to surface.
+   */
+  async submitClientTimings(records: readonly ClientTimingRecord[]): Promise<ClientTimingsReceipt> {
+    const response = await this.request<unknown>('/api/client-timings', {
+      method: 'POST',
+      body: { records },
+      redirect: 'manual',
+    });
+    const parsed = CLIENT_TIMINGS_RECEIPT_SCHEMA.safeParse(response);
+    if (!parsed.success) {
+      throw new AdminError('Admin client-timings response is invalid', 'SERVER_ERROR');
     }
     return parsed.data;
   }

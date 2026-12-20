@@ -3132,3 +3132,80 @@ describe('AdminClient POO-314 refresh boundary', () => {
     expect(error.codeFromStatus).toBeUndefined();
   });
 });
+
+describe('AdminClient POO-437 submitClientTimings', () => {
+  /** One validated turn-timing record, the shape the timing sink queues. */
+  const timingRecord = {
+    v: 1,
+    appVersion: '0.83.0',
+    platform: 'darwin/arm64',
+    sessionKind: 'desktop' as const,
+    billing: 'v2' as const,
+    newSession: false,
+    modelFamily: 'deepseek' as const,
+    stopReason: 'end_turn' as const,
+    sendToAgentReadyMs: 120,
+    agentReadyToChatStartingMs: 80,
+    chatStartingToFirstActivityMs: 610,
+    chatStartingToFirstTextMs: 1400,
+    totalMs: 5200,
+    steps: 3,
+    retries: 0,
+    httpErrors: 0,
+  };
+
+  /** The identity the desktop main process injects. */
+  const DESKTOP = { version: '0.83.0', os: 'darwin', arch: 'arm64' };
+
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    setAdminClientIdentity(null);
+  });
+
+  it('posts the records to /api/client-timings anonymously with the identity and trace headers and a manual redirect policy', async () => {
+    setAdminClientIdentity(DESKTOP);
+    mockJsonFetch({ accepted: 1, rejected: 0 }, 202);
+
+    const receipt = await new AdminClient('https://admin.example.com').submitClientTimings([timingRecord]);
+
+    expect(receipt).toEqual({ accepted: 1, rejected: 0 });
+    expect(fetchCalls).toHaveLength(1);
+    // Its own lightweight endpoint — NOT the client-errors mirror.
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/client-timings');
+    const init = fetchCalls[0]!.init;
+    expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('manual');
+    // The body is the records array under `records` (1..50 per request).
+    expect(JSON.parse(init.body as string)).toEqual({ records: [timingRecord] });
+    const headers = init.headers as Record<string, string>;
+    // Anonymous by contract: no Authorization header at all.
+    expect('Authorization' in headers).toBe(false);
+    expect(headers[ADMIN_CLIENT_IDENTITY_HEADER_NAME]).toBe('desktop/0.83.0/darwin/arm64');
+    expect(headers[ADMIN_TRACE_ID_HEADER_NAME]).toMatch(ADMIN_TRACE_ID_PATTERN);
+  });
+
+  it('reads the 202 count pair tolerantly and fails closed on a malformed body', async () => {
+    mockJsonFetch({ accepted: 3, rejected: 1, unknownServerField: 'x' }, 202);
+    const receipt = await new AdminClient('https://admin.example.com').submitClientTimings([timingRecord]);
+    expect(receipt).toMatchObject({ accepted: 3, rejected: 1 });
+
+    mockJsonFetch({ accepted: 3 }, 202);
+    await expect(new AdminClient('https://admin.example.com').submitClientTimings([timingRecord]))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    mockJsonFetch({ accepted: '3', rejected: 0 }, 202);
+    await expect(new AdminClient('https://admin.example.com').submitClientTimings([timingRecord]))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+
+  it('maps a 404 from an admin that predates the timings endpoint onto the ordinary NOT_FOUND error', async () => {
+    mockJsonFetch({ error: 'not_found' }, 404);
+    const error = await new AdminClient('https://admin.example.com')
+      .submitClientTimings([timingRecord])
+      .then(() => null, (caught: AdminError) => caught);
+    // The sink reads `status === 404` off this error to back off for an hour;
+    // nothing about it is surfaced to the user.
+    expect(error?.status).toBe(404);
+    expect(error?.errorCode).toBe('NOT_FOUND');
+  });
+});
