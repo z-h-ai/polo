@@ -10,13 +10,14 @@ import {
   Building2,
   Info,
   Keyboard,
+  LockKeyhole,
   MessageSquare,
   Palette,
   Server,
+  Settings,
   ShieldCheck,
   Stethoscope,
   Tag,
-  ToggleRight,
   UserCircle,
   UserRound,
   Wrench,
@@ -29,9 +30,9 @@ export const ProfileIcon = ({ className }: IconProps) => <UserRound className={c
 export const NotificationsSettingsIcon = ({ className }: IconProps) => <Bell className={className} />
 export const ConversationSettingsIcon = ({ className }: IconProps) => <MessageSquare className={className} />
 export const AboutIcon = ({ className }: IconProps) => <Info className={className} />
-export const AppSettingsIcon = ({ className }: IconProps) => <ToggleRight className={className} />
+export const AppSettingsIcon = ({ className }: IconProps) => <Settings className={className} />
 export const AccountSecurityIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
-export const PermissionGrantsIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
+export const PermissionGrantsIcon = ({ className }: IconProps) => <LockKeyhole className={className} />
 export const AppearanceIcon = ({ className }: IconProps) => <Palette className={className} />
 export const InputIcon = ({ className }: IconProps) => <Keyboard className={className} />
 export const ToolsSettingsIcon = ({ className }: IconProps) => <Wrench className={className} />

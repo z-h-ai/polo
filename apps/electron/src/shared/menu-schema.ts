@@ -383,12 +383,16 @@ export interface SettingsMenuItem {
  */
 const SETTINGS_ICONS: Record<SettingsSubpage, string> = {
   profile: 'UserRound',
-  app: 'ToggleRight',
+  // POO-391: the gear reads as「通用」; the old ToggleRight read as a switch.
+  app: 'Settings',
   'account-security': 'ShieldCheck',
   notifications: 'Bell',
   conversation: 'MessageSquare',
   about: 'Info',
-  'permission-grants': 'ShieldCheck',
+  // POO-391: the lock distinguishes 权限 from 账号与安全 (both used ShieldCheck
+  // in the same nine-row navigator). The assistant-scope permissions page
+  // keeps ShieldCheck — the two scopes never render side by side.
+  'permission-grants': 'LockKeyhole',
   appearance: 'Palette',
   input: 'Keyboard',
   tools: 'Wrench',
