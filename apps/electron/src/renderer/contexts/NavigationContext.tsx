@@ -93,6 +93,7 @@ import {
   routeEnterpriseNewSessionToTarget,
   selectProjectSessionByProjectId,
   shouldLandProject,
+  type EnterpriseChatEntryOutcome,
   type EnterpriseChatEntryProject,
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
@@ -128,6 +129,13 @@ function classifyActionCode(error: unknown): 'rate_limited' | 'internal_error' {
     ? 'rate_limited'
     : 'internal_error'
 }
+
+/**
+ * POO-433: fixed wire copy for the new `action_unavailable` code — the
+ * space routing worked, but no project could be opened for the session, so
+ * no session (and no further events) will exist for this callback.
+ */
+const ACTION_UNAVAILABLE_MESSAGE = 'No accessible project in this space to open a new session'
 
 // Re-export navigation state types for consumers
 export type { NavigationState, SessionFilter }
@@ -924,9 +932,12 @@ export function NavigationProvider({
    * are armed BEFORE the tab activates, so reopening the most recent project
    * (tab closed or open-but-not-focused) can no longer race the landing
    * invariant's transition into the project's latest conversation. */
-  const routeEnterpriseNewSession = useCallback(async (prefillInput?: string): Promise<void> => {
+  const routeEnterpriseNewSession = useCallback(async (
+    prefillInput?: string,
+    options?: { rethrowReadFailures?: boolean },
+  ): Promise<EnterpriseChatEntryOutcome | null> => {
     const scope = productSpaceContext
-    if (!scope) return
+    if (!scope) return null
     // Destructured post-narrowing: the ports' closures would lose the
     // space-kind narrowing of scope.activeProductSpace.
     const { accountId, activeProductSpaceId } = scope
@@ -934,7 +945,12 @@ export function NavigationProvider({
     // D18: whether the (failed) directory read was the not-serving-personal
     // verdict — abortToHome reads it to pick the hint copy.
     let personalProjectsUnsupported = false
-    await routeEnterpriseNewSessionToTarget({
+    // POO-433 (BUG-002): a non-D18 read failure is NOT "no projects" — record
+    // it so the deep-link caller can answer `internal_error` instead of
+    // pretending the directory is empty. The port still swallows it HERE (the
+    // no-callback UI path — Home + the create/enter hint — must not change).
+    let directoryReadError: unknown = null
+    const outcome = await routeEnterpriseNewSessionToTarget({
       spaceKind: space.kind,
       getActiveProjectId: () => getActiveProjectRaw()?.projectId ?? null,
       getActiveTab: () => store.get(activeTabAtom),
@@ -965,6 +981,7 @@ export function NavigationProvider({
           // keeps the create/enter hint.
           personalProjectsUnsupported = space.kind === 'personal'
             && isPersonalProjectsUnsupportedError(readRpcErrorCode(error))
+          if (!personalProjectsUnsupported) directoryReadError = error
           return []
         }
       },
@@ -993,6 +1010,13 @@ export function NavigationProvider({
       },
       landEmptyState: landProjectEmptyState,
     })
+    // POO-433: re-emit the recorded read failure AFTER the routing completed —
+    // Home + the hint toast have already been applied, so the UI outcome is
+    // unchanged. ONLY a callbackId caller opts in (it can answer
+    // `internal_error` instead of pretending "no projects"); the no-callback
+    // path keeps swallowing, or the floating-promise rejection goes unhandled.
+    if (directoryReadError != null && options?.rethrowReadFailures) throw directoryReadError
+    return outcome
   }, [landProjectEmptyState, productSpaceContext, store, t, workspaceId])
 
   /** POO-240 U3 (P6/m1): the KNOWN-project tail of routeEnterpriseNewSessionToTarget,
@@ -1035,15 +1059,20 @@ export function NavigationProvider({
         if (!callbackId) return
         window.electronAPI.sendDeepLinkActionResult({ callbackId, ...result })
       }
-      const reportActionError = (code: NonNullable<DeepLinkActionResult['error']>['code'], error?: unknown) => {
+      const reportActionError = (
+        code: NonNullable<DeepLinkActionResult['error']>['code'],
+        error?: unknown,
+        message?: string,
+      ) => {
         reportActionResult({
           error: {
             code,
             // U4: a latch-blocked send has no thrown error — the code speaks
             // for itself.
-            message: error instanceof Error
-              ? error.message
-              : error != null ? String(error) : code,
+            message: message
+              ?? (error instanceof Error
+                ? error.message
+                : error != null ? String(error) : code),
           },
         })
       }
@@ -1057,7 +1086,29 @@ export function NavigationProvider({
           // account, pre-hydration) keeps the legacy direct creation. No
           // empty session is ever persisted (R3 存量空会话不删).
           if (store.get(committedSpaceKindAtom) !== null) {
-            await routeEnterpriseNewSession(parsed.params.input)
+            // POO-433 (BUG-002): a callbackId caller used to wait out the
+            // full 30-minute bridge TTL here (nothing was ever reported).
+            // Answer immediately and exactly once: landed on a project empty
+            // state → `awaiting_user` (input placed, no session, no events
+            // will follow); no accessible project (or no routable scope) →
+            // `action_unavailable`; routing threw → `internal_error`. The
+            // no-callbackId path below stays untouched.
+            if (callbackId) {
+              try {
+                const outcome = await routeEnterpriseNewSession(parsed.params.input, { rethrowReadFailures: true })
+                if (outcome === 'in-project-empty' || outcome === 'project-empty') {
+                  reportActionResult({ status: 'awaiting_user' })
+                } else {
+                  reportActionError('action_unavailable', undefined, ACTION_UNAVAILABLE_MESSAGE)
+                }
+              } catch (error) {
+                // Callers invoke this via floating promises — never rethrow,
+                // or the rejection goes unhandled.
+                reportActionError('internal_error', error)
+              }
+            } else {
+              await routeEnterpriseNewSession(parsed.params.input)
+            }
             break
           }
           try {
