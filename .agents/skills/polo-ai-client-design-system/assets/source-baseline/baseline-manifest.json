@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "c85677162a90ebef1560ce25d6cf12da7cfb6622ce7a05d248aca288f8277b24",
+  "input_fingerprint": "a03f863a8930c85af3026c04725690fdd1b3df632196e49842922a1c88ba6d8e",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -482,7 +482,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.enterprise-menu.isolated.ts": "a4308ae074fc93dee07a0048602021ddd0f74971657902ac4cdcffdb5b556cd3",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.logout-confirm.isolated.ts": "2411a65577cdc2d1176b39776e915b8c441c5098a8d9c6577788c94ff68edcfa",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.notifications-view-all.isolated.ts": "3f03a2d6918c08a539de8df52e5d78703cea42726a7235b8ad26ba644c616ba5",
-      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.product-space-menu.isolated.ts": "1fdb89d2b43fd0ec3e2d2d1516660a7fe304f79b1b34f4afcd295057dbc5f611",
+      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.product-space-menu.isolated.ts": "c47d80eae902381c951da7614dc3f0611695a7f8fb0002f66aa4b66600f98d0d",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.settings-navigation.isolated.ts": "54335f7dcb55b3ebd3b28246177feecedb6aa9fb329db121b0038b274ad7a912",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-reactivate.interaction.isolated.ts": "0800992a231a6d90360e123f679220f36753d4ef62da03a955163fd9a276bbbb",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-strip-testids.isolated.ts": "541fed15c32b99a1f4bfd84a87ffe516dde7e8f1318bbc7e29a05b24e781e0e7",
@@ -1862,14 +1862,8 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "e3e94803d993cba0135bf31c0bc86e3d7c29886d",
-    "head_dirty": [
-      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css",
-      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
-      "apps/electron/src/renderer/index.css",
-      "apps/electron/src/renderer/lib/client-workbench-style.ts",
-      "packages/shared/src/config/theme.ts"
-    ],
+    "head": "ad89b79e290b658f7c32af30b94aafa550400010",
+    "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
