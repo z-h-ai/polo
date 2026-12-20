@@ -622,6 +622,13 @@ export const CHANNEL_MAP = {
   getKeepAwakeWhileRunning: invoke(RPC_CHANNELS.power.GET_KEEP_AWAKE),
   setKeepAwakeWhileRunning: invoke(RPC_CHANNELS.power.SET_KEEP_AWAKE),
 
+  // POO-391 U5: launch-at-login (OS login-item registry; main process only)
+  getLaunchAtLogin: invoke(RPC_CHANNELS.launchAtLogin.GET),
+  setLaunchAtLogin: invoke(RPC_CHANNELS.launchAtLogin.SET),
+
+  // POO-391 U5: restore-default-settings (main-process key deletion + side effects)
+  resetSettingsDefaults: invoke(RPC_CHANNELS.settings.RESET_DEFAULTS),
+
   // Appearance settings
   getRichToolDescriptions: invoke(RPC_CHANNELS.appearance.GET_RICH_TOOL_DESCRIPTIONS),
   setRichToolDescriptions: invoke(RPC_CHANNELS.appearance.SET_RICH_TOOL_DESCRIPTIONS),

@@ -384,6 +384,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.power.GET_KEEP_AWAKE,
   RPC_CHANNELS.power.SET_KEEP_AWAKE,
 
+  // launchAtLogin — POO-391 U5: the OS login-item registry of THIS device
+  // (macOS/Windows packaged builds only); never a workspace-server concern.
+  RPC_CHANNELS.launchAtLogin.GET,
+  RPC_CHANNELS.launchAtLogin.SET,
+
   // appearance — local UI preferences
   RPC_CHANNELS.appearance.GET_RICH_TOOL_DESCRIPTIONS,
   RPC_CHANNELS.appearance.SET_RICH_TOOL_DESCRIPTIONS,
@@ -517,6 +522,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.onboarding.DEFER_SETUP,
   RPC_CHANNELS.settings.GET_NETWORK_PROXY,
   RPC_CHANNELS.settings.SET_NETWORK_PROXY,
+  // POO-391 U5: restore-default-settings deletes keys in THIS device's
+  // config.json and runs Electron-only side effects (proxy session, login
+  // item, UI zoom) — local by construction.
+  RPC_CHANNELS.settings.RESET_DEFAULTS,
 
   // server config — local embedded server settings
   RPC_CHANNELS.settings.GET_SERVER_CONFIG,
