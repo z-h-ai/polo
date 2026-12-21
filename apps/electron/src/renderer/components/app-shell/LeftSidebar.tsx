@@ -335,7 +335,7 @@ function SidebarUserMenu({ config }: { config: SidebarUserMenuConfig }) {
           <button
             data-testid="sidebar-user-menu-trigger"
             type="button"
-            className="group flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left outline-none hover:bg-sidebar-hover data-[state=open]:bg-sidebar-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            className="group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-sidebar-hover data-[state=open]:bg-sidebar-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--accent),oklch(0.50_0.18_290))] text-xs font-semibold text-white">
               {initials}
@@ -648,7 +648,7 @@ const SidebarButton = React.forwardRef<HTMLButtonElement, SidebarButtonProps & R
         onClick={isOverlay ? undefined : link.onClick}
         data-tutorial={link.dataTutorial}
         className={cn(
-          "group flex w-full items-center gap-2 rounded-[6px] text-[14px] select-none outline-none",
+          "group flex w-full items-center gap-2 rounded-md text-[14px] select-none outline-none",
           "focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
           // Compact mode: 4px less total height (py-[3px] vs py-[5px])
           link.compact ? "py-[3px]" : "py-[5px]",

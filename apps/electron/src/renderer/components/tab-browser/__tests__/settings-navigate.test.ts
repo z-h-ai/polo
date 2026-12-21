@@ -27,12 +27,13 @@ describe('TabShell settings navigate gate (POO-103 / POO-125)', () => {
   })
 
   it('lands the bare settings route (legacy deep link) on the global surface default', () => {
-    expect(getGlobalSettingsSubpageFromRoute(routes.view.settings())).toBe('app')
+    // POO-391: the default category is the first one,「个人信息」.
+    expect(getGlobalSettingsSubpageFromRoute(routes.view.settings())).toBe('profile')
     expect(shouldSurfaceAssistantForNavigate(routes.view.settings())).toBe(false)
   })
 
   it('lands an unknown settings subpage on the global surface default (route-parser fallback)', () => {
-    expect(getGlobalSettingsSubpageFromRoute('settings/does-not-exist')).toBe('app')
+    expect(getGlobalSettingsSubpageFromRoute('settings/does-not-exist')).toBe('profile')
     expect(shouldSurfaceAssistantForNavigate('settings/does-not-exist')).toBe(false)
   })
 

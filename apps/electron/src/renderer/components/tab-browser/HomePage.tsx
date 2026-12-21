@@ -791,7 +791,7 @@ export function HomePage({ onEnterProject }: {
         <div
           key={index}
           aria-hidden="true"
-          className="h-[96px] animate-pulse rounded-[20px] border border-foreground/10 bg-surface client-material-card motion-reduce:animate-none"
+          className="h-[96px] animate-pulse rounded-2xl border border-foreground/10 bg-surface client-material-card motion-reduce:animate-none"
         />
       ))}
     </div>
@@ -1798,7 +1798,7 @@ export function HomePage({ onEnterProject }: {
     if (phase === 'loading') {
       return (
         <div
-          className={`${afterGrid ? 'mt-[16px] ' : ''}flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card`}
+          className={`${afterGrid ? 'mt-[16px] ' : ''}flex min-h-[120px] items-center justify-center rounded-2xl border border-foreground/10 bg-surface client-material-card`}
           data-testid="home-my-apps-loading"
         >
           <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
@@ -1807,7 +1807,7 @@ export function HomePage({ onEnterProject }: {
     }
     return (
       <div
-        className={`${afterGrid ? 'mt-[16px] ' : ''}grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center`}
+        className={`${afterGrid ? 'mt-[16px] ' : ''}grid justify-items-center gap-[8px] rounded-2xl border border-dashed border-border px-[20px] py-[24px] text-center`}
         data-testid="home-my-apps-error"
       >
         <CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
@@ -1902,7 +1902,7 @@ export function HomePage({ onEnterProject }: {
   const directoryPhaseFace = (phase === 'loading' && !hasCachedCatalog)
     ? (
         <div
-          className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
+          className="flex min-h-[210px] min-[1081px]:min-h-[222px] items-center justify-center rounded-2xl border border-foreground/10 bg-surface client-material-card"
           data-testid="home-directory-loading"
         >
           <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
@@ -1911,7 +1911,7 @@ export function HomePage({ onEnterProject }: {
     : ((phase === 'error' && !hasCachedCatalog)
       ? (
           <div
-            className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
+            className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col items-center justify-center rounded-2xl border border-foreground/10 bg-surface client-material-card px-[24px] text-center"
             data-testid="home-directory-load-failed"
           >
             <CloudOff className="mb-2 size-5 text-muted-foreground" />
@@ -1963,7 +1963,7 @@ export function HomePage({ onEnterProject }: {
         <div className="min-w-0">
           <h1
             data-testid="home-directory-title"
-            className="m-0 text-[clamp(30px,3vw,38px)] font-[750] leading-[1.08] tracking-[-0.055em]"
+            className="m-0 text-[26px] font-semibold leading-[1.25] tracking-normal"
           >
             {formatHomeGreetingName(
               t(greetingKeyForHour(new Date().getHours())),
@@ -2044,7 +2044,7 @@ export function HomePage({ onEnterProject }: {
             event.preventDefault()
             handleEnterProject(continueEntry, continueTargetSessionId ? { targetSessionId: continueTargetSessionId } : undefined)
           }}
-          className="group relative mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-[20px] border border-border bg-surface client-material-card p-[16px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent"
+          className="group relative mb-[32px] flex cursor-pointer items-center gap-[14px] rounded-2xl border border-border bg-surface client-material-card p-[16px] outline-none transition-colors duration-200 hover:border-foreground-20 focus-visible:border-accent"
         >
           <ProjectCardMenu
             entry={continueEntry}
@@ -2053,24 +2053,8 @@ export function HomePage({ onEnterProject }: {
             onTogglePin={handleToggleProjectPin}
             onPanelIntent={handleCardPanelIntent}
           />
-          <div className="relative shrink-0" aria-hidden="true">
-            {/* The 40px color tile — same hash+palette discipline as the
-            app tiles (tileColorForName), the name's first character as the
-            glyph. The「已打开」dot rides the tile corner (8px accent +
-            surface outline). */}
-            <div
-              data-testid="home-continue-tile"
-              className={'grid size-[40px] place-items-center rounded-[10px] text-[16px] font-semibold text-white ' + tileColorForName(continueEntry.name)}
-            >
-              {tileInitialForName(continueEntry.name)}
-            </div>
-            {continueIsCurrent && (
-              <span
-                data-testid="home-project-current"
-                className="absolute -right-[3px] -top-[3px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
-              />
-            )}
-          </div>
+          {/* POO-434 U2 (Q14-A): 项目不要图标 — the 40px color tile is gone
+          entirely (no initial block, no substitute icon). */}
           <div className="min-w-0 flex-1">
             <p className="m-0 text-[12px] font-semibold leading-[1.5] text-accent">
               {t('home.continue.kicker')}
@@ -2087,6 +2071,18 @@ export function HomePage({ onEnterProject }: {
                 : t('home.continue.empty')}
             </p>
           </div>
+          {/* 复审 M6: in this horizontal card the top-right corner is the
+          primary button's, so the「已打开」dot rides IN FLOW between the text
+          block and the right cluster — the card's gap keeps real spacing on
+          both sides instead of pressing on the button (the absolute corner
+          spot the work cards use would land on the button here). */}
+          {continueIsCurrent && (
+            <span
+              data-testid="home-project-current"
+              aria-hidden="true"
+              className="size-[8px] shrink-0 self-center rounded-full bg-accent ring-2 ring-surface"
+            />
+          )}
           <div className="flex shrink-0 items-center gap-[12px]">
             {/* The member fallback (enterprise rows only, and only when the
             directory actually knows a >1 count — a lone member learns nothing
@@ -2126,7 +2122,7 @@ export function HomePage({ onEnterProject }: {
       {homeGuideVisible && (
         <section
           data-testid="home-guide-card"
-          className="mb-[32px] rounded-[20px] border border-border bg-surface p-[16px] shadow-xs client-material-card"
+          className="mb-[32px] rounded-2xl border border-border bg-surface p-[16px] client-material-card"
         >
           <div className="flex items-start justify-between gap-[12px]">
             <div className="min-w-0">
@@ -2279,7 +2275,7 @@ export function HomePage({ onEnterProject }: {
             projectLoadingSkeleton
           ) : projectsState.status === 'error' ? (
             <div
-              className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
+              className="grid justify-items-center gap-[8px] rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center"
               data-testid="home-project-error"
             >
               <CloudOff className="size-[20px] text-muted-foreground" aria-hidden="true" />
@@ -2309,7 +2305,7 @@ export function HomePage({ onEnterProject }: {
                     type="button"
                     data-testid="home-project-update-guide"
                     aria-expanded={versionGuideOpen}
-                    className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[12px] font-medium text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle"
+                    className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[12px] font-medium text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
                     onClick={() => setVersionGuideOpen(open => !open)}
                   >
                     {versionGuideOpen ? t('home.projects.collapse') : t('home.projects.updateGuideAction')}
@@ -2325,7 +2321,7 @@ export function HomePage({ onEnterProject }: {
                             type="button"
                             data-testid="home-project-client-update"
                             className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
-                            onClick={() => navigate(routes.view.settings('app'))}
+                            onClick={() => navigate(routes.view.settings('about'))}
                           >
                             {t('home.projects.clientUpdateAction')}
                           </button>
@@ -2391,7 +2387,7 @@ export function HomePage({ onEnterProject }: {
                 button inside the dashed card. POO-430 U2: the copy now
                 POINTS at the create entry (home.projects.emptyPointer). */
                 <div
-                  className="rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
+                  className="rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
                   data-testid="home-project-empty"
                 >
                   {t('home.projects.emptyPointer')}
@@ -2434,14 +2430,15 @@ export function HomePage({ onEnterProject }: {
                             event.preventDefault()
                             handleEnterProject(entry)
                           }}
-                          className={cardVisibilityClass(index) + ' group relative flex cursor-pointer flex-col gap-[8px] rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs outline-none transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle focus-visible:border-accent'}
+                          className={cardVisibilityClass(index) + ' group relative flex cursor-pointer flex-col gap-[8px] rounded-2xl border border-border bg-surface client-material-card p-[18px] outline-none transition-colors duration-200 hover:border-foreground-20 focus-visible:border-accent'}
                         >
                           {/* POO-430 U3: the hover/keyboard-revealed ⋯ menu
                           (pin / rename / settings / members) — the same
-                          component the continue card rides. The card's
-                          existing hover chrome (lift / border / shadow) is
-                          untouched; the card's target discrimination keeps
-                          menu activations off the whole-card entry. */}
+                          component the continue card rides. The card's hover
+                          chrome is now the quiet-paper border tint (POO-434
+                          U2: no lift, no shadow); the card's target
+                          discrimination keeps menu activations off the
+                          whole-card entry. */}
                           <ProjectCardMenu
                             entry={entry}
                             spaceKind={spaceKind}
@@ -2449,31 +2446,27 @@ export function HomePage({ onEnterProject }: {
                             onTogglePin={handleToggleProjectPin}
                             onPanelIntent={handleCardPanelIntent}
                           />
-                          {/* POO-430 U2 work card: the decorative bubble icon
-                          becomes a 40px color tile (tileColorForName hash +
-                          palette, the name's first character as the glyph,
-                          CJK verbatim / Latin upper-cased); the「已打开」
-                          chip becomes an 8px accent dot on the tile corner.
-                          The card's aria-label stays the pure project name;
-                          the frozen card chrome (radius / material / hover
-                          lift / grid) is untouched. */}
+                          {/* POO-434 U2 (Q14-A): 项目不要图标 — the 40px color
+                          tile is gone entirely (no initial block, no
+                          substitute icon). The「已打开」dot moves to the
+                          CARD's top-right corner, beside (not under) the ⋯
+                          menu (the menu occupies right-[10px..38px]
+                          top-[10px..38px]; the dot sits at right-[44px],
+                          vertically centered with it at top-[20px]). The
+                          card's aria-label stays the pure project name.
+                          复审 M6: the title row reserves the right band
+                          (pr-[44px]) so a long first line ends before the
+                          dot — and before the hover-revealed ⋯ menu. */}
+                          {isCurrent && (
+                            <span
+                              data-testid="home-project-current"
+                              aria-hidden="true"
+                              className="absolute right-[44px] top-[20px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
+                            />
+                          )}
                           <div className="flex items-start gap-[10px]">
-                            <div className="relative shrink-0" aria-hidden="true">
-                              <div
-                                data-testid="home-project-tile"
-                                className={'grid size-[40px] place-items-center rounded-[10px] text-[16px] font-semibold text-white ' + tileColorForName(entry.name)}
-                              >
-                                {tileInitialForName(entry.name)}
-                              </div>
-                              {isCurrent && (
-                                <span
-                                  data-testid="home-project-current"
-                                  className="absolute -right-[3px] -top-[3px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
-                                />
-                              )}
-                            </div>
                             <div className="min-w-0 flex-1">
-                              <h3 className="m-0 line-clamp-2 text-[15px] font-bold leading-[1.35]">
+                              <h3 className="m-0 line-clamp-2 pr-[44px] text-[15px] font-bold leading-[1.35]">
                                 {entry.name}
                               </h3>
                               {/* The purpose line: whatever the directory
@@ -2666,7 +2659,7 @@ export function HomePage({ onEnterProject }: {
             rejected partition, never with a banner active — those phases
             are mutually exclusive with the empty phase this reads). */
             <p
-              className="m-0 rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
+              className="m-0 rounded-2xl border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
               data-testid="home-apps-strip-empty"
             >
               {t('home.apps.stripEmpty')}
@@ -2920,7 +2913,7 @@ export function HomePage({ onEnterProject }: {
           everything THIS device hid from THIS account+space context, each
           with an explicit restore action back into the directory. */
           <div
-            className="mt-[16px] rounded-[20px] border border-dashed border-border px-[20px] py-[18px]"
+            className="mt-[16px] rounded-2xl border border-dashed border-border px-[20px] py-[18px]"
             data-testid="home-directory-hidden-section"
           >
             <div className="flex items-center gap-[8px]">
@@ -2956,7 +2949,7 @@ export function HomePage({ onEnterProject }: {
 
         {directoryRejected && (
           <div
-            className="mt-[16px] grid justify-items-center gap-[10px] rounded-[20px] border border-dashed border-destructive/30 px-[20px] py-[34px] text-center"
+            className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-destructive/30 px-[20px] py-[34px] text-center"
             data-testid="home-directory-rejected"
           >
             <span className="grid size-[52px] place-items-center rounded-[14px] bg-destructive/10 text-destructive">
@@ -2987,7 +2980,7 @@ export function HomePage({ onEnterProject }: {
           A 我的应用 partition still loading/failed never merges — its own
           face renders in its section instead. */
           <div
-            className="mt-[16px] grid justify-items-center gap-[10px] rounded-[20px] border border-dashed border-border px-[20px] py-[34px] text-center"
+            className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-border px-[20px] py-[34px] text-center"
             data-testid={spaceKind === 'enterprise'
               ? 'home-directory-empty-enterprise'
               : 'home-directory-empty-personal'}
@@ -3025,7 +3018,7 @@ export function HomePage({ onEnterProject }: {
           honestly empty while the 我的应用 partition above carries the rows
           (the phase counts both partitions, so this face must exist). */
           <div
-            className="mt-[16px] grid justify-items-center gap-[10px] rounded-[20px] border border-dashed border-border px-[20px] py-[34px] text-center"
+            className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-border px-[20px] py-[34px] text-center"
             data-testid="home-directory-shared-empty"
           >
             <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
@@ -3042,7 +3035,7 @@ export function HomePage({ onEnterProject }: {
           action. Fully-hidden directories do NOT show this: the restore
           section below is the accurate feedback for that state. */
           <div
-            className="mt-[16px] grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
+            className="mt-[16px] grid justify-items-center gap-[8px] rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center"
             data-testid="home-directory-no-match"
           >
             <h2 className="m-0 text-[16px] font-bold tracking-[-0.02em]">
@@ -3124,7 +3117,7 @@ export function HomePage({ onEnterProject }: {
             speaks for both, so the partition keeps just its header row.
             POO-340: device-local items count as rows here too. */
             <div
-              className="rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
+              className="rounded-2xl border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
               data-testid="home-my-apps-empty"
             >
               {t('poo205.myApps.empty')}
@@ -3145,7 +3138,7 @@ export function HomePage({ onEnterProject }: {
                   <div key={app.id} className="group relative flex flex-col">
                     <article
                       data-testid={`home-myapp-local-${app.id}`}
-                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
+                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-2xl border border-border bg-surface client-material-card p-[18px] transition-colors duration-200 hover:border-foreground-20 min-[1081px]:p-[20px]"
                       onClick={() => openApp(app)}
                     >
                       <div className="mb-[18px] flex items-start justify-between gap-[8px]">
@@ -3174,7 +3167,7 @@ export function HomePage({ onEnterProject }: {
                         <button
                           type="button"
                           data-testid={`home-myapp-local-open-${app.id}`}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
                           onClick={(event) => {
                             event.stopPropagation()
                             openApp(app)
@@ -3206,7 +3199,7 @@ export function HomePage({ onEnterProject }: {
                       data-testid="home-myapp-card"
                       data-identity-key={app.appId}
                       aria-busy={publishing || withdrawing || deleting || undefined}
-                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
+                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-2xl border border-border bg-surface client-material-card p-[18px] transition-colors duration-200 hover:border-foreground-20 min-[1081px]:p-[20px]"
                     >
                       <div className="mb-[18px] flex items-start justify-between gap-[8px]">
                         {/* myapps:list rows carry no iconUrl (admin wire
@@ -3298,7 +3291,7 @@ export function HomePage({ onEnterProject }: {
                           type="button"
                           data-testid={`home-myapp-open-${app.appId}`}
                           disabled={deleting}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0 disabled:hover:shadow-none"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-60"
                           onClick={() => { void handleOpenMyApp(app) }}
                         >
                           {t('common.open')}

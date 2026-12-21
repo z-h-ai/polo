@@ -287,6 +287,11 @@ import {
   type AdminRecordAppUsageResponse,
   type AdminFinishAppRunInput,
   type AdminFinishAppRunResponse,
+  type AssistantBillingCapabilities,
+  type AssistantPreparationRejection,
+  type AssistantSettlementAcknowledgement,
+  type AdminAssistantPreparationResponse,
+  type AdminSettleAssistantRunResponse,
   type AdminEntries,
   type ConsoleHandoffTarget,
   type AdminDesktopLoginInitInput,
@@ -295,6 +300,10 @@ import {
   type AdminDesktopLoginPollResponse,
   DESKTOP_LOGIN_ERROR_CODES,
 } from './types.ts';
+import type {
+  BillingAssistantPreparationInput,
+  BillingAssistantSettlementInput,
+} from './billing-runtime-contract.ts';
 import { z, type ZodType } from 'zod';
 import {
   GenerativeUiCapabilitySchema,
@@ -356,6 +365,9 @@ import {
   AdminStartAppRunResponseSchema,
   AdminRecordAppUsageResponseSchema,
   AdminFinishAppRunResponseSchema,
+  AdminAssistantPreparationResponseSchema,
+  AdminAssistantPreparationRejectionSchema,
+  AdminAssistantSettlementResponseSchema,
 } from './schemas.ts';
 import {
   createResolveLaunchPath,
@@ -976,6 +988,27 @@ function contractQuerySuffix(contract?: 'r1' | 'r3'): string {
     : '';
 }
 
+/**
+ * POO-408 (POO-194 route A): validate the deterministic start refusal the
+ * admin echoes about THIS prepare attempt. Anything off-contract is dropped —
+ * the caller must never learn a foreign identity from an error body.
+ */
+function readAssistantPreparationRejection(value: unknown): AssistantPreparationRejection | undefined {
+  const result = AdminAssistantPreparationRejectionSchema.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
+/**
+ * POO-409 W7 (POO-194 route A): validate the settled usage acknowledgement a
+ * settlement answers with when the run's closure was refused after the fact.
+ * Anything off-contract is dropped — an unprovable annex must never retire a
+ * receipt, and the caller keeps failing instead of banking a guess.
+ */
+function readAssistantSettlementAcknowledgement(value: unknown): z.infer<typeof AdminAssistantSettlementResponseSchema> | undefined {
+  const result = AdminAssistantSettlementResponseSchema.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
 interface AdminRequestOptions {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   accessToken?: string;
@@ -1069,6 +1102,31 @@ export class AdminClient {
       // back on: the browser start button renders disabled with the
       // "unavailable" copy instead.
       browserLoginEnabled: (response as { browserLoginEnabled?: unknown }).browserLoginEnabled === true,
+    };
+  }
+
+  /**
+   * POO-409 W1 (POO-194 route A): read the assistant billing capability
+   * versions off the same PUBLIC config endpoint. Interface discovery only —
+   * it is never an authorization grant, so it carries no access token and can
+   * never trip the 401 refresh boundary. A version OTHER than the exact
+   * supported contract version (POO-409 review N1: a future `2` included)
+   * means this client cannot speak that deployment's contract: it keeps the
+   * legacy behaviour instead of guessing an upgrade or downgrade.
+   */
+  async getAssistantBillingCapabilities(): Promise<AssistantBillingCapabilities> {
+    const response = await this.request<AdminAuthConfig>('/api/auth/config', {
+      method: 'GET',
+    });
+    const record = response as unknown as Record<string, unknown>;
+    const version = (key: string): boolean => {
+      const value = record[key];
+      return value === 1;
+    };
+    return {
+      preparation: version('assistantPreparationVersion'),
+      recovery: version('assistantRecoveryVersion'),
+      settlement: version('assistantSettlementVersion'),
     };
   }
 
@@ -2329,6 +2387,41 @@ export class AdminClient {
     return { run: { runId: result.run.runId, status: result.run.status } };
   }
 
+  /**
+   * POO-408 (POO-194 route A): the single combined assistant preparation —
+   * one idempotent POST carries both the start and the admission, so a client
+   * that holds the capability can no longer land between the two stages.
+   * Identity is echoed and compared: a response naming another run or another
+   * request fails closed instead of binding billing to a foreign run. A
+   * deterministic start refusal rides `details.assistantPreparation` (read by
+   * `readSafeErrorDetails`).
+   */
+  async prepareAssistantRequest(
+    accessToken: string,
+    input: { runId: string; admission: BillingAssistantPreparationInput['admission'] },
+    options?: { signal?: AbortSignal },
+  ): Promise<AdminAssistantPreparationResponse> {
+    const response = await this.request<unknown>('/api/billing/assistant-requests', {
+      method: 'POST',
+      accessToken,
+      body: { runId: input.runId, admission: input.admission },
+      signal: options?.signal,
+    });
+    const result = this.readSuccessResponse(response, AdminAssistantPreparationResponseSchema);
+    if (result.runId !== input.runId || result.request.requestId !== input.admission.requestId) {
+      throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
+    }
+    return {
+      request: {
+        requestId: result.request.requestId,
+        state: result.request.state,
+        providerCorrelation: result.request.providerCorrelation,
+      },
+      idempotent: result.idempotent,
+      runId: result.runId,
+    };
+  }
+
   /** Read an original admission without creating it or returning transport secrets. */
   async getAppRequest(accessToken: string, runId: string, requestId: string, options?: { signal?: AbortSignal }): Promise<AdminGetAppRequestResponse> {
     const response = await this.request<unknown>(`/api/billing/runs/${encodeURIComponent(runId)}/requests/${encodeURIComponent(requestId)}`, { method: 'GET', accessToken, signal: options?.signal });
@@ -2386,6 +2479,64 @@ export class AdminClient {
     const result = this.readSuccessResponse(response, AdminFinishAppRunResponseSchema);
     if (result.run.runId !== runId || result.run.status !== input.status) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
     return { runId: result.run.runId, status: result.run.status, ...(result.settlement ? { settlement: result.settlement } : {}) };
+  }
+
+  /**
+   * POO-409 W7 (POO-194 route A): one single-round-trip assistant settlement —
+   * the idempotent usage report plus the caller's terminal decision, so a
+   * deployment advertising the settlement contract no longer pays the separate
+   * finish round trip. The path owns the run identity and the body's usage
+   * names the same one, so no second identity can be smuggled past the schema.
+   *
+   * A deterministic refusal of the run's closure after the usage was banked
+   * arrives as 409 `run_finalized` carrying the settled acknowledgement in
+   * `details.assistantSettlement`: the report itself succeeded and replays
+   * idempotently, so the validated acknowledgement IS the answer and is
+   * returned instead of being lost. The request is never replayed to discover
+   * what happened — only a validated annex may bank the fact, anything else
+   * keeps failing and leaves the decision to the recovery path.
+   */
+  async settleAssistantRequest(
+    accessToken: string,
+    input: BillingAssistantSettlementInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<AdminSettleAssistantRunResponse> {
+    const body: BillingAssistantSettlementInput = { usage: input.usage, ...(input.status !== undefined ? { status: input.status } : {}) };
+    let result: z.infer<typeof AdminAssistantSettlementResponseSchema>;
+    try {
+      const response = await this.request<unknown>(
+        `/api/billing/assistant-requests/${encodeURIComponent(input.usage.runId)}/settlement`,
+        { method: 'POST', accessToken, body, signal: options?.signal },
+      );
+      result = this.readSuccessResponse(response, AdminAssistantSettlementResponseSchema);
+    } catch (error) {
+      const settled = error instanceof AdminError
+        && error.errorCode === 'run_finalized' && error.status === 409
+        ? readAssistantSettlementAcknowledgement(error.details?.assistantSettlement)
+        : undefined;
+      if (!settled) throw error;
+      result = settled;
+    }
+    if (result.settlement === 'pending') {
+      if (result.request?.requestId !== input.usage.requestId || result.receipt !== null) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
+      return { runId: input.usage.runId, requestId: input.usage.requestId, recorded: result.recorded, settlement: 'pending' };
+    }
+    if (result.resolution === 'platform_absorbed') {
+      if (result.request?.requestId !== input.usage.requestId || result.settlement !== 'no_charge' || result.receipt !== null) throw new AdminError('Admin resolution identity is invalid', 'SERVER_ERROR');
+      return {
+        runId: input.usage.runId, requestId: input.usage.requestId, recorded: result.recorded, settlement: 'no_charge', resolution: result.resolution,
+        ...(result.run ? { run: result.run } : {}),
+      };
+    }
+    if (result.receipt === null) throw new AdminError('requestId belongs to legacy usage', 'idempotency_conflict');
+    if (result.receipt.requestId !== input.usage.requestId) throw new AdminError('Admin response is invalid', 'SERVER_ERROR');
+    return {
+      runId: input.usage.runId,
+      requestId: result.receipt.requestId,
+      recorded: result.recorded,
+      ...(result.settlement ? { settlement: result.settlement } : {}),
+      ...(result.run ? { run: result.run } : {}),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -4446,7 +4597,12 @@ export class AdminClient {
     return getSafeAdminErrorMessage(errorCode, status);
   }
 
-  private readSafeErrorDetails(data: unknown): { retryAfter?: number; window?: SupportReportRateLimitWindow } | undefined {
+  private readSafeErrorDetails(data: unknown): {
+    retryAfter?: number;
+    window?: SupportReportRateLimitWindow;
+    assistantPreparation?: AssistantPreparationRejection;
+    assistantSettlement?: AssistantSettlementAcknowledgement;
+  } | undefined {
     if (!data || typeof data !== 'object') return undefined;
     const record = data as Record<string, unknown>;
     const nested = record.details && typeof record.details === 'object'
@@ -4466,10 +4622,28 @@ export class AdminClient {
     const window = SUPPORT_REPORT_RATE_LIMIT_WINDOWS.find(
       candidate => candidate === nested?.window || candidate === record.window,
     );
-    if (retryAfter === undefined && window === undefined) return undefined;
+    // POO-408 (POO-194 route A): a combined prepare that was refused before
+    // sending answers with the refusal receipt of THIS attempt. Only a receipt
+    // the contract defines is kept — an off-shape body is dropped, never
+    // trusted as evidence about the caller's own identity.
+    const preparation = nested?.assistantPreparation;
+    const assistantPreparation = preparation === undefined
+      ? undefined
+      : readAssistantPreparationRejection(preparation);
+    // POO-409 W7 (POO-194 route A): a settlement whose closure was refused
+    // after the fact still answers with the settled usage acknowledgement.
+    // Only an acknowledgement the contract defines is kept — the fact it just
+    // banked survives, and an off-shape body is never trusted as a receipt.
+    const settlement = nested?.assistantSettlement;
+    const assistantSettlement = settlement === undefined
+      ? undefined
+      : readAssistantSettlementAcknowledgement(settlement);
+    if (retryAfter === undefined && window === undefined && assistantPreparation === undefined && assistantSettlement === undefined) return undefined;
     return {
       ...(retryAfter !== undefined ? { retryAfter } : {}),
       ...(window !== undefined ? { window } : {}),
+      ...(assistantPreparation !== undefined ? { assistantPreparation } : {}),
+      ...(assistantSettlement !== undefined ? { assistantSettlement } : {}),
     };
   }
 

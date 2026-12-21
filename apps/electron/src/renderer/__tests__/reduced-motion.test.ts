@@ -26,17 +26,19 @@ describe('reduced-motion fallback in the renderer stylesheet', () => {
 })
 
 describe('the media query survives the workbench token extraction', () => {
-  it('extraction lifts only custom properties, never motion declarations', () => {
+  it('extraction lifts only custom properties, never real CSS declarations', () => {
     const style = createClientWorkbenchStyle(base, review)
-    // Real CSS properties in the adapter output (fontFamily, lineHeight, …)
-    // must stay free of motion declarations; `--transition-*` duration tokens
-    // are values, not declarations, and don't override the media query.
-    const propertyKeys = Object.keys(style).filter(key => !key.startsWith('--'))
-    expect(propertyKeys.length).toBeGreaterThan(0)
-    for (const key of propertyKeys) {
-      expect(key).not.toMatch(/transition|animation|scroll-behavior/)
+    // POO-434 安静纸面: the adapter publishes ONLY `--*` custom properties —
+    // fonts and radii inherit the theme — so no real CSS property (least of
+    // all a motion declaration) can leak from the design-system sources.
+    // `--transition-*` duration tokens are values, not declarations, and
+    // don't override the media query.
+    const keys = Object.keys(style)
+    expect(keys.length).toBeGreaterThan(0)
+    for (const key of keys) {
+      expect(key).toMatch(/^--/)
       expect(String(style[key as keyof typeof style])).not.toMatch(
-        /transition|animation:\s|scroll-behavior/)
+        /transition:|animation:\s|scroll-behavior:/)
     }
   })
 

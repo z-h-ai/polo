@@ -177,7 +177,9 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
       {appShell && (
         <StyledDropdownMenuItem onClick={appShell.onOpenSettings} data-testid="topbar-account-settings">
           <Settings className="h-3.5 w-3.5" />
-          {t("menu.settings")}
+          {/* POO-391 §2.2: the account-menu entry opens a page, not a dialog —
+              drop the ellipsis. The macOS native app menu keeps menu.settings. */}
+          {t("menu.accountSettings")}
         </StyledDropdownMenuItem>
       )}
       {canOpenPayment && (

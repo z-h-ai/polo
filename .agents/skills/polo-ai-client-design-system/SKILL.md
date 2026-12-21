@@ -33,11 +33,11 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 
 ## Sources
 
-- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `37acaa3a9a088ac7857c4dd3a2f8615f0b5b88834caa79c5eecf4e1b95ba1c64`
-- `.agents/skills/polo-ai-client-design-system/references/foundations.md` — authority; 本次原型提取与消费边界；明确确认/实现事实/待复看范围; SHA-256 `64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d`
-- `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css` — authority; b82fa1e5 基础样式，按最新原型逐字节提取；当前外层工作台样式维护源; SHA-256 `fe5bfc320c7345ee5f22c400c51dd9f69049b6a9090b286ee31de5f7b244a20a`
-- `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css` — authority; 导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费; SHA-256 `be4d7f7d4ae96ee18e06ce3976fc737fdaeefbdd29a479a31c1a4ff15f130a70`
-- `apps/electron/src/renderer/index.css` — implementation; 本轮工作树Renderer样式事实；不是发布版或新的产品设计授权; SHA-256 `d61c8c9178a9e17ab1f0f30120c26cfb33f796443e93043f93b040d31bbd1a3b`
+- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc`
+- `.agents/skills/polo-ai-client-design-system/references/foundations.md` — authority; 本次原型提取与消费边界；明确确认/实现事实/待复看范围; SHA-256 `51361d6e5946724ce6a8fd135f316cbf992d248b346135c87d231a815e2013fd`
+- `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css` — authority; b82fa1e5 基础样式，按最新原型逐字节提取；当前外层工作台样式维护源; SHA-256 `f5989b11a9d848ae4d0d5471b6bdb70ef9bf3c3a40e1a40990b343af84387c32`
+- `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css` — authority; 导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费; SHA-256 `bc79a2fd45716f24db61289bd1c286ab03069667534f580411a2ab8a37b89eb3`
+- `apps/electron/src/renderer/index.css` — implementation; 本轮工作树Renderer样式事实；不是发布版或新的产品设计授权; SHA-256 `c452a2bf2200a075b4d3a2934cc2785ed7c8446918aaf8b2d6911440d4eb2da6`
 - `docs/mvp-complete-flow-hifi/sources/g4-product.css` — implementation; POO-41 ef3528ef 历史冻结样式；不覆盖当前Spec; SHA-256 `fe62101ae60d6a11021f98af04e20b1eba97920eb41d7f49d4f9751dd6bb0218`
 - `docs/mvp-complete-flow-hifi/sources/g4-review-record.md` — implementation; 2026-08-11 历史冻结范围记录，非当前全页Acceptance; SHA-256 `56fdd07ddaf3f5525736b124cac3cdc14ecb6953703283f0a09730effdbd7843`
 - `docs/mvp-complete-flow-hifi/sources/renderer-index.css` — implementation; 01f4447c固定Renderer快照，只作历史比较; SHA-256 `964e3744691aeea9aa3f94f5084c4405a97ac046a0e8f348b13241fe4c2bbfaf`
@@ -47,18 +47,18 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - `.agents/skills/polo-ai-client-design-system/assets/components/circle-membership-feedback.js` — implementation; 原型共享行为脚本；生产须接真实状态/服务，不移植模拟结果; SHA-256 `b26fcc98fb62dc2d9ee91ddbed21a5bd83a23f830b9acea9028a40f747934808`
 - `.agents/skills/polo-ai-client-design-system/references/usage-playbook.md` — authority; 新需求实施流程手册：当前实现基线→真实组件→设计变量的复用顺序、当前基线与目标设计分层、范围外降级路径、Placeholder 规则、常见坑; SHA-256 `6c8a715d44d85323ba5195cb3fd54d88c64e8204c08821c232400017e2dc40da`
 - `.agents/skills/polo-ai-client-design-system/references/page-baselines.md` — authority; 页面/区域高保真基线索引：当前实现基线与目标设计模板分层、场景ID→打开方式→生产落点；覆盖缺口明确列出; SHA-256 `d08c242cd9d1af686e6b51b597661efcf0013ef06c3aad71eba14345ff34627b`
-- `.agents/skills/polo-ai-client-design-system/references/component-usage.md` — authority; 组件素材索引：playground 与基线画廊双通道可再生展示注册、生产落点、token 桥梁；非权威素材边界; SHA-256 `e5eb04beabff3dcf74c88e30ba0bbaee8459b288d536aa8f1bd5cd10b3cb570f`
-- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs` — implementation; 当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）; SHA-256 `11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c`
+- `.agents/skills/polo-ai-client-design-system/references/component-usage.md` — authority; 组件素材索引：playground 与基线画廊双通道可再生展示注册、生产落点、token 桥梁；非权威素材边界; SHA-256 `a11180e57ab10ed81c99b7eae8c7099c078a9eee08a49edef4e06860124c4a52`
+- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs` — implementation; 当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）; SHA-256 `b4ad068aa04c06e9575711572e76d3e7be3404a6682a33a04c27a9394d845652`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.scene-ids.config.mjs` — implementation; 场景清单 SSR 提取构建（ssr noExternal 全打包，单 cjs 输出）; SHA-256 `eff52dc6b1854c66cddd6242ad42735092cece0c77a2b197b160caf5e6b03252`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/scene-ids-runner.cjs` — implementation; happy-dom 下执行场景清单 SSR bundle，stdout 输出 JSON 行（只求值模块作用域，不渲染组件）; SHA-256 `4af8277faaf90e266f9a5051f5379d8abde722fb0f9c187f598fd969de9f2975`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/tsconfig.json` — implementation; 基线入口真实类型检查配置（继承 apps/electron tsconfig，检查器强制跑通）; SHA-256 `fe55756c85d43c98d8776a79b18188dc89dbe873ebf6eb9b5e79ffc8b3f6e0e4`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py` — implementation; 基线落位生成器：tsc→vite SSR 场景提取→浏览器单文件打包→落位 assets/source-baseline→manifest+统一入口；--out 保护非拥有目录；--check 校验真实输入指纹与输出逐字节再生; SHA-256 `d8aba68ef7555faec5e43035f5534caf43b8efd2db6fd5cae152920782e2788b`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.tsx` — implementation; 基线入口：Provider 栈+材质作用域+场景路由（?scene/#scene/pure），导出运行时场景 ID 清单供再生核对; SHA-256 `ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2`
-- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx` — implementation; 基线场景注册表（组件画廊/登录/工作台整页/首页/圈子/助手/设置注册表子页+未登录独立态）；清单由真实模块求值机制化提取，与运行时集合强一致; SHA-256 `3726b4358f54bca59b37641faff39e29384d04ed91f93e3dbc8592fa5f34f7b1`
+- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx` — implementation; 基线场景注册表（组件画廊/登录/工作台整页/首页/圈子/助手/设置注册表子页+未登录独立态）；清单由真实模块求值机制化提取，与运行时集合强一致; SHA-256 `52fb100d29bfdf8c95e9f3dce3bd99a8bed2612de2dec64276d5e7df5e1b84c1`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx` — implementation; 第二层组件画廊：三组生产组件卡复用 playground 注册渲染协议，真实变体切换+生产落点索引；布局 guard 只抑制自动聚焦滚动，用户滚动立即接管; SHA-256 `3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scene-ids.ts` — implementation; 场景清单提取入口：求值真实场景注册表模块并输出 ID/region/fullBleed JSON; SHA-256 `95ce8fbb7474bdb0fc408c7cc23ab6dd710f24374d794f896dea824e2b477b9f`
-- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx` — implementation; 受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）; SHA-256 `0e2062a7cd4d8c9d1a401dccc25c37a20c6d668acba052df7caae3db5a0dd206`
-- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css` — implementation; 基线浏览壳样式：@import renderer index.css + 本目录入口/场景/画廊的 Tailwind @source 扫描声明 + 仅基线文档的滚动覆盖; SHA-256 `3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6`
+- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx` — implementation; 受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）; SHA-256 `8f949c1420e6f2875ee53ad292d3f70bea1b6f96c1dfdb0ef942ee49e60d221c`
+- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css` — implementation; 基线浏览壳样式：@import renderer index.css + 本目录入口/场景/画廊的 Tailwind @source 扫描声明 + 仅基线文档的滚动覆盖; SHA-256 `0faa33102eb7bc98ef37c6ceb946abd26499219d2dc65020100e9377799ac9ad`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.html` — implementation; 基线 HTML 入口; SHA-256 `262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc`
 - `.agents/skills/polo-ai-client-design-system/references/native-reuse.md` — implementation; 当前实现复用范围与已确认设计范围分离；原生源码→任务内候选→预览/导出与环境入口; SHA-256 `69e13b588538b8b7238fb304f828d4b71b4667dfdee246812c0623d51c9bdc09`
 - `.agents/skills/polo-ai-client-design-system/references/style-usage.md` — implementation; 工作台与renderer样式体系、变量预览、原生消费和再生方法; SHA-256 `d7ac6b9c083eb57d3b667fcfe0ba1e5cdbbf2cd565923f9e4319b178a58093a1`
@@ -81,7 +81,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - `确认对话框` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css`: 明确原对象的确认/取消及失败恢复；用edge圆角/panel阴影，不以模拟按钮选择业务结果
 - `系统态与恢复` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css`: 准备/加载/错误/离线/失权/主动重试，各自保留真实事实和最小恢复操作
 - `浏览器交接` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css`: 只承接原对象并主动核对，不复制网页支付/管理，不自动重复业务写
-- `微透材质表面` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css`: data-client-material=light 且非 dark 才生效；canvas/list/reading/card/brand 表面加 24px blur，前景与 placeholder 实色，真禁用实色灰；缺标记回落既有不透明样式
+- `微透材质表面` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css`: data-client-material=light 且非 dark 才生效；POO-434 §13.15 安静纸面取代 24px blur 微透——canvas/list/reading/card/brand 表面改不透明 color-mix（blur 令牌 0px，backdrop-filter 声明保留），前景与 placeholder 仍实色，真禁用实色灰；缺标记回落既有不透明样式
 
 ## Themes and viewports
 
@@ -109,7 +109,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - 管理技能页面和Polo助手内部代码暂缓；真实助手UI继续复用Renderer，转译示意不能成为重写标准。
 - 仅产品页面可进入客户端；review-shell按钮、模拟结果、虚构账号金额订单及第三方应用内部内容不进入生产。
 - 未建立完整政策注册或生产parity绑定；来源/结构检查不证明execution_ready或业务验收。
-- POO-105微透材质只在data-client-material=light且非dark的作用域消费：表面用--client-material-*加24px blur，前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。
+- POO-105微透材质只在data-client-material=light且非dark的作用域消费：POO-434 §13.15 起表面为不透明 color-mix（blur 令牌 0px，不再 24px blur），前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。
 - 生产组件盘点读references/component-inventory.md（2026-10-18 dev@e7c0e6bd只读登记）：modules之外的renderer面仅为登记不获得设计授权；skill组件与生产落点交叉映射在清单§4，token桥梁为apps/electron/src/renderer/lib/client-workbench-style.ts；配套展示docs/reports/2026-10-18-polo-design-component-library.html非权威。
 
 ## Checks

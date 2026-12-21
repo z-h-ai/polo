@@ -11,6 +11,8 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useStore } from 'jotai'
+import { inputSettingsAtom } from '@/atoms/app-settings'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
@@ -36,6 +38,13 @@ export const meta: DetailsPageMeta = {
 
 export default function InputSettingsPage() {
   const { t } = useTranslation()
+
+  // POO-391 真机验收缺陷①: the mirror below must ride the AMBIENT jotai
+  // store (the <JotaiProvider> context store) — the production provider
+  // creates its own store, so a getDefaultStore() write lands in a different
+  // store the composers' useAtomValue readers never see. Same discipline as
+  // RightSidebarPane / use-browser-pane-events.
+  const store = useStore()
 
   // Auto-capitalisation state
   const [autoCapitalisation, setAutoCapitalisation] = useState(true)
@@ -66,21 +75,33 @@ export default function InputSettingsPage() {
     loadSettings()
   }, [])
 
+  // POO-391 U3: keep the shared `inputSettingsAtom` in step after each
+  // successful write so open composers react immediately. This page writes
+  // through the SAME input:set* handlers (which also broadcast
+  // `input:changed`), but the push listener is only wired once a composer
+  // has mounted — the direct mirror keeps the update deterministic here.
+  const mirrorInputSettings = useCallback((patch: Partial<{ autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }>) => {
+    store.set(inputSettingsAtom, { ...store.get(inputSettingsAtom), ...patch })
+  }, [store])
+
   const handleAutoCapitalisationChange = useCallback(async (enabled: boolean) => {
     setAutoCapitalisation(enabled)
     await window.electronAPI.setAutoCapitalisation(enabled)
-  }, [])
+    mirrorInputSettings({ autoCapitalisation: enabled })
+  }, [mirrorInputSettings])
 
   const handleSpellCheckChange = useCallback(async (enabled: boolean) => {
     setSpellCheck(enabled)
     await window.electronAPI.setSpellCheck(enabled)
-  }, [])
+    mirrorInputSettings({ spellCheck: enabled })
+  }, [mirrorInputSettings])
 
   const handleSendMessageKeyChange = useCallback((value: string) => {
     const key = value as 'enter' | 'cmd-enter'
     setSendMessageKey(key)
     window.electronAPI.setSendMessageKey(key)
-  }, [])
+    mirrorInputSettings({ sendMessageKey: key })
+  }, [mirrorInputSettings])
 
   return (
     <div className="h-full flex flex-col">

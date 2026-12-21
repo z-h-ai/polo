@@ -92,12 +92,13 @@ import {
 import { sourcesAtom } from '@/atoms/sources'
 import { skillsAtom } from '@/atoms/skills'
 import { projectCallableSkillsAtomFamily, projectCallableSkillsScopeKey } from '@/atoms/projectCallableSkills'
+import { notificationsEnabledAtom } from '@/atoms/app-settings'
 import { composerSkillAsLoadedSkill } from '@/components/ui/skill-mention-menu'
 import { extractBadges } from '@/lib/mentions'
 import { stripFailedOptimisticMessage } from '@/lib/send-failure'
 import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure } from '@/lib/send-failure-apply'
 import { handleCodedProjectLoss } from '@/components/projects/reconcile'
-import { getDefaultStore } from 'jotai'
+import type { getDefaultStore } from 'jotai'
 import {
   ShikiThemeProvider,
   PlatformProvider,
@@ -724,8 +725,12 @@ export default function App() {
   const [splashExiting, setSplashExiting] = useState(false)
   const [splashHidden, setSplashHidden] = useState(false)
 
-  // Notifications enabled state (from app settings)
-  const [notificationsEnabled, setNotificationsEnabled] = useState(true)
+  // Notifications enabled state (from app settings). POO-391 U2: mirrored in
+  // the window-level atom so a settings-page change applies to the
+  // notification path immediately — the value here is no longer a
+  // startup-time snapshot.
+  const notificationsEnabled = useAtomValue(notificationsEnabledAtom)
+  const setNotificationsEnabled = useSetAtom(notificationsEnabledAtom)
 
   // Sources and skills for badge extraction
   const sources = useAtomValue(sourcesAtom)
@@ -2072,6 +2077,20 @@ export default function App() {
     window.electronAPI.getAppTheme().then(setAppTheme)
   }, [appState, loadSessionsFromServer, resolveDefaultConnectionSlug, refreshAdminUser])
 
+  // POO-391 review-A (M1 multi-window): the notifications switch lives in the
+  // shared config, so another window's change must land here too — re-read it
+  // into the atom whenever THIS window regains focus (same single source as
+  // the app-ready hydration above). Listener is removed on unmount.
+  useEffect(() => {
+    const syncNotificationsOnFocus = () => {
+      window.electronAPI.getNotificationsEnabled().then(setNotificationsEnabled).catch(() => {})
+    }
+    window.addEventListener('focus', syncNotificationsOnFocus)
+    return () => {
+      window.removeEventListener('focus', syncNotificationsOnFocus)
+    }
+  }, [setNotificationsEnabled])
+
   // Subscribe to theme change events (live updates when theme.json changes)
   useEffect(() => {
     const cleanupApp = window.electronAPI.onAppThemeChange((theme) => {
@@ -2139,10 +2158,13 @@ export default function App() {
             )
             const notifySession = store.get(sessionAtomFamily(sessionId))
             if (notifySession && !notifySession.hidden && !settledCardedBrowser) {
+              // POO-391 U2: copy is composed here in the UI language
+              // (i18n.t — same reason as the question notification below: this
+              // subscription outlives language switches).
               const isAdminPrompt = effect.request.type === 'admin_approval'
               const promptBody = isAdminPrompt
-                ? `Admin approval required: ${effect.request.appName || effect.request.toolName}`
-                : `Permission required: ${effect.request.toolName}`
+                ? i18n.t('chat.adminApprovalRequiredNotification', { name: effect.request.appName || effect.request.toolName })
+                : i18n.t('chat.permissionRequiredNotification', { name: effect.request.toolName })
               showSessionNotification(notifySession, promptBody)
             }
             break

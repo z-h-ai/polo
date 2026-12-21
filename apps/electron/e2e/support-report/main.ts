@@ -2,7 +2,8 @@
  * POO-226 one-click feedback + diagnostics — native Electron E2E main process.
  *
  * Drives the REAL renderer (login page → AdminLoginStep, workbench →
- * GlobalSettingsSurface → AppSettingsPage / DiagnosticsSettingsPage, the
+ * GlobalSettingsSurface → AppSettingsPage / AboutSettingsPage (its
+ * DiagnosticsInfoSections carry the old diagnostics page's facts), the
  * ReportProblemDialog), the production preload, a local WsRpcServer with the
  * production core + system GUI handlers and the shipped support handlers
  * (`support:*`), the always-on diagnostic log (`initDiagEvents`) and the real
@@ -16,9 +17,9 @@
  *   summary, optional description); an anonymous submit gets a number; a
  *   refused one keeps the draft and retries on the same button.
  * - `settings` (OBS-FB-01/05): after a successful sign-in the settings
- *   surface lists the diagnostics page, the About card offers the same entry,
- *   the diagnostics page shows the device facts and its report entry opens the
- *   dialog as a signed-in user.
+ *   surface lists the「关于与帮助」page, its collapsed diagnostics section
+ *   shows the device facts and its report entry opens the dialog as a
+ *   signed-in user.
  * - `before-login-error` / `before-settings`: the same two flows against a
  *   renderer built from the baseline commit — no entry, no diagnostics page.
  *
@@ -91,7 +92,8 @@ const COPY = {
   settings: '设置',
   about: '关于',
   help: '需要帮助？',
-  diagnostics: '诊断',
+  /** POO-391: `settings.about.title` — the「关于与帮助」nav row + page title. */
+  aboutAndHelp: '关于与帮助',
   reachable: '可访问',
   storeReady: '正常',
   showInFolder: '在文件夹中显示',
@@ -772,17 +774,23 @@ async function runSettings(): Promise<void> {
   await setControl({ login: 'accept' })
   await signInThroughProductionUi()
 
-  // OBS-FB-05: the page is listed in the Polo settings and shows the facts.
-  await openSettingsSurface('app')
-  await waitForSelector('[data-testid="settings-item-diagnostics"]')
-  await scrollIntoViewByText(COPY.about)
-  // OBS-FB-01: the About card offers the same entry.
+  // OBS-FB-05: the diagnostics facts live on the「关于与帮助」page now (POO-391
+  // retired the dedicated diagnostics page and its nav row) — the page is
+  // listed in the Polo settings and shows the facts.
+  await openSettingsSurface('about')
+  await waitForSelector('[data-testid="settings-item-about"]')
+  // The facts are a collapsed section on the same page — expand it.
+  await waitForSelector('[data-testid="about-diagnostics-toggle"]')
+  await click('[data-testid="about-diagnostics-toggle"]')
+  await waitForSelector('[data-testid="about-diagnostics-body"]')
+  // OBS-FB-01: the page's help section offers the report entry.
+  await scrollIntoViewByText(COPY.reportProblem)
   await waitForSelector('[data-testid="settings-about-report-problem"]')
   await capture('01-settings-about-report-entry', {
-    object: SETTINGS_SURFACE, state: '打开设置 → 应用（关于）', role: SIGNED_IN, data: dataSignedIn,
+    object: SETTINGS_SURFACE, state: '打开设置 → 关于与帮助（诊断信息已展开）', role: SIGNED_IN, data: dataSignedIn,
     identity: surfaceIdentity,
     stateChecks: [
-      { selector: '[data-testid="settings-item-diagnostics"]', text: COPY.diagnostics },
+      { selector: '[data-testid="settings-item-about"]', text: COPY.aboutAndHelp },
       { selector: '[data-testid="settings-about-report-problem"]', text: COPY.reportProblem },
     ],
   })
@@ -824,14 +832,14 @@ async function runSettings(): Promise<void> {
     throw new Error(`Diagnostics log path differs from the throwaway directory: ${await textOf('[data-testid="diagnostics-diag-log-path"]')}`)
   }
   await capture('03-diagnostics-page', {
-    object: '设置 · 诊断页', state: '打开设置 → 诊断', role: SIGNED_IN, data: dataSignedIn,
+    object: '设置 · 关于与帮助（诊断信息）', state: '诊断深链 → 关于与帮助（诊断信息已展开）', role: SIGNED_IN, data: dataSignedIn,
     identity: surfaceIdentity,
     stateChecks: [
       { selector: '[data-testid="diagnostics-version"]', text: version },
       { selector: '[data-testid="diagnostics-connectivity"]', text: COPY.reachable },
       { selector: '[data-testid="diagnostics-credential-store"]', text: COPY.storeReady },
       { selector: '[data-testid="diagnostics-diag-log-path"]', text: 'diag.log' },
-      { selector: '[data-testid="diagnostics-report-problem"]', text: COPY.reportProblem },
+      { selector: '[data-testid="settings-about-report-problem"]', text: COPY.reportProblem },
     ],
   })
   // "Show in folder" reveals the log path and nothing else.
@@ -851,8 +859,9 @@ async function runSettings(): Promise<void> {
   }
   if (revealed.length !== 1 || revealed[0] !== diagLogPath) throw new Error(`Reveal hook received ${JSON.stringify(revealed)}`)
 
-  // The page's own entry opens the same dialog.
-  await click('[data-testid="diagnostics-report-problem"]')
+  // The page's report entry (the About page's help row — the old diagnostics
+  // page's dedicated button did not survive the merge) opens the same dialog.
+  await click('[data-testid="settings-about-report-problem"]')
   await assertPreviewAuthenticated()
   await typeTextarea('[data-testid="report-problem-message"]', description)
   const beforeSettings = (await readReports()).length
@@ -867,7 +876,7 @@ async function runSettings(): Promise<void> {
 
 async function assertNoEntry(): Promise<void> {
   const present = await evaluate<boolean>(`Boolean(document.querySelector(
-    '[data-testid="admin-login-report-problem"], [data-testid="settings-about-report-problem"], [data-testid="settings-item-diagnostics"], [data-testid="diagnostics-version"], [data-testid="report-problem-dialog"]'))`)
+    '[data-testid="admin-login-report-problem"], [data-testid="settings-about-report-problem"], [data-testid="settings-item-diagnostics"], [data-testid="settings-item-about"], [data-testid="about-diagnostics-toggle"], [data-testid="about-diagnostics-body"], [data-testid="diagnostics-version"], [data-testid="report-problem-dialog"]'))`)
   if (present) throw new Error('Baseline renderer already offers the report entry or the diagnostics page')
 }
 
@@ -975,8 +984,8 @@ async function run(): Promise<void> {
     rendererEntry: rendererHtmlPath,
     // POO-392: the floating GlobalSettingsSurface is retired — the settings
     // surface is now the singleton tab's body (SettingsTabContent), which
-    // renders the same AppSettingsPage/DiagnosticsSettingsPage etc.
-    productionUi: ['App', 'useOnboarding', 'OnboardingWizard', 'AdminLoginStep', 'SettingsTabContent', 'SettingsNavigator', 'AppSettingsPage', 'DiagnosticsSettingsPage', 'ReportProblemDialog'],
+    // renders the same AppSettingsPage/AboutSettingsPage (DiagnosticsInfoSections) etc.
+    productionUi: ['App', 'useOnboarding', 'OnboardingWizard', 'AdminLoginStep', 'SettingsTabContent', 'SettingsNavigator', 'AppSettingsPage', 'AboutSettingsPage', 'DiagnosticsInfoSections', 'ReportProblemDialog'],
     chain: ['production-renderer', 'production-preload', 'local-only-rpc', 'support-gui-handler', 'admin-client', 'diag-log', 'encrypted-credentials'],
   }))
   shutdownDiagEvents('e2e-complete')

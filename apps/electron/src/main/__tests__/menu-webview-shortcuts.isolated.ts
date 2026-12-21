@@ -15,13 +15,32 @@ const appOn = mock((name: string, handler: (...args: unknown[]) => void) => {
   appListeners.set(name, handlers)
 })
 const menuSetApplicationMenu = mock(() => {})
+// Captures every template handed to Menu.buildFromTemplate so tests can
+// assert on the built menu items (accelerators, visibility, clicks).
+const builtTemplates: Array<Record<string, unknown>[]> = []
+
+// POO-391 review-A H1: the zoom items' clicks route through the ui-zoom
+// executor — mocked here so the click assertions observe the calls.
+const stepZoomMock = mock((_direction: 'in' | 'out') => 0)
+const resetZoomMock = mock(() => 0)
 
 mock.module('electron', () => ({
   app: { on: appOn, isPackaged: true },
-  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: menuSetApplicationMenu },
+  Menu: {
+    buildFromTemplate: (template: Record<string, unknown>[]) => {
+      builtTemplates.push(template)
+      return {}
+    },
+    setApplicationMenu: menuSetApplicationMenu,
+  },
   shell: { openExternal: () => {} },
   BrowserWindow: { getFocusedWindow: () => focusedWindow },
   dialog: { showMessageBox: async () => ({ response: 0 }) },
+}))
+
+mock.module('../ui-zoom', () => ({
+  stepZoom: stepZoomMock,
+  resetZoom: resetZoomMock,
 }))
 
 mock.module('../logger', () => ({
@@ -29,11 +48,20 @@ mock.module('../logger', () => ({
   isDebugMode: false,
 }))
 
+// Review-B M3: a seam so the「检查更新」flow test can hold a check mid-flight.
+let checkForUpdatesImpl: (opts: unknown) => Promise<unknown> = async () => ({ available: false })
 mock.module('../auto-update', () => ({
   getUpdateInfo: () => ({ available: false, downloadState: 'idle', latestVersion: '0.0.0' }),
   installUpdate: async () => {},
-  checkForUpdates: async () => ({ available: false }),
+  checkForUpdates: (opts: unknown) => checkForUpdatesImpl(opts),
 }))
+// runMenuCheckForUpdates reads the persisted toggle through this dynamic import.
+mock.module('@polo-ai/shared/config', () => ({
+  getAutoUpdateEnabled: () => true,
+}))
+
+const { i18n, setupI18n } = await import('@polo-ai/shared/i18n')
+setupI18n()
 
 const { matchWebviewMenuShortcut, matchBrowserAreaShortcut, createApplicationMenu, setCanvasGuestShortcutWiring } = await import('../menu')
 const { RPC_CHANNELS } = await import('../../shared/types')
@@ -437,5 +465,114 @@ describe('POO-265 U6U7 r1: canvas guest / carrier-page area-shortcut dispatch (d
     handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
     expect(preventDefault).not.toHaveBeenCalled()
     expect(dispatched).toEqual([])
+  })
+})
+
+describe('POO-391 review-B M3: menu「检查更新…」in-flight gray-out and restore', () => {
+  /** The most recently built「检查更新」item (label identifies it). */
+  function latestUpdateMenuItem(): Record<string, unknown> {
+    for (const template of [...builtTemplates].reverse()) {
+      for (const menu of template) {
+        const submenu = menu.submenu as Array<Record<string, unknown>> | undefined
+        if (!Array.isArray(submenu)) continue
+        const item = submenu.find((it) =>
+          it.label === i18n.t('menu.checkForUpdatesEllipsis') || it.label === i18n.t('common.checking'))
+        if (item) return item
+      }
+    }
+    throw new Error('no「检查更新」item was built')
+  }
+
+  it('while a check runs the item is disabled「Checking...」, afterwards it restores enabled', async () => {
+    builtTemplates.length = 0
+    createApplicationMenu({} as never)
+    // rebuildMenu builds asynchronously (dynamic imports precede the build).
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const idle = latestUpdateMenuItem()
+    expect(idle.label).toBe(i18n.t('menu.checkForUpdatesEllipsis'))
+    expect(idle.enabled).toBe(true)
+
+    // Hold the check mid-flight; the menu must rebuild once with the grayed
+    //「Checking...」item BEFORE the outcome is known. (Holder object on
+    // purpose — a plain `let` never sees the async executor's assignment.)
+    const holder: { release: (() => void) | null } = { release: null }
+    checkForUpdatesImpl = () => new Promise((resolve) => {
+      holder.release = () => resolve({ available: false })
+    })
+    const click = idle.click as () => Promise<void>
+    const running = click()
+
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const inFlight = latestUpdateMenuItem()
+    expect(inFlight.label).toBe(i18n.t('common.checking'))
+    expect(inFlight.enabled).toBe(false)
+    // A re-click while in flight is a no-op (the guard returns early).
+    ;(inFlight.click as () => Promise<void>)()
+
+    // Finish the check: the outcome dialog resolves and a final rebuild
+    // restores the enabled「检查更新…」item.
+    holder.release?.()
+    await running
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const restored = latestUpdateMenuItem()
+    expect(restored.label).toBe(i18n.t('menu.checkForUpdatesEllipsis'))
+    expect(restored.enabled).toBe(true)
+  })
+})
+
+describe('POO-391 review-A H1: zoom menu accelerators', () => {
+  /** The submenu that contains the CmdOrCtrl+Plus zoom-in item. */
+  function zoomSubmenu(): Array<Record<string, unknown>> {
+    createApplicationMenu({} as never)
+    for (const template of builtTemplates) {
+      for (const menu of template) {
+        const submenu = menu.submenu as Array<Record<string, unknown>> | undefined
+        if (Array.isArray(submenu) && submenu.some((item) => item.accelerator === 'CmdOrCtrl+Plus')) {
+          return submenu
+        }
+      }
+    }
+    throw new Error('no submenu with a CmdOrCtrl+Plus item was built')
+  }
+
+  it('zoom-in uses a plain string accelerator, followed by a hidden CmdOrCtrl+= twin with the same click', () => {
+    const submenu = zoomSubmenu()
+    const index = submenu.findIndex((item) => item.accelerator === 'CmdOrCtrl+Plus')
+    const zoomIn = submenu[index]!
+    // Electron 39 accepts only strings — the previous array cast registered
+    // an empty keyEquivalent and every zoom-in shortcut was dead on macOS.
+    expect(typeof zoomIn.accelerator).toBe('string')
+    expect(zoomIn.accelerator).toBe('CmdOrCtrl+Plus')
+    expect(zoomIn.visible).toBeUndefined()
+
+    const twin = submenu[index + 1]!
+    expect(twin.accelerator).toBe('CmdOrCtrl+=')
+    expect(twin.visible).toBe(false)
+    // Same click: the twin is purely an extra accelerator registration.
+    expect(twin.click).toBe(zoomIn.click)
+  })
+
+  it('zoom-out and reset keep their string accelerators', () => {
+    const submenu = zoomSubmenu()
+    const zoomOut = submenu.find((item) => item.accelerator === 'CmdOrCtrl+-')!
+    const resetZoomItem = submenu.find((item) => item.accelerator === 'CmdOrCtrl+0')!
+    expect(typeof zoomOut.accelerator).toBe('string')
+    expect(typeof resetZoomItem.accelerator).toBe('string')
+  })
+
+  it('the three zoom clicks still route through the ui-zoom executor', () => {
+    stepZoomMock.mockClear()
+    resetZoomMock.mockClear()
+    const submenu = zoomSubmenu()
+    const zoomIn = submenu.find((item) => item.accelerator === 'CmdOrCtrl+Plus')! as { click: () => void }
+    const zoomOut = submenu.find((item) => item.accelerator === 'CmdOrCtrl+-')! as { click: () => void }
+    const resetZoomItem = submenu.find((item) => item.accelerator === 'CmdOrCtrl+0')! as { click: () => void }
+
+    zoomIn.click()
+    expect(stepZoomMock).toHaveBeenCalledWith('in')
+    zoomOut.click()
+    expect(stepZoomMock).toHaveBeenCalledWith('out')
+    resetZoomItem.click()
+    expect(resetZoomMock).toHaveBeenCalledTimes(1)
   })
 })

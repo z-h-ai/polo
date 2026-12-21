@@ -11,7 +11,6 @@ import {
   pinProject,
   recordProjectVisit,
 } from '@/lib/project-directory'
-import { tileColorForName } from '@/lib/project-visuals'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { setActiveProject } from '@/components/projects/projects-bus'
@@ -356,6 +355,15 @@ describe('POO-430 U2 — 问候语 hero', () => {
     // The static title and the space lead are gone.
     expect(screen.getByTestId('home-directory-title').textContent).not.toBe('首页')
     expect(screen.getByTestId('home-quick-access-section').textContent).not.toContain('和同事一起看资料、聊工作。')
+    // POO-434 裁定 A: the greeting is 26px semibold with quiet-paper metrics —
+    // line-height 1.25, no tightened tracking.
+    const greetingClass = screen.getByTestId('home-directory-title').className
+    expect(greetingClass).toContain('text-[26px]')
+    expect(greetingClass).toContain('font-semibold')
+    expect(greetingClass).toContain('leading-[1.25]')
+    expect(greetingClass).toContain('tracking-normal')
+    expect(greetingClass).not.toContain('leading-[1.08]')
+    expect(greetingClass).not.toContain('tracking-[')
   })
 
   it('无账号身份 → 只有问候语，无悬挂逗号', async () => {
@@ -396,6 +404,48 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(screen.getByTestId('home-continue-action').textContent).toBe('继续对话')
     // The enterprise member fallback (>1) rides the right side.
     expect(screen.getByTestId('home-continue-card').textContent).toContain('5 位成员')
+  })
+
+  it('复审 M6：已打开圆点在横卡里以流内兄弟落在文本与主按钮之间（shrink-0 + 卡片 gap 留距，不压按钮）', async () => {
+    installProjectDirectory([projectSummary('pj-continue', '连续项目')])
+    installSessions([
+      sessionMeta({
+        id: 's-real',
+        projectId: 'pj-continue',
+        name: '最近的会话',
+        preview: '最近的会话',
+        lastFinalMessageId: 'm1',
+        lastMessageAt: Date.now() - 2 * HOUR_MS,
+        createdAt: Date.now() - 3 * DAY_MS,
+      }),
+    ])
+    setActiveProject({
+      accountId: ACCOUNT_ID,
+      organizationProductSpaceId: CURRENT_ORG_ID,
+      organizationEnterpriseId: ORG_ENTERPRISE_ID,
+      projectId: 'pj-continue',
+      name: '连续项目',
+      myRole: 'member',
+    })
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-continue-card')).toBeTruthy())
+
+    const cardEl = screen.getByTestId('home-continue-card')
+    const dot = cardEl.querySelector('[data-testid="home-project-current"]')
+    expect(dot).toBeTruthy()
+    expect(dot?.className).toContain('bg-accent')
+    expect(dot?.className).toContain('ring-surface')
+    // In-flow sibling with shrink-0: the card's gap-[14px] keeps real spacing
+    // on both sides. The work cards' absolute corner spot (right-[44px]) is
+    // exactly ON the primary button in this horizontal layout — it must NOT
+    // reappear here.
+    expect(dot?.className).toContain('shrink-0')
+    expect(dot?.className).not.toContain('absolute')
+    expect(dot?.className).not.toContain('right-[44px]')
+    // Document order: text block → dot → right cluster (the button).
+    const actionButton = cardEl.querySelector('[data-testid="home-continue-action"]')
+    expect(actionButton).toBeTruthy()
+    expect(dot!.compareDocumentPosition(actionButton!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('无真实会话（atom 未加载/项目为空）：最后一行为空态文案，主按钮为「开始对话」，无成员兜底（memberCount=1）', async () => {
@@ -523,8 +573,8 @@ describe('POO-430 U2 — 继续上次横卡', () => {
   })
 })
 
-describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对话数 / 成员数）', () => {
-  it('tile 首字与背景色、已打开圆点在 tile 角上、purpose 空卡留等高空行、上次行有则显示无则不渲染', async () => {
+describe('POO-430 U2 — 工作卡新增行（简介行 / 上次行 / 对话数 / 成员数）', () => {
+  it('无 tile（POO-434 U2 项目不要图标）、purpose 空卡留等高空行、上次行有则显示无则不渲染', async () => {
     installProjectDirectory([
       projectSummary('pj-a', '资料库甲', { purpose: '区域销售资料' }),
       projectSummary('pj-b', '安控项目乙'),
@@ -547,12 +597,10 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     const cardB = screen.getAllByTestId('home-project-card')
       .find(candidate => candidate.getAttribute('data-product-space-id') === 'pj-b')!
 
-    // Tile: first character + the deterministic color.
-    const tileA = cardA.querySelector('[data-testid="home-project-tile"]')
-    expect(tileA?.textContent).toBe('资')
-    expect(tileA?.className).toContain(tileColorForName('资料库甲'))
-    const tileB = cardB.querySelector('[data-testid="home-project-tile"]')
-    expect(tileB?.textContent).toBe('安')
+    // POO-434 U2 (Q14-A): 项目不要图标 — no color tile on either card; the
+    // face is name + purpose + 上次行 + counts.
+    expect(cardA.querySelector('[data-testid="home-project-tile"]')).toBeNull()
+    expect(cardB.querySelector('[data-testid="home-project-tile"]')).toBeNull()
 
     // purpose: present on A, an equal-height EMPTY line on B (no text).
     expect(cardA.textContent).toContain('区域销售资料')
@@ -571,7 +619,7 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     expect(cardA.textContent).toContain('2 位成员')
   })
 
-  it('已打开项目：8px 圆点落在工作卡 tile 右上角（accent + surface 描边）', async () => {
+  it('已打开项目：8px 圆点落在工作卡右上角、避开 ⋯ 菜单（accent + surface 描边）', async () => {
     installProjectDirectory([
       projectSummary('pj-entered', '已进入项目'),
       projectSummary('pj-other', '其他项目'),
@@ -595,6 +643,12 @@ describe('POO-430 U2 — 工作卡新增行（tile / 简介行 / 上次行 / 对
     expect(dot).toBeTruthy()
     expect(dot?.className).toContain('bg-accent')
     expect(dot?.className).toContain('ring-surface')
+    // POO-434 U2: the dot moved OFF the (deleted) tile to the CARD's top-right
+    // corner — beside, never on top of, the ⋯ menu button (which occupies
+    // right-[10px..38px] top-[10px..38px]).
+    expect(dot?.className).toContain('right-[44px]')
+    expect(dot?.className).toContain('top-[20px]')
+    expect(cardEntered.querySelector('[data-testid="home-project-menu"]')).toBeTruthy()
     expect(cardOther.querySelector('[data-testid="home-project-current"]')).toBeNull()
   })
 })

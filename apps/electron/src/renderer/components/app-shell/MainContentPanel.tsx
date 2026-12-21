@@ -21,6 +21,7 @@ import { useAtomValue } from 'jotai'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlertCircle, CloudOff } from 'lucide-react'
+import { Spinner } from '@polo-ai/ui'
 import { Panel } from './Panel'
 import { MultiSelectPanel } from './MultiSelectPanel'
 import { useAppShellContext } from '@/context/AppShellContext'
@@ -45,10 +46,12 @@ import { SourceInfoPage, ChatPage } from '@/pages'
 import SkillInfoPage from '@/pages/SkillInfoPage'
 import { getSettingsPageComponent } from '@/pages/settings/settings-pages'
 import { resolveRenderableSettingsSubpage } from '../../../shared/menu-schema'
+import { DEFAULT_SETTINGS_SUBPAGE } from '../../../shared/settings-registry'
 import { AutomationInfoPage } from '../automations/AutomationInfoPage'
 import type { ExecutionEntry } from '../automations/types'
 import { automationsAtom } from '@/atoms/automations'
 import { SendResourceToWorkspaceDialog, type SendResourceType } from './SendResourceToWorkspaceDialog'
+import { SettingsPageBoundary } from '@/components/settings-page-boundary'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { subscribeActiveProject, getActiveProjectRaw } from '@/components/projects/projects-bus'
 import { ProjectConversationEmptyState } from '@/components/project-context/ProjectConversationEmptyState'
@@ -111,7 +114,7 @@ export function ProjectEntryHistoryErrorFace({ projectName, createOrigin, onRetr
       <button
         type="button"
         data-testid="project-entry-retry"
-        className="mt-[4px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+        className="mt-[4px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
         onClick={onRetry}
       >
         {t('project.entry.reloadHistory')}
@@ -342,17 +345,30 @@ export function MainContentPanel({
   // Settings navigator - uses component map from settings-pages.ts.
   // Bare `settings` route (subpage === null) means navigator-only view in compact mode;
   // PanelStackContainer hides the content panel entirely. On desktop the panel still
-  // mounts, so fall back to the App page so it isn't empty.
+  // mounts, so fall back to the default page so it isn't empty.
   if (isSettingsNavigation(navState)) {
-    const subpage = navState.subpage ?? 'app'
+    const subpage = navState.subpage ?? DEFAULT_SETTINGS_SUBPAGE
     // POO-121 fail-closed: pages hidden from the navigators (messaging is
     // still being iterated on; server is feature-flag gated) must not come
     // back through a direct deep link either — unlisted subpages render the
-    // default App page (same single source as the navigator filters).
+    // default page (same single source as the navigator filters).
     const SettingsPageComponent = getSettingsPageComponent(resolveRenderableSettingsSubpage(subpage))
     return wrapWithStoplight(
       <Panel variant="grow" className={className}>
-        <SettingsPageComponent />
+        {/* POO-391: lazy settings pages (React.lazy) resolve on first render.
+            POO-391 review-A: the local boundary keeps a failed lazy page inside
+            the panel instead of climbing to the root crash page. */}
+        <SettingsPageBoundary>
+          <React.Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center">
+                <Spinner className="text-lg text-muted-foreground" />
+              </div>
+            }
+          >
+            <SettingsPageComponent />
+          </React.Suspense>
+        </SettingsPageBoundary>
       </Panel>
     )
   }

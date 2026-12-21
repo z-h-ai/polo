@@ -41,6 +41,11 @@ mock.module('@/components/ui/HeaderMenu', () => ({
 const listMock = mock(async (): Promise<RememberedGrantGroup[]> => [])
 const deleteMock = mock(async (_scopeKey: string, _kind: string, _pattern: string) => ({ removed: true }))
 const toastErrorMock = mock((_message: string) => {})
+const getSettingsMock = mock(async (_workspaceId: string) => ({
+  permissionMode: 'ask' as const,
+  cyclablePermissionModes: ['safe', 'ask', 'allow-all'] as const,
+}))
+const updateSettingMock = mock(async (_workspaceId: string, _key: string, _value: unknown) => {})
 
 mock.module('sonner', () => ({
   toast: { error: toastErrorMock, success: mock(() => {}) },
@@ -99,15 +104,30 @@ Object.defineProperty(window, 'electronAPI', {
   value: {
     listRememberedGrants: listMock,
     deleteRememberedGrant: deleteMock,
+    getWorkspaceSettings: getSettingsMock,
+    updateWorkspaceSetting: updateSettingMock,
   },
 })
+
+// POO-391 review-B (H1): the page no longer receives the refresh channel via
+// the context — AppShell publishes it into the app-level atom. The context is
+// stubbed to the one member the mounted defaults section still reads (the
+// active workspace id); no Provider is needed.
+mock.module('@/context/AppShellContext', () => ({
+  useOptionalAppShellContext: () => ({ activeWorkspaceId: 'ws-1' }),
+}))
 
 const { cleanup, render, screen, waitFor, within } = await import('@testing-library/react')
 const userEvent = (await import('@testing-library/user-event')).default
 const { default: PermissionGrantsSettingsPage } = await import('../PermissionGrantsSettingsPage')
 
 function renderPage() {
-  return render(createElement(I18nextProvider, { i18n }, createElement(PermissionGrantsSettingsPage)))
+  return render(
+    createElement(I18nextProvider, {
+      i18n,
+      children: createElement(PermissionGrantsSettingsPage),
+    }),
+  )
 }
 
 function deleteButtons() {
@@ -122,6 +142,8 @@ beforeEach(async () => {
   listMock.mockClear()
   deleteMock.mockClear()
   toastErrorMock.mockClear()
+  getSettingsMock.mockClear()
+  updateSettingMock.mockClear()
 })
 
 afterEach(() => {
@@ -149,6 +171,26 @@ describe('PermissionGrantsSettingsPage (POO-425)', () => {
     expect(within(wechatRow).getByText('App data')).toBeTruthy()
     expect(within(wechatRow).getByText('WeChat')).toBeTruthy()
     expect(within(wechatRow).getByText('/Users/me/Library/Containers/com.tencent.xinWeChat')).toBeTruthy()
+  })
+
+  // POO-391 U7: the「AI 能自己做什么」defaults section mounts ABOVE the
+  // remembered grants and reads the active workspace's saved defaults.
+  it('mounts the permission-mode defaults section above the remembered grants', async () => {
+    renderPage()
+
+    const defaultsSection = await screen.findByTestId('permission-mode-default')
+    expect(getSettingsMock).toHaveBeenCalledWith('ws-1')
+
+    // Saved default「Ask」echoed by the radio cards (Explore / Ask / Execute).
+    const radios = Array.from(defaultsSection.querySelectorAll('button[role="radio"]'))
+    expect(radios).toHaveLength(3)
+    expect(radios[1]!.getAttribute('aria-checked')).toBe('true')
+
+    // Document order: the defaults section comes before「已记住的授权」.
+    const grantsTitle = screen.getByText('Remembered grants')
+    expect(
+      defaultsSection.compareDocumentPosition(grantsTitle) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
   })
 
   it('revoking a grant calls the channel and refreshes the list', async () => {

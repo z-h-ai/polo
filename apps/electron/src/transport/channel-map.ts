@@ -124,6 +124,10 @@ export const CHANNEL_MAP = {
   getDismissedUpdateVersion: invoke(RPC_CHANNELS.update.GET_DISMISSED),
   onUpdateAvailable: listener(RPC_CHANNELS.update.AVAILABLE),
   onUpdateDownloadProgress: listener(RPC_CHANNELS.update.DOWNLOAD_PROGRESS),
+  // POO-391 U6:「自动更新」toggle + manual download when it is off
+  getAutoUpdateEnabled: invoke(RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED),
+  setAutoUpdateEnabled: invoke(RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED),
+  downloadUpdate: invoke(RPC_CHANNELS.update.DOWNLOAD),
 
   // Release notes
   getReleaseNotes: invoke(RPC_CHANNELS.releaseNotes.GET),
@@ -595,6 +599,9 @@ export const CHANNEL_MAP = {
   showNotification: invoke(RPC_CHANNELS.notification.SHOW),
   getNotificationsEnabled: invoke(RPC_CHANNELS.notification.GET_ENABLED),
   setNotificationsEnabled: invoke(RPC_CHANNELS.notification.SET_ENABLED),
+  getNotificationSoundEnabled: invoke(RPC_CHANNELS.notification.GET_SOUND_ENABLED),
+  setNotificationSoundEnabled: invoke(RPC_CHANNELS.notification.SET_SOUND_ENABLED),
+  getNotificationSupport: invoke(RPC_CHANNELS.notification.GET_SUPPORT),
 
   // Error reporting (POO-222 K4)
   getErrorReportingEnabled: invoke(RPC_CHANNELS.errorReporting.GET_ENABLED),
@@ -607,10 +614,20 @@ export const CHANNEL_MAP = {
   setSendMessageKey: invoke(RPC_CHANNELS.input.SET_SEND_MESSAGE_KEY),
   getSpellCheck: invoke(RPC_CHANNELS.input.GET_SPELL_CHECK),
   setSpellCheck: invoke(RPC_CHANNELS.input.SET_SPELL_CHECK),
+  // POO-391 U3: main → renderer push so open composers pick up writes from
+  // settings pages (any window) and main-process resets immediately.
+  onInputSettingsChange: listener(RPC_CHANNELS.input.CHANGED),
 
   // Power settings
   getKeepAwakeWhileRunning: invoke(RPC_CHANNELS.power.GET_KEEP_AWAKE),
   setKeepAwakeWhileRunning: invoke(RPC_CHANNELS.power.SET_KEEP_AWAKE),
+
+  // POO-391 U5: launch-at-login (OS login-item registry; main process only)
+  getLaunchAtLogin: invoke(RPC_CHANNELS.launchAtLogin.GET),
+  setLaunchAtLogin: invoke(RPC_CHANNELS.launchAtLogin.SET),
+
+  // POO-391 U5: restore-default-settings (main-process key deletion + side effects)
+  resetSettingsDefaults: invoke(RPC_CHANNELS.settings.RESET_DEFAULTS),
 
   // Appearance settings
   getRichToolDescriptions: invoke(RPC_CHANNELS.appearance.GET_RICH_TOOL_DESCRIPTIONS),
@@ -623,6 +640,9 @@ export const CHANNEL_MAP = {
   setGenerativeUiInlineEnabled: invoke(RPC_CHANNELS.tools.SET_GENERATIVE_UI_INLINE_ENABLED),
   getGenerativeUiCanvasEnabled: invoke(RPC_CHANNELS.tools.GET_GENERATIVE_UI_CANVAS_ENABLED),
   setGenerativeUiCanvasEnabled: invoke(RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED),
+  // POO-391 U3: cached /api/capabilities remote-disable bits for the
+  // conversation page's capability toggles.
+  getCapabilityGates: invoke(RPC_CHANNELS.tools.GET_CAPABILITY_GATES),
 
   // Prompt caching & context
   getExtendedPromptCache: invoke(RPC_CHANNELS.caching.GET_EXTENDED_PROMPT_CACHE),
@@ -668,6 +688,11 @@ export const CHANNEL_MAP = {
   menuCopy: invoke(RPC_CHANNELS.menu.COPY),
   menuPaste: invoke(RPC_CHANNELS.menu.PASTE),
   menuSelectAll: invoke(RPC_CHANNELS.menu.SELECT_ALL),
+
+  // UI zoom (POO-391 U4) — persisted zoom truth in the main process
+  getUiZoomLevel: invoke(RPC_CHANNELS.uiZoom.GET),
+  setUiZoomLevel: invoke(RPC_CHANNELS.uiZoom.SET),
+  onUiZoomChange: listener(RPC_CHANNELS.uiZoom.CHANGED),
 
   // Browser pane management
   'browserPane.create': invoke(RPC_CHANNELS.browserPane.CREATE),

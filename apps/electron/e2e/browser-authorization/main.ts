@@ -188,7 +188,7 @@ async function main() {
     }
     assert((await bpm.getInstanceAsync(id))?.isVisible, 'native browser not visibly ready');
     const { apiKey: _unused, ...fixtureConnection } = adminNewApiConnection('authorization', origin + '/v1', ['deepseek-flash', 'glm-5.3-flash']);
-    let billing: ManagedBillingHooks = { beforeSend: async () => ({ providerCorrelation: { header: "X-Polo-Request-Id", nonce: crypto.randomUUID().replaceAll("-", "") }, assertCurrent() { }, complete: async () => { } }) };
+    let billing: ManagedBillingHooks = { beforeSend: async () => ({ providerCorrelation: { header: "X-Polo-Request-Id", nonce: crypto.randomUUID().replaceAll("-", "") }, assertCurrent() { }, stage: async () => { }, settle: async () => { } }) };
     const client = live ? new AdminClient(live.adminUrl) : undefined;
     if (live) {
         const options = () => ({ signal: AbortSignal.timeout(5000) });

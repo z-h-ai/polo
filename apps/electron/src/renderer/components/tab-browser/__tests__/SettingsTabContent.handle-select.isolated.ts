@@ -10,6 +10,7 @@ import {
   openTabsAtom,
   settingsTabSubpageAtom,
 } from '@/atoms/tab-browser'
+import { settingsRevealAtom } from '@/atoms/settings-navigation'
 import { DEFAULT_SETTINGS_SUBPAGE } from '../../../../shared/settings-registry'
 import {
   HOME_TAB_ID,
@@ -134,6 +135,31 @@ function installMatchMedia(): void {
 }
 
 describe('SettingsTabContent handleSelect branches (POO-392 复查 D)', () => {
+  it('review-B: a lingering reveal intent for「关于与帮助」is dropped once the selected subpage is no longer about', async () => {
+    const store = getDefaultStore()
+    // The first-entry race: the intent was written before the lazy「关于与帮助」
+    // chunk mounted, and the user has since landed on another category.
+    store.set(settingsRevealAtom, { subpage: 'about', section: 'diagnostics' })
+    render(createElement(Host))
+    await screen.findByTestId('navigator-stub')
+
+    await act(async () => {})
+
+    expect(store.get(settingsRevealAtom)).toBeNull()
+  })
+
+  it('review-B: the reveal intent is kept while「关于与帮助」is the selected subpage', async () => {
+    const store = getDefaultStore()
+    store.set(settingsTabSubpageAtom, 'about')
+    store.set(settingsRevealAtom, { subpage: 'about', section: 'diagnostics' })
+    render(createElement(Host))
+    await screen.findByTestId('navigator-stub')
+
+    await act(async () => {})
+
+    expect(store.get(settingsRevealAtom)).toEqual({ subpage: 'about', section: 'diagnostics' })
+  })
+
   it('a polo-scope row only writes settingsTabSubpageAtom — no hand-off, no route traffic', async () => {
     render(createElement(Host))
     await screen.findByTestId('navigator-stub')

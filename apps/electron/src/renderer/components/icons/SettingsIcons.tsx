@@ -6,25 +6,33 @@
  */
 
 import {
+  Bell,
   Building2,
+  Info,
   Keyboard,
+  LockKeyhole,
   MessageSquare,
   Palette,
   Server,
+  Settings,
   ShieldCheck,
   Stethoscope,
   Tag,
-  ToggleRight,
   UserCircle,
+  UserRound,
   Wrench,
 } from 'lucide-react'
 import type { SettingsSubpage } from '../../../shared/types'
 
 type IconProps = { className?: string }
 
-export const AppSettingsIcon = ({ className }: IconProps) => <ToggleRight className={className} />
+export const ProfileIcon = ({ className }: IconProps) => <UserRound className={className} />
+export const NotificationsSettingsIcon = ({ className }: IconProps) => <Bell className={className} />
+export const ConversationSettingsIcon = ({ className }: IconProps) => <MessageSquare className={className} />
+export const AboutIcon = ({ className }: IconProps) => <Info className={className} />
+export const AppSettingsIcon = ({ className }: IconProps) => <Settings className={className} />
 export const AccountSecurityIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
-export const PermissionGrantsIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
+export const PermissionGrantsIcon = ({ className }: IconProps) => <LockKeyhole className={className} />
 export const AppearanceIcon = ({ className }: IconProps) => <Palette className={className} />
 export const InputIcon = ({ className }: IconProps) => <Keyboard className={className} />
 export const ToolsSettingsIcon = ({ className }: IconProps) => <Wrench className={className} />
@@ -42,8 +50,12 @@ export const DiagnosticsIcon = ({ className }: IconProps) => <Stethoscope classN
  * (consistent with the Lucide names in `shared/menu-schema.ts`).
  */
 export const SETTINGS_ICONS: Record<SettingsSubpage, React.ComponentType<IconProps>> = {
+  profile: ProfileIcon,
   app: AppSettingsIcon,
   'account-security': AccountSecurityIcon,
+  notifications: NotificationsSettingsIcon,
+  conversation: ConversationSettingsIcon,
+  about: AboutIcon,
   'permission-grants': PermissionGrantsIcon,
   appearance: AppearanceIcon,
   input: InputIcon,

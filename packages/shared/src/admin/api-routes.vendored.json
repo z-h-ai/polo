@@ -342,6 +342,12 @@
       ]
     },
     {
+      "path": "/api/admin/operations/closing-audit/enterprises/[enterpriseId]/recover-libraries",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/admin/operations/closing-audit/enterprises/[enterpriseId]/refund-batches/[itemId]",
       "methods": [
         "POST"
@@ -748,6 +754,18 @@
       "path": "/api/admin/operations/observability/drill",
       "methods": [
         "POST"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/openviking/libraries",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/openviking/libraries/[resourceId]",
+      "methods": [
+        "DELETE"
       ]
     },
     {
@@ -1201,6 +1219,72 @@
       "path": "/api/auth/validate",
       "methods": [
         "OPTIONS",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/web-session/logout",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/web-session/renew",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/bind",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/callback",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/land",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/mock/authorize",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/mock/token",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/session",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/wechat/start",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/billing/assistant-requests",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/billing/assistant-requests/[runId]/settlement",
+      "methods": [
         "POST"
       ]
     },
@@ -2358,6 +2442,12 @@
       "path": "/api/me/product-spaces/[productSpaceId]/activations",
       "methods": [
         "GET"
+      ]
+    },
+    {
+      "path": "/api/me/wechat-identity/unbind",
+      "methods": [
+        "POST"
       ]
     },
     {

@@ -28,7 +28,21 @@ export interface ConfigDefaults {
   description: string;
   defaults: {
     notificationsEnabled: boolean;
+    /** POO-391: play a sound with desktop notifications (default true). */
+    notificationSoundEnabled: boolean;
+    /**
+     * POO-391: download updates in the background and install on quit
+     * (default true). Absent/false → check-only, manual install.
+     */
+    autoUpdateEnabled: boolean;
     colorTheme: string;
+    /**
+     * POO-391: persisted UI zoom level. Deliberately ABSENT by default —
+     * never-written means "system default 100%" and getUiZoomLevel() returns
+     * null; present values are Electron zoomLevels (decimal, 3-dp).
+     */
+    uiZoomLevel?: number;
+    /** POO-391: ships false now (was true) — the only default-value change. */
     autoCapitalisation: boolean;
     sendMessageKey: 'enter' | 'cmd-enter';
     spellCheck: boolean;

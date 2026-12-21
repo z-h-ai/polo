@@ -88,7 +88,9 @@ for (const from of ['home', 'app'] as const) {
 
     const user = userEvent.setup()
     await user.click(screen.getByTestId('topbar-account'))
-    await user.click(await screen.findByRole('menuitem', { name: i18n.t('menu.settings') }))
+    // POO-391 §2.2: the account-menu entry uses menu.accountSettings (the
+    // ellipsis-free label); the native app menu keeps menu.settings.
+    await user.click(await screen.findByRole('menuitem', { name: i18n.t('menu.accountSettings') }))
 
     // The settings tab is active and highlighted in the strip; the entry is
     // global — it never surfaces the assistant tab.
