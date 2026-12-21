@@ -38,17 +38,17 @@ digest 进证据 JSON。
 
 | UEV | 场景（scenarios/） | 单元 | 状态 | 真实输入 | 关键断言 |
 |---|---|---|---|---|---|
-| 05 | `pdf.ts::PDF_60P` | U4+U5 | implemented | 真实 ‹ › / 页码输入 40+Enter / 缩放 − ＋ 菜单点击 | 总页文本「/ 60」、跳 40、单画布、fit-width = 栏内宽−32（P2-6）、**− 步进严格小于 − 前（百分比 + canvas rect 同步）、＋ 步进严格回升**（复查口径修正） |
+| 05 | `pdf.ts::PDF_60P` | U4+U5 | implemented | 真实 ‹ › / 页码输入 40+Enter / 缩放 − ＋ 菜单点击 | 总页文本「/ 60」、跳 40、单画布、fit-width = 栏内宽−32（P2-6）、**− 步进：画布严格小于点击前基线（fitWidthRect，点击前采样，结案复查改1）+ 标签由「适合宽度」变数字百分比、＋ 步进严格回升**、**补 100% 档（恰为 100%、原始尺寸）与 适合整页 档（整页完整可见、无横向滚动、严格小于原始尺寸）**（复查弱点段） |
 | 06 | `pdf.ts::PDF_TOC` | U5 | implemented | 真实开关/条目点击 | 12 条书签、点条目跳第 7 页、60 页无目录开关 |
 | 07 | `pptx.ts::PPTX_CHROME` | U6a+U6b | implemented | 真实缩略图/开关点击；CJK 查询走桥 setter（sendInputEvent 无法注 CJK，ASCII 真实键入在 UEV-05 页码处覆盖） | 12 张缩略图、点第 3 张 → 3/12、搜「预算」→ 第 3/7 页、点命中 → `.polo-pptx-search-hit` 出现、关闭清高亮 |
-| 08 | `markdown-code.ts::MARKDOWN_OUTLINE` | U7 | implemented | 真实开关/条目点击 | 8 条标题、点击后**目标标题进入滚动容器可视区（完整可见）**——短文档可达口径，不假断言「滚到顶」（复查口径修正） |
+| 08 | `markdown-code.ts::MARKDOWN_OUTLINE` | U7 | implemented | 真实开关/条目点击 | 8 条标题、点击后**目标标题进入滚动容器可视区（完整可见）**——短文档可达口径，不假断言「滚到顶」（复查口径修正）、**点击前 scrollTop 快照且点击后严格增大**（复查弱点段：夹具在 900px 固定窗口下溢出滚动容器，跳最后一条必须真滚动） |
 | 09 | `markdown-code.ts::CODE_COPY` | U4+U8 | implemented | 真实点击复制 | 真实剪贴板 = 文件全文 + **CopyButton 真实成功信号**（aria-live「已复制」可见翻转 + 按钮 title 跟随——`code-preview-copy` 无 overlay-header-copied testid，复查口径修正） |
 | 10 | `preview-zoom.ts::PREVIEW_ZOOM` | U4+U9 | **partial** | 真实页签切换 | 内嵌代码查看器**无**缩放控件（U9 契约）+ `viewer-zoom` 家族与头部同源；**全屏放大分支未覆盖**（需带 tool-output 的夹具消息，见 §5） |
 | 11 | `find-gating.ts::FIND_GATING` | U3+U6b | implemented | 真实 ⌘F（sendInputEvent，经 Main before-input-event） | PDF 页签无 FindBar/面板；PPT 页签开搜索面板并聚焦输入；网页页签出 FindBar |
-| 12 | `legacy-office.ts::LEGACY_OFFICE` | U10 | implemented | 真实确认/取消点击 + 真实 IPC/引擎 | **按转换通道分流（复查口径修正）**：harness 无 `convertLegacyOffice` → 确认后 failed 面 + toast、页签不增、源文件不变、说明面按钮有去向；有转换通道的机器走真引擎链（新 .docx 页签 + **旧页签关闭之后**页签数守恒）；.ppt 同口径 + LibreOffice 分支等终端面或产品页签再读 |
+| 12 | `legacy-office.ts::LEGACY_OFFICE` | U10 | implemented | 真实确认/取消点击 + 真实 IPC/引擎（结案复查改3：harness 已接真转换通道） | **按转换通道能力分流**：本 harness 的 `convertLegacyOffice` 已接 server-core 真引擎链（产物落工作区 `legacy-office-converted/`、源只读）→ 确认后真转开新 .docx 页签 + **旧页签关闭之后**页签数守恒；无通道机器走产品 `!result` 路径 = failed 面、**不发 toast**（结案复查改2，原 toast 断言改 failed 面文案断言）、页签不增、源不变、说明面按钮有去向；.ppt 同口径（无 LibreOffice → unavailable 面）+ LibreOffice 分支等终端面或产品页签再读 |
 | 13 | `popout.ts::POPOUT_CARRIER` | U3/U5/U6b/U8 | implemented | carrier 内真实 DOM 点击 + 真实 ⌘F（carrier webContents） | carrier 内 PDF 翻页/缩放、PPT ⌘F 面板、代码复制全文 |
 | 14 | `i18n-narrow.ts::I18N_LANGS` | U11 | implemented | setLang(en\|ja) | 7 个新控件可访问名 = `t(key)`；en 头部无 CJK |
-| 15 | `i18n-narrow.ts::NARROW_25` | U4/U5/U6b | implemented | 真实分隔条 ArrowLeft 到 240px 地板；真实点击 | pptx：页码/缩放/关闭 rect 非零且不出栏右缘、缩略图开关已收缩、中键 compact、**胶囊 aria-label 承载完整页码**；**pdf 补腿（复查 ②-1）**：240px 地板下胶囊无「/ N」、缩放 mini（仅 −/+）、其余控件 rect 非零且可真实点击（› 翻页、− 步进、关闭） |
+| 15 | `i18n-narrow.ts::NARROW_25` | U4/U5/U6b | implemented | 真实分隔条 ArrowLeft 到 240px 地板；真实点击 | pptx：页码/缩放/关闭 rect 非零且不出栏右缘、缩略图开关已收缩、中键 compact、**胶囊 aria-label 承载完整页码**；**pdf 补腿（复查 ②-1）**：先等 `pdf-page-input`（真实查看器挂载信号——`pdf-viewer` testid 在 lazy 占位上就存在，结案复查改4），240px 地板下胶囊无「/ N」、缩放 mini（仅 −/+）、其余控件 rect 非零且可真实点击（› 翻页、− 步进、关闭） |
 | 16 | `gates.ts::RENDER_GATES` | U5/U6b/U10 | implemented | 真实页签打开稀疏大文件 | 101MB pdf → too-large 面；26MiB xlsx → **cannot-preview 面**（harness 文本通道对 xlsx 回 `unsupported`，产品走到底——复查口径修正；旧「文字版说明条 + 网格选择器」断言删除：前者在该 harness 永不出现，后者断言的是产品里不存在的元素）；新查看器 testid 全不出现、无 console error |
 
 ## 4. 跑法
@@ -70,11 +70,23 @@ POO449_SCENARIOS=UEV-15 bun apps/electron/e2e/poo449-pane-view/run.mjs
 
 ## 5. 已知环境限制（如实记录）
 
-- **harness 无 `convertLegacyOffice` 通道**（复查记录在案）：preload/main 不
-  携带该 IPC，UEV-12 的确认分支在本 harness 上按产品无结果路径断言
-  （failed 面 + toast、页签不增、源不变）；真引擎链（.docx 页签 + 页签守恒）
-  在携带转换通道的机器上自动生效——场景按 `window.electronAPI.
-  convertLegacyOffice` 的有无分流，两台机器都不看假通过。
+- **harness 已接真实转换通道**（结案复查改3，替换原「harness 无通道」记录）：
+  main 的 fixture-file 新增 `convertLegacyOffice`，直接调用 server-core 的
+  叶子模块 `convertLegacyOfficeFile`——生产 CONVERT_LEGACY_OFFICE handler 所
+  包的同一引擎链（LibreOffice → macOS textutil → SheetJS）。handler 本体依赖
+  HandlerDeps（sessionManager/platform/windowManager/工作区允许目录）本
+  harness 不具备，故接叶子而非整个 handler；边界对齐 handler：路径校验用本
+  harness 既有 `validateFilePath`，unsupported / failed / too-large + 封闭状
+  态集一致。preload 的 electronAPI 暴露同名通道，UEV-12 的确认→转换→新
+  .docx 页签→旧页签关闭整链在本 harness 真跑（status 保持 implemented）。
+  产物落工作区 `legacy-office-converted/`（随工作区在收尾时删除），源文件
+  只读。场景仍按 `window.electronAPI.convertLegacyOffice` 有无分流（能力探
+  测）：无通道机器走产品 `!result` 路径——failed 面、**不发 toast**（结案复
+  查改2：该分支的原 toast 断言在正确产品上永不出现，已改为 failed 面文案断
+  言）。
+- **转换通道的引擎依赖**：`.doc` 在 macOS 用自带 textutil（`/usr/bin/
+  textutil`）；`.xls` 用 SheetJS（仓库依赖 `xlsx`）；`.ppt` 仍需本机
+  LibreOffice（未装则 unavailable 面，是能力矩阵的设计行为）。
 - **legacy-deck.ppt 夹具**：需要本机装有**可用** LibreOffice
   （`tools/make-fixtures.py` 现在带 soffice 反向转换路线，探测到可用
   soffice 才生成）。本轮机器的 `/opt/homebrew/bin/soffice` shim 指向已被
@@ -152,7 +164,12 @@ POO449_SCENARIOS=UEV-15 bun apps/electron/e2e/poo449-pane-view/run.mjs
       DropdownMenu 路径）
 - [ ] 默认全集（全部 `implemented`：UEV-05/06/07/08/09/11/12/13/14/15/16）
 - [ ] `POO449_SCENARIOS=UEV-10` 显式跑（结果按 partial 记录）
+- [ ] **UEV-12 已接真通道（结案复查改3），验收机需 textutil（macOS 自带）**：
+      确认分支在本机真跑 server-core 引擎链——`.doc` 走 textutil、`.xls` 走
+      SheetJS；`.ppt` 的真转开分支（新 .pptx 页签）需另装可用 LibreOffice 并
+      补 `legacy-deck.ppt` 夹具，无 LibreOffice 时按 unavailable 面断言
 - [ ] 上述结果（含截图/证据 JSON）回填本目录；任何 FAIL 按门禁口径处置
 - [ ] 装有可用 LibreOffice 的机器：补 `legacy-deck.ppt` 夹具 +
       `legacy-office-converter.isolated.ts` 的集成分支 +
-      （若该机携带真实转换通道）UEV-12 的真引擎链
+      UEV-12 的 `.ppt` 真转开分支（harness 本体已携带转换通道，缺的只是该机
+      LibreOffice 与夹具）

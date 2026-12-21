@@ -46,7 +46,18 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
+import { LEGACY_OFFICE_CONVERT_LIMITS } from '@polo-ai/shared/utils'
 import { validateFilePath } from '@polo-ai/server-core/handlers'
+// POO-449 UEV-12 (结案复查改3): the REAL conversion pipeline. The full RPC
+// handler (CONVERT_LEGACY_OFFICE in server-core's files.ts) needs the
+// HandlerDeps bag (sessionManager/platform/windowManager/workspace allowed
+// dirs) this harness never stands up — but the converter itself is a LEAF
+// module the handler wraps, importable directly (its own docstring invites
+// exactly this for tests). The fixture-file channel below calls it with the
+// harness's validateFilePath (same discipline as the other file methods),
+// the handler's bounds (unsupported / too-large / closed status set) and
+// products into the harness workspace's legacy-office-converted/ dir.
+import { convertLegacyOfficeFile, legacyExtensionKind } from '../../../../packages/server-core/src/handlers/rpc/legacy-office-converter'
 import { encodeRpcErrorCodeInMessage, readRpcErrorCode } from '../../src/shared/rpc-error-bridge'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
@@ -663,6 +674,43 @@ async function fixtureFileChannel(method: string, args: unknown[]): Promise<unkn
     } catch {
       return { status: 'failed' }
     }
+  }
+  if (method === 'convertLegacyOffice') {
+    // UEV-12 (结案复查改3): the real engine chain (LibreOffice → macOS
+    // textutil → SheetJS), same bounds as the production handler: unknown
+    // extension → unsupported, path validation refusal / missing file →
+    // failed, over-cap → too-large, and the closed status set otherwise.
+    // The SOURCE is only ever read (convertLegacyOfficeFile stages its own
+    // private copy); products land in the harness workspace's
+    // legacy-office-converted/ dir — removed with the workspace at teardown,
+    // never beside the source. In-workspace also means the area manager's
+    // openFile scope resolver can open the product as a file tab.
+    const kind = legacyExtensionKind(path)
+    if (!kind) return { status: 'unsupported' }
+    let safePath: string
+    try {
+      safePath = await validateFilePath(path, previewScopeDirs())
+    } catch (validationError) {
+      console.warn(`fixture-file: convertLegacyOffice path validation refused: ${path}`, validationError instanceof Error ? validationError.message : validationError)
+      return { status: 'failed' }
+    }
+    const info = statSync(safePath, { throwIfNoEntry: false })
+    if (!info || !info.isFile()) return { status: 'failed' }
+    if (info.size > LEGACY_OFFICE_CONVERT_LIMITS.maxBytes) {
+      console.warn(`fixture-file: convertLegacyOffice file exceeds ${LEGACY_OFFICE_CONVERT_LIMITS.maxBytes} bytes: ${path}`)
+      return { status: 'too-large' }
+    }
+    const prefixed = (level: 'log' | 'warn' | 'error', args: unknown[]) =>
+      console[level]('[fixture-file:convertLegacyOffice]', ...args)
+    return await convertLegacyOfficeFile({
+      sourcePath: safePath,
+      outputDir: join(workspace!, 'legacy-office-converted'),
+      logger: {
+        info: (...args: unknown[]) => prefixed('log', args),
+        warn: (...args: unknown[]) => prefixed('warn', args),
+        error: (...args: unknown[]) => prefixed('error', args),
+      },
+    })
   }
   throw new Error(`fixture-file: unknown method ${method}`)
 }

@@ -188,6 +188,11 @@ export const NARROW_25: Scenario = {
     // inside the pane.
     await openFileTab(ctx, `${ctx.workspace}/fixtures/${FIXTURE_PDF_60P}`)
     await waitFor(ctx, '[data-testid="pdf-viewer"]')
+    // 结案复查改4: pdf-viewer's testid already exists on the lazy PLACEHOLDER
+    // — the real mount signal is the header's controlled page input (UEV-05
+    // waits on the same). Without it the two tier assertions below can empty-
+    // pass and the rect probe reads null — a timing-dependent false failure.
+    await waitFor(ctx, '[data-testid="pdf-page-input"]')
     const pdfFloorWidth = (await paneProbe(ctx)).width
     ctx.check('UEV-15(pdf)：打开 PDF 页签后右栏仍在地板宽', pdfFloorWidth >= 236 && pdfFloorWidth <= 246, { pdfFloorWidth })
     await ctx.capture('UEV-15-pdf-narrow-pane')

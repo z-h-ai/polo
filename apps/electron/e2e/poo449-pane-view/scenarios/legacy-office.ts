@@ -1,21 +1,28 @@
 /**
  * UEV-12 — legacy office conversion (U10), REAL IPC, engine per machine:
  *
- * 复查口径修正（P1-2 ④）: the harness's preload/main do NOT carry
- * `convertLegacyOffice` — with the channel absent the face's runConversion
- * gets no result and lands the FAILED face (plus the localized toast), by
- * design. The scenario probes the channel and splits:
- * - no converter (this harness): CONFIRM → failed face + toast, NO tab opens,
- *   the legacy tab STAYS, source untouched; the face's own button reaches the
- *   same failed face (取消不锁死 means the exit responds, not that a broken
- *   engine magically succeeds);
- * - converter present (a machine that stubs/backs the real IPC): the full
- *   chain — CONFIRM → converting face → new .docx tab, and the tab-count
- *   conservation reads only AFTER the legacy tab has closed (the close fires
- *   once the product open resolves — reading before it races the old tab);
- * - the .ppt leg: same split, and on a converter machine the LibreOffice
- *   branch waits for the terminal face OR the product tab before reading tabs
- *   (the spinner resolving is not the tab being open).
+ * 结案复查改3: the harness's fixture-file channel NOW carries the REAL
+ * converter — main wires server-core's leaf `convertLegacyOfficeFile` (the
+ * same engine chain the production CONVERT_LEGACY_OFFICE handler wraps:
+ * LibreOffice → macOS textutil → SheetJS), exposed through the preload's
+ * electronAPI as `convertLegacyOffice(path)`. Products land in the harness
+ * workspace's legacy-office-converted/ dir; the source is only ever read.
+ * On this harness the CONFIRM chain真跑: converting face → ok → new .docx
+ * tab → the legacy tab closes (the close fires once the product open
+ * resolves — the tab-count conservation reads only AFTER the legacy tab has
+ * closed; reading before it races the old tab).
+ *
+ * The scenario still probes the channel and splits, because the branches are
+ * machine capability, not fixtures:
+ * - converter present (this harness): the full chain; the .ppt leg lands the
+ *   documented unavailable face when LibreOffice is absent (textutil covers
+ *   .doc only) or the new .pptx tab when it is present;
+ * - no converter (a machine whose preload lacks the channel): CONFIRM → the
+ *   product's NO-RESULT path — 结案复查改2: `!result` sets the failed face
+ *   ONLY, it never toasts (the localized toast rides the has-result
+ *   statuses); NO tab opens, the legacy tab STAYS, source untouched; the
+ *   face's own button reaches the same failed face (取消不锁死 means the
+ *   exit responds, not that a broken engine magically succeeds).
  *
  * Run: POO449_SCENARIOS=UEV-12 bun apps/electron/e2e/poo449-pane-view/run.mjs
  */
@@ -30,7 +37,6 @@ import {
   domText,
   openFileTab,
   openTabs,
-  toasts,
   waitFor,
   waitForGone,
 } from './helpers'
@@ -52,7 +58,7 @@ const waitForConversionFace = async (ctx: Ctx, ms: number) => {
 
 export const LEGACY_OFFICE: Scenario = {
   id: 'UEV-12',
-  title: '老格式转换：.doc 确认 → 按转换通道能力分流（无通道=failed 面+toast；有通道=新 .docx 页签、旧页签关闭后守恒）；取消不打开；.ppt 同口径',
+  title: '老格式转换：.doc 确认 → 按转换通道能力分流（无通道=failed 面、不发 toast；有通道=真引擎链转开新 .docx 页签、旧页签关闭后守恒）；取消不打开；.ppt 同口径',
   unit: 'U10',
   status: 'implemented',
   async run(ctx) {
@@ -61,8 +67,10 @@ export const LEGACY_OFFICE: Scenario = {
     const beforeSize = statSync(docPath).size
     const tabsBefore = (await openTabs(ctx)).length
 
-    // 复查口径修正: the harness reality probe — absent preload channel ⇒ the
-    // product's no-result path (failed face + toast), asserted as such.
+    // 结案复查改3: this harness carries the REAL channel (fixture-file →
+    // server-core's convertLegacyOfficeFile), so the probe answers TRUE here
+    // and the full chain runs. The no-channel branch below stays for machines
+    // whose preload lacks the channel — capability split, not a fixture skip.
     const hasConverter = await ctx.js<boolean>('Boolean(window.electronAPI?.convertLegacyOffice)')
 
     // ── confirm branch ──────────────────────────────────────────────────────
@@ -77,16 +85,21 @@ export const LEGACY_OFFICE: Scenario = {
     await ctx.capture('UEV-12-converting-or-done')
 
     if (!hasConverter) {
-      // Harness reality: no convertLegacyOffice channel → the face's no-result
-      // path: failed face + localized toast, tabs untouched, source intact.
+      // No-channel reality: the face's NO-RESULT path (`!result` in
+      // LegacyOfficeConvertFace.runConversion) — failed face ONLY, tabs
+      // untouched, source intact. 结案复查改2: this branch NEVER toasts (the
+      // toast fires only on has-result statuses) — assert the failed FACE's
+      // copy instead of a toast that would never come.
       await ctx.until(async () => (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1, 15000)
       ctx.check('UEV-12（无转换通道）：确认后落到 failed 面（+重试/OS 退出口）', (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1, null)
       const failedTitle = await ctx.js<string>(`window.__harness.t('browserArea.file.legacy.failedTitle')`)
-      const toastSeen = await ctx.until(async () => {
-        const texts = await toasts(ctx)
-        return texts.some(t => t.text.includes(failedTitle))
-      }, 8000).catch(() => false)
-      ctx.check('UEV-12（无转换通道）：失败 toast 浮出', toastSeen === true, { failedTitle, toasts: await toasts(ctx) })
+      const failedBody = await ctx.js<string>(`window.__harness.t('browserArea.file.legacy.failedBody')`)
+      const failedFaceText = await domText(ctx, '[data-testid="browser-area-file-legacy-failed"]')
+      ctx.check(
+        'UEV-12（无转换通道）：failed 面文案为 failedTitle + failedBody（!result 分支只置面、不发 toast）',
+        Boolean(failedFaceText && failedFaceText.includes(failedTitle) && failedFaceText.includes(failedBody)),
+        { failedTitle, failedBody, failedFaceText: failedFaceText?.slice(0, 200) },
+      )
       const tabsNow = await openTabs(ctx)
       ctx.check('UEV-12（无转换通道）：没有新 .docx 页签', !tabsNow.some(t => t.title.toLowerCase().endsWith('.docx')), { titles: tabsNow.map(t => t.title) })
       ctx.check('UEV-12（无转换通道）：旧 .doc 页签保留', tabsNow.some(t => t.title === FIXTURE_LEGACY_DOC || t.title.endsWith('.doc')), { titles: tabsNow.map(t => t.title) })
@@ -174,7 +187,7 @@ export const LEGACY_OFFICE: Scenario = {
         await ctx.until(async () => (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1, 15000)
         ctx.check('UEV-12(.ppt)（无转换通道）：确认后落到 failed 面', (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1, null)
         ctx.evidence('UEV-12-ppt-no-channel', {
-          note: 'harness 的 preload/main 不携带 convertLegacyOffice（复查记录在案）：.ppt 分支的产品答案是无通道 failed 面；LibreOffice 能力矩阵（unavailable 面 / 真转开）需要在携带真实转换通道的机器上跑。',
+          note: '该机器的 preload/main 不携带 convertLegacyOffice（结案复查改3 后 harness 本体已接真实转换通道，此分支仅无通道机器可达）：.ppt 分支的产品答案是无通道 failed 面；LibreOffice 能力矩阵（unavailable 面 / 真转开）需要在携带通道的机器上跑（本 harness 即可，.ppt 夹具缺席时看 UEV-12-ppt-fixture-absent）。',
           pptFixture: true,
           hasConverter: false,
         })

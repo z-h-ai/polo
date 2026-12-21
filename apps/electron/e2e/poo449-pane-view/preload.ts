@@ -246,6 +246,12 @@ Object.assign(api, pcApi, pmApi, {
   readFileBinary: (path: string) => invoke('fixture-file', 'readFileBinary', [path]),
   readFileDataUrl: (path: string) => invoke('fixture-file', 'readFileDataUrl', [path]),
   extractDocumentText: (path: string) => invoke('fixture-file', 'extractDocumentText', [path]),
+  // UEV-12 (结案复查改3): the production-shaped conversion channel — the
+  // renderer's `window.electronAPI.convertLegacyOffice(path)` contract, with
+  // the real engine chain in main's fixture-file (server-core's
+  // convertLegacyOfficeFile). The channel's presence flips the face's
+  // has-converter branch so the confirm→converting→new-tab chain真跑.
+  convertLegacyOffice: (path: string) => invoke('fixture-file', 'convertLegacyOffice', [path]),
 })
 
 contextBridge.exposeInMainWorld('electronAPI', api)

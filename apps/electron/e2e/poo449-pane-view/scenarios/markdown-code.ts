@@ -9,7 +9,10 @@
  * SHORT — the last heading cannot scroll to the container top because there
  * is no content below it, so the honest reachable contract is「进入可视区」,
  * measured against the heading's nearest scrollable ancestor — NOT the pane
- * root, whose 48px header used to skew the math).
+ * root, whose 48px header used to skew the math). 复查弱点段: the click also
+ * must PROVE it scrolled — scrollTop is snapshotted before the click and the
+ * run fails unless it strictly increased (the fixture overflows the scroller
+ * of the fixed 900px window, so reaching the last heading has to move it).
  *
  * UEV-09: 示例代码.ts shows the unified copy button (code-preview-copy, the
  * shared CopyButton); a REAL click copies the FULL file text into the REAL
@@ -35,6 +38,25 @@ import {
 
 type Ctx = Parameters<Scenario['run']>[0]
 
+/** The markdown scroller's scrollTop, discovered the same way the in-view
+ * assertion walks it: the target (last) heading's nearest scrollable
+ * ancestor. Null = the walk found no scroller (the check records it). */
+const scrollerScrollTop = (ctx: Ctx) =>
+  ctx.js<number | null>(`(() => {
+    const pane = document.querySelector('[data-testid="file-preview-pane"]')
+    const headings = Array.from(pane?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? [])
+    const target = headings[headings.length - 1]
+    if (!target) return null
+    let scroller = target.parentElement
+    while (scroller && scroller !== document.body) {
+      const cs = getComputedStyle(scroller)
+      if (/(auto|scroll)/.test(cs.overflowY)) break
+      scroller = scroller.parentElement
+    }
+    if (!scroller || scroller === document.body) return null
+    return scroller.scrollTop
+  })()`)
+
 export const MARKDOWN_OUTLINE: Scenario = {
   id: 'UEV-08',
   title: 'Markdown 大纲：面板列各级标题，点击滚到容器顶（rect 断言）',
@@ -58,8 +80,20 @@ export const MARKDOWN_OUTLINE: Scenario = {
     // document): the target heading must END UP fully inside the scroll
     // container's visible area. REAL rect math against the heading's nearest
     // scrollable ancestor (the markdown scroller), NOT the pane root.
+    // 复查弱点段: a pre-click scrollTop snapshot + a strict「it moved」check —
+    // the in-view assertion alone would pass even on a click that never
+    // scrolled (a short document with the heading already visible). The
+    // fixture overflows the fixed 900px window's scroller, so jumping to the
+    // last heading MUST change scrollTop from the fresh-open 0.
+    const scrollTopBefore = await scrollerScrollTop(ctx)
     ctx.check('UEV-08 步骤：真实点击最后一条大纲项', await clickVisibleReal(ctx, '[data-testid^="markdown-outline-item-"]:last-of-type'), null)
     await new Promise(r => setTimeout(r, 900))
+    const scrollTopAfter = await scrollerScrollTop(ctx)
+    ctx.check(
+      'UEV-08：点击前 scrollTop 快照有变化（大纲跳转真实滚动了容器）',
+      Boolean(scrollTopBefore !== null && scrollTopAfter !== null && scrollTopAfter > scrollTopBefore),
+      { scrollTopBefore, scrollTopAfter },
+    )
     const inView = await ctx.js<{
       containerTop: number; containerBottom: number
       headingTop: number; headingBottom: number; headingText: string
