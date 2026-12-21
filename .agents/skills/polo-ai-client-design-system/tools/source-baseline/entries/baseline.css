@@ -40,6 +40,13 @@
 @source '../../../../../../apps/electron/src/main/auto-update.ts';
 @source '../../../../../../apps/electron/src/main/__tests__/auto-update-toggle.isolated.ts';
 @source '../../../../../../apps/electron/src/main/__tests__/auto-update-import-fresh-home.isolated.ts';
+/* POO-452 B2 U1 债务: U1 触碰的三个 WATCH 覆盖却无场景消费的路径（e2e 旅程
+   文档/读数库与 packages/ui 的 ESLint 配置——后者决定 no-nonstandard-shadows
+   白名单，本身就是设计输入）。Register per file: e2e/journeys 与 config 根
+   目录各含大量基线不消费的文件。 */
+@source '../../../../../../apps/electron/e2e/live-admin/journeys/README.md';
+@source '../../../../../../apps/electron/e2e/live-admin/journeys/apps-refactor-lib.ts';
+@source '../../../../../../packages/ui/eslint.config.mjs';
 
 /* Browsing-shell override, scoped to this baseline document only.
    The renderer ships `overflow: hidden` on html/body because the Electron
