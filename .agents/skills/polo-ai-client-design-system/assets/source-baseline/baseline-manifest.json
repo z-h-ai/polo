@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "e180e13e38371598c118f32334d74bbbcb4e74341ea6e4903fac877716ed02cc"
+    "entries/baseline.html": "2cb60dc209967cba6514f791b48ce605927080447c8feffcc4c670fb3bec3b3e"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "98405ed7f19bcf51e2c5f3e4d91761e681b517909e14c4db0cab9c399965fbc3",
+  "input_fingerprint": "7bdb04db5affa066220111b06bb04de5207f9fea0166bd3755a7c176edece927",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -1331,11 +1331,11 @@
       "packages/core/src/utils/debug.ts": "21ee44fc3a6a81de7c9e01d8d78403d6a4f926da483693dced5228e27434921a",
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
-      "packages/shared/dist/product-spaces/index.browser.mjs": "531aaa9ada7c4e85339ccca84681bf2232d730eca9f6fe3f1b42897cd59cfe30",
+      "packages/shared/dist/product-spaces/index.browser.mjs": "216a2bd894ea20e356a1586a43693c8a0f441556dedfa03bf523c5196cf69ecb",
       "packages/shared/package.json": "89f230b4245d253533cbbe298d5569528db4008c2949fc18c488da17c4da2be1",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
-      "packages/shared/src/admin/billing-runtime-contract.ts": "b64002c2ff36d45bc6096a1ec85d92401077e8633599958b456d0dd8f3658bc0",
+      "packages/shared/src/admin/billing-runtime-contract.ts": "50ad81e1a0f052bb828868f78036ac197c090dc12d745e231f7e7c67a46f3105",
       "packages/shared/src/admin/client-enterprise-contract.ts": "a5d085eff5dbc0eaa50a9f65b02f6376a4d240245561f51e46f2b3a45367399a",
       "packages/shared/src/admin/contract-codes.ts": "8bf58c21aec3ff2d696080746aa510e54086e1ac2ba5e49eb68359b8b1fe054d",
       "packages/shared/src/admin/failure-class.ts": "748428619722e79956efede518adced6419a3a5fbfca8374e6461fa9885bc0fd",
@@ -1346,9 +1346,9 @@
       "packages/shared/src/admin/project-prompts-contract.ts": "08358f6411f8bd352de3fec50dc6d3739e451e4a09feed8b15c91a1f30a840b6",
       "packages/shared/src/admin/project-skills-contract.ts": "95e49b42749acdd71b0208ea513ae55f4fd552e72f8d58a0c6bfe5b89cc6d169",
       "packages/shared/src/admin/provider-observation.ts": "19fd033e8f70a826e7b8a0f45ed7792dddc0c71c59daf23ac07cf39a7c830098",
-      "packages/shared/src/admin/schemas.ts": "32e78d19bd7f83df99f81873c4fb8e37faedbe07428b793a32b19e63bad38922",
+      "packages/shared/src/admin/schemas.ts": "9da9dec7632b351c9271a2783da55be2d5c89c0b4d3e887763bfab52f541b1a0",
       "packages/shared/src/admin/semver.ts": "8c11bbfa0f8865132d85f92200d2c201fe4973def507128619e0fd0046a215fe",
-      "packages/shared/src/admin/types.ts": "dd2686a0fc833ea46fdc93bc38f6fdc9ed8d363b1d7343edea00d5c3750c4524",
+      "packages/shared/src/admin/types.ts": "9f2261214c418c09135d52ab1847c18e0e30fdb478def6315fd7613fc99c70dc",
       "packages/shared/src/agent/host-llm-contract.ts": "6d222d233e34480cdcec90c69d6ded8482e46596253db70359493644798bb4f7",
       "packages/shared/src/agent/mode-types.ts": "7e4edb50b2a6e1b0047342ff291669ec2497810881b3caa2f4405e308b733343",
       "packages/shared/src/agent/thinking-levels.ts": "50b90506be40edbad0c70bf1427a4ef6ab66ee2864582dbb1c5fb444e3f18c0d",
@@ -1868,11 +1868,8 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "fc3518668f1b2cff40500e10af4fb2daed3b7438",
-    "head_dirty": [
-      "apps/electron/src/renderer/components/app-shell/AppShell.tsx",
-      "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts"
-    ],
+    "head": "62328f5ef75cab8ea3b57178a519dfad857d4fc9",
+    "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
