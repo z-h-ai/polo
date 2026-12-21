@@ -1,64 +1,92 @@
 /**
- * POO-439 — Polo's subprocess retry policy for model calls.
+ * POO-439 — Polo's pinned retry policy for model calls (ruling 2026-12-20).
  *
- * Two retry layers used to STACK:
- *  1. the provider SDK layer — pi-ai leaves `maxRetries` unset unless the
- *     settings say otherwise, so the OpenAI/Anthropic SDKs retry with their
- *     built-in default of 2 (408/409/429/5xx);
- *  2. the dialogue layer — pi-coding-agent's agent-session auto-continues a
- *     failed turn with its settings defaults (enabled, 3 attempts, 2s base).
+ * Two retry layers exist in the pi stack:
+ *  1. the MODEL-CALL layer — pi-coding-agent's streamFn reads
+ *     `settingsManager.getProviderRetrySettings().maxRetries` on EVERY model
+ *     request (sdk.js:203) and forwards it to the provider SDK's client
+ *     options; the OpenAI/Anthropic SDKs then retry 408/409/429/5xx with
+ *     their built-in 0.5s doubling backoff (openai client.js:434-439). These
+ *     retries happen BEFORE the first `message_end`, so the recovered answer
+ *     still reaches the user. This layer retries ON, pinned by Polo: at most
+ *     2 retries (≤3 requests, done within ~1.5s).
+ *  2. the CONVERSATION layer — pi-coding-agent's agent-session auto-continues
+ *     a failed turn after `agent_end` (agent-session.js:249/:1938, read via
+ *     `settingsManager.getRetrySettings()`; SDK defaults: enabled, 3
+ *     attempts, 2s base). In Polo's MAIN session the main process completes
+ *     the event queue on the FIRST `agent_end`, so a conversation-layer
+ *     retry's result is never delivered to the user — it only burns billing
+ *     admissions in the background and can delay the user's next message.
+ *     It is therefore pinned OFF for BOTH the main and the ephemeral
+ *     (mini-completion) session: one policy everywhere.
  *
- * Every model HTTP request (an SDK retry re-sends the request; a dialogue
- * retry re-runs the agent loop) opens a NEW billing admission through the
- * credential proxy, so one user-visible failure could occupy the in-flight
- * admission slot up to (1+3)×(1+2)=12 times. Convergence contract:
- * the DIALOGUE layer retries at most 2 times with a 0.5s base delay, and
- * the MODEL-CALL layer retries 0 times.
+ * Converged cost of one transient failure: at most 1 + 2 = 3 model HTTP
+ * requests within ~1.5s. Previously the two unpinned layers STACKED to
+ * (1+3)×(1+2)=12 requests over ~20s, and every request opened a new billing
+ * admission through the credential proxy.
  *
- * The overrides ride the session's settingsManager in MEMORY ONLY:
- * `applyOverrides` deep-merges into the in-memory settings without marking
- * fields modified, so nothing is ever written to the user's settings files.
- * The manager itself mirrors the SDK's implicit default
- * (`SettingsManager.create(cwd, agentDir)`), which keeps every pre-existing
- * setter-driven write path (setModel, setCompactionEnabled, …) on exactly
- * the same storage it used before — including the settings the SDK reads
- * for thinking-level resolution (deliberately untouched by POO-435).
+ * Why the two methods are PINNED on the instance instead of applyOverrides():
+ * the SDK's `applyOverrides` only merges into the in-memory `settings` view
+ * (settings-manager.js:256). `createAgentSession` without a resourceLoader
+ * builds its own DefaultResourceLoader and `reload()`s the settings BEFORE
+ * the session is constructed, and every later setter saves through
+ * `save()`, which recomputes the view from the files (settings-manager.js:335)
+ * — merged-in values were gone before the first request left. An own
+ * property on the instance shadows the prototype method, so `reload()` /
+ * `save()` / `setModel` / `set_auto_compaction` cannot lose the policy.
+ * Nothing is ever marked modified, so nothing is written to the user's
+ * settings files on disk either. The manager itself mirrors the SDK's
+ * implicit default (`SettingsManager.create(cwd, agentDir)`), which keeps
+ * every pre-existing setter-driven write path (setModel,
+ * setCompactionEnabled, …) on exactly the same storage it used before —
+ * including the settings the SDK reads for thinking-level resolution
+ * (deliberately untouched by POO-435).
  */
 import { SettingsManager } from '@mariozechner/pi-coding-agent';
 
-/** Retry fragment applied on top of whatever the user's settings carry. */
-export const POLO_DIALOGUE_RETRY_OVERRIDES = {
-  retry: {
-    enabled: true,
-    maxRetries: 2,
-    baseDelayMs: 500,
-    provider: { maxRetries: 0 },
-  },
+/**
+ * Polo's model-call layer policy: at most 2 provider-SDK retries. The retry
+ * DELAYS are the provider SDK's own default backoff (openai: 0.5s initial,
+ * doubling) — pi-ai forwards only `maxRetries`/`timeoutMs` to the client
+ * options (openai-completions.js), so no base-delay knob exists at this
+ * layer to pin.
+ */
+export const POLO_PROVIDER_MAX_RETRIES = 2;
+
+/**
+ * Polo's conversation-layer policy: OFF everywhere. The non-zero
+ * `maxRetries`/`baseDelayMs` are deliberate belt-and-braces: a regression
+ * that flips `enabled` back on degrades to Polo's bounded shape (2 × 0.5s)
+ * instead of the SDK's 3 × 2s, and the behavioural tests detect it via
+ * `auto_retry_start` events / request counts.
+ */
+export const POLO_CONVERSATION_RETRY_SETTINGS: {
+  enabled: boolean;
+  maxRetries: number;
+  baseDelayMs: number;
+} = {
+  enabled: false,
+  maxRetries: 2,
+  baseDelayMs: 500,
 };
 
 /**
  * Build the settingsManager both the main and ephemeral (mini-completion)
- * sessions receive. With no `agentDir` the SDK default agent directory is
- * used — byte-for-byte what createAgentSession's implicit default does.
+ * sessions receive, with the two retry methods pinned on the instance. With
+ * no `agentDir` the SDK default agent directory is used — byte-for-byte what
+ * createAgentSession's implicit default does.
  */
 export function createPoloRetrySettingsManager(cwd: string, agentDir?: string): SettingsManager {
   const settingsManager = SettingsManager.create(cwd, agentDir);
-  settingsManager.applyOverrides(POLO_DIALOGUE_RETRY_OVERRIDES);
+  // Pin the CONVERSATION layer: OFF (main + ephemeral), see above. Read
+  // again on every `agent_end` by the SDK, so the own property always wins.
+  settingsManager.getRetrySettings = () => ({ ...POLO_CONVERSATION_RETRY_SETTINGS });
+  // Pin the MODEL-CALL layer: keep the user's timeoutMs/maxRetryDelayMs
+  // choices live from the settings, pin only the retry count.
+  const readProviderRetrySettings = settingsManager.getProviderRetrySettings.bind(settingsManager);
+  settingsManager.getProviderRetrySettings = () => ({
+    ...readProviderRetrySettings(),
+    maxRetries: POLO_PROVIDER_MAX_RETRIES,
+  });
   return settingsManager;
-}
-
-/**
- * The in-flight-limit rejection (HTTP 409 + the `POLO_IN_FLIGHT_LIMIT`
- * sentinel from the credential proxy, POO-239) is a DEFINITIVE admission
- * verdict. Its localized copy ("Too many requests in progress…") happens to
- * match the dialogue layer's retryable-error regex, so Polo must cancel that
- * retry explicitly: every retry re-occupies an in-flight slot instead of
- * letting the user see the rejection immediately.
- * Matched verbatim like the renderer's trusted-channel sentinel matching
- * (chat-billing-error.ts) — no English-regex guessing.
- */
-const IN_FLIGHT_LIMIT_SENTINEL = 'POLO_IN_FLIGHT_LIMIT';
-
-export function isInFlightLimitRejection(errorMessage: string | undefined): boolean {
-  return typeof errorMessage === 'string' && errorMessage.includes(IN_FLIGHT_LIMIT_SENTINEL);
 }
