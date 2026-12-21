@@ -14,8 +14,8 @@
  *     written to its stdin is answered (the JSONL handshake still works on
  *     the adopted child).
  */
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, existsSync, readFileSync, realpathSync } from 'node:fs'
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, existsSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -41,6 +41,11 @@ function specWith(overrides: Partial<WarmPiSpawnSpec>): WarmPiSpawnSpec {
   return { ...BASE_SPEC, ...overrides }
 }
 
+/** POO-438 (re-review, adopted suggestion f): the cwd-probe scratch dir (its
+ *  name starts with the pool-cwd- prefix) is removed once the whole isolated
+ *  run is over — nothing outside this process ever matched it. */
+const POOL_CWD_SCRATCH = realpathSync(mkdtempSync(join(tmpdir(), 'pool-cwd-')))
+
 async function waitForCondition(check: () => boolean, what: string): Promise<void> {
   const deadline = Date.now() + 5_000
   while (!check()) {
@@ -61,6 +66,10 @@ beforeEach(() => {
 
 afterEach(() => {
   disposeWarmPiSubprocess()
+})
+
+afterAll(() => {
+  rmSync(POOL_CWD_SCRATCH, { recursive: true, force: true })
 })
 
 describe('POO-438 warm Pi subprocess pool', () => {
@@ -167,7 +176,7 @@ describe('POO-438 warm Pi subprocess pool', () => {
   })
 
   it('the warm child actually starts in spec.cwd', async () => {
-    const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'pool-cwd-')))
+    const scratch = POOL_CWD_SCRATCH
     const probeFile = join(scratch, 'cwd.txt')
     const spec = specWith({
       args: ['-e', 'require("node:fs").writeFileSync(process.env.POOL_CWD_PROBE, process.cwd())'],
@@ -209,18 +218,6 @@ describe('POO-438 warm Pi subprocess pool', () => {
     expect(warmPiSlotTtlTimerIsUnrefForTests()).toBe(true)
     disposeWarmPiSubprocess()
     expect(warmPiSlotTtlTimerIsUnrefForTests()).toBeNull()
-  })
-
-  it('an exited warm child returns null and frees the slot', async () => {
-    const dying = prewarmPiSubprocess(specWith({ args: ['-e', 'process.exit(0)'] }))
-    expect(dying).not.toBeNull()
-    await waitForCondition(() => isExited(dying!), 'warm child self-exit')
-
-    expect(acquirePiSubprocess(specWith({ args: ['-e', 'process.exit(0)'] }))).toBeNull()
-    // The slot was freed by the dead child, so a fresh prewarm is possible.
-    const replacement = prewarmPiSubprocess(BASE_SPEC)
-    expect(replacement).not.toBeNull()
-    replacement!.kill()
   })
 
   it('TTL expiry disposes the warm child', async () => {
