@@ -304,18 +304,23 @@ export function PanelStackContainer({
   )
   useRegisterDismissibleLayer(sidebarOverlayDismissibleLayer)
 
-  // POO-434 复审 S1: activating a category item INSIDE the floating overlay
-  // is a navigation — the transient overlay collapses right away (it stays
-  // mounted, so the sidebar keeps its state behind the slide-out). Capture
-  // phase on the overlay container only (the column form has no such
-  // handler), armed ONLY while the overlay is open (same shape as the
-  // outside-pointerdown effect); expand chevrons carry
-  // [data-no-dnd="true"] (LeftSidebar) and toggle in place WITHOUT closing.
-  // Portal content opened FROM the sidebar (menus, edit popovers) renders
-  // outside this DOM and never hits this.
+  // POO-434 复审 S1 + 第二轮复查（中）: activating a category NAVIGATION ROW
+  // inside the floating overlay is a navigation — the transient overlay
+  // collapses right away (it stays mounted, so the sidebar keeps its state
+  // behind the slide-out). The capture rides the overlay container (armed
+  // only while open, same shape as the outside-pointerdown effect) but the
+  // close is limited to the rows themselves: a button inside LeftSidebar's
+  // [role="navigation"] landmark. Blank areas, section headers and the
+  // account-menu trigger (which lives OUTSIDE that landmark — closing on it
+  // would leave its portal menu opening over an inert trigger) keep the
+  // overlay open; expand chevrons ([data-no-dnd="true"]) toggle in place;
+  // portal content opened FROM the sidebar renders outside this DOM and
+  // never hits this.
   const handleSidebarOverlayItemClick = useCallback((event: React.MouseEvent) => {
     if (!sidebarOverlayOpen) return
-    if ((event.target as Element | null)?.closest?.('[data-no-dnd="true"]')) return
+    const target = event.target as Element | null
+    if (!target?.closest?.('[role="navigation"] button')) return
+    if (target.closest('[data-no-dnd="true"]')) return
     onSidebarOverlayClose?.()
   }, [sidebarOverlayOpen, onSidebarOverlayClose])
 

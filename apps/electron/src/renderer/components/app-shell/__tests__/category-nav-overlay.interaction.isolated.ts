@@ -279,7 +279,7 @@ describe('PanelStackContainer floating category navigation overlay (POO-434 U3, 
     expect(dismissibleLayers).toHaveLength(0)
   })
 
-  it('复审 S1：点浮层里的分类项后浮层收起——chevron 展开与关闭态的点击不收', () => {
+  it('复审 S1 + 第二轮复查（中）：点浮层里的分类导航行才收起——账户菜单触发按钮、空白处、chevron、关闭态都不收', () => {
     const closeSpy = mock(() => {})
     const view = mountPanelStack({
       sidebarAsOverlay: true,
@@ -287,21 +287,45 @@ describe('PanelStackContainer floating category navigation overlay (POO-434 U3, 
       sidebarOverlayWidth: 220,
       onSidebarOverlayClose: closeSpy,
     })
+    const overlayEl = categoryOverlay()!
 
-    // A category item activation (any non-chevron click inside the open
-    // overlay) is a navigation — the transient overlay collapses.
+    // A category NAVIGATION ROW (a button inside LeftSidebar's
+    // [role="navigation"] landmark) is an activation — the transient overlay
+    // collapses.
+    const nav = document.createElement('div')
+    nav.setAttribute('role', 'navigation')
     const item = document.createElement('button')
     item.setAttribute('data-testid', 'category-item-probe')
-    categoryOverlay()!.appendChild(item)
+    nav.appendChild(item)
+    overlayEl.appendChild(nav)
     fireEvent.click(view.getByTestId('category-item-probe'))
     expect(closeSpy).toHaveBeenCalledTimes(1)
 
-    // An expand chevron ([data-no-dnd="true"], LeftSidebar's hover toggle)
-    // toggles in place — it must NOT close the overlay.
+    // The account-menu trigger lives OUTSIDE the navigation landmark
+    // (LeftSidebar's SidebarUserMenu): its click must keep the overlay open,
+    // or the portal menu would open over an inert trigger.
+    closeSpy.mockClear()
+    const accountTrigger = document.createElement('button')
+    accountTrigger.setAttribute('data-testid', 'sidebar-user-menu-trigger')
+    overlayEl.appendChild(accountTrigger)
+    fireEvent.click(accountTrigger)
+    expect(closeSpy).toHaveBeenCalledTimes(0)
+
+    // Blank areas of the overlay (padding, section headers) are not
+    // activations either.
+    closeSpy.mockClear()
+    const blank = document.createElement('div')
+    blank.className = 'section-header-probe'
+    overlayEl.appendChild(blank)
+    fireEvent.click(blank)
+    expect(closeSpy).toHaveBeenCalledTimes(0)
+
+    // An expand chevron ([data-no-dnd="true"], LeftSidebar's hover toggle,
+    // inside a nav row) toggles in place — it must NOT close the overlay.
     closeSpy.mockClear()
     const chevron = document.createElement('span')
     chevron.setAttribute('data-no-dnd', 'true')
-    categoryOverlay()!.appendChild(chevron)
+    item.appendChild(chevron)
     fireEvent.click(chevron)
     expect(closeSpy).toHaveBeenCalledTimes(0)
 
