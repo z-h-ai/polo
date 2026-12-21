@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "3c29504e0db6f910fc890d4f15745b5c530eb2a4d7339648db3e48a3e9be72cf"
+    "entries/baseline.html": "64484617072bf18b64a4ef7e6a66dae04ee2651353d33a1ee1933cdc680281ec"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
