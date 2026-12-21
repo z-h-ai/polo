@@ -18,6 +18,12 @@
  *   - a teardown (disposeForRestart / destroy) landing DURING the adopted
  *     handshake never cold-restarts: the child is killed, no second child
  *     appears, no prompt is sent and the send rejects (re-review must-fix 1);
+ *   - the SAME teardown for a session WITH history (config.session.sdkSessionId
+ *     → non-empty piSessionId at construction): chatImpl's resume-retry branch
+ *     must honour the teardown generation too — no second child, no prompt,
+ *     the send rejects (final re-review must-fix) — while a GENUINE failure
+ *     (generation unchanged, no teardown) still gets the existing one-shot
+ *     resume-retry and completes the turn;
  *   - the cold-start FALLBACK child failing its own handshake is killed too —
  *     no wedged child lingers as `this.subprocess` (re-review must-fix 2);
  *   - an empty pool spawns cold as usual (zero regression), adopted: false.
@@ -376,6 +382,148 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
 
   it('a destroy() DURING the adopted handshake rejects the send and never cold-restarts', async () => {
     await teardownMidHandshake('destroy')
+  })
+
+  /**
+   * POO-438 (final re-review must-fix): the SAME teardown scenario, but the
+   * session carries `sdkSessionId` — piSessionId is taken from it at
+   * construction, so any session with at least one turn qualifies. The
+   * handshake guard itself holds, yet chatImpl's resume-retry branch used to
+   * bypass it: the retry's own spawnSubprocess takes a FRESH generation
+   * snapshot, sees "unchanged" and cold-starts a replacement — the turn then
+   * runs on the disposed runtime and an orphan child lingers. Pinned outcome,
+   * identical to the no-history teardown above: the send REJECTS, exactly one
+   * init ever, no prompt, no second child.
+   */
+  async function teardownMidHandshakeWithHistory(mode: 'dispose' | 'destroy'): Promise<void> {
+    const probe = join(ROOT, `probe-teardown-history-${mode}.log`)
+    const marker = join(ROOT, `teardown-history-${mode}.marker`)
+    rmSync(marker, { force: true })
+    process.env.WARM_ADOPT_PROBE = probe
+    process.env.WARM_ADOPT_MARKER = marker
+    const spec = warmSpec(SILENT_FIRST_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
+    // The TEARDOWN — never the init bound — must be what ends this handshake.
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 5_000
+    const agent = new PiAgent(makeAgentConfig(SILENT_FIRST_SERVER, {
+      // A session with at least one turn: sdkSessionId non-empty →
+      // piSessionId non-null → chatImpl's resume-retry branch is reachable.
+      session: {
+        id: 'sess-1',
+        workspaceRootPath: ROOT,
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        sdkSessionId: 'sdk-history-session',
+      } as never,
+      sessionCallbackOwnerToken: 'unit-owner-token',
+    }))
+    stubCredentials(agent)
+    try {
+      let chatError: unknown = null
+      const events: Array<Record<string, unknown>> = []
+      const chatDone = (async (): Promise<void> => {
+        try {
+          for await (const event of agent.chat('unit prompt')) {
+            events.push(event as Record<string, unknown>)
+          }
+        } catch (error) {
+          chatError = error
+        }
+      })()
+      // The adopted child is silent on init: the handshake is PENDING here.
+      // Tear the runtime down mid-handshake (well inside the 5s bound).
+      await new Promise(resolve => setTimeout(resolve, 250))
+      expect(chatError).toBeNull()
+      if (mode === 'dispose') await agent.disposeForRestart()
+      else agent.destroy()
+      await chatDone
+
+      // The turn must FAIL (error/typed_error event per the harness above).
+      const surfacedFailure = chatError !== null
+        || events.some(event => event.type === 'error' || event.type === 'typed_error')
+      expect(surfacedFailure).toBe(true)
+      // NO second process: the retry branch's fresh generation snapshot must
+      // never let a replacement child appear on the disposed runtime.
+      expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(1)
+      // The turn never reached a model: no prompt on the torn-down runtime.
+      expect(probeLines(probe).some(msg => msg.type === 'prompt')).toBe(false)
+      // The adopted child did not survive as an orphan.
+      await waitForChildExit(warmChild!)
+      expect(isExited(warmChild!)).toBe(true)
+    } finally {
+      PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = previousBound
+      delete process.env.WARM_ADOPT_PROBE
+      delete process.env.WARM_ADOPT_MARKER
+    }
+  }
+
+  it('a disposeForRestart DURING the adopted handshake rejects a session WITH history and never cold-restarts', async () => {
+    await teardownMidHandshakeWithHistory('dispose')
+  })
+
+  it('a destroy() DURING the adopted handshake rejects a session WITH history and never cold-restarts', async () => {
+    await teardownMidHandshakeWithHistory('destroy')
+  })
+
+  /**
+   * POO-438 (final re-review, control): the generation comparison must NOT
+   * kill the LEGITIMATE resume-retry. A session WITH history whose FIRST
+   * attempt fails genuinely — a cold child wedged on init, NO teardown, so
+   * the generation is unchanged — still retries once and completes the turn
+   * on the second child.
+   */
+  it('a session WITH history still resumes via the existing retry when the failure is genuine (no teardown)', async () => {
+    const probe = join(ROOT, 'probe-retry-control.log')
+    const marker = join(ROOT, 'retry-control.marker')
+    rmSync(marker, { force: true })
+    process.env.WARM_ADOPT_PROBE = probe
+    process.env.WARM_ADOPT_MARKER = marker
+    const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
+    // Attempt 1 (cold spawn, no marker → silent) hits the bound; the retry
+    // child sees the marker and answers — the turn completes on it.
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 400
+    const agent = new PiAgent(makeAgentConfig(SILENT_FIRST_SERVER, {
+      session: {
+        id: 'sess-1',
+        workspaceRootPath: ROOT,
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        sdkSessionId: 'sdk-history-session',
+      } as never,
+      sessionCallbackOwnerToken: 'unit-owner-token',
+    }))
+    stubCredentials(agent)
+    try {
+      let chatError: unknown = null
+      const events: Array<Record<string, unknown>> = []
+      const chatDone = (async (): Promise<void> => {
+        try {
+          for await (const event of agent.chat('unit prompt')) {
+            events.push(event as Record<string, unknown>)
+          }
+        } catch (error) {
+          chatError = error
+        }
+      })()
+      await chatDone
+
+      // The legitimate retry completed the turn: no failure surfaced.
+      expect(chatError).toBeNull()
+      expect(events.some(event => event.type === 'error' || event.type === 'typed_error')).toBe(false)
+      expect(events.some(event => event.type === 'complete')).toBe(true)
+      // TWO children were started — the wedged first attempt (killed at the
+      // bound) and the retry — and the turn RAN on the retry child.
+      expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(2)
+      expect(probeLines(probe).some(msg => msg.type === 'prompt')).toBe(true)
+    } finally {
+      PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = previousBound
+      delete process.env.WARM_ADOPT_PROBE
+      delete process.env.WARM_ADOPT_MARKER
+      agent.destroy()
+    }
   })
 
   // POO-438 (re-review must-fix 2): the cold-start FALLBACK child failing its

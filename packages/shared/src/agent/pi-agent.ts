@@ -1025,6 +1025,16 @@ export class PiAgent extends BaseAgent {
    * Spawn the pi-agent-server subprocess and set up JSONL communication.
    */
   private async spawnSubprocess(): Promise<void> {
+    // POO-438 (re-review must-fix 1, hardened per the final note ①): snapshot
+    // the teardown generation at METHOD ENTRY — before ANY await. Credential
+    // resolution below (Copilot refresh / getPiAuth / invocation proxy) can
+    // yield; a destroy() landing in that same tick previously snapshot AFTER
+    // the teardown and the guard saw "unchanged", cold-starting a fallback on
+    // the disposed runtime and leaving the prewarmed child orphaned. From
+    // THIS line on, a teardown (destroy / disposeForRestart / reconnect /
+    // clearHistory …) changes the generation, so a handshake failure below is
+    // recognised as teardown-caused instead of triggering a cold restart.
+    const teardownGenerationAtHandshakeStart = this.subprocessTeardownGeneration;
     const runtime = getBackendRuntime(this.config);
     const piServerPath = runtime.paths?.piServer;
     if (!piServerPath) {
@@ -1122,13 +1132,9 @@ export class PiAgent extends BaseAgent {
       : null;
     // Set up ready promise BEFORE spawning — a child that dies within the
     // spawn window must find the reject handle already in place (the
-    // pre-POO-438 ordering, kept).
-    // POO-438 (re-review must-fix 1): snapshot the teardown generation NOW —
-    // the handshake window opens here. A teardown landing any time after this
-    // line (destroy / disposeForRestart / reconnect / clearHistory …) changes
-    // the generation, so a handshake failure below is recognised as
-    // teardown-caused instead of triggering a cold restart.
-    const teardownGenerationAtHandshakeStart = this.subprocessTeardownGeneration;
+    // pre-POO-438 ordering, kept). The teardown-generation snapshot this
+    // failure handler compares against was taken at method entry (above the
+    // credential awaits).
     const ready = this.beginSubprocessReady();
     const warmChild = warmProfile
       ? acquirePiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile })
@@ -4092,6 +4098,13 @@ export class PiAgent extends BaseAgent {
     }
     try {
       // Ensure subprocess is spawned and ready
+      // POO-438 (final re-review must-fix): snapshot the SAME teardown
+      // generation the handshake guard uses — BEFORE the attempt. A teardown
+      // landing during this attempt (destroy / disposeForRestart / reconnect /
+      // clearHistory …) increments it, and must stay recognisable below even
+      // though the RETRY's own spawnSubprocess takes a FRESH snapshot and
+      // would otherwise see "unchanged".
+      const teardownGenerationAtAttemptStart = this.subprocessTeardownGeneration;
       try {
         await this.ensureSubprocess();
       } catch (subprocessError) {
@@ -4100,6 +4113,17 @@ export class PiAgent extends BaseAgent {
 
         // If resume failed, clear and try fresh
         if (this.piSessionId && !options?.isRetry) {
+          if (this.subprocessTeardownGeneration !== teardownGenerationAtAttemptStart) {
+            // POO-438 (final re-review must-fix): the runtime was torn down
+            // WHILE this attempt was in flight. The resume retry below would
+            // cold-start a replacement child — its spawnSubprocess snapshots a
+            // FRESH generation and sees "unchanged" — and the turn would then
+            // execute on a runtime the session layer has discarded, leaving an
+            // orphan subprocess. Exactly what the handshake guard forbids:
+            // fail the turn through the normal subprocess-failure path instead
+            // (the failed child is already dead — the teardown killed it).
+            throw subprocessError;
+          }
           this.piSessionId = null;
           this.killSubprocess();
           this.clearSessionForRecovery();
