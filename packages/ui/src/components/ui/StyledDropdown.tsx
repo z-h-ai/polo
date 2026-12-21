@@ -15,6 +15,7 @@ import * as React from 'react'
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
 import { ChevronRightIcon } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 
 const SUPPORTED_HOVER_PREFIXES = ['bg-', 'text-', 'border-', 'ring-', 'opacity-']
 
@@ -47,8 +48,19 @@ export function mirrorHoverToOpenStateClasses(className?: string): string | unde
   return cn(...mirrored, className)
 }
 
-// Re-export raw primitives that need no styling
-const DropdownMenu = DropdownMenuPrimitive.Root
+/**
+ * Re-export raw primitives that need no styling.
+ *
+ * POO-449 U2: the ROOT alias is a function wrapper so CONTROLLED usages
+ * (`open === true`) register their one body layer into the nearest scope —
+ * the owner's dismiss runs `onOpenChange(false)`, the same call a user Esc
+ * produces. Uncontrolled usages (`open === undefined`) cannot be closed
+ * externally and register nothing, exactly as before.
+ */
+function DropdownMenu(props: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
+  useRegisterBodyLayer(props.open === true, () => props.onOpenChange?.(false), 'StyledDropdownMenu')
+  return <DropdownMenuPrimitive.Root {...props} />
+}
 const DropdownMenuSub = DropdownMenuPrimitive.Sub
 
 interface DropdownMenuTriggerProps extends React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger> {

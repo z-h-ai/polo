@@ -139,7 +139,9 @@ mock.module('@polo-ai/ui', () => {
   // .zip tab here still rides the classifier's own answer; no project file
   // tab is mounted in this suite).
   const isPreviewableFileName = () => true
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, usePlatform }
+  // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
+  const legacyOfficeKind = () => null
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

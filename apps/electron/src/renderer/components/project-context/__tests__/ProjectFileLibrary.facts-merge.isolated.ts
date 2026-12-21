@@ -62,6 +62,8 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
+    legacyOfficeKind: real.legacyOfficeKind,
     OfficePreview: () => null,
     OfficeTextVersion: () => null,
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),

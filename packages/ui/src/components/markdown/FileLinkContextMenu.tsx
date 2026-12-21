@@ -22,6 +22,7 @@ import * as ContextMenu from '@radix-ui/react-context-menu'
 import { Copy, Check, FolderOpen, Upload } from 'lucide-react'
 import { usePlatform, type PlatformActions } from '../../context/PlatformContext'
 import { useSaveToProject } from '../../context/SaveToProjectContext'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 import { cn } from '../../lib/utils'
 
 export interface FileLinkContextMenuProps {
@@ -180,6 +181,18 @@ export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps
     })
   }, [path, platform, scheduleCopyStateReset])
 
+  // POO-449 U2: the open fact registers with the surface owner. Radix's
+  // ContextMenu.Root is UNCONTROLLED-ONLY (an `open` prop is ignored), so
+  // `menuOpen` is a tracking mirror of Radix's notifications and a forced
+  // close works by REMOUNTING the root (key nonce) — the open portal
+  // unmounts in the same commit, exactly what a user Esc produces.
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [closeNonce, setCloseNonce] = useState(0)
+  useRegisterBodyLayer(menuOpen, () => {
+    setMenuOpen(false)
+    setCloseNonce((nonce) => nonce + 1)
+  }, 'FileLinkContextMenu')
+
   if (!canReveal && !canCopy && !saveActions) {
     // No action available (e.g. restricted web viewer without clipboard access):
     // render the anchor untouched so right-click falls back to the native menu.
@@ -188,7 +201,9 @@ export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps
 
   return (
     <ContextMenu.Root
+      key={closeNonce}
       onOpenChange={(open) => {
+        setMenuOpen(open)
         // Reset the outcome state whenever the menu goes away — the next open
         // must show the plain action label again.
         if (!open) {

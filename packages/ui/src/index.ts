@@ -27,6 +27,9 @@ export {
   useSaveToProject,
   type SaveToProjectEntryActions,
   type SaveToProjectEntryStatus,
+  BodyLayerScopeProvider,
+  useRegisterBodyLayer,
+  type BodyLayerScopeProviderProps,
 } from './context'
 
 // Chat components
@@ -280,6 +283,18 @@ export {
   type DismissibleLayerSnapshot,
   type DismissibleLayerType,
 } from './lib/dismissible-layer-bridge'
+
+// POO-449 U1: the body-layer registry + its React scope binding — the
+// "leaving the polo surface closes its body-level overlays" mechanism.
+export {
+  registerBodyLayer,
+  dismissBodyLayers,
+  listBodyLayers,
+  resetBodyLayersForTests,
+  POLO_SURFACE_SCOPE,
+  type BodyLayerScope,
+  type BodyLayerEntry,
+} from './lib/body-layer-registry'
 
 // Layout constants and hooks
 export {

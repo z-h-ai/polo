@@ -21,3 +21,9 @@ export {
   type SaveToProjectEntryActions,
   type SaveToProjectEntryStatus,
 } from './SaveToProjectContext'
+
+export {
+  BodyLayerScopeProvider,
+  useRegisterBodyLayer,
+  type BodyLayerScopeProviderProps,
+} from './body-layer-scope'

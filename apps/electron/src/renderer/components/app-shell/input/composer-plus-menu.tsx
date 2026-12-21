@@ -28,6 +28,10 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { FileText, NotebookPen, Paperclip, Plus } from 'lucide-react'
 
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import {
   ViewportPortal,
   useCloseOnViewportResize,
@@ -337,6 +341,10 @@ export function ComposerPlusMenu({
 
   const close = React.useCallback(() => onOpenChange(false), [onOpenChange])
 
+  // POO-449 U2: the flat panel (ViewportPortal body float) registers while
+  // open — the surface owner closes it through this component's own close.
+  useRegisterBodyLayer(open, close, 'ComposerPlusMenuPanel')
+
   // 分组数据：面板与抽屉共用 buildPlusSections（同一份行，规则 18）。
   const sections = React.useMemo(
     () => buildPlusSections({
@@ -488,6 +496,10 @@ export function ComposerPlusDrawer({
   const { t } = useTranslation()
 
   const close = React.useCallback(() => onOpenChange(false), [onOpenChange])
+
+  // POO-449 U2: the compact drawer registers while open (it ALSO rides the
+  // Drawer root's own registration — closing twice is a no-op).
+  useRegisterBodyLayer(open, close, 'ComposerPlusMenuDrawer')
 
   // 与宽窗同一份分组数据（buildPlusSections），行不可能漂移（规则 18）。
   const sections = React.useMemo(

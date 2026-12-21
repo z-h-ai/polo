@@ -2,6 +2,10 @@ import * as React from "react"
 import * as ContextMenuPrimitive from "@radix-ui/react-context-menu"
 import { CheckIcon, ChevronRightIcon, CircleIcon } from "lucide-react"
 
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from "@polo-ai/ui/context"
 import { cn } from "@/lib/utils"
 
 // Context for keyboard shortcut registration and menu control
@@ -12,12 +16,28 @@ const ContextMenuShortcutContext = React.createContext<{
   close: () => void
 } | null>(null)
 
+/**
+ * POO-449 U2: the CONTEXT-MENU family registers at the wrapper root. Radix's
+ * ContextMenu.Root is UNCONTROLLED-ONLY (the `open` prop exists on Sub, not
+ * Root), so a forced close works by REMOUNTING the root — a key nonce
+ * unmounts the open portal in the same commit, exactly what a user Esc
+ * produces. The optional `open` prop is a TRACKING prop: consumers that keep
+ * open state (from onOpenChange) key the registration with it; fully
+ * uncontrolled usages register nothing (same as before).
+ */
 function ContextMenu({
+  open,
   onOpenChange,
   ...props
-}: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
+}: React.ComponentProps<typeof ContextMenuPrimitive.Root> & { open?: boolean }) {
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  useRegisterBodyLayer(open === true, () => {
+    onOpenChange?.(false)
+    setCloseNonce((nonce) => nonce + 1)
+  }, "ContextMenu")
   return (
     <ContextMenuPrimitive.Root
+      key={closeNonce}
       data-slot="context-menu"
       onOpenChange={onOpenChange}
       {...props}

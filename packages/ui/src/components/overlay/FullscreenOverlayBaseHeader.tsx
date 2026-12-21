@@ -22,6 +22,7 @@ import {
   StyledDropdownMenuItem,
 } from '../ui/StyledDropdown'
 import { usePlatform } from '../../context/PlatformContext'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 import { cn } from '../../lib/utils'
 
 /** Structured type badge — tool/format indicator (e.g. "Read", "Image", "Bash") */
@@ -112,6 +113,24 @@ function FilePathBadge({ filePath }: FilePathBadgeProps) {
   // POO-179: menu actions localize; the file-manager name (Finder/Explorer)
   // and the real path stay as provided.
   const revealLabel = t('chat.showInFileManager', { fileManager: fileManagerName || 'Finder' })
+  // POO-449 U2: the badge carries TWO menus and BOTH register.
+  // - The left-click DROPDOWN (StyledDropdown's Radix Root, controlled-support)
+  //   is the reachable one — the right-click ContextMenu.Trigger sits above it
+  //   in an `asChild` chain whose DOM handler the non-DOM Root child drops.
+  //   Its `dropdownOpen` is a controlled mirror: the owner's close runs
+  //   `setDropdownOpen(false)`, the same call a user Esc produces.
+  const [dropdownOpen, setDropdownOpen] = useState(false)
+  useRegisterBodyLayer(dropdownOpen, () => setDropdownOpen(false), 'OverlayFilePathDropdownMenu')
+  // - The right-click menu's Radix Root is UNCONTROLLED-ONLY (an `open` prop
+  //   is ignored), so `menuOpen` mirrors Radix's notifications and a forced
+  //   close works by REMOUNTING the root (key nonce) — the open portal
+  //   unmounts in the same commit.
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [closeNonce, setCloseNonce] = useState(0)
+  useRegisterBodyLayer(menuOpen, () => {
+    setMenuOpen(false)
+    setCloseNonce((nonce) => nonce + 1)
+  }, 'OverlayFilePathContextMenu')
 
   const handleOpen = useCallback(() => {
     onOpenFileExternal?.(filePath)
@@ -167,9 +186,9 @@ function FilePathBadge({ filePath }: FilePathBadgeProps) {
 
   // Wrap: ContextMenu (right-click) wraps DropdownMenu (left-click) wraps the badge
   return (
-    <ContextMenu.Root>
+    <ContextMenu.Root key={closeNonce} onOpenChange={setMenuOpen}>
       <ContextMenu.Trigger asChild>
-        <DropdownMenu>
+        <DropdownMenu open={dropdownOpen} onOpenChange={setDropdownOpen}>
           <DropdownMenuTrigger asChild>
             {/* Badge that responds to left-click (dropdown) and right-click (context menu) */}
             <button

@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import type { ReactNode } from 'react'
 import { useStore } from 'jotai'
+import { BodyLayerScopeProvider, POLO_SURFACE_SCOPE } from '@polo-ai/ui'
 import { ClientHomeRouter } from '@/components/circles/ClientHomeRouter'
 import { useOptionalMemberCatalog } from '@/context/MemberCatalogContext'
 import { MemberCircleResourceProvider } from '@/context/MemberCircleResourceContext'
@@ -9,6 +10,7 @@ import { rightPaneSurfaceHiddenSuspendAtom } from '@/atoms/right-pane-suspension
 import { WebAppView } from './WebAppView'
 import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
+import { SurfaceLeaveDismiss } from './SurfaceLeaveDismiss'
 import { useTabShell } from '@/context/TabShellContext'
 import type { TabInstance } from '../../../shared/tab-browser-types'
 
@@ -124,9 +126,16 @@ export function TabContent({ renderPolo, renderSettings, onReauthenticateRequest
           {/* POO-205 §10: a project tab IS the assistant workspace for that
           project — the same singleton polo surface, rebound by the App-level
           active-tab effect to the tab's project. */}
-          <div className={poloSurfaceActive ? 'flex h-full min-h-0 flex-col' : 'hidden'}>
-            {renderPolo()}
-          </div>
+          {/* POO-449 U1: the polo surface's body-level overlays carry the
+          `polo-surface` scope — and ONLY this subtree does (home/settings
+          layers register unowned). The owner below closes them on the
+          surface's true→false edge. */}
+          <BodyLayerScopeProvider scope={POLO_SURFACE_SCOPE}>
+            <div className={poloSurfaceActive ? 'flex h-full min-h-0 flex-col' : 'hidden'}>
+              {renderPolo()}
+            </div>
+          </BodyLayerScopeProvider>
+          <SurfaceLeaveDismiss poloSurfaceActive={poloSurfaceActive} />
 
           {activeType === 'home' && <ClientHomeSurface onReauthenticateRequest={onReauthenticateRequest} />}
 
