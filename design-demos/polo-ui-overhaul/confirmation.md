@@ -1,0 +1,172 @@
+# POO-434「安静纸面」对比图出图方法（U0 现状图 / U1 新版图 / 最终版 after/）
+
+本目录存放第 1 批「安静纸面」的前后对比图。各批图用**完全相同**的方法生成，
+只改令牌/组件源再再生基线，因此像素差异可归因于对应单元的改动。
+
+## 出图方法
+
+用系统无头 Chrome（`--headless=new --remote-debugging-port`）+ 本目录 `capture.js`
+（Bun 原生 WebSocket 驱动的最小 CDP 客户端）打开设计规范当前实现基线
+`.agents/skills/polo-ai-client-design-system/assets/source-baseline/entries/baseline.html`
+的场景页（`?scene=<ID>&pure=1`，file:// 直接可开），以 `Emulation.setDeviceMetricsOverride`
+钉 1440×900 视口、`Emulation.setEmulatedMedia` 钉 `prefers-color-scheme`，等场景就绪后
+`Page.captureScreenshot`（clip + `captureBeyondViewport: true` 强制按当前 DOM 重新渲染）
+存为 PNG。
+
+深色**不走仓库代码开关**：`prefers-color-scheme: dark` 走产品 `ThemeProvider` 的
+system 分支（`window.matchMedia`，ThemeContext.tsx:99-104），与真机行为同一路径，
+浅色同理钉 `light`，两态都确定性。
+
+## 复现命令（仓库根）
+
+```bash
+# U0 现状图（改动前，基线 main@a2c10a926）
+bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/before --tag before-
+
+# U1 新版图（U1 令牌改动 + 基线再生完成后）
+bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/after-u1 --tag after-
+
+# 最终版 6 张（U4 回复卡/外壳 + 裁定 A/B 全部落地、基线再生完成后）
+bun design-demos/polo-ui-overhaul/capture.js --out-dir design-demos/polo-ui-overhaul/after --tag after-
+```
+
+可选参数：`--scenes home,chat,settings`、`--modes light,dark`、`--width/--height`。
+整页需求用大视口一次截（如 `--height 4000`），**不要滚动后截图**——无头 Chrome
+对滚动后截图会出空白，本工具从不滚动。
+
+## 场景映射（assets/source-baseline/baseline-manifest.json）
+
+| 输出名 | 场景 ID | 内容 |
+|---|---|---|
+| `*-home-*.png` | `workspace-home` | 工作台整页·首页路由（真实 TabShell + ClientHomeRouter） |
+| `*-chat-*.png` | `assistant-conversation` | ChatDisplay 会话流·正常态（App.tsx renderPolo 同装配） |
+| `*-settings-*.png` | `settings-app` | 设置注册表 app 子页 |
+
+## 令牌源变更后的再生链（U1→U6 实际执行顺序）
+
+改 `apps/electron/src/renderer/index.css`、两份规范 token CSS 等设计源后，除
+Plan U6 的 6 步命令外，还需两步再生 Skill 绑定（否则 `check_design_system.py`
+报 stale source / skill binding）：
+
+1. 把变更源的 SHA-256 更新进 canonical 模型
+   `docs/mvp-complete-flow-hifi/design-system.adoption.json`（只改 `sources[]`
+   里对应条目的 `sha256`，与 5d7dc8f44 等历史再生提交同一模式）；
+2. `python3 ~/.agents/skills/design-system-adopt/scripts/adopt.py
+   docs/mvp-complete-flow-hifi/design-system.adoption.json --repo . --output
+   .agents/skills/polo-ai-client-design-system --update`
+   —— 再生 `SKILL.md` 与 `references/design-system.json`（两者只能由该工具生成）；
+3. 再按序重跑 `build_review.py`（消费 SKILL.md 摘要）→ `build.py` →
+   `check_design_system.py` → `build.py --check`，四者全绿。
+
+## 与理想方法的偏离（均为基线既有缺口，截图工具侧绕开，未改任何仓库文件）
+1. **`workspace-assistant-tab` 场景不可复现**：其 Polo 标签页要等
+   `TabShellProvider` 异步 hydrate 后 `openApp`（scenes.tsx 的
+   `NavigateOnceToPoloTab`），与 restore 重置存在竞争，同一 URL 多次运行
+   「Polo 标签页是否处于激活态」结果不一致。对话页改用直接挂载的
+   `assistant-conversation` 场景（同一真实 ChatDisplay 装配，稳定）。
+2. **文档期 shim**：playground mock 的 `electronAPI` 缺 `onMenuCloseTab`
+   （TabShell.tsx:304 直调，基线生成时未做浏览器运行时验证），场景 React 树
+   会崩。`capture.js` 用 `Page.addScriptToEvaluateOnNewDocument` 在页面脚本前
+   拦截 `window.electronAPI` 赋值，把缺失的 `onMenu*` 订阅补成 no-op（返回
+   退订函数）。只补交互监听，不改视觉路径。
+3. **首页项目区显示「无法加载项目」**：基线 fixtures 未覆盖 `pm:listProjects`
+   （HomePage 项目数据源），属既有 fixture 缺口。before/after 条件一致，不影响
+   令牌对比。
+4. **Shiki 高亮警告**：生成 bundle 内 `__VITE_PRELOAD__ is not defined`，代码块
+   无高亮着色，为基线既有问题，before/after 条件一致。
+
+## 文件
+
+- `capture.js` — 截图工具（唯一手工维护文件）
+- `before/` — U0 现状图 6 张（1440×900 PNG）
+- `after-u1/` — U1 新版图 6 张（同一方法）
+- `after-u2/` — U2 首页落位后首页浅/深 2 张（同一方法）
+- `after/` — 最终版 6 张（U4 + 裁定 A/B 全部落地后，同一方法）
+
+## 最终版（after/）再生与目检记录（U4/U6，2026-12-20）
+
+再生链（Plan U6 顺序 + confirmation.md 绑定刷新，全部 exit 0）：
+
+1. `bun run --cwd packages/shared build`
+2. `python3 .agents/skills/polo-ai-client-design-system/tools/build-token-preview.py`
+3. 绑定刷新：本轮唯一哈希变化的绑定源是 `docs/client-journey-review/spec.md`
+   （U6 追加 §13.15「安静纸面」），把新 SHA-256 更新进
+   `docs/mvp-complete-flow-hifi/design-system.adoption.json` 后跑
+   `python3 ~/.agents/skills/design-system-adopt/scripts/adopt.py
+   docs/mvp-complete-flow-hifi/design-system.adoption.json --repo . --output
+   .agents/skills/polo-ai-client-design-system --update`（再生 SKILL.md 与
+   references/design-system.json，各只变一行哈希）；
+4. `env VITE_BIN="$PWD/node_modules/.bin/vite" POLO_ELECTRON_ROOT="$PWD" python3 docs/mvp-complete-flow-hifi/tools/build_review.py`
+5. `python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py`（35 场景落位）
+6. `python3 docs/mvp-complete-flow-hifi/tools/check_design_system.py` → exit 0
+7. `python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py --check` → exit 0
+
+逐张目检结论（对照 Plan UIO1-01/02/07/09/11）：
+
+- `after-home-light.png`：暖白纸底、墨黑字；三步上手卡白面细边无阴影；顶栏实色平涂、
+  首页页签白片无阴影；问候语 26px 半粗、行高 1.25 无紧排（UIO1-01/07/11 ✓）。
+  项目区「无法加载项目」为基线 fixtures 既有缺口（见下「偏离」第 3 条），before/after 条件一致。
+- `after-home-dark.png`：暖黑底，卡片暗面细边，层级清楚、文字可读（UIO1-02 ✓）。
+- `after-chat-light.png`：回复白卡（`--surface`）加一条细边，无阴影/发光/渐变；
+  用户消息气泡不变（UIO1-09 ✓）。
+- `after-chat-dark.png`：回复卡抬亮暖黑面 + 细边，代码块/页脚/输入层级清楚（UIO1-02/09 ✓）；
+  视口底部的灰带是 capture 视口高于内容所致，与 after-u1 完全一致的既有现象。
+- `after-settings-light.png` / `after-settings-dark.png`：设置卡白面/暗面细边、平涂无阴影
+  （UIO1-01/02 ✓）；场景外围灰底是 settings 注册表子页场景自身画布，与 after-u1 逐像素同源，非本卡回归。
+- 观察项（非样式回归）：对话页输入框占位提示是动态提示语，两次运行选中的提示不同
+  （after-u1 为「输入 @ 提及文件…」，本轮为「按 ⌘ + B 切换侧栏」）；样式面完全一致。
+
+留给隔离实例验收（本工具截不出，见 Plan 工程决策 7）：应用页、分类导航浮层
+（U3 让位带主开关）、半透明纸底（窗口 `vibrancy`）三类真机截图。
+
+## 复审修正轮（2026-12-20，独立审查后修正）再生与目检记录
+
+独立审查「修正后可合入」的修正项（H1-H2、M1-M6、L1-L6、S1）落地后，按上文
+同一再生链重跑（本轮 4 个绑定源哈希变化：`spec.md`（§13.14 复审注）、
+`foundations.md`（同注）、`workbench-review.css`（头注释同步）、
+renderer `index.css`（scenic 顶栏模糊规则）；经 adopt.py --update 再生
+SKILL.md/design-system.json 各 4 行哈希，`check_design_system.py` 与
+`build.py --check` 均 exit 0），capture.js 重出 after/ 6 张最终图并逐张目检：
+
+- `after-home-light.png` / `after-home-dark.png`：**激活「首页」页签恢复细线
+  底片**（H2：`shadow-minimal` 令牌 U1 起就是 1px 细线，深浅两态页签与顶栏
+  同底色下都有可见片）；其余与上一轮一致（UIO1-01/02/07/11 ✓）。
+- `after-chat-light.png` / `after-chat-dark.png`：回复卡白面/抬亮面加细边无
+  阴影不变（UIO1-09 ✓）；深色视口底部灰带与上轮逐像素同源的 capture 现象；
+  输入框占位提示为动态提示语（本轮「输入 # 为此对话添加标签」），非样式回归。
+- `after-settings-light.png` / `after-settings-dark.png`：设置卡平涂细边不变
+  （UIO1-01/02 ✓）；场景外围灰底是 settings 注册表子页场景自身画布，非回归。
+
+目检记录（复审 L2，方向确认）：外壳排除表不再发布 `--radius-*` 后，宿主内
+Tailwind 刻度类回落到 Tailwind 自带值——TopBar 的 `rounded-md`（导航簇与三枚
+按钮）为 6px、HomePage 卸载确认对话框的 `rounded-lg` 为 8px（renderer 15px
+根字号下 0.5rem=7.5px），比旧主题 `--radius-md/lg`（8/12px）更小、更安静，
+符合「圆角收到刻度」的方向，保持不动；主题的 `--radius-*` 不为此回调。
+
+本轮其余修正项不出图（矩阵行为、主题派生数值、`bg-surface` 桥接、
+`client-workbench-style` 次要文字跟随、浮层交互由单测/契约测试覆盖）；
+Haze 半透明纸底与浮层真机观感仍留给隔离实例验收。
+
+复审收尾的设计工具维护（同日）：首轮复检 `prototype_refresh.py --check`
+两个边界报 `unreviewed-input-changes`——4 个被 WATCH 前缀覆盖却从未进基线
+输入收集的路径（renderer 根 `__tests__` 与 `lib/__tests__` 的两个令牌契约
+测试、shared 的 theme 派生契约测试、`packages/ui/src/styles/index.css`）。
+裁定不放宽 WATCH 规则，按既有机制在 `tools/source-baseline/entries/
+baseline.css` 逐一 `@source` 登记这 4 个路径（组件目录测试之所以在 known
+里，正因 index.css 的扫描清单枚举了 components/contexts/… 树；本次按文件
+而非目录登记，避免把数十个基线不消费的同目录测试扫进来）。绑定刷新后
+再生：`check_design_system.py`、`build.py --check` 与两个边界的
+`prototype_refresh.py --check` 全部 exit 0（status current），
+`scripts/__tests__/test_prototype_refresh.py` 30 用例全过。
+
+## 第二轮复查修正轮再生记录（2026-12-20）
+
+复查「修正后可合入」的两高一中修完（TopBar 断言随 L3、H1 让位带改
+「假设偏好开」派生、浮层点击限定导航行）加随手项（删 mixChannels、
+24px blur 文档源头改为 §13.15 取代表述并 adopt.py --update 再生
+SKILL.md、H2/M3(a) 契约测试）后，按同一再生链重跑：
+`check_design_system.py` exit 0、`build.py --check` exit 0（35 场景，
+快照落新 HEAD）、两个边界的 `prototype_refresh.py --check` 均 exit 0
+（status current）。本轮派生计数（theme-muted-contrast 25 组合）实跑：
+21 派生、2 回退（solarized 深浅）、2 跳过（default 深色 oklch 不参与
+派生、haze 半透明画布）。

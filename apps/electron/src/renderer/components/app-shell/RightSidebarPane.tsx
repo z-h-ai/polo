@@ -503,7 +503,7 @@ export function RightSidebarPane({
           style={{ width: PANEL_SASH_LINE_WIDTH }}
         />
       </div>
-      <div className="relative h-full w-full min-w-0 flex flex-col overflow-hidden rounded-[8px] border bg-background">
+      <div className="relative h-full w-full min-w-0 flex flex-col overflow-hidden rounded-lg border bg-background">
         {showArea && (
           <BrowserFindBar
             open={findOpen}

@@ -25,8 +25,8 @@
   --destructive-soft: color-mix(in srgb, var(--destructive) 10%, transparent);
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --overlay: color-mix(in srgb, var(--foreground) 42%, transparent);
-  --shadow-minimal: 0 1px 2px rgba(23, 24, 26, .06), 0 1px 4px rgba(23, 24, 26, .03);
-  --shadow-middle: 0 14px 34px rgba(23, 24, 26, .10), 0 2px 7px rgba(23, 24, 26, .04);
+  --shadow-minimal: 0 0 0 1px rgba(23, 24, 26, .08);
+  --shadow-middle: 0 0 0 1px rgba(23, 24, 26, .08);
   --shadow-panel: 0 20px 44px rgba(23, 24, 26, .14), 0 3px 9px rgba(23, 24, 26, .06);
   --radius-xs: 4px;
   --radius-sm: 6px;
@@ -49,8 +49,8 @@
   --destructive: #e06a6a;
   --surface-strong: #252629;
   --border: #34363b;
-  --shadow-minimal: 0 1px 3px rgba(0, 0, 0, .24);
-  --shadow-middle: 0 20px 44px rgba(0, 0, 0, .34);
+  --shadow-minimal: 0 0 0 1px rgba(244, 243, 241, .15);
+  --shadow-middle: 0 0 0 1px rgba(244, 243, 241, .15);
   --shadow-panel: 0 24px 56px rgba(0, 0, 0, .42);
  }
 * {  box-sizing: border-box;  }

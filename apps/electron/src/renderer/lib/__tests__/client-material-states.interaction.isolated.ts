@@ -30,11 +30,13 @@ const { clientWorkbenchDialogClassName, clientWorkbenchMenuClassName, clientWork
 
 const { act, cleanup, render } = await import('@testing-library/react')
 
-const CANVAS = 'color-mix(in srgb,var(--client-material-base-background) 93%,transparent)'
-const LIST = 'color-mix(in srgb,var(--surface) 94%,transparent)'
-const READING = 'color-mix(in srgb,var(--surface) 99%,transparent)'
-const CARD = 'color-mix(in srgb,var(--surface) 98%,transparent)'
-const BRAND = 'color-mix(in srgb,#f7f7f8 94%,transparent)'
+// POO-434 安静纸面：纯色主题下材质面不透明——同一混合比例、落在一块实色
+// 画布上（不再向透明混合）；blur 令牌为 0px（声明保留）。
+const CANVAS = 'var(--client-material-base-background)'
+const LIST = 'color-mix(in srgb,var(--surface) 94%,var(--client-material-base-background))'
+const READING = 'color-mix(in srgb,var(--surface) 99%,var(--client-material-base-background))'
+const CARD = 'color-mix(in srgb,var(--surface) 98%,var(--client-material-base-background))'
+const BRAND = 'color-mix(in srgb,#f7f7f8 94%,var(--client-material-base-background))'
 const SELECTED_BG = 'color-mix(in srgb,var(--client-material-base-accent) 9%,transparent)'
 // Spec §13.14 前景/禁用族是合同字面色（不是从宿主基色派生的值）。
 const PLACEHOLDER = '#676a73'
@@ -63,7 +65,8 @@ describe('POO-105 client material tokens', () => {
     expect(tokens['--client-material-list']).toBe(LIST)
     expect(tokens['--client-material-reading']).toBe(READING)
     expect(tokens['--client-material-card']).toBe(CARD)
-    expect(tokens['--client-material-blur']).toBe('24px')
+    // POO-434：纯色主题下模糊为 0，backdrop-filter 声明仍在（index.css）。
+    expect(tokens['--client-material-blur']).toBe('0px')
     expect(tokens['--client-material-fg-secondary']).toBe('#45474f')
     expect(tokens['--client-material-fg-muted']).toBe('#60636a')
     expect(tokens['--client-material-placeholder']).toBe(PLACEHOLDER)

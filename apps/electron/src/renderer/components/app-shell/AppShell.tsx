@@ -324,7 +324,7 @@ function FilterModeBadge({ mode }: { mode: FilterMode }) {
   return (
     <span
       className={cn(
-        "flex items-center justify-center h-5 w-5 rounded-[4px] -mr-1",
+        "flex items-center justify-center h-5 w-5 rounded -mr-1",
         mode === 'include'
           ? "bg-background text-foreground shadow-minimal"
           : "bg-destructive/10 text-destructive shadow-tinted",
@@ -695,6 +695,12 @@ function AppShellContent({
     )
   )
   const [navigatorOverlayOpen, setNavigatorOverlayOpen] = React.useState(false)
+  // POO-434 U3 (Q16-A): the yield-band category navigation overlay — the main
+  // switch summons the classification sidebar as a floating overlay when the
+  // space derivation hosts no sidebar column. Transient: NOTHING is written
+  // (both stored sub-states open it; the column returns by itself when the
+  // window widens and the overlay closes with it).
+  const [categoryNavOverlayOpen, setCategoryNavOverlayOpen] = React.useState(false)
   const [sessionListCollapsePreview, setSessionListCollapsePreview] = React.useState(false)
   // POO-398 规则 07 (Q7-A): the sidebar sash mirrors the session-list drag —
   // crossing below 140px turns the drag into a live-narrowing collapse
@@ -824,6 +830,25 @@ function AppShellContent({
     sessionListColumnPx: sessionListLayoutMode === 'collapsed' ? 0 : sessionListWidth + PANEL_GAP,
     chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
   })
+  // POO-434 复审 H1（第二轮）: the YIELD-BAND surfaces must not depend on the
+  // stored preference. The derivation above feeds the sidebar's REAL
+  // occupancy, so with the preference OFF it counts the column at 0 and then
+  // claims to "host" it (both-columns floor trivially clears with a
+  // zero-width sidebar) — every yield-band consumer downstream flips with the
+  // preference. Re-derive with the sidebar ASKED FOR (column pinned to its
+  // width): a width that cannot host the asked-for column is the yield band
+  // for BOTH stored sub-states, the floating layer mounts there before any
+  // preference write, and the main switch opens the overlay on the first
+  // click. The layout truth (column widths, fold verdicts, real visibility)
+  // stays on the preference-real `spaceDecision`.
+  const sidebarAskedSpaceDecision = resolveSessionListSpace({
+    shellWidth,
+    rightPaneOpen: hasRightPane,
+    rightPaneFoldable: sessionAreaOpen,
+    sidebarColumnPx: sidebarWidth + PANEL_GAP,
+    sessionListColumnPx: sessionListLayoutMode === 'collapsed' ? 0 : sessionListWidth + PANEL_GAP,
+    chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
+  })
   // 终审 P1 ①+②: the same REAL occupancy for the hard-floor and pressure-band
   // predicates — consumed AFTER the derivation (no loop): a collapsed
   // preference or a space-derived overlay form both leave the list occupying
@@ -882,6 +907,19 @@ function AppShellContent({
   const isAssistantSidebarVisible = effectiveSidebarVisible
     && !effectiveSidebarAndNavigatorHidden
     && spaceDecision.sidebarColumnVisible
+  // POO-434 U3 (Q16-A): the category navigation floats as an overlay exactly
+  // when the navigator itself is a COLUMN and the yield chain hosts no sidebar
+  // column — measured on the sidebar-ASKED derivation (复审 H1: preference-
+  // independent, or a preference-OFF user in the yield band would neither get
+  // the floating layer nor the column). The session-list overlay form
+  // (collapsed preference or space overlay) keeps the main switch in restore
+  // mode — the two overlays are mutually exclusive by this derivation, never
+  // stacked. Compact/focused own no left region at all, so they never reach
+  // the overlay either.
+  const sidebarAsOverlay = !isAutoCompact
+    && !effectiveSidebarAndNavigatorHidden
+    && !navigatorAsOverlay
+    && !sidebarAskedSpaceDecision.sidebarColumnVisible
   // POO-393 U1/U2: the POO-249 frameless wiring is retired — the TopBar is
   // permanent again, so the macOS traffic lights belong to it once more and
   // the shell's own columns never compensate for them (the per-column
@@ -1631,19 +1669,6 @@ function AppShellContent({
     setIsSidebarVisible(wantVisible)
   }, [isSidebarAndNavigatorHidden, isAssistantSidebarVisible, projectTabSidebarOverride, setProjectTabSidebarOverride])
 
-  // POO-398 规则 08 (Q8-A): ⌘. is ALWAYS the classification sidebar switch.
-  // In overlay mode it opens the left sidebar (restore — in the overlay form
-  // that summons the floating list, 复查 P2-1); in column mode it flips S1 in
-  // place via toggleSidebarColumn (declared above).
-  const handleToggleSessionList = useCallback(() => {
-    if (isAutoCompact || isSidebarAndNavigatorHidden) return
-    if (navigatorAsOverlay) {
-      restoreSessionList()
-      return
-    }
-    toggleSidebarColumn()
-  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, toggleSidebarColumn])
-
   const handleToggleNavigatorOverlay = useCallback(() => {
     clearSessionListHoverTimers()
     setNavigatorOverlayOpen(v => !v)
@@ -1652,6 +1677,68 @@ function AppShellContent({
     clearSessionListHoverTimers()
     setNavigatorOverlayOpen(false)
   }, [clearSessionListHoverTimers])
+
+  // POO-434 U3 (Q16-A): the yield-band main switch toggles the category
+  // navigation overlay. It is preference-free in both directions: the stored
+  // sub-state (ON or OFF) never gates it and NO preference is written — the
+  // overlay is transient; the column returns by itself once the window widens
+  // (the close effect below). The
+  // floating session list never coexists with it (sidebarAsOverlay requires
+  // !navigatorAsOverlay); the explicit navigator close keeps that invariant
+  // total across mode flips.
+  // POO-434 复审 S1: opening it also moves DOM focus into the sidebar zone
+  // once the slide-in settles — the same deferred-focus contract as the
+  // session overlay (350ms spring; PanelStackContainer lifts `inert` on
+  // open). The deferred focus reads a ref so a re-close inside the window
+  // never lands focus in a hidden layer.
+  const categoryNavOverlayOpenRef = React.useRef(categoryNavOverlayOpen)
+  React.useEffect(() => {
+    categoryNavOverlayOpenRef.current = categoryNavOverlayOpen
+  }, [categoryNavOverlayOpen])
+  const categoryNavFocusTimerRef = React.useRef<number | null>(null)
+  React.useEffect(() => () => {
+    if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)
+  }, [])
+  const handleToggleCategoryNavOverlay = useCallback(() => {
+    if (isSidebarAndNavigatorHidden || isAutoCompact || navigatorAsOverlay) return
+    setNavigatorOverlayOpen(false)
+    const next = !categoryNavOverlayOpen
+    setCategoryNavOverlayOpen(next)
+    if (next) {
+      if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)
+      categoryNavFocusTimerRef.current = window.setTimeout(() => {
+        categoryNavFocusTimerRef.current = null
+        if (categoryNavOverlayOpenRef.current) focusZone('sidebar', { intent: 'keyboard' })
+      }, 350)
+    }
+  }, [isSidebarAndNavigatorHidden, isAutoCompact, navigatorAsOverlay, categoryNavOverlayOpen, focusZone])
+
+  // POO-398 规则 08 (Q8-A): ⌘. is ALWAYS the classification sidebar switch.
+  // In overlay mode it opens the left sidebar (restore — in the overlay form
+  // that summons the floating list, 复查 P2-1); in the yield band it rides the
+  // SAME category-overlay branch as the main switch (复审收尾: the stored ask
+  // can never land there — the sidebar-ASKED derivation hosts no column — and
+  // the old toggleSidebarColumn flip either wrote the preference while
+  // nothing appeared (preference OFF) or was a silent no-op (preference ON));
+  // in a hosting column it flips S1 in place via toggleSidebarColumn.
+  // Declared AFTER handleToggleCategoryNavOverlay (TDZ order — same reason
+  // toggleSidebarColumn above is declared before this).
+  const handleToggleSessionList = useCallback(() => {
+    if (isAutoCompact || isSidebarAndNavigatorHidden) return
+    if (navigatorAsOverlay) {
+      restoreSessionList()
+      return
+    }
+    if (!sidebarAskedSpaceDecision.sidebarColumnVisible) {
+      handleToggleCategoryNavOverlay()
+      return
+    }
+    toggleSidebarColumn()
+  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, sidebarAskedSpaceDecision.sidebarColumnVisible, handleToggleCategoryNavOverlay, toggleSidebarColumn])
+
+  const handleCategoryNavOverlayClose = useCallback(() => {
+    setCategoryNavOverlayOpen(false)
+  }, [])
 
   const handleSessionListHoverEnter = useCallback(() => {
     if (hoverCloseTimerRef.current !== null) {
@@ -1734,6 +1821,21 @@ function AppShellContent({
       setNavigatorOverlayOpen(false)
     }
   }, [navigatorAsOverlay, clearSessionListHoverTimers])
+
+  // POO-434 U3 (Q16-A): the category navigation overlay is transient — the
+  // moment the yield band ends (the derivation hosts the sidebar column again,
+  // i.e. the window widened) the overlay closes and the column is back. It
+  // also closes when the navigator itself becomes the floating overlay (the
+  // switch reverts to restore mode) or the shell enters compact/focused modes
+  // where the switch cannot summon it. The yield band reads the sidebar-ASKED
+  // derivation (复审 H1: the preference-real derivation claims a hosted column
+  // while the preference is OFF — keying the close on it would slam the
+  // overlay shut the moment it opened).
+  useEffect(() => {
+    if (navigatorAsOverlay || isAutoCompact || effectiveSidebarAndNavigatorHidden || sidebarAskedSpaceDecision.sidebarColumnVisible) {
+      setCategoryNavOverlayOpen(false)
+    }
+  }, [navigatorAsOverlay, isAutoCompact, effectiveSidebarAndNavigatorHidden, sidebarAskedSpaceDecision.sidebarColumnVisible])
 
   // POO-221 D7: selecting a session (navigation from the floating list) closes
   // the overlay. Guarded by a prev-value ref so the effect only reacts to an
@@ -4698,35 +4800,42 @@ function AppShellContent({
                    this cluster is retired. */
                 (() => {
                   const navToggle = !isAutoCompact ? (() => {
-                    // 复查 P2-2: label/pressed ride the DERIVED visibility
-                    // (space-yield included) — the raw preference would claim
-                    // a column the derivation is currently hiding.
+                    // 复查 P2-2 + POO-434 U3 (Q16-A): the action matrix rides
+                    // BOTH sidebar facts — the sidebar-ASKED derivation's
+                    // column hosting (the yield-band key: navigator is a
+                    // column while the derivation hosts none, whatever the
+                    // stored preference — 复审 H1: the preference-real
+                    // derivation counts a 0-width column as hosted while the
+                    // preference is OFF and would land the switch in the
+                    // preference-writing ask) and the DERIVED visibility (for
+                    // label/pressed). In the yield band the switch opens the
+                    // category navigation overlay instead of the dead ask.
                     const toggle = resolveNavigatorToggleAction({
                       navigatorAsOverlay,
-                      effectiveSidebarVisible: isAssistantSidebarVisible,
+                      derivationHostsSidebarColumn: sidebarAskedSpaceDecision.sidebarColumnVisible,
+                      sidebarColumnVisible: isAssistantSidebarVisible,
                     })
                     // 复审 P3: in the overlay form with the overlay ALREADY
                     // open the restore action is a dead click (the column
                     // cannot land — the space derivation says overlay; the
                     // overlay is already summoned). Disable with the aria
-                    // label kept instead of a silent no-op.
+                    // label kept instead of a silent no-op. The sidebar/
+                    // category modes have no dead state left: the former
+                    // 终审 P3② disabled ask IS the category-overlay mode now.
                     const restoreDisabled = spaceDecision.form === 'overlay' && navigatorOverlayOpen
-                    // 终审 P3②: in the yield band the S1 toggle is a dead ask
-                    // too — the derivation hosts no sidebar column
-                    // (sidebarColumnVisible false) while the preference still
-                    // says visible, so clicking can never surface it. The
-                    // preference OFF (button reads 打开分类导航) stays enabled:
-                    // that ask can succeed once space allows.
-                    const sidebarToggleDisabled = effectiveSidebarVisible === true && !isAssistantSidebarVisible
                     return (
                       <HeaderIconButton
                         icon={<PanelLeftRounded className="h-4 w-4" />}
                         tooltip={t(toggle.labelKey)}
                         aria-label={t(toggle.labelKey)}
                         aria-pressed={toggle.pressed}
-                        disabled={toggle.mode === 'restore' ? restoreDisabled : sidebarToggleDisabled}
+                        disabled={toggle.mode === 'restore' ? restoreDisabled : false}
                         data-testid="navigator-sidebar-toggle"
-                        onClick={() => (toggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
+                        onClick={() => {
+                          if (toggle.mode === 'restore') restoreSessionList()
+                          else if (toggle.mode === 'category-overlay') handleToggleCategoryNavOverlay()
+                          else toggleSidebarColumn()
+                        }}
                         className={toggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}
                       />
                     )
@@ -4746,7 +4855,7 @@ function AppShellContent({
                       <DropdownMenuTrigger asChild>
                         <HeaderIconButton
                           icon={<ListFilter className="h-4 w-4" />}
-                          className={(listFilter.size > 0 || labelFilter.size > 0) ? "bg-accent/5 text-accent rounded-[8px] shadow-tinted" : "rounded-[8px]"}
+                          className={(listFilter.size > 0 || labelFilter.size > 0) ? "bg-accent/5 text-accent rounded-lg shadow-tinted" : "rounded-lg"}
                           style={(listFilter.size > 0 || labelFilter.size > 0) ? { '--shadow-color': 'var(--accent-rgb)' } as React.CSSProperties : undefined}
                         />
                       </DropdownMenuTrigger>
@@ -4791,7 +4900,7 @@ function AppShellContent({
                         {/* Search input — typing switches from hierarchical submenus to a flat filtered list.
                             stopPropagation prevents Radix from intercepting keys. Arrow/Enter handled for navigation. */}
                         <div className="px-1 pb-3 border-b border-foreground/5">
-                          <div className="bg-background rounded-[6px] shadow-minimal px-2 py-1.5">
+                          <div className="bg-background rounded-md shadow-minimal px-2 py-1.5">
                             <input
                               ref={filterDropdownInputRef}
                               type="text"
@@ -5192,7 +5301,7 @@ function AppShellContent({
                                             }}
                                             className={cn(
                                               // SVG sizing matches StyledDropdownMenuSubTrigger so icons render at the same size
-                                              "flex cursor-pointer select-none items-center gap-2 rounded-[4px] mx-1 px-2 py-1.5 text-sm [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0",
+                                              "flex cursor-pointer select-none items-center gap-2 rounded mx-1 px-2 py-1.5 text-sm [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0",
                                               isHighlighted && "bg-foreground/5",
                                               isPinned && "opacity-50 pointer-events-none",
                                             )}
@@ -5282,7 +5391,7 @@ function AppShellContent({
                                             }}
                                             className={cn(
                                               // SVG sizing matches StyledDropdownMenuSubTrigger so icons render at the same size
-                                              "flex cursor-pointer select-none items-center gap-2 rounded-[4px] mx-1 px-2 py-1.5 text-sm [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0",
+                                              "flex cursor-pointer select-none items-center gap-2 rounded mx-1 px-2 py-1.5 text-sm [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0",
                                               isHighlighted && "bg-foreground/5",
                                               isPinned && "opacity-50 pointer-events-none",
                                             )}
@@ -5450,7 +5559,7 @@ function AppShellContent({
                           <Button
                             variant="ghost"
                             onClick={(e) => handleNewChat(e.metaKey || e.ctrlKey)}
-                            className="w-full justify-start gap-2 py-[7px] px-2 text-[14px] font-normal rounded-[6px] shadow-minimal bg-background"
+                            className="w-full justify-start gap-2 py-[7px] px-2 text-[14px] font-normal rounded-md shadow-minimal bg-background"
                             data-tutorial="new-chat-button"
                           >
                             <SquarePenRounded className="h-3.5 w-3.5 shrink-0" />
@@ -5602,6 +5711,13 @@ function AppShellContent({
           isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden && !rightPaneProjectOverlayOpen}
           isCompact={isAutoCompact}
           isResizing={!!isResizing}
+          // POO-434 U3 (Q16-A): the yield-band category navigation overlay —
+          // the sidebarSlot mounts in the floating layer instead of its yielded
+          // column; the wrapper (sidebarRef / data-focus-zone) travels with it.
+          sidebarAsOverlay={sidebarAsOverlay}
+          sidebarOverlayOpen={sidebarAsOverlay && categoryNavOverlayOpen}
+          sidebarOverlayWidth={sidebarWidth}
+          onSidebarOverlayClose={handleCategoryNavOverlayClose}
           navigatorAsOverlay={navigatorAsOverlay}
           navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
           navigatorOverlayWidth={sessionListWidth}

@@ -423,6 +423,14 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     expect(openApp).toHaveBeenCalledTimes(1)
     expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-local-1' }))
 
+    // POO-434 裁定 B: the local open button keeps the hairline shadow token
+    // and hovers as a subtle accent wash — no translate lift, no hover shadow.
+    const openClass = screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1').className
+    expect(openClass).toContain('shadow-minimal')
+    expect(openClass).toContain('hover:bg-accent/90')
+    expect(openClass).not.toContain('-translate-y')
+    expect(openClass).not.toContain('hover:shadow')
+
     fireEvent.click(screen.getByTestId('home-myapp-local-remove-gen-ui-app-local-1'))
     expect(removeApp).toHaveBeenCalledTimes(1)
     expect(removeApp).toHaveBeenCalledWith('gen-ui-app-local-1')

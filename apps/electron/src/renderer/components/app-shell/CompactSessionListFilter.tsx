@@ -183,7 +183,7 @@ export function CompactSessionListFilter({
           icon={<ListFilter className="h-4 w-4" />}
           aria-label={t('sidebar.filterChats')}
           className={cn(
-            'rounded-[8px]',
+            'rounded-lg',
             hasUserFilter && 'bg-accent/5 text-accent shadow-tinted',
           )}
           style={
@@ -212,7 +212,7 @@ export function CompactSessionListFilter({
         </DrawerHeader>
 
         <div className="px-4 pb-2">
-          <label className="bg-foreground/5 rounded-[8px] px-3 h-10 flex items-center gap-2">
+          <label className="bg-foreground/5 rounded-lg px-3 h-10 flex items-center gap-2">
             <Search className="h-4 w-4 text-muted-foreground shrink-0" />
             <input
               type="text"
@@ -422,7 +422,7 @@ function FilterRow({
             onModeTap?.()
           }}
           className={cn(
-            'shrink-0 h-7 px-2.5 rounded-[6px] text-xs font-medium flex items-center gap-1 shadow-tinted',
+            'shrink-0 h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1 shadow-tinted',
             mode === 'include'
               ? 'bg-background text-foreground'
               : 'bg-destructive/10 text-destructive',
@@ -488,7 +488,7 @@ function PinnedSummary({
 
 function PinnedChip({ icon, label }: { icon: React.ReactNode; label: React.ReactNode }) {
   return (
-    <span className="inline-flex items-center gap-1.5 h-7 pl-2 pr-2.5 rounded-[6px] bg-foreground/5 text-xs text-foreground/70">
+    <span className="inline-flex items-center gap-1.5 h-7 pl-2 pr-2.5 rounded-md bg-foreground/5 text-xs text-foreground/70">
       <span className="shrink-0 inline-flex items-center justify-center">{icon}</span>
       <span className="truncate">{label}</span>
       <Check className="h-3 w-3 shrink-0 text-muted-foreground" />
