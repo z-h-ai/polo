@@ -98,7 +98,7 @@ import { extractBadges } from '@/lib/mentions'
 import { stripFailedOptimisticMessage } from '@/lib/send-failure'
 import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure } from '@/lib/send-failure-apply'
 import { handleCodedProjectLoss } from '@/components/projects/reconcile'
-import { getDefaultStore } from 'jotai'
+import type { getDefaultStore } from 'jotai'
 import {
   ShikiThemeProvider,
   PlatformProvider,

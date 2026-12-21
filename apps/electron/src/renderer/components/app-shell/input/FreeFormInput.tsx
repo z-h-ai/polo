@@ -135,10 +135,17 @@ function applyInputSettings(store: Store, settings: InputSettings): void {
 
 function wireInputSettingsPush(store: Store): void {
   if (inputSettingsPushWiredStores.has(store)) return
-  inputSettingsPushWiredStores.add(store)
-  window.electronAPI?.onInputSettingsChange?.((settings) => {
+  const register = window.electronAPI?.onInputSettingsChange
+  if (!register) {
+    // No transport (tests / webui): leave the store OUT of the wired set so a
+    // later mount retries — same contract as the no-transport load below.
+    return
+  }
+  register((settings) => {
     applyInputSettings(store, settings)
   })
+  // Remember the store only AFTER the listener registration succeeded.
+  inputSettingsPushWiredStores.add(store)
 }
 
 export function ensureInputSettingsLoaded(store: Store): Promise<void> {

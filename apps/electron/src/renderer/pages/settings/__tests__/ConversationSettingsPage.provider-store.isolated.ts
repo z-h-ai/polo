@@ -104,6 +104,7 @@ interface HarnessCalls {
   setAutoCapitalisation: Array<boolean>
   setSpellCheck: Array<boolean>
   setSendMessageKey: Array<'enter' | 'cmd-enter'>
+  getCapabilityGates: number
 }
 
 function makeApi(options: { input?: Partial<Pick<HarnessState, 'autoCapitalisation' | 'spellCheck' | 'sendMessageKey'>> } = {}): { state: HarnessState; calls: HarnessCalls } {
@@ -123,6 +124,7 @@ function makeApi(options: { input?: Partial<Pick<HarnessState, 'autoCapitalisati
     setAutoCapitalisation: [],
     setSpellCheck: [],
     setSendMessageKey: [],
+    getCapabilityGates: 0,
   }
   const write = (apply: () => void) => {
     // A failed write persists nothing — the page must flip the control back.
@@ -149,7 +151,10 @@ function makeApi(options: { input?: Partial<Pick<HarnessState, 'autoCapitalisati
       setGenerativeUiCanvasEnabled: async () => {},
       getRichToolDescriptions: async () => state.richToolDescriptions,
       setRichToolDescriptions: async () => {},
-      getCapabilityGates: async () => state.gates,
+      getCapabilityGates: async () => {
+        calls.getCapabilityGates += 1
+        return state.gates
+      },
       getToolIconMappings: async () => [],
       getHomeDir: async () => '/tmp/home',
     },
@@ -241,17 +246,39 @@ describe('ConversationSettingsPage under <Provider> (POO-391 真机验收缺陷�
     expect(toasts).toEqual([])
   })
 
-  it('a failed save rolls the ambient store back; getDefaultStore() still never moves', async () => {
-    const { state } = makeApi()
+  it('a failed save rolls back ONLY the touched keys; getDefaultStore() still never moves', async () => {
+    // Discriminating version (review fix-F D-1): the previous shape asserted a
+    // rollback from the atom defaults, which stayed green on the BASELINE too
+    // — there the optimistic write never reached the ambient store at all, so
+    // "back to false" was trivially true. So first land a REAL optimistic
+    // write (spellCheck → true, visible in the probe), then fail a different
+    // key: the rollback must revert autoCapitalisation alone and leave
+    // spellCheck (both switch and probe) at true.
+    const { state, calls } = makeApi()
     renderPageWithProbe()
-    await waitFor(() => expect(probe().getAttribute('data-spell-check')).toBe('false'))
 
-    state.failNextWrite = true
+    // Settle the mount load BEFORE any click: the load writes the PERSISTED
+    // values into the ambient store, and a click racing ahead of it would be
+    // clobbered by that late write. getCapabilityGates is awaited AFTER the
+    // input-triple write in the same load chain, so reaching it proves the
+    // hydration has landed.
+    await waitFor(() => expect(calls.getCapabilityGates).toBe(1))
+
+    // 1. A successful write first: spellCheck → true, optimistic, in the probe.
     fireEvent.click(switchOf('conversation-toggle-spellcheck'))
+    await waitFor(() => expect(switchOf('conversation-toggle-spellcheck').getAttribute('aria-checked')).toBe('true'))
+    await waitFor(() => expect(probe().getAttribute('data-spell-check')).toBe('true'))
 
+    // 2. Fail the NEXT write: autoCapitalisation.
+    state.failNextWrite = true
+    fireEvent.click(switchOf('conversation-toggle-autocapitalize'))
+
+    // 3. The failed key rolls back; the earlier one survives.
     await waitFor(() => expect(toasts).toEqual(['error:Failed']))
-    expect(switchOf('conversation-toggle-spellcheck').getAttribute('aria-checked')).toBe('false')
-    expect(probe().getAttribute('data-spell-check')).toBe('false')
+    expect(switchOf('conversation-toggle-autocapitalize').getAttribute('aria-checked')).toBe('false')
+    expect(probe().getAttribute('data-auto-capitalisation')).toBe('false')
+    expect(switchOf('conversation-toggle-spellcheck').getAttribute('aria-checked')).toBe('true')
+    expect(probe().getAttribute('data-spell-check')).toBe('true')
     expect(defaultStore.get(inputSettingsAtom)).toEqual(DEFAULTS)
   })
 })

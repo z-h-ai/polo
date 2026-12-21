@@ -14,7 +14,7 @@
  */
 
 import { useCallback, useEffect, useRef } from 'react'
-import { getDefaultStore } from 'jotai'
+import type { getDefaultStore } from 'jotai'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 
 type JotaiStore = ReturnType<typeof getDefaultStore>
