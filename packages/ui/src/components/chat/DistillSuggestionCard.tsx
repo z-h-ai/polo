@@ -459,7 +459,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
               disabled={confirming || writeDisabled || confirmCount === 0}
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium',
-                'bg-accent text-[var(--on-accent,#fff)] hover:opacity-90',
+                'bg-accent text-accent-foreground hover:opacity-90',
                 'disabled:cursor-not-allowed disabled:opacity-50',
               )}
               data-testid="pc-distill-confirm"

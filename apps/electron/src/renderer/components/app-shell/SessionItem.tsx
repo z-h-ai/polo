@@ -25,11 +25,11 @@ import { extractLabelId } from "@polo-ai/shared/labels"
 const PLATFORM_PILL: Record<'telegram' | 'whatsapp', { label: string; colorClass: string }> = {
   telegram: {
     label: 'Telegram',
-    colorClass: 'bg-sky-500/10 text-sky-600 dark:bg-sky-400/15 dark:text-sky-300',
+    colorClass: 'bg-sky-500/10 text-sky-600 dark:bg-sky-400/15 dark:text-sky-300', // uio3-exempt: Telegram 平台品牌色（D3 永久豁免）
   },
   whatsapp: {
     label: 'WhatsApp',
-    colorClass: 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300',
+    colorClass: 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300', // uio3-exempt: WhatsApp 平台品牌色（D3 永久豁免）
   },
 }
 
@@ -232,8 +232,8 @@ export function SessionItem({
           className={cn(
             "inline-flex items-center justify-center min-w-[24px] px-1 py-0.5 rounded-md text-[14px] font-medium tabular-nums leading-tight whitespace-nowrap shadow-tinted",
             isSelected
-              ? "bg-yellow-300/50 border border-yellow-500 text-yellow-900"
-              : "bg-yellow-300/10 border border-yellow-600/20 text-yellow-800"
+              ? "bg-yellow-300/50 border border-yellow-500 text-yellow-900" // uio3-exempt: 搜索高亮黄（b2 D4 遗留）
+              : "bg-yellow-300/10 border border-yellow-600/20 text-yellow-800" // uio3-exempt: 搜索高亮黄（b2 D4 遗留）
           )}
           style={{
             '--shadow-color': isSelected ? '234, 179, 8' : '133, 77, 14',

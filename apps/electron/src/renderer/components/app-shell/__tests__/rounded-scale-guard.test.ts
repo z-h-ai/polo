@@ -186,8 +186,7 @@ const EXEMPTED_FILES: string[] = [
   // --- （U3 已落地清空） ---
   // --- （U4 已落地清空） ---
   // --- （U5 已落地清空；tile 豁免走行内标记） ---
-  // --- U6 全产品收口 ---
-  'components/support/ReportProblemDialog.tsx',
+  // --- （U6 已落地，表清空） ---
 ]
 
 /**
@@ -245,8 +244,8 @@ describe('POO-453 B3 D7 — renderer 批内圆角全部在刻度上（rounded-[N
     }
   })
 
-  it('豁免表全量登记批内待改文件（U0–U5 非空；U6 收口清空后改回空断言）——B3 D7 审查修正②', () => {
-    expect(EXEMPTED_FILES.length).toBeGreaterThan(0)
+  it('豁免表保持为空（U6 起批内全清零；新欠账应改回刻度类而不是加行）', () => {
+    expect(EXEMPTED_FILES).toEqual([])
   })
 
   it('rounded- 后缀必须在刻度白名单内（方位+刻度组合；抓字母重复的无效类名）', () => {

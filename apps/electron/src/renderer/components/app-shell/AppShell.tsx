@@ -2796,12 +2796,12 @@ function AppShellContent({
     return {
       id: "nav:projectSkillReviews",
       title: (
-        <span className="font-semibold text-amber-700 dark:text-amber-400">
+        <span className="font-semibold text-info-text">
           {t("projectSkills.reviewsNavCount", { count: projectSkillsPendingReviewCount })}
         </span>
       ),
       icon: Check,
-      iconColor: "text-amber-700 dark:text-amber-400",
+      iconColor: "text-info-text",
       variant: (projectSkillsViewOpen && projectSkillsMain === 'review') ? "default" : "ghost",
       onClick: () => {
         openProjectSkillsView('review')

@@ -624,3 +624,29 @@ i18n 三项过；再生链七步全绿。
 **闸门图**：after-u5-b3/ 6 张（home-page、workspace-home、workspace-circle-detail
 浅深）目检通过：首页与工作台整页正常，guide/项目卡圆角在刻度上，创建项目按钮
 规格不回退。
+
+## U6 · 全产品写死色收口（2026-12-21）
+
+**改动**：b1/b2 域残留调色板色 30 处清零——app-shell（AppShell 2、SessionItem 4 标记、
+SourcesListPanel 1、TransportConnectionBanner 2、ImageSupportWarningBanner 2）、
+project-context（AssetRow 2、AssetUploadDialog 1、ProjectFileLibrary 2、SourceNoticeIcon 1、
+BatchUploadView 2）、info/Info_GroupedList warning→info；warning 假令牌全产品清零；
+`--on-accent` 调用点 3 处改 `text-accent-foreground`（client-workbench.ts:19、
+ProjectMembersPanel:713、packages/ui DistillSuggestionCard:462——renderer 扫描零残留；
+Checkbox.tsx:21 不改登记遗留，修正①）；support/ReportProblemDialog 圆角 7 处收刻度。
+品牌/搜索高亮黄行内标记补齐：SessionItem 4 处（平台 pill ×2 + 搜索高亮 ×2）、
+MessagingPlatformIcon 3 处（U2）、utils/session.ts 1 处（U3）、project-visuals.ts 注释（U5）。
+
+**守卫收口（D7 串行改终点）**：两表删 U6 组行（圆角 1、颜色 11）并清空；「表为空」
+断言在两守卫恢复；ON_ACCENT_RESIDUAL 清空、`--on-accent` 零出现转绝对断言。
+守卫 17 pass：**renderer 活代码任意值圆角 0（豁免仅 4 处 42px 应用图标 tile 行内
+标记）、调色板色与 warning 0（豁免仅品牌/搜索高亮行内标记）**——UIO3-11 成立。
+
+**定向测试**：transport 7、history-error 2、tab sidebar 31、static-siblings 3、
+FileLibrary 38、AssetRow 17、UploadDialog 13、MembersPanel 15、BatchUpload 9、
+ReportProblemDialog 26、DistillSuggestionCard 14——175 用例全 0 fail。
+typecheck:all / lint / i18n 三项过；再生链七步全绿。
+
+**回归图**：after-u6-b3/ 8 张（conversation、chat-turn-card、genui-card、
+product-space-select 浅深）目检通过；client-workbench 主按钮（空间选择 CTA）
+`text-accent-foreground` 默认主题零视觉变化（修正④单独回归面）。

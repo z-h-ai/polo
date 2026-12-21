@@ -187,18 +187,7 @@ const EXEMPTED_FILES: string[] = [
   // 不在本表；U2 改该文件时按 D3 加行内豁免标记（品牌色永久豁免）。
   // --- （U3 已落地清空） ---
   // --- （U4 已落地清空） ---
-  // --- U6 全产品收口（b1/b2 域残留） ---
-  'components/app-shell/AppShell.tsx',
-  'components/app-shell/SessionItem.tsx',
-  'components/app-shell/SourcesListPanel.tsx',
-  'components/app-shell/TransportConnectionBanner.tsx',
-  'components/app-shell/input/ImageSupportWarningBanner.tsx',
-  'components/info/Info_GroupedList.tsx',
-  'components/project-context/AssetRow.tsx',
-  'components/project-context/AssetUploadDialog.tsx',
-  'components/project-context/ProjectFileLibrary.tsx',
-  'components/project-context/SourceNoticeIcon.tsx',
-  'components/project-context/batch-upload/BatchUploadView.tsx',
+  // --- （U6 已落地，表清空） ---
 ]
 
 /**
@@ -206,10 +195,7 @@ const EXEMPTED_FILES: string[] = [
  * lib/client-workbench-style.ts:37 继承声明）：U6 改 text-accent-foreground 后
  * 清空本表并恢复零出现断言。
  */
-const ON_ACCENT_RESIDUAL = [
-  'components/ui/client-workbench.ts',
-  'components/project-context/ProjectMembersPanel.tsx',
-]
+const ON_ACCENT_RESIDUAL: string[] = []
 
 function walk(dir: string, acc: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
@@ -250,8 +236,8 @@ describe('POO-453 B3 D7 — 同批目录调色板色与 warning 令牌为 0（�
     }
   })
 
-  it('豁免表全量登记批内待改文件（U0–U5 非空；U6 收口清空后改回空断言）', () => {
-    expect(EXEMPTED_FILES.length).toBeGreaterThan(0)
+  it('豁免表保持为空（U6 起批内全清零；残留应改语义令牌而不是加行）', () => {
+    expect(EXEMPTED_FILES).toEqual([])
   })
 
   it('warning 假令牌在非豁免批内文件为 0（D4-3：无令牌、dist CSS 不生成；U6 后全量为 0）', () => {
@@ -269,7 +255,7 @@ describe('POO-453 B3 D7 — 同批目录调色板色与 warning 令牌为 0（�
     expect(offenders).toEqual([])
   })
 
-  it('renderer 内 --on-accent 调用点为 0（审查修正①；排除 lib/client-workbench-style.ts 继承声明与 U6 残余表）', () => {
+  it('renderer 内 --on-accent 调用点为 0（审查修正①；排除 lib/client-workbench-style.ts 继承声明；U6 起绝对断言）', () => {
     // 排除文件钉住：lib/client-workbench-style.ts:37 是令牌继承声明，不是调用点。
     expect(readFileSync(join(RENDERER, 'lib/client-workbench-style.ts'), 'utf-8').includes("'--on-accent'")).toBe(true)
     for (const rel of ON_ACCENT_RESIDUAL) {

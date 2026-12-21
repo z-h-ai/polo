@@ -1528,14 +1528,14 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
                 over the 文件 view. */}
             {(staleError || (factsWanted && facts.staleError)) && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-info/30 bg-info/10 px-3 py-2 text-[12px] text-info-text"
                 role="status"
                 data-testid="pc-stale-banner"
               >
                 <span className="flex-1">{t('projectContext.library.staleListTitle')} ·</span>
                 <Button
                   variant="ghost"
-                  className="h-6 px-2 text-[12px] text-amber-600"
+                  className="h-6 px-2 text-[12px] text-info-text"
                   data-testid="pc-stale-retry"
                   onClick={() => {
                     staleError?.retry()
