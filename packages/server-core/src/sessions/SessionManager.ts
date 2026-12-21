@@ -7625,9 +7625,15 @@ export class SessionManager implements ISessionManager {
    * match and takes the normal spawn path. An existing warm child for the
    * SAME spec is kept (no kill/respawn churn on repeated mounts); the pool's
    * TTL and app-quit dispose own its lifetime.
+   *
+   * POO-438 acceptance fix (POO-440 finding 1): `futureSessionCwd` is the
+   * trigger's additive payload — the directory a session created from that
+   * page will spawn in — so the spec cwd FOLLOWS the future session instead
+   * of being pinned to the workspace root (a fingerprint can never match a
+   * cwd that was specced for a different directory; see the spec builder).
    */
-  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null): void {
-    const spec = this.buildManagedDesktopWarmSpawnSpec(callerWorkspaceId)
+  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null, futureSessionCwd?: string | null): void {
+    const spec = this.buildManagedDesktopWarmSpawnSpec(callerWorkspaceId, futureSessionCwd ?? undefined)
     if (!spec) return
     // Keep the current warm child when it already matches — repeated mounts
     // of the new-conversation page must not recycle a healthy subprocess.
@@ -7676,8 +7682,18 @@ export class SessionManager implements ISessionManager {
    * handshake re-binds the adopted child), and AWS env is empty (Bedrock
    * sessions are excluded below AND would mismatch through
    * AWS_BEDROCK_FORCE_HTTP1 anyway).
+   *
+   * POO-438 acceptance fix (POO-440 finding 1): `futureSessionCwd` — the
+   * trigger payload's directory the future session will spawn in — becomes
+   * the spec cwd (resolveFutureSessionSpawnCwd). The fingerprint includes cwd
+   * ON PURPOSE (Bun loads .env files and bunfig.toml from the startup cwd),
+   * so a spec pinned to a different directory than the session's real spawn
+   * cwd can never be adopted — every such session cold-starts. Absent/invalid
+   * payload degrades to today's behavior (the workspace root): additive
+   * contract, never an error, never a wrong adoption (a wrong cwd just fails
+   * the fingerprint at claim time).
    */
-  private buildManagedDesktopWarmSpawnSpec(callerWorkspaceId?: string | null): WarmPiSpawnSpec | null {
+  private buildManagedDesktopWarmSpawnSpec(callerWorkspaceId?: string | null, futureSessionCwd?: string): WarmPiSpawnSpec | null {
     if (!_platform) return null
     try {
       // The workspace the new-conversation page belongs to — resolved from
@@ -7735,8 +7751,12 @@ export class SessionManager implements ISessionManager {
         args,
         // Bun auto-loads .env*/bunfig.toml from the STARTUP cwd — the warm
         // child must start where a cold spawn of this project would (and the
-        // fingerprint compares it with the session's spawn cwd).
-        cwd: workspace.rootPath,
+        // fingerprint compares it with the session's spawn cwd). The cwd is
+        // the FUTURE SESSION's (trigger payload →
+        // resolveFutureSessionSpawnCwd), not a pinned workspace root — the
+        // POO-440 acceptance finding: a workspace-root-spec child is
+        // unadoptable for a session that spawns anywhere else.
+        cwd: this.resolveFutureSessionSpawnCwd(workspace, futureSessionCwd),
         env,
         profile: WARM_PI_PROFILE_MANAGED_DESKTOP,
       }
@@ -7744,6 +7764,43 @@ export class SessionManager implements ISessionManager {
       // Unresolvable runtime paths — no prewarm; sends take the cold path.
       return null
     }
+  }
+
+  /**
+   * POO-438 acceptance fix: the directory the FUTURE session's subprocess
+   * spawns in — the spec cwd side of the fingerprint. The trigger payload
+   * (`futureSessionCwd`) is the renderer's snapshot of that directory (the
+   * project conversation empty state hands over its workspace rootPath: a
+   * project-bound session zeroes its workingDirectory — POO-205 C7b — so its
+   * Pi subprocess spawns in the LIVE workspace root).
+   *
+   * Trust boundary (deliberate): the payload only ever NARROWS into the
+   * caller's Main-owned workspace — it must be an absolute path equal to or
+   * under the workspace root, and an existing directory (the same validation
+   * updateWorkingDirectory applies). Anything else — relative path, outside
+   * the workspace, nonexistent — is IGNORED and the Main-owned workspace root
+   * is used: degrade to today's shape, never an error. A wrong-but-accepted
+   * cwd can only ever fail the fingerprint at claim time (safe direction);
+   * the guard exists so a forged payload cannot point the child's startup
+   * cwd (the root its .env files and bunfig.toml auto-load from) somewhere
+   * the user never opened.
+   */
+  private resolveFutureSessionSpawnCwd(workspace: { rootPath: string }, futureSessionCwd?: string): string {
+    if (typeof futureSessionCwd === 'string' && futureSessionCwd.length > 0) {
+      const resolvedRequest = resolvePath(futureSessionCwd)
+      const resolvedRoot = resolvePath(workspace.rootPath)
+      const insideWorkspace = resolvedRequest === resolvedRoot
+        || resolvedRequest.startsWith(`${resolvedRoot}${pathSep}`)
+      if (insideWorkspace && isValidWorkingDirectory(resolvedRequest).valid) {
+        // Verbatim (not the resolved form): the fingerprint compares this
+        // string against the session's spawn cwd, which is the workspace
+        // binding's own path string — the same value Main published to the
+        // renderer. A differing spelling degrades to a fingerprint miss
+        // (safe), never to a wrong adoption.
+        return futureSessionCwd
+      }
+    }
+    return workspace.rootPath
   }
 
   /**

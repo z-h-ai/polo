@@ -375,10 +375,15 @@ function projectTabShellDouble(activeType: 'project' | 'polo' = 'project'): TabS
   }
 }
 
-function renderEmptyState(contextValue: Record<string, unknown>, options: { tabShell?: boolean | TabShellContextValue } = {}) {
+function renderEmptyState(
+  contextValue: Record<string, unknown>,
+  options: { tabShell?: boolean | TabShellContextValue } = {},
+  /** Extra component props (e.g. the POO-438 workspaceRootPath trigger prop). */
+  extraProps: Record<string, unknown> = {},
+) {
   const surface = createElement(Provider, { value: contextValue }, createElement(
     ProjectConversationEmptyState,
-    { ...SCOPE },
+    { ...SCOPE, ...extraProps },
   ))
   const shellValue = typeof options.tabShell === 'object'
     ? options.tabShell
@@ -1911,5 +1916,82 @@ describe('POO-438: the prewarm trigger fires only for the managed-desktop shape'
     })
     await act(async () => {})
     expect(calls.prewarmCalls).toBe(0)
+  })
+})
+
+// ============================================================================
+// POO-438 acceptance fix (POO-440 finding 1): the trigger must carry the
+// directory the future session's subprocess will spawn in — the renderer's
+// snapshot of the workspace root (a project-bound session zeroes its
+// workingDirectory — POO-205 C7b — and its Pi subprocess spawns in the LIVE
+// workspace root, so the directory a session created from THIS page gets is
+// the workspace root, in a project context AND without one). The server
+// specs its cwd from this payload; without it the old payload shape still
+// degrades to the workspace-root spec (additive contract).
+// ============================================================================
+describe('POO-438: the prewarm trigger payload carries the future session cwd', () => {
+  /** The prewarm harness counting the PAYLOAD — the directory the trigger
+   *  hands the server (undefined = old payload shape). */
+  function makePrewarmPayloadHarness(): { prewarmArgs: Array<string | undefined> } {
+    const calls = { prewarmArgs: [] as Array<string | undefined> }
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pmListProjectMembers: async () => ({
+          contractVersion: 'poo205-contract-r1',
+          projectId: ACTIVE_PROJECT.projectId,
+          members: [],
+        }),
+        pmListOrganizationColleagues: async () => ({
+          contractVersion: 'poo205-contract-r1',
+          organizationEnterpriseId: SCOPE.enterpriseId,
+          colleagues: [],
+        }),
+        pcSearchAssets: async () => [],
+        ppromptList: async () => ({
+          contractVersion: 1,
+          projectId: ACTIVE_PROJECT.projectId,
+          revision: 'r-prewarm-payload',
+          canReview: false,
+          prompts: [],
+        }),
+        adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
+        prewarmAgent: async (workingDirectory?: string) => { calls.prewarmArgs.push(workingDirectory) },
+      },
+    })
+    return calls
+  }
+
+  const WORKSPACE_ROOT = '/tmp/polo-ws-root-probe'
+
+  it('项目上下文：the trigger passes the workspace root directory the session will spawn in', async () => {
+    const calls = makePrewarmPayloadHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false,
+      llmConnections: [{
+        slug: 'eff-conn', name: 'Effective', providerType: 'pi', authType: 'api_key',
+        piAuthProvider: 'anthropic', defaultModel: 'unit-main', managedBy: 'admin', createdAt: 1,
+        isAuthenticated: true,
+      }],
+      workspaceRootPath: WORKSPACE_ROOT,
+    }, {}, { workspaceRootPath: WORKSPACE_ROOT })
+    await waitFor(() => expect(calls.prewarmArgs.length).toBe(1))
+    expect(calls.prewarmArgs[0]).toBe(WORKSPACE_ROOT)
+  })
+
+  it('无项目：without an entered project the payload is still the workspace root (same spawn cwd)', async () => {
+    setActiveProject(null)
+    const calls = makePrewarmPayloadHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false,
+      llmConnections: [{
+        slug: 'eff-conn', name: 'Effective', providerType: 'pi', authType: 'api_key',
+        piAuthProvider: 'anthropic', defaultModel: 'unit-main', managedBy: 'admin', createdAt: 1,
+        isAuthenticated: true,
+      }],
+      workspaceRootPath: WORKSPACE_ROOT,
+    }, {}, { workspaceRootPath: WORKSPACE_ROOT })
+    await waitFor(() => expect(calls.prewarmArgs.length).toBe(1))
+    expect(calls.prewarmArgs[0]).toBe(WORKSPACE_ROOT)
   })
 })

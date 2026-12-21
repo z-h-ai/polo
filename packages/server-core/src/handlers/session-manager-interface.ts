@@ -48,10 +48,13 @@ export interface ISessionManager {
    * subprocess for this server (single slot, TTL-managed). `callerWorkspaceId`
    * is the caller's Main-owned Workspace binding — the warm child's cwd and
    * POLO_AI_WORKSPACE_PATH must be THAT project directory or the sessions
-   * opened from this page could never adopt it. No payload, no result; every
-   * failure is swallowed inside.
+   * opened from this page could never adopt it. `futureSessionCwd` (POO-438
+   * acceptance fix, additive) is the trigger payload's directory the future
+   * session will spawn in — the spec cwd follows it when it narrows into the
+   * caller's workspace, else the workspace root. No result; every failure is
+   * swallowed inside.
    */
-  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null): void
+  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null, futureSessionCwd?: string | null): void
 
   // ---------------------------------------------------------------------------
   // Session CRUD

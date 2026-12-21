@@ -731,10 +731,15 @@ export interface ElectronAPI {
   /**
    * POO-438: ask the server to pre-spawn ONE managed-desktop assistant
    * subprocess so the first send of a new conversation can adopt it.
-   * Fire-and-forget: no payload, no result data, every failure swallowed
-   * server-side (the caller still `.catch`es for robustness).
+   * Fire-and-forget: no result data, every failure swallowed server-side
+   * (the caller still `.catch`es for robustness).
+   * POO-438 acceptance fix: `workingDirectory` is the ADDITIVE payload — the
+   * directory the future session's subprocess will spawn in (this surface's
+   * workspace rootPath snapshot). The server only ever narrows it into the
+   * caller's Main-owned workspace and degrades to that root otherwise, so
+   * omitting it (old renderer) stays exactly the previous behavior.
    */
-  prewarmAgent(): Promise<void>
+  prewarmAgent(workingDirectory?: string): Promise<void>
   /**
    * Dedicated, trusted creation path for the Edit Popover session. The server
    * stamps the 'edit-popover' origin + owner identity here — the generic

@@ -539,6 +539,7 @@ export function MainContentPanel({
             projectName={activeProjectSpace.name}
             viewerRole={activeProjectSpace.kind === 'enterprise' ? activeProjectSpace.role : undefined}
             enterpriseId={activeProjectSpace.kind === 'enterprise' ? activeProjectSpace.enterpriseId : undefined}
+            workspaceRootPath={workspaces.find(w => w.id === activeWorkspaceId)?.rootPath}
           />
         </Panel>
       )
