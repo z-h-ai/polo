@@ -7573,31 +7573,50 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Fire-and-forget hand-back: dispose the session's runtime if it is safe
-   * (no pending work). Callers are the viewing-leave ownership boundaries —
-   * the session's last viewing token moved off it, or its turn settled after
-   * such a leave (marker-gated). STRICT disposal (P1-1): a failed teardown
-   * leaves `disposalIncomplete` + the manager-owned quarantine, which the
-   * next boundary / next construction settles via settlePendingRuntimeDisposal.
+   * [leak fix] The SINGLE deterministic choke point for handing back a
+   * viewing-leave-marked session. Checks the marker + guards; if safe, runs
+   * the STRICT in-lock disposal (P1-1: a failed teardown leaves
+   * `disposalIncomplete` + the manager-owned quarantine, which the next
+   * boundary / next construction settles via settlePendingRuntimeDisposal)
+   * and consumes the marker. If a guard blocks the round, the marker SURVIVES
+   * — every retry point below converges once the guards clear, no timers:
+   *   ① turn end (onProcessingStopped)  ② an async operation finishing
+   *   ③ auth-retry completion           ④ before the next send's reuse decision
    *
    * `ignoreAgentProcessingFlag` (turn-end boundary only): onProcessingStopped
    * IS the authoritative turn-stop decision; the backend's own processing flag
    * clears one tick later, so it must not veto the manager's boundary here.
    * The leave boundary keeps the flag as an extra guard.
+   *
+   * Re-bind determinism (真机 Case B): setActiveViewingSession clears the
+   * marker SYNCHRONOUSLY on bind and is the only writer besides this method —
+   * a re-bind that lands before the lock acquisition cancels the hand-back
+   * (the marker re-check below fails), so a re-bound session is never handed
+   * back by a deferred round.
    */
-  private disposeAgentRuntimeAtViewingBoundary(
-    managed: ManagedSession | undefined,
+  private maybeHandbackMarkedSession(
+    managed: ManagedSession,
     reason: string,
     opts?: { ignoreAgentProcessingFlag?: boolean },
   ): void {
-    if (!managed?.agent) return
-    if (this.isAgentRuntimeReclaimBlocked(managed, opts)) return
+    if (managed.agentOrphanedByViewingLeave !== true) return
+    if (!managed.agent) {
+      // Nothing left to hand back; the marker is meaningless without a runtime.
+      managed.agentOrphanedByViewingLeave = false
+      return
+    }
+    if (this.isAgentRuntimeReclaimBlocked(managed, opts)) {
+      sessionLog.debug(`[agent-lifecycle] Hand-back for session ${managed.id} deferred (${reason}): guards still busy`)
+      return
+    }
     void this.withAgentRuntimeLifecycleLock(managed, async () => {
       // Re-validate inside the lifecycle lock: a turn may have claimed the
-      // session between the boundary and this lock acquisition.
+      // session — or the user may have re-bound it (marker cleared) — between
+      // the boundary and this lock acquisition.
+      if (managed.agentOrphanedByViewingLeave !== true) return
       if (!managed.agent || this.isAgentRuntimeReclaimBlocked(managed, opts)) return
       // The hand-back is actually happening — the leave marker is consumed
-      // (a guard-blocked round keeps the marker for the next boundary).
+      // (a guard-blocked round keeps the marker for the next retry point).
       managed.agentOrphanedByViewingLeave = false
       sessionLog.info(`[agent-lifecycle] Handing back agent runtime for session ${managed.id} (${reason})`)
       await this.disposeManagedAgentRuntime(managed, reason)
@@ -9709,6 +9728,9 @@ export class SessionManager implements ISessionManager {
     } finally {
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -9764,6 +9786,9 @@ export class SessionManager implements ISessionManager {
     } finally {
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -9816,6 +9841,9 @@ export class SessionManager implements ISessionManager {
     } finally {
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -9946,6 +9974,10 @@ export class SessionManager implements ISessionManager {
    * and handed back immediately if safe.
    */
   setActiveViewingSession(sessionId: string, workspaceId: string, token: string): void {
+    // [leak fix] observability (真机排查): every registration reaching the main
+    // process is logged with the token prefix so leave/rebind sequences can be
+    // reconstructed from logs.
+    sessionLog.debug(`[viewing-token] set sessionId=${sessionId} token=${token.slice(0, 8)} workspace=${workspaceId}`)
     const previous = this.activeViewingTokens.get(token)
     this.activeViewingTokens.set(token, { sessionId, workspaceId })
     if (previous && previous.sessionId !== sessionId) {
@@ -9978,7 +10010,7 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (!managed) return
     managed.agentOrphanedByViewingLeave = true
-    this.disposeAgentRuntimeAtViewingBoundary(managed, 'viewing-left')
+    this.maybeHandbackMarkedSession(managed, 'viewing-left')
   }
 
   /**
@@ -9990,7 +10022,12 @@ export class SessionManager implements ISessionManager {
    */
   clearActiveViewingSession(token: string, scopedSessionId: string, workspaceId: string): void {
     const bound = this.activeViewingTokens.get(token)
-    if (!bound || bound.sessionId !== scopedSessionId || bound.workspaceId !== workspaceId) return
+    const matched = bound !== undefined && bound.sessionId === scopedSessionId && bound.workspaceId === workspaceId
+    // [leak fix] observability (真机排查): log every clear arrival, including
+    // CAS misses — the matched flag distinguishes real leaves from stale/no-op
+    // events when reconstructing a leave/rebind sequence from logs.
+    sessionLog.debug(`[viewing-token] clear sessionId=${scopedSessionId} token=${token.slice(0, 8)} workspace=${workspaceId} matched=${matched}`)
+    if (!matched) return
     this.activeViewingTokens.delete(token)
     this.handleSessionLostLastViewingToken(scopedSessionId)
   }
@@ -10258,6 +10295,9 @@ export class SessionManager implements ISessionManager {
       }
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -13061,6 +13101,11 @@ export class SessionManager implements ISessionManager {
     // contract as getOrCreateAgent, which runs right after under its own
     // acquisition — the non-reentrant lock is never held across both).
     await this.withAgentRuntimeLifecycleLock(managed, async () => {
+      // [leak fix] retry point ④: a viewing-leave-marked session whose hand-back
+      // was deferred (async op, auth-retry, …) converges BEFORE the reuse
+      // decision — the send below then cold-starts on a fresh runtime instead
+      // of silently reusing a runtime the user already walked away from.
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-before-send')
       const failure = managed.lastTurnFailure
       const runtimeDead = managed.agent?.isRuntimeHealthy?.() === false
       if (!failure && !runtimeDead) return
@@ -13170,8 +13215,13 @@ export class SessionManager implements ISessionManager {
             retryInternalContinuation,
           )
           sessionLog.info(`[auth-retry] Retry completed for session ${sessionId}`)
+          // [leak fix] retry point ③: a viewing-leave marker deferred by the
+          // auth-retry guards converges once the retry turn has settled.
+          this.maybeHandbackMarkedSession(managed, 'viewing-left-after-auth-retry')
         } else {
           managed.authRetryInProgress = false
+          // [leak fix] retry point ③ (nothing to retry): same convergence.
+          this.maybeHandbackMarkedSession(managed, 'viewing-left-after-auth-retry')
         }
       } catch (retryError) {
         managed.authRetryInProgress = false
@@ -13255,11 +13305,9 @@ export class SessionManager implements ISessionManager {
     // Sessions never viewed at all (Edit Popover, automation, Goal
     // continuations, background tasks, no-focus drivers) are never
     // turn-end-disposed — cross-turn runtime reuse is preserved everywhere.
-    // A guard-blocked round (e.g. queued-message replay) keeps the marker so
-    // the hand-back retries after the replayed turn ends here too.
-    if (managed.agentOrphanedByViewingLeave) {
-      this.disposeAgentRuntimeAtViewingBoundary(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
-    }
+    // Guard-blocked rounds keep the marker; the retry points (async-op finish,
+    // auth-retry completion, next send) converge without timers.
+    this.maybeHandbackMarkedSession(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot

@@ -596,6 +596,88 @@ test('[leak fix] navigating home mid-turn disposes the runtime once the turn set
   expect(alive).toBe(0)
 }, 60_000)
 
+// [leak fix] Guard-deferred hand-back must RETRY when the guard clears
+// (真机 Case A): the session was viewed, then left while an async operation
+// (e.g. AI title generation on the same subprocess) was still running — the
+// leave hand-back is deferred by the isAsyncOperationOngoing guard and must
+// converge at the async-op-finish retry point instead of being lost forever.
+test('[leak fix] hand-back deferred by an async operation converges when the operation finishes', async () => {
+  t0 = Date.now()
+
+  const sessionA = createSessionRecord(`async-op-a-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-async')
+  await sm.sendMessage(sessionA.id, 'A message one')
+  await waitForSessionSettled(sessionA)
+  const childA = fakeChildren[0]!
+  expect(childA.exited).toBe(false)
+
+  // An async operation starts and is still running when the user navigates home.
+  sessionA.isAsyncOperationOngoing = true
+  sm.clearActiveViewingSession('test-token-async', sessionA.id, workspace.id)
+  // The leave marker is set (the leave genuinely happened)…
+  expect(sessionA.agentOrphanedByViewingLeave).toBe(true)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  // …but the hand-back is DEFERRED by the guard, not lost: no kill, marker kept.
+  expect(killRecords.some(k => k.pid === childA.pid)).toBe(false)
+  expect(sessionA.agentOrphanedByViewingLeave).toBe(true)
+
+  // The operation finishes — production clears the flag and invokes the retry
+  // point at every flag-clear site (async_operation finally blocks); the
+  // (sm as any) call stands in for exactly that production hook invocation.
+  sessionA.isAsyncOperationOngoing = false
+  ;(sm as unknown as { maybeHandbackMarkedSession: (m: unknown, reason: string) => void })
+    .maybeHandbackMarkedSession(sessionA, 'viewing-left-after-async-op')
+  const childAKilled = await waitForChildKilled(childA.pid, 10_000)
+  printTimeline('async-op deferred handback variant')
+  const alive = aliveChildCount()
+  console.log(`summary async-op handback: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childAKilled=${childAKilled} marker=${sessionA.agentOrphanedByViewingLeave}`)
+  expect(childAKilled).toBe(true)
+  expect(alive).toBe(0)
+  expect(sessionA.agentOrphanedByViewingLeave).toBe(false)
+}, 60_000)
+
+// [leak fix] Re-bind determinism (真机 Case B): re-registering a marked
+// session = the user is back — the marker is cleared SYNCHRONOUSLY, the
+// runtime is kept, and NO hand-back may fire from any retry point afterwards
+// until the view actually leaves again.
+test('[leak fix] re-binding a marked session clears the marker and never hands back until the next leave', async () => {
+  t0 = Date.now()
+
+  const sessionA = createSessionRecord(`rebind-a-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-rebind-1')
+  await sm.sendMessage(sessionA.id, 'A message one')
+  await waitForSessionSettled(sessionA)
+  const childA = fakeChildren[0]!
+  expect(childA.exited).toBe(false)
+
+  // Leave while a (stubbed) async operation is running → deferred hand-back.
+  sessionA.isAsyncOperationOngoing = true
+  sm.clearActiveViewingSession('test-token-rebind-1', sessionA.id, workspace.id)
+  expect(sessionA.agentOrphanedByViewingLeave).toBe(true)
+  expect(killRecords.some(k => k.pid === childA.pid)).toBe(false)
+
+  // The user comes BACK: re-bind with a fresh token. The marker must clear
+  // synchronously — no retry point may hand the runtime back afterwards.
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-rebind-2')
+  expect(sessionA.agentOrphanedByViewingLeave).toBe(false)
+  sessionA.isAsyncOperationOngoing = false
+  ;(sm as unknown as { maybeHandbackMarkedSession: (m: unknown, reason: string) => void })
+    .maybeHandbackMarkedSession(sessionA, 'viewing-left-after-async-op')
+  await new Promise(resolve => setTimeout(resolve, 150))
+  expect(killRecords.some(k => k.pid === childA.pid)).toBe(false)
+  expect(childA.exited).toBe(false)
+  expect(aliveChildCount()).toBe(1)
+
+  // The user leaves AGAIN (for real) → NOW the hand-back fires.
+  sm.clearActiveViewingSession('test-token-rebind-2', sessionA.id, workspace.id)
+  const childAKilled = await waitForChildKilled(childA.pid, 10_000)
+  printTimeline('rebind determinism variant')
+  const alive = aliveChildCount()
+  console.log(`summary rebind determinism: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childAKilled=${childAKilled}`)
+  expect(childAKilled).toBe(true)
+  expect(alive).toBe(0)
+}, 60_000)
+
 // [leak fix] Hand-back must not break reuse: coming BACK to a handed-back
 // session cold-starts exactly one fresh runtime, while the old child stays
 // dead (it was genuinely killed at the leave boundary, not orphaned).
