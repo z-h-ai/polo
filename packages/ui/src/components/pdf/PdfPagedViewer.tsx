@@ -75,6 +75,25 @@ const TOC_WIDE_MIN_WIDTH = 420
 const TOC_WIDE_WIDTH = 180
 /** Below this the ZoomControl's middle label collapses to the bare N%. */
 const ZOOM_COMPACT_MAX_WIDTH = 340
+/**
+ * Review P1-2 ②-1: the PDF header's two narrow tiers, on the SAME measured
+ * width as `ZOOM_COMPACT_MAX_WIDTH` (the scroll column ≈ the header line).
+ * Fit math — right side = page pill + zoom + close + the two gap-2 gaps,
+ * against the line minus the header's px-3 (24px); pill = px-1 8 + ‹ 24 +
+ * input 36 + › 24 + gaps 4 = 96 (with the 「/ N」 span ≈ +34), compact zoom
+ * 28+1+56+1+28 = 114, mini zoom 28+1+28 = 57, close 28:
+ * - full (≥320): 130 + 114 + 28 + 16 = 288 ≤ line−24 (needs ≥312 — 8px slack);
+ * - pill-narrow (280–320): the pill drops the 「/ N」 total → 96 + 114 + 28
+ *   + 16 = 254 ≤ line−24 (needs ≥278 — 2px slack at 280);
+ * - mini (<280): the zoom middle menu comes OUT (−/+ only) → 96 + 57 + 28
+ *   + 16 = 197 ≤ line−24 (needs ≥221), so the 240px sidebar floor keeps the
+ *   close button's rect inside the pane and both zoom steps clickable (the
+ *   full right side could never: ≈282px of shrink-0 content in a 216px line
+ *   pushed the close button out the right edge — the new overflow this tier
+ *   kills).
+ */
+const PILL_NARROW_MAX_WIDTH = 320
+const ZOOM_MINI_MAX_WIDTH = 280
 
 export function PdfPagedViewer({
   filePath,
@@ -390,6 +409,9 @@ export function PdfPagedViewer({
   // ── TOC ────────────────────────────────────────────────────────────────
   const tocAvailable = outline.length > 0
   const tocWide = containerSize.width >= TOC_WIDE_MIN_WIDTH
+  // Review P1-2 ②-1: the header's narrow tiers (see the constants' fit math).
+  const pillNarrow = containerSize.width > 0 && containerSize.width < PILL_NARROW_MAX_WIDTH
+  const zoomMini = containerSize.width > 0 && containerSize.width < ZOOM_MINI_MAX_WIDTH
   const activeOutlineIndices = useMemo(
     () => computeActiveOutlineIndices(outline, pageNumber),
     [outline, pageNumber],
@@ -407,6 +429,7 @@ export function PdfPagedViewer({
       minScale={PDF_ZOOM_MIN}
       maxScale={PDF_ZOOM_MAX}
       compact={containerSize.width > 0 && containerSize.width < ZOOM_COMPACT_MAX_WIDTH}
+      mini={zoomMini}
     />
   )
 
@@ -414,6 +437,7 @@ export function PdfPagedViewer({
     <div
       className="flex shrink-0 items-center gap-0.5 rounded-[6px] bg-background px-1 shadow-minimal"
       title={t('viewer.pageIndicator', { current: pageNumber, total: numPages > 0 ? numPages : '–' })}
+      aria-label={t('viewer.pageIndicator', { current: pageNumber, total: numPages > 0 ? numPages : '–' })}
     >
       <button
         type="button"
@@ -445,12 +469,16 @@ export function PdfPagedViewer({
         onBlur={commitPageInput}
         className="h-7 w-9 min-w-0 bg-transparent text-center text-[12px] tabular-nums outline-none"
       />
-      <span
-        data-testid="pdf-page-total"
-        className="select-none pr-1 text-[12px] tabular-nums text-muted-foreground"
-      >
-        / {numPages > 0 ? numPages : '–'}
-      </span>
+      {/* Review P1-2 ②-1: the pill-narrow tier drops the total (the input's
+          aria-label above still carries the full 「N / M」 for assistive tech). */}
+      {!pillNarrow && (
+        <span
+          data-testid="pdf-page-total"
+          className="select-none pr-1 text-[12px] tabular-nums text-muted-foreground"
+        >
+          / {numPages > 0 ? numPages : '–'}
+        </span>
+      )}
       <button
         type="button"
         data-testid="pdf-next"

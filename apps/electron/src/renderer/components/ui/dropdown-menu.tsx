@@ -32,20 +32,44 @@ function mirrorHoverToOpenStateClasses(className?: string): string | undefined {
 }
 
 /**
- * POO-449 U2: the DROPDOWN-MENU family registers at the wrapper root
- * (controlled usages only — see the Dialog twin's note).
+ * POO-449 U2 + review P1-1: the DROPDOWN-MENU family registers at the wrapper
+ * root for BOTH usages. Controlled callers keep their exact contract (the
+ * owner's dismiss runs `onOpenChange(false)`, the same call a user Esc
+ * produces). Uncontrolled callers — the majority of the app — are covered by
+ * an OPEN MIRROR the wrapper itself keeps from `onOpenChange`; the owner's
+ * dismiss mirrors false AND remounts the root via a key nonce, so the open
+ * portal unmounts in the same commit (the FileLinkContextMenu pattern).
+ * Normal interactions never touch the nonce: they only flip the mirror, so
+ * outside-click / Esc / item-select behavior (including the exit animation)
+ * is unchanged.
  */
 function DropdownMenu({
   open,
   onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  useRegisterBodyLayer(open === true, () => onOpenChange?.(false), "DropdownMenu")
+  const [mirrorOpen, setMirrorOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  const isControlled = open !== undefined
+  const isOpen = isControlled ? open === true : mirrorOpen
+  useRegisterBodyLayer(isOpen, () => {
+    if (isControlled) {
+      onOpenChange?.(false)
+    } else {
+      setMirrorOpen(false)
+      setCloseNonce((nonce) => nonce + 1)
+    }
+  }, "DropdownMenu")
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    if (!isControlled) setMirrorOpen(next)
+    onOpenChange?.(next)
+  }, [isControlled, onOpenChange])
   return (
     <DropdownMenuPrimitive.Root
+      key={closeNonce}
       data-slot="dropdown-menu"
-      open={open}
-      onOpenChange={onOpenChange}
+      open={isControlled ? open : mirrorOpen}
+      onOpenChange={handleOpenChange}
       {...props}
     />
   )

@@ -564,6 +564,30 @@ export default function OfficePptxContent({
     return () => observer.disconnect()
   }, [buildToken, onCurrentSlideChange, viewApiRef])
 
+  // Review P2-1: the top-edge line can never reach SLIDE 0 through the
+  // intersection window — at absolute top the first frame's top edge sits
+  // `p-4 × zoom` px BELOW the line, and scrolled back from later slides the
+  // indicator (and the persisted slideIndex) stuck on the previous page, so
+  // 「下一页」 skipped one. While the scroll position rests ABOVE the first
+  // frame's top edge (the top padding zone), slide 0 IS the current page —
+  // report it directly from the scroll position.
+  useEffect(() => {
+    if (buildToken === 0) return
+    if (!onCurrentSlideChange && !viewApiRef) return
+    const scroll = getOuterSizingRef.current?.()?.element ?? scrollRef.current
+    if (!scroll) return
+    const reportFirstPageWhenAboveIt = () => {
+      const firstFrame = slots.current[0]?.frame
+      if (!firstFrame) return
+      const firstTop =
+        firstFrame.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop
+      if (scroll.scrollTop <= firstTop) reportSlide(0)
+    }
+    reportFirstPageWhenAboveIt()
+    scroll.addEventListener('scroll', reportFirstPageWhenAboveIt, { passive: true })
+    return () => scroll.removeEventListener('scroll', reportFirstPageWhenAboveIt)
+  }, [buildToken, onCurrentSlideChange, viewApiRef])
+
   // The whole preview root is a link-guard surface too (any DOM anchors the
   // slide renderer emits); shape-level links go through onNavigate above. A
   // `#` anchor has no in-document target here (slides are canvas) — the guard

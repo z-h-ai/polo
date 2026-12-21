@@ -17,29 +17,38 @@ const ContextMenuShortcutContext = React.createContext<{
 } | null>(null)
 
 /**
- * POO-449 U2: the CONTEXT-MENU family registers at the wrapper root. Radix's
- * ContextMenu.Root is UNCONTROLLED-ONLY (the `open` prop exists on Sub, not
- * Root), so a forced close works by REMOUNTING the root — a key nonce
- * unmounts the open portal in the same commit, exactly what a user Esc
- * produces. The optional `open` prop is a TRACKING prop: consumers that keep
- * open state (from onOpenChange) key the registration with it; fully
- * uncontrolled usages register nothing (same as before).
+ * POO-449 U2 + review P1-1: the CONTEXT-MENU family registers at the wrapper
+ * root. Radix's ContextMenu.Root is UNCONTROLLED-ONLY (the `open` prop exists
+ * on Sub, not Root), so the wrapper keeps a TRACKING MIRROR of Radix's
+ * onOpenChange notifications and registers with it — the previously-tracked
+ * optional `open` prop is accepted for API compatibility but the mirror (one
+ * source of truth, per root instance) drives registration. A forced close
+ * works by REMOUNTING the root — a key nonce unmounts the open portal in the
+ * same commit, exactly what a user Esc produces. Normal interactions never
+ * touch the nonce: outside-click / Esc / item-select behavior is unchanged.
  */
 function ContextMenu({
-  open,
+  open: _trackedOpen,
   onOpenChange,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.Root> & { open?: boolean }) {
+  void _trackedOpen
+  const [menuOpen, setMenuOpen] = React.useState(false)
   const [closeNonce, setCloseNonce] = React.useState(0)
-  useRegisterBodyLayer(open === true, () => {
+  useRegisterBodyLayer(menuOpen, () => {
     onOpenChange?.(false)
+    setMenuOpen(false)
     setCloseNonce((nonce) => nonce + 1)
   }, "ContextMenu")
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    setMenuOpen(next)
+    onOpenChange?.(next)
+  }, [onOpenChange])
   return (
     <ContextMenuPrimitive.Root
       key={closeNonce}
       data-slot="context-menu"
-      onOpenChange={onOpenChange}
+      onOpenChange={handleOpenChange}
       {...props}
     />
   )

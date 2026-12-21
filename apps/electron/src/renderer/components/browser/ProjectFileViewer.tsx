@@ -64,9 +64,15 @@ export interface ProjectFileViewerProps {
   /** POO-450 (U8): the 指着说 mount inputs — absent = the host still mounts
    * (with the identity it can derive) and the capability matrix decides. */
   fileEditor?: ProjectFileViewerFileEditorInput
+  /**
+   * POO-449 review P1-2 ②-2 (UEV-15): the sidebar host's embedded header
+   * mode — the OFFICE branch threads it to OfficeDocumentView. The no-session
+   * overlay host omits it.
+   */
+  embedded?: boolean
 }
 
-export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, fileEditor }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, fileEditor, embedded }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -157,7 +163,7 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, 
     return (
       <FileEditorMount options={fileEditorOptions} sessionId={sessionId} workspaceId={fileEditor?.workspaceId}>
         <ViewerStateKeyProvider stateKey={viewerStateKey}>
-          <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} onClose={onClose} />
+          <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} embedded={embedded} onClose={onClose} />
         </ViewerStateKeyProvider>
       </FileEditorMount>
     )

@@ -4,10 +4,29 @@
  * visible feedback (the helper only reports `true`), failure surfaces a
  * localized toast that names what happened and what to do instead — a silent
  * console.error is not feedback.
+ *
+ * Review P2-5: sonner is an OPTIONAL peer. The toast rides a dynamic import
+ * so hosts that do not carry sonner (e.g. apps/viewer, which mounts no
+ * `<Toaster/>`) neither hard-depend on it at load time nor crash at copy
+ * failure — the failure degrades to a console warning (with the same
+ * localized copy) instead of an unhandled module error.
  */
 
 import i18n from 'i18next'
-import { toast } from 'sonner'
+
+/** The localized failure toast, through sonner when the host provides it. */
+async function surfaceCopyFailure(): Promise<void> {
+  const title = i18n.t('copy.failed.title')
+  const body = i18n.t('copy.failed.body')
+  try {
+    const { toast } = await import('sonner')
+    toast.error(title, { description: body })
+  } catch (importError) {
+    // No sonner in this host (optional peer): the failure still surfaces —
+    // once per session on the console, not as an unhandled rejection.
+    console.warn(`[clipboard] ${title}: ${body} (no Toaster host:`, importError, ')')
+  }
+}
 
 /**
  * Writes `text` to the system clipboard.
@@ -19,9 +38,7 @@ import { toast } from 'sonner'
 export async function copyTextWithFeedback(text: string): Promise<boolean> {
   const write = navigator.clipboard?.writeText?.bind(navigator.clipboard)
   if (!write) {
-    toast.error(i18n.t('copy.failed.title'), {
-      description: i18n.t('copy.failed.body'),
-    })
+    await surfaceCopyFailure()
     return false
   }
   try {
@@ -29,9 +46,7 @@ export async function copyTextWithFeedback(text: string): Promise<boolean> {
     return true
   } catch (error) {
     console.error('Clipboard write rejected:', error)
-    toast.error(i18n.t('copy.failed.title'), {
-      description: i18n.t('copy.failed.body'),
-    })
+    await surfaceCopyFailure()
     return false
   }
 }

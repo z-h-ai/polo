@@ -42,6 +42,14 @@ export interface ZoomControlProps {
    * 「N%」 (the fit names would otherwise clip the header).
    */
   compact?: boolean
+  /**
+   * Review P1-2 ②-1 (POO-449 复查): the narrowest header tier — the middle
+   * menu button comes OUT entirely and the control is the bare −/+ step
+   * pair (fit modes / presets are unreachable here; stepping still works).
+   * Opt-in per host: PdfPagedViewer flips it under its 280px header floor.
+   * Implies compact's width savings and more; other props stay as given.
+   */
+  mini?: boolean
   /** testid prefix (default 'viewer-zoom'; suffixed per element). */
   testId?: string
   className?: string
@@ -99,6 +107,7 @@ export function ZoomControl({
   minScale,
   maxScale,
   compact = false,
+  mini = false,
   testId = 'viewer-zoom',
   className,
 }: ZoomControlProps) {
@@ -162,6 +171,9 @@ export function ZoomControl({
         <Minus className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
 
+      {/* Review P1-2 ②-1: mini tier — no middle menu button, bare −/+ only
+          (the menu's outside-mousedown effect simply never arms). */}
+      {!mini && (
       <div ref={menuAreaRef} className="relative">
         <button
           type="button"
@@ -171,9 +183,15 @@ export function ZoomControl({
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((open) => !open)}
           data-testid={`${testId}-menu-toggle`}
-          className="flex h-7 min-w-[84px] cursor-pointer items-center justify-center gap-1 whitespace-nowrap px-2 text-[12px] tabular-nums transition-colors hover:bg-foreground/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          // Review P1-2: compact REALLY narrows the middle button (≈56px, bare
+          // 「N%」) — the label-only compact left the 84px min in place and
+          // clipped narrow headers anyway.
+          className={cn(
+            'flex h-7 cursor-pointer items-center justify-center gap-1 whitespace-nowrap px-2 text-[12px] tabular-nums transition-colors hover:bg-foreground/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+            compact ? 'min-w-[56px]' : 'min-w-[84px]',
+          )}
         >
-          <span className={compact ? 'min-w-[2.25rem]' : undefined}>{middleLabel}</span>
+          <span className={compact ? 'min-w-[1.5rem]' : undefined}>{middleLabel}</span>
           <ChevronDown className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
         </button>
         {menuOpen && (
@@ -213,6 +231,7 @@ export function ZoomControl({
           </div>
         )}
       </div>
+      )}
 
       <button
         type="button"

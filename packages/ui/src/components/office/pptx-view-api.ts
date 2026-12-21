@@ -106,6 +106,12 @@ export function createPptxViewApi(deps: PptxViewApiDeps): PptxViewApiHandle {
 
   const slideCount = () => deps.getPresentation()?.slides.length ?? 0
 
+  // Review P3-2: a highlight appends AFTER its `ensureRendered` await — a
+  // stale append (the panel closed, or the user clicked another row) would
+  // land late on the page. Every `clearHighlights` bumps this generation;
+  // an in-flight highlight that was captured before the bump is dropped.
+  let highlightGeneration = 0
+
   const removeHighlights = (): void => {
     const count = slideCount()
     for (let index = 0; index < count; index++) {
@@ -163,7 +169,11 @@ export function createPptxViewApi(deps: PptxViewApiDeps): PptxViewApiHandle {
       const slot = deps.getSlot(result.slideIndex)
       if (!slot) return
       // An overlay must not land in an unrendered slide — render first.
+      const generation = highlightGeneration
       await deps.ensureRendered(result.slideIndex)
+      // Review P3-2: a clear/close/newer selection that happened during the
+      // await wins — this stale overlay is never appended.
+      if (generation !== highlightGeneration) return
       const overlay = document.createElement('div')
       overlay.className = options?.active
         ? `${PPTX_SEARCH_HIT_CLASS} ${PPTX_SEARCH_HIT_ACTIVE_CLASS}`
@@ -179,6 +189,8 @@ export function createPptxViewApi(deps: PptxViewApiDeps): PptxViewApiHandle {
     },
 
     clearHighlights(): void {
+      // Review P3-2: the bump is what disarms in-flight (stale) highlights.
+      highlightGeneration += 1
       removeHighlights()
     },
 

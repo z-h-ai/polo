@@ -15,10 +15,14 @@
  * `dismissBodyLayers` closes last-registered-first and try/catches each
  * close, so one misbehaving family cannot strand the rest.
  *
- * Dev-only audit: after the dismiss settles (setTimeout 0, past the
- * re-render that removes the portals) any body child outside the permanent
- * allowlist is a MISSED registration — warn, never fix (the families get
- * registered in U2; the harness asserts the same predicate in e2e).
+ * Dev-only audit: after the dismiss settles, any body child outside the
+ * permanent allowlist is a MISSED registration — warn, never fix (the
+ * families get registered in U2; the harness asserts the same predicate in
+ * e2e). Review P3-1: the audit waits 300ms — a Radix family closes via the
+ * controlled open flip, which keeps the portal mounted through its ~200ms
+ * exit animation (dialog.tsx); at setTimeout(0) every dialog close was a
+ * false alarm. 「同帧移除」 still holds for ViewportPortal and
+ * SimpleDropdown, whose removal this wait only ever overshoots.
  */
 
 import { useLayoutEffect, useRef } from 'react'
@@ -36,14 +40,16 @@ export function SurfaceLeaveDismiss({ poloSurfaceActive }: { poloSurfaceActive: 
     dismissBodyLayers(POLO_SURFACE_SCOPE)
 
     if (import.meta.env.DEV) {
-      // The portals unmount in the commit this dismiss triggered; audit
-      // after that lands, not inside it.
+      // The portals unmount in the commit this dismiss triggered — EXCEPT a
+      // Radix exit animation (~200ms), which keeps its (visually gone)
+      // portal mounted; wait past it so real misses are not drowned in
+      // false alarms (review P3-1).
       window.setTimeout(() => {
         const leftovers = findLeftoverBodyLayers(document)
         if (leftovers.length > 0) {
           console.warn('[body-layers] left after leaving polo surface', leftovers)
         }
-      }, 0)
+      }, 300)
     }
   }, [poloSurfaceActive])
 

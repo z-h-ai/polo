@@ -43,8 +43,6 @@ import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs, realpathDi
 import {
   convertLegacyOfficeFile,
   legacyExtensionKind,
-  sha256File,
-  legacyOfficeOutputName,
 } from './legacy-office-converter'
 import { resolveBranchSessionFileFallback } from '../../sessions/branch-session-files'
 import type { RpcServer } from '@polo-ai/server-core/transport'
@@ -904,19 +902,20 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
     try {
       return await enqueueDocumentTextConversion(async () => {
-        // The sha-prefixed product name doubles as the idempotency key —
-        // the same source bytes always resolve to the same product file.
-        const sourceSha256 = await sha256File(safePath)
         const kind = legacyExtensionKind(safePath)
         if (!kind) return { status: 'unsupported' }
-        deps.platform.logger.info(
-          `convertLegacyOffice: ${kind} → ${join(outputDir, legacyOfficeOutputName(safePath, sourceSha256, kind))}`,
-        )
-        return await convertLegacyOfficeFile({
+        // Review P3-9: the sha256 is computed ONCE inside the converter (the
+        // idempotency key) — the previous pre-log hash streamed the whole
+        // source a second time. The log names the OUTCOME instead.
+        const result = await convertLegacyOfficeFile({
           sourcePath: safePath,
           outputDir,
           logger: deps.platform.logger,
         })
+        if (result.status === 'ok') {
+          deps.platform.logger.info(`convertLegacyOffice: ${kind} → ${result.path}`)
+        }
+        return result
       })
     } catch (conversionError) {
       deps.platform.logger.error(

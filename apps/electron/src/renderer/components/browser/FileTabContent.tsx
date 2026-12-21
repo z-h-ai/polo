@@ -139,15 +139,15 @@ export function FileTabContent({
             ? <MissingFileFace tab={tab} sessionId={sessionId} />
             : fileState === 'source-only'
               ? <SourceOnlyFace tab={tab} />
-              : fileState === 'project'
-                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+                : fileState === 'project'
+                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} embedded={host === 'sidebar'} />
                 : fileState === 'entry'
                   ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
                   : isFileTabUnboundReference(tab.url)
                     ? <ReferencePendingFace tab={tab} />
                     : tab.url.startsWith('polo-file://')
                       ? <FileDocSlot tab={tab} />
-                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} workspaceId={workspaceId} />}
+                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} workspaceId={workspaceId} embedded={host === 'sidebar'} />}
       </div>
       {historyOpen && (
         <HistoryVersionsPanel tab={tab} onClose={() => setHistoryOpen(false)} />
@@ -278,6 +278,7 @@ function ProjectLegacyOfficeFace({ tab, sessionId, workspaceId }: {
   workspaceId?: string | null
 }) {
   const { t } = useTranslation()
+  const platform = usePlatform()
   const { requestConfirm, confirmElement } = useConfirmDialog()
   const file = tab.file?.state === 'project' ? tab.file : null
   const canFetch = !!workspaceId && !!file?.productSpaceId && !!file.projectId
@@ -323,6 +324,10 @@ function ProjectLegacyOfficeFace({ tab, sessionId, workspaceId }: {
   return (
     <>
       <LegacyOfficeConvertFace
+        // Review P2-3: keyed on the path — the tab being retargeted IN PLACE
+        // to another file must not inherit the old face's phase (or open the
+        // old product on an in-flight conversion landing).
+        key={tab.url}
         path={tab.url}
         sourceExt={legacyExt}
         osPath={null}
@@ -330,6 +335,49 @@ function ProjectLegacyOfficeFace({ tab, sessionId, workspaceId }: {
         sessionId={sessionId}
         closeTabId={tab.id}
         testIdPrefix="browser-area-file-project-legacy"
+        // Review P2-2: the rule-10 exits stay reachable on every resting
+        // state (no local copy is needed to offer them) — the SAME
+        // open-external / fetch-to-local choreography the plain unsupported
+        // project face uses.
+        projectExits={canFetch ? {
+          onOpen: async () => {
+            try {
+              platform.onOpenFileExternal?.(await resolveSourcePath())
+            } catch (error) {
+              toast.error(t('projectContext.errors.localFileFailed'))
+              console.error('Open-external from the legacy convert face failed:', error)
+            }
+          },
+          onDownload: () => {
+            // Destructure first — TS does not carry the optional-chain
+            // narrowing into the closure (the plain unsupported face's same
+            // comment).
+            const productSpaceId = file?.productSpaceId
+            const projectId = file?.projectId
+            if (!workspaceId || !productSpaceId || !projectId) return
+            void window.electronAPI?.pcFetchProjectFile?.({
+              workspaceId,
+              productSpaceId,
+              projectId,
+              ...(sessionId ? { sessionId } : {}),
+              assetId: file.assetId,
+              // The explicit 「下载到本机」 click IS the size confirmation.
+              largeFileConfirmed: true,
+            })?.then((result) => {
+              if (!('needsConfirm' in result)) {
+                toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+                  action: {
+                    label: t('projectContext.toast.reveal'),
+                    onClick: () => void window.electronAPI.showInFolder(result.path),
+                  },
+                })
+              }
+            }).catch((error: unknown) => {
+              toast.error(t('projectContext.errors.localFileFailed'))
+              console.error('Fetch-to-local from the legacy convert face failed:', error)
+            })
+          },
+        } : undefined}
       />
       {confirmElement}
     </>
@@ -352,7 +400,7 @@ function ProjectLegacyOfficeFace({ tab, sessionId, workspaceId }: {
  * 指着说 surface (office selection adapters + mini input, both opt-in: no
  * capability ⇒ zero DOM, UEE-33).
  */
-function FileViewerWithStatusSlot({ tab, sessionId, workspaceId }: { tab: BrowserAreaTabInfo; sessionId?: string; workspaceId?: string | null }) {
+function FileViewerWithStatusSlot({ tab, sessionId, workspaceId, embedded }: { tab: BrowserAreaTabInfo; sessionId?: string; workspaceId?: string | null; embedded?: boolean }) {
   const recovered = tab.file?.state === 'recovered'
   const path = fileTabPathFromUrl(tab.url)
   const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
@@ -375,6 +423,9 @@ function FileViewerWithStatusSlot({ tab, sessionId, workspaceId }: { tab: Browse
           sessionId={sessionId}
           // POO-449 U6b: the tab's ⌘F nudge channel keys on the tab id.
           tabId={tab.id}
+          // Review P1-2 (UEV-15): the sidebar host drops the traffic-light
+          // spacer (the popout window keeps it).
+          embedded={embedded}
           onClose={() => {
             // The viewer header's close maps to closing the TAB (the strip ×
             // does the same); without the area's conversation it cannot act.
@@ -674,6 +725,9 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
     if (legacyOfficeKind(path)) {
       return (
         <LegacyOfficeConvertFace
+          // Review P2-3: keyed on the path — an in-place retarget of this
+          // slot must not inherit the old face's phase or product-open.
+          key={path}
           path={path}
           sessionId={sessionId}
           closeTabId={tab.id}

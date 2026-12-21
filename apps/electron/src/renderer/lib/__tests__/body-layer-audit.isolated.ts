@@ -48,6 +48,7 @@ describe('findLeftoverBodyLayers — the allowlist', () => {
       el('script'),
       el('style'),
       el('link'),
+      el('template'), // review P3-5: absorbed from the poo368 probe's delta
       el('vite-error-overlay'),
       el('div', { 'data-sonner-toaster': '' }),
       el('section', { 'aria-live': 'polite' }),
@@ -66,17 +67,18 @@ describe('findLeftoverBodyLayers — the allowlist', () => {
   })
 
   it('every allowlist entry really is load-bearing (no accidental widening)', () => {
-    // A neighbor of each allowed shape must still be flagged.
+    // A neighbor of each allowed shape must still be flagged. (TEMPLATE is
+    // allowlisted since review P3-5 — a real custom tag stands in for the
+    // "unknown inert element" neighbor here.)
     seedBody([
       el('main', { id: 'not-root' }),
-      el('template'),
       el('custom-overlay'),
       el('div', { 'data-toaster-lookalike': '' }),
       el('aside', { 'aria-live': 'assertive' }),
       el('span', { 'data-body-layer-persistent-lookalike': '' }),
     ])
     const tags = findLeftoverBodyLayers(document).map((layer) => layer.tag)
-    expect(tags).toEqual(['main', 'template', 'custom-overlay', 'div', 'aside', 'span'])
+    expect(tags).toEqual(['main', 'custom-overlay', 'div', 'aside', 'span'])
   })
 
   it('the persistent attr must sit on the element itself, not a descendant', () => {

@@ -66,14 +66,17 @@ describe('pdf-zoom render width (POO-449 U5)', () => {
     expect(fitWidthScale(800, 612)).toBeCloseTo(768 / 612, 10)
   })
 
-  it('fit-page takes the min of both ratios so the page fully fits', () => {
+  it('fit-page takes the min of both ratios over the p-4-inset container so the page fully fits (review P2-6)', () => {
     const width = computePdfRenderWidth({ mode: 'fit-page', scale: 1 }, CONTAINER, PAGE)
     expect(width).not.toBeNull()
     const scale = fitPageScale(CONTAINER, PAGE)
-    expect(scale).toBeCloseTo(Math.min(800 / 612, 600 / 792), 10) // height-bound
+    // The p-4 body padding is subtracted from BOTH axes before the ratios.
+    expect(scale).toBeCloseTo(Math.min(768 / 612, 568 / 792), 10) // height-bound
     expect(width).toBeCloseTo(612 * scale, 6)
-    // The rendered page height then fits within the container.
-    expect(792 * scale).toBeLessThanOrEqual(600)
+    // The rendered page height fits within the INSET container height — the
+    // bottom 16px no longer sits under the fold (review P2-6's defect).
+    expect(792 * scale).toBeLessThanOrEqual(568)
+    expect(792 * (Math.min(800 / 612, 600 / 792))).toBeGreaterThan(568) // the old math WOULD have overflowed
   })
 
   it('manual uses the scale directly (clamped)', () => {

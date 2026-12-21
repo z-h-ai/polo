@@ -287,6 +287,106 @@ describe('OfficePreview 内滚结构', () => {
   })
 })
 
+// ── review P1-2 (UEV-15): the narrow-pane header ────────────────────────────
+//
+// The sidebar pane's floor is 240px (right-pane-layout.ts). At that width the
+// header must keep every remaining control clickable and the close button
+// inside the pane. Collapse order (plan §U4, adapted): `embedded` drops the
+// traffic-light spacer AND (PreviewHeader) protects the right side's content
+// width (min-w-fit); below 340px the thumbs/search toggles come out and the
+// zoom middle goes compact (bare N%, ≈56px); the page-nav label truncates
+// under flex pressure.
+//
+// happy-dom does no layout — the GEOMETRY side is the repo's rect-model
+// convention (BrowserAreaTabStrip.layout): constant intrinsic widths from the
+// class names, coupled to the mounted DOM facts. The REAL rect assertion at
+// 240px runs in the poo449 e2e harness (UEV-15, real Chromium layout).
+describe('OfficePreview 窄栏头部 (review P1-2)', () => {
+  it('240px pptx: toggles come out, the zoom middle goes compact, and the shrink-0 content still fits the line', async () => {
+    const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'pptx', embedded: true })))
+    await waitFor(() => expect(rendered.getByTestId('office-pptx-content')).toBeTruthy())
+    // Feed the root observer a 240px pane (the sidebar floor).
+    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+      configurable: true,
+      get: () => 240,
+    })
+    fireResize()
+
+    // Collapse tier: the thumbs/search toggles are GONE (page nav + zoom +
+    // close remain), and the zoom middle really narrows (bare N%, ≈56px).
+    await waitFor(() => expect(rendered.queryByTestId('office-thumbs-toggle')).toBeNull())
+    expect(rendered.queryByTestId('office-search-toggle')).toBeNull()
+    expect(rendered.getByTestId('office-page-indicator')).toBeTruthy()
+    const middle = rendered.getByTestId('viewer-zoom-menu-toggle')
+    expect(middle.className).toContain('min-w-[56px]')
+    expect(middle.className).not.toContain('min-w-[84px]')
+    // The close button is still mounted.
+    const close = rendered.getByTitle('common.closeEsc')
+
+    // Rect model (the convention BrowserAreaTabStrip.layout uses): intrinsic
+    // widths from the class names, coupled to the mounted facts above.
+    const zoomCompact = 28 + 1 + 56 + 1 + 28 // − / N% / + with the compact middle
+    const closeButton = 28 // p-1.5 ×2 + 16px icon
+    const rightSide = zoomCompact + 8 + closeButton // gap-2 between zoom and close
+    const pageNavFloor = 8 + 24 + 24 // capsule px-1 + two w-6 arrows (label truncates to 0)
+    const line = 240 - 24 // PreviewHeader px-3
+    // The shrink-0 content must fit the 240px line — this is what keeps the
+    // close button's rect non-zero and inside the container in real layout.
+    expect(rightSide + pageNavFloor).toBeLessThanOrEqual(line)
+    // And the close button lives inside the preview root (DOM containment —
+    // the e2e UEV-15 scenario asserts the real rect at this width).
+    expect(rendered.getByTestId('office-preview').contains(close)).toBe(true)
+  })
+
+  it('240px docx: embedded header fits with room to spare; the close button stays mounted', async () => {
+    const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'docx', embedded: true })))
+    await waitFor(() => expect(rendered.getByTestId('office-docx-content')).toBeTruthy())
+    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+      configurable: true,
+      get: () => 240,
+    })
+    fireResize()
+    await waitFor(() => {
+      const middle = rendered.getByTestId('viewer-zoom-menu-toggle')
+      expect(middle.className).toContain('min-w-[56px]')
+    })
+    const close = rendered.getByTitle('common.closeEsc')
+    expect(rendered.getByTestId('office-preview').contains(close)).toBe(true)
+    // Rect model: no center content at all — the compact right side alone
+    // fits the line with 66px to spare.
+    const zoomCompact = 28 + 1 + 56 + 1 + 28
+    expect(zoomCompact + 8 + 28).toBeLessThanOrEqual(240 - 24)
+  })
+
+  it('embedded drops the traffic-light spacer (right side min-w-fit); popout keeps the symmetric default', async () => {
+    const sidebar = render(React.createElement(OfficePreview, baseProps({ kind: 'docx', embedded: true })))
+    await waitFor(() => expect(sidebar.getByTestId('office-docx-content')).toBeTruthy())
+    // PreviewHeader's right side switches to the content-width minimum.
+    const headerEl = sidebar.getByTestId('office-preview').firstElementChild as HTMLElement
+    expect(headerEl.lastElementChild!.className).toContain('min-w-fit')
+    sidebar.unmount()
+
+    const popout = render(React.createElement(OfficePreview, baseProps({ kind: 'docx' })))
+    await waitFor(() => expect(popout.getByTestId('office-docx-content')).toBeTruthy())
+    const popoutHeader = popout.getByTestId('office-preview').firstElementChild as HTMLElement
+    expect(popoutHeader.lastElementChild!.className).toContain('min-w-[70px]')
+    expect(popoutHeader.lastElementChild!.className).not.toContain('min-w-fit')
+  })
+
+  it('above the narrow threshold the toggles stay and the zoom middle keeps its width', async () => {
+    const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'pptx', embedded: true })))
+    await waitFor(() => expect(rendered.getByTestId('office-pptx-content')).toBeTruthy())
+    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+      configurable: true,
+      get: () => 420,
+    })
+    fireResize()
+    await waitFor(() => expect(rendered.getByTestId('office-thumbs-toggle')).toBeTruthy())
+    expect(rendered.getByTestId('office-search-toggle')).toBeTruthy()
+    expect(rendered.getByTestId('viewer-zoom-menu-toggle').className).toContain('min-w-[84px]')
+  })
+})
+
 describe('OfficeTextVersion', () => {
   it('has NO header — only the notice bar (with open-external) and the body', () => {
     const openExternalCalls: number[] = []

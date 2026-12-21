@@ -1,31 +1,30 @@
 /**
- * U0 reproduction matrix (Plan §3 U0): the four residue paths driven with
- * REAL keyboard/mouse on the UNPATCHED tree, recording per path what
- * survives a surface switch in the body layer (the 修前基线 for UEV-01..04).
+ * U0 reproduction matrix (Plan §3 U0), REVIEW P1-4 upgrade: the five residue
+ * paths are ZERO-RESIDUE GATES on the patched tree. The pre-fix baseline was
+ * never captured (the U0 worker was cut off before the matrix ran — recorded
+ * in EVIDENCE.md), so the 修后口径 is the contract here: after every surface
+ * switch the body-layer audit MUST be empty (`ctx.check` — the run fails on
+ * residue now, it is not merely recorded). The mechanical steps (layer
+ * opened, chord landed, surface switched) stay hard-asserted as before, and
+ * the full bodyLayers() digests stay in the evidence JSON.
  *
- * Baseline semantics: every scenario HARD-ASSERTS only its mechanical steps
- * (the layer opened, the chord landed, the surface switched). The residue
- * QUESTION is recorded — bodyLayers() output before/after + screenshots —
- * and compared against the Plan's read-code expectation in the evidence
- * JSON and EVIDENCE.md. A mismatch must show up as a RECORDED fact, never
- * as a probe that was tuned until it looked right.
- *
- * Path map (plan expectation → scenario):
- * - P1  REPRO-P1  PPT 页签 ⋯菜单开着 → 真实 ⌘1     → 预期不残留（chrome 卸载）
+ * Path map (修后 expectation → scenario):
+ * - P1  REPRO-P1  PPT 页签 ⋯菜单开着 → 真实 ⌘1     → 零残留
  * - P2a REPRO-P2A 重命名 Radix Dialog 开着 → 真实点击顶栏首页
- *        （第一次点击落在遮罩上只关对话框，第二次才切页）→ 预期无残留
+ *        （第一次点击落在遮罩上只关对话框，第二次才切页）→ 零残留
  * - P2b REPRO-P2B 重命名开着、焦点在对话框内非输入元素 → 真实 ⌘1
- *        → 预期残留（Dialog portal 在 body）
- * - P3  REPRO-P3  输入框「+」面板开着 → 真实 ⌘1     → 预期残留（非可编辑目标放行）
- * - P4  REPRO-P4  弹出独立窗口 → 焦点在区域外 → 真实 ⌘W → 回首页 + toast
+ *        → 零残留（修后：owner 的 SurfaceLeaveDismiss 收掉 Dialog）
+ * - P3  REPRO-P3  输入框「+」面板开着 → 真实 ⌘1     → 零残留（owner 收掉面板）
+ * - P4  REPRO-P4  弹出独立窗口 → 焦点在区域外 → 真实 ⌘W → 回首页；零残留
+ * - P5  REPRO-P5  文件页 AssetRow ⋯ 菜单（非受控 DropdownMenu 家族）开着 →
+ *        真实 ⌘1 → 零残留（复查 P1-1/P1-4 补路径：包裹层 open 镜像 + nonce）
  *
  * NOTE (recorded deviation, see EVIDENCE.md): the plan's P2a/P2b says
  * 「项目文件页打开重命名」— the files page itself has NO rename entry on
  * this baseline (the library rows offer no rename). The equivalent Radix
  * Dialog that IS reachable from the project surface (same AppShell subtree,
  * same portal-to-body family, registered in ModalContext) is the session
- * RenameDialog (重命名会话), opened through the session row ⋯ menu. U0
- * reproduces with that dialog and records the substitution.
+ * RenameDialog (重命名会话), opened through the session row ⋯ menu.
  */
 import type { Scenario } from './types'
 import {
@@ -40,6 +39,7 @@ import {
   clickAt,
   clickSelectorReal,
   clickVisibleReal,
+  domClick,
   hoverSelectorReal,
   openFileTab,
   openTabs,
@@ -177,7 +177,7 @@ const digestLayers = (layers: BodyLayerRecord[]) => layers.map(l => ({
 
 export const REPRO_P1: Scenario = {
   id: 'REPRO-P1',
-  title: 'U0-P1 PPT 页签：⋯菜单开着 → 真实 ⌘1（预期：chrome 卸载，不残留）',
+  title: 'U0-P1 PPT 页签：⋯菜单开着 → 真实 ⌘1（修后口径：零残留）',
   unit: 'U0-REPRO',
   status: 'implemented',
   async run(ctx) {
@@ -218,25 +218,26 @@ export const REPRO_P1: Scenario = {
     await ctx.capture('REPRO-P1-after-cmd1')
 
     const residue = after.bodyLayers
-    const matchesPlan = residue.length === 0
-    console.log(`  [P1 RESULT] bodyLayers after ⌘1: ${residue.length} layer(s) — plan expectation 不残留: ${matchesPlan ? '一致' : '不一致'}`)
+    console.log(`  [P1 RESULT] bodyLayers after ⌘1: ${residue.length} layer(s) — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
     if (residue.length > 0) console.log(`  [P1 RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
 
     ctx.evidence('REPRO-P1', {
       windowSize: ctx.host.getSize(),
       viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
       fixture: workspacePath,
-      planExpectation: '不残留（BrowserAreaChrome 整体卸载，SimpleDropdown portal 随之移除）',
+      planExpectation: '零残留（BrowserAreaChrome 整体卸载，SimpleDropdown portal 随之移除；非受控菜单家族已登记）',
       before,
       withTab,
       menuOpenSnapshot: { ...menuOpenSnapshot, layersDigest: digestLayers(menuOpenLayers) },
       after,
       afterLayersDigest: digestLayers(residue),
-      matchesPlanExpectation: matchesPlan,
+      zeroResidue: residue.length === 0,
       timings: { settleAfterSwitchMs: 600, menuOpenWaitMs: 400 },
     })
 
     ctx.check('P1 步骤：⌘1 落地（首页激活）', (await activeTabType(ctx)) === 'home', null)
+    // Review P1-4: the zero-residue GATE (was: recorded-only).
+    ctx.check('P1 零残留：⌘1 切首页后 body 层为空', residue.length === 0, digestLayers(residue))
     await cleanupBodyLayers(ctx, 'P1')
   },
 }
@@ -245,7 +246,7 @@ export const REPRO_P1: Scenario = {
 
 export const REPRO_P2A: Scenario = {
   id: 'REPRO-P2A',
-  title: 'U0-P2a 重命名 Radix Dialog：真实点击顶栏首页（预期：第一次点击只关对话框，第二次切页，无残留）',
+  title: 'U0-P2a 重命名 Radix Dialog：真实点击顶栏首页（第一次点击只关对话框，第二次切页；修后口径：零残留）',
   unit: 'U0-REPRO',
   status: 'implemented',
   async run(ctx) {
@@ -281,14 +282,13 @@ export const REPRO_P2A: Scenario = {
 
     const residue = after.bodyLayers
     const twoClickSemantics = typeAfterFirst === 'project' && dialogGoneAfterFirst
-    const matchesPlan = twoClickSemantics && residue.length === 0
-    console.log(`  [P2a RESULT] firstClickClosedDialogOnly=${twoClickSemantics} (typeAfterFirst=${typeAfterFirst}, dialogGone=${dialogGoneAfterFirst}); residue=${residue.length}; plan 一致: ${matchesPlan ? '一致' : '不一致'}`)
+    console.log(`  [P2a RESULT] firstClickClosedDialogOnly=${twoClickSemantics} (typeAfterFirst=${typeAfterFirst}, dialogGone=${dialogGoneAfterFirst}); residue=${residue.length} — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
     if (residue.length > 0) console.log(`  [P2a RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
 
     ctx.evidence('REPRO-P2A', {
       windowSize: ctx.host.getSize(),
       viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
-      planExpectation: '首次真实点击落在 Radix 遮罩（z-modal:200 > TopBar z-panel:50）只关对话框不切页；第二次点击切首页；无残留',
+      planExpectation: '首次真实点击落在 Radix 遮罩（z-modal:200 > TopBar z-panel:50）只关对话框不切页；第二次点击切首页；零残留',
       dialogNote: '生产代码事实：文件页无重命名入口；用项目面可达的会话 RenameDialog（同 AppShell 子树 Radix Dialog 家族）复现',
       before,
       dialogSnapshot,
@@ -296,12 +296,14 @@ export const REPRO_P2A: Scenario = {
       after,
       afterLayersDigest: digestLayers(residue),
       twoClickSemantics,
-      matchesPlanExpectation: matchesPlan,
+      zeroResidue: residue.length === 0,
       timings: { settleAfterFirstClickMs: 700, settleAfterSwitchMs: 600 },
     })
 
     ctx.check('P2a 语义：第一次点击只关对话框（仍 project）', twoClickSemantics, { typeAfterFirst, dialogGoneAfterFirst })
     ctx.check('P2a 步骤：第二次点击切首页', (await activeTabType(ctx)) === 'home', null)
+    // Review P1-4: the zero-residue GATE.
+    ctx.check('P2a 零残留：切首页后 body 层为空', residue.length === 0, digestLayers(residue))
     await cleanupBodyLayers(ctx, 'P2a')
   },
 }
@@ -314,7 +316,7 @@ async function domDialogOpen(ctx: Ctx): Promise<boolean> {
 
 export const REPRO_P2B: Scenario = {
   id: 'REPRO-P2B',
-  title: 'U0-P2b 重命名开着：焦点移到对话框内非输入元素 → 真实 ⌘1（预期：残留）',
+  title: 'U0-P2b 重命名开着：焦点移到对话框内非输入元素 → 真实 ⌘1（修后口径：owner 收掉对话框，零残留）',
   unit: 'U0-REPRO',
   status: 'implemented',
   async run(ctx) {
@@ -362,27 +364,30 @@ export const REPRO_P2B: Scenario = {
     await ctx.capture('REPRO-P2B-after-cmd1')
 
     const residue = after.bodyLayers
-    // The residue claim needs an actual dialog node among the body layers.
-    const dialogResidue = residue.find(l => l.role === 'dialog' || l.testid !== null && l.testid.includes('dialog') || l.className.includes('z-50'))
-    const matchesPlan = residue.length > 0 && Boolean(dialogResidue)
-    console.log(`  [P2b RESULT] residue=${residue.length} layer(s), dialogAmongThem=${Boolean(dialogResidue)}; plan expectation 残留: ${matchesPlan ? '一致' : '不一致'}`)
-    console.log(`  [P2b RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
+    // 修后口径 (review P1-4): the pre-fix baseline recorded 残留 (the Dialog
+    // portal stayed); the patched tree's owner (SurfaceLeaveDismiss) must
+    // dismiss it — zero residue is now the GATE, the observed leftovers
+    // (which would be a regression) stay recorded in the evidence.
+    console.log(`  [P2b RESULT] residue=${residue.length} layer(s) — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
+    if (residue.length > 0) console.log(`  [P2b RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
 
     ctx.evidence('REPRO-P2B', {
       windowSize: ctx.host.getSize(),
       viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
-      planExpectation: '残留（Dialog portal 在 body；⌘1 放行因焦点非可编辑目标）',
+      planExpectation: '零残留（修前基线为残留：Dialog portal 在 body 且 ⌘1 放行；修后 owner 的 SurfaceLeaveDismiss 在离开 polo 面时收掉它）',
       before,
       focus: { beforeTab: focusBeforeTab, after: focusInfo, method: focusMethod, nonEditable: focusNonEditable },
       dialogSnapshot,
       after,
       afterLayersDigest: digestLayers(residue),
       rawResidue: residue,
-      matchesPlanExpectation: matchesPlan,
+      zeroResidue: residue.length === 0,
       timings: { settleAfterTabMs: 300, settleAfterSwitchMs: 600 },
     })
 
     ctx.check('P2b 步骤：⌘1 落地（首页激活）', (await activeTabType(ctx)) === 'home', null)
+    // Review P1-4: the zero-residue GATE (the pre-fix behavior WAS residue).
+    ctx.check('P2b 零残留：⌘1 切首页后 body 层为空（owner 收掉对话框）', residue.length === 0, digestLayers(residue))
     await cleanupBodyLayers(ctx, 'P2b')
   },
 }
@@ -391,7 +396,7 @@ export const REPRO_P2B: Scenario = {
 
 export const REPRO_P3: Scenario = {
   id: 'REPRO-P3',
-  title: 'U0-P3 输入框「+」面板开着 → 真实 ⌘1（预期：残留，面板根 role=dialog 非可编辑放行）',
+  title: 'U0-P3 输入框「+」面板开着 → 真实 ⌘1（修后口径：owner 收掉面板，零残留）',
   unit: 'U0-REPRO',
   status: 'implemented',
   async run(ctx) {
@@ -415,26 +420,28 @@ export const REPRO_P3: Scenario = {
     await ctx.capture('REPRO-P3-after-cmd1')
 
     const residue = after.bodyLayers
-    const panelResidue = residue.find(l => l.testid === 'composer-plus-panel') ?? (panelAfter ? residue[0] : undefined)
-    const matchesPlan = Boolean(panelAfter) && residue.length > 0 && Boolean(panelResidue)
-    console.log(`  [P3 RESULT] panelStillOpenAfterHome=${Boolean(panelAfter)}, residue=${residue.length}; plan expectation 残留: ${matchesPlan ? '一致' : '不一致'}`)
-    console.log(`  [P3 RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
+    // 修后口径 (review P1-4): the panel rides the composer's open state —
+    // the owner's dismiss runs onOpenChange(false) and the panel unmounts.
+    console.log(`  [P3 RESULT] panelStillOpenAfterHome=${Boolean(panelAfter)}, residue=${residue.length} — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
+    if (residue.length > 0) console.log(`  [P3 RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
 
     ctx.evidence('REPRO-P3', {
       windowSize: ctx.host.getSize(),
       viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
-      planExpectation: '残留（面板根 role="dialog" tabIndex={-1} 非可编辑目标，⌘1 放行；面板经 ViewportPortal 落 body，polo 面隐藏不卸载）',
+      planExpectation: '零残留（修前基线为残留：面板根 role="dialog" tabIndex={-1} 非可编辑目标 ⌘1 放行、ViewportPortal 落 body；修后 owner 关闭其 open 状态）',
       before,
       panelSnapshot: { ...panelSnapshot, panelRect },
       after,
       panelAfterHome: panelAfter,
       afterLayersDigest: digestLayers(residue),
       rawResidue: residue,
-      matchesPlanExpectation: matchesPlan,
+      zeroResidue: residue.length === 0,
       timings: { settleAfterSwitchMs: 600 },
     })
 
     ctx.check('P3 步骤：⌘1 落地（首页激活）', (await activeTabType(ctx)) === 'home', null)
+    // Review P1-4: the zero-residue GATE.
+    ctx.check('P3 零残留：⌘1 切首页后 body 层为空（owner 收掉面板）', residue.length === 0, digestLayers(residue))
     await cleanupBodyLayers(ctx, 'P3')
   },
 }
@@ -490,15 +497,14 @@ export const REPRO_P4: Scenario = {
     await ctx.capture('REPRO-P4-after-cmdW')
 
     const residue = after.bodyLayers
-    const matchesPlan = toastSeen && residue.length === 0
-    console.log(`  [P4 RESULT] hostFocused=${hostFocused}, carrierClosed=${carrierAfter.closed}, toastSeen=${toastSeen}, residue=${residue.length}; plan 一致: ${matchesPlan ? '一致' : '不一致'}`)
+    console.log(`  [P4 RESULT] hostFocused=${hostFocused}, carrierClosed=${carrierAfter.closed}, toastSeen=${toastSeen}, residue=${residue.length} — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
     console.log(`  [P4 TOASTS] ${JSON.stringify(toastTexts)}`)
     if (residue.length > 0) console.log(`  [P4 RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
 
     ctx.evidence('REPRO-P4', {
       windowSize: ctx.host.getSize(),
       viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
-      planExpectation: '回首页 + 「已收回…右侧栏」toast；其余 body 层审计',
+      planExpectation: '回首页；零残留（toast 语义按实测记录：⌘W 只回首页、carrier 存活，「已收回」toast 出现在 carrier 真正关闭时——见 REPRO-P4-carrier-close）',
       before,
       hostFocusedBeforeCmdW: hostFocused,
       carrierDuring: carrierDuring,
@@ -507,11 +513,13 @@ export const REPRO_P4: Scenario = {
       toasts: toastTexts,
       after,
       afterLayersDigest: digestLayers(residue),
-      matchesPlanExpectation: matchesPlan,
+      zeroResidue: residue.length === 0,
       timings: { focusWaitMs: 400, toastWaitMs: 8000, settleAfterSwitchMs: 600 },
     })
 
     ctx.check('P4 步骤：⌘W 落地（宿主页回首页）', (await activeTabType(ctx)) === 'home', null)
+    // Review P1-4: the zero-residue GATE.
+    ctx.check('P4 零残留：⌘W 回首页后 body 层为空', residue.length === 0, digestLayers(residue))
 
     // Baseline finding (recorded, not asserted): after ⌘W the carrier is
     // ALIVE on this tree — the toast only fires when the carrier actually
@@ -547,4 +555,66 @@ export const REPRO_P4: Scenario = {
   },
 }
 
-export const REPRO_SCENARIOS: Scenario[] = [REPRO_P1, REPRO_P2A, REPRO_P2B, REPRO_P3, REPRO_P4]
+/* ── P5: 文件页 AssetRow ⋯ 菜单（非受控 DropdownMenu 家族）开着 → 真实 ⌘1 ── */
+
+/** 复查 P1-1/P1-4 补路径: the matrix had NO path that really opens the
+ * UNCONTROLLED DropdownMenu family (the wrapped `@/components/ui/dropdown-menu`
+ * root — mirror + key nonce) before a surface switch. The project files
+ * page's AssetRow ⋯ menu is one such caller, reachable on the fixture
+ * project. Real click opens it, real ⌘1 leaves the page, zero residue. */
+export const REPRO_P5: Scenario = {
+  id: 'REPRO-P5',
+  title: 'U0-P5 文件页 AssetRow ⋯ 菜单（非受控 DropdownMenu）开着 → 真实 ⌘1（修后口径：零残留）',
+  unit: 'U0-REPRO',
+  status: 'implemented',
+  async run(ctx) {
+    await ensureProjectSurface(ctx)
+    const before = await surfaceSnapshot(ctx, '离开前（项目面）')
+
+    // Switch to the files page (the merged library) — a navigation click; the
+    // MENU open below stays a REAL click (the matrix discipline).
+    ctx.check('P5 步骤：切到文件页', await domClick(ctx, '[data-testid="pc-tab-files"]'), null)
+    await waitFor(ctx, '[data-testid="pc-library"]', 15000)
+    await waitFor(ctx, '[data-testid="pc-asset-menu-as-449-notes"]', 15000)
+
+    const menuClicked = await clickVisibleReal(ctx, '[data-testid="pc-asset-menu-as-449-notes"]')
+    ctx.check('P5 步骤：真实点击文件行 ⋯ 菜单', menuClicked, null)
+    // The Radix content portals to body; its items are role=menuitem.
+    await ctx.until(async () => (await ctx.js<number>(`document.querySelectorAll('[role="menuitem"]').length`)) > 0, 8000)
+    await new Promise(r => setTimeout(r, 400))
+    const menuOpenLayers = await bodyLayers(ctx)
+    ctx.check('P5 步骤：非受控 DropdownMenu 在 body 层打开（探针可见）', menuOpenLayers.length > 0, digestLayers(menuOpenLayers))
+    const menuOpenSnapshot = await surfaceSnapshot(ctx, '⋯ 菜单开着（⌘1 前）')
+    await ctx.capture('REPRO-P5-menu-open')
+
+    await pressChord(ctx, { key: '1', meta: true })
+    await ctx.until(async () => (await activeTabType(ctx)) === 'home', 10000)
+    await waitNativeParked(ctx)
+    await settleForAudit(ctx)
+    const after = await surfaceSnapshot(ctx, '真实 ⌘1 切首页后（settle 600ms）')
+    await ctx.capture('REPRO-P5-after-cmd1')
+
+    const residue = after.bodyLayers
+    console.log(`  [P5 RESULT] bodyLayers after ⌘1: ${residue.length} layer(s) — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
+    if (residue.length > 0) console.log(`  [P5 RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
+
+    ctx.evidence('REPRO-P5', {
+      windowSize: ctx.host.getSize(),
+      viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
+      fixture: 'pc-asset-menu-as-449-notes（文件页 AssetRow，包裹层非受控 DropdownMenu：open 镜像 + key nonce）',
+      planExpectation: '零残留（非受控家族已登记：owner 的强制关闭镜像 false 并重挂 Root，⌘1 切首页时 ChatPage 卸载/Radix portal 随之移除）',
+      before,
+      menuOpenSnapshot: { ...menuOpenSnapshot, layersDigest: digestLayers(menuOpenLayers) },
+      after,
+      afterLayersDigest: digestLayers(residue),
+      zeroResidue: residue.length === 0,
+      timings: { settleAfterSwitchMs: 600, menuOpenWaitMs: 400 },
+    })
+
+    ctx.check('P5 步骤：⌘1 落地（首页激活）', (await activeTabType(ctx)) === 'home', null)
+    ctx.check('P5 零残留：⌘1 切首页后 body 层为空', residue.length === 0, digestLayers(residue))
+    await cleanupBodyLayers(ctx, 'P5')
+  },
+}
+
+export const REPRO_SCENARIOS: Scenario[] = [REPRO_P1, REPRO_P2A, REPRO_P2B, REPRO_P3, REPRO_P4, REPRO_P5]

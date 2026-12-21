@@ -23,8 +23,11 @@ import type { PptxViewApi } from './pptx-view-api'
 
 /** Thumbnail width in CSS px (the rail itself is a touch wider for padding). */
 export const PPTX_THUMB_WIDTH = 64
-/** Approximate 16:9 item height before the real render sizes the box. */
-const PLACEHOLDER_HEIGHT = 36
+/** Approximate 16:9 item height before the real render sizes the box — a
+ * MINIMUM now (review P3-3): a 4:3 deck's 64px-wide thumb is ~48px tall and
+ * the fixed 36px box clipped its bottom. The button height follows the
+ * rendered content once the api sizes the inner container. */
+const PLACEHOLDER_MIN_HEIGHT = 36
 
 export interface PptxThumbnailRailProps {
   /** The running pptx view API (absent until the content built the deck). */
@@ -123,7 +126,7 @@ export function PptxThumbnailRail({ api, currentSlide, onSelect }: PptxThumbnail
               'relative mx-auto block w-[64px] cursor-pointer overflow-hidden rounded-[4px] border bg-muted/40 transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               active ? 'border-foreground/70' : 'border-transparent',
             )}
-            style={{ height: PLACEHOLDER_HEIGHT }}
+            style={{ minHeight: PLACEHOLDER_MIN_HEIGHT }}
           >
             <div
               ref={(node) => {

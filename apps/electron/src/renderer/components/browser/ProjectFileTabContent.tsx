@@ -85,6 +85,14 @@ export interface ProjectFileTabContentProps {
   sessionId?: string
   /** The LOCAL workspace id for the pc* channels. */
   workspaceId?: string | null
+  /**
+   * Review P1-2 ②-2 (UEV-15): the sidebar host has no traffic lights over the
+   * content — threaded to ProjectFileViewer's office branch (the project
+   * docx/xlsx/pptx header drops the spacer and keeps its controls at narrow
+   * panes, same as the local file tab). The popout host keeps the default
+   * chrome.
+   */
+  embedded?: boolean
 }
 
 /** A dismissible top notice bar — the version / unverified slot (Q3-A).
@@ -155,7 +163,7 @@ function DownloadingFace() {
   )
 }
 
-export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFileTabContentProps) {
+export function ProjectFileTabContent({ tab, sessionId, workspaceId, embedded }: ProjectFileTabContentProps) {
   const { t } = useTranslation()
   const source = useProjectFileSource({ tab, sessionId, workspaceId })
   const file = tab.file?.state === 'project' ? tab.file : null
@@ -306,7 +314,8 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
                 the xlsx library cap BEFORE reading (U4b 随批改进 1).
                 POO-450 (U8): the 指着说 mount inputs ride along — identity,
                 the U12 policy/asset verdicts already read for the notices,
-                and the session's plan mode. */}
+                and the session's plan mode. POO-449 review P1-2: embedded
+                threads to the office header for the narrow-pane收缩. */}
             <ProjectFileViewer
               key={tab.url}
               path={tab.url}
@@ -314,6 +323,7 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
               onClose={closeTab}
               sessionId={sessionId}
               tabId={tab.id}
+              embedded={embedded}
               fileEditor={{
                 ...(file.productSpaceId && file.projectId
                   ? { project: { productSpaceId: file.productSpaceId, projectId: file.projectId, assetId: file.assetId } }

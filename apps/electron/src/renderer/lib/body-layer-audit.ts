@@ -9,10 +9,14 @@
  * never mutates the DOM.
  *
  * Allowlist (the elements legitimately living on body across surfaces):
- * `#root`, `SCRIPT/STYLE/LINK`, `vite-error-overlay`, `[data-sonner-toaster]`,
- * `section[aria-live]` (the live region), and anything carrying
- * `data-body-layer-persistent` (the BY-DESIGN permanent portals: the right
- * pane's drag mask, the FAB — POO-449 U1 marked them).
+ * `#root`, `SCRIPT/STYLE/LINK/TEMPLATE`, `vite-error-overlay`,
+ * `[data-sonner-toaster]`, `section[aria-live]` (the live region), and
+ * anything carrying `data-body-layer-persistent` (the BY-DESIGN permanent
+ * portals: the right pane's drag mask, the FAB — POO-449 U1 marked them).
+ * TEMPLATE (review P3-5): the harness probe (poo368 SX-05) observed inert
+ * `<template>` elements parked on body — never a visible overlay, so the
+ * audit allowlist absorbs the probe's delta and the three copies of this
+ * list (audit / poo368 park.ts / poo449 host probe) now agree exactly.
  * The attached signal `body.style.pointerEvents === 'none'` (a Radix modal
  * that never withdrew) is reported as a `BODY_POINTER_EVENTS_NONE` pseudo
  * entry, matching the harness probe's shape.
@@ -31,7 +35,7 @@ export interface LeftoverBodyLayer {
   state: string | null
 }
 
-const ALLOWED_TAGS = new Set(['script', 'style', 'link'])
+const ALLOWED_TAGS = new Set(['script', 'style', 'link', 'template'])
 
 function isAllowlisted(node: Element): boolean {
   const tag = node.tagName.toLowerCase()

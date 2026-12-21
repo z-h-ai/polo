@@ -68,7 +68,11 @@ export const toasts = (ctx: ScenarioContext) =>
 /** Electron sendInputEvent 的 keyCode 走 accelerator 词表：方向键是 Down/Up
  * （'ArrowDown' 会被拒绝并告警 Invalid accelerator token）。 */
 const acceleratorToken = (rawKey: string) =>
-  rawKey === 'ArrowDown' ? 'Down' : rawKey === 'ArrowUp' ? 'Up' : rawKey
+  rawKey === 'ArrowDown' ? 'Down'
+  : rawKey === 'ArrowUp' ? 'Up'
+  : rawKey === 'ArrowLeft' ? 'Left'
+  : rawKey === 'ArrowRight' ? 'Right'
+  : rawKey
 
 /** One real key press (keyDown + keyUp) with optional modifiers, injected
  * through the host window's REAL input pipeline. */
@@ -339,3 +343,22 @@ export const carrierProbe = (ctx: ScenarioContext): Promise<CarrierProbe> => {
 
 export const carrierClosed = (ctx: ScenarioContext) =>
   Promise.resolve(popoutWindows(ctx).length === 0)
+
+/** Evaluate JavaScript INSIDE the carrier page (UEV-13's driver — the
+ * carrier has no __harness bridge; this is the poo368 carrierClick's
+ * general form). Returns null when there is no carrier. */
+export const carrierEval = async <T>(ctx: ScenarioContext, expr: string): Promise<T | null> => {
+  const carrier = popoutWindows(ctx)[0]
+  if (!carrier) return null
+  return await carrier.webContents.executeJavaScript(expr) as T
+}
+
+/** Trusted DOM click on a selector INSIDE the carrier page (React onClick
+ * handlers respond to el.click()). */
+export const carrierClick = async (ctx: ScenarioContext, selector: string): Promise<boolean> =>
+  (await carrierEval<boolean>(ctx, `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)})
+    if (!el) return false
+    el.click()
+    return true
+  })()`)) === true

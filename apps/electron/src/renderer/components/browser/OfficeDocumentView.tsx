@@ -108,11 +108,17 @@ export interface OfficeDocumentViewProps {
    * receiver.
    */
   tabId?: string
+  /**
+   * Review P1-2 (UEV-15): the sidebar host has no traffic lights over the
+   * content — the viewer header drops the left spacer and protects its right
+   * actions at narrow widths. The popout window keeps the default chrome.
+   */
+  embedded?: boolean
   /** The header close mapping — the tab passes closeTab, the overlay its own. */
   onClose: () => void
 }
 
-export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, onClose }: OfficeDocumentViewProps) {
+export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, embedded, onClose }: OfficeDocumentViewProps) {
   const { t } = useTranslation()
   const platform = usePlatform()
   const isDark = useOptionalTheme()?.isDark ?? false
@@ -239,6 +245,8 @@ export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, on
           // POO-450 (U9): the quiet 「助手改了 N 处」 marker (nothing when the
           // file has no active assistant changes).
           headerExtra={<AiQuietMarker />}
+          // POO-449 review P1-2: the sidebar host drops the traffic-light spacer.
+          embedded={embedded}
         />
       )
 }

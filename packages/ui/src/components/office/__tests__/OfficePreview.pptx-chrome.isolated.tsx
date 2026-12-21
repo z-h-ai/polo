@@ -270,6 +270,28 @@ describe('OfficePreview pptx chrome (POO-449 U6b)', () => {
     expect(document.activeElement).toBe(input)
   })
 
+  it('MOUNTING with an already-consumed nonce stays closed; only a bump AFTER mount opens (review P1-3)', async () => {
+    // The find counter lives in the host's atomFamily and never resets, so a
+    // tab switch / pane collapse REMOUNTS this component carrying whatever
+    // nonce the process already consumed. That remount must not re-open (or
+    // re-focus) the panel the user closed — 「unchanged → no-op」 has to hold
+    // across remounts, not just within one mount.
+    const rendered = render(createElement(OfficePreview, baseProps({ findNonce: 1 })))
+    await waitFor(() => expect(rendered.getByTestId('stub-pptx-content')).toBeTruthy())
+    await flush()
+    // Still closed — the mount-time nonce was already consumed.
+    expect(rendered.queryByTestId('office-search-panel')).toBeNull()
+
+    // A REAL ⌘F after the mount (2 > 1) opens + focuses exactly as before.
+    rendered.rerender(createElement(OfficePreview, baseProps({ findNonce: 2 })))
+    const input = await waitFor(() => {
+      const panel = rendered.getByTestId('office-search-panel')
+      expect(panel).toBeTruthy()
+      return rendered.getByTestId('office-search-input') as HTMLInputElement
+    })
+    expect(document.activeElement).toBe(input)
+  })
+
   it('docx gets NO pptx chrome and no 适合整页; pptx offers it', async () => {
     const docx = render(createElement(OfficePreview, baseProps({ kind: 'docx', fileName: '文档.docx' })))
     await waitFor(() => expect(docx.getByTestId('office-docx-content')).toBeTruthy())
