@@ -54,20 +54,6 @@ const PERMANENT_EXCLUSIONS = ['components/chat/EmptyStateHint.tsx']
  * U1 落地时的存量 = U2/U3/U4/U5 尚未施工的文件。
  */
 const EXEMPTED_FILES: string[] = [
-  // —— U2 输入区（input/**、AttachmentPreview、ActiveOptionBadges）——
-  'components/app-shell/ActiveOptionBadges.tsx',
-  'components/app-shell/AttachmentPreview.tsx',
-  'components/app-shell/input/CompactPermissionModeSelector.tsx',
-  'components/app-shell/input/FreeFormInput.tsx',
-  'components/app-shell/input/FreeFormInputContextBadge.tsx',
-  'components/app-shell/input/InputContainer.tsx',
-  'components/app-shell/input/InputErrorBoundary.tsx',
-  'components/app-shell/input/ToolbarStatusSlot.tsx',
-  'components/app-shell/input/structured/AdminApprovalRequest.tsx',
-  'components/app-shell/input/structured/BrowserActionPermissionRequest.tsx',
-  'components/app-shell/input/structured/CredentialRequest.tsx',
-  'components/app-shell/input/structured/PermissionRequest.tsx',
-  'components/app-shell/input/structured/QuestionRequest.tsx',
   // —— U3 消息流与状态（ChatDisplay、AuthRequestCard、ChatPage、C/ui/**）——
   'components/app-shell/ChatDisplay.tsx',
   'components/chat/AuthRequestCard.tsx',

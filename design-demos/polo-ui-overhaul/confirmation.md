@@ -297,3 +297,20 @@ exit 0（基线 44 场景）；`bun run typecheck:all` exit 0；`bun run lint` e
 i18n 三项 OK；定向测试：chat 364 / markdown 225 / overlay 11 / office 22
 （6 isolated + guard）/ renderer chat 5 / apps-refactor lib 132 / 守卫 ×2
 （ui 侧 2 pass、app-shell 侧 2 pass 89 断言）/ source-baseline tsc exit 0。
+
+## U2 · 输入区（2026-12-21）
+
+**改动**：input/**（13 文件）+ AttachmentPreview + ActiveOptionBadges 共 49 处
+`rounded-[Npx]` → 刻度类（含 ToolbarStatusSlot 的 2 处 `rounded-b-[12px]` →
+`rounded-b-xl`，修正节 D1 方位规则）；守卫豁免表删去 U2 块（13 行，表剩
+U3/U4/U5 组）。本区无 shadow-[…]/boxShadow 字面量，无需 D2 项；InputContainer
+:276 `shadow-middle/minimal` 细线类不动（Plan 事实锚点 :266/:275/:276 与 HEAD
+一致）。
+
+**出图（after-u2-b2/，chat-input 浅深 2 张）**：InputContainer 容器细边 +
+meta chips（Bug/Priority/Due date）+ 底栏（变更前确认、In Progress、来源
+GitHub API Linear、repo chip、发送键）浅深两态平涂细线正常（UIO2-08 呈现面）。
+
+**再生与验证**：七步链全 exit 0（快照 6c37d8f88，44 场景）；typecheck:all
+exit 0；定向测试：input 65、AttachmentPreview 4+3、ActiveOptionBadges 8、
+守卫 2（豁免表 76 断言）。lint/i18n 见提交前最后一轮全量。

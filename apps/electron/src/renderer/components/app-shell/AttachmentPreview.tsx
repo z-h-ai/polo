@@ -67,7 +67,7 @@ export function AttachmentPreview({ attachments, onRemove, disabled, loadingCoun
 
 function LoadingBubble() {
   return (
-    <div className="h-16 w-16 rounded-[8px] bg-background shadow-minimal flex items-center justify-center shrink-0">
+    <div className="h-16 w-16 rounded-lg bg-background shadow-minimal flex items-center justify-center shrink-0">
       <Spinner className="text-muted-foreground" />
     </div>
   )
@@ -82,8 +82,8 @@ function CountingFolderBubble({ name }: { name: string }) {
   const { t } = useTranslation()
   return (
     <div className="relative group shrink-0 select-none" data-testid="counting-folder">
-      <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
-        <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+      <div className="h-16 flex items-center gap-2.5 rounded-lg bg-foreground/5 pl-1.5 pr-3">
+        <div className="h-12 w-9 rounded-md overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
           <FolderAttachmentIcon className="h-5 w-5" />
         </div>
         <div className="flex flex-col min-w-0 max-w-[160px]">
@@ -117,9 +117,9 @@ function StoringAttachmentBubble({ storing }: { storing: StoringAttachmentProgre
       data-testid="storing-attachment"
       data-storing-key={storing.progressKey}
     >
-      <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
+      <div className="h-16 flex items-center gap-2.5 rounded-lg bg-foreground/5 pl-1.5 pr-3">
         {/* A4-like preview */}
-        <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+        <div className="h-12 w-9 rounded-md overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
           <FileTypeIcon type={storing.type} mimeType={storing.mimeType} className="h-5 w-5" />
         </div>
         {/* Filename + thin progress bar + percent */}
@@ -186,8 +186,8 @@ function AttachmentBubble({ attachment, onRemove, disabled }: AttachmentBubblePr
         /* POO-330 (D2) FOLDER: folder icon + name + gray「N 个文件 · X MB」
            (design q4-a). The size uses formatBytes; a walk that hit the 10k
            cap shows the capped「1 万+ 个文件」wording. */
-        <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
-          <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+        <div className="h-16 flex items-center gap-2.5 rounded-lg bg-foreground/5 pl-1.5 pr-3">
+          <div className="h-12 w-9 rounded-md overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
             <FolderAttachmentIcon className="h-5 w-5" />
           </div>
           <div className="flex flex-col min-w-0 max-w-[160px]">
@@ -203,7 +203,7 @@ function AttachmentBubble({ attachment, onRemove, disabled }: AttachmentBubblePr
         </div>
       ) : isImage ? (
         /* IMAGE: Square thumbnail only */
-        <div className="h-16 w-16 rounded-[8px] overflow-hidden bg-background shadow-minimal">
+        <div className="h-16 w-16 rounded-lg overflow-hidden bg-background shadow-minimal">
           {imageSrc ? (
             <img src={imageSrc} alt={attachment.name} className="h-full w-full object-cover" />
           ) : (
@@ -214,9 +214,9 @@ function AttachmentBubble({ attachment, onRemove, disabled }: AttachmentBubblePr
         </div>
       ) : (
         /* DOCUMENT: Bubble with thumbnail/icon + 2-line text */
-        <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
+        <div className="h-16 flex items-center gap-2.5 rounded-lg bg-foreground/5 pl-1.5 pr-3">
           {/* A4-like preview */}
-          <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+          <div className="h-12 w-9 rounded-md overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
             {hasThumbnail ? (
               <img
                 src={`data:image/png;base64,${attachment.thumbnailBase64}`}
