@@ -207,10 +207,11 @@ export const TURN_TIMING_BILLING_PROTOCOLS = ['none', 'legacy', 'v2'] as const;
 export const TURN_TIMING_MODEL_FAMILIES = ['deepseek', 'glm', 'unknown'] as const;
 /**
  * Why the turn ended, in pi's stop-reason vocabulary at turn granularity.
- * `tool_use` is accepted for future callers (an SDK turn that ends on a tool
- * boundary); the desktop path currently ends turns only on
- * end_turn / aborted / error. `unknown` covers an exit that carries no
- * stop information.
+ * The desktop send path derives end_turn / tool_use / aborted / error from
+ * the event stream (a loop that ends right after a tool boundary is
+ * `tool_use`; `SessionManager` maps the two-class stream to this set).
+ * `unknown` covers an exit that carries no stop information; no current
+ * code path produces it.
  */
 export const TURN_TIMING_STOP_REASONS = ['end_turn', 'tool_use', 'aborted', 'error', 'unknown'] as const;
 

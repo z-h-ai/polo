@@ -11854,6 +11854,7 @@ export class SessionManager implements ISessionManager {
     // it into the turn's ONE record. Defaults to 'error' so an unforeseen
     // path can never silently skip the record.
     let turnTimingExit: TurnTimingExitKind = 'error'
+    let turnTimingExitAt: number | undefined
     let turnTimingStopReason: TurnTimingStopReason | undefined
 
     // R31-5: the lifecycle state machine spans from the transition to
@@ -11931,6 +11932,14 @@ export class SessionManager implements ISessionManager {
         // queued behind this section — owns the storage removal).
         sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted before agent start`)
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
+      turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
         return
       }
       agent = resolvedAgent
@@ -12390,6 +12399,9 @@ export class SessionManager implements ISessionManager {
             // POO-437: the attempt itself failed (the retry is a NEW turn
             // with its own record); classify this one honestly.
             turnTimingExit = 'error'
+      turnTimingExitAt = performance.now()
+        turnTimingExitAt = performance.now()
+            turnTimingExitAt = performance.now()
             return  // Exit function - retry will handle completion
           }
 
@@ -12401,6 +12413,7 @@ export class SessionManager implements ISessionManager {
             sendSpan.mark('chat.complete.already_stopped')
             sendSpan.end()
             turnTimingExit = 'aborted'
+            turnTimingExitAt = performance.now()
             return
           }
 
@@ -12476,6 +12489,7 @@ export class SessionManager implements ISessionManager {
           // end_turn); a stop request that landed before the loop drained
           // labels the turn `aborted` regardless of the complete event.
           turnTimingExit = managed.stopRequested ? 'aborted' : 'complete'
+          turnTimingExitAt = performance.now()
           if (turnTimingExit === 'complete') {
             turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
           }
@@ -12649,7 +12663,7 @@ export class SessionManager implements ISessionManager {
       // from the billing module's own record). `recordExit` itself is
       // idempotent per tracker, and the shared identity registry is the
       // last-resort dedupe.
-      turnTiming?.recordExit(turnTimingExit, { stopReason: turnTimingStopReason })
+      turnTiming?.recordExit(turnTimingExit, { stopReason: turnTimingStopReason, exitAt: turnTimingExitAt })
     }
   }
 

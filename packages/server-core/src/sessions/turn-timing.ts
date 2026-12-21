@@ -207,7 +207,7 @@ export class TurnTimingTracker {
    * is the dedupe). The switch-off and validation gates live downstream in
    * `recordTurnTiming` — a gated turn still counts as emitted.
    */
-  recordExit(kind: TurnTimingExitKind, options: { steps?: number; stopReason?: TurnTimingStopReason } = {}): void {
+  recordExit(kind: TurnTimingExitKind, options: { steps?: number; stopReason?: TurnTimingStopReason; exitAt?: number } = {}): void {
     if (this.exited) return
     this.exited = true
     if (emittedTurns.has(this.identity)) return
@@ -228,7 +228,10 @@ export class TurnTimingTracker {
       billing = protocol
     }
 
-    const exitAt = performance.now()
+    // The caller seals the exit timestamp at CLASSIFICATION time; taking it
+    // here would pull post-complete tail work (ICR-4 verification, flush)
+    // into `totalMs` (review suggestion 3).
+    const exitAt = options.exitAt ?? performance.now()
     // Phase durations. A phase the turn never reached stays `null` (the
     // contract's "not reached" — the backend aggregates only non-null
     // values); the exit moment is never substituted for it. A reused agent
