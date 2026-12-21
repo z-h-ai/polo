@@ -104,12 +104,19 @@ describe('handleThinkingActivity (POO-436)', () => {
   })
 
   it('end still clears after an ignored start (no-op on an idle session)', () => {
-    const idle = makeState(undefined, false)
+    // The start must actually be ignored (idle session), and the end must
+    // still leave the session clean. Preconditions pin the starting shape:
+    // the session carries an already-expired timing from an EARLIER turn, so
+    // a mutant where `end` only fires on the start's own timing would still
+    // pass here, but a mutant where `end` does nothing at all cannot.
+    const idle = makeState(Date.now() - 60_000, false)
     const ignored = handleThinkingActivity(idle, {
       type: 'thinking_activity',
       sessionId: 'session-1',
       phase: 'start',
     })
+    expect(ignored.state.session.thinkingSince).toBe(Date.now() - 60_000)
+
     const next = handleThinkingActivity(ignored.state, {
       type: 'thinking_activity',
       sessionId: 'session-1',

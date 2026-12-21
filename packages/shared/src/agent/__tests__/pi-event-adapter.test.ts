@@ -334,6 +334,38 @@ describe('PiEventAdapter', () => {
       expect(events[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
     });
 
+    it('should close the stretch on a toolcall_delta arriving without a start, and re-open on a later thinking stretch', () => {
+      // openai-completions can stream argument deltas without a distinct
+      // `toolcall_start` event first (review M1b kept only `toolcall_start`
+      // in the condition — this case kills that mutant).
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const onDelta = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'toolcall_delta', delta: '{"file_path":' },
+      } as any));
+      expect(onDelta).toHaveLength(1);
+      expect(onDelta[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
+
+      // A later thinking stretch (the next assistant message) re-opens and
+      // closes on its own end — the boundary is not one-shot.
+      const onSecondStart = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      expect(onSecondStart).toHaveLength(1);
+      expect(onSecondStart[0]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
+      const onSecondEnd = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_end' },
+      } as any));
+      expect(onSecondEnd).toHaveLength(1);
+      expect(onSecondEnd[0]).toMatchObject({ type: 'thinking_activity', phase: 'end' });
+    });
+
     it('should close the stretch when tool-call args stream with no text in between', () => {
       // openai-completions shape: thinking flows, then the model goes straight
       // into tool-call argument generation (no `thinking_end`, no `text_start`

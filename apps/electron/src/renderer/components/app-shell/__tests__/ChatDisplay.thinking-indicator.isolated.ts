@@ -21,7 +21,13 @@ mock.module('react-i18next', () => ({
   }),
 }))
 mock.module('motion/react', () => ({
-  AnimatePresence: ({ children }: any) => children,
+  // POO-436 review N2: record the crossfade key the component hands to
+  // AnimatePresence so the fade identity is observable in tests.
+  AnimatePresence: ({ children }: any) => {
+    const child = Array.isArray(children) ? children[0] : children
+    if (child?.key !== undefined && child?.key !== null) capturedCrossfadeKeys.push(String(child.key))
+    return children
+  },
   motion: {
     div: React.forwardRef(({ children, ...props }: any, ref: any) => h('div', { ...props, ref }, children)),
     span: ({ children }: any) => h('span', null, children),
@@ -104,6 +110,7 @@ const { ProcessingIndicator } = await import('../ChatDisplay')
 const { handleInterrupted } = await import('../../../event-processor/handlers/session')
 const { processEvent } = await import('../../../event-processor/processor')
 
+const capturedCrossfadeKeys: string[] = []
 const tick = (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
 const text = () => document.body.textContent ?? ''
 afterEach(() => { cleanup() })
@@ -138,6 +145,29 @@ describe('POO-436 thinking indicator', () => {
     expect(text()).toMatch(/chat\.processing\./)
     await tick(1100)
     expect(text()).toContain('13s')
+  })
+
+
+  it('crossfade key pins while the thinking timer ticks, but changes across different status messages (POO-436 review N2)', async () => {
+    const now = Date.now()
+    capturedCrossfadeKeys.length = 0
+    const view = await act(async () => render(h(ProcessingIndicator, { startTime: now - 12_000, thinkingSince: now - 5_000 })))
+    await tick(1100)
+    // Per-second elapsed updates must keep ONE identity ('thinking') — pinning
+    // anything else here would re-run the fade every second.
+    expect(capturedCrossfadeKeys.filter(k => k === 'thinking').length).toBeGreaterThanOrEqual(2)
+
+    // Two consecutive DIFFERENT status messages must own their own keys so the
+    // crossfade between them still runs (the round-1 bug: key pinned to
+    // 'status' killed this fade).
+    capturedCrossfadeKeys.length = 0
+    await act(async () => { view.rerender(h(ProcessingIndicator, { startTime: now - 12_000, statusMessage: '正在读取文件' })) })
+    const first = capturedCrossfadeKeys.at(-1)
+    await act(async () => { view.rerender(h(ProcessingIndicator, { startTime: now - 12_000, statusMessage: '正在写入文件' })) })
+    const second = capturedCrossfadeKeys.at(-1)
+    expect(first).toBe('正在读取文件')
+    expect(second).toBe('正在写入文件')
+    expect(second).not.toBe(first)
   })
 
   it('a Stop leaves no dangling thinking timer (interrupted path clears)', async () => {

@@ -1,7 +1,8 @@
 /**
  * POO-436 thinking-content guards.
  *
- * Two independent tripwires, both required by the accepted plan:
+ * Three guard sections (the plan's two tripwires plus the round-2
+ * normalization section):
  *
  * 1. The Pi event adapter NEVER yields an event carrying thinking text —
  *    `thinking_delta` / `thinking_end` payloads must die inside the adapter.
