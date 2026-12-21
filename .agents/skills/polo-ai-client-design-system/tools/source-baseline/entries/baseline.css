@@ -31,6 +31,15 @@
 @source '../../../../../../apps/electron/src/renderer/lib/__tests__/client-workbench-style.test.ts';
 @source '../../../../../../packages/shared/src/config/__tests__/theme-muted-contrast.test.ts';
 @source '../../../../../../packages/ui/src/styles/index.css';
+/* POO-452 B2 U0 债务清偿: same WATCH-prefix-but-never-consumed gap, this time
+   for the auto-update trio the POO-391 merge touched (main/auto-update.ts plus
+   its two isolated regression tests). No scene imports them, so build.py's
+   input fingerprint never saw their edits and prototype_refresh reported the
+   paths as unreviewed-input-changes. Registered per file, not per directory:
+   main/__tests__/ holds dozens of baseline-unconsumed tests. */
+@source '../../../../../../apps/electron/src/main/auto-update.ts';
+@source '../../../../../../apps/electron/src/main/__tests__/auto-update-toggle.isolated.ts';
+@source '../../../../../../apps/electron/src/main/__tests__/auto-update-import-fresh-home.isolated.ts';
 
 /* Browsing-shell override, scoped to this baseline document only.
    The renderer ships `overflow: hidden` on html/body because the Electron

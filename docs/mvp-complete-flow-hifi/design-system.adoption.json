@@ -172,7 +172,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css",
-      "sha256": "0faa33102eb7bc98ef37c6ceb946abd26499219d2dc65020100e9377799ac9ad",
+      "sha256": "7e765856ca5ebf4ed28592a85cf279dd6bee946879996d1c0e985b6c1664c7b0",
       "role": "implementation",
       "scope": "基线浏览壳样式：@import renderer index.css + 本目录入口/场景/画廊的 Tailwind @source 扫描声明 + 仅基线文档的滚动覆盖"
     },
