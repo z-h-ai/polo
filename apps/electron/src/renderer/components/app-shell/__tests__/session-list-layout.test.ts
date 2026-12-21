@@ -447,6 +447,34 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       // The timer never outlives the shell (unmount cleanup).
       expect(appShellSource).toContain('if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)')
     })
+
+    it('POO-398 规则 08 + 复审收尾: ⌘. rides the yield-band category-overlay branch (the main switch action), writing no preference', async () => {
+      const appShellSource = await readAppShellSource()
+      // TDZ declaration order: the ⌘. handler must follow the overlay handler
+      // it delegates to (toggleSidebarColumn keeps its own order note above).
+      const catStart = appShellSource.indexOf('const handleToggleCategoryNavOverlay = useCallback')
+      const fnStart = appShellSource.indexOf('const handleToggleSessionList = useCallback')
+      expect(catStart).toBeGreaterThan(-1)
+      expect(fnStart).toBeGreaterThan(catStart)
+      const body = appShellSource.slice(fnStart, appShellSource.indexOf('}, [', fnStart))
+      // Overlay form → restore (P2-1).
+      expect(body).toContain('if (navigatorAsOverlay) {')
+      expect(body).toContain('restoreSessionList()')
+      // Yield band → the SAME overlay handler the main switch uses, keyed on
+      // the sidebar-ASKED derivation and placed BEFORE the preference-writing
+      // column flip; the yield route itself writes NOTHING.
+      const yieldIdx = body.indexOf('if (!sidebarAskedSpaceDecision.sidebarColumnVisible) {')
+      expect(yieldIdx).toBeGreaterThan(-1)
+      const toggleIdx = body.indexOf('toggleSidebarColumn()')
+      expect(toggleIdx).toBeGreaterThan(yieldIdx)
+      const yieldRoute = body.slice(yieldIdx, toggleIdx)
+      expect(yieldRoute).toContain('handleToggleCategoryNavOverlay()')
+      expect(yieldRoute).not.toContain('setIsSidebarVisible(')
+      expect(yieldRoute).not.toContain('setProjectTabSidebarOverride(')
+      expect(yieldRoute).not.toContain('storage.set(')
+      // The action wiring keeps ⌘. on view.toggleSessionList.
+      expect(appShellSource).toContain('useAssistantViewActions(handleToggleSidebar, handleToggleSessionList)')
+    })
   })
 
   describe('POO-434 复审 H1（第二轮）— 让位带真行为：真实派生 × 主开关矩阵（偏好无关）', () => {

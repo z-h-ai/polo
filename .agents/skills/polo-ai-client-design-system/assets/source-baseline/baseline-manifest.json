@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "c4264295a8f4173cfe55227ad0c3602a7434a44faba65af8fdf304d55a0ab2e8",
+  "input_fingerprint": "98405ed7f19bcf51e2c5f3e4d91761e681b517909e14c4db0cab9c399965fbc3",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -401,7 +401,7 @@
       "apps/electron/src/renderer/components/app-menu/__tests__/WorkbenchAccountMenu.structure.isolated.ts": "68039d9a32c3b8a60b0d353ea34e814614f9c56462fc8eb182f80b51722eea20",
       "apps/electron/src/renderer/components/app-shell/ActiveOptionBadges.tsx": "5269e70fded1e18f31d5d29d48b2e18605da7a33ac03cd04f7d1f9537374937c",
       "apps/electron/src/renderer/components/app-shell/ActiveTasksBar.tsx": "293c84fa4151ebf2f07d6ac60d68a50ee0918090c97c3efc89f8530cce854808",
-      "apps/electron/src/renderer/components/app-shell/AppShell.tsx": "bfbaf50f49af282470c991df0f003a01b22260901ae9e8ee2f2897dc333ea03a",
+      "apps/electron/src/renderer/components/app-shell/AppShell.tsx": "91927a7bd99a2c2b7eea27714d0915edd7b3116e97e3a9a7999de26477833dca",
       "apps/electron/src/renderer/components/app-shell/AttachmentPreview.tsx": "f8e3886a690c7666f89a7b6bdd37014ab4f57206cf7ba2f2b94951353ed1ad0d",
       "apps/electron/src/renderer/components/app-shell/BatchSessionMenu.tsx": "5e42aa8273bc6fc6b778ff1b64c3a909489ccb86ec861a7c2ab2cacefe9a1d3f",
       "apps/electron/src/renderer/components/app-shell/CanvasPane.tsx": "3f3bd4fa879c516440d2630b5900b61eaf98825cbe45a5e602a7ee79fe3891d2",
@@ -497,7 +497,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/goal-status.test.ts": "00eca9b8fded3819c8eb8f955fa49d402b56788eac13093768673d12d3010061",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts": "f4462986c30fc6fa70b2c9f306c45e174e001e95a3579b808771c244d0b377b0",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout.test.ts": "0f98fa957db195775744f9352a91ebedc57f73c90876d02e6c462c45906166e5",
-      "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts": "85758ac20a77a096877f8b22284e02af2878ca3bbcc54db308f7605ea62fd139",
+      "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts": "23cf0d7fa9b75a7046832c2fd0fe5462c06dfe684559087db51967941ecc5374",
       "apps/electron/src/renderer/components/app-shell/__tests__/transport-connection-banner.test.ts": "4223e51c3d4ea40a864aadb14d5d4c217d9e42be77668c2f401c8d1cd2a58793",
       "apps/electron/src/renderer/components/app-shell/__tests__/unread-scope.test.ts": "61d05eb754a352f883784c705443f418a48a10953eb9f59f83c961c3497ce551",
       "apps/electron/src/renderer/components/app-shell/__tests__/user-message-recap.test.ts": "3eaeebb0be46c6ecf2e837197d6f464841e628171e203cb4e268303730782ff9",
@@ -1868,9 +1868,10 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "dd2f279e3c3263157fe3d8a480e9162bcd2ceaea",
+    "head": "fc3518668f1b2cff40500e10af4fb2daed3b7438",
     "head_dirty": [
-      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-strip-testids.isolated.ts"
+      "apps/electron/src/renderer/components/app-shell/AppShell.tsx",
+      "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

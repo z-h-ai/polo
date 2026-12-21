@@ -1646,19 +1646,6 @@ function AppShellContent({
     setIsSidebarVisible(wantVisible)
   }, [isSidebarAndNavigatorHidden, isAssistantSidebarVisible, projectTabSidebarOverride, setProjectTabSidebarOverride])
 
-  // POO-398 规则 08 (Q8-A): ⌘. is ALWAYS the classification sidebar switch.
-  // In overlay mode it opens the left sidebar (restore — in the overlay form
-  // that summons the floating list, 复查 P2-1); in column mode it flips S1 in
-  // place via toggleSidebarColumn (declared above).
-  const handleToggleSessionList = useCallback(() => {
-    if (isAutoCompact || isSidebarAndNavigatorHidden) return
-    if (navigatorAsOverlay) {
-      restoreSessionList()
-      return
-    }
-    toggleSidebarColumn()
-  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, toggleSidebarColumn])
-
   const handleToggleNavigatorOverlay = useCallback(() => {
     clearSessionListHoverTimers()
     setNavigatorOverlayOpen(v => !v)
@@ -1702,6 +1689,29 @@ function AppShellContent({
       }, 350)
     }
   }, [isSidebarAndNavigatorHidden, isAutoCompact, navigatorAsOverlay, categoryNavOverlayOpen, focusZone])
+
+  // POO-398 规则 08 (Q8-A): ⌘. is ALWAYS the classification sidebar switch.
+  // In overlay mode it opens the left sidebar (restore — in the overlay form
+  // that summons the floating list, 复查 P2-1); in the yield band it rides the
+  // SAME category-overlay branch as the main switch (复审收尾: the stored ask
+  // can never land there — the sidebar-ASKED derivation hosts no column — and
+  // the old toggleSidebarColumn flip either wrote the preference while
+  // nothing appeared (preference OFF) or was a silent no-op (preference ON));
+  // in a hosting column it flips S1 in place via toggleSidebarColumn.
+  // Declared AFTER handleToggleCategoryNavOverlay (TDZ order — same reason
+  // toggleSidebarColumn above is declared before this).
+  const handleToggleSessionList = useCallback(() => {
+    if (isAutoCompact || isSidebarAndNavigatorHidden) return
+    if (navigatorAsOverlay) {
+      restoreSessionList()
+      return
+    }
+    if (!sidebarAskedSpaceDecision.sidebarColumnVisible) {
+      handleToggleCategoryNavOverlay()
+      return
+    }
+    toggleSidebarColumn()
+  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, sidebarAskedSpaceDecision.sidebarColumnVisible, handleToggleCategoryNavOverlay, toggleSidebarColumn])
 
   const handleCategoryNavOverlayClose = useCallback(() => {
     setCategoryNavOverlayOpen(false)
