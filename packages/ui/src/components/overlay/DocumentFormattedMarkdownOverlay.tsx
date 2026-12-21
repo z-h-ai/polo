@@ -101,7 +101,7 @@ export function DocumentFormattedMarkdownOverlay({
         <div className="bg-background rounded-2xl shadow-strong w-full max-w-[960px] h-fit mx-auto my-auto">
           {/* Plan header (variant="plan" only) */}
           {variant === 'plan' && (
-            <div className="px-4 py-2 border-b border-border/30 flex items-center gap-2 bg-success/5 rounded-t-t-2xl">
+            <div className="px-4 py-2 border-b border-border/30 flex items-center gap-2 bg-success/5 rounded-t-2xl">
               <ListTodo className="w-3 h-3 text-success" />
               <span className="text-[14px] font-medium text-success">{t('overlay.plan')}</span>
             </div>

@@ -106,9 +106,13 @@ export default function OfficeDocxContent({ bytes, isDark, onOpenLink, onReady, 
         paperStyle.dataset.docxPaperStyle = ''
         paperStyle.textContent = [
           `.${className}-wrapper>section.${className} {`,
-          /* POO-452 B2 (D2): 真阴影退 1px 细线（shadow-thin 等值），写死白底/石板灰改令牌色跟主题走 */
-          '  background: var(--surface);',
+          // POO-452 B2 复审修正: 纸面恒白 #ffffff，深浅两主题同值——docx-preview
+          // renderDefaultStyle 对节内文字写死 `color: black`（docx-preview.mjs
+          // `.${c} { color: black; … }`），纸面若跟 --surface 走暗面则黑字不可读，
+          // 字面量系有意豁免（先例：AssetRow.tsx 强调描边的内联豁免注释）。
+          '  background: #ffffff;',
           '  margin: 0 auto 16px;',
+          // POO-452 B2 (D2): 真阴影退 1px 细线（shadow-thin 等值），颜色走令牌。
           '  box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), 0.06);',
           '}',
           `.${className}-wrapper { margin: 0 auto; }`,
@@ -135,8 +139,10 @@ export default function OfficeDocxContent({ bytes, isDark, onOpenLink, onReady, 
     }
   }, [bytes, className])
 
-  // The paper stays white in both themes — `isDark` is part of the content
-  // contract and intentionally unused here.
+  // The paper stays white in both themes (`background: #ffffff` above) —
+  // docx-preview hardcodes `color: black` on section text, so a theme-following
+  // paper would go black-on-dark. `isDark` is part of the content contract and
+  // intentionally unused here.
   void isDark
   return <div ref={hostRef} data-testid="office-docx-content" data-office-preview-kind="docx" className="min-h-0 min-w-0" />
 }

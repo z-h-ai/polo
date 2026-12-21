@@ -136,7 +136,7 @@ export function ZoomControls({
           onClick={onZoomOut}
           disabled={scale <= minScale}
           className={cn(
-            'p-1.5 rounded-l-l-md cursor-pointer',
+            'p-1.5 rounded-l-md cursor-pointer',
             'opacity-70 hover:opacity-100 transition-opacity',
             'disabled:opacity-30 disabled:cursor-not-allowed',
           )}
@@ -157,7 +157,7 @@ export function ZoomControls({
           onClick={onZoomIn}
           disabled={scale >= maxScale}
           className={cn(
-            'p-1.5 rounded-r-r-md cursor-pointer',
+            'p-1.5 rounded-r-md cursor-pointer',
             'opacity-70 hover:opacity-100 transition-opacity',
             'disabled:opacity-30 disabled:cursor-not-allowed',
           )}

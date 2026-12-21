@@ -90,7 +90,7 @@ export function ToolbarStatusSlot({
           transition={{ duration: 0.15 }}
           className={cn(
             "absolute inset-0 z-10",
-            "rounded-b-b-xl",
+            "rounded-b-xl",
             "shadow-tinted",
             "flex items-center justify-center",
             "pointer-events-auto",
@@ -185,7 +185,7 @@ function BrowserStatusBar({
       transition={{ duration: 0.15 }}
       className={cn(
         "absolute inset-0 z-10",
-        "rounded-b-b-xl",
+        "rounded-b-xl",
         "flex items-center justify-center gap-2",
         "pointer-events-auto cursor-pointer",
         "transition-[background-color] duration-200",

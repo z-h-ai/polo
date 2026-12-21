@@ -238,7 +238,9 @@ build.py --check，全 exit 0），两边界复查均转 current。
 ## U1 · 回复内容（2026-12-21）与闸门出图
 
 **改动**：packages/ui 批内 51 个文件 162 处 `rounded-[Npx]` → 刻度类（D1 映射，
-含方位变体 rounded-l/r-[6px]→l/r-md、rounded-t-[16px]→t-2xl）；GenUiChart:268
+含方位变体 rounded-l/r-[6px]→l/r-md、rounded-t-[16px]→t-2xl——首提 3 处误叠
+方位字母（rounded-l-l-md/rounded-r-r-md/rounded-t-t-2xl，Tailwind 不生成
+CSS），复审修正去重）；GenUiChart:268
 内联 `borderRadius: 8` → recharts `Tooltip wrapperClassName="rounded-lg"`（recharts 3
 把 Tooltip props 整包透传 DefaultTooltipContent，wrapperClassName 落在可见内容盒）；
 PreviewOverlay:206 内联 16 → `rounded-2xl` 类、MultiDiffPreviewOverlay:350 内联 12
@@ -246,8 +248,9 @@ PreviewOverlay:206 内联 16 → `rounded-2xl` 类、MultiDiffPreviewOverlay:350
 `shadow-thin`；双线 3 处去描边类（GenUICard:751/948 去 `border
 border-foreground/[0.06]`、ElementReferenceChips:55 去 `border border-border`，
 均保留 shadow-minimal 细线）；office 两处注入 CSS（OfficeDocxContent/OfficePptxContent）
-真阴影退 `0 0 0 1px rgba(var(--foreground-rgb), 0.06)` + 纸面 `#ffffff` →
-`var(--surface)`；守卫测试 ×2 落地（app-shell 与 U/chat __tests__，renderer 侧带
+真阴影退 `0 0 0 1px rgba(var(--foreground-rgb), 0.06)`，docx 纸面复审恢复恒白
+`#ffffff`（docx-preview 对节内文字写死 color: black，豁免注释随码；pptx 纸面
+仍 `var(--surface)`）；守卫测试 ×2 落地（app-shell 与 U/chat __tests__，renderer 侧带
 U2–U5 逐单元收缩豁免表 + 表内文件必须仍带任意值的反向检查；排除 `__tests__`
 自身与 EmptyStateHint；范围外 annotations/lazy 两文件不扫）；eslint 例外表移除
 ImageCardStack。TurnCard 容器（:2630 rounded-lg）未动，quiet-paper-face 契约
@@ -302,7 +305,8 @@ i18n 三项 OK；定向测试：chat 364 / markdown 225 / overlay 11 / office 22
 
 **改动**：input/**（13 文件）+ AttachmentPreview + ActiveOptionBadges 共 49 处
 `rounded-[Npx]` → 刻度类（含 ToolbarStatusSlot 的 2 处 `rounded-b-[12px]` →
-`rounded-b-xl`，修正节 D1 方位规则）；守卫豁免表删去 U2 块（13 行，表剩
+`rounded-b-xl`，修正节 D1 方位规则；首提误写 rounded-b-b-xl，复审修正去重）；
+守卫豁免表删去 U2 块（13 行，表剩
 U3/U4/U5 组）。本区无 shadow-[…]/boxShadow 字面量，无需 D2 项；InputContainer
 :276 `shadow-middle/minimal` 细线类不动（Plan 事实锚点 :266/:275/:276 与 HEAD
 一致）。
