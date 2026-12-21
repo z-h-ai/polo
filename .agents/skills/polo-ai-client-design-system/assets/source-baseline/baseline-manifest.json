@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "d9837095e65c43224678f34bd08da2d21bf9ecc4fa8001676d8956f9af92021e"
+    "entries/baseline.html": "48d72cf6ccc83907063bfcd4802a9264efa652d6f2c96fd79fe9dcf5a21334b8"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "25e53fd386ba4891877769e7f4e3b8d20a2f76d8f8d8119e24a43c44247a985b",
+  "input_fingerprint": "cf9ef18e88f60cc66235239ecd1c569211b430ed7d948f909cc5a54968d9f2ed",
   "inputs": {
     "lockfiles": {
       "bun.lock": "05bfbd95064552e05a9245347cf88410306b003972112f5a20367fc1952d2da7",
@@ -506,7 +506,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts": "4374dc68c60c9122afbd8151482293fb48d8296541ab440eb87b1c84f00fd6d5",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts": "f4462986c30fc6fa70b2c9f306c45e174e001e95a3579b808771c244d0b377b0",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout.test.ts": "0f98fa957db195775744f9352a91ebedc57f73c90876d02e6c462c45906166e5",
-      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "50fc5c99c1ad1b87e338a92dc8e7a8ad0f37c7c3e2ceed9a674f7c95de1fa97a",
+      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "657127a59b4001e137aaff7657e84059c38f487514df23d14bc28c6c061d6e74",
       "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts": "23cf0d7fa9b75a7046832c2fd0fe5462c06dfe684559087db51967941ecc5374",
       "apps/electron/src/renderer/components/app-shell/__tests__/transport-connection-banner.test.ts": "4223e51c3d4ea40a864aadb14d5d4c217d9e42be77668c2f401c8d1cd2a58793",
       "apps/electron/src/renderer/components/app-shell/__tests__/unread-scope.test.ts": "61d05eb754a352f883784c705443f418a48a10953eb9f59f83c961c3497ce551",
@@ -1539,7 +1539,7 @@
       "packages/ui/src/components/chat/__tests__/genui-skeleton.test.ts": "49e0681e9d56da325ae3ae8cda874d2c6cb8d3d68d8a1c6926a1cf14ea34adf5",
       "packages/ui/src/components/chat/__tests__/genui-tool-input-deltas.test.ts": "664ef14842cbb103fde206cae9727620e13229e1be9fb813536d8aed1271d141",
       "packages/ui/src/components/chat/__tests__/project-refs.test.ts": "cd2043389744d105eeb6546415619e919952e5d030375620b55abaf0bb294fc3",
-      "packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts": "d657c84af1d06cfbd1ba441fbc7108a0c8d1ba775044c2ca521f732d75968d01",
+      "packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts": "24ac2ea9cda5562a2f777cc815f5cb4cf2503a4e258a1cc0a39071ea9a367821",
       "packages/ui/src/components/chat/__tests__/save-to-project-entry.test.tsx": "f09c3a91001f9da439cead868eed1305df443a59f6cbc6000dece812ada933d7",
       "packages/ui/src/components/chat/__tests__/turn-details-localization.test.ts": "00c319dbff4989be8dbc44dddc4816168e07463610ccca528d030f21c7773f75",
       "packages/ui/src/components/chat/__tests__/turn-lifecycle.test.ts": "d2676255a7c84919b364f18bc9f20b69a92abcafa70756b2d9c5a5d71f961324",
@@ -1948,18 +1948,10 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "4ddc329f9e81b23fb9692e6af76555c9b20da832",
+    "head": "b239e6ce285ee7e8bd06342b80ef71d101ac43dd",
     "head_dirty": [
       "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts",
-      "apps/electron/src/renderer/components/app-shell/input/ToolbarStatusSlot.tsx",
-      "apps/electron/src/renderer/components/ui/EditPopover.tsx",
-      "packages/ui/src/components/annotations/AnnotationIslandMenu.tsx",
-      "packages/ui/src/components/chat/TurnCard.tsx",
-      "packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts",
-      "packages/ui/src/components/lazy/LazyBoundary.tsx",
-      "packages/ui/src/components/office/OfficeDocxContent.tsx",
-      "packages/ui/src/components/overlay/DocumentFormattedMarkdownOverlay.tsx",
-      "packages/ui/src/components/overlay/ZoomControls.tsx"
+      "packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
