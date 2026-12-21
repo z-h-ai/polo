@@ -20,7 +20,7 @@ export function ProjectCapabilityNotice({ state, onRetry }: {
 
   return (
     <div
-      className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center"
+      className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border px-5 py-10 text-center"
       data-testid="pc-capability-notice"
       data-state={state}
     >

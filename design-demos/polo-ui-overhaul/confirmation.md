@@ -359,3 +359,25 @@ typecheck:all exit 0；lint exit 0；i18n 三项 OK；定向测试：LeftSidebar
 user-menu 3、AppShell shell-compact-gate 3、PanelStackContainer compact-skills 2、
 守卫 2（42 断言）、无写死色契约 2 全绿。浮层轻投影（shadow-modal-small）、
 shadow-panel-focused（多面板聚焦）未动（不变项）。
+
+## U5 · 面板内容（2026-12-21）
+
+**改动**：browser 12 文件 26 处、project-context 18 文件 76 处、right-sidebar 1
+文件 2 处、C/info 7 文件 8 处、ProjectSettingsView 6 处——共 40 文件 110 处
+`rounded-[Npx]` → 刻度类。AssetRow 的强调色内描边（D2 保留项）未动。
+**守卫豁免表清空**（renderer 侧批内全清零；packages/ui 侧 U1 起即空），
+两表均带「保持为空」断言。
+
+**Plan §6 预期内断言更新（非检查让步——类名按 D1 设计变更，Plan 点名三处）**：
+BrowserAreaTabStrip.interaction.isolated.ts:1286 `rounded-[6px]` →
+`rounded-md`、:1376-1377 `rounded-[4px]` → `rounded-sm`（含 not 断言）与
+:1373 注释同步；ProjectFileLibrary.interaction.isolated.ts:1177
+`rounded-[10px]` → `rounded-xl`。ProjectContextViewButtons.isolated.ts:110
+无圆角断言，回归不红。
+
+**再生与验证**：七步链全 exit 0（快照 de6b9c56b）；typecheck:all exit 0；
+lint exit 0；i18n 三项 OK；定向测试：browser 10 文件 168 pass、
+project-context 30 文件 322 pass（ProjectFileLibrary.interaction 在批量
+连跑时出现一次失败，独立复跑与串行三连跑均 0 fail，判为并发环境抖动，
+建议验收泳道关注）；守卫 2（空表 2 断言）。文件/浏览器/来源/成员面板与
+右侧栏平涂细边的真机图（UIO2-04）留隔离实例验收。

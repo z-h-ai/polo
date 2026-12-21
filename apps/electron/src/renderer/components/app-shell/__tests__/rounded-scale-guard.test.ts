@@ -51,52 +51,9 @@ const PERMANENT_EXCLUSIONS = ['components/chat/EmptyStateHint.tsx']
 
 /**
  * 豁免表（相对 RENDERER，随单元收缩；落地一个单元删一组）。
- * U1 落地时的存量 = U2/U3/U4/U5 尚未施工的文件。
+ * U5 起批内全部清零——表为空且必须保持为空。
  */
-const EXEMPTED_FILES: string[] = [
-  // —— U5 面板内容（browser、project-context、right-sidebar、info、ProjectSettingsView）——
-  'components/browser/BrowserAreaEntry.tsx',
-  'components/browser/BrowserAreaNavRow.tsx',
-  'components/browser/BrowserAreaTabStrip.tsx',
-  'components/browser/BrowserFindBar.tsx',
-  'components/browser/BrowserTabBadge.tsx',
-  'components/browser/BrowserToolbar.tsx',
-  'components/browser/FactEntryTabContent.tsx',
-  'components/browser/FileOsActionButtons.tsx',
-  'components/browser/FileTabContent.tsx',
-  'components/browser/FileTabStatusFaces.tsx',
-  'components/browser/ProjectFileTabContent.tsx',
-  'components/browser/ProjectFileViewer.tsx',
-  'components/browser/UnsupportedFileNotice.tsx',
-  'components/info/AutoRulesDataTable.tsx',
-  'components/info/Info_Alert.tsx',
-  'components/info/Info_Badge.tsx',
-  'components/info/Info_Markdown.tsx',
-  'components/info/Info_Page.tsx',
-  'components/info/Info_Section.tsx',
-  'components/info/LabelsDataTable.tsx',
-  'components/info/PermissionsDataTable.tsx',
-  'components/project-context/AssetMentionPopover.tsx',
-  'components/project-context/AssetRow.tsx',
-  'components/project-context/AssetUploadDialog.tsx',
-  'components/project-context/AssetVersionsPopover.tsx',
-  'components/project-context/EntryEditor.tsx',
-  'components/project-context/EntryHistoryPopover.tsx',
-  'components/project-context/FactDetailPanel.tsx',
-  'components/project-context/FactListItem.tsx',
-  'components/project-context/ProjectCapabilityNotice.tsx',
-  'components/project-context/ProjectConversationEmptyState.tsx',
-  'components/project-context/ProjectFactsTrashSection.tsx',
-  'components/project-context/ProjectFileLibrary.tsx',
-  'components/project-context/ProjectMembersPanel.tsx',
-  'components/project-context/ProjectTrashView.tsx',
-  'components/project-context/RelatedEntriesBox.tsx',
-  'components/project-context/SaveToProjectDialogs.tsx',
-  'components/project-context/batch-upload/BatchUploadView.tsx',
-  'components/projects/ProjectSettingsView.tsx',
-  'components/right-sidebar/SessionFilesSection.tsx',
-]
-
+const EXEMPTED_FILES: string[] = []
 function walk(dir: string, acc: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry)

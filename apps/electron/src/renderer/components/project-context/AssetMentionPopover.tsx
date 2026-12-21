@@ -432,7 +432,7 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose }:
         ref={containerRef}
         role="listbox"
         aria-label={t('projectContext.mention.listAria')}
-        className="fixed z-dropdown max-h-[280px] w-[320px] overflow-y-auto rounded-[12px] border border-border bg-surface p-1 shadow-modal-small"
+        className="fixed z-dropdown max-h-[280px] w-[320px] overflow-y-auto rounded-xl border border-border bg-surface p-1 shadow-modal-small"
         style={{ left: leftPosition, bottom: bottomPosition, maxHeight: PC_MENTION_POPOVER_MAX_HEIGHT }}
         data-testid="pc-mention-popover"
         data-open="true"
@@ -478,7 +478,7 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose }:
             }}
             onMouseEnter={() => undefined}
             className={cn(
-              'flex w-full flex-col items-start gap-0.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors',
+              'flex w-full flex-col items-start gap-0.5 rounded-lg px-2.5 py-1.5 text-left transition-colors',
               index === state.selectedIndex ? 'bg-foreground/8' : 'hover:bg-foreground/5',
             )}
             data-testid={`pc-mention-option-${option.assetId}`}
@@ -513,7 +513,7 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose }:
                   ;(onChooseExtra ?? (() => item.pick()))(item)
                 }}
                 className={cn(
-                  'flex w-full flex-col items-start gap-0.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors',
+                  'flex w-full flex-col items-start gap-0.5 rounded-lg px-2.5 py-1.5 text-left transition-colors',
                   item.index === state.selectedIndex ? 'bg-foreground/8' : 'hover:bg-foreground/5',
                 )}
                 data-testid={`pc-mention-extra-${item.id}`}

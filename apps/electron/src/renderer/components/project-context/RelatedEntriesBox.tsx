@@ -65,7 +65,7 @@ export function RelatedEntriesBox({ scope, title, body, excludeEntryId }: Relate
 
   return (
     <div
-      className="rounded-[10px] border border-border px-3 py-2"
+      className="rounded-xl border border-border px-3 py-2"
       data-testid="pc-related-box"
       data-status={status}
     >
@@ -88,7 +88,7 @@ export function RelatedEntriesBox({ scope, title, body, excludeEntryId }: Relate
       {items.length > 0 && (
         <div className="mt-1 flex flex-col gap-1" data-testid="pc-related-list">
           {items.map((hit) => (
-            <div key={hit.entryId} className="rounded-[8px] bg-foreground/[0.03] px-2 py-1.5" data-testid={`pc-related-item-${hit.entryId}`}>
+            <div key={hit.entryId} className="rounded-lg bg-foreground/[0.03] px-2 py-1.5" data-testid={`pc-related-item-${hit.entryId}`}>
               <button
                 type="button"
                 className="flex w-full items-center gap-1.5 border-0 bg-transparent p-0 text-left"

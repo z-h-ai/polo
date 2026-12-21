@@ -330,7 +330,7 @@ export function AssetRow({
     <div
       ref={rowRef}
       className={cn(
-        'relative flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
+        'relative flex items-center gap-3 rounded-xl border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
         busy && 'opacity-60',
         highlight && 'outline outline-2 outline-info outline-offset-2',
         // POO-368 rule 09 + FIX3 复查 (P2-9) → FIX10 (真机走查 FAIL#1): the
@@ -392,7 +392,7 @@ export function AssetRow({
               // `after:pointer-events-auto` — the pseudo-element must inherit
               // the caller's degraded `pointer-events:none` (P1-2), which the
               // explicit auto used to defeat.
-              className="min-w-0 cursor-pointer truncate text-left text-[13px] font-medium text-foreground after:absolute after:inset-0 after:rounded-[10px] after:content-[''] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="min-w-0 cursor-pointer truncate text-left text-[13px] font-medium text-foreground after:absolute after:inset-0 after:rounded-xl after:content-[''] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {asset.name}
             </button>
@@ -464,7 +464,7 @@ export function AssetRow({
           disabled={busy}
           onClick={() => onSetConfirmed(asset, !currentConfirmed)}
           className={cn(
-            'relative shrink-0 rounded-[8px] p-1 transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60',
+            'relative shrink-0 rounded-lg p-1 transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60',
             currentConfirmed ? 'text-accent' : 'text-muted-foreground hover:text-foreground',
           )}
           data-testid={`pc-asset-bookmark-${asset.id}`}
@@ -480,7 +480,7 @@ export function AssetRow({
         onRestore && (
           <button
             type="button"
-            className="relative shrink-0 rounded-[8px] border border-border px-2 py-1 text-[12px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"
+            className="relative shrink-0 rounded-lg border border-border px-2 py-1 text-[12px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"
             disabled={busy}
             data-testid={`pc-asset-restore-${asset.id}`}
             onClick={() => onRestore(asset)}
@@ -496,7 +496,7 @@ export function AssetRow({
               aria-label={t('projectContext.row.actionsAria', { name: asset.name })}
               data-testid={`pc-asset-menu-${asset.id}`}
               disabled={busy}
-              className="relative shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
+              className="relative shrink-0 rounded-lg p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
             >
               <MoreHorizontal className="h-4 w-4" />
             </button>

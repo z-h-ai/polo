@@ -72,7 +72,7 @@ function FaceButton({ testId, onClick, icon, label }: {
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       {icon}
       {label}
@@ -127,7 +127,7 @@ export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; s
                   type="button"
                   data-testid="browser-area-file-missing-candidate"
                   onClick={() => openCandidate(candidate.path)}
-                  className="mx-auto flex items-center justify-center gap-2 rounded-[6px] px-2 py-1 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="mx-auto flex items-center justify-center gap-2 rounded-md px-2 py-1 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
                   <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   <span>{candidateFileName(candidate.path)}</span>
@@ -200,7 +200,7 @@ export function RecoveredNotice({ path }: { path: string }) {
           rememberDismissedRecoveredPath(path)
           setDismissed(true)
         }}
-        className="flex h-5 w-6 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-5 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <X className="size-3.5" aria-hidden="true" />
       </button>
@@ -314,7 +314,7 @@ export function ReferenceFailureFace({ reason, onRetry, testId = 'browser-area-f
         type="button"
         data-testid={`${testId}-retry`}
         onClick={onRetry}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <RotateCw className="size-3.5" aria-hidden="true" />
         {t('browserArea.file.retry')}

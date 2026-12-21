@@ -1174,7 +1174,7 @@ describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
     for (const child of Array.from(loading.children)) {
       expect(child.className).toContain('animate-pulse')
       expect(child.className).toContain('h-[52px]')
-      expect(child.className).toContain('rounded-[10px]')
+      expect(child.className).toContain('rounded-xl')
     }
     // No 「加载中」 text — the skeleton IS the status face (role=status stays).
     expect(loading.textContent).toBe('')
