@@ -1283,7 +1283,7 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     // icon buttons, so opening the right sidebar can never make them drift.
     expect(entryButton.getAttribute('type')).toBe('button')
     expect(entryButton.className).toContain('panel-header-btn')
-    expect(entryButton.className).toContain('rounded-[6px]')
+    expect(entryButton.className).toContain('rounded-md')
     expect(entryButton.className).toContain('p-1.5')
     // The host passthrough the component forwards (BrowserAreaEntryHost,
     // default 'sidebar').
@@ -1370,11 +1370,11 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
   it('POO-368 rule 01: the pick entry is a PURE icon in the row-end geometry — no text label, idle tooltip/aria stays 「选择网页元素」', () => {
     render(createElement(BrowserAreaNavRow, navProps() as any))
     const pick = screen.getByTestId('browser-area-pick-element')
-    // HeaderIconButton geometry: the same h-7 w-6 box + rounded-[4px] as the
+    // HeaderIconButton geometry: the same h-7 w-6 box + rounded-sm as the
     // strip's row-end icons (one right edge), armed tint swapped in below.
     expect(pick.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
-    expect(pick.className).toContain('rounded-[4px]')
-    expect(pick.className).not.toContain('rounded-[6px]')
+    expect(pick.className).toContain('rounded-sm')
+    expect(pick.className).not.toContain('rounded-md')
     // the label lives in the tooltip/aria only — the button shows the icon
     expect(pick.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
     expect(pick.getAttribute('title')).toBeNull()

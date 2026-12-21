@@ -19,8 +19,8 @@ export function WorkbenchMenuSubContent({ className, style, ...props }: React.Co
 export function WorkbenchSelect<T extends string>({ className, contentClassName, contentStyle, ...props }: OptionSelectProps<T>) {
   const workbenchStyle = useClientWorkbenchStyle()
   return <OptionSelect {...props}
-    className={cn('h-auto min-h-[38px] w-auto min-w-0 max-w-full rounded-[8px] border-border bg-surface client-material-card px-[12px] py-[9px] text-[15px] text-foreground', className)}
-    contentClassName={cn('rounded-[14px] border border-border bg-surface p-[2px] shadow-modal-small text-foreground client-material-card [&_[role=option]]:min-h-[36px] [&_[role=option]]:rounded-[6px] [&_[role=option]]:text-[14px]', contentClassName)}
+    className={cn('h-auto min-h-[38px] w-auto min-w-0 max-w-full rounded-lg border-border bg-surface client-material-card px-[12px] py-[9px] text-[15px] text-foreground', className)}
+    contentClassName={cn('rounded-2xl border border-border bg-surface p-[2px] shadow-modal-small text-foreground client-material-card [&_[role=option]]:min-h-[36px] [&_[role=option]]:rounded-md [&_[role=option]]:text-[14px]', contentClassName)}
     contentStyle={{ ...workbenchStyle, ...contentStyle }}
   />
 }

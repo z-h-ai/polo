@@ -24,7 +24,7 @@ export const TopBarButton = React.forwardRef<HTMLButtonElement, TopBarButtonProp
         type="button"
         disabled={disabled}
         className={cn(
-          "header-icon-btn h-7 w-7 flex items-center justify-center rounded-[6px] titlebar-no-drag",
+          "header-icon-btn h-7 w-7 flex items-center justify-center rounded-md titlebar-no-drag",
           "hover:bg-foreground/5",
           "disabled:opacity-30 disabled:pointer-events-none",
           "transition-colors duration-100",

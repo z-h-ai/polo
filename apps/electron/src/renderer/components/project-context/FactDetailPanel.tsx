@@ -383,7 +383,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
         </p>
       )}
       {!loading && errorKey && (
-        <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-fact-detail-error">
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-fact-detail-error">
           <span className="flex-1">{t(errorKey)}</span>
           <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={() => void loadEntry(current.id)} data-testid="pc-fact-detail-retry">
             {t('projectContext.library.retry')}
@@ -448,7 +448,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
           {/* 拍板点 4: archived entries are read-only — say so where the edit
               button would otherwise be. */}
           {current.status === 'archived' && (
-            <p className="m-0 rounded-[10px] bg-foreground/[0.04] px-3 py-2 text-[12px] text-muted-foreground" data-testid="pc-fact-detail-readonly">
+            <p className="m-0 rounded-xl bg-foreground/[0.04] px-3 py-2 text-[12px] text-muted-foreground" data-testid="pc-fact-detail-readonly">
               {t('projectContext.entry.archivedReadOnly')}
             </p>
           )}
@@ -623,7 +623,7 @@ function CloseButton({ onClick }: { onClick: () => void }) {
       type="button"
       onClick={onClick}
       aria-label={t('common.cancel')}
-      className="shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
+      className="shrink-0 rounded-lg p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
       data-testid="pc-fact-detail-close"
     >
       <X className="h-4 w-4" />

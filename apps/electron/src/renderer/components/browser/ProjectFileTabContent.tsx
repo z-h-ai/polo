@@ -65,7 +65,7 @@ function NoticeBar({ testId, children, onDismiss }: {
         aria-label={t('common.close')}
         data-testid={`${testId}-dismiss`}
         onClick={onDismiss}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <X className="size-3.5" aria-hidden="true" />
       </button>

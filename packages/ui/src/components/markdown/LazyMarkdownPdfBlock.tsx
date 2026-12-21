@@ -28,10 +28,10 @@ export interface MarkdownPdfBlockProps {
 function PdfLoadingPlaceholder({ className }: { className?: string }) {
   return (
     <div
-      className={cn('relative h-[400px] overflow-hidden rounded-[8px] border bg-muted/30', className)}
+      className={cn('relative h-[400px] overflow-hidden rounded-lg border bg-muted/30', className)}
       data-testid="pdf-block-loading"
     >
-      <div className="absolute inset-3 rounded-[6px] bg-muted/50 animate-pulse" />
+      <div className="absolute inset-3 rounded-md bg-muted/50 animate-pulse" />
     </div>
   )
 }

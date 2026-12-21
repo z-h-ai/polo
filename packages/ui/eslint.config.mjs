@@ -91,10 +91,13 @@ export default [
   },
 
   // Temporary exceptions for unresolved shadow migrations.
+  // POO-452 B2 (D2): ImageCardStack（shadow-[…] 已退 shadow-thin）移出例外表。
+  // BrowserControls 例外未过期——Plan 勘误：该文件 :272 有内联 boxShadow，但那是
+  // 地址栏聚焦环（0 0 0 1.5px var(--tb-focus-ring)，工具栏专属令牌），不是卡片
+  // 阴影；换 shadow-minimal 会改聚焦反馈的颜色与宽度，超出本批「只去真阴影」范围。
   {
     files: [
       'src/components/ui/BrowserControls.tsx',
-      'src/components/markdown/ImageCardStack.tsx',
       'src/components/ui/__tests__/styled-dropdown.test.ts',
     ],
     rules: {

@@ -214,7 +214,7 @@ export function SaveToProjectDialogs({ controller }: SaveToProjectDialogsProps) 
               {/* 已有文件摘要卡: 文件名 · 版本 · 上传者 · 日期 — every field
                   straight off the pcListAssets asset DTO. */}
               <div
-                className="flex flex-col gap-1 rounded-[10px] border border-border bg-foreground/[0.02] px-3 py-2.5"
+                className="flex flex-col gap-1 rounded-xl border border-border bg-foreground/[0.02] px-3 py-2.5"
                 data-testid="pc-save-conflict-card"
               >
                 <span className="truncate text-[13px] font-medium text-foreground" title={conflict.existing.name}>

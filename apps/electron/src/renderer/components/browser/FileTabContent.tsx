@@ -422,7 +422,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
           aria-label={t('browserPane.sidebar.viewSource')}
           aria-pressed="true"
           onClick={() => setSourceMode(false)}
-          className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-[4px] bg-background/80 text-muted-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-sm bg-background/80 text-muted-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           <Code className="size-3.5" aria-hidden="true" />
         </button>

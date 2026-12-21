@@ -63,7 +63,7 @@ export function BrowserFindBar({
       data-host={host}
       role="search"
       className={cn(
-        'absolute right-2 top-2 z-10 flex h-8 items-center gap-1 rounded-[8px]',
+        'absolute right-2 top-2 z-10 flex h-8 items-center gap-1 rounded-lg',
         'border border-border bg-background/95 px-1.5 shadow-minimal backdrop-blur',
       )}
     >
@@ -86,7 +86,7 @@ export function BrowserFindBar({
         }}
         placeholder={t('browserArea.find.placeholder')}
         aria-label={t('browserArea.find.placeholder')}
-        className="h-6 w-40 rounded-[6px] bg-transparent px-1.5 text-[12px] text-foreground/80 outline-none placeholder:text-muted-foreground/60"
+        className="h-6 w-40 rounded-md bg-transparent px-1.5 text-[12px] text-foreground/80 outline-none placeholder:text-muted-foreground/60"
         data-testid="browser-area-find-input"
       />
       {hasCounts && (
@@ -97,7 +97,7 @@ export function BrowserFindBar({
       <button
         type="button"
         aria-label={t('browserArea.find.previous')}
-        className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+        className="flex h-6 w-6 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
         disabled={!hasCounts}
         onClick={() => onPrevious?.()}
       >
@@ -106,7 +106,7 @@ export function BrowserFindBar({
       <button
         type="button"
         aria-label={t('browserArea.find.next')}
-        className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+        className="flex h-6 w-6 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
         disabled={!hasCounts}
         onClick={() => onNext?.()}
       >
@@ -115,7 +115,7 @@ export function BrowserFindBar({
       <button
         type="button"
         aria-label={t('browserArea.find.close')}
-        className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-6 w-6 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         onClick={onClose}
       >
         <X className="size-3.5" aria-hidden="true" />

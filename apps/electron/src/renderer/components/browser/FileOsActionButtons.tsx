@@ -21,7 +21,7 @@ export function FileOsActionButtons({ path, testIdPrefix }: { path: string; test
         type="button"
         data-testid={`${testIdPrefix}-open-default-app`}
         onClick={() => platform.onOpenFileExternal?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <ExternalLink className="size-3.5" aria-hidden="true" />
         {t('browserArea.file.openWithDefaultApp')}
@@ -30,7 +30,7 @@ export function FileOsActionButtons({ path, testIdPrefix }: { path: string; test
         type="button"
         data-testid={`${testIdPrefix}-reveal`}
         onClick={() => platform.onRevealInFinder?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <FolderOpen className="size-3.5" aria-hidden="true" />
         {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}

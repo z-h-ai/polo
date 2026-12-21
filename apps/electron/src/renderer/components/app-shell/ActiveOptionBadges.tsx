@@ -384,7 +384,7 @@ export interface StateBadgeProps {
 /**
  * Renders the current workflow state as a badge in the dynamic stacking container.
  * Click opens a SessionStatusMenu popover for changing the state.
- * Styled consistently with label badges (h-[30px], rounded-[8px], color-mix tinting).
+ * Styled consistently with label badges (h-[30px], rounded-lg, color-mix tinting).
  */
 export function StateBadge({
   state,
@@ -427,7 +427,7 @@ export function StateBadge({
             </span>
           )}
           className={toolbar
-            ? 'input-toolbar-btn h-7 rounded-[6px] text-[14px] font-medium pl-2.5 pr-2.5 outline-none focus-visible:ring-2 focus-visible:ring-ring'
+            ? 'input-toolbar-btn h-7 rounded-md text-[14px] font-medium pl-2.5 pr-2.5 outline-none focus-visible:ring-2 focus-visible:ring-ring'
             : 'pl-2.5'}
         />
       </PopoverTrigger>
@@ -484,9 +484,9 @@ export function SessionInfoButton({ sessionId, sessionFolderPath, variant = 'bad
           type="button"
           aria-label={t("common.info")}
           className={toolbar
-            ? 'input-toolbar-btn inline-flex items-center justify-center h-7 w-7 rounded-[6px] text-[14px] transition-colors select-none shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-ring'
+            ? 'input-toolbar-btn inline-flex items-center justify-center h-7 w-7 rounded-md text-[14px] transition-colors select-none shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-ring'
             : cn(
-              "h-[30px] pl-[12px] pr-[14px] text-xs font-medium rounded-[8px] flex items-center gap-1.5 shrink-0",
+              "h-[30px] pl-[12px] pr-[14px] text-xs font-medium rounded-lg flex items-center gap-1.5 shrink-0",
               "outline-none select-none transition-colors shadow-minimal",
               "hover:bg-foreground/5 data-[state=open]:bg-foreground/5",
               "bg-[color-mix(in_srgb,var(--background)_97%,var(--foreground)_3%)]",
@@ -645,11 +645,11 @@ export function PermissionModeDropdown({
           data-tutorial="permission-mode-dropdown"
           className={toolbar
             ? cn(
-              "input-toolbar-btn inline-flex items-center gap-1.5 h-7 rounded-[6px] text-[14px] font-medium transition-colors select-none shrink min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "input-toolbar-btn inline-flex items-center gap-1.5 h-7 rounded-md text-[14px] font-medium transition-colors select-none shrink min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring",
               currentStyle.textClassName
             )
             : cn(
-              "h-[30px] pl-2.5 pr-2 text-xs font-medium rounded-[8px] flex items-center gap-1.5 shadow-tinted outline-none select-none",
+              "h-[30px] pl-2.5 pr-2 text-xs font-medium rounded-lg flex items-center gap-1.5 shadow-tinted outline-none select-none",
               currentStyle.className
             )}
           style={toolbar ? undefined : ({ '--shadow-color': currentStyle.shadowVar } as React.CSSProperties)}
@@ -664,7 +664,7 @@ export function PermissionModeDropdown({
         </button>
       </PopoverTrigger>
       <PopoverContent
-        className="w-auto p-0 rounded-[8px] bg-background text-foreground shadow-modal-small"
+        className="w-auto p-0 rounded-lg bg-background text-foreground shadow-modal-small"
         side="top"
         align="start"
         sideOffset={4}

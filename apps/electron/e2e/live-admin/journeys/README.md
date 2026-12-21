@@ -163,16 +163,16 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts conclude   --evidence
   `pc-share-message-*` 已删）；助手气泡没有 test id（轮次容器 = 用户气泡外两层）。
 - 界面卡片（render_ui 的 action-buttons）：按钮无 test id，按文字找（**包含匹配**——
   实测模型会给按钮加 emoji 前缀，如「📝 写周报」，精确相等会漏）；卡片容器是
-  `div.rounded-[8px].overflow-hidden.border`，外层块无 `data-gen-ui` 属性。
+  `div.rounded-lg.overflow-hidden.border`，外层块无 `data-gen-ui` 属性。
   **`[data-gen-ui]`、`[data-genui-card]`、`[data-render-ui]` 三个属性在产品源码里都不
   存在**（2026-12-12 核对）——卡片的 DOM 读数用容器类签名
-  （`rounded-[8px]` + `overflow-hidden` + `border` 且含按钮，readThread 的 `genuiCards`）；
+  （`rounded-lg` + `overflow-hidden` + `border` 且含按钮、排除 `bg-surface` 回复卡本体，POO-452 B2 收刻度，readThread 的 `genuiCards`）；
   按钮文字归类统一走 `buttonClassifySnippet()`（lib 纯函数，注入 readThread 与
   readAppCardSummaries，单测直接求值——曾因 patterns 数组多包一层方括号把 5 个正则
   拼成一个逗号连接的正则、`label_match` 全 null，见 git 历史）。
 - 应用卡片：webview `src` 为 `file://…/genui-apps/<appId>/index.html?…&poloSession=<id>`；
   卡片头部按钮（在右侧打开/保存到本机/保存到空间）与 webview 共用同一个
-  `rounded-[8px] overflow-hidden border bg-muted/10` 容器（webview 的直接父级）；
+  `rounded-lg overflow-hidden border bg-muted/10` 容器（webview 的直接父级）；
   进右栏后变 `[data-genui-canvas-placeholder="<appId>"]` 占位（原生视图覆盖，主窗口
   截图里该区域空白，要看应用本体需 `attachTarget` 到 webview 目标截图）。
 - **datatable 富文本块：`[data-ca-block-type="datatable"]`**（Markdown wrapBlock 的

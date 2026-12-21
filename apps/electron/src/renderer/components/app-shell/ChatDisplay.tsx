@@ -2315,10 +2315,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
           <div className="relative flex-1 min-h-0">
             {isFocusedPanel && awayFromBottomSessionId === session.id && turns.length > 0 && !messagesLoading && (
               <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center px-3">
+                {/* POO-452 B2 (D2 双线): shadow-tinted 已是 1px 细线，去掉真 border
+                    描边类（含 hover:border-border）避免叠双线 */}
                 <button
                   type="button"
                   onClick={handleJumpToLatest}
-                  className="pointer-events-auto flex h-8 max-w-full items-center gap-1.5 rounded-full border border-border/60 bg-background px-3 text-[14px] text-muted-foreground shadow-tinted transition-colors hover:border-border hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-info focus-visible:outline-offset-2"
+                  className="pointer-events-auto flex h-8 max-w-full items-center gap-1.5 rounded-full bg-background px-3 text-[14px] text-muted-foreground shadow-tinted transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-info focus-visible:outline-offset-2"
                 >
                   <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="truncate">{t('chat.jumpToLatest')}</span>
@@ -2383,8 +2385,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         transition={compactMode ? { duration: 0 } : { duration: 0.1 }}
                         className="flex items-center justify-center h-64 px-4"
                       >
+                        {/* POO-452 B2 (D2 双线): shadow-tinted（destructive 色）已是 1px
+                            细线，去掉真 border 描边类避免叠双线 */}
                         <div
-                          className="max-w-sm rounded-[8px] border border-destructive/20 px-4 py-3 text-center shadow-tinted"
+                          className="max-w-sm rounded-lg px-4 py-3 text-center shadow-tinted"
                           style={{
                             backgroundColor: 'oklch(from var(--destructive) l c h / 0.03)',
                             '--shadow-color': 'var(--destructive-rgb)',
@@ -2434,7 +2438,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                   )}
                   {!compactMode && hasUnrenderedLoadedMessages && (
                     <div className="flex h-64 items-center justify-center px-4 text-center">
-                      <div className="max-w-sm rounded-[8px] border border-border/50 bg-foreground/[0.03] px-4 py-3">
+                      <div className="max-w-sm rounded-lg border border-border/50 bg-foreground/[0.03] px-4 py-3">
                         <CircleAlert className="mx-auto mb-2 h-4 w-4 text-foreground/50" />
                         <div className="text-sm font-medium text-foreground/70">{t('chat.noRenderableMessages')}</div>
                         <p className="mt-1 text-xs text-foreground/50">{t('chat.reloadUnsupportedHistory')}</p>
@@ -3028,7 +3032,7 @@ function ErrorMessage({ message: sourceMessage, onOpenUrl, sessionId, onRetry }:
     <div className="flex justify-start mt-4">
       {/* Subtle bg (3% opacity) + tinted shadow for softer error appearance */}
       <div
-        className="max-w-[80%] shadow-tinted rounded-[8px] pl-5 pr-4 pt-2 pb-2.5 break-words"
+        className="max-w-[80%] shadow-tinted rounded-lg pl-5 pr-4 pt-2 pb-2.5 break-words"
         style={{
           backgroundColor: 'oklch(from var(--destructive) l c h / 0.03)',
           '--shadow-color': 'var(--destructive-rgb)',
@@ -3155,7 +3159,7 @@ function MessageBubble({
   if (message.role === 'assistant') {
     return (
       <div className="flex justify-start group">
-        <div className="relative max-w-[90%] bg-background shadow-minimal rounded-[8px] pl-6 pr-4 py-3 break-words min-w-0 select-text">
+        <div className="relative max-w-[90%] bg-background shadow-minimal rounded-lg pl-6 pr-4 py-3 break-words min-w-0 select-text">
           {/* Pop-out button - visible on hover */}
           {onPopOut && !message.isStreaming && (
             <button
@@ -3226,7 +3230,8 @@ function MessageBubble({
         <div className="flex items-center gap-3 my-12 px-3">
           <div className="flex-1 h-px bg-border" />
           <span className="text-sm text-muted-foreground/70 select-none">
-            Conversation Compacted
+            {/* POO-452 B2 (D6): 渲染层展示标签接 i18n（DEV-15）；落盘标记未动 */}
+            {t('chat.compactedLabel')}
           </span>
           <div className="flex-1 h-px bg-border" />
         </div>
@@ -3258,7 +3263,7 @@ function MessageBubble({
             type="button"
             onClick={onRetry}
             data-testid="chat-interrupted-resend"
-            className="ml-1 rounded-[6px] border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {t('chat.resendLastMessage')}
           </button>
@@ -3280,7 +3285,7 @@ function MessageBubble({
   if (message.role === 'warning') {
     return (
       <div className="flex justify-start">
-        <div className="max-w-[80%] bg-info/10 rounded-[8px] pl-5 pr-4 pt-2 pb-2.5 break-words select-none">
+        <div className="max-w-[80%] bg-info/10 rounded-lg pl-5 pr-4 pt-2 pb-2.5 break-words select-none">
           <div className="text-xs text-info/50 mb-0.5 font-semibold">
             Warning
           </div>

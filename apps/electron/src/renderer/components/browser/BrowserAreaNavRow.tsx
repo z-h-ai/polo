@@ -35,7 +35,7 @@
  *
  * Element picking (Spec D1 / U4a r1 M2; POO-368 rule 01): the row-end entry
  * is a PURE icon button in the HeaderIconButton geometry (h-7 w-6 +
- * rounded-[4px]) — the text label moved into the tooltip/aria (idle =
+ * rounded-sm) — the text label moved into the tooltip/aria (idle =
  * 「选择网页元素」). With `onPickElement` the caller owns the toggle; the
  * DEFAULT path mirrors the RightSidebarPane precedent — arm via
  * `browserPane.setElementPicking(tab.id, true, { targetSessionId })` and the
@@ -396,7 +396,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             urlBarClassName="min-w-0"
             trailingContent={
               // POO-368 rule 01 (Q1): the entry is a PURE icon button in the
-              // row-end HeaderIconButton geometry (h-7 w-6 + rounded-[4px] —
+              // row-end HeaderIconButton geometry (h-7 w-6 + rounded-sm —
               // the same box as the tab strip's row-end icons, one right
               // edge); the armed state keeps the primary tint and the tooltip
               // switches to the picking-active prompt (the previously unused
@@ -433,7 +433,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             <div
               className={cn(
                 'flex h-7 min-w-0 flex-1 items-center gap-1',
-                !(tab.kind === 'file-html' && tab.file?.state === 'entry') && 'rounded-[8px] border border-foreground/5 px-2',
+                !(tab.kind === 'file-html' && tab.file?.state === 'entry') && 'rounded-lg border border-foreground/5 px-2',
               )}
               data-testid="browser-area-address-readonly"
             >

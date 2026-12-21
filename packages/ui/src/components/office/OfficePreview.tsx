@@ -220,7 +220,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
         title={t('overlay.fitWidth')}
         onClick={fitWidth}
         className={cn(
-          'flex h-7 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] shadow-minimal cursor-pointer',
+          'flex h-7 items-center gap-1.5 rounded-md bg-background px-2 text-[12px] shadow-minimal cursor-pointer',
           'opacity-70 hover:opacity-100 transition-opacity',
           'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         )}

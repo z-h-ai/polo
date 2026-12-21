@@ -235,7 +235,7 @@ class GenUiComponentErrorBoundary extends React.Component<
 function GenUiErrorPlaceholder({ componentId }: { componentId: string }) {
   const { t } = useTranslation()
   return (
-    <div className="rounded-[8px] border border-destructive/20 bg-destructive/[0.04] px-3 py-2.5 flex items-start gap-2">
+    <div className="rounded-lg border border-destructive/20 bg-destructive/[0.04] px-3 py-2.5 flex items-start gap-2">
       <AlertTriangle className="w-3.5 h-3.5 text-destructive/70 shrink-0 mt-0.5" />
       <div className="min-w-0">
         <div className="text-[14px] font-medium text-destructive/80">{t('genui.componentError')}</div>
@@ -249,7 +249,7 @@ function GenUiErrorPlaceholder({ componentId }: { componentId: string }) {
 function GenUiUnknownFallback({ component }: { component: Record<string, unknown> }) {
   const { t } = useTranslation()
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       <div className="px-3 py-2 bg-muted/50 border-b flex items-center gap-1.5">
         <AlertTriangle className="w-3 h-3 text-muted-foreground/60" />
         <span className="text-[14px] text-muted-foreground font-medium">
@@ -521,7 +521,7 @@ export function resolveStatDeltaTone(
 function StatCardView({ component }: { component: GenUiStatCard }) {
   const deltaTone = resolveStatDeltaTone(component.trend, component.goodWhen)
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       {component.title && (
         <div className="px-3 py-2 bg-muted/50 border-b">
           <span className="text-[14px] text-muted-foreground font-medium">{component.title}</span>
@@ -571,13 +571,13 @@ export function buildGenUiDataTableSpec(component: GenUiDataTable): string {
 // ACTION_BUTTON_STYLES), densified for table rows.
 const GENUI_ROW_LINK_STYLES = cn(
   'text-accent underline underline-offset-2 decoration-accent/40 hover:decoration-accent',
-  'transition-colors rounded-[2px]',
+  'transition-colors rounded-xs',
   'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
   'disabled:opacity-50 disabled:cursor-not-allowed disabled:no-underline',
 )
 
 const GENUI_ROW_ACTION_STYLES = cn(
-  'h-[22px] px-2 text-[14px] font-medium rounded-[5px] transition-all',
+  'h-[22px] px-2 text-[14px] font-medium rounded-md transition-all',
   'bg-accent/5 text-accent hover:bg-accent/10 shadow-tinted',
   'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
   'disabled:opacity-50 disabled:cursor-not-allowed',
@@ -698,7 +698,7 @@ const ALERT_SEVERITY_STYLES: Record<GenUiAlert['severity'], string> = {
 
 function AlertView({ component }: { component: GenUiAlert }) {
   return (
-    <div className={cn('rounded-[8px] border px-3 py-2.5 flex items-start gap-2', ALERT_SEVERITY_STYLES[component.severity])}>
+    <div className={cn('rounded-lg border px-3 py-2.5 flex items-start gap-2', ALERT_SEVERITY_STYLES[component.severity])}>
       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 opacity-70" />
       <div className="min-w-0">
         {component.title && <div className="text-[14px] font-medium">{component.title}</div>}
@@ -722,7 +722,7 @@ function ProgressView({ component }: { component: GenUiProgress }) {
     ? component.percent
     : undefined
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       {component.title && (
         <div className="px-3 py-2 bg-muted/50 border-b">
           <span className="text-[14px] text-muted-foreground font-medium">{component.title}</span>
@@ -748,7 +748,8 @@ function ProgressView({ component }: { component: GenUiProgress }) {
 
 const ACTION_BUTTON_STYLES: Record<GenUiActionButton['style'], string> = {
   primary: 'bg-accent/5 text-accent hover:bg-accent/10 shadow-tinted',
-  secondary: 'bg-background text-foreground/80 hover:bg-muted shadow-minimal border border-foreground/[0.06]',
+  /* POO-452 B2 (D2 双线): shadow-minimal 已是 1px 细线，去掉真 border 描边类避免叠双线 */
+  secondary: 'bg-background text-foreground/80 hover:bg-muted shadow-minimal',
   danger: 'bg-destructive/5 text-destructive hover:bg-destructive/10 shadow-tinted',
 }
 
@@ -827,7 +828,7 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
   const openPanelButton = panel ? component.buttons.find(button => button.id === panel.buttonId) : undefined
 
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       {component.title && (
         <div className="px-3 py-2 bg-muted/50 border-b">
           <span className="text-[14px] text-muted-foreground font-medium">{component.title}</span>
@@ -850,7 +851,7 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
                     ? button.action.prompt ?? button.action.promptTemplate
                     : button.action.text}
               className={cn(
-                'h-[28px] px-3 text-xs font-medium rounded-[6px] transition-all',
+                'h-[28px] px-3 text-xs font-medium rounded-md transition-all',
                 'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 'disabled:opacity-50 disabled:cursor-not-allowed',
                 ACTION_BUTTON_STYLES[button.style],
@@ -874,7 +875,7 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
               type="button"
               onClick={() => execute(openPanelButton, resolveGenUiActionButtonText(openPanelButton.action, paramValues[openPanelButton.id] ?? {}))}
               className={cn(
-                'h-[28px] px-3 text-xs font-medium rounded-[6px] transition-all shrink-0',
+                'h-[28px] px-3 text-xs font-medium rounded-md transition-all shrink-0',
                 'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 'disabled:opacity-50 disabled:cursor-not-allowed',
                 openPanelButton.style === 'danger' ? ACTION_BUTTON_STYLES.danger : ACTION_BUTTON_STYLES.primary,
@@ -886,7 +887,7 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
               type="button"
               onClick={collapsePanel}
               className={cn(
-                'h-[28px] px-3 text-xs font-medium rounded-[6px] transition-all shrink-0',
+                'h-[28px] px-3 text-xs font-medium rounded-md transition-all shrink-0',
                 'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 ACTION_BUTTON_STYLES.secondary,
               )}
@@ -933,7 +934,7 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
               <button
                 type="submit"
                 className={cn(
-                  'h-[28px] px-3 text-xs font-medium rounded-[6px] transition-all',
+                  'h-[28px] px-3 text-xs font-medium rounded-md transition-all',
                   'bg-accent/5 text-accent hover:bg-accent/10 shadow-tinted',
                   'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 )}
@@ -944,8 +945,9 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
                 type="button"
                 onClick={collapsePanel}
                 className={cn(
-                  'h-[28px] px-3 text-xs font-medium rounded-[6px] transition-all',
-                  'bg-background text-foreground/80 hover:bg-muted shadow-minimal border border-foreground/[0.06]',
+                  'h-[28px] px-3 text-xs font-medium rounded-md transition-all',
+                  /* POO-452 B2 (D2 双线): shadow-minimal 已是 1px 细线，去掉真 border 描边类 */
+                  'bg-background text-foreground/80 hover:bg-muted shadow-minimal',
                   'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 )}
               >
@@ -962,7 +964,7 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
 // ── Form (POO-103) ───────────────────────────────────────────────────────────
 
 const FORM_FIELD_STYLES = cn(
-  'h-[28px] w-full px-2 text-xs rounded-[6px] border border-foreground/[0.08] bg-background',
+  'h-[28px] w-full px-2 text-xs rounded-md border border-foreground/[0.08] bg-background',
   'text-foreground placeholder:text-muted-foreground/60',
   'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
 )
@@ -1011,7 +1013,7 @@ function FormView({ component, sessionId }: { component: GenUiForm; sessionId?: 
   return (
     <form
       onSubmit={handleSubmit}
-      className="rounded-[8px] overflow-hidden border bg-muted/10"
+      className="rounded-lg overflow-hidden border bg-muted/10"
     >
       {component.title && (
         <div className="px-3 py-2 bg-muted/50 border-b">
@@ -1054,7 +1056,7 @@ function FormView({ component, sessionId }: { component: GenUiForm; sessionId?: 
           type="submit"
           disabled={!sessionId}
           className={cn(
-            'h-[28px] px-3 text-xs font-medium rounded-[6px] transition-all',
+            'h-[28px] px-3 text-xs font-medium rounded-md transition-all',
             'bg-accent/5 text-accent hover:bg-accent/10 shadow-tinted',
             'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
             'disabled:opacity-50 disabled:cursor-not-allowed',
@@ -1086,9 +1088,9 @@ const GenUiChartView = React.lazy(() =>
 /** Loading placeholder: the shared card chrome with a pulse block. */
 function GenUiChartLoadingFallback() {
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       <div className="px-3 py-2.5">
-        <div className="h-[168px] rounded-[6px] bg-muted/50 animate-pulse" />
+        <div className="h-[168px] rounded-md bg-muted/50 animate-pulse" />
       </div>
     </div>
   )

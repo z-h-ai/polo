@@ -116,7 +116,7 @@ const menuContentClasses = cn(
 const menuItemClasses = cn(
   'relative flex cursor-default items-center gap-2 px-2 py-1.5 text-sm outline-hidden select-none',
   '[&_svg]:pointer-events-none [&_svg]:shrink-0 [&>svg]:h-3.5 [&>svg]:w-3.5 [&>svg]:shrink-0',
-  'pr-4 rounded-[4px] hover:bg-foreground/[0.03] focus:bg-foreground/[0.03]',
+  'pr-4 rounded-sm hover:bg-foreground/[0.03] focus:bg-foreground/[0.03]',
 )
 
 export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps) {

@@ -330,7 +330,7 @@ export function CompactSessionListFilter({
                 <button
                   type="button"
                   onClick={onOpenSearch}
-                  className="w-full flex items-center gap-3 px-3 py-3 rounded-[10px] hover:bg-foreground/5 active:bg-foreground/10 transition-colors text-left"
+                  className="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-foreground/5 active:bg-foreground/10 transition-colors text-left"
                 >
                   <Search className="h-4 w-4 text-muted-foreground shrink-0" />
                   <span className="text-sm font-medium">{t('sidebar.search')}</span>
@@ -406,7 +406,7 @@ function FilterRow({
       role="button"
       onClick={pinned ? undefined : onTap}
       className={cn(
-        'flex items-center gap-3 px-3 py-2.5 rounded-[10px] transition-colors',
+        'flex items-center gap-3 px-3 py-2.5 rounded-xl transition-colors',
         pinned ? 'opacity-60' : 'cursor-pointer hover:bg-foreground/5 active:bg-foreground/10',
       )}
     >

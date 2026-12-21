@@ -352,7 +352,7 @@ export function QuestionRequest({
           aria-hidden="true"
           className={cn(
             'mt-[3px] flex h-4 w-4 shrink-0 items-center justify-center border bg-background',
-            multiple ? 'rounded-[4px]' : 'rounded-full',
+            multiple ? 'rounded-sm' : 'rounded-full',
             selected ? 'border-accent border-2' : 'border-foreground/30 border-[1.5px]',
           )}
         >
@@ -364,7 +364,7 @@ export function QuestionRequest({
             <span className="text-sm font-medium leading-tight text-foreground">{label}</span>
             {recommended && (
               <span
-                className="inline-flex items-center rounded-[4px] border border-accent/50 bg-accent/5 px-1.5 text-[14px] font-medium leading-[18px] text-accent"
+                className="inline-flex items-center rounded-sm border border-accent/50 bg-accent/5 px-1.5 text-[14px] font-medium leading-[18px] text-accent"
                 data-testid={`question-recommended-${question.id}-${id}`}
               >
                 {t('chat.questionRecommended')}
@@ -384,7 +384,7 @@ export function QuestionRequest({
       data-testid="question-request"
       className={cn(
         'flex h-full w-full flex-col overflow-hidden bg-background',
-        unstyled ? '' : 'rounded-[8px] border border-border shadow-middle',
+        unstyled ? '' : 'rounded-lg border border-border shadow-middle',
       )}
     >
       {/* Scrollable question content — footer stays pinned below */}
