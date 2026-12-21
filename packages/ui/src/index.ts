@@ -266,6 +266,9 @@ export {
   OfficeTextVersion,
   type OfficeTextVersionProps,
 } from './components/office/OfficeTextVersion'
+// POO-449 U6a: the pptx view API surface (the type + the search-hit shape the
+// chrome and hosts see; the implementation stays internal to OfficePptxContent).
+export type { PptxViewApi, PptxSearchHit } from './components/office/pptx-view-api'
 
 // PDF paged viewer (POO-449 U5 — the right-sidebar surface; chat side keeps
 // PDFPreviewOverlay untouched)

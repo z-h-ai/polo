@@ -23,7 +23,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, Loader2 } from 'lucide-react'
-import { CodeBlock, classifyFile, legacyOfficeKind } from '@polo-ai/ui'
+import { CodeBlock, classifyFile, legacyOfficeKind, ViewerStateKeyProvider } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
@@ -44,9 +44,14 @@ export interface ProjectFileViewerProps {
    * project xlsx over the library's 25 MiB attempted the render first), the
    * OVERLAY the download grant's. */
   sizeBytes?: number | null
+  /**
+   * POO-449 U6b: the hosting tab's id — feeds the ⌘F nudge channel of the
+   * pptx viewer (absent on the no-session overlay, which has no tab).
+   */
+  tabId?: string
 }
 
-export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -106,12 +111,24 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
   // FP-09: the header badge carries the NAME only — never the cache path.
   const headerBadgeTitle = path.replaceAll('\\', '/').split('/').pop() ?? path
 
+  // POO-449 (编排者改动): the viewer-state bucket moved UP from FilePreviewPane
+  // — this viewer names it per BOUND FILE (`project-file:<绑定键 path>`; the
+  // bound local copy path is stable per asset, so the tab and the no-session
+  // overlay share one bucket). FilePreviewPane no longer carries its own
+  // provider. The wrap covers the office viewer AND the FilePreviewPane
+  // family alike.
+  const viewerStateKey = `project-file:${path}`
+
   // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with
   // the full fallback chain (the 100 MB render gate lives with the tab/overlay
   // callers; this viewer never mounts over it). The caller's size snapshot is
   // forwarded so the entry can judge the xlsx LIBRARY cap pre-read.
   if (officeKind) {
-    return <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} onClose={onClose} />
+    return (
+      <ViewerStateKeyProvider stateKey={viewerStateKey}>
+        <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} onClose={onClose} />
+      </ViewerStateKeyProvider>
+    )
   }
   if (unpreviewable) {
     // POO-449 (U10): a LEGACY Office copy (.doc/.xls/.ppt) gets the
@@ -202,15 +219,17 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
     )
   }
   return (
-    <FilePreviewPane
-      key={path}
-      state={state}
-      onClose={onClose}
-      onRetry={() => setReloadToken((token) => token + 1)}
-      loadDataUrl={guardedLoadDataUrl}
-      loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
-      isDark={isDark}
-      headerBadgeTitle={headerBadgeTitle}
-    />
+    <ViewerStateKeyProvider stateKey={viewerStateKey}>
+      <FilePreviewPane
+        key={path}
+        state={state}
+        onClose={onClose}
+        onRetry={() => setReloadToken((token) => token + 1)}
+        loadDataUrl={guardedLoadDataUrl}
+        loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
+        isDark={isDark}
+        headerBadgeTitle={headerBadgeTitle}
+      />
+    </ViewerStateKeyProvider>
   )
 }

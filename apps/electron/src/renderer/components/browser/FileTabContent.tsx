@@ -37,7 +37,7 @@ import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { Code } from 'lucide-react'
 import { toast } from 'sonner'
-import { CodeBlock, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform } from '@polo-ai/ui'
+import { CodeBlock, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, ViewerStateKeyProvider } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useOptionalTheme } from '@/context/ThemeContext'
@@ -359,6 +359,8 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
           kind={kind}
           sizeBytes={tab.sizeBytes}
           sessionId={sessionId}
+          // POO-449 U6b: the tab's ⌘F nudge channel keys on the tab id.
+          tabId={tab.id}
           onClose={() => {
             // The viewer header's close maps to closing the TAB (the strip ×
             // does the same); without the area's conversation it cannot act.
@@ -366,12 +368,22 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
             void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
           }} />
       : <FileViewerSlot tab={tab} sessionId={sessionId} />
-  if (!recovered) return viewer
+  // POO-449 (编排者改动): the viewer-state bucket moved UP from FilePreviewPane
+  // — this slot names it per TAB so the same file opened in two different
+  // tabs keeps independent page/zoom buckets (`file-tab:<tabId>:<path>`;
+  // FilePreviewPane no longer carries its own provider). The wrap covers the
+  // office viewer AND the FilePreviewPane family alike.
+  const keyedViewer = (
+    <ViewerStateKeyProvider stateKey={`file-tab:${tab.id}:${path}`}>
+      {viewer}
+    </ViewerStateKeyProvider>
+  )
+  if (!recovered) return keyedViewer
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
       <RecoveredNotice path={tab.url} />
       <div className="min-h-0 flex-1">
-        {viewer}
+        {keyedViewer}
       </div>
     </div>
   )
