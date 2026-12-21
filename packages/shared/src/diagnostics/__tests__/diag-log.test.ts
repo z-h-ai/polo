@@ -2214,6 +2214,27 @@ describe('POO-437 turn_timing — the per-turn timing record family', () => {
     }
   });
 
+  it('keeps the four nullable phase keys as explicit nulls in the local log (not reached ≠ absent)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'turn_timing',
+      ...validTurnTiming({
+        sendToAgentReadyMs: null,
+        agentReadyToChatStartingMs: null,
+        chatStartingToFirstActivityMs: null,
+        chatStartingToFirstTextMs: null,
+      }),
+    } as never);
+
+    const [line] = readAllLines(filePath);
+    expect(line!.sendToAgentReadyMs).toBeNull();
+    expect(line!.agentReadyToChatStartingMs).toBeNull();
+    expect(line!.chatStartingToFirstActivityMs).toBeNull();
+    expect(line!.chatStartingToFirstTextMs).toBeNull();
+    expect(line!.totalMs).toBe(5200);
+  });
+
   it('drops fields outside the turn_timing whitelist at the writer, even when cast past the types', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });
