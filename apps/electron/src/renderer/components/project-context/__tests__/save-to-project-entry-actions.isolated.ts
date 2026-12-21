@@ -35,7 +35,7 @@ mock.module('@/lib/client-workbench-style', () => ({
 }))
 
 const { createSaveToProjectEntryActions, resolveSaveToProjectUploadPath } = await import('../save-to-project-entry-actions')
-const { subscribeUploadStatus, getUploadStatusVersion, setSaveToProjectBridge, getSaveToProjectBridge } = await import('../useProjectFileUpload')
+const { subscribeUploadStatus, getUploadStatusVersion, setSaveToProjectBridge, getSaveToProjectBridge, setSaveToProjectSidebarOpener } = await import('../useProjectFileUpload')
 const { basenameOfPath } = await import('../asset-upload-prep')
 
 // macOS tmp is symlinked (/var → /private/var) — put the layout under HOME
@@ -51,6 +51,7 @@ writeFileSync(ARTIFACT, '# 方案\n正文')
 
 afterEach(() => {
   setSaveToProjectBridge(null)
+  setSaveToProjectSidebarOpener(null)
 })
 
 afterAll(() => {
@@ -177,5 +178,40 @@ describe('createSaveToProjectEntryActions (POO-367 review P1-2)', () => {
     expect(getSaveToProjectBridge()).not.toBeNull()
     setSaveToProjectBridge(null)
     expect(getSaveToProjectBridge()).toBeNull()
+  })
+})
+
+describe('POO-455: green-state navigation opens the conversation right pane first (LIB-SAVE-03)', () => {
+  function makeSidebarHarness(): { input: ReturnType<typeof makeRecords>; opened: string[] } {
+    const records = makeRecords()
+    const opened: string[] = []
+    return { input: records, opened }
+  }
+
+  it('a live controller opener wins: the asset id rides the right-pane channel, the host navigation stays idle', () => {
+    const { input, opened } = makeSidebarHarness()
+    const actions = createSaveToProjectEntryActions(makeInput(input))
+    setSaveToProjectSidebarOpener((assetId) => {
+      opened.push(assetId)
+      return true
+    })
+    actions.onViewAsset('asset-side-1')
+    expect(opened).toEqual(['asset-side-1'])
+    expect(input.viewed).toEqual([])
+  })
+
+  it('with no live opener (or one that declines) the host files-view navigation stays the fallback', () => {
+    const first = makeSidebarHarness()
+    const actions = createSaveToProjectEntryActions(makeInput(first.input))
+    // No opener published at all (personal session / no controller).
+    actions.onViewAsset('asset-fallback-1')
+    expect(first.opened).toEqual([])
+    expect(first.input.viewed).toEqual(['asset-fallback-1'])
+    // An opener that declines (no scope/browser area) falls back too.
+    const second = makeSidebarHarness()
+    const actions2 = createSaveToProjectEntryActions(makeInput(second.input))
+    setSaveToProjectSidebarOpener(() => false)
+    actions2.onViewAsset('asset-fallback-2')
+    expect(second.input.viewed).toEqual(['asset-fallback-2'])
   })
 })
