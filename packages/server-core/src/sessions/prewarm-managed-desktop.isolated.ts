@@ -95,6 +95,7 @@ writeFileSync(STUB_SERVER, [
 const { SessionManager, setSessionPlatform } = await import('./SessionManager')
 const { PiAgent, buildPiSubprocessEnvironment } = await import('@polo-ai/shared/agent/pi-agent')
 const {
+  acquirePiSubprocess,
   computeWarmPiFingerprint,
   disposeWarmPiSubprocess,
   hasWarmPiSubprocess,
@@ -255,14 +256,19 @@ describe('POO-438: the managed-desktop warm spec is built by the real constructi
     expect(childA).not.toBeNull()
 
     sm.prewarmManagedDesktopAssistant(WORKSPACE_A)
-    // The slot child was NOT recycled by the repeat trigger.
-    expect(isExited(childA!)).toBe(false)
-    expect(hasWarmPiSubprocess(specA)).toBe(true)
+    // The repeat trigger REUSED the slot child — pinned as a synchronous
+    // identity check (the M16 mutant respawns and hands back a DIFFERENT
+    // child). Acquire also clears the slot: the child is owned here now.
+    expect(acquirePiSubprocess(specA)).toBe(childA)
+    // Retire the acquired child so the replacement leg below starts from the
+    // observed state (an acquired child is no longer the pool's to kill).
+    childA!.kill()
+    await waitForExit(childA!)
 
     sm.prewarmManagedDesktopAssistant(WORKSPACE_B)
-    // A different project's spec replaced the slot (and killed child A).
-    await waitForExit(childA!)
+    // The pool filled the slot with a child for the OTHER project's spec.
     const specB = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_B) as WarmPiSpawnSpec
     expect(hasWarmPiSubprocess(specB)).toBe(true)
+    expect(hasWarmPiSubprocess(specA)).toBe(false)
   })
 })
