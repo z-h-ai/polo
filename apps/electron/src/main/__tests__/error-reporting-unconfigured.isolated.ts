@@ -104,4 +104,22 @@ describe('error reporting without a build-time ingest URL (OBS-RPT-05)', () => {
     writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS' })
     expect(readDiagTail(50).some((line) => line.includes('admin_login_server_result'))).toBe(true)
   })
+
+  it('never wires the POO-437 timing sink: records stay local, nothing queues (POO-437)', async () => {
+    // "Not configured ⇒ everything off": initErrorReporting returned before
+    // initTimingSink, so the upload channel is inert — the local diag log
+    // still receives the record, the upload queue never fills.
+    const { recordTurnTiming, getTimingQueueLengthForTests, clearTimingQueue, normalizeTurnTimingRecord } = await import('@polo-ai/shared/diagnostics')
+    const valid = normalizeTurnTimingRecord({
+      v: 1, appVersion: '0.83.0', platform: 'darwin-arm64', sessionKind: 'desktop', billing: 'none',
+      newSession: false, modelFamily: 'unknown', stopReason: 'end_turn',
+      sendToAgentReadyMs: null, agentReadyToChatStartingMs: null,
+      chatStartingToFirstActivityMs: null, chatStartingToFirstTextMs: null,
+      totalMs: 5, steps: 0, retries: 0, httpErrors: 0,
+    })!
+    recordTurnTiming(valid)
+    expect(getTimingQueueLengthForTests()).toBe(0)
+    expect(readDiagTail(50).some((line) => line.includes('"turn_timing"'))).toBe(true)
+    clearTimingQueue()
+  })
 })

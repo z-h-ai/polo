@@ -3446,7 +3446,7 @@
   "settings.diagnostics.diagLogDisabled": "Disabled",
   "settings.diagnostics.errorReporting": "Send error reports",
   "settings.diagnostics.errorReportingChangeFailed": "Could not change the setting.",
-  "settings.diagnostics.errorReportingDesc": "When on, uncaught errors, sign-in failures and the previous run's abnormal exit are reported with the app version, the system and a non-reversible account code. Reports never contain passwords, verification codes, tokens, keys, phone numbers or conversation content, and no screenshots. Turn this off here any time — it takes effect immediately.",
+  "settings.diagnostics.errorReportingDesc": "When on, uncaught errors, sign-in failures and the previous run's abnormal exit are reported with the app version, the system and a non-reversible account code. Reports never contain passwords, verification codes, tokens, keys, phone numbers or conversation content, and no screenshots. Turn this off here any time — it takes effect immediately. It also sends one anonymous timing record per conversation turn, with durations and counts only and no conversation content.",
   "settings.diagnostics.errorReportingSection": "Error reporting",
   "settings.diagnostics.feedbackSection": "Feedback",
   "settings.diagnostics.help": "Need help?",
