@@ -53,6 +53,16 @@ export interface NavigateOptions {
    * project changes or a session gets focused.
    */
   projectEmptyIntent?: boolean
+  /**
+   * POO-433 (BUG-002): where a deep-linked action came from — set ONLY by the
+   * `onDeepLinkNavigate` listener from main's payload (main defaults to
+   * `'external'`; the app's own openUrl calls opt into `'internal'`).
+   * In-app `navigate()` callers omit it: they are the app's own dispatch and
+   * keep the normal permission-resolution chain. The un-committed-space
+   * `new-session` branch clamps the default permission only for an EXPLICIT
+   * `'external'` payload origin.
+   */
+  deeplinkOrigin?: 'external' | 'internal'
 }
 
 /**

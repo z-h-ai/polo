@@ -938,7 +938,17 @@ export interface ElectronAPI {
   getSystemWarnings(): Promise<{ vcredistMissing: boolean; downloadUrl?: string }>
 
   // Shell operations
-  openUrl(url: string): Promise<void>
+  /**
+   * POO-433 (BUG-002): `options.origin` declares WHO assembled the URL.
+   * `'internal'` is only for URLs the app itself built (the EditPopover
+   * `mode=allow-all` new-session, the sidebar new-window new-session, the
+   * playground sample prompt) — it tells `handleDeepLink` to skip the
+   * protocol-source permission clamp. Every other call — externally given
+   * URLs passed through (markdown links, webview fallbacks, OAuth, share
+   * links) — omits the option and is treated as external: `mode=allow-all`
+   * / `execute` on new-session/set-mode is downgraded to `ask`.
+   */
+  openUrl(url: string, options?: { origin?: 'internal' }): Promise<void>
   openFile(path: string): Promise<void>
   showInFolder(path: string): Promise<void>
 
