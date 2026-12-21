@@ -844,7 +844,9 @@ export async function openConflictDiff(
       origin: { kind: 'user' },
     })
     if (writeBack.status !== 'written') return { status: 'failed', reason: 'write-failed' }
-    const { buildUnifiedDiff } = await import('@polo-ai/shared/utils')
+    // subpath import: the utils barrel drags node:fs into the renderer
+// graph (vite browser-externalizes it — see merge-three-way.worker.ts).
+    const { buildUnifiedDiff } = await import('@polo-ai/shared/utils/merge-three-way')
     patchEntry(realPath, {
       diff: { openedAt: fileEditorRegistry.engineNow(), diffText: buildUnifiedDiff(theirs, mine) },
     })

@@ -6,7 +6,9 @@
  * when Workers are unavailable (tests, degraded environments).
  */
 
-import { mergeThreeWay } from '@polo-ai/shared/utils'
+// subpath import: the utils barrel drags node:fs into the renderer graph
+// (vite browser-externalizes it — see merge-three-way.worker.ts).
+import { mergeThreeWay } from '@polo-ai/shared/utils/merge-three-way'
 import type { MergeThreeWayResult } from '@polo-ai/shared/utils'
 
 export const MERGE_WORKER_THRESHOLD_BYTES = 256 * 1024
