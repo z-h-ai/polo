@@ -864,6 +864,12 @@ export interface ElectronAPI {
    * text through the client's bounded markitdown-js converter. Statuses map
    * onto the fallback chain; a raw converter error never crosses the wire. */
   extractDocumentText(path: string): Promise<import('@polo-ai/shared/utils').ExtractDocumentTextResult>
+  /** POO-449 (U10): convert a legacy Office document (.doc/.xls/.ppt) to its
+   * modern format so the viewers can open it. The renderer supplies the
+   * LOCAL source path ONLY — the output file's name and directory are
+   * decided trusted-side (the app's data dir), and the source file is never
+   * modified. Closed status set; a raw converter error never crosses. */
+  convertLegacyOffice(path: string): Promise<import('@polo-ai/shared/utils').ConvertLegacyOfficeResult>
   openFileDialog(): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).

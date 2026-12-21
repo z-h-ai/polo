@@ -55,6 +55,8 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
     isPreviewableFileName: real.isPreviewableFileName,
+    // POO-449 (U10): the legacy converter dispatch keys on the same real pure module.
+    legacyOfficeKind: real.legacyOfficeKind,
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
     OfficePreview: (props: any) => {
       officeEvents.previewProps.push(props)

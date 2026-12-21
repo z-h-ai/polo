@@ -66,6 +66,11 @@ mock.module('@polo-ai/ui', () => {
       if (/\.(heic|heif|tiff|tif)$/i.test(filePath)) return { type: 'image', canPreview: true }
       return { type: null, canPreview: false }
     },
+    // POO-449 (U10): the legacy converter dispatch — mirrors the real pure function.
+    legacyOfficeKind: (filePath: string) => {
+      const ext = filePath.slice(filePath.lastIndexOf('.') + 1).toLowerCase()
+      return ext === 'doc' || ext === 'xls' || ext === 'ppt' ? ext : null
+    },
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     // The SHARED office entry (OfficeDocumentView) hosts these — the project
     // docx case asserts through the preview stub.

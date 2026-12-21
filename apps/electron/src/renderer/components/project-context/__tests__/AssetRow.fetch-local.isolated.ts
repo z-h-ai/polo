@@ -82,6 +82,7 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     Tooltip,
     TooltipTrigger,

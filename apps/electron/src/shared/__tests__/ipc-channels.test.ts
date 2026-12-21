@@ -199,6 +199,7 @@ const EXPECTED_CHANNELS: string[] = [
   "drafts:set",
   "errorReporting:getEnabled",
   "errorReporting:setEnabled",
+  "file:convert-legacy-office",
   "file:describeAttachment",
   "file:extract-document-text",
   "file:generateThumbnail",

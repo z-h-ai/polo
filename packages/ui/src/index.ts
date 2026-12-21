@@ -261,6 +261,7 @@ export {
 export {
   classifyFile,
   isPreviewableFileName,
+  legacyOfficeKind,
   type FilePreviewType,
   type FileClassification,
 } from './lib/file-classification'

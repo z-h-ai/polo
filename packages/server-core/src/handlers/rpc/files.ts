@@ -33,12 +33,19 @@ import {
   type StoreAttachmentByPathInput,
 } from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '@polo-ai/core/types'
-import { readFileAttachment, getFileType, getMimeType, validateImageForClaudeAPI, IMAGE_LIMITS, IMAGE_TRANSCODE_UNSUPPORTED, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
+import { readFileAttachment, getFileType, getMimeType, validateImageForClaudeAPI, IMAGE_LIMITS, IMAGE_TRANSCODE_UNSUPPORTED, LEGACY_OFFICE_CONVERT_LIMITS, type ConvertLegacyOfficeResult, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
 import { validateSessionId } from '@polo-ai/shared/sessions'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
 import type { PlatformServices } from '../../runtime/platform'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs, realpathDirs } from '@polo-ai/server-core/handlers'
+import {
+  convertLegacyOfficeFile,
+  legacyExtensionKind,
+  sha256File,
+  legacyOfficeOutputName,
+} from './legacy-office-converter'
 import { resolveBranchSessionFileFallback } from '../../sessions/branch-session-files'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
@@ -66,6 +73,7 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.file.READ_PREVIEW_DATA_URL,
   RPC_CHANNELS.file.READ_BINARY,
   RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT,
+  RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE,
   RPC_CHANNELS.file.OPEN_DIALOG,
   RPC_CHANNELS.file.READ_ATTACHMENT,
   RPC_CHANNELS.file.READ_USER_ATTACHMENT,
@@ -852,6 +860,68 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       deps.platform.logger.error(
         'extractDocumentText failed:',
         workerError instanceof Error ? workerError.message : workerError,
+      )
+      return { status: 'failed' }
+    }
+  })
+
+  // POO-449 (U10 / UEV-12): legacy Office (.doc/.xls/.ppt) → modern format,
+  // so the existing viewers can open what they cannot render. Bounds mirror
+  // the text extractor: validateFilePath first, then the 100 MB source cap
+  // and the 20 s budget; the SOURCE file is only ever read, and the product
+  // lands under the host-injected app-data root under an idempotent
+  // sha-prefixed name — the renderer never names an output path. Same
+  // discipline as EXTRACT_DOCUMENT_TEXT: one conversion at a time through
+  // the process-wide serial queue, and only the closed status set crosses
+  // the wire.
+  server.handle(RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE, async (ctx, path: string): Promise<ConvertLegacyOfficeResult> => {
+    const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
+    if (!legacyExtensionKind(path)) return { status: 'unsupported' }
+
+    let safePath: string
+    try {
+      safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
+    } catch (validationError) {
+      deps.platform.logger.warn(
+        'convertLegacyOffice: path validation refused:',
+        path,
+        validationError instanceof Error ? validationError.message : validationError,
+      )
+      return { status: 'failed' }
+    }
+
+    const info = await stat(safePath).catch(() => null)
+    if (!info || !info.isFile()) return { status: 'failed' }
+    if (info.size > LEGACY_OFFICE_CONVERT_LIMITS.maxBytes) {
+      deps.platform.logger.warn(`convertLegacyOffice: file exceeds ${LEGACY_OFFICE_CONVERT_LIMITS.maxBytes} bytes:`, path)
+      return { status: 'too-large' }
+    }
+
+    // The product directory: the desktop host injects its userData dir;
+    // headless hosts and tests fall back to CONFIG_DIR (repo convention).
+    const configDir = process.env.POLO_AI_CONFIG_DIR || CONFIG_DIR
+    const outputDir = deps.legacyOfficeConvertedRoot ?? join(configDir, 'legacy-office-converted')
+
+    try {
+      return await enqueueDocumentTextConversion(async () => {
+        // The sha-prefixed product name doubles as the idempotency key —
+        // the same source bytes always resolve to the same product file.
+        const sourceSha256 = await sha256File(safePath)
+        const kind = legacyExtensionKind(safePath)
+        if (!kind) return { status: 'unsupported' }
+        deps.platform.logger.info(
+          `convertLegacyOffice: ${kind} → ${join(outputDir, legacyOfficeOutputName(safePath, sourceSha256, kind))}`,
+        )
+        return await convertLegacyOfficeFile({
+          sourcePath: safePath,
+          outputDir,
+          logger: deps.platform.logger,
+        })
+      })
+    } catch (conversionError) {
+      deps.platform.logger.error(
+        'convertLegacyOffice failed:',
+        conversionError instanceof Error ? conversionError.message : conversionError,
       )
       return { status: 'failed' }
     }

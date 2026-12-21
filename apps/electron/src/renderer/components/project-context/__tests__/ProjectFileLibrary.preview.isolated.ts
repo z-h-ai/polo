@@ -80,6 +80,7 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: passthrough('div'),
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
     // The bare HeaderIconButtons need a Provider ABOVE their Tooltip — each
     // Root auto-wraps one here (innermost = nearest, same as the TabStrip
     // suite's stub).

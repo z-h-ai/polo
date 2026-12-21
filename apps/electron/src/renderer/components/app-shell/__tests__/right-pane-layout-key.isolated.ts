@@ -154,6 +154,7 @@ mock.module('@polo-ai/ui', () => {
     // POO-368 rule 10: FileTabContent names this barrel export too; this
     // suite never renders the file face, so the same no-preview stub stance.
     isPreviewableFileName: () => false,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     detectLanguage: () => 'text',
     detectLanguageFromPath: () => 'text',
     parseReadResult: () => null,

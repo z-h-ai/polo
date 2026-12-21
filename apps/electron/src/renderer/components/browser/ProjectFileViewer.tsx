@@ -23,12 +23,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, Loader2 } from 'lucide-react'
-import { CodeBlock, classifyFile } from '@polo-ai/ui'
+import { CodeBlock, classifyFile, legacyOfficeKind } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
 import { UnsupportedFileNotice } from './UnsupportedFileNotice'
+import { LegacyOfficeConvertFace } from './LegacyOfficeConvertFace'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 
 export interface ProjectFileViewerProps {
@@ -113,6 +114,27 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
     return <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} onClose={onClose} />
   }
   if (unpreviewable) {
+    // POO-449 (U10): a LEGACY Office copy (.doc/.xls/.ppt) gets the
+    // 「转成新格式后打开」 face — the local copy is ALREADY on disk here (the
+    // viewer only mounts over bound paths), so the conversion converts the
+    // copy; the OS exits keep it reachable either way. The product opens as
+    // a new area tab and this viewer's close runs after it.
+    if (legacyOfficeKind(path)) {
+      return (
+        <LegacyOfficeConvertFace
+          path={path}
+          sessionId={sessionId}
+          testIdPrefix="project-file-viewer-legacy"
+          onOpenProduct={(newPath) => {
+            if (!sessionId) return
+            void window.electronAPI?.browserArea?.openFile?.({ sessionId, path: newPath })?.catch((error: unknown) => {
+              console.error('Legacy product open rejected:', error)
+            })
+            onClose()
+          }}
+        />
+      )
+    }
     // POO-368 rule 10 (D): the unified 「无法预览」 face — same title/body and
     // primary exit as every other face. The copy is ALREADY on disk here (the
     // viewer only mounts over bound paths), so there is no download action to

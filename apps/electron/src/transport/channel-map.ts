@@ -98,6 +98,11 @@ export const CHANNEL_MAP = {
   readFileBinary: invoke(RPC_CHANNELS.file.READ_BINARY),
   // POO-304 (D8): the Office preview's text version (the card's only new channel).
   extractDocumentText: invoke(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT),
+  // POO-449 (U10): legacy Office (.doc/.xls/.ppt) → modern format conversion —
+  // the ONE new channel this card adds. LOCAL_ONLY (see routing.ts): the
+  // renderer supplies the source path only; the output path is decided
+  // trusted-side.
+  convertLegacyOffice: invoke(RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),

@@ -556,6 +556,46 @@ export type ExtractDocumentTextResult =
   | { status: 'failed' }
 
 /**
+ * POO-449 (U10 / UEV-12): the `file:convert-legacy-office` result — a legacy
+ * Office document (.doc/.xls/.ppt) converted to its modern format so the
+ * existing viewers can open it. Like `ExtractDocumentTextResult`, this is
+ * deliberately CLOSED: the renderer gets a status plus, on success, the new
+ * file's absolute path; the raw converter error never crosses the wire (it
+ * stays in the server-side local log).
+ *
+ * The new file always lives in the app's data directory
+ * (`legacy-office-converted/`), NEVER beside the source — the original file
+ * is only ever read.
+ */
+export type ConvertLegacyOfficeResult =
+  | { status: 'ok'; path: string }
+  /** The extension is not one of .doc/.xls/.ppt. */
+  | { status: 'unsupported' }
+  /** The source exceeds the conversion size cap (the 100 MB render gate). */
+  | { status: 'too-large' }
+  /** This machine has no converter for the format (e.g. .ppt without
+   * LibreOffice; Windows .doc without LibreOffice). */
+  | { status: 'unavailable' }
+  /** Timeout, converter error or validation refusal — the reason stays in
+   * the local log, not the interface. */
+  | { status: 'failed' }
+
+/**
+ * POO-449 (U10): bounds of legacy Office conversion — the same 100 MB input
+ * cap and 20 s budget as `EXTRACT_DOCUMENT_TEXT` (UEV-16: the conversion sits
+ * under the same render gate). The SheetJS path additionally caps .xls INPUT
+ * at the viewer's 25 MiB workbook limit (`OFFICE_XLSX_LIBRARY_MAX_BYTES`
+ * territory) — a legacy workbook bigger than what the viewer could show
+ * anyway is refused, not converted.
+ */
+export const LEGACY_OFFICE_CONVERT_LIMITS = {
+  maxBytes: 100_000_000,
+  timeoutMs: 20_000,
+  /** SheetJS input cap — mirrors the xlsx viewer's 25 MiB (1 MiB = 1 MiB). */
+  sheetJsMaxBytes: 26_214_400,
+} as const
+
+/**
  * POO-304 (D9): the coded answer for an undecodable transcode-only image.
  * Defined in the renderer-safe leaf module `./image-transcode.ts` and
  * re-exported here for the trusted side (`@polo-ai/shared/utils`).

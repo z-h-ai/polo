@@ -112,6 +112,7 @@ mock.module('@polo-ai/ui', () => {
   // only (same pattern as the office passthroughs; no test here exercises
   // the unpreviewable path).
   const isPreviewableFileName = () => true
+  const legacyOfficeKind = () => null // POO-449 (U10): the graph imports it (FileTabContent).
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
     CodeBlock: passthrough('pre'),
@@ -130,6 +131,7 @@ mock.module('@polo-ai/ui', () => {
     OfficeTextVersion: passthrough('div'),
     classifyFile,
     isPreviewableFileName,
+    legacyOfficeKind,
     usePlatform,
   }
 })

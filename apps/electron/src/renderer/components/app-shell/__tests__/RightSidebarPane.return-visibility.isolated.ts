@@ -121,6 +121,7 @@ mock.module('@polo-ai/ui', () => {
     // only (same pattern as the office passthroughs; no test here exercises
     // the unpreviewable path).
     isPreviewableFileName: () => true,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
   }
 })

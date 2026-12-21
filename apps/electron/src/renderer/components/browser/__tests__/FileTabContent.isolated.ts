@@ -74,6 +74,8 @@ mock.module('@polo-ai/ui', async () => {
       ? { type: null, canPreview: false }
       : { canPreview: true, type: 'text' }),
     isPreviewableFileName: real.isPreviewableFileName,
+    // POO-449 (U10): the legacy converter dispatch keys on the same real pure module.
+    legacyOfficeKind: real.legacyOfficeKind,
     // FIX3 复查 (P1-1): the primary exit's open call is recorded — the
     // explanation page must hand it an ABSOLUTE fetched path, never the
     // `polo-ref://` marker.

@@ -77,6 +77,24 @@ const PDF_EXTENSIONS = new Set(['pdf'])
 const OFFICE_PREVIEW_EXTENSIONS = new Set(['docx', 'xlsx', 'pptx'])
 
 /**
+ * POO-449 (U10): the LEGACY Office formats the `file:convert-legacy-office`
+ * converter understands. These are deliberately NOT previewable (rule 12 —
+ * never marked previewable, never in OFFICE_PREVIEW_EXTENSIONS); the only
+ * thing this classifier answers is which CONVERSION TARGET the tab's
+ * 「转成新格式后打开」 face offers.
+ */
+const LEGACY_OFFICE_EXTENSIONS: Record<string, 'doc' | 'xls' | 'ppt'> = {
+  doc: 'doc',
+  xls: 'xls',
+  ppt: 'ppt',
+}
+
+/** The legacy Office kind for a path, or null when it is not .doc/.xls/.ppt. */
+export function legacyOfficeKind(filePath: string): 'doc' | 'xls' | 'ppt' | null {
+  return LEGACY_OFFICE_EXTENSIONS[getExtension(filePath)] ?? null
+}
+
+/**
  * External-only file extensions — recognized as file links but opened externally.
  * These are included in FILE_EXTENSIONS_PATTERN so linkify.ts detects them as file paths,
  * but classifyFile() returns canPreview: false so they route to the system opener.
