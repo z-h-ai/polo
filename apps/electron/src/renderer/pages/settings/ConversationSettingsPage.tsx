@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { getDefaultStore, useAtomValue } from 'jotai'
+import { useAtomValue, useStore } from 'jotai'
 import type { TFunction } from 'i18next'
 import { toast } from 'sonner'
 import { ChevronRight } from 'lucide-react'
@@ -224,6 +224,13 @@ export default function ConversationSettingsPage() {
   // the persisted values once, in case no composer has mounted yet).
   const inputSettings = useAtomValue(inputSettingsAtom)
 
+  // POO-391 真机验收缺陷①: the load/save below must ride the AMBIENT jotai
+  // store (the <JotaiProvider> context store) — the production provider
+  // creates its own store, so a getDefaultStore() write lands in a different
+  // store the UI (useAtomValue readers) never sees. Same discipline as
+  // RightSidebarPane / use-browser-pane-events.
+  const store = useStore()
+
   // Capability toggles (persisted via their own channels; defaults match the
   // config defaults until the persisted values land).
   const [browserToolEnabled, setBrowserToolEnabled] = useState(true)
@@ -250,7 +257,6 @@ export default function ConversationSettingsPage() {
           window.electronAPI.getSendMessageKey(),
           window.electronAPI.getSpellCheck(),
         ])
-        const store = getDefaultStore()
         store.set(inputSettingsAtom, { autoCapitalisation, sendMessageKey: sendMessageKey ?? 'enter', spellCheck })
       } catch (error) {
         console.error('Failed to load input settings:', error)
@@ -278,14 +284,15 @@ export default function ConversationSettingsPage() {
       }
     }
     load()
-  }, [])
+    // `store` is the ambient jotai store — stable per provider, so this stays
+    // a once-per-mount load.
+  }, [store])
 
   // Optimistic atom write with honest rollback: the control moves at once; a
   // failed write flips it back and toasts. Review-B: the rollback restores
   // ONLY the keys this save touched — a whole-snapshot restore would revert
   // an earlier field that a concurrent later save had already persisted.
   const saveInputSetting = useCallback(async (patch: Partial<InputSettings>, persist: () => Promise<void> | void) => {
-    const store = getDefaultStore()
     const previous = store.get(inputSettingsAtom)
     const previousTouchedFields = Object.fromEntries(
       (Object.keys(patch) as Array<keyof InputSettings>).map((key) => [key, previous[key]]),
@@ -298,7 +305,7 @@ export default function ConversationSettingsPage() {
       store.set(inputSettingsAtom, { ...store.get(inputSettingsAtom), ...previousTouchedFields })
       toast.error(t('common.failed'))
     }
-  }, [t])
+  }, [t, store])
 
   const handleSendKeyChange = useCallback((value: string) => {
     const key = value as InputSettings['sendMessageKey']
