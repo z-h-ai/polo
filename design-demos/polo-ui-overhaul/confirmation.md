@@ -170,3 +170,67 @@ SKILL.md、H2/M3(a) 契约测试）后，按同一再生链重跑：
 （status current）。本轮派生计数（theme-muted-contrast 25 组合）实跑：
 21 派生、2 回退（solarized 深浅）、2 跳过（default 深色 oklch 不参与
 派生、haze 半透明画布）。
+
+# POO-452 第 2 批（对话页与各面板收安静纸面）出图与记录
+
+## U0 · 准备（2026-12-21，分支 POO-452/feat/quiet-paper-batch2，基线 617c02ca5）
+
+**基线欠账清偿（单独提交，先于任何页面改动）**：`apps/electron/src/main/auto-update.ts`
+与两个 `main/__tests__/auto-update-*.isolated.ts` 自 POO-391 合并起从未进基线输入
+指纹，两边界 `prototype_refresh --check` 报 `unreviewed-input-changes`。按 POO-434
+复审先例在 `source-baseline/entries/baseline.css` 逐一按文件 `@source` 登记
+（非目录 glob），绑定哈希更新 + adopt.py --update 再生后走七步链（shared build /
+token-preview / build_review / source-baseline build.py / check_design_system /
+build.py --check，全 exit 0），两边界复查均转 current。
+
+**capture.js 扩对话页 6 场景**：`chat-input`→chat-input-container、
+`chat-turn-card`、`chat-turn-card-tasks`、`conversation`→assistant-conversation、
+`conversation-streaming`→assistant-conversation-streaming、
+`session-list`→assistant-session-list。六个场景均直接挂载无异步导航，
+`SCENE_READY_SELECTOR` 同步补 null（首跑漏补导致 `querySelector(undefined)`
+未就绪误判，已修）。
+
+**D5 出图确定性**：`AssistantChatSurface` 的两处 ChatDisplay 夹具传固定
+`placeholder="输入 @ 提及文件…"`（生产默认轮换随机提示，此前 confirmation.md
+已两次记为观察项）；chat-input-container 场景走 playground 注册默认
+`Message Polo AI...`，本就固定。
+
+**改前图（before-b2/，1440×900，6 场景 × 浅深共 12 张）**：全部成功渲染。
+逐张目检——
+- `before-conversation-light/dark.png`：回复白卡（暗面抬亮）+ 细边，用户气泡不变；
+  markdown、TypeScript 代码块、页脚复制/Markdown 行、输入区、完全访问徽章、
+  In Progress 状态条均正常（UIO2-01/02 改前现状）；固定占位生效。
+- `before-conversation-streaming-light/dark.png`：流式态渲染正常，与正常态同构。
+- `before-chat-input-light/dark.png`：InputContainer 输入区（playground 注册），
+  容器细线 + 徽章行正常。
+- `before-chat-turn-card-light/dark.png`、`before-chat-turn-card-tasks-light/dark.png`：
+  TurnCard 平铺/多任务嵌套卡内任务行、徽章、嵌套卡正常。
+- `before-session-list-light/dark.png`：SessionList 分组/旗标/未读/标签正常。
+- 已知既有现象：深色整页底部灰带为 capture 视口高于内容的工具侧现象
+  （第 1 批已记录，与 before/ 条件一致）；Shiki 高亮着色缺失同前（基线既有）。
+
+**D6 四条 HEAD 复核（2026-12-21 实测）**：
+- 仍成立、U6 修（渲染层展示标签，7 语言）：
+  1. `SendToWorkspaceDialog.tsx:277` `Sending...` / `Send`（BUG-035，修正节点名，仍在）；
+  2. `SendToWorkspaceDialog.tsx:243` `Cancel`（BUG-035 同弹窗另一键，修正节未点名，仍在）；
+  3. `ChatDisplay.tsx:3229` `Conversation Compacted`（DEV-15 压缩横线标签，仍在）；
+  4. `CodeBlock.tsx:187` `plain text`（DEV-16 代码块标签；**偏差**：修正节记
+     「HEAD 未查到写死」，实测 `packages/ui/src/components/markdown/CodeBlock.tsx:187`
+     仍在——按「仍成立的才修」纳入 U6）；
+  5. `SessionItem.tsx:218` `` `Connected to ${pill.label}` ``（BUG-035 平台徽章提示，
+     修正节未列，仍在，纳入）；
+  6. `SessionItem.tsx:238` `` `Matches found (${nextHotkey} next, ${prevHotkey} prev)` ``
+     （BUG-035 匹配计数提示，同上纳入）。
+- 仍存在但排除（修正节明令不碰）：`ChatDisplay.follow-ups.ts:64/81/91`
+  `**Follow-ups**` 落盘标记；`pi-agent.ts:2323` `Permission denied by user.`
+  拒绝理由。
+- **偏差（影响决策，待技术负责人裁定）**：修正节把 `ChatDisplay.tsx:992`
+  `Branch of …` 列入「实际改」，但 HEAD 该行上方有 POO-179 注释明示这是
+  **落盘会话元数据**（「localizing it here would freeze a translation into the
+  session list forever」），与修正节自己的排除规则（不碰落盘/会被解析回读的
+  标记）冲突；本执行按排除规则**不改**，记此待裁。
+- HEAD 已不存在、剔除成立：批量操作提示（N sessions flagged/archived/deleted）、
+  `# Commentary`、`Warning` 压缩标签（现仅 compaction_complete 一处横线标签）、
+  DEV-18 输入框「拖入 Skill 压缩包」提示、文件夹「单击展开、双击打开」提示。
+- 不在「渲染层展示标签」内、不动：`ChatDisplay.tsx:469` 等处 `formatElapsed`
+  的 `45s`/`1:02` 数字时长格式（修正节实际改清单未含，非文案标签）。

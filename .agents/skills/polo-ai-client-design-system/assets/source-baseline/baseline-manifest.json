@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "d6996bf5fb1af9ef6e7677a8d3f571d010c5271b9852c8206916876d15495976"
+    "entries/baseline.html": "c876780cc344a65dd80a9e561bb0060d229426b1326e3e91c571ab4da3c644c3"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -32,7 +32,7 @@
       "entries/fixtures.tsx": "8f949c1420e6f2875ee53ad292d3f70bea1b6f96c1dfdb0ef942ee49e60d221c",
       "entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
       "entries/scene-ids.ts": "95ce8fbb7474bdb0fc408c7cc23ab6dd710f24374d794f896dea824e2b477b9f",
-      "entries/scenes.tsx": "52fb100d29bfdf8c95e9f3dce3bd99a8bed2612de2dec64276d5e7df5e1b84c1",
+      "entries/scenes.tsx": "0debbac1af1f4ec75885ce6d3941cdbfeb4d4178f6e5ca12befb8a585cc57678",
       "scene-ids-runner.cjs": "4af8277faaf90e266f9a5051f5379d8abde722fb0f9c187f598fd969de9f2975",
       "tsconfig.json": "fe55756c85d43c98d8776a79b18188dc89dbe873ebf6eb9b5e79ffc8b3f6e0e4",
       "vite.config.mjs": "b4ad068aa04c06e9575711572e76d3e7be3404a6682a33a04c27a9394d845652",
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "a412c92e0f2f60caae6a00d56954faa71ce7fefe14b09c1bbcda8e00f7d99f3f",
+  "input_fingerprint": "debcd0943653fb489a160f1c7331f8950799bd476c1daa55f7859c70d139e6ce",
   "inputs": {
     "lockfiles": {
       "bun.lock": "05bfbd95064552e05a9245347cf88410306b003972112f5a20367fc1952d2da7",
@@ -329,7 +329,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "8f949c1420e6f2875ee53ad292d3f70bea1b6f96c1dfdb0ef942ee49e60d221c",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
-      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "52fb100d29bfdf8c95e9f3dce3bd99a8bed2612de2dec64276d5e7df5e1b84c1",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "0debbac1af1f4ec75885ce6d3941cdbfeb4d4178f6e5ca12befb8a585cc57678",
       "apps/electron/package.json": "55b160e0f52938e39a107dca6057db3b5dd0fa21a104538f44c71093b2711e44",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
@@ -1912,9 +1912,9 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "617c02ca5ecc06fa3aaedc1c8e5c57c0d628603d",
+    "head": "2c707b3b52830f6cedd3488aff808d223766c54c",
     "head_dirty": [
-      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css"
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

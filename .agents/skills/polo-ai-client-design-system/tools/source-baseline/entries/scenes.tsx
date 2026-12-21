@@ -166,6 +166,9 @@ function AssistantChatSurface(props: { session: BaselineAssistantSession }) {
               sessionStatuses={MOCK_SESSION_STATUSES}
               onSessionStatusChange={() => {}}
               workspaceId="playground-workspace"
+              /* POO-452 B2 (D5): pin the placeholder so before/after captures
+                 stay comparable — production rotates random hints by default. */
+              placeholder="输入 @ 提及文件…"
             />
           </div>
         ),

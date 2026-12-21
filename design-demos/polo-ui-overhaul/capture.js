@@ -20,6 +20,13 @@
  *   home     = workspace-home          工作台整页·首页路由（真实 TabShell + ClientHomeRouter）
  *   chat     = assistant-conversation  ChatDisplay 会话流·正常态（App.tsx renderPolo 同装配）
  *   settings = settings-app            设置注册表 app 子页
+ * POO-452 B2 新增（第 2 批对话页 6 场景）：
+ *   chat-input              = chat-input-container             InputContainer 聊天输入区
+ *   chat-turn-card          = chat-turn-card                   TurnCard 平铺任务卡
+ *   chat-turn-card-tasks    = chat-turn-card-tasks             TurnCard 多任务嵌套
+ *   conversation            = assistant-conversation           ChatDisplay 会话流·正常态
+ *   conversation-streaming  = assistant-conversation-streaming ChatDisplay 会话流·流式中
+ *   session-list            = assistant-session-list           SessionList 会话导航列表
  * 地址：assets/source-baseline/entries/baseline.html?scene=<ID>&pure=1（file:// 可开）
  */
 
@@ -49,6 +56,13 @@ const SCENES = {
   // （NavigationProvider→ChatDisplay，App.tsx renderPolo 同组合），稳定挂载。
   chat: 'assistant-conversation',
   settings: 'settings-app',
+  // POO-452 B2 U0：第 2 批对话页 6 场景（before-b2/ 改前图 + 各单元 after 图共用）。
+  'chat-input': 'chat-input-container',
+  'chat-turn-card': 'chat-turn-card',
+  'chat-turn-card-tasks': 'chat-turn-card-tasks',
+  conversation: 'assistant-conversation',
+  'conversation-streaming': 'assistant-conversation-streaming',
+  'session-list': 'assistant-session-list',
 }
 
 /**
@@ -59,6 +73,13 @@ const SCENE_READY_SELECTOR = {
   home: null, // 首页分支就是终态
   chat: null, // assistant-conversation 直接挂载，无异步导航
   settings: null,
+  // POO-452 B2：对话页 6 场景均为直接挂载，无异步导航。
+  'chat-input': null,
+  'chat-turn-card': null,
+  'chat-turn-card-tasks': null,
+  conversation: null,
+  'conversation-streaming': null,
+  'session-list': null,
 }
 
 function parseArgs(argv) {
