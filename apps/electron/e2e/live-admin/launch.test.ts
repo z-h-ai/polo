@@ -24,6 +24,7 @@ import {
   toFailureResult,
   validateAdminUrl,
   validateInstanceRoot,
+  validateViewerUrl,
   verifyAfterLaunch,
   LiveAdminError,
 } from './launch.ts'
@@ -122,6 +123,62 @@ describe('parseCliArgs', () => {
     expect(parsed.command).toBe('stop')
     expect((parsed.options as { purge: boolean }).purge).toBe(true)
     expect(() => parseCliArgs(['stop', '--admin-url', 'https://x/'])).toThrow(LiveAdminError)
+  })
+
+  test('--viewer-url 只收回环 origin（POO-432）', () => {
+    const parsed = parseCliArgs(['--fake-admin', '--viewer-url', 'http://127.0.0.1:8787'])
+    expect((parsed.options as { viewerUrl?: string }).viewerUrl).toBe('http://127.0.0.1:8787')
+    // options 是 LaunchOptions | StopOptions 的联合，viewerUrl 只在 launch 侧——
+    // 比照相邻行先做类型收窄再取字段（strict 下联合直接取会报错）。
+    expect((parseCliArgs(['--fake-admin', '--viewer-url=http://localhost:8787']).options as { viewerUrl?: string }).viewerUrl).toBe('http://localhost:8787')
+    // 非回环 / 缺端口 / 带路径 / 无法解析：解析期即拒（退出码 2）
+    for (const bad of ['https://app.polo.z-h-ai.com', 'http://10.0.0.5:8787', 'http://127.0.0.1', 'http://127.0.0.1:8787/s/api', 'not a url']) {
+      try {
+        parseCliArgs(['--fake-admin', '--viewer-url', bad])
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+    }
+    // stop 不接受该参数
+    expect(() => parseCliArgs(['stop', '--viewer-url', 'http://127.0.0.1:8787'])).toThrow(LiveAdminError)
+    // 未提供时缺省
+    expect((parseCliArgs(['--fake-admin']).options as { viewerUrl?: string }).viewerUrl).toBeUndefined()
+  })
+})
+
+describe('validateViewerUrl（POO-432：只收回环 origin）', () => {
+  test('三种回环写法带端口通过，返回规范 origin', () => {
+    expect(validateViewerUrl('http://127.0.0.1:8787')).toBe('http://127.0.0.1:8787')
+    expect(validateViewerUrl('http://localhost:8787')).toBe('http://localhost:8787')
+    expect(validateViewerUrl('http://[::1]:8787')).toBe('http://[::1]:8787')
+    expect(validateViewerUrl(' http://127.0.0.1:8787/ ')).toBe('http://127.0.0.1:8787')
+  })
+
+  test('非回环地址拒绝', () => {
+    for (const bad of ['https://app.polo.z-h-ai.com', 'http://10.0.0.5:8787', 'http://stub.lan:8787']) {
+      try {
+        validateViewerUrl(bad)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+    }
+  })
+
+  test('缺端口、带路径、非 http、无法解析的值都拒绝', () => {
+    for (const bad of ['http://127.0.0.1', 'http://127.0.0.1:8787/s/api', 'https://127.0.0.1:8787', 'not a url']) {
+      expect(() => validateViewerUrl(bad)).toThrow(LiveAdminError)
+    }
+  })
+
+  test('未提供时返回 undefined', () => {
+    expect(validateViewerUrl(undefined)).toBeUndefined()
+    expect(validateViewerUrl('')).toBeUndefined()
+    expect(validateViewerUrl('   ')).toBeUndefined()
   })
 })
 

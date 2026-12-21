@@ -171,6 +171,13 @@
 
         logEvent(msg)
         if (msg.type === 'poloai:ack') {
+          // POO-433: an awaiting_user ack means the action was accepted but no
+          // session will ever exist (committed space put the input into a
+          // project composer) — display it; legacy handling below keeps
+          // working either way.
+          if (msg.result && msg.result.status === 'awaiting_user') {
+            stream.textContent += '\n[awaiting_user — accepted, no session will be created]\n'
+          }
           sessionId = msg.result && msg.result.sessionId ? msg.result.sessionId : sessionId
           sessionInput.value = sessionId || ''
         } else if (msg.type === 'poloai:event') {

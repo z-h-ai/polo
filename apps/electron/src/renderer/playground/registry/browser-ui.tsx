@@ -226,7 +226,9 @@ function BrowserAgentEmptyState({
 
     try {
       if (typeof window !== 'undefined' && window.electronAPI?.openUrl) {
-        await window.electronAPI.openUrl(deepLinkUrl)
+        // POO-433: the app assembled this new-session link itself — declared
+        // internal so it keeps the user's own default permission mode.
+        await window.electronAPI.openUrl(deepLinkUrl, { origin: 'internal' })
         return
       }
 

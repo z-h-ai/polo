@@ -219,6 +219,8 @@ import {
   type SessionStorage,
 } from '@polo-ai/shared/sessions'
 import { relocateProjectSessionArtifacts } from './session-store-relocation'
+import { PendingShareRevokeQueue } from './pending-share-revokes'
+import { getViewerUrl } from '@polo-ai/shared/branding'
 import {
   listPersonalHistoryMigrationCandidates,
   classifySessionForHistoryMigration,
@@ -9793,9 +9795,10 @@ export class SessionManager implements ISessionManager {
         return { success: false, error: 'Session file not found' }
       }
 
-      const { VIEWER_URL } = await import('@polo-ai/shared/branding')
       const { sharedWriteToken: _sharedWriteToken, ...sharePayload } = storedSession
-      const response = await fetch(`${VIEWER_URL}/s/api`, {
+      // POO-432: resolved at call time — unpackaged runs may retarget the
+      // share service to a loopback stub (POLO_AI_VIEWER_URL).
+      const response = await fetch(`${getViewerUrl()}/s/api`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(sharePayload)
@@ -9864,9 +9867,8 @@ export class SessionManager implements ISessionManager {
         return { success: false, error: 'Session file not found' }
       }
 
-      const { VIEWER_URL } = await import('@polo-ai/shared/branding')
       const { sharedWriteToken: _sharedWriteToken, ...sharePayload } = storedSession
-      const response = await fetch(`${VIEWER_URL}/s/api/${managed.sharedId}`, {
+      const response = await fetch(`${getViewerUrl()}/s/api/${managed.sharedId}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -9913,9 +9915,8 @@ export class SessionManager implements ISessionManager {
     this.sendEvent({ type: 'async_operation', sessionId, isOngoing: true }, managed.workspace.id)
 
     try {
-      const { VIEWER_URL } = await import('@polo-ai/shared/branding')
       const response = await fetch(
-        `${VIEWER_URL}/s/api/${managed.sharedId}`,
+        `${getViewerUrl()}/s/api/${managed.sharedId}`,
         { method: 'DELETE', headers: { 'X-Polo-Share-Token': managed.sharedWriteToken } }
       )
 
@@ -10683,6 +10684,20 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    // POO-432 (BUG-001) invariant P: a shared session's storage may only be
+    // deleted while "revoke confirmed" OR "pending-revoke record persisted"
+    // holds. The record is durably written HERE — after the managed record is
+    // resolved and BEFORE the deletion declaration (never inside
+    // cleanupDeletedSession: there the deletion is already declared and a
+    // throw would strand a half-deleted state). If the persist fails, one
+    // immediate revoke runs as a fallback; if that does not settle the share
+    // either, the deletion refuses BEFORE declaring — the session stays in
+    // the list with its file and write token intact, and the UI surfaces the
+    // existing delete-failure toast.
+    if (managed.sharedId) {
+      await this.ensureShareRevokeSurvivesDeletion(managed)
+    }
+
     // DELETION DECLARATION — inside the question-state lock: the tombstone
     // write AND the availability-removal visibility point form the
     // linearization point of the deletion. This makes "the sendMessage owner
@@ -10707,6 +10722,68 @@ export class SessionManager implements ISessionManager {
     }
 
     await this.cleanupDeletedSession(managed)
+  }
+
+  // ============================================================
+  // POO-432 (BUG-001): pending share-revoke queue. Public links of deleted
+  // shared sessions are revoked by the queue until the share service
+  // confirms — see pending-share-revokes.ts. Records live under
+  // `<POLO_AI_CONFIG_DIR>/pending-share-revokes/` (root resolved at call
+  // time) and carry only shareId + write token.
+  // ============================================================
+
+  private pendingShareRevokesQueue: PendingShareRevokeQueue | null = null
+
+  private getPendingShareRevokes(): PendingShareRevokeQueue {
+    if (!this.pendingShareRevokesQueue) {
+      // Deps default to call-time resolution (getViewerUrl / env config dir),
+      // so acceptance runs can retarget the share service and storage without
+      // rebuilding the manager.
+      this.pendingShareRevokesQueue = new PendingShareRevokeQueue()
+    }
+    return this.pendingShareRevokesQueue
+  }
+
+  /** POO-432: flush leftover pending-share-revoke records on startup, then retry on the backoff timer. */
+  startPendingShareRevokes(): void {
+    this.getPendingShareRevokes().start()
+  }
+
+  /** POO-432: stop the retry timer (tests / teardown). Records stay on disk. */
+  stopPendingShareRevokes(): void {
+    this.pendingShareRevokesQueue?.stop()
+  }
+
+  /**
+   * Invariant P pre-declaration gate: persist the pending-revoke record for
+   * a shared session BEFORE the deletion is declared. Only a settled revoke
+   * may proceed without the record — 2xx, or a DELETE 404 CONFIRMED by the
+   * queue's read-back GET (runRevokeRound; a bare 404 is never trusted).
+   * Anything else throws while the session is still fully alive.
+   */
+  private async ensureShareRevokeSurvivesDeletion(managed: ManagedSession): Promise<void> {
+    const shareId = managed.sharedId
+    if (!shareId) return
+    const queue = this.getPendingShareRevokes()
+    try {
+      await queue.enqueue({ shareId, writeToken: managed.sharedWriteToken ?? null })
+      return // record persisted — invariant P holds for the deletion below
+    } catch (persistError) {
+      sessionLog.warn(
+        `Failed to persist pending share revoke before deleting session ${managed.id} (shareId=${shareId}); trying immediate revoke —`,
+        persistError instanceof Error ? persistError.message : persistError,
+      )
+    }
+    // Same round decision as the queue (settled = 2xx, or 404 confirmed by
+    // read-back) — a gateway's bare 404 must not settle a public link.
+    const { settled, status, readBackStatus } = await queue.attemptDirectRevoke(shareId, managed.sharedWriteToken ?? null)
+    if (settled) {
+      sessionLog.info(`Immediate share revoke settled before deletion of session ${managed.id}: shareId=${shareId} status=${status}`)
+      return
+    }
+    throw new Error(
+      `Cannot delete session ${managed.id}: its public share (${shareId}) could not be queued for revocation — persist failed and the immediate revoke did not settle (status ${status ?? 'network-error'}${status === 404 ? `, unconfirmed by read-back (GET ${readBackStatus === null ? 'failed' : readBackStatus})` : ''}). The session was kept.`
+    )
   }
 
   // ============================================================
@@ -10810,27 +10887,18 @@ export class SessionManager implements ISessionManager {
       await new Promise(resolve => setTimeout(resolve, 100))
     }
 
-    // Revoke share if session was shared (prevent orphaned viewer copies)
+    // Revoke share if session was shared (prevent orphaned viewer copies).
+    // POO-432: the pending-revoke record was persisted BEFORE the deletion
+    // declaration (invariant P, see deleteSession); the former best-effort
+    // inline revoke becomes an immediate flush of that record. A failed
+    // attempt keeps the record (backoff timer + startup flush retry later)
+    // and never blocks the deletion; a settled attempt (2xx / 404) removes
+    // it. Logs carry shareId + status only — never the write token.
     if (managed.sharedId) {
       try {
-        const { VIEWER_URL } = await import('@polo-ai/shared/branding')
-        const response = await fetch(
-          `${VIEWER_URL}/s/api/${managed.sharedId}`,
-          {
-            method: 'DELETE',
-            headers: managed.sharedWriteToken
-              ? { 'X-Polo-Share-Token': managed.sharedWriteToken }
-              : undefined,
-            signal: AbortSignal.timeout(5000),
-          }
-        )
-        if (!response.ok) {
-          sessionLog.warn(`Failed to revoke share for ${sessionId}: HTTP ${response.status}`)
-        } else {
-          sessionLog.info(`Revoked share for deleted session ${sessionId}`)
-        }
+        await this.getPendingShareRevokes().flushOnce({ shareIds: [managed.sharedId] })
       } catch (error) {
-        sessionLog.warn(`Failed to revoke share for ${sessionId}:`, error)
+        sessionLog.warn(`Share-revoke flush failed for deleted session ${sessionId}:`, error)
       }
     }
 

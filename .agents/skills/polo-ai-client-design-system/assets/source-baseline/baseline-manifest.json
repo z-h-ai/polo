@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "2b37146ab02d5ca04a516e130b05c4f6da9184bb745cbdd3690b2e57e0b5b475"
+    "entries/baseline.html": "64484617072bf18b64a4ef7e6a66dae04ee2651353d33a1ee1933cdc680281ec"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "6e41aee47f60d3853f1f9a3b7e571fae106a52566d86ed10f3adbd4ebabd184e",
+  "input_fingerprint": "e57636b92240550bdbc44b8c102031211893ef002f251a51ee209582b65f6f5e",
   "inputs": {
     "lockfiles": {
-      "bun.lock": "876529ef8414ca60f1834b0c736011145f3c7928247d4b9323e3e4dcd97600c6",
-      "package.json": "aa5b67d9fd81bdd7b68d8471eb9b584858dc0d2fcd01144b684a08c753a6c087"
+      "bun.lock": "05bfbd95064552e05a9245347cf88410306b003972112f5a20367fc1952d2da7",
+      "package.json": "33901e6cc4ca1b8d206b4c9e2385b687237a29c188778c8f9b4bec5304b038ef"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {
@@ -330,7 +330,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "8f949c1420e6f2875ee53ad292d3f70bea1b6f96c1dfdb0ef942ee49e60d221c",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "52fb100d29bfdf8c95e9f3dce3bd99a8bed2612de2dec64276d5e7df5e1b84c1",
-      "apps/electron/package.json": "548d3596928bd3ed77bba80323e149c69b13426a23140c5ccbc9591598c4096f",
+      "apps/electron/package.json": "55b160e0f52938e39a107dca6057db3b5dd0fa21a104538f44c71093b2711e44",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
       "apps/electron/resources/themes/default.json": "e392399808c660cc9e9a560e3d8ae1d637ebd1af814b898dab73210087e46930",
@@ -439,7 +439,7 @@
       "apps/electron/src/renderer/components/app-shell/SessionSearchHeader.tsx": "70a504ded720d903637e99f30340ad5b1891089e3783714e3c809f49cfe1ff04",
       "apps/electron/src/renderer/components/app-shell/SessionStatusIcon.tsx": "7e5d15533914a4d94bd8f5dc3441a8c0e86a347d3e33f58b1abcdfe1080fb68b",
       "apps/electron/src/renderer/components/app-shell/SetupAuthBanner.tsx": "e9130eb5d7b7f2ab7a293eaee5d752c4e4b4f65ee93788ed21696b8ec37a75d1",
-      "apps/electron/src/renderer/components/app-shell/SidebarMenu.tsx": "b3a0560074ef3503468591ea30ed855e1052ffbf601fb6405a67f65685539998",
+      "apps/electron/src/renderer/components/app-shell/SidebarMenu.tsx": "47943f32cb9afd928f3e8b894ae5fe4b0e7eecb2fdba7789bf853027f41127fd",
       "apps/electron/src/renderer/components/app-shell/SkillMenu.tsx": "3cd19e4beeefa0db995ea3dc44aa5baeea925f25d8f585a07a7a59532e7a7d22",
       "apps/electron/src/renderer/components/app-shell/SkillsListPanel.tsx": "20bc186d40f9f4fb81f6bd835d448e1a803d19fb7749e6dde5d6a586669f0d48",
       "apps/electron/src/renderer/components/app-shell/SourceMenu.tsx": "3ac83b7d9bab7a890659ad81cb6f0ddf75e59b72646e61b3ce9afe6d53b79ace",
@@ -915,7 +915,7 @@
       "apps/electron/src/renderer/components/tab-browser/settings-navigate.ts": "759b93fc54903c48fb55c552b0b8164fd9a1b6629c93deb2fd1ccc04d86d6b03",
       "apps/electron/src/renderer/components/ui/CompactSourceSelector.tsx": "6adbf0d986dde48193e58a30f9a76ab1560d808db63722a853b2a359da8f6f6f",
       "apps/electron/src/renderer/components/ui/CompactWorkingDirectorySelector.tsx": "599a3d21693950ca557914f666e8ea22364224e7305c6ed50be5d8be7a95c41e",
-      "apps/electron/src/renderer/components/ui/EditPopover.tsx": "f787a3649a41fa198ad1da2dc895998762d27e710e2182689cef3344d9a75113",
+      "apps/electron/src/renderer/components/ui/EditPopover.tsx": "0250fd4bd4ad22331b83c47ce12c7c6d5e7f66468ce7f7eaa6e585c22da0d261",
       "apps/electron/src/renderer/components/ui/HeaderIconButton.tsx": "b29861ad2b84d26e48c820f3c5caccdd53891f60c9c24faef4f2c4e374f0c255",
       "apps/electron/src/renderer/components/ui/HeaderMenu.tsx": "b05ab3f874ab3f59c5d8705e4dfda32cc208b1521693400302efc45ad557daa7",
       "apps/electron/src/renderer/components/ui/LazyCalendar.tsx": "264e039ddd57c8e503a818896553248c78c8bec41ae59ada96763faa12fed732",
@@ -1044,10 +1044,13 @@
       "apps/electron/src/renderer/context/StoplightContext.tsx": "d484c6d7780473b12632275da91e1fef97d06c10a1e38236327c2e8ac8622965",
       "apps/electron/src/renderer/context/TabShellContext.tsx": "445b1b95a726e32f5a3cd75ced83129596aa02840ef42165ac5a32e3191b16ce",
       "apps/electron/src/renderer/context/ThemeContext.tsx": "f64f9d32ccc30e6cda85d1eb60352fc55419d5cfa95f647ba5ff6e195a3f3223",
-      "apps/electron/src/renderer/contexts/NavigationContext.tsx": "8ecddac9d956759d9b0a42bd3d7232c7e0fde7531ef348d76eace95bd17150b0",
+      "apps/electron/src/renderer/contexts/NavigationContext.tsx": "e62f66e8cc41b67d0c13d316dab788cc845ab11d6e0911ff4869bc65a97e2ba7",
       "apps/electron/src/renderer/contexts/__tests__/billing-send-attempt.isolated.ts": "d2efaf19f7ae8fd6f2b67da7f550dd2c23d389bce034b63b7eb153ed3a33a9a8",
       "apps/electron/src/renderer/contexts/__tests__/navigation-context-value.identity.isolated.ts": "04c4142fe9cfef0717bdcb3aeb3ad899f8f451f0ac4ddf57e9f8ddaf77926b2f",
+      "apps/electron/src/renderer/contexts/__tests__/navigation-enter-publish-failure.isolated.ts": "d09a76cd7057fd633d1ad79cb387ca3a94514eb5f843e509e1ceac49b0b6a301",
+      "apps/electron/src/renderer/contexts/__tests__/navigation-external-default-permission.isolated.ts": "0a3c21f085c51cff1d9f9b84ba7fd5a96b94f213144077634f15212c590a12b6",
       "apps/electron/src/renderer/contexts/__tests__/navigation-history-key.test.ts": "06cfdae020a1a205d4c5d792f2691315bd1196d058afb0e3b6c462a99323e5da",
+      "apps/electron/src/renderer/contexts/__tests__/navigation-new-session-callback.isolated.ts": "6a651961efae619c30c92677659eb6a4e8b5b18b172bfca48edface024d3201e",
       "apps/electron/src/renderer/contexts/__tests__/navigation-personal-unsupported.interaction.isolated.ts": "a7b0644172d18998690128f79fac06b488806c82ade8b786f3b230c59ab97d81",
       "apps/electron/src/renderer/contexts/__tests__/navigation-reconcile.test.ts": "7c378e08e9f1fb5ae4eab3398e0c1575943cd70478ee3071ed164e422386ad4b",
       "apps/electron/src/renderer/contexts/navigation-history.ts": "4d24a3462a3e1b2930646ede665348a7e5ef273cbd037b8532c90419a079f357",
@@ -1193,7 +1196,7 @@
       "apps/electron/src/renderer/lib/logger.ts": "5a784fcdc57cbfe93f5186aab72ec0c8a4f359cb85cc2c67f2299a8427873e6d",
       "apps/electron/src/renderer/lib/member-circle-view.ts": "2af88c5d824b57dd92bfc5a8250f68dda59fb46d73ea1ba608a9fd7ee4fb7ab4",
       "apps/electron/src/renderer/lib/mentions.ts": "8dbf20283731a20982dba598a1f14528ecdb28830d0ecd08be5a0a94bc8a6444",
-      "apps/electron/src/renderer/lib/navigate.ts": "85b0a46377795ab9c00d3993531a4ea21fb8119c75f732b2d7e48a014e755ca4",
+      "apps/electron/src/renderer/lib/navigate.ts": "f09fa9622692009da47789fff21bcdacb621001f21b6e6f0729e0d5394a7360f",
       "apps/electron/src/renderer/lib/new-window-request.ts": "e8638216ca63d448ef28d14bd1e6f554db2f743b9f688e659af7fe5bc07b5c3b",
       "apps/electron/src/renderer/lib/open-chat-reference.ts": "0a15d51e223a1ca7ae41f17438558388c120b9081b2b634f9f00e704f0b67350",
       "apps/electron/src/renderer/lib/overlay-detection.ts": "3fec012fd8eb891a7a6b63bd8583f5b83ae577493cc147e2d6151895de3dc7dc",
@@ -1296,7 +1299,7 @@
       "apps/electron/src/renderer/playground/recent-working-dirs.ts": "c0b411dc902a557f934241b09c7b69ea92f4cf66cbaa41652c759d592d83b7c9",
       "apps/electron/src/renderer/playground/registry/api-key-input.tsx": "d4ff54e5644267640863fd8472e3880801a63235e52fd0d57f408765e9bd44b3",
       "apps/electron/src/renderer/playground/registry/automations.tsx": "6981ac495557f76e7626b79603e27e1d5082ad37c76b784d7aa313799c3e1e69",
-      "apps/electron/src/renderer/playground/registry/browser-ui.tsx": "3e636814534980a54b6b90154ce26e66be2a28b1ce6e89c6a3169e6622eaa24f",
+      "apps/electron/src/renderer/playground/registry/browser-ui.tsx": "fea1dc4e87a2ecae02574e897c17bbae5d0c0e4f819169c81bbc1fdc84a72b9f",
       "apps/electron/src/renderer/playground/registry/chat.tsx": "c07a7806f0a5692d206d0ebe3ff79087c6885828d4c1b7a5582c2c741caf8068",
       "apps/electron/src/renderer/playground/registry/container-transitions.tsx": "aa634bcac5599a777d891e130fcb83ba6da7160faaa529390ff1d3385cc76033",
       "apps/electron/src/renderer/playground/registry/custom-shadows.tsx": "45f146309d4bd1c01ef3a067f00db093bd1125d6141d3778af12285988ab9883",
@@ -1343,9 +1346,9 @@
       "apps/electron/src/shared/shell-channels.ts": "a28d2541569e4e3685232b1a45efc7ffb260197ee0cf21f1b313e4be8600be4f",
       "apps/electron/src/shared/tab-browser-partition.ts": "87ff545c1fc7b776383c9bf50df6be9051c34ebf8ddaffedd2bf06b7ab9bfab4",
       "apps/electron/src/shared/tab-browser-types.ts": "860e4abd5c70b7255ddce84912bcd1a7901123c6e6df97bc9f1154a808383e24",
-      "apps/electron/src/shared/types.ts": "2fa66c8f6a2e0c3c1b0a89c54f671f99f44529ade32701253826b858b5506707",
+      "apps/electron/src/shared/types.ts": "16f761532d6b09b58453e2d495ad8f6f40a0a4d91770cbdcb1c041c5d3a3ab08",
       "apps/electron/src/shared/ui-zoom-levels.ts": "78ea5c3422da582948cb252fa29bf782c05a980ac860d93ef78ae24e9b7c8ad9",
-      "package.json": "aa5b67d9fd81bdd7b68d8471eb9b584858dc0d2fcd01144b684a08c753a6c087",
+      "package.json": "33901e6cc4ca1b8d206b4c9e2385b687237a29c188778c8f9b4bec5304b038ef",
       "packages/core/package.json": "b8e1409add7fb26594a94f06df5abcf0e2a1ff1544c58f1c5bcff7d4975ac97c",
       "packages/core/src/index.ts": "87ecc336bb314e33ae25e1e6b208fdbebb5ec0d3902f6c003e3faf9b52a25771",
       "packages/core/src/types/index.ts": "b80bc30e089eb10d46367a7859f969f156298549328bda96b5e73ff498626775",
@@ -1355,7 +1358,7 @@
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
       "packages/shared/dist/product-spaces/index.browser.mjs": "216a2bd894ea20e356a1586a43693c8a0f441556dedfa03bf523c5196cf69ecb",
-      "packages/shared/package.json": "391426829049b90e93896b4b973514d70ea1f7d3488d50e0e47ba62313bcd1fe",
+      "packages/shared/package.json": "776fb2103832d45b746f9320f78c3686a83135517d046974cc30e9881abaae46",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
       "packages/shared/src/admin/billing-runtime-contract.ts": "50ad81e1a0f052bb828868f78036ac197c090dc12d745e231f7e7c67a46f3105",
@@ -1428,7 +1431,7 @@
       "packages/shared/src/product-spaces/types.ts": "7929f83531467e192198bacf82bdf1e102a744e69d7430614de411833ea9b5bb",
       "packages/shared/src/protocol/channels.ts": "67189d4775828d1c83a31138034cfa681a45364b5e2da12fb38f79d313525643",
       "packages/shared/src/protocol/default-project-entry.ts": "f852b43d93b9199e3f15ca536b65b6fa23a94462eb0c95b45c2db09779e2881f",
-      "packages/shared/src/protocol/dto.ts": "c197969ac50ff429e8adb975aa20097984fea75e20b6fbda18c9f5ad08702e65",
+      "packages/shared/src/protocol/dto.ts": "49d26b0c7d37767b7404eaab9d55dd4134223b5894ffbe3d22c8e66221d127e7",
       "packages/shared/src/protocol/events.ts": "8a46f0cbf3eb60f26487b92cbf0d3644887d02d0fd27d9ff68ad386fdf6a6246",
       "packages/shared/src/protocol/goal.ts": "69ed3823c065af904497d4f91be975d41e74ec3690a38d3ce1c632b2f8c64971",
       "packages/shared/src/protocol/index.ts": "9b76e188d3f637e4911d8165194a8793428fc518e979ab580a1cdd7627e8c3d1",
@@ -1906,7 +1909,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "aac635a78a6def5d11c5c57907f9e2d1028e7c30",
+    "head": "d59a79f6619eda3ff94359a9e980297d16a785c4",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

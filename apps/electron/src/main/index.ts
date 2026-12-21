@@ -1091,6 +1091,10 @@ app.whenReady().then(async () => {
             sessionManager: sm,
             sessionStorage: sm.sessionStorage,
           }))
+          // POO-432 (BUG-001): revoke pending share revocations left over by
+          // offline deletes — startup is a retry point; the queue's backoff
+          // timer takes over from here.
+          sm.startPendingShareRevokes()
           return sm
         },
         bindRpcServer: (sm, server) => sm.setRpcServer(server),

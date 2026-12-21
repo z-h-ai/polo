@@ -42,6 +42,15 @@ bun apps/electron/e2e/live-admin/launch.ts stop --instance 907 --purge
 bun apps/electron/e2e/live-admin/fake-admin.ts --state <状态文件>
 ```
 
+本机分享服务 stub（POO-432 分享撤销验收用，配 `--viewer-url`）：
+
+```
+bun apps/electron/e2e/share-revoke-dlink/local-stub.ts --port 8787
+bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 907 --viewer-url http://127.0.0.1:8787
+```
+
+stub 复用生产分享服务的路由实现（`apps/public-api`）加进程内内存仓储，另加控制端点：`POST /__ctl/offline`、`POST /__ctl/online` 模拟断网与恢复，`POST /__ctl/forget/:id` 让服务端忘掉某个分享（下一次 DELETE 得 404），`GET /__ctl/log` 看请求日志（只记方法、路径、状态码与是否带令牌头，绝不记令牌值）。仅供开发与验收，不进打包产物。
+
 参数：
 
 | 参数 | 说明 |
@@ -53,6 +62,7 @@ bun apps/electron/e2e/live-admin/fake-admin.ts --state <状态文件>
 | `--repo-root <根>` | 缺省脚本目录往上四级；launch 必须是有 `apps/electron/dist/main.cjs` 的工作树（stop 不要求，产物清掉后也能收尾） |
 | `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
+| `--viewer-url <回环 origin>` | POO-432：分享服务地址覆盖，写入子进程环境 `POLO_AI_VIEWER_URL`。只接受 `http://127.0.0.1:<端口>`、`http://localhost:<端口>` 或 `http://[::1]:<端口>`（必带显式端口，不带路径/查询/锚点；非法值解析期即拒，退出 2）。仅未打包运行生效——打包客户端恒用生产常量 `app.polo.z-h-ai.com`，环境变量被忽略。`stop` 不接受该参数 |
 | `stop --purge` | 收尾时删除整个实例目录 |
 
 退出码：0 成功；1 启动或登录失败（进程已清理）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。
