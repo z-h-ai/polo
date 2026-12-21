@@ -53,13 +53,15 @@ class EngineOutcome:
     not_done: list[dict[str, Any]] = field(default_factory=list)
 
     def merged(self) -> dict[str, Any]:
-        """Interleave per input-edit order so the TS side can re-attach
-        `point` from the originating op without re-parsing anchors."""
+        """Interleave per input-edit order. POO-450 review P1-5: `_editIndex`
+        STAYS on every record — the TS side reads it to re-attach `point`
+        (popping it here silently emptied every notDone entry's point and
+        made undo bookkeeping mark failed rows as undone)."""
         events = [
-            {"kind": "change", "editIndex": c.pop("_editIndex"), "record": c}
+            {"kind": "change", "editIndex": c["_editIndex"], "record": c}
             for c in self.changes
         ] + [
-            {"kind": "notDone", "editIndex": n.pop("_editIndex"), "record": n}
+            {"kind": "notDone", "editIndex": n["_editIndex"], "record": n}
             for n in self.not_done
         ]
         events.sort(key=lambda e: e["editIndex"])
@@ -87,6 +89,7 @@ def change_record(
     locate: dict[str, Any],
     style_before: dict[str, Any] | None = None,
     style_after: dict[str, Any] | None = None,
+    value_before: Any = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "_editIndex": edit_index,
@@ -100,6 +103,11 @@ def change_record(
         record["styleBefore"] = style_before
     if style_after:
         record["styleAfter"] = style_after
+    # POO-450 review P2 (撤销保真): the ORIGINAL cell value with its JSON
+    # type — `before` is a display string, so an undo built from it alone
+    # would write a number/boolean cell back as text and break formulas.
+    if value_before is not None:
+        record["valueBefore"] = value_before
     return record
 
 
@@ -1011,6 +1019,7 @@ def _xlsx_set_value(
             after=after,
             op="set-value",
             locate={"sheetName": sheet_name, "cell": ref},
+            value_before=value,
         )
     )
 

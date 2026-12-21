@@ -93,6 +93,50 @@ bunDescribe('text-edit-at (POO-450 U4)', () => {
     expect(withinMax.changes.length).toBe(3)
   })
 
+  it('review P1-3: ops COMPOSE — whole-file sees the anchored op result (and vice versa)', () => {
+    const text = 'Title here\nbody A\nfoot A\n'
+    // A two-op batch: first the anchored title rename, then the rule edit.
+    // The old whole-file searched the ORIGINAL content and dropped op 1
+    // from the output while still reporting it applied.
+    const result = outcome(text, [
+      op({ kind: 'text', line: 1, col: 1 }, 'Title here', 'Title now'),
+      op({ kind: 'whole-file' }, 'A', 'B'),
+    ])
+    expect(result.notDone.length).toBe(0)
+    expect(result.output).toBe('Title now\nbody B\nfoot B\n')
+    expect(result.changes.length).toBe(3)
+    expect(result.changes[0].before).toBe('Title here')
+    // Two whole-file ops in one batch also compose (op 2 runs on op 1's
+    // output — here a disjoint find keeps the counts clean).
+    const two = outcome('v1 v1\nx\n', [op({ kind: 'whole-file' }, 'v1', 'v2'), op({ kind: 'whole-file' }, 'x', 'y')])
+    expect(two.output).toBe('v2 v2\ny\n')
+    expect(two.changes.length).toBe(3)
+  })
+
+  it('review P1-3: a CROSS-LINE find is located on the joined text and replaced', () => {
+    const text = 'alpha\nbeta target\ngamma\ndelta\n'
+    // A two-line selection the old per-line matcher answered anchor_not_found for.
+    const result = outcome(text, [op({ kind: 'text', line: 2, col: 6 }, 'beta target\ngamma', 'REPLACED')])
+    expect(result.notDone.length).toBe(0)
+    expect(result.output).toBe('alpha\nREPLACED\ndelta\n')
+    expect(result.changes.length).toBe(1)
+    expect(result.changes[0].before).toBe('beta target\ngamma')
+    expect(result.changes[0].after).toBe('REPLACED')
+    // The record anchors the match start in the EDITED text (line 2, col 1 —
+    // the find begins there).
+    expect(result.changes[0].anchor).toEqual({ kind: 'text', line: 2, col: 1 })
+    // A replacement spanning lines also works.
+    const multi = outcome('one\ntwo\nthree\n', [op({ kind: 'text', line: 1, col: 1 }, 'one\ntwo', 'X\nY\nZ')])
+    expect(multi.output).toBe('X\nY\nZ\nthree\n')
+    // A multi-line find beyond the ±drift window (distance 7 lines) is
+    // refused honestly.
+    const long = ['l1 alpha', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'l8 beta'].join('\n')
+    const miss = outcome(long, [op({ kind: 'text', line: 8, col: 1 }, 'l1 alpha', 'x')])
+    expect(miss.changes.length).toBe(0)
+    expect(miss.notDone[0].reason).toBe('anchor_not_found')
+    expect(miss.output).toBe(long)
+  })
+
   it('marks style/value sets unsupported and leaves text ops intact', () => {
     const styled = outcome(SAMPLE, [
       { anchor: { kind: 'text', line: 1, col: 1 }, find: 'first', set: { bold: true } } as never,

@@ -280,4 +280,117 @@ bunDescribe('applyEdits dispatch (POO-450 U4)', () => {
     expect(result.result.notDone[0].reason).toBe('unsupported')
     expect(result.result.notDone[0].detail).toContain('does not match the xlsx file')
   })
+
+  /* ---------------------------------------------------------------- */
+  /* review P1-5: the engine output is validated + shaped BEFORE write */
+  /* ---------------------------------------------------------------- */
+
+  /** A stub engine script dir replaces POLO_AI_SCRIPTS for these cases. */
+  const STUB_DIR = mkdtempSync(join(tmpdir(), 'polo450-stub-engine-'))
+  const REAL_SCRIPTS = process.env.POLO_AI_SCRIPTS
+
+  function stubEngine(stdoutLine: string, preSleep = 0): void {
+    const { writeFileSync: write } = require('fs') as typeof import('fs')
+    write(join(STUB_DIR, 'office_edit_at.py'), [
+      'import sys, json, time, zipfile',
+      `request = json.loads(sys.stdin.read())`,
+      `time.sleep(${preSleep})`,
+      `with zipfile.ZipFile(request["outPath"], "w") as z:`,
+      `    z.writestr("stub.txt", "stub")`,
+      `sys.stdout.write(${JSON.stringify(stdoutLine)})`,
+      '',
+    ].join('\n'), 'utf-8')
+    process.env.POLO_AI_SCRIPTS = STUB_DIR
+  }
+
+  it('review P1-5: notDone entries re-attach the op point (engine keeps _editIndex)', async () => {
+    stubEngine(JSON.stringify({
+      changes: [],
+      notDone: [
+        { _editIndex: 0, reason: 'anchor_not_found', detail: 'stub miss A' },
+        { _editIndex: 1, reason: 'anchor_not_found', detail: 'stub miss B' },
+      ],
+    }))
+    const office = await fileEdit({
+      op: 'applyEdits',
+      path: join(WORK, 'book.xlsx'),
+      edits: [
+        { anchor: { kind: 'xlsx', sheetName: 'Sheet1', range: 'A1' }, find: '2026', set: { text: '2027' }, point: '改年份' },
+        { anchor: { kind: 'xlsx', sheetName: 'Sheet1', range: 'B1' }, set: { value: 42 }, point: '改数值' },
+      ],
+      reason: 'undo',
+    })
+    expect(office.result.status).toBe('nothing-to-do')
+    expect(office.result.notDone.length).toBe(2)
+    // THE point rode back through the engine's kept `_editIndex` — the old
+    // merged() popped it and every entry answered point-less (which made
+    // undo bookkeeping mark FAILED rows as undone).
+    expect(office.result.notDone[0].point).toBe('改年份')
+    expect(office.result.notDone[1].point).toBe('改数值')
+    process.env.POLO_AI_SCRIPTS = REAL_SCRIPTS
+  })
+
+  it('review P1-5: a malformed engine record answers failed(engine-error) and the FILE IS NOT WRITTEN', async () => {
+    const xlsx = join(WORK, 'book.xlsx')
+    const beforeBytes = readFileSync(xlsx)
+    stubEngine(JSON.stringify({
+      changes: [{
+        _editIndex: 0,
+        anchor: { kind: 'xlsx', sheetName: 'Sheet1', range: 'A1' },
+        before: 'old', after: 'new',
+        op: 'bogus-not-an-op', // fails the FileEditChangeRecord zod shape
+        locate: { sheetName: 'Sheet1', cell: 'A1' },
+      }],
+      notDone: [],
+    }))
+    const result = await fileEdit({
+      op: 'applyEdits',
+      path: xlsx,
+      edits: [{ anchor: { kind: 'xlsx', sheetName: 'Sheet1', range: 'A1' }, find: '2026', set: { text: '2027' } }],
+      reason: 'undo',
+    })
+    expect(result.result.status).toBe('failed')
+    if (result.result.status === 'failed') expect(result.result.reason).toBe('engine-error')
+    // NOT A SINGLE BYTE touched — the validation gate is BEFORE the write.
+    expect(readFileSync(xlsx).equals(beforeBytes)).toBe(true)
+    process.env.POLO_AI_SCRIPTS = REAL_SCRIPTS
+  })
+
+  it('review P1-4: the office write carries the DESCRIBED rev — an edit racing the engine conflicts', async () => {
+    const xlsx = join(WORK, 'book-race.xlsx')
+    const { zipSync, strToU8 } = await import('fflate')
+    const bytes = zipSync({ 'a.xml': strToU8('<a/>') })
+    writeFileSync(xlsx, bytes)
+    const crypto = await import('crypto')
+    const revAt = (p: string): string => crypto.createHash('sha256').update(readFileSync(p)).digest('hex')
+    const revBefore = revAt(xlsx)
+    // The stub engine sleeps mid-run; the file changes UNDER it (the
+    // ≤120s office run is exactly this window in production).
+    stubEngine(JSON.stringify({
+      changes: [{
+        _editIndex: 0,
+        anchor: { kind: 'xlsx', sheetName: 'Sheet1', range: 'A1' },
+        before: 'old', after: 'new',
+        op: 'replace-text',
+        locate: { sheetName: 'Sheet1', cell: 'A1' },
+      }],
+      notDone: [],
+    }), 0.4)
+    const pending = fileEdit({
+      op: 'applyEdits',
+      path: xlsx,
+      edits: [{ anchor: { kind: 'xlsx', sheetName: 'Sheet1', range: 'A1' }, find: 'old', set: { text: 'new' } }],
+      reason: 'undo',
+    })
+    await new Promise((r) => setTimeout(r, 150))
+    const external = Buffer.from(zipSync({ 'a.xml': strToU8('<changed/>') }))
+    writeFileSync(xlsx, external) // someone else edits while the engine runs
+    const result = await pending
+    process.env.POLO_AI_SCRIPTS = REAL_SCRIPTS
+    expect(result.result.status).toBe('conflict')
+    if (result.result.status === 'conflict') expect(result.result.currentRev).toBe(revAt(xlsx))
+    expect(revAt(xlsx)).not.toBe(revBefore)
+    // The raced write did NOT clobber the concurrent edit.
+    expect(readFileSync(xlsx).equals(external)).toBe(true)
+  })
 })

@@ -40,6 +40,87 @@ export const FILE_HISTORY_LIMITS = {
   readCapBytes: 10 * 1024 * 1024,
 } as const
 
+/**
+ * POO-450 review P3: the GLOBAL budget. The per-file caps left the store
+ * root itself unbounded (10k files × 200MB each is still unbounded); the
+ * oldest-touched files are shrunk to their newest snapshot until the root
+ * is back under `totalBytes`. Checked at most once per `checkIntervalMs`
+ * (a full walk is O(files), never on the write hot path more than that).
+ */
+export const FILE_HISTORY_GLOBAL_LIMITS = {
+  totalBytes: 1024 * 1024 * 1024,
+  checkIntervalMs: 60 * 60 * 1000,
+} as const
+
+let lastGlobalPruneAt = 0
+
+function globalHistoryTotals(): Array<{ dir: string; totalBytes: number; lastSavedAt: number }> {
+  const totals: Array<{ dir: string; totalBytes: number; lastSavedAt: number }> = []
+  let shards: string[]
+  try {
+    shards = readdirSync(HISTORY_ROOT)
+  } catch {
+    return totals
+  }
+  for (const shard of shards) {
+    let dirs: string[]
+    try {
+      dirs = readdirSync(join(HISTORY_ROOT, shard))
+    } catch {
+      continue
+    }
+    for (const name of dirs) {
+      const dir = join(HISTORY_ROOT, shard, name)
+      const index = readIndex(dir)
+      if (index.entries.length === 0) continue
+      totals.push({
+        dir,
+        totalBytes: index.entries.reduce((sum, e) => sum + e.sizeBytes, 0),
+        lastSavedAt: index.entries[index.entries.length - 1]!.savedAt,
+      })
+    }
+  }
+  return totals
+}
+
+/**
+ * POO-450 review P3: the global prune — oldest-touched file histories are
+ * reduced to their NEWEST snapshot only (the change-before-first-write and
+ * the current bytes are what restore needs least-badly), until the whole
+ * store is back under the cap. Best-effort and throttled; `options` lets
+ * tests force a run with a tiny cap.
+ */
+export function pruneFileHistoryGlobalIfDue(
+  now = Date.now(),
+  options: { force?: boolean; capBytes?: number } = {},
+): boolean {
+  if (!options.force && now - lastGlobalPruneAt < FILE_HISTORY_GLOBAL_LIMITS.checkIntervalMs) return false
+  lastGlobalPruneAt = now
+  const cap = options.capBytes ?? FILE_HISTORY_GLOBAL_LIMITS.totalBytes
+  try {
+    const totals = globalHistoryTotals()
+    let total = totals.reduce((sum, t) => sum + t.totalBytes, 0)
+    if (total <= cap) return true
+    const victims = [...totals].filter((t) => t.totalBytes > 0).sort((a, b) => a.lastSavedAt - b.lastSavedAt)
+    for (const victim of victims) {
+      if (total <= cap) break
+      withCrossProcessFileLockSync(LOCK_DIR, () => {
+        const index = readIndex(victim.dir)
+        if (index.entries.length <= 1) return
+        const newest = index.entries[index.entries.length - 1]!
+        const next: FileHistoryIndex = { version: INDEX_VERSION, entries: [newest], currentId: newest.id }
+        total -= index.entries.reduce((sum, e) => sum + e.sizeBytes, 0) - newest.sizeBytes
+        writeIndex(victim.dir, next)
+        pruneUnreferencedBlobs(victim.dir, next)
+      })
+    }
+    return true
+  } catch {
+    // The budget is best-effort — never fail a history write for it.
+    return false
+  }
+}
+
 const HISTORY_ROOT = join(CONFIG_DIR, 'file-history')
 const LOCK_DIR = join(HISTORY_ROOT, '.transaction.lock')
 const INDEX_VERSION = 1
@@ -130,6 +211,9 @@ export interface RecordFileHistoryInput {
   realPath: string
   content: Buffer
   reason: FileEditReason
+  /** POO-450 review P3: the caller marks the file's FIRST snapshot (the
+   * write pipeline checks the index before the pre-change snapshot). */
+  initial?: boolean
   savedAt?: number
   origin?: FileEditOrigin
   toolUseId?: string
@@ -166,6 +250,7 @@ export function recordFileHistory(input: RecordFileHistoryInput): RecordFileHist
     const id = `${savedAt.toString(36)}-${blob.slice(0, 12)}`
     const entry: FileHistoryEntryInternal = {
       id, savedAt, blob, sizeBytes, reason: input.reason,
+      ...(input.initial ? { initial: true } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
     }
@@ -180,7 +265,12 @@ export function recordFileHistory(input: RecordFileHistoryInput): RecordFileHist
     pruneUnreferencedBlobs(dir, next)
     return { id: entry.id, blob, deduped: false }
   }
-  return withCrossProcessFileLockSync(LOCK_DIR, run)
+  const result = withCrossProcessFileLockSync(LOCK_DIR, run)
+  // POO-450 review P3: the GLOBAL budget check rides after the per-file
+  // write (throttled to once/hour; runs OUTSIDE this file's transaction
+  // lock so it can take the lock per victim).
+  pruneFileHistoryGlobalIfDue()
+  return result
 }
 
 export interface FileHistoryListResult {

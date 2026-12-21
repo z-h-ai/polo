@@ -9,10 +9,14 @@
  * Rules (plan mechanism 2 + interface A):
  * - `text` anchor: validate the selection's find text at (line, col),
  *   tolerating a ±5 line drift; the record anchors the position actually
- *   edited (1-based).
+ *   edited (1-based). A find that spans lines is located on the JOINED
+ *   current text (review P1-3 — the old line-by-line matcher answered
+ *   `anchor_not_found` for every cross-line selection).
  * - `whole-file`: replace every occurrence of `find`, at most `max`
  *   (default 200, schema caps at 200); beyond that the op is refused with
- *   `too_many_matches` and NOTHING changes.
+ *   `too_many_matches` and NOTHING changes. Ops COMPOSE: whole-file sees
+ *   the text shaped by the previous ops of the same batch (review P1-3 —
+ *   it used to search the original content and silently drop them).
  * - Style/value sets have no representation in plain text → `unsupported`.
  * - An op that fails validation never touches the file — only applied ops
  *   shape the output.
@@ -89,6 +93,9 @@ export function applyTextEdits(content: string, edits: FileEditOp[], options: Ap
 
   let lines = content.split('\n')
   let mutated = false
+  // Review P1-3: ops compose — every op (anchored AND whole-file) reads the
+  // text AS SHAPED BY THE PREVIOUS OPS, never the original input.
+  const currentText = (): string => lines.join('\n')
 
   for (const op of edits) {
     const styleKeys = unsupportedSetKeys(op)
@@ -129,16 +136,17 @@ export function applyTextEdits(content: string, edits: FileEditOp[], options: Ap
 
   function applyWholeFile(op: FileEditOp, replacement: string): void {
     const max = op.max ?? TEXT_EDIT_LIMITS.wholeFileDefaultMax
-    const { find } = op
-    const first = content.indexOf(find!)
+    const find = op.find!
+    const text = currentText()
+    const first = text.indexOf(find)
     if (first < 0) {
       notDone.push(notDoneEntry(op, 'anchor_not_found', 'find does not occur in the file'))
       return
     }
-    // Count non-overlapping occurrences on the ORIGINAL content.
+    // Count non-overlapping occurrences on the CURRENT text.
     let count = 0
     for (let at = first; at >= 0; count++) {
-      at = content.indexOf(find!, at + find!.length)
+      at = text.indexOf(find, at + find.length)
     }
     if (count > max) {
       notDone.push(notDoneEntry(op, 'too_many_matches', `${count} occurrences exceed the cap of ${max}`))
@@ -146,14 +154,14 @@ export function applyTextEdits(content: string, edits: FileEditOp[], options: Ap
     }
     let out = ''
     let read = 0
-    for (let at = first; at >= 0; at = content.indexOf(find!, at + find!.length)) {
-      out += content.slice(read, at) + replacement
-      read = at + find!.length
+    for (let at = first; at >= 0; at = text.indexOf(find, at + find.length)) {
+      out += text.slice(read, at) + replacement
+      read = at + find.length
       const matchStart = out.length - replacement.length
       const { line, col } = lineColOf(out, matchStart)
-      changes.push(finalize(op, { kind: 'text', line, col }, find!, replacement, { line }))
+      changes.push(finalize(op, { kind: 'text', line, col }, find, replacement, { line }))
     }
-    out += content.slice(read)
+    out += text.slice(read)
     lines = out.split('\n')
     mutated = true
   }
@@ -163,6 +171,13 @@ export function applyTextEdits(content: string, edits: FileEditOp[], options: Ap
   function applyAnchored(op: FileEditOp, replacement: string): void {
     const { line: hintLine, col } = op.anchor.kind === 'text' ? op.anchor : { line: 1, col: 1 }
     const find = op.find!
+    // Review P1-3: a find that spans lines (or a replacement that does) can
+    // never match inside one line — locate it on the JOINED current text
+    // instead (the line anchor stays an approximation, drift window kept).
+    if (find.includes('\n') || replacement.includes('\n')) {
+      applySpanned(op, hintLine, col, find, replacement)
+      return
+    }
     const lineAt = (n: number): string | null => (n >= 1 && n <= lines.length ? lines[n - 1] : null)
 
     // 1. exact position (the selection's own line/col)
@@ -186,6 +201,56 @@ export function applyTextEdits(content: string, edits: FileEditOp[], options: Ap
       return
     }
     notDone.push(notDoneEntry(op, 'anchor_not_found', `find not present within ±${TEXT_EDIT_LIMITS.driftLines} lines of ${hintLine}:${col}`))
+  }
+
+  /** Multi-line find/replacement, located on the joined current text within
+   * the same ±drift window. The record anchors the match's START in the
+   * EDITED text (same convention as single-line ops). */
+  function applySpanned(op: FileEditOp, hintLine: number, col: number, find: string, replacement: string): void {
+    const text = currentText()
+    const offsetOfLine = (line: number): number => {
+      let offset = 0
+      for (let n = 1; n < line; n++) {
+        const at = text.indexOf('\n', offset)
+        if (at < 0) return text.length
+        offset = at + 1
+      }
+      return offset
+    }
+    const lineOfOffset = (offset: number): number => {
+      let line = 1
+      for (let i = 0; i < offset; i++) {
+        if (text.charCodeAt(i) === 10) line++
+      }
+      return line
+    }
+    // 1. exact hint position.
+    const hintOffset = offsetOfLine(hintLine) + (col - 1)
+    if (text.slice(hintOffset).startsWith(find)) {
+      applySpannedAt(op, text, hintOffset, find, replacement)
+      return
+    }
+    // 2. nearest match within the ±drift window (ties → leftmost).
+    const winStart = offsetOfLine(Math.max(1, hintLine - TEXT_EDIT_LIMITS.driftLines))
+    const winEnd = offsetOfLine(Math.min(lines.length + 1, hintLine + TEXT_EDIT_LIMITS.driftLines + 1))
+    let best: { at: number; distance: number } | null = null
+    for (let at = text.indexOf(find, winStart); at >= 0 && at < winEnd; at = text.indexOf(find, at + 1)) {
+      const distance = Math.abs(lineOfOffset(at) - hintLine)
+      if (!best || distance < best.distance) best = { at, distance }
+    }
+    if (best) {
+      applySpannedAt(op, text, best.at, find, replacement)
+      return
+    }
+    notDone.push(notDoneEntry(op, 'anchor_not_found', `multi-line find not present within ±${TEXT_EDIT_LIMITS.driftLines} lines of ${hintLine}:${col}`))
+  }
+
+  function applySpannedAt(op: FileEditOp, text: string, at: number, find: string, replacement: string): void {
+    const out = text.slice(0, at) + replacement + text.slice(at + find.length)
+    lines = out.split('\n')
+    mutated = true
+    const { line, col } = lineColOf(out, at)
+    changes.push(finalize(op, { kind: 'text', line, col }, find, replacement, { line }))
   }
 
   function applyAt(op: FileEditOp, line: number, col: number, replacement: string): void {

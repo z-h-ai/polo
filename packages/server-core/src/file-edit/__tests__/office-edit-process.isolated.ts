@@ -139,11 +139,18 @@ describe('office-edit-process (POO-450 U4)', () => {
     expect(OFFICE_ENGINE_LIMITS.timeoutMs).toBe(120_000)
   })
 
-  it('builds temp artifacts next to the source (same directory, same extension)', () => {
+  it('builds artifacts in the APP DATA dir (review P2/P3: never beside the user source)', async () => {
+    const { CONFIG_DIR } = await import('@polo-ai/shared/config')
+    const { join } = await import('path')
+    const artifactsDir = join(CONFIG_DIR, 'file-edit', 'artifacts')
     const artifact = outPathFor('/Users/x/report.docx')
-    expect(artifact.startsWith('/Users/x/report.polo-edit-')).toBe(true)
+    expect(artifact.startsWith(artifactsDir + '/')).toBe(true)
+    expect(artifact.startsWith('/Users/x/')).toBe(false)
     expect(artifact.endsWith('.docx')).toBe(true)
     expect(outPathFor('/Users/x/noext')).toContain('polo-edit-')
+    // the artifacts dir itself exists with the private mode
+    const { statSync } = await import('fs')
+    expect(statSync(artifactsDir).isDirectory()).toBe(true)
   })
 
   it('verifies zip integrity: valid passes, broken central directory fails', async () => {

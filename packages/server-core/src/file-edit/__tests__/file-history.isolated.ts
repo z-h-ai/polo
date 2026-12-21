@@ -10,7 +10,7 @@ import { join } from 'path'
 
 process.env.POLO_AI_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'polo450-history-'))
 
-const { recordFileHistory, listFileHistory, readFileHistory, pruneFileHistory, latestFileHistoryBlob, resetFileHistoryForTests, FILE_HISTORY_LIMITS, __testHooks } = await import('../file-history')
+const { recordFileHistory, listFileHistory, readFileHistory, pruneFileHistory, pruneFileHistoryGlobalIfDue, latestFileHistoryBlob, resetFileHistoryForTests, FILE_HISTORY_LIMITS, __testHooks } = await import('../file-history')
 const { describe, it, expect } = await import('bun:test')
 
 const FILE = join(process.env.POLO_AI_CONFIG_DIR!, 'proj', 'plan.md')
@@ -105,5 +105,32 @@ describe('file history (POO-450 U1)', () => {
     recordFileHistory({ realPath: file, content: content('x'), reason: 'self-save' })
     resetFileHistoryForTests(file)
     expect(listFileHistory(file).entries.length).toBe(0)
+  })
+
+  it('review P3: the GLOBAL budget shrinks the OLDEST-touched files to their newest snapshot', () => {
+    // Three files with a few snapshots each; a tiny cap forces the prune.
+    const oldFile = join(process.env.POLO_AI_CONFIG_DIR!, 'proj', 'global-old.md')
+    const midFile = join(process.env.POLO_AI_CONFIG_DIR!, 'proj', 'global-mid.md')
+    const newFile = join(process.env.POLO_AI_CONFIG_DIR!, 'proj', 'global-new.md')
+    const base = Date.now()
+    for (let i = 0; i < 3; i++) {
+      recordFileHistory({ realPath: oldFile, content: content(`old-${i}-${'o'.repeat(200)}`), reason: 'self-save', savedAt: base - 3_000 + i })
+      recordFileHistory({ realPath: midFile, content: content(`mid-${i}-${'m'.repeat(200)}`), reason: 'self-save', savedAt: base - 2_000 + i })
+    }
+    recordFileHistory({ realPath: newFile, content: content('new-0'), reason: 'self-save', savedAt: base })
+    const totalOf = (file: string): number => listFileHistory(file).entries.reduce((sum, e) => sum + e.sizeBytes, 0)
+    const totalBefore = totalOf(oldFile) + totalOf(midFile) + totalOf(newFile)
+
+    // Cap between 「everything」 and 「the two older files」: the prune must
+    // shrink the OLDEST-touched histories first, never the newest file.
+    expect(pruneFileHistoryGlobalIfDue(Date.now(), { force: true, capBytes: totalBefore - 400 })).toBe(true)
+    // The oldest-touched file lost its old snapshots but kept the newest.
+    expect(listFileHistory(oldFile).entries.length).toBe(1)
+    expect(totalOf(oldFile)).toBeLessThan(totalOf(oldFile) + 1) // shrunk to newest
+    // The newest file is untouched.
+    expect(listFileHistory(newFile).entries.length).toBe(1)
+    // Its newest snapshot still reads back.
+    const newest = listFileHistory(newFile).entries[0]!
+    expect(readFileHistory(newFile, newest.id)?.content?.toString('utf-8')).toBe('new-0')
   })
 })

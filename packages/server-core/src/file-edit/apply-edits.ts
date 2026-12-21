@@ -21,13 +21,19 @@
  * refused / conflict / grant-required / io-error pass through unchanged.
  */
 
-import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs'
 import { basename } from 'node:path'
+import { z } from 'zod'
 import type {
   FileEditApplyResult,
   FileEditChangeRecord,
   FileEditNotDone,
   FileEditRequest,
+} from '@polo-ai/shared/protocol'
+import {
+  FileEditAnchorSchema,
+  FileEditChangeRecordSchema,
+  FileEditNotDoneSchema,
 } from '@polo-ai/shared/protocol'
 import { runOfficeEditEngine, outPathFor, OFFICE_ENGINE_LIMITS, type RawOfficeChange } from './office-edit-process'
 import { applyTextEdits } from './text-edit-at'
@@ -43,23 +49,33 @@ type ApplyEditsRequest = Extract<FileEditRequest, { op: 'applyEdits' }>
 type OfficeEditOp = ApplyEditsRequest['edits'][number]
 
 const OFFICE_EXTENSIONS = new Set(['.pptx', '.docx', '.xlsx'])
-/** The engine contract: each emitted record carries its input-op index. */
+/** The engine contract: each emitted record carries its input-op index
+ * (kept in the output since review P1-5 — it is what re-attaches `point`). */
 interface IndexedRaw extends RawOfficeChange {
   _editIndex: number
 }
 
 export async function applyEditsTo(request: ApplyEditsRequest, ctx: WritePipelineContext): Promise<FileEditApplyResult> {
   // Existence + regular file first: the engines need a readable source.
+  // Review P3: the ENGINES and pipeline receive the validated REAL path —
+  // the raw request.path is only a hint (symlinks must not split the
+  // engine's read target from the pipeline's write target).
+  let realPath: string
+  try {
+    realPath = realpathSync.native(request.path)
+  } catch {
+    return { status: 'refused', reason: 'missing' }
+  }
   let st
   try {
-    st = statSync(request.path)
+    st = statSync(realPath)
   } catch {
     return { status: 'refused', reason: 'missing' }
   }
   if (!st.isFile()) return { status: 'refused', reason: 'not-regular-file' }
 
-  const extension = extensionOf(request.path)
-  const described = await describeFile(request.path, ctx)
+  const extension = extensionOf(realPath)
+  const described = await describeFile(realPath, ctx)
 
   // Concurrency pre-check (the write re-checks for TOCTOU after the engine).
   if (request.baseRev && described.rev && request.baseRev !== described.rev) {
@@ -68,20 +84,20 @@ export async function applyEditsTo(request: ApplyEditsRequest, ctx: WritePipelin
   const originKey = request.origin?.toolUseId ?? request.reason
 
   if (OFFICE_EXTENSIONS.has(extension)) {
-    return await applyOfficeEdits(request, ctx, originKey)
+    return await applyOfficeEdits(request, realPath, ctx, originKey)
   }
   if (extension === '.pdf') {
     return pdfNotDone(request, described.rev)
   }
-  return await applyTextRoute(request, ctx, originKey)
+  return await applyTextRoute(request, realPath, ctx, originKey)
 }
 
 /* ------------------------------------------------------------------ */
 /* text route                                                          */
 /* ------------------------------------------------------------------ */
 
-async function applyTextRoute(request: ApplyEditsRequest, ctx: WritePipelineContext, originKey: string): Promise<FileEditApplyResult> {
-  const read = await readTextFile(request.path, ctx)
+async function applyTextRoute(request: ApplyEditsRequest, realPath: string, ctx: WritePipelineContext, originKey: string): Promise<FileEditApplyResult> {
+  const read = await readTextFile(realPath, ctx)
   if (read.status === 'failed') {
     if (read.reason === 'out-of-scope' || read.reason === 'sensitive' || read.reason === 'missing' || read.reason === 'not-regular-file') {
       return { status: 'refused', reason: read.reason }
@@ -96,7 +112,7 @@ async function applyTextRoute(request: ApplyEditsRequest, ctx: WritePipelineCont
   }
   const written = await writeTextFile(
     {
-      path: request.path,
+      path: realPath,
       content: outcome.output,
       baseRev: request.baseRev ?? read.rev,
       eol: read.eol,
@@ -127,12 +143,12 @@ function pdfNotDone(request: ApplyEditsRequest, rev: string | null): FileEditApp
 /* office route                                                        */
 /* ------------------------------------------------------------------ */
 
-async function applyOfficeEdits(request: ApplyEditsRequest, ctx: WritePipelineContext, originKey: string): Promise<FileEditApplyResult> {
-  const described = await describeFile(request.path, ctx)
+async function applyOfficeEdits(request: ApplyEditsRequest, realPath: string, ctx: WritePipelineContext, originKey: string): Promise<FileEditApplyResult> {
+  const described = await describeFile(realPath, ctx)
   if (described.sizeBytes > OFFICE_ENGINE_LIMITS.fileCapBytes) {
     return { status: 'failed', reason: 'too-large' }
   }
-  const format = extensionOf(request.path).slice(1) // pptx | docx | xlsx
+  const format = extensionOf(realPath).slice(1) // pptx | docx | xlsx
 
   // Cross-format anchors are refused up front; they never reach the engine.
   const notDone: FileEditNotDone[] = []
@@ -154,10 +170,10 @@ async function applyOfficeEdits(request: ApplyEditsRequest, ctx: WritePipelineCo
     return { status: 'nothing-to-do', rev: described.rev, changes: [], notDone }
   }
 
-  const artifact = outPathFor(request.path)
+  const artifact = outPathFor(realPath)
   try {
     const result = await runOfficeEditEngine({
-      file: request.path,
+      file: realPath,
       edits: engineEdits.map(({ edit }) => edit),
       outPath: artifact,
       timeoutMs: OFFICE_ENGINE_LIMITS.timeoutMs,
@@ -168,17 +184,36 @@ async function applyOfficeEdits(request: ApplyEditsRequest, ctx: WritePipelineCo
       return { status: 'failed', reason: result.failure.reason }
     }
 
-    const engineChanges = result.outcome.changes as unknown as (IndexedRaw & { _editIndex: number })[]
+    // Review P1-5: validate + reshape the WHOLE engine output BEFORE any
+    // write — the engine keeps `_editIndex` on every record (merged() no
+    // longer pops it), so `point` re-attaches from the originating op, and
+    // a malformed batch answers failed('engine-error') with the FILE
+    // UNTOUCHED (the old shape-after-write ordering could leave the file
+    // changed while the tool reported an error and no change set).
+    const engineChanges = result.outcome.changes as unknown as IndexedRaw[]
     const engineNotDone = result.outcome.notDone as unknown as { _editIndex: number; reason: FileEditNotDone['reason']; detail?: string }[]
-
-    if (engineChanges.length === 0) {
-      if (!described.rev) return { status: 'refused', reason: 'missing' }
-      return {
-        status: 'nothing-to-do',
-        rev: described.rev,
-        changes: [],
-        notDone: mergeOfficeNotDone(engineNotDone, engineEdits, notDone),
+    const changes: FileEditChangeRecord[] = []
+    for (const [position, raw] of engineChanges.entries()) {
+      const shaped = finalizeOfficeChange(raw, `${originKey}:${position + 1}`)
+      const parsed = FileEditChangeRecordSchema.safeParse(shaped)
+      if (!parsed.success) {
+        ctx.logger?.error?.('[file-edit] office engine produced a malformed change record:', JSON.stringify(parsed.error.issues).slice(0, 400))
+        return { status: 'failed', reason: 'engine-error' }
       }
+      changes.push(parsed.data)
+    }
+    const mergedNotDone = mergeOfficeNotDone(engineNotDone, engineEdits, notDone)
+    for (const entry of mergedNotDone) {
+      const parsed = FileEditNotDoneSchema.safeParse(entry)
+      if (!parsed.success) {
+        ctx.logger?.error?.('[file-edit] office engine produced a malformed notDone entry:', JSON.stringify(parsed.error.issues).slice(0, 400))
+        return { status: 'failed', reason: 'engine-error' }
+      }
+    }
+
+    if (changes.length === 0) {
+      if (!described.rev) return { status: 'refused', reason: 'missing' }
+      return { status: 'nothing-to-do', rev: described.rev, changes: [], notDone: mergedNotDone }
     }
     if (!existsSync(artifact)) {
       ctx.logger?.error?.('[file-edit] office engine reported changes but wrote no artifact:', artifact)
@@ -191,16 +226,18 @@ async function applyOfficeEdits(request: ApplyEditsRequest, ctx: WritePipelineCo
     }
     const written = await writeBinaryFile(
       {
-        path: request.path,
+        path: realPath,
         content,
-        baseRev: request.baseRev ?? undefined,
+        // Review P1-4: the office route defaults its CAS token to the
+        // revision it DESCRIBED — same as the text route — so a concurrent
+        // edit during the ≤120s engine run conflicts instead of overwriting.
+        baseRev: request.baseRev ?? described.rev ?? undefined,
         reason: request.reason,
         origin: request.origin,
       },
       ctx,
     )
-    const changes = engineChanges.map((raw, position) => finalizeOfficeChange(raw, `${originKey}:${position + 1}`))
-    return mapWritten(written, changes, mergeOfficeNotDone(engineNotDone, engineEdits, notDone))
+    return mapWritten(written, changes, mergedNotDone)
   } finally {
     try {
       if (existsSync(artifact)) unlinkSync(artifact)
@@ -226,12 +263,17 @@ function mergeOfficeNotDone(
   return merged
 }
 
-function finalizeOfficeChange(raw: IndexedRaw, id: string): FileEditChangeRecord {
+/** The engine's anchor output, validated before it rides a change record. */
+const EngineAnchorShape = FileEditAnchorSchema
+
+function finalizeOfficeChange(raw: IndexedRaw, id: string): FileEditChangeRecord | null {
+  const anchor = EngineAnchorShape.safeParse(raw.anchor)
+  if (!anchor.success) return null
   const before = capText(raw.before)
   const after = capText(raw.after)
   const record: FileEditChangeRecord = {
     id,
-    anchor: raw.anchor as FileEditChangeRecord['anchor'],
+    anchor: anchor.data,
     before: before.text,
     after: after.text,
     op: raw.op,
@@ -239,6 +281,7 @@ function finalizeOfficeChange(raw: IndexedRaw, id: string): FileEditChangeRecord
   }
   if (raw.styleBefore) record.styleBefore = raw.styleBefore as FileEditChangeRecord['styleBefore']
   if (raw.styleAfter) record.styleAfter = raw.styleAfter as FileEditChangeRecord['styleAfter']
+  if (raw.valueBefore !== undefined) record.valueBefore = raw.valueBefore as FileEditChangeRecord['valueBefore']
   if (before.truncated || after.truncated) record.truncated = true
   return record
 }

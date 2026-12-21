@@ -20,8 +20,9 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { CONFIG_DIR } from '@polo-ai/shared/config'
 
 /** One edit, as the renderer/schema defines it (validated upstream). */
 export interface OfficeEngineEdit {
@@ -42,6 +43,9 @@ export interface RawOfficeChange {
   locate: Record<string, unknown>
   styleBefore?: Record<string, unknown>
   styleAfter?: Record<string, unknown>
+  /** POO-450 review P2: the ORIGINAL cell value with its JSON type — the
+   * undo inverse needs the number/boolean, not the display string. */
+  valueBefore?: string | number | boolean
 }
 
 export interface RawOfficeNotDone {
@@ -202,15 +206,36 @@ export async function runOfficeEditEngine(input: RunOfficeEngineInput): Promise<
     const child = spawn(runtime.command, [...runtime.argsPrefix, script], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      // POSIX: lead your own process GROUP so the timeout can kill the
+      // engine's whole tree (uv spawns the python child — killing only uv
+      // used to orphan python, which kept writing the artifact). Windows
+      // has no process groups; the detached flag is a no-op there and the
+      // kill falls back to the direct child (a known limitation, recorded
+      // here and in the review report).
+      detached: process.platform !== 'win32',
     })
-    let stdout = ''
+    // Review P2: accumulate raw BUFFERS and decode ONCE — per-chunk
+    // `toString('utf8')` mangled CJK change records split across chunk
+    // boundaries, and those strings are exactly what the undo anchors on.
+    const stdoutChunks: Buffer[] = []
     let stderr = ''
     let stdoutBytes = 0
     let settled = false
+    const killEngineTree = (): void => {
+      try {
+        if (process.platform !== 'win32' && child.pid) {
+          process.kill(-child.pid, 'SIGKILL') // negative pid = the group
+          return
+        }
+      } catch {
+        /* fall through to the direct kill */
+      }
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+    }
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
-      child.kill('SIGKILL')
+      killEngineTree()
       resolveResult({ ok: false, failure: { reason: 'engine-timeout', detail: `engine exceeded ${OFFICE_ENGINE_LIMITS.timeoutMs}ms` } })
     }, input.timeoutMs ?? OFFICE_ENGINE_LIMITS.timeoutMs)
 
@@ -220,12 +245,12 @@ export async function runOfficeEditEngine(input: RunOfficeEngineInput): Promise<
         if (!settled) {
           settled = true
           clearTimeout(timer)
-          child.kill('SIGKILL')
+          killEngineTree()
           resolveResult({ ok: false, failure: { reason: 'engine-error', detail: 'engine stdout exceeded the cap' } })
         }
         return
       }
-      stdout += chunk.toString('utf8')
+      stdoutChunks.push(chunk)
     })
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderr.length < 4000) stderr += chunk.toString('utf8')
@@ -244,6 +269,7 @@ export async function runOfficeEditEngine(input: RunOfficeEngineInput): Promise<
         resolveResult({ ok: false, failure: { reason: 'engine-error', detail: stderr.trim().slice(-2000) || `engine exited with ${code}` } })
         return
       }
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
       try {
         const parsed = JSON.parse(stdout) as OfficeEngineOutcome
         if (!Array.isArray(parsed.changes) || !Array.isArray(parsed.notDone)) {
@@ -263,10 +289,35 @@ export async function runOfficeEditEngine(input: RunOfficeEngineInput): Promise<
   })
 }
 
-/** Temp artifact next to the source so the pipeline's rename stays on one device. */
+/**
+ * The engine artifact lands in the APP DATA dir (`CONFIG_DIR/file-edit/
+ * artifacts/`), never beside the user's source file (review P2/P3: a crash
+ * mid-run used to litter the user's folder with `.polo-edit-*` residue).
+ * The pipeline does NOT rename this artifact — it reads the bytes and goes
+ * through its own atomic write — so a different filesystem is fine.
+ */
 export function outPathFor(file: string): string {
-  const dot = file.lastIndexOf('.')
-  const stem = dot > 0 ? file.slice(0, dot) : file
-  const ext = dot > 0 ? file.slice(dot) : ''
-  return `${stem}.polo-edit-${process.pid}-${Math.random().toString(16).slice(2, 8)}${ext}`
+  const artifactsDir = join(CONFIG_DIR, 'file-edit', 'artifacts')
+  try {
+    mkdirSync(artifactsDir, { recursive: true, mode: 0o700 })
+    pruneStaleArtifacts(artifactsDir)
+  } catch {
+    /* best effort — the run itself will surface a real failure */
+  }
+  const ext = (file.lastIndexOf('.') > 0 ? file.slice(file.lastIndexOf('.')) : '').toLowerCase()
+  return join(artifactsDir, `polo-edit-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}${ext}`)
+}
+
+/** Best-effort cleanup of artifacts a previous crash left behind (>24h). */
+function pruneStaleArtifacts(artifactsDir: string): void {
+  const now = Date.now()
+  for (const name of readdirSync(artifactsDir)) {
+    if (!name.startsWith('polo-edit-')) continue
+    const full = join(artifactsDir, name)
+    try {
+      if (now - statSync(full).mtimeMs > 24 * 60 * 60 * 1000) unlinkSync(full)
+    } catch {
+      /* best effort */
+    }
+  }
 }
