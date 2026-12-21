@@ -829,6 +829,25 @@ function AppShellContent({
     sessionListColumnPx: sessionListLayoutMode === 'collapsed' ? 0 : sessionListWidth + PANEL_GAP,
     chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
   })
+  // POO-434 复审 H1（第二轮）: the YIELD-BAND surfaces must not depend on the
+  // stored preference. The derivation above feeds the sidebar's REAL
+  // occupancy, so with the preference OFF it counts the column at 0 and then
+  // claims to "host" it (both-columns floor trivially clears with a
+  // zero-width sidebar) — every yield-band consumer downstream flips with the
+  // preference. Re-derive with the sidebar ASKED FOR (column pinned to its
+  // width): a width that cannot host the asked-for column is the yield band
+  // for BOTH stored sub-states, the floating layer mounts there before any
+  // preference write, and the main switch opens the overlay on the first
+  // click. The layout truth (column widths, fold verdicts, real visibility)
+  // stays on the preference-real `spaceDecision`.
+  const sidebarAskedSpaceDecision = resolveSessionListSpace({
+    shellWidth,
+    rightPaneOpen: hasRightPane,
+    rightPaneFoldable: sessionAreaOpen,
+    sidebarColumnPx: sidebarWidth + PANEL_GAP,
+    sessionListColumnPx: sessionListLayoutMode === 'collapsed' ? 0 : sessionListWidth + PANEL_GAP,
+    chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
+  })
   // 终审 P1 ①+②: the same REAL occupancy for the hard-floor and pressure-band
   // predicates — consumed AFTER the derivation (no loop): a collapsed
   // preference or a space-derived overlay form both leave the list occupying
@@ -889,14 +908,17 @@ function AppShellContent({
     && spaceDecision.sidebarColumnVisible
   // POO-434 U3 (Q16-A): the category navigation floats as an overlay exactly
   // when the navigator itself is a COLUMN and the yield chain hosts no sidebar
-  // column. The session-list overlay form (collapsed preference or space
-  // overlay) keeps the main switch in restore mode — the two overlays are
-  // mutually exclusive by this derivation, never stacked. Compact/focused own
-  // no left region at all, so they never reach the overlay either.
+  // column — measured on the sidebar-ASKED derivation (复审 H1: preference-
+  // independent, or a preference-OFF user in the yield band would neither get
+  // the floating layer nor the column). The session-list overlay form
+  // (collapsed preference or space overlay) keeps the main switch in restore
+  // mode — the two overlays are mutually exclusive by this derivation, never
+  // stacked. Compact/focused own no left region at all, so they never reach
+  // the overlay either.
   const sidebarAsOverlay = !isAutoCompact
     && !effectiveSidebarAndNavigatorHidden
     && !navigatorAsOverlay
-    && !spaceDecision.sidebarColumnVisible
+    && !sidebarAskedSpaceDecision.sidebarColumnVisible
   // POO-393 U1/U2: the POO-249 frameless wiring is retired — the TopBar is
   // permanent again, so the macOS traffic lights belong to it once more and
   // the shell's own columns never compensate for them (the per-column
@@ -1772,12 +1794,15 @@ function AppShellContent({
   // i.e. the window widened) the overlay closes and the column is back. It
   // also closes when the navigator itself becomes the floating overlay (the
   // switch reverts to restore mode) or the shell enters compact/focused modes
-  // where the switch cannot summon it.
+  // where the switch cannot summon it. The yield band reads the sidebar-ASKED
+  // derivation (复审 H1: the preference-real derivation claims a hosted column
+  // while the preference is OFF — keying the close on it would slam the
+  // overlay shut the moment it opened).
   useEffect(() => {
-    if (navigatorAsOverlay || isAutoCompact || effectiveSidebarAndNavigatorHidden || spaceDecision.sidebarColumnVisible) {
+    if (navigatorAsOverlay || isAutoCompact || effectiveSidebarAndNavigatorHidden || sidebarAskedSpaceDecision.sidebarColumnVisible) {
       setCategoryNavOverlayOpen(false)
     }
-  }, [navigatorAsOverlay, isAutoCompact, effectiveSidebarAndNavigatorHidden, spaceDecision.sidebarColumnVisible])
+  }, [navigatorAsOverlay, isAutoCompact, effectiveSidebarAndNavigatorHidden, sidebarAskedSpaceDecision.sidebarColumnVisible])
 
   // POO-221 D7: selecting a session (navigation from the floating list) closes
   // the overlay. Guarded by a prev-value ref so the effect only reacts to an
@@ -4743,15 +4768,18 @@ function AppShellContent({
                 (() => {
                   const navToggle = !isAutoCompact ? (() => {
                     // 复查 P2-2 + POO-434 U3 (Q16-A): the action matrix rides
-                    // BOTH sidebar facts — the space derivation's column
-                    // hosting (the yield-band key: navigator is a column while
-                    // the derivation hosts none, whatever the stored
-                    // preference) and the DERIVED visibility (for
+                    // BOTH sidebar facts — the sidebar-ASKED derivation's
+                    // column hosting (the yield-band key: navigator is a
+                    // column while the derivation hosts none, whatever the
+                    // stored preference — 复审 H1: the preference-real
+                    // derivation counts a 0-width column as hosted while the
+                    // preference is OFF and would land the switch in the
+                    // preference-writing ask) and the DERIVED visibility (for
                     // label/pressed). In the yield band the switch opens the
                     // category navigation overlay instead of the dead ask.
                     const toggle = resolveNavigatorToggleAction({
                       navigatorAsOverlay,
-                      derivationHostsSidebarColumn: spaceDecision.sidebarColumnVisible,
+                      derivationHostsSidebarColumn: sidebarAskedSpaceDecision.sidebarColumnVisible,
                       sidebarColumnVisible: isAssistantSidebarVisible,
                     })
                     // 复审 P3: in the overlay form with the overlay ALREADY

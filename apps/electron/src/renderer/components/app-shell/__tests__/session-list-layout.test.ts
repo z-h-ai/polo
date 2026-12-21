@@ -12,6 +12,8 @@ import {
   resolveSessionListDrag,
   resolveSessionListDragEnd,
 } from '../session-list-layout'
+import { PANEL_EDGE_INSET, PANEL_GAP } from '../panel-constants'
+import { MIN_CHAT_WIDTH, resolveSessionListSpace } from '../right-pane-layout'
 
 describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
   describe('readInitialSessionListLayoutMode — 规则 05 (Q5-A) pinned 迁移', () => {
@@ -187,9 +189,13 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
         labelKey: 'navigator.leftbar.open',
         pressed: false,
       })
-      // Derivation hosts the column + preference OFF: the plain sidebar ask
-      // (打开分类导航) — that ask CAN land (the toggle writes the stored
-      // preference and the column appears).
+      // Derivation (the sidebar-ASKED derivation AppShell feeds, 复审 H1
+      // 第二轮) hosts the column + derived visibility false (preference OFF):
+      // the plain sidebar ask — this is the WIDE-window path (the ask CAN
+      // land: the click writes the stored preference and the column appears).
+      // In the yield band the asked derivation hosts NO column, so the
+      // preference-OFF click can never reach this branch — see the
+      // 真行为 describe below for the composed resolution.
       expect(resolveNavigatorToggleAction({
         navigatorAsOverlay: false,
         derivationHostsSidebarColumn: true,
@@ -306,11 +312,15 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
 
     it('P2-2 + POO-434 U3: the main switch rides BOTH sidebar facts (derivation hosting + derived visibility), and BOTH left sashes cap at the space-derived width', async () => {
       const appShellSource = await readAppShellSource()
-      // The matrix input carries the space DERIVATION's column hosting (the
-      // yield-band key, preference-independent — H1 修正: the stored
-      // preference must NOT gate the overlay) and the DERIVED visibility
-      // (label/pressed) — 复查 P2-2 preserved.
-      expect(appShellSource).toContain('derivationHostsSidebarColumn: spaceDecision.sidebarColumnVisible,')
+      // The matrix input carries the sidebar-ASKED derivation's column hosting
+      // (the yield-band key, preference-independent — 复审 H1 第二轮: the
+      // preference-real derivation feeds the column at 0 while the preference
+      // is OFF and would claim to host it, landing the click in the
+      // preference-writing ask) and the DERIVED visibility (label/pressed) —
+      // 复查 P2-2 preserved.
+      expect(appShellSource).toContain('const sidebarAskedSpaceDecision = resolveSessionListSpace({')
+      expect(appShellSource).toContain('sidebarColumnPx: sidebarWidth + PANEL_GAP,')
+      expect(appShellSource).toContain('derivationHostsSidebarColumn: sidebarAskedSpaceDecision.sidebarColumnVisible,')
       expect(appShellSource).toContain('sidebarColumnVisible: isAssistantSidebarVisible,')
       // The preference reaches the matrix only as the visibility fallback in
       // the sidebar branch — never as the yield-band gate.
@@ -352,7 +362,10 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(appShellSource).toContain('const sidebarAsOverlay = !isAutoCompact')
       expect(appShellSource).toContain('&& !effectiveSidebarAndNavigatorHidden')
       expect(appShellSource).toContain('&& !navigatorAsOverlay')
-      expect(appShellSource).toContain('&& !spaceDecision.sidebarColumnVisible')
+      // 复审 H1 第二轮: the yield-band mount keys on the sidebar-ASKED
+      // derivation too — a preference-OFF user must get the floating layer
+      // before any preference write.
+      expect(appShellSource).toContain('&& !sidebarAskedSpaceDecision.sidebarColumnVisible')
       // The switch opens it without writing any preference (the callback body
       // has no storage write and never flips the sidebar preference or the
       // project-tab override — H1: BOTH stored sub-states open the overlay
@@ -373,7 +386,7 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       // Transient lifetime: the overlay closes the moment the yield band ends
       // (the column returns), the navigator becomes the overlay, or the shell
       // enters compact/focused modes.
-      expect(appShellSource).toContain('if (navigatorAsOverlay || isAutoCompact || effectiveSidebarAndNavigatorHidden || spaceDecision.sidebarColumnVisible) {')
+      expect(appShellSource).toContain('if (navigatorAsOverlay || isAutoCompact || effectiveSidebarAndNavigatorHidden || sidebarAskedSpaceDecision.sidebarColumnVisible) {')
       expect(appShellSource).toContain('setCategoryNavOverlayOpen(false)')
       // PanelStackContainer hosts the floating layer with the sidebar facts.
       expect(appShellSource).toContain('sidebarAsOverlay={sidebarAsOverlay}')
@@ -382,14 +395,16 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
 
     it('POO-434 复审 H1: the preference-OFF sub-state click opens the overlay and writes NOTHING (no sidebar flip, no override, no storage)', async () => {
       const appShellSource = await readAppShellSource()
-      // The matrix call feeds the DERIVATION's column hosting — the stored
-      // preference is not an input, so the preference-OFF sub-state resolves
-      // to category-overlay exactly like preference-ON.
+      // The matrix call feeds the sidebar-ASKED derivation's column hosting —
+      // the stored preference is not an input (复审 H1 第二轮: the
+      // preference-real derivation counts a 0-width column as hosted while
+      // the preference is OFF), so the preference-OFF sub-state resolves to
+      // category-overlay exactly like preference-ON.
       const callStart = appShellSource.indexOf('resolveNavigatorToggleAction({')
       expect(callStart).toBeGreaterThan(-1)
       const callBody = appShellSource.slice(callStart, appShellSource.indexOf('})', callStart))
       expect(callBody).toContain('navigatorAsOverlay,')
-      expect(callBody).toContain('derivationHostsSidebarColumn: spaceDecision.sidebarColumnVisible,')
+      expect(callBody).toContain('derivationHostsSidebarColumn: sidebarAskedSpaceDecision.sidebarColumnVisible,')
       expect(callBody).toContain('sidebarColumnVisible: isAssistantSidebarVisible,')
       // The switch's onClick dispatches category-overlay to the overlay
       // handler (the floating layer opens), sidebar to the column toggle.
@@ -431,6 +446,100 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(appShellSource).toContain('categoryNavOverlayOpenRef.current = categoryNavOverlayOpen')
       // The timer never outlives the shell (unmount cleanup).
       expect(appShellSource).toContain('if (categoryNavFocusTimerRef.current !== null) window.clearTimeout(categoryNavFocusTimerRef.current)')
+    })
+  })
+
+  describe('POO-434 复审 H1（第二轮）— 让位带真行为：真实派生 × 主开关矩阵（偏好无关）', () => {
+    // AppShell 的真实喂法（复审 H1 第二轮修复后的形态）：布局真相
+    // `spaceDecision` 按偏好喂侧栏实占；让位带判定用「假设偏好开」的
+    // `sidebarAskedSpaceDecision`（sidebarColumnPx 固定为列宽 + 间隙）。
+    // 本测试按 AppShell 字面表达式组合两个真实纯函数，钉住行为本身，
+    // 不再只靠源码字符串契约。默认列宽与 AppShell 初始值一致（220/300）。
+    const SIDEBAR_WIDTH = 220
+    const SESSION_LIST_WIDTH = 300
+    const CHROME_PX = PANEL_EDGE_INSET * 2 + PANEL_GAP
+
+    const appShellSpaceDecision = (shellWidth: number, sidebarPreferenceVisible: boolean) => resolveSessionListSpace({
+      shellWidth,
+      rightPaneOpen: false,
+      rightPaneFoldable: true,
+      sidebarColumnPx: sidebarPreferenceVisible ? SIDEBAR_WIDTH + PANEL_GAP : 0,
+      sessionListColumnPx: SESSION_LIST_WIDTH + PANEL_GAP,
+      chromePx: CHROME_PX,
+    })
+
+    const appShellAskedDecision = (shellWidth: number) => resolveSessionListSpace({
+      shellWidth,
+      rightPaneOpen: false,
+      rightPaneFoldable: true,
+      sidebarColumnPx: SIDEBAR_WIDTH + PANEL_GAP,
+      sessionListColumnPx: SESSION_LIST_WIDTH + PANEL_GAP,
+      chromePx: CHROME_PX,
+    })
+
+    const switchAction = (shellWidth: number, sidebarPreferenceVisible: boolean) => {
+      const real = appShellSpaceDecision(shellWidth, sidebarPreferenceVisible)
+      const asked = appShellAskedDecision(shellWidth)
+      const navigatorAsOverlay = isSessionListOverlayActive({
+        isAutoCompact: false,
+        isSidebarAndNavigatorHidden: false,
+        layoutMode: 'auto',
+        spaceForm: real.form,
+      })
+      // isAssistantSidebarVisible = 偏好 && 未隐藏 && 偏好真值派生的
+      // sidebarColumnVisible（AppShell 的主派生，布局真相）。
+      const realVisibility = sidebarPreferenceVisible && real.sidebarColumnVisible
+      return {
+        asked,
+        navigatorAsOverlay,
+        // 让位带浮层挂载判定（AppShell 的 sidebarAsOverlay 表达式）。
+        sidebarAsOverlay: !navigatorAsOverlay && !asked.sidebarColumnVisible,
+        toggle: resolveNavigatorToggleAction({
+          navigatorAsOverlay,
+          derivationHostsSidebarColumn: asked.sidebarColumnVisible,
+          sidebarColumnVisible: realVisibility,
+        }),
+      }
+    }
+
+    for (const shellWidth of [800, 850, 900]) {
+      it(`壳宽 ${shellWidth}（右栏未开）：偏好关与偏好开都落在让位带——动作 category-overlay、不写偏好、浮层挂载`, () => {
+        for (const sidebarPreferenceVisible of [false, true]) {
+          const { asked, sidebarAsOverlay, toggle } = switchAction(shellWidth, sidebarPreferenceVisible)
+          // 先钉住带宽本身：假设偏好开也承载不了侧栏列（MIN_CHAT_WIDTH 下限）。
+          expect(asked.form).toBe('column')
+          expect(asked.sidebarColumnVisible).toBe(false)
+          expect(shellWidth - (SIDEBAR_WIDTH + PANEL_GAP) - (SESSION_LIST_WIDTH + PANEL_GAP) - CHROME_PX)
+            .toBeLessThan(MIN_CHAT_WIDTH)
+          // 两个存储子态动作一致：浮层召唤（非 restore、非 sidebar 写偏好分支）。
+          expect(toggle).toEqual({
+            mode: 'category-overlay',
+            labelKey: 'navigator.leftbar.open',
+            pressed: false,
+          })
+          // 浮层确实挂载（AppShell 的 sidebarAsOverlay），点一下就开——
+          // 不需要先写偏好再点第二次。
+          expect(sidebarAsOverlay).toBe(true)
+        }
+      })
+    }
+
+    it('壳宽 960（列能承载）：偏好关回到可落地的 sidebar ask（写入偏好后列出现）；偏好开为 hide', () => {
+      const off = switchAction(960, false)
+      expect(off.asked.sidebarColumnVisible).toBe(true)
+      expect(off.asked.form).toBe('column')
+      expect(off.sidebarAsOverlay).toBe(false)
+      expect(off.toggle).toEqual({
+        mode: 'sidebar',
+        labelKey: 'navigator.s1.open',
+        pressed: false,
+      })
+      const on = switchAction(960, true)
+      expect(on.toggle).toEqual({
+        mode: 'sidebar',
+        labelKey: 'navigator.s1.hide',
+        pressed: true,
+      })
     })
   })
 })
