@@ -11,6 +11,7 @@ import type {
   TypedError,
   ContentBadge,
   WebElementReference,
+  FileSelectionReference,
   ToolDisplayMeta,
   AnnotationV1,
   PermissionRequest as BasePermissionRequest,
@@ -26,7 +27,7 @@ import type {
 } from '../agent/index'
 import type { GoalProjection } from './goal'
 import type { ProjectAssetReference } from './project-context'
-import type { FileEditAnchor } from './file-edit'
+import type { FileEditChangeRecord, FileEditNotDone } from './file-edit'
 // POO-331 S3: the appDecision payload shape is canonicalized in the
 // dependency-free session-tools-core (this import direction is the ONLY
 // allowed one — session-tools-core never imports @polo-ai/shared).
@@ -460,6 +461,23 @@ export type SessionEvent =
   //   3. `toolUseId` rides the event once the app-question landing wires it
   //      (D7 #5) — absent in the direct-execution-only batch.
   | { type: 'chat_transfer_progress'; sessionId: string; jobId: string; transferId?: string; toolUseId: string; status: string; total: number; done: number; failed: number; skipped: number; rows?: Array<{ n: string; s?: number; t: string; r?: string; b?: number }>; isTerminal: boolean }
+  // POO-450 (interface D): the assistant's `edit_file_at` turn finished on
+  // this file — applied changes, refused points, deferred (courtesy queue)
+  // state. TRANSIENT UI CHANNEL — the same discipline as chat_transfer_progress
+  // above:
+  //   1. NEVER added to the tab protocol page whitelist (PoloaiProtocolEvent
+  //      union / toProtocolEvent fan-out) — guarded by the file-edit
+  //      isolation test (mirrors genui-tool-input-delta-isolation).
+  //   2. NEVER persisted — no message is created, nothing enters session
+  //      JSONL; the durable chat record is the tool_start/tool_result pair.
+  //   3. `path` is the REALPATH — the tool refuses anything but the turn's
+  //      named file, so the renderer keys dispatch by it.
+  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string }
+  // POO-450 (interface D): the assistant asks the sidebar to open a file
+  // (`open_file_in_sidebar`, and the forkOnWrite "另出一份" hand-off). The
+  // renderer routes it to the existing `browserArea.openFile`. TRANSIENT UI
+  // CHANNEL — same three rules as file_edit_result above.
+  | { type: 'open_file_in_sidebar'; sessionId: string; path: string; title?: string; toolUseId?: string }
 
 // ---------------------------------------------------------------------------
 // POO-332 T3: chatTransfer:cancel / chatTransfer:retry (LOCAL_ONLY,
@@ -490,23 +508,12 @@ export interface ChatTransferControlResult {
  * renderer-local `FileSelection` reduced to its wire shape (≤500 chars of
  * text). Persisted verbatim on the user message as a point-in-time snapshot;
  * later file changes never rewrite it.
+ *
+ * The canonical shape lives on the core Message leaf (`@polo-ai/core/types`)
+ * because the user message embeds it; re-exported here so the protocol
+ * barrel keeps answering `FileSelectionReference` imports (U7 renderer).
  */
-export interface FileSelectionReference {
-  id: string
-  fileName: string
-  filePath: string
-  format: 'pptx' | 'docx' | 'xlsx' | 'pdf' | 'markdown' | 'text'
-  anchor: FileEditAnchor
-  text: string
-  locate: {
-    page?: number
-    sheet?: string
-    range?: string
-    shapeName?: string
-    line?: number
-    paragraph?: number
-  }
-}
+export type { FileSelectionAnchor, FileSelectionReference } from '@polo-ai/core/types'
 
 export interface SendMessageOptions {
   skillSlugs?: string[]

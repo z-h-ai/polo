@@ -859,6 +859,8 @@ export class ClaudeAgent extends BaseAgent {
       // POO-196: forward the host-injected factory — the facade is resolved
       // at tool-call time by the handler, never cached at registration.
       getProjectContext: () => this.getProjectContext?.() ?? null,
+      // POO-450 (U6): same live factory forward for the file-edit facade.
+      getFileEditAt: () => this.getFileEditAt?.() ?? null,
       queryFn: (request) => this.queryLlm(request),
       spawnSessionFn: (input) => this.preExecuteSpawnSession(input),
     }, ownerToken);
@@ -1427,7 +1429,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, projectFilesWritable: this.projectFilesWritable, sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed

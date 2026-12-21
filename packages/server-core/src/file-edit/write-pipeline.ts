@@ -562,9 +562,12 @@ export async function dispatchFileEdit(request: FileEditRequest, ctx: WritePipel
       }
       return { op: 'writeGrant', result: await grantWriteFor(request, ctx) }
     }
-    case 'changeSets':
-      // U6 populates the change-set store.
-      return { op: 'changeSets', result: { sets: [] } }
+    case 'changeSets': {
+      // U6: the change-set store (one FileEditChangeSet per edit_file_at
+      // call, keyed by the file's real path, newest first).
+      const { listChangeSetsFor } = await import('./change-set-store')
+      return { op: 'changeSets', result: { sets: listChangeSetsFor(historyKeyFor(request.path)) } }
+    }
     case 'syncPending':
       // U5 wires the pending-upload journal.
       return { op: 'syncPending', result: { attempted: 0, remaining: 0 } }

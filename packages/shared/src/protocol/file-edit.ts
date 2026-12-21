@@ -206,7 +206,9 @@ export const FileEditRequestSchema = z.discriminatedUnion('op', [
     path: z.string().min(1).max(4096),
     edits: z.array(FileEditOpSchema).min(1).max(50),
     baseRev: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-    reason: z.enum(['undo', 'revert']),
+    /** undo/revert = the renderer's rebuild batches; ai-edit = the U6 session
+     * tool (history label + the immediate project-publish trigger). */
+    reason: z.enum(['undo', 'revert', 'ai-edit']),
     origin: FileEditOriginSchema.optional(),
   }).strict(),
   z.discriminatedUnion('action', [

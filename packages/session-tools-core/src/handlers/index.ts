@@ -108,3 +108,6 @@ export { handleListTaskSubscriptions } from './task-events.ts';
 export type { ListTaskSubscriptionsArgs } from './task-events.ts';
 export { handleEmitTaskEvent } from './task-events.ts';
 export type { EmitTaskEventArgs } from './task-events.ts';
+
+// POO-450 (U6): the file-editor session tools
+export { handleEditFileAt, handleOpenFileInSidebar, formatEditFileAtSummary } from './file-edit.ts';

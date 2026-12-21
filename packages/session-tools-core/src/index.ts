@@ -294,6 +294,33 @@ export type {
 export { buildSessionMcpServerArgs } from './spawn-spec.ts';
 export type { SessionMcpSpawnOptions } from './spawn-spec.ts';
 
+// POO-450 (U6): the file-editor session tools' contract — dependency-free
+// leaf (shared protocol shapes are mirrored; see the module header).
+export {
+  EDIT_FILE_AT_TOOL_NAME,
+  OPEN_FILE_IN_SIDEBAR_TOOL_NAME,
+  FILE_EDIT_AT_TOOL_NAME_SET,
+  EditFileAtArgsSchema,
+  OpenFileInSidebarArgsSchema,
+  FileEditAnchorDataSchema,
+  FileEditSetDataSchema,
+  FileEditOpDataSchema,
+  FileEditChangeRecordDataSchema,
+  FileEditNotDoneDataSchema,
+} from './file-edit-types.ts';
+export type {
+  FileEditOpData,
+  FileEditChangeRecordData,
+  FileEditNotDoneData,
+  EditFileAtArgs,
+  OpenFileInSidebarArgs,
+  FileEditNamedTarget,
+  FileEditApplyInput,
+  FileEditSidebarInput,
+  FileEditAtOutcome,
+  FileEditAtFacade,
+} from './file-edit-types.ts';
+
 // Context interface
 export type {
   SessionToolContext,

@@ -1,0 +1,420 @@
+/**
+ * POO-450 (U6): the per-turn named-file grant, the `edit_file_at` facade
+ * (full chain against a MOCKED U4 dispatcher), the `<file_edit_target>`
+ * reminder builder, and the contract pins:
+ * - the STC mirrored op schema stays assignable to the shared protocol type
+ *   (the drift guard the dependency-free STC copy needs);
+ * - the reminder block is assembled ONLY into the model input — the literal
+ *   tag never appears in SessionManager, and the persisted user-message
+ *   snapshot is `fileSelectionReferences` alone.
+ *
+ * Run: bun test ./packages/server-core/src/sessions/__tests__/file-edit-grant.isolated.ts
+ */
+
+import { mkdtempSync, readFileSync, existsSync, writeFileSync, realpathSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+
+process.env.POLO_AI_CONFIG_DIR ??= mkdtempSync(join(tmpdir(), 'polo450-file-edit-grant-'))
+
+import { mock } from 'bun:test'
+
+// Mock the U4/U2 dispatcher BEFORE the facade module loads — the facade's
+// writes must ride it (no bypass), so the mock records every dispatch.
+const dispatchCalls: Array<{ path: string; edits: unknown[]; reason: string; origin?: { kind: string; toolUseId?: string } }> = []
+let dispatchOutcome: unknown = { status: 'applied', rev: 'a'.repeat(64), changes: [], notDone: [] }
+mock.module('../../file-edit/apply-edits', () => ({
+  applyEditsTo: async (request: { path: string; edits: unknown[]; reason: string; origin?: { kind: string; toolUseId?: string } }) => {
+    dispatchCalls.push({ path: request.path, edits: request.edits, reason: request.reason, origin: request.origin })
+    return dispatchOutcome
+  },
+}))
+
+const {
+  registerFileEditTurnGrant,
+  getFileEditTurnGrant,
+  clearFileEditTurnGrant,
+  resetFileEditTurnGrantsForTests,
+  checkFileEditNamedFile,
+  createFileEditAtToolFacade,
+  buildFileEditTargetReminder,
+  forkPathFor,
+} = await import('../file-edit-grant')
+const { listDeferredFileEdits, resetDeferredFileEditQueueForTests } = await import('../../file-edit/deferred-queue')
+const { resetChangeSetStoreForTests, listChangeSetsFor } = await import('../../file-edit/change-set-store')
+const { FileEditOpSchema } = await import('@polo-ai/shared/protocol')
+const { FileEditOpDataSchema } = await import('@polo-ai/session-tools-core')
+const { describe, expect, it } = await import('bun:test')
+import type { FileEditOp } from '@polo-ai/shared/protocol'
+import type { FileEditOpData } from '@polo-ai/session-tools-core'
+
+const FILE = '/tmp/w/grant-suite/report.md'
+
+function realFile(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'polo450-facade-'))
+  const p = join(dir, 'report.md')
+  writeFileSync(p, '# 报告\n2026 年度总结\n', 'utf-8')
+  return p
+}
+
+const deps = { platform: { logger: {} }, sessionManager: {} } as never
+
+interface FacadeHarnessEvents {
+  fileEdit: Array<Record<string, unknown>>
+  sidebar: Array<Record<string, unknown>>
+}
+
+function makeFacade(file: string, overrides: { projectFilesWritable?: boolean; permissionMode?: 'safe' | 'ask' | 'allow-all'; turnGeneration?: number } = {}) {
+  const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
+  // The session layer registers the grant from the send-time REALPATH — same
+  // here (macOS /tmp → /private/tmp makes the resolved form the only one the
+  // named-file check can match).
+  const grant = {
+    realPath: realpathSync.native(file),
+    turnGeneration: 7,
+  }
+  registerFileEditTurnGrant('s1', grant)
+  const facade = createFileEditAtToolFacade({
+    deps,
+    sessionId: 's1',
+    workspaceId: 'w1',
+    resolveTurnContext: () => ({
+      sessionDir: '/tmp/w/grant-suite/session',
+      permissionMode: overrides.permissionMode ?? 'allow-all',
+      projectFilesWritable: overrides.projectFilesWritable ?? true,
+      turnGeneration: overrides.turnGeneration ?? 7,
+    }),
+    emitFileEditEvent: (event) => events.fileEdit.push(event as Record<string, unknown>),
+    emitOpenFileInSidebar: (event) => events.sidebar.push(event as Record<string, unknown>),
+  })
+  return { facade, events }
+}
+
+function opFor(file: string): FileEditOpData & FileEditOp {
+  return {
+    anchor: { kind: 'text', line: 2, col: 1 },
+    find: '2026',
+    set: { text: '2027' },
+    point: '年份',
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* the per-turn named-file grant                                       */
+/* ------------------------------------------------------------------ */
+
+describe('file-edit per-turn named-file grant (POO-450 U6)', () => {
+  it('registers one file per session and validates by REALPATH equality on the SAME generation', () => {
+    resetFileEditTurnGrantsForTests()
+    registerFileEditTurnGrant('s1', { realPath: FILE, turnGeneration: 3 })
+    expect(getFileEditTurnGrant('s1')?.realPath).toBe(FILE)
+    const verdict = checkFileEditNamedFile('s1', FILE, 3)
+    expect(verdict.ok).toBe(true)
+
+    // Another generation (the next turn) never validates.
+    const stale = checkFileEditNamedFile('s1', FILE, 4)
+    expect(stale.ok).toBe(false)
+    if (!stale.ok) expect(stale.reason).toBe('not_the_named_file')
+
+    // Another path never validates.
+    const other = checkFileEditNamedFile('s1', '/tmp/w/grant-suite/other.md', 3)
+    expect(other.ok).toBe(false)
+    if (!other.ok) expect(other.reason).toBe('not_the_named_file')
+
+    // A session without a grant never validates.
+    expect(checkFileEditNamedFile('ghost', FILE, 3).ok).toBe(false)
+
+    clearFileEditTurnGrant('s1')
+    expect(getFileEditTurnGrant('s1')).toBeNull()
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* the facade full chain (mocked dispatcher)                           */
+/* ------------------------------------------------------------------ */
+
+describe('edit_file_at facade full chain (POO-450 U6)', () => {
+  it('blocked(not_the_named_file) BEFORE any dispatch, event emitted, nothing written', async () => {
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    const file = realFile()
+    const { facade, events } = makeFacade(file, { turnGeneration: 99 }) // grant bound to g7, call in g99
+    const outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-x' })
+    expect(outcome).toEqual({ status: 'blocked', reason: 'not_the_named_file', detail: expect.any(String) })
+    expect(dispatchCalls).toHaveLength(0)
+    expect(events.fileEdit[0]).toMatchObject({ status: 'blocked', path: file })
+  });
+
+  it('blocked(policy_forbidden) on the managers-policy verdict', async () => {
+    resetDeferredFileEditQueueForTests()
+    dispatchCalls.length = 0
+    const file = realFile()
+    const { facade, events } = makeFacade(file, { projectFilesWritable: false })
+    const outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'rule', toolUseId: 'fe-y' })
+    expect(outcome).toEqual({ status: 'blocked', reason: 'policy_forbidden', detail: expect.any(String) })
+    expect(dispatchCalls).toHaveLength(0)
+    expect(events.fileEdit[0]).toMatchObject({ status: 'blocked' })
+  });
+
+  it('applied: dispatches through the pipeline (reason ai-edit, origin assistant), records the change set, emits the event', async () => {
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    const file = realFile()
+    dispatchOutcome = {
+      status: 'applied',
+      rev: 'a'.repeat(64),
+      changes: [{ id: 'k:1', anchor: { kind: 'text', line: 2, col: 1 }, before: '2026', after: '2027', op: 'replace-text', locate: { line: 2 } }],
+      notDone: [],
+    }
+    const { facade, events } = makeFacade(file)
+    const outcome = await facade.applyEdits({
+      file,
+      edits: [opFor(file)],
+      scope: 'selection',
+      note: '把年份改掉',
+      needsReply: false,
+      toolUseId: 'fe-ok',
+    })
+    expect(outcome.status).toBe('applied')
+    // THE write rides the U4/U2 dispatcher — never a direct write.
+    expect(dispatchCalls).toHaveLength(1)
+    expect(dispatchCalls[0]).toMatchObject({ path: realpathSync.native(file), reason: 'ai-edit', origin: { kind: 'assistant', toolUseId: 'fe-ok' } })
+    // The change-set store holds the turn's records (quiet badge / ⌘Z rebuild).
+    const sets = listChangeSetsFor(realpathSync.native(file))
+    expect(sets).toHaveLength(1)
+    expect(sets[0]).toMatchObject({ toolUseId: 'fe-ok', note: '把年份改掉' })
+    expect(sets[0]!.points).toEqual([{ point: '年份', done: 1, notDone: 0 }])
+    // The transient result event carries the finalized shape.
+    expect(events.fileEdit[0]).toMatchObject({
+      toolUseId: 'fe-ok',
+      path: realpathSync.native(file),
+      status: 'applied',
+      rev: 'a'.repeat(64),
+      note: '把年份改掉',
+    })
+  });
+
+  it('conflict → deferred + courtesy-queue entry (retryAt ≈ next 60s tick), event says deferred', async () => {
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    const file = realFile()
+    dispatchOutcome = { status: 'conflict', currentRev: 'b'.repeat(64) }
+    const { facade, events } = makeFacade(file)
+    const before = Date.now()
+    const outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'rule', toolUseId: 'fe-d' })
+    expect(outcome.status).toBe('deferred')
+    const retryAt = (outcome as { retryAt: number }).retryAt
+    expect(retryAt).toBeGreaterThanOrEqual(before)
+    expect(retryAt).toBeLessThanOrEqual(Date.now() + 61_000)
+    // The queue holds the entry (memory state; a restart drops it).
+    const queued = listDeferredFileEdits()
+    expect(queued).toHaveLength(1)
+    expect(queued[0]).toMatchObject({ sessionId: 's1', realPath: realpathSync.native(file), toolUseId: 'fe-d' })
+    expect(queued[0]!.edits).toEqual([opFor(file)])
+    expect(dispatchCalls).toHaveLength(1) // exactly one dispatch — the queue re-runs it later
+    expect(events.fileEdit[0]).toMatchObject({ status: 'deferred' })
+  });
+
+  it('held-by-other lease → deferred with heldBy, dispatch untouched, queue armed', async () => {
+    resetDeferredFileEditQueueForTests()
+    dispatchCalls.length = 0
+    const file = realFile()
+    const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
+    registerFileEditTurnGrant('s2', { realPath: realpathSync.native(file), turnGeneration: 1, project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as' } })
+    const facade = createFileEditAtToolFacade({
+      deps,
+      sessionId: 's2',
+      workspaceId: 'w1',
+      resolveTurnContext: () => ({ sessionDir: '/tmp/x', permissionMode: 'allow-all', projectFilesWritable: true, turnGeneration: 1 }),
+      emitFileEditEvent: (event) => events.fileEdit.push(event as Record<string, unknown>),
+      emitOpenFileInSidebar: (event) => events.sidebar.push(event as Record<string, unknown>),
+      acquireEditLease: async () => ({ status: 'held-by-other', holderName: '阿甲' }),
+    })
+    const outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-l' })
+    expect(outcome).toEqual({ status: 'deferred', heldBy: '阿甲', retryAt: expect.any(Number) })
+    expect(dispatchCalls).toHaveLength(0)
+    expect(events.fileEdit[0]).toMatchObject({ status: 'deferred', heldBy: '阿甲' })
+    expect(listDeferredFileEdits()[0]!.heldBy).toBe('阿甲')
+    expect(listDeferredFileEdits()[0]!.project).toEqual({ productSpaceId: 'sp', projectId: 'pj', assetId: 'as' })
+  });
+
+  it('unavailable lease degrades to proceeding (UEE-34 — never blocks editing)', async () => {
+    resetDeferredFileEditQueueForTests()
+    dispatchCalls.length = 0
+    const file = realFile()
+    registerFileEditTurnGrant('s3', { realPath: realpathSync.native(file), turnGeneration: 2, project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as' } })
+    const facade = createFileEditAtToolFacade({
+      deps,
+      sessionId: 's3',
+      workspaceId: 'w1',
+      resolveTurnContext: () => ({ sessionDir: '/tmp/x', permissionMode: 'ask', projectFilesWritable: true, turnGeneration: 2 }),
+      emitFileEditEvent: () => {},
+      emitOpenFileInSidebar: () => {},
+      acquireEditLease: async () => ({ status: 'proceed-anyway' }),
+    })
+    dispatchOutcome = { status: 'applied', rev: 'c'.repeat(64), changes: [], notDone: [] }
+    const outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-u' })
+    expect(outcome.status).toBe('applied')
+    expect(dispatchCalls).toHaveLength(1)
+  });
+
+  it('forkOnWrite: clones to <stem>（助手的版本）.md, dispatches against the CLONE, original untouched', async () => {
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    dispatchOutcome = {
+      status: 'applied',
+      rev: 'f'.repeat(64),
+      changes: [{ id: 'fk:1', anchor: { kind: 'text', line: 2, col: 1 }, before: '2026', after: '2027', op: 'replace-text', locate: { line: 2 } }],
+      notDone: [],
+    }
+    const original = realFile()
+    const originalBytes = readFileSync(original)
+    const { facade, events } = makeFacade(original)
+    const outcome = await facade.applyEdits({
+      file: original,
+      edits: [opFor(original)],
+      scope: 'selection',
+      forkOnWrite: true,
+      toolUseId: 'fe-fork',
+    })
+    expect(outcome.status).toBe('applied')
+    expect((outcome as { forkedPath?: string }).forkedPath).toBeDefined()
+    const forked = (outcome as { forkedPath: string }).forkedPath
+    // The clone exists next to the original with the plan's name shape.
+    expect(forked).toContain('（助手的版本）')
+    expect(existsSync(forked)).toBe(true)
+    expect(readFileSync(forked)).toEqual(originalBytes)
+    // The ORIGINAL is untouched; the DISPATCH hit the clone.
+    expect(readFileSync(original)).toEqual(originalBytes)
+    expect(dispatchCalls).toHaveLength(1)
+    expect(dispatchCalls[0]!.path).toBe(forked)
+    // The change set keys on the fork; the event carries forkedPath.
+    expect(listChangeSetsFor(forked)).toHaveLength(1)
+    expect(events.fileEdit[0]).toMatchObject({ path: forked, forkedPath: forked })
+  });
+
+  it('fork name de-duplicates when the first fork already exists', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo450-fork-'))
+    const p = join(dir, 'doc.md')
+    writeFileSync(p, 'x', 'utf-8')
+    const first = forkPathFor(p)
+    writeFileSync(first, 'x', 'utf-8')
+    const second = forkPathFor(p)
+    expect(second).toContain('（助手的版本 2）')
+    expect(second).not.toBe(first)
+  });
+
+  it('grant-required maps to blocked(grant-required); failures map honestly', async () => {
+    resetDeferredFileEditQueueForTests()
+    const file = realFile()
+    const { facade } = makeFacade(file)
+    dispatchOutcome = { status: 'grant-required' }
+    let outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-g' })
+    expect(outcome).toEqual({ status: 'blocked', reason: 'grant-required', detail: expect.any(String) })
+
+    dispatchOutcome = { status: 'failed', reason: 'engine-unavailable' }
+    outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-g2' })
+    expect(outcome).toEqual({ status: 'failed', reason: 'engine-unavailable' })
+
+    dispatchOutcome = { status: 'refused', reason: 'sensitive' }
+    outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-g3' })
+    expect(outcome).toEqual({ status: 'failed', reason: 'refused:sensitive' })
+  });
+
+  it('openInSidebar resolves the realpath, refuses missing files, emits the transient event', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo450-sidebar-'))
+    const p = join(dir, 'view.md')
+    writeFileSync(p, 'x', 'utf-8')
+    const { facade, events } = makeFacade(p)
+    const ok = await facade.openInSidebar({ path: p, title: '对照' })
+    expect(ok).toEqual({ ok: true })
+    expect(events.sidebar[0]).toMatchObject({ path: realpathSync.native(p), title: '对照' })
+    const missing = await facade.openInSidebar({ path: join(dir, 'nope.md') })
+    expect(missing).toEqual({ ok: false, error: 'file not found' })
+    expect(events.sidebar).toHaveLength(1)
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* the <file_edit_target> reminder builder (interface C)               */
+/* ------------------------------------------------------------------ */
+
+describe('<file_edit_target> reminder builder (POO-450 U6 interface C)', () => {
+  const target = { path: '/tmp/w/report.md', fileName: 'report.md' }
+
+  it('carries the file, the selection position JSON, the selected text and the four rules', () => {
+    const block = buildFileEditTargetReminder({
+      target,
+      fileSelectionReferences: [{
+        anchor: { kind: 'text', line: 2, col: 1 },
+        text: '2026 年度总结',
+        locate: { line: 2 },
+      }],
+      permissionMode: 'allow-all',
+    })
+    expect(block).toContain('<file_edit_target>')
+    expect(block).toContain(`file: ${target.path}`)
+    expect(block).toContain('name: report.md')
+    expect(block).toContain('selection_position: {"anchor":{"kind":"text","line":2,"col":1},"locate":{"line":2}}')
+    expect(block).toContain('selected_text:')
+    expect(block).toContain('  2026 年度总结')
+    expect((block.match(/^\d+\. /gm) ?? [])).toHaveLength(4)
+    expect(block).toContain('edit_file_at')
+    expect(block).toContain('</file_edit_target>')
+  });
+
+  it('the plan-mode variant replaces rule 1 with the do-not-write instruction', () => {
+    const block = buildFileEditTargetReminder({ target, permissionMode: 'safe' })
+    expect(block).toContain('must NOT write files')
+    expect(block).toContain('Do not call edit_file_at')
+    expect(block).toContain('write it as text in your reply')
+  });
+
+  it('no selection = the rule-edit note; forkOnWrite adds the new-file instruction', () => {
+    const block = buildFileEditTargetReminder({ target, forkOnWrite: true, permissionMode: 'allow-all' })
+    expect(block).toContain('selection: none')
+    expect(block).toContain('助手的版本')
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* contract pins                                                       */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 U6 contract pins', () => {
+  it('the STC mirrored op schema accepts the shared protocol type (drift guard)', () => {
+    const sharedParsed = FileEditOpSchema.parse({
+      anchor: { kind: 'pptx', slideIndex: 2, shapeId: 'shape-9', paragraphIndex: 0 },
+      find: '标题',
+      set: { text: '新标题', bold: true, fontSize: 24, color: '#336699' },
+      point: '封面',
+      max: 5,
+    }) as FileEditOp
+    // Structural assignability both ways — if either copy drifts, this fails
+    // to COMPILE (and the parse here guards the runtime shape).
+    const stcView: FileEditOpData = sharedParsed
+    const roundTrip = FileEditOpDataSchema.parse(stcView)
+    expect(roundTrip).toEqual(sharedParsed)
+  });
+
+  it('the reminder block is assembled ONLY into the model input — never persisted', () => {
+    // The literal tag lives in the builder module alone; SessionManager only
+    // ever assigns the built block to `effectiveMessage` (the transient
+    // model input), and the persisted user message carries the reference
+    // snapshots via the typed field. (Source-contract pin, same pattern as
+    // session-credential-value.test.ts.)
+    const smSource = readFileSync(join(__dirname, '..', 'SessionManager.ts'), 'utf-8')
+    expect(smSource).toContain('buildFileEditTargetReminder(')
+    expect(smSource).toContain('effectiveMessage = `${effectiveMessage}\\n\\n${fileEditReminder}`')
+    expect(smSource).toContain('FILE_EDIT_TARGET_INJECT')
+    expect(smSource).not.toContain('<file_edit_target>')
+    expect(smSource).toContain('fileSelectionReferences: options?.fileSelectionReferences')
+    // And the builder is the ONLY place that writes the tag.
+    const grantSource = readFileSync(join(__dirname, '..', 'file-edit-grant.ts'), 'utf-8')
+    expect(grantSource).toContain("'<file_edit_target>'")
+  });
+});
