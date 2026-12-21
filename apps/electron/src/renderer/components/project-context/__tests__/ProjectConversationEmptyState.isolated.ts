@@ -1834,3 +1834,82 @@ describe('ProjectConversationEmptyState compute-selection prefetch (POO-415)', (
   })
 })
 
+
+// ============================================================================
+// POO-438: the prewarm trigger is gated to the managed-desktop shape.
+// Kills review mutation M8 (gate widened to custom endpoints) and pins the
+// Bedrock exclusion (review low): the trigger fires ONLY for an admin-
+// managed, non-custom-endpoint, non-Bedrock effective connection. The
+// renderer is the trigger gate; the server re-checks the shape and the
+// fingerprint before any adoption.
+// ============================================================================
+describe('POO-438: the prewarm trigger fires only for the managed-desktop shape', () => {
+  /** A harness with the pm/prompt stubs (same as makeHarness) plus a
+   *  counted `prewarmAgent` — the observable of the trigger. */
+  function makePrewarmHarness(): { prewarmCalls: number } {
+    const calls = { prewarmCalls: 0 }
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pmListProjectMembers: async () => ({
+          contractVersion: 'poo205-contract-r1',
+          projectId: ACTIVE_PROJECT.projectId,
+          members: [],
+        }),
+        pmListOrganizationColleagues: async () => ({
+          contractVersion: 'poo205-contract-r1',
+          organizationEnterpriseId: SCOPE.enterpriseId,
+          colleagues: [],
+        }),
+        pcSearchAssets: async () => [],
+        ppromptList: async () => ({
+          contractVersion: 1,
+          projectId: ACTIVE_PROJECT.projectId,
+          revision: 'r-prewarm',
+          canReview: false,
+          prompts: [],
+        }),
+        adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
+        prewarmAgent: async () => { calls.prewarmCalls += 1 },
+      },
+    })
+    return calls
+  }
+
+  const managedConnection = (extra: Record<string, unknown> = {}) => ({
+    slug: 'eff-conn', name: 'Effective', providerType: 'pi', authType: 'api_key',
+    piAuthProvider: 'anthropic', defaultModel: 'unit-main', managedBy: 'admin', createdAt: 1,
+    isAuthenticated: true,
+    ...extra,
+  })
+
+  it('托管：an admin-managed effective connection fires exactly one prewarm', async () => {
+    const calls = makePrewarmHarness()
+    renderEmptyState({ onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false, llmConnections: [managedConnection()] })
+    await waitFor(() => expect(calls.prewarmCalls).toBe(1))
+    await act(async () => {})
+    // Re-fires are cheap no-ops server-side; the renderer still only fires
+    // per eligibility change, not per render.
+    expect(calls.prewarmCalls).toBe(1)
+  })
+
+  it('自定义端点：a custom-endpoint effective connection does NOT prewarm (M8)', async () => {
+    const calls = makePrewarmHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false,
+      llmConnections: [managedConnection({ customEndpoint: { api: 'anthropic-messages' } })],
+    })
+    await act(async () => {})
+    expect(calls.prewarmCalls).toBe(0)
+  })
+
+  it('Bedrock：a bedrock effective connection does NOT prewarm (review low)', async () => {
+    const calls = makePrewarmHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false,
+      llmConnections: [managedConnection({ piAuthProvider: 'amazon-bedrock' })],
+    })
+    await act(async () => {})
+    expect(calls.prewarmCalls).toBe(0)
+  })
+})
