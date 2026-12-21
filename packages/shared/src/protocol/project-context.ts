@@ -154,6 +154,14 @@ export const PcUploadFileInputSchema = z.object({
    * legacy single-RPC shape with no progress and no cancel (unchanged).
    */
   uploadToken: z.string().min(8).max(128).optional(),
+  /**
+   * POO-450 (U5): the bytes come from the project's registered local copy
+   * edited IN PLACE — the service advances that record's version instead of
+   * re-registering the copy (a re-register answers `same_file` and leaves
+   * the record stale). Optional request parameter per the contract header;
+   * old servers reject it, so callers must tolerate that failure.
+   */
+  editedInPlace: z.literal(true).optional(),
 }).strict()
 export type PcUploadFileInput = z.output<typeof PcUploadFileInputSchema>
 

@@ -541,6 +541,12 @@ export interface PcUploadFileInput {
    * `pc_upload_cancelled` code. Absent = the legacy shape, unchanged.
    */
   uploadToken?: string
+  /**
+   * POO-450 (U5): the bytes come from the project's registered local copy
+   * edited in place — advance that record's version instead of
+   * re-registering the copy. Mirrors the wire schema's optional key.
+   */
+  editedInPlace?: true
 }
 
 /** POO-255: the pcUploadFile failure phases the diag event distinguishes. */
@@ -699,6 +705,38 @@ export async function pcUploadFile(
     // Review F9-1 fix: the helper consumes the ASSET object — the complete
     // response WRAPS it (`{ published, asset }`), so the registration used
     // to see `asset.id === undefined` and silently skip on EVERY upload.
+    if (input.editedInPlace) {
+      // POO-450 (U5): the bytes came from the registered local copy edited in
+      // place — advance the record (version/layer/name) instead of
+      // re-registering the copy (which would answer `same_file` and leave
+      // the record stale). Log-only failures, same posture as the register.
+      try {
+        const asset = (result as { asset?: unknown } | null | undefined)?.asset as
+          | { id?: unknown; name?: unknown; currentVersion?: unknown; current?: { confirmedAt?: unknown } }
+          | null
+        const assetId = typeof asset?.id === 'string' ? asset.id : input.assetId ?? ''
+        const version = typeof asset?.currentVersion === 'number' ? asset.currentVersion : 0
+        const layer = asset?.current?.confirmedAt != null ? 'fact' as const : 'material' as const
+        const { bumpProjectFileLocalVersionRecord } = await import('./local-files')
+        const bumped = await bumpProjectFileLocalVersionRecord({
+          productSpaceId: input.productSpaceId,
+          projectId: input.projectId,
+          assetId,
+          version,
+          checksumSha256: input.checksumSha256,
+          ...(typeof asset?.name === 'string' && asset.name ? { name: asset.name } : {}),
+          layer,
+        })
+        if (!bumped.bumped) {
+          deps.platform.logger?.warn(`PC_LOCAL_BUMP: no record for asset=${assetId}`)
+        }
+      } catch (error) {
+        deps.platform.logger?.warn(
+          `PC_LOCAL_BUMP: failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      return result
+    }
     await registerPublishedUploadLocalCopy(deps, {
       productSpaceId: input.productSpaceId,
       projectId: input.projectId,

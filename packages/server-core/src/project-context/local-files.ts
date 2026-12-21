@@ -878,6 +878,70 @@ export async function registerProjectFileLocalCopy(
 }
 
 /**
+ * POO-450 (U5): advance the recorded version of the project's local copy
+ * after an IN-PLACE edit was published — the bytes never moved, so unlike
+ * {@link registerProjectFileLocalCopy} there is no copy step (`same_file`
+ * would skip and leave the record stale). Updates `version` (+`fetchedAt`,
+ * and `name`/`layer` when the publish answered them) on the existing record.
+ */
+export async function bumpProjectFileLocalVersionRecord(input: {
+  productSpaceId: string
+  projectId: string
+  assetId: string
+  version: number
+  checksumSha256: string
+  name?: string
+  layer?: 'fact' | 'material'
+}): Promise<{ bumped: boolean }> {
+  if (!Number.isInteger(input.version) || input.version < 1) return { bumped: false }
+  return withRegistryLock(input.productSpaceId, async () => {
+    const registry = await readRegistry(input.productSpaceId)
+    const record = registry.projects[input.projectId]?.files[input.assetId]
+    if (!record) return { bumped: false }
+    record.version = input.version
+    record.fetchedAt = new Date().toISOString()
+    if (typeof input.name === 'string' && input.name.length > 0) record.name = input.name
+    if (input.layer === 'fact' || input.layer === 'material') record.layer = input.layer
+    await writeRegistryAtomic(input.productSpaceId, registry)
+    return { bumped: true }
+  })
+}
+
+/**
+ * POO-450 (U5): find the asset a local path belongs to (same space+project
+ * scope as the registry), for the editor's "this file is a project file"
+ * judgment and its `expectedRevision` on publish. Realpath-compared so a
+ * symlinked ancestor still matches the registered raw path.
+ */
+export async function findProjectFileByLocalPath(input: {
+  productSpaceId: string
+  projectId: string
+  localPath: string
+}): Promise<{ assetId: string; version: number; name: string } | null> {
+  const registry = await readRegistry(input.productSpaceId)
+  const files = registry.projects[input.projectId]?.files ?? {}
+  let target: string
+  try {
+    target = await realpath(input.localPath)
+  } catch {
+    target = path.resolve(input.localPath)
+  }
+  for (const [assetId, record] of Object.entries(files)) {
+    if (typeof record.path !== 'string' || record.path.length === 0) continue
+    let candidate: string
+    try {
+      candidate = await realpath(record.path)
+    } catch {
+      candidate = path.resolve(record.path)
+    }
+    if (candidate === target) {
+      return { assetId, version: record.version, name: record.name ?? path.basename(target) }
+    }
+  }
+  return null
+}
+
+/**
  * POO-385: the trusted project name for one (productSpaceId, projectId) —
  * the FIRST non-blank `projectContext.name` among the session manager's
  * sessions bound to that pair. '' when none carries one (the register flow
