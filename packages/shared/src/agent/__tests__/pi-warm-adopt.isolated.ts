@@ -7,14 +7,22 @@
  * Pins (review findings + surviving mutations):
  *   - an AUTHORIZED managed-desktop spawn adopts a fingerprint-matching warm
  *     child, sends `init` ON it, and reports agent_warm_adopted: true
- *     (the SND-01 mechanism, killed-by-review HIGH is now impossible again);
+ *     (the SND-01 mechanism, killed-by-review HIGH is now impossible again).
+ *     The agent config is the PRODUCTION managed shape (final arbitration):
+ *     a gateway customEndpoint runtime + managedBilling — the wire shape
+ *     Polo Admin actually syncs — and it MUST adopt;
  *   - a spawn WITHOUT the explicit mayAdoptWarmPiSubprocess authorization
  *     never claims — even a fingerprint-perfect slot stays untouched
- *     (kills M9) — and reports adopted: false (kills M17's always-true);
+ *     (kills M9) — and reports adopted: false, reason: unauthorized
+ *     (kills M17's always-true);
  *   - an adopted child whose handshake FAILS (silent stub + the shortened
  *     init bound) is killed and cold-started exactly once — the send
  *     completes on a fresh child (SND-03, review medium), reports adopted:
- *     false (final outcome);
+ *     false, reason: handshake_failed (final outcome);
+ *   - a USER custom endpoint (no managedBilling) never claims — adopted:
+ *     false, reason: custom_endpoint;
+ *   - a slot held by a DIFFERENT-fingerprint child is not claimed — reason:
+ *     fingerprint_mismatch — and an EMPTY pool reports reason: no_warm_child;
  *   - a teardown (disposeForRestart / destroy) landing DURING the adopted
  *     handshake never cold-restarts: the child is killed, no second child
  *     appears, no prompt is sent and the send rejects (re-review must-fix 1);
@@ -49,6 +57,14 @@ import type { BackendConfig } from '../backend/types.ts'
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'warm-adopt-agent-')))
 const SESSION_DIR = join(ROOT, 'sessions', 'sess-1')
 const ENV_OVERRIDES = { POLO_AI_WORKSPACE_PATH: ROOT, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'unit-mini-model' }
+// POO-438 final arbitration: the PRODUCTION managed runtime shape — a gateway
+// customEndpoint (openai-completions against the admin gateway). The managed
+// connection that production actually syncs is this shape, so the adoption
+// tests must drive it, not a shape that never exists in production.
+const GATEWAY_RUNTIME = {
+  customEndpoint: { api: 'openai-completions' } as const,
+  baseUrl: 'https://gateway.fixture.invalid/v1',
+}
 
 /** JSONL stub that answers every init with ready (and auto-compaction pings). */
 const READY_SERVER = join(ROOT, 'ready-server.js')
@@ -121,25 +137,32 @@ function diagCursor(): number {
 }
 
 /** The agent_warm_adopted records written SINCE the cursor — this test's own. */
-function warmAdoptedSince(cursor: number): Array<{ adopted: boolean | undefined }> {
+function warmAdoptedSince(cursor: number): Array<{ adopted: boolean | undefined; reason?: string }> {
   return diagRecords
     .slice(cursor)
     .filter(record => record.event === 'agent_warm_adopted')
-    .map(record => ({ adopted: record.adopted as boolean | undefined }))
+    .map(record => ({
+      adopted: record.adopted as boolean | undefined,
+      ...(record.reason !== undefined ? { reason: record.reason as string } : {}),
+    }))
 }
 
 function makeAgentConfig(stubScript: string, overrides: Partial<BackendConfig> = {}): BackendConfig {
   return {
     provider: 'pi',
+    // The production managed connection is pi_compat + api_key_with_endpoint.
+    providerType: 'pi_compat',
+    authType: 'api_key_with_endpoint',
     workspace: { id: 'ws-unit', name: 'Warm Adopt', rootPath: ROOT } as never,
     session: { id: 'sess-1', workspaceRootPath: ROOT, createdAt: Date.now(), lastUsedAt: Date.now() } as never,
     sessionDir: SESSION_DIR,
     envOverrides: ENV_OVERRIDES,
-    // Admin-managed billing shape: stripCredentialEnv true at spawn time.
+    // Admin-managed billing shape: stripCredentialEnv true at spawn time, and
+    // the adopt gate's managed-gateway authorization context.
     managedBilling: {} as never,
     mayAdoptWarmPiSubprocess: true,
     isHeadless: true,
-    runtime: { paths: { node: process.execPath, piServer: stubScript } },
+    runtime: { paths: { node: process.execPath, piServer: stubScript }, ...GATEWAY_RUNTIME },
     ...overrides,
   }
 }
@@ -286,7 +309,7 @@ afterAll(() => {
 })
 
 describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assistant', () => {
-  it('an authorized spawn ADOPTS the warm child, sends init on it, and reports adopted:true', async () => {
+  it('an authorized PRODUCTION-SHAPE (managed gateway customEndpoint) spawn ADOPTS the warm child, sends init on it, and reports adopted:true', async () => {
     const diagStart = diagCursor()
     const probe = join(ROOT, "probe-adopt.log")
     process.env.WARM_ADOPT_PROBE = probe
@@ -301,7 +324,8 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       expect(hasWarmPiSubprocess(spec)).toBe(false)
       // init reached the stub through the adopted child's stdin.
       expect(probeLines(probe).some(msg => msg.type === 'init')).toBe(true)
-      // The acceptance mark: started on the prewarmed child.
+      // The acceptance mark: started on the prewarmed child. A true adoption
+      // carries NO reason — the reason enum is refusal-only.
       expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: true }])
     } finally {
       delete process.env.WARM_ADOPT_PROBE
@@ -326,7 +350,55 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       // …and the warm child is untouched: alive and still in the slot.
       expect(isExited(warmChild!)).toBe(false)
       expect(hasWarmPiSubprocess(spec)).toBe(true)
-      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false }])
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'unauthorized' }])
+    } finally {
+      agent.destroy()
+    }
+  })
+
+  // Final arbitration: a USER custom endpoint (the same wire shape but NO
+  // managedBilling) never claims a pooled child — the refusal is diagnosed,
+  // not silent.
+  it("a USER custom endpoint (no managedBilling) never claims a matching slot (adopted:false, custom_endpoint)", async () => {
+    const diagStart = diagCursor()
+    const spec = warmSpec(READY_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    const agent = await spawnAndWait(makeAgentConfig(READY_SERVER, { managedBilling: undefined }))
+    try {
+      const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess }).subprocess
+      // Cold child served the spawn; the warm child is untouched.
+      expect(subprocess).not.toBe(warmChild)
+      expect(isExited(warmChild!)).toBe(false)
+      expect(hasWarmPiSubprocess(spec)).toBe(true)
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'custom_endpoint' }])
+    } finally {
+      agent.destroy()
+    }
+  })
+
+  // Final arbitration: a slot held by a DIFFERENT-fingerprint child is a
+  // distinct diagnosis from an empty pool — both cold-start, but the reason
+  // says which one happened.
+  it("a slot held by a DIFFERENT-fingerprint child is not claimed (adopted:false, fingerprint_mismatch)", async () => {
+    const diagStart = diagCursor()
+    const spec = warmSpec(READY_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    // The same spawn shape except the connection-derived mini model — the
+    // fingerprint (env) splits, so the pool refuses the handover.
+    const agent = await spawnAndWait(makeAgentConfig(READY_SERVER, {
+      envOverrides: { ...ENV_OVERRIDES, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'other-connection-mini-model' },
+    }))
+    try {
+      const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess }).subprocess
+      expect(subprocess).not.toBe(warmChild)
+      // The mismatched warm child STAYS in the slot for its own shape.
+      expect(isExited(warmChild!)).toBe(false)
+      expect(hasWarmPiSubprocess(spec)).toBe(true)
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'fingerprint_mismatch' }])
     } finally {
       agent.destroy()
     }
@@ -362,7 +434,7 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(2)
       expect(probeLines(probe).some(msg => msg.type === 'set_auto_compaction')).toBe(true)
       // Final-outcome diagnostic: this send did NOT end up on the warm child.
-      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false }])
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'handshake_failed' }])
     } finally {
       PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = previousBound
       delete process.env.WARM_ADOPT_PROBE
@@ -573,7 +645,7 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
     try {
       const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess | null }).subprocess
       expect(subprocess).not.toBeNull()
-      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false }])
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'no_warm_child' }])
     } finally {
       agent.destroy()
     }
