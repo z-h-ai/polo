@@ -56,6 +56,8 @@ function encodeRequestLine(requestId: string, model: string, input: HostLlmExecu
   if (providerCorrelation) w['providerCorrelation'] = providerCorrelation
   if (input.systemPrompt) w['systemPrompt'] = input.systemPrompt
   if (input.images && input.images.length > 0) w['images'] = input.images
+  // POO-435 (review R4): the effective thinking level rides to the worker; omitted for old callers so the change stays additive.
+  if (input.thinkingLevel !== undefined) w['thinkingLevel'] = input.thinkingLevel
   const line = JSON.stringify(w)
   const limit = input.images && input.images.length > 0 ? IMAGE_WIRE_AGGREGATE_BYTE_LIMIT : AGGREGATE_BYTE_LIMIT
   return Buffer.byteLength(line, 'utf8') > limit ? { ok: false } : { ok: true, line }

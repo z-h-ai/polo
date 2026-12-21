@@ -37,6 +37,9 @@ import type {
 import { billingUsageSchema } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { HostLlmBeforeSendFacts, HostLlmAdmissionDecision, HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
+// POO-435 (review R4): resolve the effective thinking level for polo.ai.query.
+import { parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { getAdminThinkingPolicy } from '@polo-ai/shared/config'
 import { AppBillingOutbox, type AppBillingJournalScope } from './app-billing-outbox'
 import { isAdminAuthError } from './admin-session-refresh'
 import { getAppRuntimeCenter } from '@polo-ai/server-core/runtime'
@@ -1879,6 +1882,17 @@ export class LocalAppRuntimeCoordinator {
     }
     const completion = (async (): Promise<QueryOutcome> => {
       try {
+        // POO-435 (review R4): polo.ai.query must carry the EFFECTIVE thinking
+        // level — the same resolver rule as app sessions: caller did not
+        // specify (no per-call level parameter in this card) → backend policy
+        // → built-in default max. Previously this path silently DISABLED
+        // thinking on reasoning families. `model` may be undefined when the
+        // executor resolves the space default; per-model policy entries then
+        // simply do not match and the policy default applies.
+        const effectiveThinkingLevel = resolveEffectiveThinkingLevel({
+          modelId: model,
+          policy: parseThinkingPolicy(getAdminThinkingPolicy()),
+        })
         const result = await executor.execute({
           prompt: parsed.data.prompt,
           ...(parsed.data.systemPrompt ? { systemPrompt: parsed.data.systemPrompt } : {}),
@@ -1891,6 +1905,7 @@ export class LocalAppRuntimeCoordinator {
           // POO-250: optional inline base64 images for multimodal vision queries.
           ...(parsed.data.images ? { images: parsed.data.images } : {}),
           timeoutMs: parsed.data.timeoutMs,
+          thinkingLevel: effectiveThinkingLevel,
           signal: controller.signal,
         })
         // Match managed CLI billing: actualModel is the authorized model sent

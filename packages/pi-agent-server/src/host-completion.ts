@@ -2,6 +2,7 @@ import { parseProviderObservation, type ProviderObservationV1 } from './generate
 import { stripPiPrefix, buildCustomEndpointModelDef, supplementalOutputLimit } from './custom-endpoint-models.ts'
 import { canonicalTransportHref, failureResult, serializeHostResult, TIMEOUT_MS_WIRE_MAX, validateHostRequest, writeHostResultLine, type HostCompletionResultV1, type HostFailureKind, type HostWorkerCredential, type ValidatedHostRequest } from './host-completion-protocol.ts'
 import { classifyTransportFailure, type InstalledTransportObservation } from './host-completion-policy.ts'
+import { THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts'
 
 
 /** Only bounded facts from the original SDK response callback. */
@@ -254,6 +255,12 @@ export function startHostPiStream(runtime: HostPiRuntime, context: HostPiPhaseCo
   }, {
     ...(context.onResponse ? { onResponse: context.onResponse } : {}),
     ...(request.providerCorrelation ? { headers: { [request.providerCorrelation.header]: request.providerCorrelation.nonce } } : {}),
+    // POO-435 (review R4): carry the EFFECTIVE level resolved by the host main
+    // process (caller -> policy -> built-in default max). pi-ai clamps it
+    // against the model definition's per-family thinkingLevelMap exactly like
+    // sessions, so unknown families stay parameter-free. Absent (old host) =
+    // previous behavior, which silently DISABLED thinking on reasoning families.
+    ...(request.thinkingLevel !== undefined ? { reasoning: THINKING_TO_PI[request.thinkingLevel] } : {}),
     apiKey: context.apiKey, maxTokens: context.maxOutputTokens, maxRetries: 0, signal: context.signal, timeoutMs: context.timeoutRemainingMs,
     ...(request.routeKind === 'catalog' && request.provider === 'openai-codex' ? codexStreamExtras(context.maxOutputTokens) : {}),
   })

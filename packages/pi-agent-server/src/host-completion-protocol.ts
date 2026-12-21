@@ -1,4 +1,5 @@
 import { parseProviderCorrelation, type ProviderCorrelationV1, type ProviderObservationV1 } from './generated/provider-observation.ts'
+import type { ThinkingLevel } from '../../shared/src/agent/thinking-levels.ts'
 import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
 export const HOST_PARENT_MARKER = 'sessionless-host-llm-executor.v1'
@@ -46,6 +47,10 @@ export interface ValidatedHostRequest {
   images?: Array<{ mimeType: string; data: string }>
   /** Omitted resolves to the selected model's own catalog limit inside the worker. */
   maxOutputTokens?: number; timeoutMs: number; routeKind: 'catalog' | 'custom'; provider: string; api: 'openai-completions' | 'anthropic-messages'
+  /** POO-435 (review R4): effective thinking level resolved by the host main process
+   *  (caller → policy → built-in default max). Absent on requests from older hosts —
+   *  the worker then keeps the pre-POO-435 behavior (no reasoning option). */
+  thinkingLevel?: ThinkingLevel
   transportHref: string; credential: HostWorkerCredential
 }
 export type HostRequestVerdict = { kind: 'valid'; request: ValidatedHostRequest } | { kind: 'invalid' } | { kind: 'oversize' }
@@ -76,6 +81,8 @@ export const requestSchema = Type.Object({
   images: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 8 })),
   responseFormat: Type.Optional(Type.Union([Type.Literal('text'), Type.Literal('json_object')])),
   maxOutputTokens: Type.Optional(Type.Integer({ minimum: 1, maximum: 131_072 })), timeoutMs: Type.Integer({ minimum: 100, maximum: TIMEOUT_MS_WIRE_MAX }), credential: credentialSchema,
+  // POO-435 (review R4): additive, optional — a request without it validates exactly as before.
+  thinkingLevel: Type.Optional(Type.Union(['off', 'low', 'medium', 'high', 'xhigh', 'max'].map((l) => Type.Literal(l)))),
 }, { additionalProperties: false })
 const WIRE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
 const WIRE_IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024
@@ -107,7 +114,7 @@ export function canonicalTransportHref(value: string): string | null {
 }
 export function validateHostRequest(raw: unknown): HostRequestVerdict {
   if (!Value.Check(requestSchema, raw)) return { kind: 'invalid' }
-  const r = raw as { providerCorrelation?: unknown; requestId: string; model: string; prompt: string; systemPrompt?: string; images?: string[]; responseFormat?: 'text' | 'json_object'; maxOutputTokens?: number; timeoutMs: number; route: { kind: 'catalog'; provider: string; transportBaseUrl: string } | { kind: 'custom'; provider: 'openai' | 'anthropic'; api: 'openai-completions' | 'anthropic-messages'; baseUrl: string }; credential: HostWorkerCredential }
+  const r = raw as { providerCorrelation?: unknown; requestId: string; model: string; prompt: string; systemPrompt?: string; images?: string[]; responseFormat?: 'text' | 'json_object'; maxOutputTokens?: number; timeoutMs: number; thinkingLevel?: ThinkingLevel; route: { kind: 'catalog'; provider: string; transportBaseUrl: string } | { kind: 'custom'; provider: 'openai' | 'anthropic'; api: 'openai-completions' | 'anthropic-messages'; baseUrl: string }; credential: HostWorkerCredential }
   const providerCorrelation = r.providerCorrelation === undefined ? undefined : parseProviderCorrelation(r.providerCorrelation)
   if (providerCorrelation === null) return { kind: 'invalid' }
   const parsedImages = parseWireImages(r.images)
@@ -116,7 +123,7 @@ export function validateHostRequest(raw: unknown): HostRequestVerdict {
   const credStrings = credential.type === 'none' ? [] : credential.type === 'iam' ? [credential.accessKeyId, credential.secretAccessKey, credential.region, ...(credential.sessionToken !== undefined ? [credential.sessionToken] : [])] : [credential.value]
   if (byteOver(r.requestId, ID_LIMIT) || byteOver(r.model, ID_LIMIT) || byteOver(r.prompt, PROMPT_LIMIT) || (r.systemPrompt !== undefined && byteOver(r.systemPrompt, SYSTEM_LIMIT)) || credStrings.some((s) => byteOver(s, CRED_LIMIT))) return { kind: 'oversize' }
   if (r.requestId.length === 0 || r.model.length === 0 || credStrings.some((s) => s.length === 0)) return { kind: 'invalid' }
-  const common = { ...(providerCorrelation ? { providerCorrelation } : {}), ...(parsedImages.images ? { images: parsedImages.images } : {}), requestId: r.requestId, model: r.model, prompt: r.prompt, systemPrompt: r.systemPrompt ?? '', responseFormat: r.responseFormat ?? 'text' as const, maxOutputTokens: r.maxOutputTokens, timeoutMs: r.timeoutMs, credential }
+  const common = { ...(providerCorrelation ? { providerCorrelation } : {}), ...(parsedImages.images ? { images: parsedImages.images } : {}), requestId: r.requestId, model: r.model, prompt: r.prompt, systemPrompt: r.systemPrompt ?? '', responseFormat: r.responseFormat ?? 'text' as const, maxOutputTokens: r.maxOutputTokens, timeoutMs: r.timeoutMs, ...(r.thinkingLevel !== undefined ? { thinkingLevel: r.thinkingLevel } : {}), credential }
   if (r.route.kind === 'catalog') {
     if (byteOver(r.route.provider, ID_LIMIT) || byteOver(r.route.transportBaseUrl, ID_LIMIT)) return { kind: 'oversize' }
     const href = canonicalTransportHref(r.route.transportBaseUrl)
