@@ -171,6 +171,19 @@ test('the complete exit emits exactly one record with the end_turn stop reason',
   expect(writtenDiagRecords[0]!.event).toBe('turn_timing')
 })
 
+test('recordExit honours a sealed exitAt: totalMs is measured to the classification stamp, not to the emission moment', async () => {
+  const tracker = startTurnTiming('sess-sealed-exit', 3, { modelId: 'deepseek-chat' })!
+  tracker.markAgentReady()
+  tracker.markChatStarting()
+  tracker.markFirstText()
+  // Seal an exit one minute ahead of the emission moment: if the tracker
+  // ignored `exitAt` (and stamped `performance.now()` at emission instead),
+  // totalMs would be a few milliseconds, not ~60 seconds.
+  tracker.recordExit('complete', { stopReason: 'end_turn', exitAt: performance.now() + 60_000 })
+  const record = await validSubmitted()
+  expect(record.totalMs as number).toBeGreaterThan(55_000)
+})
+
 test('the aborted and error exits map onto their stop reasons', async () => {
   const aborted = startTurnTiming('sess-abort', 1)!
   aborted.markChatStarting()

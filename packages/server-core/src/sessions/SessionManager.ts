@@ -11933,13 +11933,6 @@ export class SessionManager implements ISessionManager {
         sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted before agent start`)
         turnTimingExit = 'aborted'
         turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
-      turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
         return
       }
       agent = resolvedAgent
@@ -12108,6 +12101,7 @@ export class SessionManager implements ISessionManager {
       sendSpan.mark('turn.converged-deleted')
       sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted/stopped before chat start`)
       turnTimingExit = 'aborted'
+      turnTimingExitAt = performance.now()
       await this.disposeManagedAgentRuntime(managed, 'session deleted or stopped before chat start')
       return
     }
@@ -12399,8 +12393,6 @@ export class SessionManager implements ISessionManager {
             // POO-437: the attempt itself failed (the retry is a NEW turn
             // with its own record); classify this one honestly.
             turnTimingExit = 'error'
-      turnTimingExitAt = performance.now()
-        turnTimingExitAt = performance.now()
             turnTimingExitAt = performance.now()
             return  // Exit function - retry will handle completion
           }
@@ -12536,17 +12528,20 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.exit.already_stopped')
         sendSpan.end()
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
       } else if (managed.stopRequested) {
         sessionLog.info('Chat loop completed after stop request - events drained successfully')
         // POO-437: the user stopped this turn — it ends `aborted`, never a
         // completion with a substituted first-text time.
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         this.onProcessingStopped(sessionId, 'interrupted')
       } else {
         sessionLog.info('Chat loop exited unexpectedly')
         // POO-437: the generator died without a complete while the lease was
         // still ours — an abnormal end.
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         // ICR-4 fallback: the generator ended without a complete event while
         // the lease is still ours — settle a pending candidate here too, before
         // the finally releases the lease. The same preconditions apply; an
@@ -12573,6 +12568,7 @@ export class SessionManager implements ISessionManager {
         // ends the tracker's turn — as an abort (the superseding turn carries
         // its own record).
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         return
       }
       // Check if this is an abort error (expected when interrupted)
@@ -12591,6 +12587,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.setMetadata('abort_reason', reason || 'unknown')
         sendSpan.end()
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
 
         // UI handoff paths (plan submission, auth request) handle their own cleanup
         // by setting isProcessing = false directly. All other abort reasons route
@@ -12610,6 +12607,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.setMetadata('error', error instanceof Error ? error.message : String(error))
         sendSpan.end()
         turnTimingExit = 'error'
+        turnTimingExitAt = performance.now()
         this.sendEvent({
           type: 'error',
           sessionId,
@@ -12634,6 +12632,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.unexpected_exit')
         sendSpan.end()
         turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         this.onProcessingStopped(sessionId, 'interrupted')
       }
       if (taskWakeMessage && this.sessions.get(sessionId) === managed) await this.flushSession(managed.id)
@@ -12647,6 +12646,7 @@ export class SessionManager implements ISessionManager {
       sendSpan.mark('agent.error')
       sendSpan.end()
       turnTimingExit = 'error'
+      turnTimingExitAt = performance.now()
       if (managed.processingGeneration === myGeneration) {
         sessionLog.error('Error during pre-agent send bootstrap:', error)
         if (this.cliAuthority) this.sendEvent({ type: 'error', sessionId, error: error instanceof Error ? error.message : 'Agent bootstrap failed' }, managed.workspace.id)
