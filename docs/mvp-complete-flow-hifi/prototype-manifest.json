@@ -455,12 +455,12 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "f0c76d8acc6b6e45a3dba457c0878215362058ec82d3e541f4f70eddac48f267",
+    "sha256": "ec953cc6e88a61c33cd8ea7413fa387593771e40d9e57d42d5fbbe6c58f45fd2",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
         "path": "docs/client-journey-review/spec.md",
-        "sha256": "ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc"
+        "sha256": "53653704f3b695c6f6df52e97bcc4b2e8d81ac1a4c9c79dc405632ce99693e51"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
@@ -45551,7 +45551,7 @@
       "label": "当前唯一客户端产品说明",
       "path": "docs/client-journey-review/spec.md",
       "revision": "master-r15-closure（2026-10-03）",
-      "sha256": "ba1cf48b1baf3d39749aa0e215b2b0a96833447d6b684b4ea71d60e285896bdc"
+      "sha256": "53653704f3b695c6f6df52e97bcc4b2e8d81ac1a4c9c79dc405632ce99693e51"
     },
     {
       "id": "skill-terminology-review-r11",
@@ -45649,7 +45649,7 @@
       "path": ".agents/skills/polo-ai-client-design-system/references/design-system.json",
       "label": "当前客户端设计模型",
       "revision": "native-materials-r7-client-design-system-20261101",
-      "sha256": "31bb99abdc6d904f673059d99e9d022e716f2693fd4c090e1bab6007b93e83c9"
+      "sha256": "3d322d49ebc796d24614b6f68616b0d8b816f49c53894a54cdddc6d9029f0595"
     },
     {
       "id": "client-design-foundations",

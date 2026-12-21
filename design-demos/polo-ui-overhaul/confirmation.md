@@ -410,3 +410,33 @@ by user.`（pi-agent.ts 拒绝理由）未碰；`ChatDisplay.tsx:992` Branch of 
 **再生与验证**：七步链 + typecheck:all + lint + i18n 三项（严格管道退出码）
 全 OK；定向测试：turn-details-localization 6、markdown 全目录 225、
 ChatDisplay follow-ups/jump-to-latest/source-url-routing 各 13 全绿。
+
+## U7 · 收尾（2026-12-21）
+
+- `docs/client-journey-review/spec.md` 追加 §13.16「对话页与各面板收安静
+  纸面（第 2 批）」：批内零任意值圆角（守卫钉住）、阴影只留细线（双线 5 处
+  去描边）、面板常量 12/16、D4 头像与描边跟主题、D6 六处接 i18n 7 语言、
+  不变项清单与出图索引。绑定哈希更新 + adopt.py --update + 七步链全 OK。
+- ESLint 例外表终态：仅剩 BrowserControls.tsx（聚焦环理由见 U1 偏差 1）与
+  styled-dropdown.test.ts；ImageCardStack 已移出。
+- 台账遗留记录（修正节「其它采纳」）：首页 `C/tab-browser/HomePage.tsx`
+  仍有 44 处任意值圆角（含 13/20px）属第 1 批残留，记台账不改（第 3 批
+  或清理卡处理）。
+- 全量泳道 `scripts/run-test-lanes.sh`、`run-isolated-tests.sh` 全量、
+  `electron:build`（含首屏体积预算）与 12 个 e2e 重跑（poo221、poo402、
+  poo398、poo368、poo304、poo265、poo196、poo359、poo261、poo392-393、
+  poo161、live-admin）按派发要求**留给编排方统一跑**；编码侧每单元已跑
+  所涉目录定向测试 + 再生链 + typecheck:all + lint + i18n 三项。
+- prototype_refresh 两边界检查在最终提交后复核（见 U7 提交说明）。
+
+## 批次终稿摘要（2026-12-21）
+
+提交序列（分支 POO-452/feat/quiet-paper-batch2，基线 617c02ca5）：
+2c707b3b5（U0 欠账）→ 00fb7d024（U0 capture/图/D6 复核）→ 69a00f53a
+（U1）→ 6c37d8f88（U1 再生收尾）→ 81d94ab17（U2）→ 2ddb334e1（U3）→
+5cdc67c97（U4a）→ de6b9c56b（U4b）→ 49246b93f（U5）→ 64e4547ee（U6）→
+U7（本提交）。
+
+出图清单：before-b2/ 12 张（改前对话页 6 场景浅深）；after-u1-b2/ 20 张
+（U1 闸门：对话页 3 + 6 内容块件 + 流式，浅深）；after-u2-b2/ 2 张
+（chat-input 浅深）。逐张目检结论见各单元节。

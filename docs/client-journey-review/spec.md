@@ -773,3 +773,16 @@ r14 页面入口：统一原型中的「新版工作台 · 应用、技能、圈
 - 圆角沿用 Tailwind 刻度（4/6/8/12/16px）；第 1 批把外壳与首页收到刻度上（外壳大面只用 `rounded-xl`/`rounded-2xl`，页签等小件可用 `rounded-md`/`rounded-lg`），其余页面随第 2、3 批逐页收。
 - 第 2、3 批做对话页和各面板、设置、应用、技能、登录、计费、企业与圈子的逐页改版；导航骨架、功能入口、页签模型、左右侧栏交互、窄窗口让位逻辑不变。
 
+
+### 13.16 对话页与各面板收安静纸面（第 2 批，POO-452，2026-12-21）
+
+第 2 批兑现 §13.15 的对话页与各面板部分：会话列表（SESS）、输入（INPUT）、授权卡（PERM）、对话展示与出错恢复（CHAT）、项目文件与预览（FILES）、浏览器区（BROWSER）、数据源（SRC）、项目与成员面板（PROJ）、回复内容块（GPC）。范围、工程决策（D1–D7）与单元划分见任务 Plan（POO-452，卡内锁定版含审查修正节）；本节记录落地合同：
+
+- 圆角全部收 Tailwind 刻度：批内（packages/ui 的 chat/markdown/code-viewer/office/overlay/点名 ui 件与 tooltip + renderer 的 app-shell/chat/browser/project-context/right-sidebar/info/ui 树与 ProjectSettingsView、ChatPage）不得再出现 `rounded-[<数字>px]` 任意值，映射 `[2]→xs、[3][4]→sm、[5][6]→md、[8]→lg、[10][12]→xl、[14][16]→2xl`，方位变体同后缀映射。守卫测试两份（packages/ui chat 树与 app-shell 树 `__tests__/rounded-scale-guard.test.ts`）钉住为零，豁免表随单元收缩、U5 后为空。
+- 阴影只留细线：卡内 `shadow-minimal/shadow-tinted/middle` 细线保留；真阴影退 `shadow-thin`（图片卡堆叠）；浮层轻投影（shadow-modal-small、shadow-panel-focused、浮层 shadow-3xl）与 Haze 毛玻璃不变。双线（细线阴影叠真 border）5 处去描边类：GenUICard×2、ChatDisplay×2、ElementReferenceChips×1。
+- 面板框架圆角常量：`RADIUS_INNER` 12、`RADIUS_EDGE` mac 16 / 其余平台 8（15px 根字号刻度取整；compact 底边贴底不圆不变）。
+- 面板头像与发送进度描边跟主题强调色（D4）：LeftSidebar 用户头像、SendToWorkspaceDialog 进度描边不再写死紫色（契约测试 hardcoded-color-guard.test.ts 钉住）；D4 认定合规的相对色（oklch from var(…)）与两处遗留（TurnCard 搜索高亮 chip 的 9999px 圆角要新增令牌、ChatDisplay 搜索高亮黄）保留并记台账。
+- 体验项（D6）只修渲染层展示标签：压缩横线标签、代码块 plain text、发送弹窗三键、平台徽章与搜索计数提示接 i18n（6 新键 × 7 语言）；落盘格式（`**Follow-ups**`、`Branch of …`、`Permission denied by user.`）与发给模型的字符串不碰。
+- 授权卡四态颜色、结构化输入与自由输入切换、流式/完成/出错三态的呈现合同不变，仅承载面收到刻度与细线（UIO2-06/07/08/09）。
+- 窄窗口三档与让位逻辑不变（Q8-B/决定 27）；导航骨架、TurnCard 容器契约（bg-surface + border + rounded-lg）、令牌层不动。
+- 出图与逐单元目检证据：`design-demos/polo-ui-overhaul/`（before-b2/ 12 张、after-u1-b2/ 20 张、after-u2-b2/ 2 张，capture.js 场景映射已扩到对话页 6 场景 + 六内容块件）；面板框架与多面板聚焦的真机观感（UIO2-03/04/13）留隔离实例验收。
