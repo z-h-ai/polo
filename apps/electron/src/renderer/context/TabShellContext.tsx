@@ -18,6 +18,7 @@ import {
 } from '@/atoms/tab-browser'
 import { KEYS, get as getLocalStorage, set as setLocalStorage } from '@/lib/local-storage'
 import { DEFAULT_SETTINGS_SUBPAGE } from '../../shared/settings-registry'
+import { settingsLeaveGuardAtom } from '@/atoms/settings-navigation'
 import {
   BUILTIN_APP_IDS,
   HOME_TAB_ID,
@@ -234,9 +235,28 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   const hydratedRef = useRef(false)
   const managedCloseRef = useRef<((tabId: string) => boolean) | null>(null)
   const registerProductSpaceTabClose = useCallback((handler: ((tabId: string) => boolean) | null) => { managedCloseRef.current = handler }, [])
+  // POO-391 U5 seam: a registered settings leave guard intercepts the close
+  // of the settings tab first — the guard owns the replay (clear itself +
+  // re-invoke this closeTab) after the user confirms. Null guard → the close
+  // proceeds exactly as before.
+  const store = useStore()
   const closeTab = useCallback((tabId: string) => {
+    if (tabId === SETTINGS_TAB_ID) {
+      const guard = store.get(settingsLeaveGuardAtom)
+      if (guard) {
+        // Host-side backstop (POO-391 review-A M2): a throwing guard must not
+        // wedge the tab close — drop the guard and proceed exactly as if it
+        // had declined to hold the leave.
+        try {
+          guard({ kind: 'close', subpage: store.get(settingsTabSubpageAtom) })
+          return
+        } catch {
+          store.set(settingsLeaveGuardAtom, null)
+        }
+      }
+    }
     if (!managedCloseRef.current?.(tabId)) closeTabWrite(tabId)
-  }, [closeTabWrite])
+  }, [closeTabWrite, store])
   // The persistence scope: account+ProductSpace first, workspace second.
   // Storage keys (tabs) and the webview partition are both derived from this
   // scope, so a space switch can never rehydrate the other space's tab

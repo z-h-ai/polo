@@ -112,7 +112,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs",
-      "sha256": "11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c",
+      "sha256": "b4ad068aa04c06e9575711572e76d3e7be3404a6682a33a04c27a9394d845652",
       "role": "implementation",
       "scope": "当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）"
     },
@@ -148,7 +148,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx",
-      "sha256": "3726b4358f54bca59b37641faff39e29384d04ed91f93e3dbc8592fa5f34f7b1",
+      "sha256": "52fb100d29bfdf8c95e9f3dce3bd99a8bed2612de2dec64276d5e7df5e1b84c1",
       "role": "implementation",
       "scope": "基线场景注册表（组件画廊/登录/工作台整页/首页/圈子/助手/设置注册表子页+未登录独立态）；清单由真实模块求值机制化提取，与运行时集合强一致"
     },
@@ -166,7 +166,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx",
-      "sha256": "0e2062a7cd4d8c9d1a401dccc25c37a20c6d668acba052df7caae3db5a0dd206",
+      "sha256": "8f949c1420e6f2875ee53ad292d3f70bea1b6f96c1dfdb0ef942ee49e60d221c",
       "role": "implementation",
       "scope": "受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）"
     },

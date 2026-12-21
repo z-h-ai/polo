@@ -1,5 +1,11 @@
 import type { LocalAppAdmissionFailure } from '@polo-ai/shared/protocol'
 import type { BrowserEmbedBounds, BrowserElementPickerEvent, BrowserDownloadUiEvent, CanvasPaneApp, CanvasPanePopoutState } from '@polo-ai/shared/protocol'
+// POO-391 U-last: the push-listener signatures below derive their payload
+// types from BroadcastEventMap (single source of truth) instead of restating
+// them. Type-only import of the channel constant — `typeof` in type positions
+// keeps this off every runtime path (POO-422 rule 02).
+import type { BroadcastEventMap } from '@polo-ai/shared/protocol'
+import type { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
 import type { WebElementReference } from '@polo-ai/core/types'
 // =============================================================================
 // Protocol re-exports (channels, DTOs, events, wire types)
@@ -919,6 +925,10 @@ export interface ElectronAPI {
   getDismissedUpdateVersion(): Promise<string | null>
   onUpdateAvailable(callback: (info: UpdateInfo) => void): () => void
   onUpdateDownloadProgress(callback: (progress: number) => void): () => void
+  // POO-391 U6:「自动更新」toggle + manual download when it is off
+  getAutoUpdateEnabled(): Promise<boolean>
+  setAutoUpdateEnabled(enabled: boolean): Promise<void>
+  downloadUpdate(): Promise<UpdateInfo>
 
   // Release notes
   getReleaseNotes(): Promise<string>
@@ -1850,6 +1860,10 @@ export interface ElectronAPI {
   showNotification(title: string, body: string, workspaceId: string, sessionId: string): Promise<void>
   getNotificationsEnabled(): Promise<boolean>
   setNotificationsEnabled(enabled: boolean): Promise<void>
+  // POO-391 U2: notification sound toggle and device support
+  getNotificationSoundEnabled(): Promise<boolean>
+  setNotificationSoundEnabled(enabled: boolean): Promise<void>
+  getNotificationSupport(): Promise<boolean>
 
   // Error reporting (POO-222 K4)
   getErrorReportingEnabled(): Promise<boolean>
@@ -1862,10 +1876,22 @@ export interface ElectronAPI {
   setSendMessageKey(key: 'enter' | 'cmd-enter'): Promise<void>
   getSpellCheck(): Promise<boolean>
   setSpellCheck(enabled: boolean): Promise<void>
+  /** POO-391 U3: main → renderer push after every input-settings write
+   * (payload: the freshest triple, same shape as the renderer's
+   * `inputSettingsAtom`; derived from BroadcastEventMap, POO-391 U-last). */
+  onInputSettingsChange(callback: (...args: BroadcastEventMap[typeof RPC_CHANNELS.input.CHANGED]) => void): () => void
 
   // Power settings
   getKeepAwakeWhileRunning(): Promise<boolean>
   setKeepAwakeWhileRunning(enabled: boolean): Promise<void>
+
+  // POO-391 U5: launch-at-login. `supported` gates the whole settings row
+  // (packaged darwin/win32 only); `enabled` is the OS login-item state.
+  getLaunchAtLogin(): Promise<{ supported: boolean; enabled: boolean }>
+  /** Writes the login item and re-reads it; a mismatch or a thrown write rejects. */
+  setLaunchAtLogin(enabled: boolean): Promise<void>
+  /** POO-391 U5: restore-default-settings (config key deletion + main-process side effects). */
+  resetSettingsDefaults(): Promise<void>
 
   // Tools settings
   getBrowserToolEnabled(): Promise<boolean>
@@ -1874,6 +1900,9 @@ export interface ElectronAPI {
   setGenerativeUiInlineEnabled(enabled: boolean): Promise<void>
   getGenerativeUiCanvasEnabled(): Promise<boolean>
   setGenerativeUiCanvasEnabled(enabled: boolean): Promise<void>
+  /** POO-391 U3: remote-disable bits from the cached /api/capabilities state —
+   * `true` = the admin turned that capability off server-side. */
+  getCapabilityGates(): Promise<{ inline: boolean; canvas: boolean }>
 
   // Appearance settings
   getRichToolDescriptions(): Promise<boolean>
@@ -1929,6 +1958,14 @@ export interface ElectronAPI {
   menuZoomOut(): Promise<void>
   menuZoomReset(): Promise<void>
   menuToggleDevTools(): Promise<void>
+  // UI zoom (POO-391 U4) — persisted zoom truth in the main process.
+  /** `null` = the key was never written (system default 100%). */
+  getUiZoomLevel(): Promise<number | null>
+  /** Validates + clamps, applies to every main window, persists and broadcasts. Resolves with the applied level. */
+  setUiZoomLevel(level: number): Promise<number>
+  /** Main → renderer push after every zoom change (payload: the new level;
+   * derived from BroadcastEventMap, POO-391 U-last). */
+  onUiZoomChange(callback: (...args: BroadcastEventMap[typeof RPC_CHANNELS.uiZoom.CHANGED]) => void): () => void
   menuUndo(): Promise<void>
   menuRedo(): Promise<void>
   menuCut(): Promise<void>
@@ -2243,7 +2280,7 @@ export type SessionFilter =
  * Settings subpage options - re-exported from settings-registry (single source of truth)
  */
 export type { SettingsSubpage } from './settings-registry'
-import { isValidSettingsSubpage, type SettingsSubpage } from './settings-registry'
+import { isValidSettingsSubpage, DEFAULT_SETTINGS_SUBPAGE, type SettingsSubpage } from './settings-registry'
 
 /**
  * Sessions navigation state
@@ -2423,7 +2460,7 @@ export const parseNavigationStateKey = (key: string): NavigationState | null => 
     if (isValidSettingsSubpage(subpage)) {
       return { navigator: 'settings', subpage }
     }
-    return { navigator: 'settings', subpage: 'app' }
+    return { navigator: 'settings', subpage: DEFAULT_SETTINGS_SUBPAGE }
   }
 
   // Handle sessions

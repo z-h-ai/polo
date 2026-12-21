@@ -13,6 +13,7 @@ import { installWebviewSecurityHandlers, setWebviewScopeResolver } from './webvi
 import { installPaymentCenterPolicy } from './payment-center'
 import { installAdminConsolePolicy } from './admin-console'
 import { createMainWindowWithOutcome, type LaunchableWindow } from './new-window-launch'
+import { applyPersistedZoomOnLoad } from './ui-zoom'
 import type { WorkbenchWindowContext, NewWindowRequestSource, NewWindowResult } from '../shared/types'
 import { captureTrustedSessionScope, getAccountTransitionEpoch, getTrustedAccountGeneration, isAccountTransitionInProgress } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { isSwitchInProgress, isRuntimeOfflineReadOnly, isRuntimeProductSpaceRestricted } from '@polo-ai/server-core/runtime/product-space-executions'
@@ -497,6 +498,24 @@ export class WindowManager {
     this.refreshWindowTitles()
     // POO-265 U7: the area shortcut listener attaches to every main window.
     this.notifyMainWindowCreated(window)
+
+    // POO-391 U4: apply (or first-run adopt) the persisted UI zoom once this
+    // window's document has finished loading — Chromium does not reliably
+    // keep `file://` per-origin zoom across launches, so the level is
+    // applied explicitly. createWindow only builds MAIN windows (aux windows
+    // register via registerAuxWindow and never zoom).
+    // POO-391 review-A: wrapped — a throw here (e.g. a broken persisted
+    // value) is logged and swallowed so it can never block window load, the
+    // same promise ui-zoom.ts makes for bad config data.
+    window.webContents.once('did-finish-load', () => {
+      try {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+          applyPersistedZoomOnLoad(window.webContents)
+        }
+      } catch (error) {
+        windowLog.error(`[window-manager] applyPersistedZoomOnLoad failed (window load continues): ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
 
     // Track focused mode state for persistence
     if (focused) {

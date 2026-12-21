@@ -6,11 +6,13 @@
 
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { SettingsSection, SettingsCard, SettingsRow } from '@/components/settings'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import { isMac } from '@/lib/platform'
+import { inputSettingsAtom } from '@/atoms/app-settings'
 import { actionsByCategory, useActionLabel, type ActionId } from '@/actions'
 
 export const meta: DetailsPageMeta = {
@@ -28,9 +30,22 @@ interface ShortcutSection {
   shortcuts: ShortcutItem[]
 }
 
-// Component-specific shortcuts that aren't in the centralized registry
+// Component-specific shortcuts that aren't in the centralized registry.
+// POO-391 U3: the 「聊天输入」 group follows the CURRENT send key from the
+// shared inputSettingsAtom (hydrated by the composer's module-level loader;
+// this static page only reads the atom, reactively).
 function useComponentSpecificSections(): ShortcutSection[] {
   const { t } = useTranslation()
+  const sendMessageKey = useAtomValue(inputSettingsAtom).sendMessageKey
+  const chatInputRows: ShortcutItem[] = sendMessageKey === 'cmd-enter'
+    ? [
+        { keys: [isMac ? '⌘' : 'Ctrl', 'Enter'], description: t('shortcuts.sendMessage') },
+        { keys: ['Enter'], description: t('shortcuts.newLine') },
+      ]
+    : [
+        { keys: ['Enter'], description: t('shortcuts.sendMessage') },
+        { keys: ['Shift', 'Enter'], description: t('shortcuts.newLine') },
+      ]
   return [
     {
       title: t('shortcuts.listNavigation'),
@@ -51,8 +66,7 @@ function useComponentSpecificSections(): ShortcutSection[] {
     {
       title: t('shortcuts.chatInput'),
       shortcuts: [
-        { keys: ['Enter'], description: t('shortcuts.sendMessage') },
-        { keys: ['Shift', 'Enter'], description: t('shortcuts.newLine') },
+        ...chatInputRows,
         { keys: ['Esc'], description: t('shortcuts.closeDialogBlur') },
       ],
     },

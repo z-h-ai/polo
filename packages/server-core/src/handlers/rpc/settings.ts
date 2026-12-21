@@ -45,7 +45,7 @@ const VALID_THINKING_LEVELS_LIST = THINKING_LEVEL_IDS.map(id => `'${id}'`).join(
 import { getWorkspaceOrThrow } from '@polo-ai/server-core/handlers'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
-import { requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
+import { pushTyped, requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
 import { isValidWorkingDirectory } from '../../utils/path-validation'
 
 export const HANDLED_CHANNELS = [
@@ -92,11 +92,31 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_INLINE_ENABLED,
   RPC_CHANNELS.tools.GET_GENERATIVE_UI_CANVAS_ENABLED,
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED,
+  // POO-391 U3: remote-disable bits from the cached /api/capabilities state.
+  RPC_CHANNELS.tools.GET_CAPABILITY_GATES,
   RPC_CHANNELS.settings.GET_NETWORK_PROXY,
   RPC_CHANNELS.dialog.OPEN_FOLDER,
   RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS,
   RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT,
 ] as const
+
+/**
+ * POO-391 review-A H2: a user preference field the writer explicitly CLEARED.
+ * The settings pages serialize a wiped field as an empty value — omission
+ * from the payload no longer means "delete" (it means "keep the stored
+ * value"), so empty name/timezone/notes and an empty or all-empty location
+ * are the only keys this handler removes.
+ */
+function isClearedPreferenceValue(key: string, value: unknown): boolean {
+  if (key === 'name' || key === 'timezone' || key === 'notes') {
+    return value === '' || value === null
+  }
+  if (key === 'location' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const parts = Object.values(value as Record<string, unknown>)
+    return parts.length === 0 || parts.every(part => part === '' || part === null)
+  }
+  return false
+}
 
 export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): void {
   // ============================================================
@@ -237,38 +257,45 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
     return { content: readFileSync(path, 'utf-8'), exists: true, path }
   })
 
-  // Write user preferences file (validates JSON before saving)
+  // Write user preferences file (validates JSON before saving).
+  // POO-391 review-A H2: MERGE semantics — the payload is a partial update,
+  // never a whole-file replacement. Every key absent from the payload keeps
+  // its stored value, so a narrow writer (diff viewer settings, the profile
+  // page's five fields) can no longer erase device-local state such as
+  // productSpaceContextStorage, defaultProjectEntry or the organization
+  // storage. `updatedAt` simply follows the payload's value.
   server.handle(RPC_CHANNELS.preferences.WRITE, async (_, content: string) => {
     try {
       const next = JSON.parse(content) as Record<string, unknown>
       if (!next || typeof next !== 'object' || Array.isArray(next)) {
         throw new Error('Preferences must be a JSON object')
       }
-      // Existing broad writers predate device-local launcher and Admin
-      // organization state. Preserve those hidden fields so editing user
-      // preferences cannot erase them.
-      const current = loadPreferences()
-      if (
-        next.homeRecentApps === undefined
-        && current.homeRecentApps !== undefined
-      ) {
-        next.homeRecentApps = current.homeRecentApps
-      }
-      if (
-        next.homeQuickAccess === undefined
-        && current.homeQuickAccess !== undefined
-      ) {
-        next.homeQuickAccess = current.homeQuickAccess
-      }
-      if (
-        next.organizationContextStorage === undefined
-        && current.organizationContextStorage !== undefined
-      ) {
-        next.organizationContextStorage = current.organizationContextStorage
-      }
+      // POO-391 review-C: loadPreferences() swallows a read/parse failure and
+      // answers {} (its other callers want a best-effort read). HERE that
+      // fallback would degrade this merge write into a whole-file replacement
+      // of a corrupt stored file — detect the case and refuse the write.
       const path = getPreferencesPath()
+      if (existsSync(path)) {
+        try {
+          JSON.parse(readFileSync(path, 'utf-8'))
+        } catch (cause) {
+          return {
+            success: false,
+            error: `Stored preferences file at ${path} is unreadable or corrupt; refusing the merge write: ${cause instanceof Error ? cause.message : String(cause)}`,
+          }
+        }
+      }
+      const current = loadPreferences()
+      const merged: Record<string, unknown> = { ...current }
+      for (const [key, value] of Object.entries(next)) {
+        if (isClearedPreferenceValue(key, value)) {
+          delete merged[key]
+        } else {
+          merged[key] = value
+        }
+      }
       mkdirSync(dirname(path), { recursive: true })
-      writeFileSync(path, JSON.stringify(next, null, 2), 'utf-8')
+      writeFileSync(path, JSON.stringify(merged, null, 2), 'utf-8')
       return { success: true }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
@@ -359,6 +386,23 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   // Input Settings
   // ============================================================
 
+  // POO-391 U3: after every input-settings write, broadcast the freshest
+  // triple to every window (`input:changed`, target `{ to: 'all' }`, payload
+  // shape = the renderer's inputSettingsAtom). Other main-process handlers
+  // that change these keys (e.g. settings:resetDefaults) must push the SAME
+  // channel with the SAME payload via pushTyped — no other wiring needed.
+  const pushInputSettingsChanged = (): void => {
+    void import('@polo-ai/shared/config/storage').then(
+      ({ getAutoCapitalisation, getSendMessageKey, getSpellCheck }) => {
+        pushTyped(server, RPC_CHANNELS.input.CHANGED, { to: 'all' }, {
+          autoCapitalisation: getAutoCapitalisation(),
+          sendMessageKey: getSendMessageKey(),
+          spellCheck: getSpellCheck(),
+        })
+      },
+    )
+  }
+
   // Get auto-capitalisation setting
   server.handle(RPC_CHANNELS.input.GET_AUTO_CAPITALISATION, async () => {
     const { getAutoCapitalisation } = await import('@polo-ai/shared/config/storage')
@@ -369,6 +413,7 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.input.SET_AUTO_CAPITALISATION, async (_ctx, enabled: boolean) => {
     const { setAutoCapitalisation } = await import('@polo-ai/shared/config/storage')
     setAutoCapitalisation(enabled)
+    pushInputSettingsChanged()
   })
 
   // Get send message key setting
@@ -381,6 +426,7 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.input.SET_SEND_MESSAGE_KEY, async (_ctx, key: 'enter' | 'cmd-enter') => {
     const { setSendMessageKey } = await import('@polo-ai/shared/config/storage')
     setSendMessageKey(key)
+    pushInputSettingsChanged()
   })
 
   // Get spell check setting
@@ -393,6 +439,7 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.input.SET_SPELL_CHECK, async (_ctx, enabled: boolean) => {
     const { setSpellCheck } = await import('@polo-ai/shared/config/storage')
     setSpellCheck(enabled)
+    pushInputSettingsChanged()
   })
 
   // ============================================================
@@ -509,6 +556,16 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
   server.handle(RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED, async (_ctx, enabled: boolean) => {
     const { setGenerativeUiCanvasEnabled } = await import('@polo-ai/shared/config/storage')
     setGenerativeUiCanvasEnabled(enabled)
+  })
+
+  // POO-391 U3: expose the cached /api/capabilities remote-disable bits so
+  // the settings UI can show admin-disabled capabilities as off + disabled.
+  server.handle(RPC_CHANNELS.tools.GET_CAPABILITY_GATES, async () => {
+    const { isGenerativeUiRemoteInlineDisabled, isGenerativeUiRemoteCanvasDisabled } = await import('@polo-ai/shared/config/generative-ui')
+    return {
+      inline: isGenerativeUiRemoteInlineDisabled(),
+      canvas: isGenerativeUiRemoteCanvasDisabled(),
+    }
   })
 
   // ============================================================

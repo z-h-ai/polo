@@ -155,6 +155,12 @@ export const RPC_CHANNELS = {
     GET_DISMISSED: 'update:getDismissed',
     AVAILABLE: 'update:available',
     DOWNLOAD_PROGRESS: 'update:downloadProgress',
+    // POO-391 U6: the「自动更新」toggle (config key autoUpdateEnabled) and the
+    // manual download for when it is off — found updates stay in the
+    // 'available' state until the user clicks download on the About page.
+    GET_AUTO_UPDATE_ENABLED: 'update:getAutoUpdateEnabled',
+    SET_AUTO_UPDATE_ENABLED: 'update:setAutoUpdateEnabled',
+    DOWNLOAD: 'update:download',
   },
   shell: {
     OPEN_URL: 'shell:openUrl',
@@ -186,6 +192,15 @@ export const RPC_CHANNELS = {
     COPY: 'menu:copy',
     PASTE: 'menu:paste',
     SELECT_ALL: 'menu:selectAll',
+  },
+  // POO-391 U4: persisted UI zoom (「界面大小」). Main-process only — the zoom
+  // truth lives in the Electron main process (window-zoom clamp range, config
+  // persistence, per-window application), so all three stay LOCAL_ONLY.
+  uiZoom: {
+    GET: 'uiZoom:get',
+    SET: 'uiZoom:set',
+    /** Main → renderer push after every zoom change (payload: the new level). */
+    CHANGED: 'uiZoom:changed',
   },
   deeplink: {
     NAVIGATE: 'deeplink:navigate',
@@ -401,6 +416,10 @@ export const RPC_CHANNELS = {
     GET_SERVER_CONFIG: 'settings:getServerConfig',
     SET_SERVER_CONFIG: 'settings:setServerConfig',
     GET_SERVER_STATUS: 'settings:getServerStatus',
+    /** POO-391 U5: restore-default-settings. Deletes the fixed reset key set
+     * and runs the main-process side effects (keep-awake, proxy, login item,
+     * UI zoom); the renderer resets the theme/workspace-atom layers. */
+    RESET_DEFAULTS: 'settings:resetDefaults',
   },
   pi: {
     GET_API_KEY_PROVIDERS: 'pi:getApiKeyProviders',
@@ -688,6 +707,11 @@ export const RPC_CHANNELS = {
     NAVIGATE: 'notification:navigate',
     GET_ENABLED: 'notification:getEnabled',
     SET_ENABLED: 'notification:setEnabled',
+    /** POO-391 U2: whether reminders play a sound (config `notificationSoundEnabled`). */
+    GET_SOUND_ENABLED: 'notification:getSoundEnabled',
+    SET_SOUND_ENABLED: 'notification:setSoundEnabled',
+    /** POO-391 U2: whether this device supports system notifications at all. */
+    GET_SUPPORT: 'notification:getSupport',
   },
   errorReporting: {
     /** POO-222 K4 (OBS-RPT-02): state of the "send error reports" toggle. */
@@ -702,10 +726,21 @@ export const RPC_CHANNELS = {
     SET_SEND_MESSAGE_KEY: 'input:setSendMessageKey',
     GET_SPELL_CHECK: 'input:getSpellCheck',
     SET_SPELL_CHECK: 'input:setSpellCheck',
+    /** POO-391 U3: pushed after every input-settings write (payload: the
+     * freshest { autoCapitalisation, sendMessageKey, spellCheck }) so open
+     * composers react immediately. */
+    CHANGED: 'input:changed',
   },
   power: {
     GET_KEEP_AWAKE: 'power:getKeepAwake',
     SET_KEEP_AWAKE: 'power:setKeepAwake',
+  },
+  /** POO-391 U5: launch-at-login. The OS login-item registry is the only
+   * source of truth (no config key); GET reports support AND the current
+   * state, SET writes and re-reads (mismatch throws). */
+  launchAtLogin: {
+    GET: 'launchAtLogin:get',
+    SET: 'launchAtLogin:set',
   },
   appearance: {
     GET_RICH_TOOL_DESCRIPTIONS: 'appearance:getRichToolDescriptions',
@@ -718,6 +753,10 @@ export const RPC_CHANNELS = {
     SET_GENERATIVE_UI_INLINE_ENABLED: 'tools:setGenerativeUiInlineEnabled',
     GET_GENERATIVE_UI_CANVAS_ENABLED: 'tools:getGenerativeUiCanvasEnabled',
     SET_GENERATIVE_UI_CANVAS_ENABLED: 'tools:setGenerativeUiCanvasEnabled',
+    /** POO-391 U3: which capabilities the workspace server disabled —
+     * `{ inline, canvas }` are "remote-disabled" bits read from the cached
+     * /api/capabilities state (settings UI must show them off + disabled). */
+    GET_CAPABILITY_GATES: 'tools:getCapabilityGates',
   },
   caching: {
     GET_EXTENDED_PROMPT_CACHE: 'caching:getExtendedPromptCache',

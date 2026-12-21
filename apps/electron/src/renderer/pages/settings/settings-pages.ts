@@ -11,8 +11,9 @@
  * 4. Add icon to SETTINGS_ICONS in components/icons/SettingsIcons.tsx
  */
 
-import type { ComponentType } from 'react'
+import { lazy, type ComponentType } from 'react'
 import type { SettingsSubpage } from '../../../shared/settings-registry'
+import { resolveRenderableSettingsSubpage } from '../../../shared/menu-schema'
 
 import AppSettingsPage from './AppSettingsPage'
 import AccountSecuritySettingsPage from './AccountSecuritySettingsPage'
@@ -27,15 +28,40 @@ import MessagingSettingsPage from './MessagingSettingsPage'
 import ServerSettingsPage from './ServerSettingsPage'
 import ShortcutsPage from './ShortcutsPage'
 import PreferencesPage from './PreferencesPage'
-import DiagnosticsSettingsPage from './DiagnosticsSettingsPage'
+
+// POO-391 U0: the four new Polo-scope pages load through React.lazy so their
+// code stays out of the renderer's first-screen closure. They are
+// intentionally NOT re-exported from the settings index barrel (a static
+// barrel export would pull them right back into the first-screen bundle).
+// The hosts (SettingsTabContent / MainContentPanel) wrap the page component
+// in <Suspense> with a centred Spinner fallback.
+const ProfileSettingsPage = lazy(() => import('./ProfileSettingsPage'))
+const NotificationsSettingsPage = lazy(() => import('./NotificationsSettingsPage'))
+const ConversationSettingsPage = lazy(() => import('./ConversationSettingsPage'))
+const AboutSettingsPage = lazy(() => import('./AboutSettingsPage'))
 
 /**
  * Map of settings subpage IDs to their page components.
- * TypeScript will error if a page from SETTINGS_PAGES is missing here.
+ * POO-391 U6: `diagnostics` has no page of its own any more — its content
+ * (the three fact sections) lives inside「关于与帮助」, and both render hosts
+ * resolve non-renderable IDs through `resolveRenderableSettingsSubpage`
+ * ('diagnostics' → 'about') before looking up here, so the map excludes it.
+ * TypeScript still errors if a RENDERABLE page from SETTINGS_PAGES is missing.
+ *
+ * Review-B: this exclusion + resolve-first shape is correct BY DESIGN, not an
+ * oversight — a `Record<SettingsSubpage, …>` would force a dead 'diagnostics'
+ * entry for a slug that can never be looked up after the hosts' resolve, and
+ * the narrow `Exclude` keeps the compiler enforcing every renderable page.
+ * Keep the resolve-then-index order in `getSettingsPageComponent` (and in the
+ * hosts) so the narrowing stays truthful at runtime.
  */
-export const SETTINGS_PAGE_COMPONENTS: Record<SettingsSubpage, ComponentType> = {
+export const SETTINGS_PAGE_COMPONENTS: Record<Exclude<SettingsSubpage, 'diagnostics'>, ComponentType> = {
+  profile: ProfileSettingsPage,
   app: AppSettingsPage,
   'account-security': AccountSecuritySettingsPage,
+  notifications: NotificationsSettingsPage,
+  conversation: ConversationSettingsPage,
+  about: AboutSettingsPage,
   'permission-grants': PermissionGrantsSettingsPage,
   appearance: AppearanceSettingsPage,
   input: InputSettingsPage,
@@ -47,12 +73,13 @@ export const SETTINGS_PAGE_COMPONENTS: Record<SettingsSubpage, ComponentType> = 
   server: ServerSettingsPage,
   shortcuts: ShortcutsPage,
   preferences: PreferencesPage,
-  diagnostics: DiagnosticsSettingsPage,
 }
 
 /**
- * Get the component for a settings subpage
+ * Get the component for a settings subpage. Non-renderable IDs resolve to
+ * their landing page first (POO-121 fail-closed), mirroring the hosts — so
+ * the result is never 'diagnostics' and the narrowed record always matches.
  */
 export function getSettingsPageComponent(subpage: SettingsSubpage): ComponentType {
-  return SETTINGS_PAGE_COMPONENTS[subpage]
+  return SETTINGS_PAGE_COMPONENTS[resolveRenderableSettingsSubpage(subpage) as Exclude<SettingsSubpage, 'diagnostics'>]
 }

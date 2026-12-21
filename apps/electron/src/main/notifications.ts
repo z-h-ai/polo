@@ -12,6 +12,9 @@ import { join } from 'path'
 import { readFileSync } from 'fs'
 import { mainLog } from './logger'
 import { RPC_CHANNELS } from '../shared/types'
+// POO-391 U2: the switches are read at send time so a settings change takes
+// effect on the very next notification — no restart.
+import { getNotificationsEnabled, getNotificationSoundEnabled } from '@polo-ai/shared/config/storage'
 import type { WindowManager } from './window-manager'
 import type { EventSink } from '@polo-ai/server-core/transport'
 
@@ -57,6 +60,15 @@ export function showNotification(
   workspaceId: string,
   sessionId: string
 ): void {
+  // POO-391 U2: this is the single exit for every notification (settings
+  // confirmations, permission/question prompts, completions), so the master
+  // switch is enforced here — not in individual handlers — and flipping the
+  // toggle applies immediately.
+  if (!getNotificationsEnabled()) {
+    mainLog.info('Desktop notifications disabled in settings; skipping notification')
+    return
+  }
+
   if (!Notification.isSupported()) {
     mainLog.info('Notifications not supported on this platform')
     return
@@ -66,7 +78,7 @@ export function showNotification(
     title,
     body,
     // macOS-specific options
-    silent: false,
+    silent: !getNotificationSoundEnabled(),
     // Use the app icon
     icon: undefined,  // Will use app icon by default on macOS
   })
@@ -86,6 +98,21 @@ export function showNotification(
 function handleNotificationClick(workspaceId: string, sessionId: string): void {
   if (!windowManager) {
     mainLog.error('WindowManager not initialized for notification click')
+    return
+  }
+
+  // POO-391 U2: notifications without navigation targets (e.g. the settings
+  // confirmation) cannot address a session. Just focus the first main window —
+  // never look one up by an empty workspace id (which would fail and fall
+  // through to createWindow, opening a spurious window), never navigate.
+  if (!workspaceId || !sessionId) {
+    const [firstWindow] = windowManager.getMainWindowWebContents()
+    if (firstWindow && !firstWindow.isDestroyed() && !firstWindow.webContents.isDestroyed()) {
+      if (firstWindow.isMinimized()) {
+        firstWindow.restore()
+      }
+      firstWindow.focus()
+    }
     return
   }
 

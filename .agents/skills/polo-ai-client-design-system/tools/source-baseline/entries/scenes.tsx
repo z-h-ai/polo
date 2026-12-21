@@ -6,7 +6,7 @@
  * from the typed SETTINGS_PAGE_COMPONENTS registry, so a subpage added in
  * pages/settings/settings-pages.ts automatically appears here.
  */
-import { useEffect, useMemo, useRef, type ComponentType, type ReactNode } from 'react'
+import { Suspense, useEffect, useMemo, useRef, type ComponentType, type ReactNode } from 'react'
 import { OnboardingWizard, type OnboardingState } from '@/components/onboarding'
 import { HomePage } from '@/components/tab-browser/HomePage'
 import { TabShell } from '@/components/tab-browser/TabShell'
@@ -278,7 +278,18 @@ function settingsScenes(): BaselineScene[] {
       region: '设置',
       title: `Settings · ${subpage}（pages/settings 注册表）`,
       note: '真实页面组件；后端调用由 playground mock + baseline fixture 提供。',
-      render: () => <Wrapper><Page /></Wrapper>,
+      // POO-391 U0 made four registry pages React.lazy; the registry type is
+      // still plain ComponentType, so every scene renders under one Suspense
+      // line (the hosts do the same). The lazy chunks are inlined into the
+      // single-file bundle, so the fallback never shows in practice — null
+      // keeps the scene chrome minimal.
+      render: () => (
+        <Suspense fallback={null}>
+          <Wrapper>
+            <Page />
+          </Wrapper>
+        </Suspense>
+      ),
     }
   })
   // Explicit signed-out state of the SAME real page (R11): no admin shell

@@ -1,15 +1,19 @@
 /**
  * AppearanceSettingsPage
  *
- * Visual customization settings (Polo scope): theme mode, color theme, font,
- * workspace-specific theme overrides, connection icons, and CLI tool icon mappings.
+ * Visual customization settings (Polo scope): language, theme mode, color
+ * theme, font, and the persisted interface size (POO-391 U4).
  *
- * Note: the rich tool descriptions toggle has moved to ToolsSettingsPage —
- * it controls tool capability, not presentation.
+ * POO-391 U4: the "Workspace theme" and "Tool icons" sections remain ONLY in
+ * the pre-space legacy interface (`committedSpaceKindAtom === null`); the
+ * tool-icon table moves to the conversation page for the space interface
+ * (U3 reuses this code). The connection-icons toggle is gone entirely.
  */
 
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue, useSetAtom } from 'jotai'
+import { toast } from 'sonner'
 import { LANGUAGES, type LanguageCode } from '@polo-ai/shared/i18n'
 import { useUiLanguageSwitch } from './useUiLanguageSwitch'
 import type { ColumnDef } from '@tanstack/react-table'
@@ -23,6 +27,13 @@ import { routes } from '@/lib/navigate'
 import { Monitor, Sun, Moon } from 'lucide-react'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import type { ToolIconMapping } from '../../../shared/types'
+// POO-391 review-A: one shared scale ↔ zoomLevel conversion (the main
+// process's ui-zoom.ts re-exports the same module), so both sides compare
+// equal 3-decimal preset values.
+import { UI_ZOOM_PRESET_LEVELS, scalePercentForLevel } from '../../../shared/ui-zoom-levels'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
+import { uiZoomLevelAtom } from '@/atoms/app-settings'
+import { useUiZoomLevel } from '@/hooks/useUiZoomLevel'
 
 import {
   SettingsSection,
@@ -30,9 +41,7 @@ import {
   SettingsRow,
   SettingsSegmentedControl,
   SettingsMenuSelect,
-  SettingsToggle,
 } from '@/components/settings'
-import * as storage from '@/lib/local-storage'
 import { useWorkspaceIcons } from '@/hooks/useWorkspaceIcon'
 import { Info_DataTable, SortableHeader } from '@/components/info/Info_DataTable'
 import { Info_Badge } from '@/components/info/Info_Badge'
@@ -42,6 +51,12 @@ export const meta: DetailsPageMeta = {
   navigator: 'settings',
   slug: 'appearance',
 }
+
+// ============================================
+// Interface size (POO-391 U4)
+// ============================================
+// The preset levels and the percent conversion come from the shared
+// ui-zoom-levels module (imported above) — no local copy any more.
 
 // ============================================
 // Tool Icons Table
@@ -119,8 +134,57 @@ export default function AppearanceSettingsPage() {
     setWorkspaceColorTheme,
     themeLoadError,
     themeResolvedFrom,
+    presetTheme,
   } = useTheme()
   const { workspaces } = useAppShellContext()
+
+  // POO-391 U4: the Workspace-theme and Tool-icon sections belong to the
+  // pre-space legacy interface only — the space interface dropped them.
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const legacyInterface = committedSpaceKind === null
+
+  // POO-391 U4: persisted interface size. The hook hydrates the atom once on
+  // mount and keeps it in step with `uiZoom:changed` pushes from the main
+  // process (menu / ⌘± / another window's settings page).
+  useUiZoomLevel()
+  const uiZoomLevel = useAtomValue(uiZoomLevelAtom)
+  const setAtomZoomLevel = useSetAtom(uiZoomLevelAtom)
+
+  // Dark-only themes force dark even in light mode (same verdict as
+  // ThemeContext) — say so under the mode group instead of silently overriding.
+  const isDarkOnlyTheme = presetTheme?.supportedModes?.length === 1 && presetTheme.supportedModes[0] === 'dark'
+  const showDarkOnlyNotice = mode === 'light' && isDarkOnlyTheme
+
+  const uiSizeOptions = useMemo(() => [
+    { value: String(UI_ZOOM_PRESET_LEVELS[0]), label: t('settings.appearance.uiSizeSmall') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[1]), label: t('settings.appearance.uiSizeStandard') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[2]), label: t('settings.appearance.uiSizeLarge') },
+    { value: String(UI_ZOOM_PRESET_LEVELS[3]), label: t('settings.appearance.uiSizeXlarge') },
+  ], [t])
+
+  // A ⌘±-stepped level sits between presets: no segment highlights and the
+  // custom percentage shows instead (SettingsSegmentedControl matches by
+  // strict equality, so any off-preset value leaves every button unselected).
+  const uiSizeOnPreset = uiZoomLevel !== null && UI_ZOOM_PRESET_LEVELS.includes(uiZoomLevel)
+  const uiSizePercent = uiZoomLevel !== null
+    ? scalePercentForLevel(uiZoomLevel)
+    : null
+
+  // Optimistic switch, honest rollback: the segment moves immediately; if
+  // the main process rejects or fails the write, the display reverts and a
+  // toast says the change did not stick.
+  const handleUiSizeChange = useCallback((level: number) => {
+    const previous = uiZoomLevel
+    setAtomZoomLevel(level)
+    if (!window.electronAPI?.setUiZoomLevel) return
+    void window.electronAPI.setUiZoomLevel(level)
+      .then((applied) => { setAtomZoomLevel(applied) })
+      .catch((error) => {
+        console.warn('[AppearanceSettingsPage] setUiZoomLevel failed:', error)
+        setAtomZoomLevel(previous)
+        toast.error(t('common.failed'))
+      })
+  }, [uiZoomLevel, setAtomZoomLevel, t])
 
   // Fetch workspace icons as data URLs (file:// URLs don't work in renderer)
   const workspaceIconMap = useWorkspaceIcons(workspaces)
@@ -136,15 +200,6 @@ export default function AppearanceSettingsPage() {
 
   // Resolved path to tool-icons.json (needed for EditPopover and "Edit File" action)
   const [toolIconsJsonPath, setToolIconsJsonPath] = useState<string | null>(null)
-
-  // Connection icon visibility toggle
-  const [showConnectionIcons, setShowConnectionIcons] = useState(() =>
-    storage.get(storage.KEYS.showConnectionIcons, true)
-  )
-  const handleConnectionIconsChange = useCallback((checked: boolean) => {
-    setShowConnectionIcons(checked)
-    storage.set(storage.KEYS.showConnectionIcons, checked)
-  }, [])
 
   // Load preset themes on mount
   useEffect(() => {
@@ -304,10 +359,46 @@ export default function AppearanceSettingsPage() {
                     {t("settings.appearance.themeLoadFailed")} ({themeResolvedFrom === 'fallback' ? t("settings.appearance.usingBundledFallback") : t("settings.appearance.usingDefaultTheme")})
                   </p>
                 )}
+                {showDarkOnlyNotice && (
+                  <p className="mt-2 text-xs text-muted-foreground" data-testid="appearance-dark-only-notice">
+                    {t("settings.appearance.darkOnlyNotice")}
+                  </p>
+                )}
               </SettingsSection>
 
-              {/* Workspace Themes */}
-              {workspaces.length > 0 && (
+              {/* Interface size (POO-391 U4) — persisted and applied to every
+                  window by the main process; ⌘± steps land between presets. */}
+              <SettingsSection
+                title={t("settings.appearance.uiSize")}
+                description={t("settings.appearance.uiSizeDesc")}
+              >
+                <SettingsCard>
+                  <SettingsRow label={t("settings.appearance.uiSize")}>
+                    <div data-testid="appearance-ui-size">
+                      {/* Segment values are the zoomLevel numbers rendered as
+                          strings — SettingsSegmentedControl's generic is
+                          string-keyed; selection converts back to the exact
+                          level (both sides round to 3 decimals, so the
+                          string form round-trips losslessly). */}
+                      <SettingsSegmentedControl
+                        value={uiZoomLevel === null ? '' : String(uiZoomLevel)}
+                        onValueChange={(value) => handleUiSizeChange(Number(value))}
+                        options={uiSizeOptions}
+                      />
+                    </div>
+                  </SettingsRow>
+                  {!uiSizeOnPreset && uiSizePercent !== null && (
+                    <div className="px-4 pb-3.5">
+                      <p className="text-xs text-muted-foreground" data-testid="appearance-ui-size-custom">
+                        {t("settings.appearance.uiSizeCustom", { percent: uiSizePercent })}
+                      </p>
+                    </div>
+                  )}
+                </SettingsCard>
+              </SettingsSection>
+
+              {/* Workspace Themes — POO-391 U4: legacy interface only. */}
+              {legacyInterface && workspaces.length > 0 && (
                 <SettingsSection
                   title={t("settings.appearance.workspaceThemes")}
                   description={t("settings.appearance.workspaceThemesDesc")}
@@ -354,19 +445,10 @@ export default function AppearanceSettingsPage() {
                 </SettingsSection>
               )}
 
-              {/* Interface */}
-              <SettingsSection title={t("settings.appearance.interface")}>
-                <SettingsCard>
-                  <SettingsToggle
-                    label={t("settings.appearance.connectionIcons")}
-                    description={t("settings.appearance.connectionIconsDesc")}
-                    checked={showConnectionIcons}
-                    onCheckedChange={handleConnectionIconsChange}
-                  />
-                </SettingsCard>
-              </SettingsSection>
-
-              {/* Tool Icons — shows the command → icon mapping used in turn cards */}
+              {/* Tool Icons — shows the command → icon mapping used in turn cards.
+                  POO-391 U4: legacy interface only; the space interface's copy
+                  lives in the conversation page (U3 reuses this section). */}
+              {legacyInterface && (
               <SettingsSection
                 title={t("settings.appearance.toolIcons")}
                 description={t("settings.appearance.toolIconsDesc")}
@@ -393,6 +475,7 @@ export default function AppearanceSettingsPage() {
                   />
                 </SettingsCard>
               </SettingsSection>
+              )}
 
             </div>
           </div>

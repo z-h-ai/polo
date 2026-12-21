@@ -93,6 +93,7 @@ import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
 import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
+import { workspacePermissionDefaultsRefresherAtom } from "@/atoms/app-settings"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { activateTabAtom, committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { invalidateProjectCapabilities } from '@/components/project-context/useProjectAssets'
@@ -1234,12 +1235,16 @@ function AppShellContent({
   const [defaultPermissionMode, setDefaultPermissionMode] = React.useState<PermissionMode | undefined>(undefined)
 
   // Load workspace settings (for localMcpEnabled, permissionMode, and cyclablePermissionModes) on workspace change
-  React.useEffect(() => {
-    if (!activeWorkspaceId) return
-    let cancelled = false
+  // POO-391 U7: extracted into a repeatable callback so the settings page can
+  // trigger the same reload through workspacePermissionDefaultsRefresherAtom
+  // after saving new defaults (this effect keeps covering mount / switch).
+  const permissionDefaultsLoadSeqRef = React.useRef(0)
+  const loadWorkspacePermissionDefaults = React.useCallback((workspaceId: string | null) => {
+    if (!workspaceId) return
+    const loadSeq = ++permissionDefaultsLoadSeqRef.current
     setDefaultPermissionMode(undefined)
-    window.electronAPI.getWorkspaceSettings(activeWorkspaceId).then((settings) => {
-      if (cancelled) return
+    window.electronAPI.getWorkspaceSettings(workspaceId).then((settings) => {
+      if (loadSeq !== permissionDefaultsLoadSeqRef.current) return
       if (settings) {
         setLocalMcpEnabled(settings.localMcpEnabled ?? true)
         setDefaultPermissionMode(settings.permissionMode)
@@ -1249,11 +1254,29 @@ function AppShellContent({
         }
       }
     }).catch((err) => {
-      if (cancelled) return
+      if (loadSeq !== permissionDefaultsLoadSeqRef.current) return
       console.error('[Chat] Failed to load workspace settings:', err)
     })
-    return () => { cancelled = true }
-  }, [activeWorkspaceId])
+  }, [])
+
+  React.useEffect(() => {
+    loadWorkspacePermissionDefaults(activeWorkspaceId)
+  }, [activeWorkspaceId, loadWorkspacePermissionDefaults])
+
+  // POO-391 review-B (H1): publish the same reload through the app-level atom
+  // so the settings TAB (rendered outside AppShell's provider subtree) and the
+  // general page's reset-defaults can trigger it after a successful save.
+  // Object-wrapped (never a bare function — jotai would run it as an updater).
+  // Cleared on unmount / without an active workspace.
+  const setPermissionDefaultsRefresher = useSetAtom(workspacePermissionDefaultsRefresherAtom)
+  React.useEffect(() => {
+    setPermissionDefaultsRefresher(
+      activeWorkspaceId
+        ? { run: () => loadWorkspacePermissionDefaults(activeWorkspaceId) }
+        : null,
+    )
+    return () => { setPermissionDefaultsRefresher(null) }
+  }, [activeWorkspaceId, loadWorkspacePermissionDefaults, setPermissionDefaultsRefresher])
 
   // Reset UI state when workspace changes
   // This prevents stale search queries, focused items, and filter state from persisting

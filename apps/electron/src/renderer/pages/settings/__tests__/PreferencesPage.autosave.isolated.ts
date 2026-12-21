@@ -107,6 +107,17 @@ afterEach(() => {
 })
 
 describe('PreferencesPage auto-save failure is made visible to the user', () => {
+  it('POO-391 review-A H2: no edits — unmount writes nothing', async () => {
+    renderPage()
+    await screen.findByPlaceholderText("Any additional information you'd like to share with the AI assistant...")
+    // Wait out the initial-load grace period with zero field changes
+    await sleep(150)
+    cleanup()
+    // Outlast what a debounced or unmount flush would need to fire
+    await sleep(700)
+    expect(storedContent).toBe(JSON.stringify({ name: 'Tester', timezone: 'Asia/Shanghai', notes: 'original' }))
+  })
+
   it('toasts and shows an inline error when the debounced auto-save fails', async () => {
     writeResult = () => ({ success: false, path: '/tmp/preferences.json' })
     renderPage()

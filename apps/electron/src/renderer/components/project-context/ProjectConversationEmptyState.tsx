@@ -29,7 +29,7 @@ import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes, TAB_REACTIVATED_EVENT } from '@/lib/navigate'
 import { useOptionalTabShell } from '@/context/TabShellContext'
-import { projectEntryAtom, projectEntrySendNoticesAtom, projectEmptyPrefillAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
+import { projectEntryAtom, projectEntrySendNoticesAtom, projectEmptyPrefillAtom, emptyDraftKey, EMPTY_DRAFT_KEY_PREFIX, isEntryPendingState } from '@/atoms/project-entry'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
@@ -71,6 +71,11 @@ interface ScopeDraft {
   elementReferences: WebElementReference[]
   projectAssetRefs: ProjectAssetMentionDraft[]
   permissionMode?: PermissionMode
+  /** POO-391 缺陷② (fix-E): the workspace default permission mode this
+   * draft's picked mode was last validated against — `undefined` means the
+   * draft has never been synced under a loaded default (first-load window:
+   * a pick made before the settings read resolves is stamped, never reset). */
+  syncedDefaultPermissionMode?: PermissionMode
 }
 
 const scopeDrafts = new Map<string, ScopeDraft>()
@@ -170,8 +175,61 @@ export function ProjectConversationEmptyState({
 
   const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
     draft.permissionMode = mode
+    // POO-391 缺陷②收尾 (fix-F E-1): stamp the sync marker WITH the pick. A
+    // choice made while the workspace defaults are in flux (a reload window,
+    // defaultPermissionMode = undefined) must re-sync the marker to THAT
+    // in-flux default — otherwise the stale stamp from the previous load
+    // makes the sweep read the re-landed default as "moved since sync" and
+    // wipe a pick the user just made.
+    draft.syncedDefaultPermissionMode = defaultPermissionMode
     setModeState({ key: draftKey, mode })
-  }, [draft, draftKey])
+  }, [draft, draftKey, defaultPermissionMode])
+
+  // POO-391 缺陷② (fix-E): a NEVER-MESSAGED empty draft follows the workspace
+  // permission defaults. 「新建会话」 in a committed space re-lands THIS surface
+  // (zero-write routing — no session row is created), and the scope draft
+  // keeps whatever mode the user Shift+Tab'd into it earlier — so after the
+  // workspace default moved (settings save AND 恢复默认设置 both land here
+  // through loadWorkspacePermissionDefaults → defaultPermissionMode), the
+  // "new" conversation used to start on a mode the user may have just
+  // disabled. The draft goes back to following the default (permissionMode →
+  // undefined) when EITHER the workspace default moved since the pick was
+  // last synced, OR the picked mode dropped out of the cyclable list.
+  // Guard rails (防误伤): sessions that already have messages are OUT of this
+  // surface's reach — their modes live in the App-level sessionOptions map
+  // and this effect never touches them; a draft never synced before (first
+  // load) is stamped, not reset, so the undefined→value load sequence and a
+  // workspace switch (which also passes through undefined) can never wipe a
+  // pick; and a default of `undefined` means the settings are in flux —
+  // nothing is swept until a real default is loaded. The sweep covers ALL
+  // drafts of THIS account+space (the per-project registry), not just the
+  // mounted surface's key.
+  useEffect(() => {
+    if (!defaultPermissionMode) return
+    const cyclable = enabledModes && enabledModes.length >= 2
+      ? enabledModes
+      : DEFAULT_CYCLABLE_PERMISSION_MODES
+    const scopePrefix = `${EMPTY_DRAFT_KEY_PREFIX}${accountId}:${productSpaceId}`
+    let currentDraftFollowsDefault = false
+    for (const [key, draft] of scopeDrafts) {
+      if (key !== scopePrefix && !key.startsWith(`${scopePrefix}:`)) continue
+      if (draft.permissionMode !== undefined) {
+        const defaultMoved = draft.syncedDefaultPermissionMode !== undefined
+          && draft.syncedDefaultPermissionMode !== defaultPermissionMode
+        const noLongerCyclable = !cyclable.includes(draft.permissionMode)
+        if (defaultMoved || noLongerCyclable) {
+          draft.permissionMode = undefined
+          if (key === draftKey) currentDraftFollowsDefault = true
+        }
+      }
+      draft.syncedDefaultPermissionMode = defaultPermissionMode
+    }
+    if (currentDraftFollowsDefault) {
+      setModeState(prev => (prev.key === draftKey && prev.mode === undefined
+        ? prev
+        : { key: draftKey, mode: undefined }))
+    }
+  }, [accountId, defaultPermissionMode, draftKey, enabledModes, productSpaceId])
   // POO-269 UI-2b (D13): a PERSONAL committed space hosting an entered
   // project is a personal project — same project scope, but with NO member
   // surface at all (no roster, no「成员 N」header entry, no inline

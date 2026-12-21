@@ -3,8 +3,10 @@
   "description": "Default configuration values for Polo AI",
   "defaults": {
     "notificationsEnabled": true,
+    "notificationSoundEnabled": true,
+    "autoUpdateEnabled": true,
     "colorTheme": "default",
-    "autoCapitalisation": true,
+    "autoCapitalisation": false,
     "sendMessageKey": "enter",
     "spellCheck": false,
     "keepAwakeWhileRunning": false,

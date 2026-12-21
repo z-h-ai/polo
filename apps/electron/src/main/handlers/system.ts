@@ -14,9 +14,10 @@ import type { HandlerDeps } from './handler-deps'
 import { createMainWindowWithOutcome } from '../new-window-launch'
 import { mainLog } from '../logger'
 import { describeDeepLinkForLog } from '../deep-link-log'
-import { zoomContentsIn, zoomContentsOut, resetContentsZoom } from '../window-zoom'
+import { resetZoom, setUiZoomBridge, setZoomLevel, stepZoom } from '../ui-zoom'
 import { captureCircleReturnAccountView, getCircleReturnCandidateStore } from '../circle-return-candidate-store'
 import {
+  pushTyped,
   requestClientOpenExternal,
   requestClientOpenPath,
   requestClientShowInFolder,
@@ -46,12 +47,19 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.update.INSTALL,
   RPC_CHANNELS.update.DISMISS,
   RPC_CHANNELS.update.GET_DISMISSED,
+  // POO-391 U6:「自动更新」toggle + manual download when it is off
+  RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.DOWNLOAD,
   RPC_CHANNELS.badge.REFRESH,
   RPC_CHANNELS.badge.SET_ICON,
   RPC_CHANNELS.window.GET_FOCUS_STATE,
   RPC_CHANNELS.notification.SHOW,
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
+  RPC_CHANNELS.notification.GET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.SET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.GET_SUPPORT,
   RPC_CHANNELS.menu.QUIT,
   RPC_CHANNELS.menu.NEW_WINDOW,
   RPC_CHANNELS.window.GET_LAUNCH_CONTEXT,
@@ -61,6 +69,9 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.menu.ZOOM_IN,
   RPC_CHANNELS.menu.ZOOM_OUT,
   RPC_CHANNELS.menu.ZOOM_RESET,
+  // POO-391 U4: persisted UI zoom (「界面大小」) — main-process only channels.
+  RPC_CHANNELS.uiZoom.GET,
+  RPC_CHANNELS.uiZoom.SET,
   RPC_CHANNELS.menu.TOGGLE_DEV_TOOLS,
   RPC_CHANNELS.menu.UNDO,
   RPC_CHANNELS.menu.REDO,
@@ -302,9 +313,13 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   const windowManager = deps.windowManager
 
   // Auto-update handlers
+  // POO-391 U6: a manual check downloads only when the「自动更新」toggle is on
+  // (toggle on → behavior verbatim; toggle off → found updates stay
+  // 'available' until the user clicks download).
   server.handle(RPC_CHANNELS.update.CHECK, async () => {
     const { checkForUpdates } = await import('../auto-update')
-    return checkForUpdates({ autoDownload: true })
+    const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    return checkForUpdates({ autoDownload: getAutoUpdateEnabled() })
   })
 
   server.handle(RPC_CHANNELS.update.GET_INFO, async () => {
@@ -325,6 +340,26 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.update.GET_DISMISSED, async () => {
     const { getDismissedUpdateVersion } = await import('@polo-ai/shared/config')
     return getDismissedUpdateVersion()
+  })
+
+  // POO-391 U6:「自动更新」toggle. Persist the config key and re-apply the
+  // updater mode (autoDownload + autoInstallOnAppQuit) in the same breath; a
+  // download already in flight is not canceled — quit-install just turns off.
+  server.handle(RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED, async () => {
+    const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    return getAutoUpdateEnabled()
+  })
+
+  server.handle(RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED, async (_ctx, enabled: boolean) => {
+    const { setAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    const { setAutoUpdateMode } = await import('../auto-update')
+    setAutoUpdateEnabled(enabled)
+    setAutoUpdateMode(enabled)
+  })
+
+  server.handle(RPC_CHANNELS.update.DOWNLOAD, async () => {
+    const { downloadUpdate } = await import('../auto-update')
+    return downloadUpdate()
   })
 
   // Menu actions from renderer (for unified Polo AI menu)
@@ -361,22 +396,35 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
     }
   })
 
-  server.handle(RPC_CHANNELS.menu.ZOOM_IN, async (ctx) => {
-    if (!windowManager) return
-    const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) zoomContentsIn(win.webContents)
+  // POO-391 U4: all zoom paths run through the single ui-zoom executor —
+  // apply to every MAIN window (aux windows untouched), persist to config
+  // and broadcast `uiZoom:changed`, so menu/shortcut/settings changes stay
+  // in sync across windows and restarts. Wire the bridge once here, next to
+  // the menu/notification sinks' consumers.
+  setUiZoomBridge({
+    broadcast: (level) => { pushTyped(server, RPC_CHANNELS.uiZoom.CHANGED, { to: 'all' }, level) },
+    getMainWindows: () => windowManager?.getMainWindowWebContents() ?? [],
   })
 
-  server.handle(RPC_CHANNELS.menu.ZOOM_OUT, async (ctx) => {
-    if (!windowManager) return
-    const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) zoomContentsOut(win.webContents)
+  server.handle(RPC_CHANNELS.menu.ZOOM_IN, async () => {
+    stepZoom('in')
   })
 
-  server.handle(RPC_CHANNELS.menu.ZOOM_RESET, async (ctx) => {
-    if (!windowManager) return
-    const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) resetContentsZoom(win.webContents)
+  server.handle(RPC_CHANNELS.menu.ZOOM_OUT, async () => {
+    stepZoom('out')
+  })
+
+  server.handle(RPC_CHANNELS.menu.ZOOM_RESET, async () => {
+    resetZoom()
+  })
+
+  server.handle(RPC_CHANNELS.uiZoom.GET, async () => {
+    const { getUiZoomLevel } = await import('@polo-ai/shared/config/storage')
+    return getUiZoomLevel()
+  })
+
+  server.handle(RPC_CHANNELS.uiZoom.SET, async (_ctx, level: number) => {
+    return setZoomLevel(level)
   })
 
   server.handle(RPC_CHANNELS.menu.TOGGLE_DEV_TOOLS, async (ctx) => {
@@ -435,11 +483,26 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.notification.SET_ENABLED, async (_ctx, enabled: boolean) => {
     const { setNotificationsEnabled } = await import('@polo-ai/shared/config/storage')
     setNotificationsEnabled(enabled)
+    // POO-391 U2: no main-process confirmation here — the renderer shows the
+    // "notifications on" confirmation in the UI language once the write lands.
+  })
 
-    if (enabled) {
-      const { showNotification } = await import('../notifications')
-      showNotification('Notifications enabled', 'You will be notified when tasks complete.', '', '')
-    }
+  // POO-391 U2: notification sound toggle (read live by showNotification).
+  server.handle(RPC_CHANNELS.notification.GET_SOUND_ENABLED, async () => {
+    const { getNotificationSoundEnabled } = await import('@polo-ai/shared/config/storage')
+    return getNotificationSoundEnabled()
+  })
+
+  server.handle(RPC_CHANNELS.notification.SET_SOUND_ENABLED, async (_ctx, enabled: boolean) => {
+    const { setNotificationSoundEnabled } = await import('@polo-ai/shared/config/storage')
+    setNotificationSoundEnabled(enabled)
+  })
+
+  // POO-391 U2: whether this device supports system notifications at all —
+  // the settings page grays the toggles out when it doesn't.
+  server.handle(RPC_CHANNELS.notification.GET_SUPPORT, async () => {
+    const { Notification } = await import('electron')
+    return Notification.isSupported()
   })
 
   // Error reporting toggle (POO-222 K4, OBS-RPT-02). The apply + persist pair

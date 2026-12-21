@@ -258,6 +258,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.update.GET_DISMISSED,
   RPC_CHANNELS.update.AVAILABLE,
   RPC_CHANNELS.update.DOWNLOAD_PROGRESS,
+  // POO-391 U6: auto-update toggle reads/writes and the manual download —
+  // this device's updater state, never workspace-proxied.
+  RPC_CHANNELS.update.GET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.SET_AUTO_UPDATE_ENABLED,
+  RPC_CHANNELS.update.DOWNLOAD,
 
   // releaseNotes — local app info
   RPC_CHANNELS.releaseNotes.GET,
@@ -296,6 +301,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.menu.COPY,
   RPC_CHANNELS.menu.PASTE,
   RPC_CHANNELS.menu.SELECT_ALL,
+
+  // uiZoom — POO-391 U4: the persisted UI zoom truth lives in THIS Electron
+  // main process (window zoomLevel clamp + config.json write + per-window
+  // application). A remote workspace server can't reach any of it.
+  RPC_CHANNELS.uiZoom.GET,
+  RPC_CHANNELS.uiZoom.SET,
+  RPC_CHANNELS.uiZoom.CHANGED,
 
   // deeplink — local deep link handling
   RPC_CHANNELS.deeplink.NAVIGATE,
@@ -346,6 +358,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.notification.NAVIGATE,
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
+  // POO-391 U2: sound toggle and device support live in this device's config /
+  // OS — the settings page reads them locally.
+  RPC_CHANNELS.notification.GET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.SET_SOUND_ENABLED,
+  RPC_CHANNELS.notification.GET_SUPPORT,
 
   // errorReporting — the "send error reports" toggle lives in this device's
   // config and gates this device's reporting transport (POO-222 K4).
@@ -359,10 +376,18 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.input.SET_SEND_MESSAGE_KEY,
   RPC_CHANNELS.input.GET_SPELL_CHECK,
   RPC_CHANNELS.input.SET_SPELL_CHECK,
+  // POO-391 U3: the write handlers broadcast the freshest triple to every
+  // window of THIS device (pushes never route to a workspace server).
+  RPC_CHANNELS.input.CHANGED,
 
   // power — local power management
   RPC_CHANNELS.power.GET_KEEP_AWAKE,
   RPC_CHANNELS.power.SET_KEEP_AWAKE,
+
+  // launchAtLogin — POO-391 U5: the OS login-item registry of THIS device
+  // (macOS/Windows packaged builds only); never a workspace-server concern.
+  RPC_CHANNELS.launchAtLogin.GET,
+  RPC_CHANNELS.launchAtLogin.SET,
 
   // appearance — local UI preferences
   RPC_CHANNELS.appearance.GET_RICH_TOOL_DESCRIPTIONS,
@@ -387,6 +412,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_INLINE_ENABLED,
   RPC_CHANNELS.tools.GET_GENERATIVE_UI_CANVAS_ENABLED,
   RPC_CHANNELS.tools.SET_GENERATIVE_UI_CANVAS_ENABLED,
+  // POO-391 U3: reads the cached /api/capabilities remote-disable bits held
+  // in THIS device's process (module state, not the workspace server).
+  RPC_CHANNELS.tools.GET_CAPABILITY_GATES,
 
   // browserPane — Electron BrowserView
   RPC_CHANNELS.browserPane.CREATE,
@@ -494,6 +522,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.onboarding.DEFER_SETUP,
   RPC_CHANNELS.settings.GET_NETWORK_PROXY,
   RPC_CHANNELS.settings.SET_NETWORK_PROXY,
+  // POO-391 U5: restore-default-settings deletes keys in THIS device's
+  // config.json and runs Electron-only side effects (proxy session, login
+  // item, UI zoom) — local by construction.
+  RPC_CHANNELS.settings.RESET_DEFAULTS,
 
   // server config — local embedded server settings
   RPC_CHANNELS.settings.GET_SERVER_CONFIG,

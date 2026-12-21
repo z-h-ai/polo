@@ -10,6 +10,8 @@ import type { EventSink } from '@polo-ai/server-core/transport'
 import { mainLog, isDebugMode } from './logger'
 import { runTerminalCommandDialog } from './terminal-command-dialog'
 import { getTerminalIntegrationErrorMessage, getTerminalIntegrationStatusMessage } from '../shared/terminal-integration'
+import { getUpdateCheckFeedbackMessage } from './update-check-feedback'
+import { resetZoom, stepZoom } from './ui-zoom'
 
 type ClientResolver = (webContentsId: number) => string | undefined
 
@@ -48,6 +50,41 @@ function openTerminalCommandDialog(): Promise<void> {
     logError: error => mainLog.error('[terminal-command] failed', error),
   }).finally(() => { terminalCommandDialog = null })
   return terminalCommandDialog
+}
+
+// POO-391 U6 (裁决 7): the app-menu「检查更新…」click reports back natively —
+// the item grays out (label「检查中…」) while the check runs, then a
+// dialog tells the outcome (up to date / new version / check failed).
+let menuCheckInProgress = false
+
+async function runMenuCheckForUpdates(): Promise<void> {
+  if (menuCheckInProgress) return
+  menuCheckInProgress = true
+  try {
+    // Rebuild so the item renders disabled「检查中…」(the flag is read at
+    // template build time).
+    await rebuildMenu()
+    const { checkForUpdates } = await import('./auto-update')
+    const { getAutoUpdateEnabled } = await import('@polo-ai/shared/config')
+    const info = await checkForUpdates({ autoDownload: getAutoUpdateEnabled() })
+    // Review-B M3: the three-state outcome copy is a pure, unit-tested helper.
+    const message = getUpdateCheckFeedbackMessage(info, i18n.t)
+    const options: Electron.MessageBoxOptions = {
+      type: 'info',
+      title: i18n.t('settings.about.checkForUpdates'),
+      message,
+      buttons: [i18n.t('common.ok')],
+    }
+    const focused = BrowserWindow.getFocusedWindow()
+    if (focused) {
+      await dialog.showMessageBox(focused, options)
+    } else {
+      await dialog.showMessageBox(options)
+    }
+  } finally {
+    menuCheckInProgress = false
+    await rebuildMenu()
+  }
 }
 
 /**
@@ -97,7 +134,7 @@ export async function rebuildMenu(): Promise<void> {
   }
 
   // Get current update state
-  const { getUpdateInfo, installUpdate, checkForUpdates } = await import('./auto-update')
+  const { getUpdateInfo, installUpdate } = await import('./auto-update')
   const updateInfo = getUpdateInfo()
   const updateReady = updateInfo.available && updateInfo.downloadState === 'ready'
 
@@ -110,9 +147,14 @@ export async function rebuildMenu(): Promise<void> {
         }
       }
     : {
-        label: i18n.t("menu.checkForUpdatesEllipsis"),
+        // POO-391 U6 (裁决 7): the click reports its outcome natively; while a
+        // check runs the item grays out as「检查中…」.
+        label: menuCheckInProgress
+          ? i18n.t('common.checking')
+          : i18n.t("menu.checkForUpdatesEllipsis"),
+        enabled: !menuCheckInProgress,
         click: async () => {
-          await checkForUpdates({ autoDownload: true })
+          await runMenuCheckForUpdates()
         }
       }
 
@@ -186,14 +228,14 @@ export async function rebuildMenu(): Promise<void> {
     // Edit menu (from shared schema)
     {
       label: i18n.t(EDIT_MENU.labelKey),
-      submenu: EDIT_MENU.items.map(toElectronMenuItem),
+      submenu: EDIT_MENU.items.flatMap(toElectronMenuItem),
     },
 
     // View menu (from shared schema + dev-only items)
     {
       label: i18n.t(VIEW_MENU.labelKey),
       submenu: [
-        ...VIEW_MENU.items.map(toElectronMenuItem),
+        ...VIEW_MENU.items.flatMap(toElectronMenuItem),
         // Dev tools — available in dev mode or when started with --debug
         ...(!app.isPackaged || isDebugMode ? [
           { type: 'separator' as const },
@@ -236,7 +278,7 @@ export async function rebuildMenu(): Promise<void> {
     {
       label: i18n.t(WINDOW_MENU.labelKey),
       submenu: [
-        ...WINDOW_MENU.items.map(toElectronMenuItem),
+        ...WINDOW_MENU.items.flatMap(toElectronMenuItem),
         ...(isMac ? [
           { type: 'separator' as const },
           { role: 'front' as const }
@@ -628,12 +670,48 @@ function installWebviewMenuShortcutForwarding(): void {
 /**
  * Converts a MenuItem from the shared schema to Electron MenuItemConstructorOptions.
  */
-function toElectronMenuItem(item: MenuItem): Electron.MenuItemConstructorOptions {
+function toElectronMenuItem(item: MenuItem): Electron.MenuItemConstructorOptions | Electron.MenuItemConstructorOptions[] {
   if (item.type === 'separator') {
     return { type: 'separator' }
   }
 
   if (item.type === 'role') {
+    // POO-391 U4: the three zoom roles become explicit items. Electron's
+    // `zoom-changed` event only fires for gesture zoom (F6), so the native
+    // roles' zooming can never be persisted; these clicks run the same
+    // ui-zoom executor as the menu.ZOOM_* RPC handlers (apply to all main
+    // windows, persist, broadcast). The action registry's zoom handlers are
+    // disabled on macOS, so there is no double-step. Windows/Linux keep the
+    // renderer registry → RPC path (the native menu is null there).
+    if (item.role === 'zoomIn' || item.role === 'zoomOut' || item.role === 'resetZoom') {
+      const zoomClick = item.role === 'zoomIn'
+        ? () => stepZoom('in')
+        : item.role === 'zoomOut'
+          ? () => stepZoom('out')
+          : () => resetZoom()
+      // POO-391 review-A H1: Electron 39 only accepts a STRING accelerator —
+      // the array cast below it used to register an empty native keyEquivalent,
+      // leaving every zoom-in shortcut (⌘+, ⇧⌘=, ⌘=) dead on macOS.
+      const accelerator = item.role === 'zoomIn'
+        ? 'CmdOrCtrl+Plus'
+        : item.role === 'zoomOut' ? 'CmdOrCtrl+-' : 'CmdOrCtrl+0'
+      const zoomItem: Electron.MenuItemConstructorOptions = {
+        label: i18n.t(item.labelKey),
+        accelerator,
+        click: zoomClick,
+      }
+      if (item.role !== 'zoomIn') return zoomItem
+      // Zoom-in additionally registers CmdOrCtrl+= on a HIDDEN twin item —
+      // `=` is the unshifted `+` key on most layouts (same dual-shape as the
+      // area shortcuts). One accelerator per item; the twin shares the click.
+      const equalsItem: Electron.MenuItemConstructorOptions = {
+        label: i18n.t(item.labelKey),
+        accelerator: 'CmdOrCtrl+=',
+        visible: false,
+        click: zoomClick,
+      }
+      return [zoomItem, equalsItem]
+    }
     // Use Electron's built-in role - it handles accelerators automatically
     return { role: item.role as Electron.MenuItemConstructorOptions['role'] }
   }

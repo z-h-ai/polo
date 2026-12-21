@@ -31,9 +31,9 @@ describe('settings-registry: scope split (POO-103)', () => {
     ])
   })
 
-  it('lists the Polo categories in registry order (server stays flag-gated)', () => {
+  it('lists the Polo categories in registry order (POO-391 nine categories + hidden diagnostics)', () => {
     expect(scopeIds('polo')).toEqual([
-      'app', 'account-security', 'permission-grants', 'appearance', 'shortcuts', 'server', 'diagnostics',
+      'profile', 'account-security', 'notifications', 'appearance', 'conversation', 'permission-grants', 'app', 'shortcuts', 'server', 'about', 'diagnostics',
     ])
     // POO-226: the diagnostics page must stay reachable without an account —
     // it is where a user who cannot log in reports the problem.
@@ -47,8 +47,9 @@ describe('settings-registry: scope split (POO-103)', () => {
     expect(getSettingsPageScope('shortcuts')).toBe('polo')
   })
 
-  it('keeps the bare-settings default aligned with the content panel fallback (app → Polo)', () => {
-    expect(DEFAULT_SETTINGS_SUBPAGE).toBe('app')
+  it('keeps the bare-settings default aligned with the content panel fallback (profile → Polo)', () => {
+    // POO-391: opening settings lands on the first category,「个人信息」.
+    expect(DEFAULT_SETTINGS_SUBPAGE).toBe('profile')
     expect(getSettingsPageScope(DEFAULT_SETTINGS_SUBPAGE)).toBe('polo')
     // Sidebar assistant entry lands on the first assistant category.
     expect(getSettingsPageScope(ASSISTANT_SETTINGS_DEFAULT_SUBPAGE)).toBe('assistant')
@@ -66,10 +67,17 @@ describe('menu-schema: scope selectors', () => {
     // account-security requires the admin gate; server is absent unless the
     // embedded-server feature flag was on at module load. messaging stays
     // registered but hidden from users while the feature iterates (POO-121).
+    // POO-391: diagnostics is likewise registered but hidden — it lives
+    // inside「关于与帮助」now.
     expect(assistant).not.toContain('messaging')
+    expect(polo).toContain('profile')
     expect(polo).toContain('app')
     expect(polo).toContain('appearance')
     expect(polo).toContain('shortcuts')
+    expect(polo).toContain('notifications')
+    expect(polo).toContain('conversation')
+    expect(polo).toContain('about')
+    expect(polo).not.toContain('diagnostics')
     expect(assistant).not.toContain('account-security')
     expect(polo).not.toContain('input')
     expect(polo).not.toContain('tools')
@@ -102,13 +110,21 @@ describe('menu-schema: renderable subpage (POO-121 fail-closed)', () => {
     }
   })
 
-  it('falls a hidden-page deep link back to the default App page', () => {
+  it('falls a hidden-page deep link back to the default page (POO-391: profile)', () => {
     // messaging is filtered out of SETTINGS_ITEMS while it iterates — a deep
     // link naming it must not resurrect the page behind the navigators' back.
-    expect(resolveRenderableSettingsSubpage('messaging')).toBe('app')
+    expect(resolveRenderableSettingsSubpage('messaging')).toBe('profile')
     // Same for the flag-gated server page and anything unregistered.
-    expect(resolveRenderableSettingsSubpage('server')).toBe('app')
-    expect(resolveRenderableSettingsSubpage('nonexistent' as string as SettingsSubpage)).toBe('app')
+    expect(resolveRenderableSettingsSubpage('server')).toBe('profile')
+    expect(resolveRenderableSettingsSubpage('nonexistent' as string as SettingsSubpage)).toBe('profile')
+  })
+
+  it('resolves the hidden diagnostics page to「关于与帮助」(POO-391)', () => {
+    // Old `settings/diagnostics` deep links stay valid IDs but land on the
+    // merged about page; the U6 unit reveals the diagnostics section there.
+    expect(resolveRenderableSettingsSubpage('diagnostics')).toBe('about')
+    // The about page itself is listed, so it renders as itself.
+    expect(resolveRenderableSettingsSubpage('about')).toBe('about')
   })
 })
 
@@ -128,7 +144,7 @@ describe('route-parser: tools subpage compatibility', () => {
     expect(isValidSettingsSubpage('tools')).toBe(true)
     expect(parseRouteToNavigationState('settings/ai')).toEqual({
       navigator: 'settings',
-      subpage: 'app',
+      subpage: 'profile',
     })
     expect(parseCompoundRoute('settings')).toEqual({
       navigator: 'settings',

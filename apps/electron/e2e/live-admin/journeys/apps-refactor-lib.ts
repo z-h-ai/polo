@@ -2613,6 +2613,9 @@ export async function enterProject(main: CdpSession, projectId: string, timeoutM
   const cardClickable = `(() => {
     const card = document.querySelector(${JSON.stringify(SELECTORS.projectCard(projectId))})
     if (!card) return false
+    // 验收账号上的项目一多（POO-391 终轮 31 张卡），目标卡常在首屏外，
+    // elementFromPoint 判不可点 → 等满超时。就绪判定先滚动到卡片再量。
+    if (card.scrollIntoView) card.scrollIntoView({ block: 'center' })
     const r = card.getBoundingClientRect()
     if (r.width <= 0 || r.height <= 0) return false
     const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
