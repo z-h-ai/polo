@@ -25,6 +25,8 @@ import {
   type ToolExecutionPolicy,
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
+import { createPoloRetrySettingsManager } from './retry-policy.ts';
+import { stripMessageSnapshot } from './event-forwarding.ts';
 
 // Pi SDK
 import {
@@ -676,6 +678,13 @@ async function ensureSession(): Promise<AgentSession> {
   }
 
   // Set model if specified
+  // POO-439: pin Polo's retry policy on the session's settings manager —
+  // conversation-layer auto-retry OFF, model-call layer at most 2 SDK
+  // retries (the SDKs' 0.5s doubling backoff). The two retry methods are
+  // own properties on the instance, so createAgentSession's internal
+  // reload() and any later setter cannot lose them; nothing is written to
+  // the settings files.
+  sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir);
   if (initConfig.model) {
     try {
       const piModel = resolveRuntimePiModel(modelRegistry, initConfig.model, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
@@ -1262,6 +1271,12 @@ async function queryLlm(
       }
     }
 
+    // POO-439: the ephemeral (mini-completion) sessions get the SAME pinned
+    // retry policy as the main session — conversation-layer auto-retry OFF,
+    // model-call layer at most 2 SDK retries — one policy everywhere, so
+    // auxiliary calls cannot multiply admissions either.
+    ephemeralOptions.settingsManager = createPoloRetrySettingsManager(resolvedCwd(), ephemeralOptions.agentDir);
+
     const { session: ephemeralSession } = await createAgentSession(ephemeralOptions);
 
     // Pi SDK ignores options.model for ephemeral sessions (same issue as options.tools).
@@ -1448,6 +1463,16 @@ function extractToolExecutionMetadata(args: Record<string, unknown> | undefined)
 function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnContext): void {
   try { promptTurns.assert(originalTurn); } catch { return; }
   let forwardedEvent: OutboundAgentEvent = event;
+
+  // POO-439: message_update no longer carries the full partial-message
+  // snapshot, the per-event `assistantMessageEvent.partial`, nor the
+  // `*_end` events' whole-block `content` (the first re-shipped the whole
+  // text per delta; the last is one shot per content block). The change
+  // fields reach consumers via `assistantMessageEvent`; see
+  // event-forwarding.ts for the consumer search behind this.
+  if (event.type === 'message_update') {
+    forwardedEvent = stripMessageSnapshot(event as Record<string, unknown>) as unknown as OutboundAgentEvent;
+  }
 
   // Log API errors for debugging and attach provider-native turn anchor for branch cutoffs.
   if (event.type === 'message_end') {

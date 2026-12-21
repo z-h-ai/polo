@@ -1073,6 +1073,19 @@ interface ManagedSession {
   isProcessing: boolean
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
   stopRequested?: boolean
+  /**
+   * POO-439: title generation deferred OFF the send path. sendMessage only
+   * registers the pending generation; the first streamed text of the turn
+   * (or, when the turn never streams text, the turn's end in
+   * onProcessingStopped — or the turn's handoff exit) consumes it — exactly
+   * once per turn — so the title request no longer races the first token
+   * for the model/admission slot. `initialTitle` is the truncated fallback
+   * title sendMessage installed; the generated title is applied only while
+   * the session name still equals it, so a user rename (or a manual
+   * regenerate) is never overridden. Runtime-only, never persisted
+   * (pickSessionFields whitelist).
+   */
+  pendingTitleGeneration?: { userMessage: string; initialTitle: string }
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
@@ -3002,6 +3015,12 @@ export class SessionManager implements ISessionManager {
   // Delta batching for performance - reduces IPC events from 50+/sec to ~20/sec
   private pendingDeltas: Map<string, PendingDelta> = new Map()
   private deltaFlushTimers: Map<string, NodeJS.Timeout> = new Map()
+  /**
+   * POO-439: last delta turnId seen per session — the leading-edge key that
+   * lets a turn's FIRST segment flush immediately (see queueDelta).
+   * Runtime-only.
+   */
+  private lastDeltaTurnIds: Map<string, string | undefined> = new Map()
   // Config watchers for live updates (sources, etc.) - one per workspace
   private configWatchers: Map<string, ConfigWatcher> = new Map()
   // Automation systems for workspace event automations - one per workspace (includes scheduler, diffing, and handlers)
@@ -8899,6 +8918,10 @@ export class SessionManager implements ISessionManager {
             sessionLog.info(`Interrupting for plan submission in session ${managed.id}`)
             managed.agent.interruptForHandoff(AbortReason.PlanSubmitted)
             this.setProcessing(managed, false)
+            // POO-439: a first turn that ends in a plan handoff ends the turn
+            // without onProcessingStopped — consume the pending title here
+            // (exactly once; no-op when the turn already streamed text).
+            this.consumePendingTitleGeneration(managed)
             // POO-134 F2: a plan review is part of the Goal run, not a
             // failure — the goal stays running and the plan approval resumes
             // the turn. Mark it so the goal's non-complete turn-end hook does
@@ -8965,6 +8988,10 @@ export class SessionManager implements ISessionManager {
           sessionLog.info(`Interrupting for auth request in session ${managed.id}`)
           managed.agent.interruptForHandoff(AbortReason.AuthRequest)
           this.setProcessing(managed, false)
+          // POO-439: a first turn that ends in an authorization handoff ends
+          // the turn without onProcessingStopped — consume the pending title
+          // here (exactly once; no-op when the turn already streamed text).
+          this.consumePendingTitleGeneration(managed)
 
           // POO-134 F2: a pending permission handoff pauses the Goal RIGHT
           // NOW (clock folds immediately — never charges the time the user
@@ -10814,6 +10841,7 @@ export class SessionManager implements ISessionManager {
       this.deltaFlushTimers.delete(sessionId)
     }
     this.pendingDeltas.delete(sessionId)
+    this.lastDeltaTurnIds.delete(sessionId)
     this.clearAdminRememberApprovalsForSession(sessionId)
     this.clearPendingPermissionRequestsForSession(sessionId)
     // Pending question dies with the session (memory only — disk is about to be removed)
@@ -11839,9 +11867,18 @@ export class SessionManager implements ISessionManager {
               title: initialTitle,
             }, managed.workspace.id)
 
-            // Generate AI title asynchronously using agent's SDK
-            // (waits briefly for agent creation if needed)
-            this.generateTitle(managed, message)
+            // POO-439: register the AI title as PENDING instead of firing it
+            // here. Firing at send time raced the first token for the model
+            // and the billing admission slot, slowing down first paint. The
+            // pending generation is consumed once per turn — at the turn's
+            // first streamed text, at the turn's end when no text ever
+            // arrived, or at the turn's handoff exit (see
+            // consumePendingTitleGeneration). The truncated initial title
+            // above is recorded so the generated title is applied ONLY while
+            // the session name still equals it — a user rename (or a manual
+            // regenerate) in the window before the AI title lands is never
+            // overridden — and it remains the fallback if generation fails.
+            managed.pendingTitleGeneration = { userMessage: message, initialTitle }
           }
         }
 
@@ -13330,6 +13367,11 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-439 fallback timing: a turn that never streamed any text still gets
+    // its deferred AI title at the turn's end (no-op when the first-text
+    // trigger already consumed it — consumePendingTitleGeneration is
+    // exactly-once per turn).
+    this.consumePendingTitleGeneration(managed)
     // POO-424: a turn that did not complete normally leaves its in-flight
     // billing runs interrupted — close them so they stop occupying the
     // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
@@ -14127,6 +14169,10 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`Interrupting for question request in session ${managed.id} (${request.requestId})`)
       managed.agent?.interruptForHandoff(AbortReason.QuestionRequested)
       this.setProcessing(managed, false)
+      // POO-439: a first turn that ends in a structured-question handoff ends
+      // the turn without onProcessingStopped — consume the pending title here
+      // (exactly once; no-op when the turn already streamed text).
+      this.consumePendingTitleGeneration(managed)
 
       // POO-134 F2: a structured-question handoff pauses the Goal RIGHT NOW
       // (clock folds immediately). The structured answer below resumes it.
@@ -17172,11 +17218,31 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-439: consume the deferred title generation — at most once per turn.
+   * Called from the turn's first streamed text (processEvent text_delta),
+   * from onProcessingStopped (the fallback for a turn that never streamed
+   * text), and from the three handoff exits (plan submission, authorization
+   * request, structured question) that end a turn WITHOUT going through
+   * onProcessingStopped — a first turn that ends in a handoff must still get
+   * its AI title without waiting for the user to continue. Clearing the flag
+   * BEFORE firing keeps the trigger exactly-once even if several paths race.
+   * Failure inside generateTitle is already swallowed there (no retry; the
+   * truncated initial title stays).
+   */
+  private consumePendingTitleGeneration(managed: ManagedSession): void {
+    const pending = managed.pendingTitleGeneration
+    if (!pending) return
+    managed.pendingTitleGeneration = undefined
+    sessionLog.info(`Triggering deferred title generation for session ${managed.id}`)
+    void this.generateTitle(managed, pending.userMessage, pending.initialTitle)
+  }
+
+  /**
    * Generate an AI title for a session from the user's first message.
    * Uses the agent's generateTitle() method which handles provider-specific SDK calls.
    * If no agent exists, creates a temporary one using the session's connection.
    */
-  private async generateTitle(managed: ManagedSession, userMessage: string): Promise<void> {
+  private async generateTitle(managed: ManagedSession, userMessage: string, expectedTitle: string): Promise<void> {
     // One-shot execution has no title UI. Do not start an auxiliary runtime
     // outside the root agent's owner/generation lifecycle.
     if (this.cliAuthority) return
@@ -17238,7 +17304,12 @@ export class SessionManager implements ISessionManager {
       const genLangCode = (i18n.resolvedLanguage ?? 'en') as LanguageCode
       const genLangEntry = LOCALE_REGISTRY[genLangCode]
       const title = await agent.generateTitle(userMessage, { language: genLangEntry?.nativeName })
-      if (title) {
+      // POO-439: apply the generated title only while the session name is
+      // still the truncated initial title this generation was registered
+      // with. The deferral widened the window between send and title — a
+      // user rename (or a manual regenerate, refreshTitle) in that window
+      // must win over the AI title.
+      if (title && managed.name === expectedTitle) {
         managed.name = title
         this.persistSession(managed)
         // Flush immediately to ensure disk is up-to-date before notifying renderer.
@@ -17248,6 +17319,8 @@ export class SessionManager implements ISessionManager {
         // Now safe to notify renderer - disk is authoritative
         this.sendEvent({ type: 'title_generated', sessionId: managed.id, title }, managed.workspace.id)
         sessionLog.info(`Generated title for session ${managed.id}: "${title}"`)
+      } else if (title) {
+        sessionLog.info(`Skipping AI title for session ${managed.id}: the session was renamed after registration`)
       } else {
         sessionLog.warn(`Title generation returned null for session ${managed.id}`)
       }
@@ -17342,6 +17415,13 @@ export class SessionManager implements ISessionManager {
         managed.streamingText += event.text
         // Queue delta for batched sending (performance: reduces IPC from 50+/sec to ~20/sec)
         this.queueDelta(sessionId, workspaceId, event.text, event.turnId)
+        // POO-439: the turn's first streamed text releases the title
+        // generation that sendMessage deferred (exactly once per turn —
+        // later text_delta events find no registration). It runs AFTER
+        // queueDelta, so a turn's first segment is already flushed to the
+        // renderer before the title request is triggered (review M13: the
+        // ordering must not rely on generateTitle awaiting internally).
+        this.consumePendingTitleGeneration(managed)
         break
 
       case 'tool_input_delta':
@@ -18241,10 +18321,35 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Queue a text delta for batched sending (performance optimization)
-   * Instead of sending 50+ IPC events per second, batches deltas and flushes every 50ms
+   * Instead of sending 50+ IPC events per second, batches deltas and flushes every 50ms.
+   *
+   * POO-439 leading edge: the FIRST segment of each assistant MESSAGE is
+   * flushed synchronously — first paint must not wait one batch window. The
+   * frontier key is the event's turnId, which the pi event adapter assigns
+   * per assistant message (a fresh subTurnId per message, reset on
+   * message_end) — NOT per user turn: in a multi-step tool task every
+   * message's first segment paints immediately. Segments after a message's
+   * first still ride the trailing-edge timer exactly as before (only the
+   * per-message head is immediate, so the renderer load does not grow).
+   * When a message's first segment arrives while the previous message's
+   * tail batch is still pending, that tail is flushed first so event order
+   * is preserved. Deltas without a turnId keep the pure trailing-edge
+   * behavior.
    */
   private queueDelta(sessionId: string, workspaceId: string, delta: string, turnId?: string): void {
     const existing = this.pendingDeltas.get(sessionId)
+    const isTurnLeadingEdge = turnId !== undefined && turnId !== this.lastDeltaTurnIds.get(sessionId)
+    this.lastDeltaTurnIds.set(sessionId, turnId)
+
+    if (isTurnLeadingEdge) {
+      // Land any pending tail of the previous turn before starting the new
+      // turn's batch, then flush the first segment immediately.
+      if (existing) this.flushDelta(sessionId, workspaceId)
+      this.pendingDeltas.set(sessionId, { delta, turnId, cliOwnerToken: this.cliAuthority ? this.sessions.get(sessionId)?.runtimeOwnerToken : undefined })
+      this.flushDelta(sessionId, workspaceId)
+      return
+    }
+
     if (existing) {
       // Append to existing batch
       existing.delta += delta
@@ -19042,6 +19147,7 @@ export class SessionManager implements ISessionManager {
     }
     this.deltaFlushTimers.clear()
     this.pendingDeltas.clear()
+    this.lastDeltaTurnIds.clear()
 
     // Clear pending credential resolvers (they won't be resolved, but prevents memory leak)
     this.pendingCredentialResolvers.clear()
