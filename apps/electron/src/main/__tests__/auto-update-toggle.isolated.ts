@@ -4,8 +4,13 @@
  * touches the network or the real updater).
  *
  * Proven contracts (USET-16 unit layer):
- * - toggle ON (default, unchanged path): the module applies
- *   autoInstallOnAppQuit=true at startup, the launch check runs with
+ * - importing the module NEVER reads the config (POO-391 U6 regression: the
+ *   removed module-evaluation read threw on a fresh HOME — no
+ *   config-defaults.json before ensureConfigDir — and hung the packaged app
+ *   on a modal error box). The stored toggle is applied by
+ *   checkForUpdatesOnLaunch (the "first check") and by setAutoUpdateMode
+ *   when the user flips the switch;
+ * - toggle ON (default, unchanged path): the launch check runs with
  *   autoDownload=true, a found update goes straight to 'downloading' and a
  *   finished download reports 'ready' (install on quit stays armed);
  * - toggle OFF: the launch check runs with autoDownload=false, the found
@@ -123,6 +128,23 @@ beforeEach(() => {
 })
 
 describe('auto-update「自动更新」toggle (POO-391 U6)', () => {
+  it('POO-391 U6 regression: module import reads no config — checkForUpdatesOnLaunch applies the stored toggle to the live flags', async () => {
+    // The module-evaluation `applyAutoUpdateMode(getAutoUpdateEnabled())` is
+    // gone: on a fresh machine it read the missing config-defaults.json
+    // (ensureConfigDir only runs after app-ready), threw out of module
+    // evaluation and the packaged app hung on Electron's error dialog. A
+    // fresh import therefore leaves the updater flags UNTOUCHED — here they
+    // start stale/false, and ONLY the launch check (the first check) arms
+    // them from the stored toggle (beforeEach reset: shipped default ON).
+    autoUpdaterDouble.autoDownload = false
+    autoUpdaterDouble.autoInstallOnAppQuit = false
+    expect(storedAutoUpdateEnabled).toBe(true)
+
+    await autoUpdate.checkForUpdatesOnLaunch()
+    expect(autoUpdaterDouble.autoInstallOnAppQuit).toBe(true) // applied from the stored toggle
+    expect(autoUpdaterDouble.autoDownload).toBe(true) // survives the check's restore-to-previous
+  })
+
   it('toggle ON (default): startup arms quit-install, the launch check auto-downloads and the state machine matches today verbatim', async () => {
     // The per-test reset restored the shipped default (toggle ON, quit-install
     // armed) before this test ran.

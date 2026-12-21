@@ -441,6 +441,30 @@ function Invoke-PackagedProcess {
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
             try { $process.Kill() } catch [InvalidOperationException] { }
             Stop-InstalledPoloApp
+            # v0.83.0 diagnosis: the probe discarded the app's captured output on
+            # timeout, leaving a hung packaged boot undiagnosable from CI logs.
+            # Drain what the app managed to print before it was killed (bounded
+            # wait; the killed process should let the pipes reach EOF quickly).
+            try {
+                if ($stdout.Wait(15000)) {
+                    Write-Host "===== $Label captured stdout (on timeout, tail) ====="
+                    $outText = [string]$stdout.Result
+                    if ($outText.Length -gt 4000) { $outText = $outText.Substring($outText.Length - 4000) }
+                    Write-Host $outText
+                } else {
+                    Write-Host "===== $Label stdout pipe never reached EOF after kill ====="
+                }
+            } catch [InvalidOperationException] { }
+            try {
+                if ($stderr.Wait(15000)) {
+                    Write-Host "===== $Label captured stderr (on timeout, tail) ====="
+                    $errText = [string]$stderr.Result
+                    if ($errText.Length -gt 4000) { $errText = $errText.Substring($errText.Length - 4000) }
+                    Write-Host $errText
+                } else {
+                    Write-Host "===== $Label stderr pipe never reached EOF after kill ====="
+                }
+            } catch [InvalidOperationException] { }
             throw "$Label did not exit within $TimeoutSeconds seconds; the packaged main process likely failed to finish starting"
         }
         # The pipes reach EOF once the process (and any child still holding

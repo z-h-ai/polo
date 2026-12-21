@@ -109,7 +109,21 @@ cleanup() {
   for mount_point in "${MOUNT_POINTS[@]:-}"; do
     [ -n "$mount_point" ] && hdiutil detach "$mount_point" -quiet 2>/dev/null || true
   done
-  rm -rf "$TEMP_ROOT"
+  # v0.83.0 diagnosis: a Linux AppImage smoke leaves its squashfs mount under
+  # $TEMP_ROOT/tmp (AppImage's own .mount_*). rm -rf then hits the read-only
+  # mount and, under set -e, that failure masks the real validation result.
+  # Release any AppImage mounts inside the temp root before the final rm, and
+  # never let the cleanup itself fail the script.
+  if [ "$(uname -s)" = "Linux" ]; then
+    local stale_mount
+    for stale_mount in $(find "$TEMP_ROOT" -maxdepth 3 -type d -name '.mount_*' 2>/dev/null); do
+      echo "cleanup: releasing leftover AppImage mount $stale_mount"
+      fusermount -u "$stale_mount" 2>/dev/null \
+        || fusermount -uz "$stale_mount" 2>/dev/null \
+        || umount "$stale_mount" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$TEMP_ROOT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
