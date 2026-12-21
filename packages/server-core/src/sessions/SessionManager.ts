@@ -16736,6 +16736,17 @@ export class SessionManager implements ISessionManager {
    * re-resolve them; levels with an override are caller-owned.
    */
   private resolveSessionThinkingLevel(managed: ManagedSession, modelId?: string, policy?: ThinkingPolicy): ThinkingLevel {
+    // Review R10: an override the CURRENT policy does not allow no longer
+    // owns the level — it is dropped here (same semantics as the denied path
+    // of setSessionThinkingLevel) so the session follows the policy instead
+    // of freezing on a stale caller choice recorded under an earlier policy.
+    const activePolicy = parseThinkingPolicy(policy ?? getAdminThinkingPolicy())
+    if (
+      managed.thinkingLevelOverride !== undefined
+      && activePolicy && !isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+    ) {
+      managed.thinkingLevelOverride = undefined
+    }
     const level = resolveEffectiveThinkingLevel({
       modelId: modelId ?? managed.model,
       callerLevel: managed.thinkingLevelOverride,
@@ -16760,9 +16771,16 @@ export class SessionManager implements ISessionManager {
    * model id, so a policy synced after session creation still applies.
    */
   private resolveSessionThinkingLevelForAgent(managed: ManagedSession, modelId: string): ThinkingLevel {
+    // Review R10: an override the CURRENT policy does not allow must not keep
+    // its stale stored level on agent builds either — only overrides the
+    // policy still allows are caller-owned here; everything else re-resolves
+    // (which also drops the disallowed override and re-marks the origin).
+    const activePolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    const overrideDisallowed = managed.thinkingLevelOverride !== undefined
+      && activePolicy !== undefined && !isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
     const keepStored =
-      (managed.thinkingLevel !== undefined && managed.thinkingLevelOverride !== undefined)
-      || (managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true)
+      (managed.thinkingLevel !== undefined && managed.thinkingLevelOverride !== undefined && !overrideDisallowed)
+      || (managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true && managed.thinkingLevelOverride === undefined)
     if (keepStored) return managed.thinkingLevel!
     return this.resolveSessionThinkingLevel(managed, modelId)
   }
@@ -16772,18 +16790,32 @@ export class SessionManager implements ISessionManager {
    * Sessions without a caller override follow the new policy immediately for
    * sessions that already have an agent (their next turn must not run with a
    * stale level); sessions with an agent-less runtime pick it up when their
-   * next agent is built. Caller-owned levels are never silently downgraded
-   * here, and legacy persisted non-'medium' levels are preserved (they only
-   * re-resolve on an explicit model switch / level set).
+   * next agent is built. Caller-owned levels the policy STILL ALLOWS are
+   * never silently downgraded here; an override the current policy no longer
+   * allows is dropped and the session follows the policy (review R10). Legacy
+   * persisted non-'medium' levels are preserved (they only re-resolve on an
+   * explicit model switch / level set).
    */
   applyThinkingPolicyChange(): void {
     // Review L3: ONE synchronous config read for the whole loop — the
     // previous per-session read stretched the synchronous window linearly
     // with the session count.
     const policy = getAdminThinkingPolicy()
+    const activePolicy = parseThinkingPolicy(policy)
     for (const managed of this.sessions.values()) {
-      if (managed.thinkingLevelOverride !== undefined) continue
-      if (managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true) continue
+      // Review R10: an override the CURRENT policy does not allow must NOT
+      // freeze the session — it is dropped inside resolveSessionThinkingLevel
+      // and the session re-resolves from the policy. Overrides the policy
+      // still allows keep their caller-owned semantics (never silently
+      // downgraded here).
+      const overrideStillAllowed = managed.thinkingLevelOverride === undefined
+        || !activePolicy
+        || isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+      if (managed.thinkingLevelOverride !== undefined && overrideStillAllowed) continue
+      if (
+        managed.thinkingLevelOverride === undefined
+        && managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true
+      ) continue
       const previous = managed.thinkingLevel
       const next = this.resolveSessionThinkingLevel(managed, undefined, policy)
       if (next === previous) continue

@@ -160,17 +160,23 @@ describe('applyThinkingPolicyChange across a restart', () => {
     return JSON.parse(readFileSync(path, 'utf-8').split('\n')[0]!)
   }
 
-  it('(a) a caller-owned record keeps its level when the policy changes', () => {
-    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low' })
+  it('(a) a caller-owned record keeps its level while the policy still allows the override', () => {
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low', callerOverride: 'allowed', callerAllowedLevels: ['high'] })
     const managed = seedHydratedSession('restart-caller', {
       thinkingLevel: 'high',
       thinkingLevelOverride: 'high',
       thinkingLevelOrigin: 'caller',
     })
 
+    // The policy changed (different default) but still allows the caller's
+    // level — the override keeps its caller-owned semantics (never silently
+    // downgraded here).
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'xhigh', callerOverride: 'allowed', callerAllowedLevels: ['high'] })
     sm.applyThinkingPolicyChange()
 
     expect(managed.thinkingLevel).toBe('high')
+    expect(managed.thinkingLevelOverride).toBe('high')
+    expect(managed.thinkingLevelOrigin).toBe('caller')
   })
 
   it('(b) a policy-derived record is recomputed from the new policy', async () => {
@@ -194,8 +200,7 @@ describe('applyThinkingPolicyChange across a restart', () => {
     expect(header.thinkingLevelOrigin).toBe('policy')
   })
 
-  it('(c) an old-version record (stored medium, no origin) re-resolves as legacy default', async () => {
-    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low' })
+  it('(c) an old-version record (stored medium, no origin) re-resolves as legacy default', async () => {    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low' })
     const managed = seedHydratedSession('restart-legacy', {
       thinkingLevel: 'medium',
     })
@@ -257,5 +262,52 @@ describe('applyThinkingPolicyChange across a restart', () => {
     expect(managed.thinkingLevel).toBe('xhigh')
     expect(managed.thinkingLevelOrigin).toBe('caller')
     expect(managed.thinkingLevelDerivedFromPolicy).toBe(false)
+  })
+
+  it('an override the new policy DISALLOWS is dropped and the session follows the policy (review R10)', async () => {
+    // Recorded under an earlier policy that allowed 'high'; the narrowed
+    // policy no longer does. The stale override must not freeze the session.
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'max', callerOverride: 'allowed', callerAllowedLevels: ['high', 'xhigh'] })
+    const managed = seedHydratedSession('restart-stale-override', {
+      thinkingLevel: 'high',
+      thinkingLevelOverride: 'high',
+      thinkingLevelOrigin: 'caller',
+    })
+
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'max', callerAllowedLevels: ['low'] })
+    sm.applyThinkingPolicyChange()
+    await sm.flushAllSessions()
+
+    expect(managed.thinkingLevelOverride).toBeUndefined()
+    expect(managed.thinkingLevel).toBe('max')
+    expect(managed.thinkingLevelOrigin).toBe('policy')
+    expect(managed.thinkingLevelDerivedFromPolicy).toBe(true)
+    const header = readDiskHeader('restart-stale-override')
+    expect(header.thinkingLevel).toBe('max')
+    expect(header.thinkingLevelOrigin).toBe('policy')
+    expect(header.thinkingLevelOverride).toBeUndefined()
+
+    // A later agent-build recompute must NOT resurrect the stale override.
+    const next = (sm as unknown as { resolveSessionThinkingLevelForAgent: (m: unknown, modelId: string) => string })
+      .resolveSessionThinkingLevelForAgent(managed, 'deepseek-flash')
+    expect(next).toBe('max')
+    expect(managed.thinkingLevelOverride).toBeUndefined()
+    expect(managed.thinkingLevelOrigin).toBe('policy')
+  })
+
+  it('an override the new policy still allows keeps its caller-owned level (review R10 guard)', () => {
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low', callerOverride: 'allowed', callerAllowedLevels: ['high'] })
+    const managed = seedHydratedSession('restart-allowed-override', {
+      thinkingLevel: 'high',
+      thinkingLevelOverride: 'high',
+      thinkingLevelOrigin: 'caller',
+    })
+
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'xhigh', callerOverride: 'allowed', callerAllowedLevels: ['high'] })
+    sm.applyThinkingPolicyChange()
+
+    expect(managed.thinkingLevel).toBe('high')
+    expect(managed.thinkingLevelOverride).toBe('high')
+    expect(managed.thinkingLevelOrigin).toBe('caller')
   })
 })
