@@ -679,6 +679,10 @@ export class PiAgent extends BaseAgent {
   private readline: ReadlineInterface | null = null;
   private subprocessReady: Promise<void> | null = null;
   private subprocessReadyResolve: (() => void) | null = null;
+  // POO-438 (review medium): the handshake must be failably bounded — this
+  // reject settles a still-pending handshake on child exit, spawn error,
+  // intentional teardown and the overall timeout below.
+  private subprocessReadyReject: ((error: Error) => void) | null = null;
   private invocationCredentialProxy: InvocationCredentialProxy | null = null;
   // POO-247: set when the subprocess died or errored ON ITS OWN (exit/error
   // events) — an intentionally-killed subprocess (destroy/killSubprocess)
@@ -704,6 +708,18 @@ export class PiAgent extends BaseAgent {
   private lastSubprocessError: string | null = null;
   private subprocessErrorRepeatCount = 0;
   private static readonly MAX_IDENTICAL_SUBPROCESS_ERRORS = 3;
+
+  /**
+   * POO-438 (review medium): overall bound on the init handshake ('ready'
+   * after 'init'). The pre-POO-438 code awaited a promise only the 'ready'
+   * line could settle — a wedged child hung `spawnSubprocess` (and the whole
+   * send) forever. Exit/error/teardown now reject the handshake promise
+   * directly; this bound covers the one remaining shape: a child that never
+   * answers at all. 25s: comfortably above a cold Bun start on a slow disk,
+   * far below a user-noticeable hang. Mutable static so tests can observe the
+   * timeout path quickly.
+   */
+  static SUBPROCESS_INIT_TIMEOUT_MS = 25_000;
 
   private resetSubprocessErrorDedup(): void {
     this.lastSubprocessError = null;
@@ -1016,11 +1032,6 @@ export class PiAgent extends BaseAgent {
     // POO-247: a fresh spawn is a healthy runtime — clear any earlier death mark.
     this.unexpectedSubprocessExit = false;
 
-    // Set up ready promise before spawning
-    this.subprocessReady = new Promise<void>((resolve) => {
-      this.subprocessReadyResolve = resolve;
-    });
-
     // Build session ID and session dir path upfront (used for spawn env + init command)
     // POO-205 C5: the spawn env, private pi-home and the init sessionPath all
     // use the session's ACTUAL store directory (config.sessionDir for project
@@ -1091,7 +1102,7 @@ export class PiAgent extends BaseAgent {
     // CLI-scoped, never custom-endpoint, never Bedrock (AWS env). The
     // prewarmed child's fingerprint (profile + cwd + nodePath/args/env minus
     // POLO_AI_SESSION_DIR) must match — cwd guards Bun's startup-time
-    // .env*/bunfig.toml loading. Anything else — or nothing prewarmed —
+    // .env/bunfig.toml loading. Anything else — or nothing prewarmed —
     // takes the exact pre-existing spawn path below: zero regression. The
     // adopted child receives the SAME `init` message as a fresh one (its
     // session dir was a placeholder and is re-bound by the init handshake),
@@ -1102,23 +1113,203 @@ export class PiAgent extends BaseAgent {
       && runtime.piAuthProvider !== 'amazon-bedrock')
       ? WARM_PI_PROFILE_MANAGED_DESKTOP
       : null;
-    let child: ChildProcess | null = null;
-    if (warmProfile) {
-      child = acquirePiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile });
-      // POO-438 acceptance mark — boolean only: did THIS send's agent start
-      // on the prewarmed subprocess (true) or fall back to a fresh spawn?
-      writeDiagEvent({ event: 'agent_warm_adopted', adopted: child !== null });
-    }
-    if (!child) {
+    // Set up ready promise BEFORE spawning — a child that dies within the
+    // spawn window must find the reject handle already in place (the
+    // pre-POO-438 ordering, kept).
+    const ready = this.beginSubprocessReady();
+    const warmChild = warmProfile
+      ? acquirePiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile })
+      : null;
+    let child: ChildProcess = warmChild ?? spawn(nodePath, args, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: childEnv,
+    });
+
+    this.subprocess = child;
+
+    // POO-205 C5: init carries the session's ACTUAL store directory — the
+    // subprocess builds .pi-sessions/.pi-agent/plans inside it. The wire
+    // field name stays `sessionPath` (its consumers only ever meaning
+    // "this session's directory"); an absent sessionDir falls back to the
+    // legacy workspace-root layout.
+    const sessionPath = this.config.session
+      ? (this.resolveSessionDir() ?? '')
+      : '';
+    const plansFolderPath = sessionPath
+      ? join(sessionPath, 'plans')
+      : this.sessionStorage.getPlansPath(this.config.workspace.rootPath, sessionId);
+    const workingDirectory = this.config.session?.workingDirectory || cwd;
+
+    // Init command (flat structure matching subprocess InboundMessage type)
+    const initMessage = {
+      type: 'init',
+      apiKey: proxyAuth.apiKey,
+      model: this._model,
+      cwd,
+      thinkingLevel: this._thinkingLevel,
+      workspaceRootPath: this.config.workspace.rootPath,
+      sessionId,
+      sessionPath,
+      workingDirectory,
+      plansFolderPath,
+      miniModel: this.config.miniModel,
+      providerType: this.config.providerType,
+      authType: this.config.authType,
+      workspaceId: this.config.workspace.id,
+      piAuth: proxyAuth.piAuth,
+      credentialProxy: proxyAuth.credentialProxy,
+      credentialIsolation: this.sessionStorage.owner === 'cli',
+      toolExecutionPolicy: this.managedFileOnly ? 'managed-file-only' : undefined,
+      baseUrl: runtime.baseUrl,
+      customEndpoint: runtime.customEndpoint,
+      customModels: runtime.customModels,
+      // Branch params for Pi SDK session fork
+      branchFromSdkSessionId: this.config.session?.branchFromSdkSessionId,
+      branchFromSessionPath: this.config.session?.branchFromSessionPath,
+      branchFromSdkTurnId: this.config.session?.branchFromSdkTurnId,
+    };
+
+    // Wire a child, send init and await the (finitely bounded) handshake.
+    const startAttempt = async (candidate: ChildProcess, readyPromise: Promise<void>): Promise<void> => {
+      this.attachSubprocessListeners(candidate);
+      this.send(initMessage);
+      await this.awaitSubprocessHandshake(readyPromise);
+    };
+
+    try {
+      await startAttempt(child, ready);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (!warmChild) {
+        // Cold spawn failed the handshake (exit/error/timeout): the child
+        // cannot serve this session. Never leave it lingering, then surface
+        // the error (pre-existing cold-path behavior).
+        this.killFailedHandshakeChild(child);
+        throw error;
+      }
+      // POO-438 (review medium): the ADOPTED warm child failed its handshake —
+      // it exited, errored or went silent past the bound below. Kill it and
+      // cold-start ONCE: the user sees a normal, marginally slower session
+      // start instead of a forever-hanging send.
+      this.debug(`Warm subprocess handshake failed (${reason}); killing it and cold-starting`);
+      this.killFailedHandshakeChild(child);
+      const fallbackReady = this.beginSubprocessReady();
       child = spawn(nodePath, args, {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: childEnv,
       });
+      this.subprocess = child;
+      this.resetSubprocessErrorDedup();
+      // A fresh spawn is a healthy runtime — clear any death mark the failed
+      // handshake left (same semantics as the top of this method).
+      this.unexpectedSubprocessExit = false;
+      await startAttempt(child, fallbackReady);
     }
 
-    this.subprocess = child;
+    // POO-438 acceptance mark — boolean only, written ONCE per spawn with the
+    // FINAL outcome: did this send's agent actually START on the prewarmed
+    // child (true) or on a fresh spawn (claim refused / fallback cold start)?
+    writeDiagEvent({ event: 'agent_warm_adopted', adopted: warmChild !== null && this.subprocess === warmChild });
+    this.debug('Pi subprocess is ready');
 
+    // Ensure auto-compaction is explicitly enabled for embedded sessions.
+    // PI defaults this to enabled, but we set it proactively for clarity and resilience.
+    try {
+      const enabled = await this.requestSetAutoCompaction(true);
+      this.debug(`PI auto-compaction enabled: ${enabled}`);
+    } catch (error) {
+      this.debug(`Failed to configure PI auto-compaction (continuing): ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    // Register session-scoped tools as proxy tools in the subprocess.
+    // These tools (SubmitPlan, config_validate, source auth, call_llm, etc.)
+    // are executed in the main process when the LLM calls them.
+    this.assertBackendSessionToolParity();
+    this.sendSessionToolRegistration();
+
+    // If pool has source tools, register them with the subprocess.
+    this.registerPoolToolsWithSubprocess();
+  }
+
+  /**
+   * POO-438 (review medium): create the handshake promise. The reject handle
+   * is retained so exit/error/teardown/timeout can settle a STILL-PENDING
+   * handshake; the promise gets an early no-op catch so a rejection nobody
+   * is awaiting (e.g. an exit between two spawn attempts) never becomes an
+   * unhandled rejection. Returns the promise for the bounded await.
+   */
+  private beginSubprocessReady(): Promise<void> {
+    let resolveFn!: () => void;
+    let rejectFn!: (error: Error) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    promise.catch(() => {});
+    this.subprocessReady = promise;
+    this.subprocessReadyResolve = resolveFn;
+    this.subprocessReadyReject = rejectFn;
+    return promise;
+  }
+
+  /**
+   * POO-438 (review medium): await a handshake promise under the overall
+   * bound. On timeout the pending handshake is rejected (and the wedged
+   * child killed by the caller) — `spawnSubprocess` can never hang forever.
+   */
+  private async awaitSubprocessHandshake(ready: Promise<void>): Promise<void> {
+    let timer: NodeJS.Timeout | null = setTimeout(() => {
+      timer = null;
+      this.dropPendingSubprocessReady(`Pi subprocess init handshake timed out after ${PiAgent.SUBPROCESS_INIT_TIMEOUT_MS}ms`);
+    }, PiAgent.SUBPROCESS_INIT_TIMEOUT_MS);
+    timer.unref?.();
+    try {
+      await ready;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * POO-438 (review medium): settle a still-pending handshake with an error
+   * and drop the ready state. Resolved (successful) handshakes keep the
+   * promise in `subprocessReady` — `ensureSubprocess` relies on it being
+   * present.
+   */
+  private dropPendingSubprocessReady(reason: string): void {
+    const reject = this.subprocessReadyReject;
+    this.subprocessReady = null;
+    this.subprocessReadyResolve = null;
+    this.subprocessReadyReject = null;
+    reject?.(new Error(reason));
+  }
+
+  /**
+   * POO-438: a child whose handshake failed can never serve the session —
+   * make sure it cannot linger (exit-path children are already gone; a
+   * timeout child is wedged and gets SIGKILL). Marked as an intentional kill
+   * so its (delayed) exit never marks the runtime unhealthy.
+   */
+  private killFailedHandshakeChild(child: ChildProcess): void {
+    this.readline = null;
+    this.dropPendingSubprocessReady('Pi subprocess init handshake failed');
+    this.intentionallyKilledChildren.add(child);
+    if (this.subprocess === child) this.subprocess = null;
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+
+  /**
+   * Attach the JSONL/stderr/exit/error wiring for a freshly created (or
+   * adopted) child. Extracted verbatim from spawnSubprocess so the POO-438
+   * cold-start fallback wires the replacement child identically.
+   */
+  private attachSubprocessListeners(child: ChildProcess): void {
     // Set up readline for JSONL parsing from stdout
     this.readline = createInterface({
       input: child.stdout!,
@@ -1152,76 +1343,15 @@ export class PiAgent extends BaseAgent {
       // POO-247: a spawn/runtime failure is a LOCAL lifecycle failure — classify
       // it honestly (session_worker_exited) instead of a bare error string.
       this.unexpectedSubprocessExit = true;
+      // POO-438 (review medium): a spawn error must settle a pending
+      // handshake — the pre-POO-438 code left it pending forever.
+      this.dropPendingSubprocessReady(`Pi subprocess error before init completed: ${error.message}`);
       this.eventQueue.enqueue({
         type: 'typed_error',
         error: sessionWorkerExitedError(`Pi subprocess error: ${error.message}`),
       });
       this.eventQueue.complete();
     });
-
-    // POO-205 C5: init carries the session's ACTUAL store directory — the
-    // subprocess builds .pi-sessions/.pi-agent/plans inside it. The wire
-    // field name stays `sessionPath` (its consumers only ever meaning
-    // "this session's directory"); an absent sessionDir falls back to the
-    // legacy workspace-root layout.
-    const sessionPath = this.config.session
-      ? (this.resolveSessionDir() ?? '')
-      : '';
-    const plansFolderPath = sessionPath
-      ? join(sessionPath, 'plans')
-      : this.sessionStorage.getPlansPath(this.config.workspace.rootPath, sessionId);
-    const workingDirectory = this.config.session?.workingDirectory || cwd;
-
-    // Send init command (flat structure matching subprocess InboundMessage type)
-    this.send({
-      type: 'init',
-      apiKey: proxyAuth.apiKey,
-      model: this._model,
-      cwd,
-      thinkingLevel: this._thinkingLevel,
-      workspaceRootPath: this.config.workspace.rootPath,
-      sessionId,
-      sessionPath,
-      workingDirectory,
-      plansFolderPath,
-      miniModel: this.config.miniModel,
-      providerType: this.config.providerType,
-      authType: this.config.authType,
-      workspaceId: this.config.workspace.id,
-      piAuth: proxyAuth.piAuth,
-      credentialProxy: proxyAuth.credentialProxy,
-      credentialIsolation: this.sessionStorage.owner === 'cli',
-      toolExecutionPolicy: this.managedFileOnly ? 'managed-file-only' : undefined,
-      baseUrl: runtime.baseUrl,
-      customEndpoint: runtime.customEndpoint,
-      customModels: runtime.customModels,
-      // Branch params for Pi SDK session fork
-      branchFromSdkSessionId: this.config.session?.branchFromSdkSessionId,
-      branchFromSessionPath: this.config.session?.branchFromSessionPath,
-      branchFromSdkTurnId: this.config.session?.branchFromSdkTurnId,
-    });
-
-    // Wait for subprocess to report ready
-    await this.subprocessReady;
-    this.debug('Pi subprocess is ready');
-
-    // Ensure auto-compaction is explicitly enabled for embedded sessions.
-    // PI defaults this to enabled, but we set it proactively for clarity and resilience.
-    try {
-      const enabled = await this.requestSetAutoCompaction(true);
-      this.debug(`PI auto-compaction enabled: ${enabled}`);
-    } catch (error) {
-      this.debug(`Failed to configure PI auto-compaction (continuing): ${error instanceof Error ? error.message : String(error)}`);
-    }
-
-    // Register session-scoped tools as proxy tools in the subprocess.
-    // These tools (SubmitPlan, config_validate, source auth, call_llm, etc.)
-    // are executed in the main process when the LLM calls them.
-    this.assertBackendSessionToolParity();
-    this.sendSessionToolRegistration();
-
-    // If pool has source tools, register them with the subprocess.
-    this.registerPoolToolsWithSubprocess();
   }
 
   /**
@@ -3169,8 +3299,11 @@ export class PiAgent extends BaseAgent {
     this.subprocess = null;
     this.readline = null;
     this.resetSubprocessErrorDedup();
-    this.subprocessReady = null;
-    this.subprocessReadyResolve = null;
+    // POO-438 (review medium): settle a still-pending init handshake — an
+    // exit during the handshake must fail `spawnSubprocess` (which then
+    // cold-starts an adopted child or surfaces the error), never hang it.
+    const handshakeExitReason = signal ? `signal ${signal}` : `code ${code}`;
+    this.dropPendingSubprocessReady(`Pi subprocess exited (${handshakeExitReason}) before init completed`);
     this.unexpectedSubprocessExit = !intentionalTeardown;
 
     // If we were processing: a genuine mid-turn death ends the turn with a
@@ -4609,8 +4742,9 @@ export class PiAgent extends BaseAgent {
     if (this.subprocess === child) {
       this.subprocess = null;
     }
-    this.subprocessReady = null;
-    this.subprocessReadyResolve = null;
+    // POO-438 (review medium): a teardown during the handshake settles it —
+    // a concurrent `spawnSubprocess` awaiter fails fast instead of hanging.
+    this.dropPendingSubprocessReady('Pi subprocess stopped during init handshake');
     this.preToolMetadataByCallId.clear();
     this.adapter.resetOverflowState();
 
@@ -4645,8 +4779,8 @@ export class PiAgent extends BaseAgent {
       this.subprocess = null;
     }
 
-    this.subprocessReady = null;
-    this.subprocessReadyResolve = null;
+    // POO-438 (review medium): settle a pending handshake on teardown too.
+    this.dropPendingSubprocessReady('Pi subprocess torn down during init handshake');
     this.preToolMetadataByCallId.clear();
 
     // Clear any in-flight overflow-recovery state so a stale fallback timer
