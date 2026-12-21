@@ -20,6 +20,8 @@
  *   so Polo AI's `max` saturates there.
  */
 
+import type { ThinkingLevel as PiThinkingLevel } from '@mariozechner/pi-agent-core';
+
 /**
  * Ordered list of valid thinking level IDs. Single source of truth — the
  * `ThinkingLevel` type, `THINKING_LEVELS` metadata, the Zod schema in
@@ -261,6 +263,27 @@ export const THINKING_TO_EFFORT: Record<ThinkingLevel, 'low' | 'medium' | 'high'
   high: 'high',
   xhigh: 'xhigh',
   max: 'max',
+};
+
+/**
+ * Map Polo AI's {@link ThinkingLevel} to Pi's `ThinkingLevel`.
+ * Pi's ceiling is `xhigh`; Polo AI's `max` saturates there.
+ *
+ * Lives in this leaf module (review R4/F1): the Host LLM worker path must
+ * resolve it WITHOUT importing the pi backend's `constants.ts`, which drags
+ * in the pi SDK surface and is poison-listed by the host module-isolation
+ * guard (`host-bootstrap.test.ts`). `backend/pi/constants.ts` re-exports this
+ * constant for the session path, so existing consumers keep their import
+ * shape. The only import above is type-only — this module still has zero
+ * runtime imports.
+ */
+export const THINKING_TO_PI: Record<ThinkingLevel, PiThinkingLevel> = {
+  off: 'off',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  max: 'xhigh',
 };
 
 /**

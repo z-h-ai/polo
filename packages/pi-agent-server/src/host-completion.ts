@@ -2,7 +2,11 @@ import { parseProviderObservation, type ProviderObservationV1 } from './generate
 import { stripPiPrefix, buildCustomEndpointModelDef, supplementalOutputLimit } from './custom-endpoint-models.ts'
 import { canonicalTransportHref, failureResult, serializeHostResult, TIMEOUT_MS_WIRE_MAX, validateHostRequest, writeHostResultLine, type HostCompletionResultV1, type HostFailureKind, type HostWorkerCredential, type ValidatedHostRequest } from './host-completion-protocol.ts'
 import { classifyTransportFailure, type InstalledTransportObservation } from './host-completion-policy.ts'
-import { THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts'
+// POO-435 (review R4/F1): import the mapping from the zero-runtime-import leaf
+// module — `backend/pi/constants.ts` is poison-listed by the host
+// module-isolation guard (host-bootstrap.test.ts) and must stay out of the
+// Host worker's import graph.
+import { THINKING_TO_PI } from '../../shared/src/agent/thinking-levels.ts'
 
 
 /** Only bounded facts from the original SDK response callback. */
