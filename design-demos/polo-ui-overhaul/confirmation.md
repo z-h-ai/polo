@@ -676,3 +676,20 @@ subscription 41、CircleDetailPage 30、Messaging forget 4——全 0 fail。i18
 **证据图**：after-u7-b3/ 4 张——skills 徽标带数、订阅分区头仅「订阅与权益」一次。
 提示词空态面挂在真实 AppShell 覆盖层，基线场景（面板直挂）不可达，留真机出图清单；
 其 face 由新增孤立测试钉住。
+
+## 批次终稿摘要（POO-453 B3，2026-12-21）
+
+提交序列（分支 POO-453/feat/quiet-paper-batch3，基线 667769314）：
+723471dbe（U0 守卫扩建+8 场景+before-b3 82 张+D9 冻结）→ 7e0acb100（U1 技能）→
+c41cd8cd9（U2 圈子与企业）→ 0637aaa19（U3 启动登录与空间）→ 429afcbb6（U4 设置
+收尾）→ 72a87bdd6（U5 首页遗留）→ d4c360d34（U6 全产品写死色收口+守卫清空）→
+930da9d9c（U7 D9 冻结七条）→ U8（本提交：spec.md §13.17 + 绑定再生 + 终稿）。
+
+出图清单：before-b3/ 82、after-u1-b3/ 10、after-u2-b3/ 16、after-u3-b3/ 12、
+after-u4-b3/ 38（36 对照 + 2 探针）、after-u5-b3/ 6、after-u6-b3/ 8、after-u7-b3/ 4。
+逐张目检结论见各单元节。
+
+终批门禁状态：renderer 任意值圆角 0（豁免 4 处应用图标 tile 行内标记）、调色板色与
+warning 0（豁免品牌/搜索高亮行内标记）——两守卫豁免表为空且钉住；两边界 current
+（build.py --check 需发布时 VITE_BIN 指向 main 工作树 vite，环境要求见 U0 节）。
+全量泳道、隔离全量、electron:build 与 e2e 重跑按派发留给编排方统一跑。

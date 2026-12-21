@@ -786,3 +786,14 @@ r14 页面入口：统一原型中的「新版工作台 · 应用、技能、圈
 - 授权卡四态颜色、结构化输入与自由输入切换、流式/完成/出错三态的呈现合同不变，仅承载面收到刻度与细线（UIO2-06/07/08/09）。
 - 窄窗口三档与让位逻辑不变（Q8-B/决定 27）；导航骨架、TurnCard 容器契约（bg-surface + border + rounded-lg）、令牌层不动。
 - 出图与逐单元目检证据：`design-demos/polo-ui-overhaul/`（before-b2/ 12 张、after-u1-b2/ 20 张、after-u2-b2/ 2 张，capture.js 场景映射已扩到对话页 6 场景 + 六内容块件）；面板框架与多面板聚焦的真机观感（UIO2-03/04/13）留隔离实例验收。
+
+### 13.17 设置、应用、技能、登录、计费、企业圈子收安静纸面（第 3 批终批，POO-453，2026-12-21）
+
+第 3 批兑现 §13.15 的其余部分并终批收口「全产品无写死色＋自动检查」（Spec §7）：设置 17 页（SET）、应用目录其余（APPS）、技能与提示词（SKILL）、启动登录其余（BOOT）、计费面（BILL）、企业与圈子（ORG）、分享入口核对（SHARE——客户端内分享/导出入口已随第 2 批收刻度，本批零代码只出图留证）。范围、工程决策（D1–D7 + 审查修正①–⑦）与单元划分见任务 Plan（POO-453，卡内锁定版）；本节记录落地合同：
+
+- 圆角终批全清：守卫扩建为 B2 七棵树 + B3 十二棵树（circles、project-skills、project-prompts、automations、onboarding、product-space、messaging、workspace、support、apisetup、settings、tab-browser）+ pages/settings/**、pages/SkillInfoPage.tsx、App.tsx、utils/session.ts；renderer 活代码任意值圆角为 0，唯一豁免是应用图标 tile 42px 方 + 13px 角四处（HomePage:538/:3148/:3208、MemberAppCard:111，Q14-A 行内标记 `uio3-exempt` 同行生效；Plan 写两处系侦察计数漏，按四处验收）。映射 2→xs、3/4→sm、5/6→md、7/8→lg、10/12/13→xl、≥14→2xl。Q18 死代码（AllAppsView、ManageHomeAppsDialog、OrganizationAppCard、AppIcon、SettingsEditRow、WorkspaceCreationScreen、ConnectionIcon、chat/EmptyStateHint）不改不删、永久排除。
+- 阴影只留细线：页面级 `shadow-modal-small` 七处删除（OnboardingWizard、AdminLoginStep、AdminKickedStep、ContractGate、ErrorScreen、PreparationScreen、SelectScreen——卡片均保留 border border-border）；AdminKickedStep 毛玻璃改白面细边；workspace primitives `shadow-strong` 改白面细边；双线（细线阴影叠真 border）按第 2 批复审规则去描边留细线（技能/提示词 5 处、MemberCircleRow、CircleReturnPanel、ProjectSkillsEmptyState 只删 border-accent）。ApiKeyInput:734 真浮层与 ProjectSkillHistoryDrawer `shadow-panel-focused` 抽屉投影保留。
+- 语义色终批全清：同批目录调色板色（amber/yellow/orange/emerald/green/red/blue/sky）与 warning 假令牌为 0；amber→info、emerald/green→success、red→destructive、blue/sky→中性（text-foreground/bg-foreground-5/border-border），透明度沿用原值、成对 dark: 变体删除、原色值 600 及以上用 text-*-text。行内豁免仅品牌识别与既定遗留：平台品牌色（MessagingPlatformIcon、SessionItem 平台 pill）、应用图标彩色兜底（project-visuals.ts）、搜索高亮黄（SessionItem、utils/session.ts，b2 D4 遗留）。`white`/`black`（46 处）本批不计，记台账。`--on-accent` 调用点三处改 `text-accent-foreground`（client-workbench、ProjectMembersPanel、DistillSuggestionCard；packages/ui Checkbox 不改——viewer 无 --accent-foreground 桥，登记遗留；lib/client-workbench-style.ts 的继承声明除外），亮强调色主题下白字对比不足同登记。
+- D9 冻结体验项（决定 28 延续，七条全在 HEAD 复现后修）：zh-Hans 统一「技能」20 处、消息页 notConnected 键 ×7 语言、订阅分区头去重（名字/状态由页头展示一次，分区根留 data-status）、技能待审核徽标带数字、提示词空态面（ProjectPromptsEmptyState，对齐技能空态双入口）、崩溃页与退出登录文案对齐实况——新增/改动文案 ×7 语言（en/zh-Hans/ja/de/es/hu/pl），i18n 三项门禁过。
+- 不变项：导航骨架与功能入口、应用图标（42px 方、13px 角、彩色兜底）、品牌色、令牌层、b1/b2 既有契约、Q18 死代码、功能性缺陷（另攒功能缺陷卡，13 道拍板项随改前图一次性问，答复除纯文案外转功能缺陷卡）。
+- 出图与逐单元目检证据：`design-demos/polo-ui-overhaul/`（before-b3/ 82 张 = 41 场景浅深；after-u1-b3/ 10、after-u2-b3/ 16、after-u3-b3/ 12、after-u4-b3/ 36 + 警示条交互探针 2、after-u5-b3/ 6、after-u6-b3/ 8、after-u7-b3/ 4）；提示词空态面挂在真实 AppShell 覆盖层、基线场景不可直挂，留真机出图清单；真机/e2e/泳道全量由验收环节统一跑。

@@ -22,7 +22,7 @@
   "sources": [
     {
       "path": "docs/client-journey-review/spec.md",
-      "sha256": "d38ca8dbf1396176760aec94e98a44d9a52e57c5c6dceb1887624d0b2ce25055",
+      "sha256": "394a90bf3d9851a9b41b81b535b524e1a0a6e6b210a14aa2065f385d0e7c9393",
       "role": "authority",
       "scope": "当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列"
     },
