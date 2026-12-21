@@ -200,7 +200,8 @@ describe('applyThinkingPolicyChange across a restart', () => {
     expect(header.thinkingLevelOrigin).toBe('policy')
   })
 
-  it('(c) an old-version record (stored medium, no origin) re-resolves as legacy default', async () => {    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low' })
+  it('(c) an old-version record (stored medium, no origin) re-resolves as legacy default', async () => {
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'low' })
     const managed = seedHydratedSession('restart-legacy', {
       thinkingLevel: 'medium',
     })

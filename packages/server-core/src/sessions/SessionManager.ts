@@ -16764,11 +16764,13 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * POO-435: the thinking level handed to a freshly built agent. Caller-owned
-   * levels (override present) and legacy persisted levels (stored, not
-   * policy-derived) are kept exactly as stored; rule/policy-derived levels
-   * are re-resolved against the CURRENT policy with the agent's concrete
-   * model id, so a policy synced after session creation still applies.
+   * POO-435: the thinking level handed to a freshly built agent. After
+   * review R10 only a caller override the CURRENT policy still allows, and
+   * legacy persisted levels (stored, not policy-derived, no override), keep
+   * their stored value; everything else — including an override the current
+   * policy no longer allows, which is dropped here — is re-resolved against
+   * the CURRENT policy with the agent's concrete model id, so a policy synced
+   * after session creation still applies.
    */
   private resolveSessionThinkingLevelForAgent(managed: ManagedSession, modelId: string): ThinkingLevel {
     // Review R10: an override the CURRENT policy does not allow must not keep
