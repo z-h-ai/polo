@@ -47,6 +47,12 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // workspace's filesystem) and markitdown-js runs in the local runtime, so
   // this never proxies to a remote server.
   RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT,
+  // POO-450 (U2): the file editor's write surface. Writes target the USER's
+  // local files (session dir / workspace / project local copy / home) through
+  // the trusted-side write pipeline; the renderer never holds a transfer path.
+  // A remote workspace server can't resolve these paths, so they never proxy.
+  RPC_CHANNELS.file.WRITE_TEXT,
+  RPC_CHANNELS.file.EDIT,
   // file — draft hydration for user-attached paths. Paths in drafts.json were captured
   // via webUtils.getPathForFile in the renderer, so they point at the user's local machine
   // — even when the workspace itself lives on a remote server. Routing this REMOTE_ELIGIBLE

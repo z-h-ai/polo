@@ -98,6 +98,9 @@ export const CHANNEL_MAP = {
   readFileBinary: invoke(RPC_CHANNELS.file.READ_BINARY),
   // POO-304 (D8): the Office preview's text version (the card's only new channel).
   extractDocumentText: invoke(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT),
+  // POO-450 (U2): the file editor's write pipeline (LOCAL_ONLY — local paths).
+  fileWriteText: invoke(RPC_CHANNELS.file.WRITE_TEXT),
+  fileEdit: invoke(RPC_CHANNELS.file.EDIT),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),

@@ -864,6 +864,11 @@ export interface ElectronAPI {
    * text through the client's bounded markitdown-js converter. Statuses map
    * onto the fallback chain; a raw converter error never crosses the wire. */
   extractDocumentText(path: string): Promise<import('@polo-ai/shared/utils').ExtractDocumentTextResult>
+  /** POO-450 (U2): the file editor's write pipeline — the renderer's single
+   * write entry. Structured result unions; expected refusals never throw. */
+  fileWriteText(input: import('@polo-ai/shared/protocol').FileWriteTextInput): Promise<import('@polo-ai/shared/protocol').FileWriteTextResult>
+  /** POO-450 (U2): describe / read / applyEdits / history / writeGrant / changeSets / syncPending. */
+  fileEdit(request: import('@polo-ai/shared/protocol').FileEditRequest): Promise<import('@polo-ai/shared/protocol').FileEditResponse>
   openFileDialog(): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).

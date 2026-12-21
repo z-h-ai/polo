@@ -11,6 +11,7 @@ import { registerProjectPromptsHandlers } from './project-prompts'
 import { registerProjectMembersHandlers } from './project-members'
 import { registerMyAppsHandlers } from './my-apps'
 import { registerFilesHandlers } from './files'
+import { registerFileEditHandlers } from './file-edit'
 import { registerLabelsHandlers } from './labels'
 import { registerLlmConnectionsHandlers } from './llm-connections'
 import { registerMemberCircleHandlers } from './member-circles'
@@ -45,6 +46,7 @@ export function registerCoreRpcHandlers(
   registerAuthHandlers(server, deps, adminSessions)
   registerAutomationsHandlers(server, deps)
   registerFilesHandlers(server, deps)
+  registerFileEditHandlers(server, deps)
   registerLabelsHandlers(server, deps)
   registerLlmConnectionsHandlers(server, deps)
   registerProjectContextHandlers(server, deps)

@@ -105,6 +105,13 @@ export const RPC_CHANNELS = {
     // (validateFilePath → 100 MB cap → 20 s timeout → 2 M char cap). The only
     // NEW channel this card adds; runs LOCAL (local files, local converter).
     EXTRACT_DOCUMENT_TEXT: 'file:extract-document-text',
+    // POO-450 (U2): the right-sidebar file editor's write surface. BOTH are
+    // LOCAL_ONLY and funnel every write (self-save / AI edit / undo / restore
+    // / merge) through one trusted-side pipeline — per-file lock, rev check,
+    // local history, grant gate. Structured result unions, never throws with
+    // details (the context bridge strips them).
+    WRITE_TEXT: 'file:writeText',
+    EDIT: 'file:edit',
     OPEN_DIALOG: 'file:openDialog',
     READ_ATTACHMENT: 'file:readAttachment',
     READ_USER_ATTACHMENT: 'file:readUserAttachment',
