@@ -112,7 +112,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs",
-      "sha256": "11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c",
+      "sha256": "b4ad068aa04c06e9575711572e76d3e7be3404a6682a33a04c27a9394d845652",
       "role": "implementation",
       "scope": "当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）"
     },
@@ -166,7 +166,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx",
-      "sha256": "ca9e15d7296149084500c342859bd5c1c8d53f613e8c812f145df4f957aa958e",
+      "sha256": "8f949c1420e6f2875ee53ad292d3f70bea1b6f96c1dfdb0ef942ee49e60d221c",
       "role": "implementation",
       "scope": "受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）"
     },
