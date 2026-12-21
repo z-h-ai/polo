@@ -364,8 +364,9 @@ describe('P70-SUBSCRIPTION-01: identity, single occurrence, authoritative period
   it('shows circle identity and effective status in the header; monthly wording from preview', async () => {
     const membership = membershipFixture()
     renderPanel({ membership })
-    expect(screen.getByTestId('circle-subscription-circle-name').textContent).toBe('晨星设计圈')
-    const status = await screen.findByTestId('circle-subscription-status')
+    // POO-453 B3 U7 (DEV-26): 圈子名/状态由页头展示一次，分区头不再重复。
+    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
+    const status = await screen.findByTestId('circle-subscription-panel')
     expect(status.getAttribute('data-status')).toBe('active')
     const period = await screen.findByTestId('circle-subscription-period-value')
     expect(period.textContent).toContain('月度订阅')
@@ -399,7 +400,7 @@ describe('P70-SUBSCRIPTION-01: identity, single occurrence, authoritative period
       ],
     })
     renderPanel({ membership })
-    const status = await screen.findByTestId('circle-subscription-status')
+    const status = await screen.findByTestId('circle-subscription-panel')
     expect(status.getAttribute('data-status')).toBe('active')
     expect(screen.getByTestId('circle-subscription-validity-value').textContent)
       .toContain(`有效至 ${formatSubscriptionDate(membership.currentPeriodEnd!)}`)
@@ -607,7 +608,7 @@ describe('P70-SUBSCRIPTION-03: expired recovery, order display, exit region', ()
       circle: circleFixture({ status: 'expired' }),
       membership: membershipFixture({ status: 'expired', currentPeriodEnd: '2026-09-01T00:00:00.000Z' }),
     })
-    const status = await screen.findByTestId('circle-subscription-status')
+    const status = await screen.findByTestId('circle-subscription-panel')
     expect(status.getAttribute('data-status')).toBe('expired')
     const restore = await screen.findByTestId('circle-subscription-renew-restore')
     expect(restore.textContent).toContain('续费恢复')
@@ -626,11 +627,10 @@ describe('P70-SUBSCRIPTION-03: expired recovery, order display, exit region', ()
       circle: circleFixture({ status: 'expired' }),
       membership: membershipFixture({ status: 'expired', currentPeriodEnd: periodEnd }),
     })
-    const status = await screen.findByTestId('circle-subscription-status')
+    const status = await screen.findByTestId('circle-subscription-panel')
     expect(status.getAttribute('data-status')).toBe('expired')
-    // The SAME restore vocabulary as the page heading — never 已到期 next to
-    // a future period date.
-    expect(status.textContent).toBe('待恢复')
+    // The restore vocabulary lives on the page heading + validity revoked
+    // face below — the panel no longer renders a status pill (DEV-26).
     // The validity row carries the revocation fact, not the contradictory
     // future date; the 续费恢复 recovery entry stays.
     const validity = await screen.findByTestId('circle-subscription-validity-revoked')
@@ -649,7 +649,7 @@ describe('P70-SUBSCRIPTION-03: expired recovery, order display, exit region', ()
       circle: circleFixture({ status: 'expired' }),
       membership: membershipFixture({ status: 'expired', currentPeriodEnd: '2026-09-01T00:00:00.000Z' }),
     })
-    await screen.findByTestId('circle-subscription-status')
+    await screen.findByTestId('circle-subscription-panel')
     expect(screen.queryByTestId('circle-subscription-cap')).toBeNull()
     // No dead button either: the server said cannot renew, so nothing opens.
     expect(screen.queryByTestId('circle-subscription-renew-restore')).toBeNull()
@@ -735,7 +735,7 @@ describe('cross-circle isolation: switching circles drops state and invalidates 
     // The previous circle's order receipt is gone; B's identity shows.
     expect(screen.queryByTestId('circle-subscription-order')).toBeNull()
     expect(screen.queryByTestId('circle-subscription-order-id')).toBeNull()
-    expect(screen.getByTestId('circle-subscription-circle-name').textContent).toBe('星河年度圈')
+    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
     expect(screen.getByTestId('circle-subscription-period-value').textContent).toContain('年度订阅')
   })
 
@@ -767,7 +767,7 @@ describe('cross-circle isolation: switching circles drops state and invalidates 
     })
     expect(screen.queryByTestId('circle-subscription-order')).toBeNull()
     expect(screen.queryByTestId('circle-subscription-order-id')).toBeNull()
-    expect(screen.getByTestId('circle-subscription-circle-name').textContent).toBe('星河年度圈')
+    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
   })
 
   it('a late openUrl rejection resolved AFTER the switch never renders a dead banner (in-flight guard)', async () => {
@@ -800,7 +800,7 @@ describe('cross-circle isolation: switching circles drops state and invalidates 
     // B's own renewal CTA is live, not stuck in the previous opening state.
     const renewB = screen.getByTestId('circle-subscription-renew')
     expect((renewB as HTMLButtonElement).disabled).toBe(false)
-    expect(screen.getByTestId('circle-subscription-circle-name').textContent).toBe('星河年度圈')
+    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
   })
 })
 
@@ -815,12 +815,12 @@ describe('R4FIX current entitlement in subscription status', () => {
       }],
     })
     renderPanel({ membership: current, circle: circleFixture({ currentPeriodEnd: periodEnd }) })
-    expect(screen.getByTestId('circle-subscription-status').getAttribute('data-status')).toBe('active')
+    expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).toBe('active')
     await waitFor(() => {
       expect(Date.now()).toBeGreaterThanOrEqual(Date.parse(periodEnd))
-      expect(screen.getByTestId('circle-subscription-status').getAttribute('data-status')).not.toBe('active')
+      expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).not.toBe('active')
     })
-    expect(screen.getByTestId('circle-subscription-status').className).not.toContain('bg-success')
+    // (DEV-26) 状态 pill 已移除，非 active 的视觉承载在页头；这里只看 data-status。
     expect(screen.getByTestId('circle-subscription-validity-value').textContent).not.toContain('有效至')
     expect(current.status).toBe('active')
   })
@@ -831,7 +831,7 @@ describe('R4FIX current entitlement in subscription status', () => {
         paymentOrders: [{ ...membershipFixture().paymentOrders[0]!, orderId: 'latest-r4', effectivePaymentStatus },
           membershipFixture().paymentOrders[0]!],
       }) })
-      const status = screen.getByTestId('circle-subscription-status')
+      const status = screen.getByTestId('circle-subscription-panel')
       if (effectivePaymentStatus === 'refunded' || effectivePaymentStatus === 'disputed') {
         expect(status.getAttribute('data-status')).not.toBe('active')
         expect(status.className).not.toContain('bg-success')
@@ -841,7 +841,7 @@ describe('R4FIX current entitlement in subscription status', () => {
 
   it('does not claim active on an expired paid circle fallback without a membership receipt', () => {
     renderPanel({ membership: null, circle: circleFixture({ currentPeriodEnd: '2000-01-01T00:00:00.000Z' }) })
-    expect(screen.getByTestId('circle-subscription-status').getAttribute('data-status')).not.toBe('active')
+    expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).not.toBe('active')
   })
 })
 
@@ -857,7 +857,7 @@ describe('R4FIX-02 subscription consumes current-period authority', () => {
         paymentOrders: Array.from({ length: 5 }, (_, i) => ({ ...base.paymentOrders[0]!, orderId: `future-${i}`, effectivePaymentStatus: state === 'entitled' ? 'cancelled' : 'paid' })),
       }
       renderPanel({ membership: member })
-      expect(screen.getByTestId('circle-subscription-status').getAttribute('data-status') === 'active').toBe(state === 'entitled')
+      expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status') === 'active').toBe(state === 'entitled')
     })
   }
   it('expires a free entitlement at validUntil without another receipt', async () => {
@@ -867,8 +867,8 @@ describe('R4FIX-02 subscription consumes current-period authority', () => {
     renderPanel({ circle: circleFixture({ billingKind: 'free', currentPeriodEnd: null }), membership: {
       ...member, currentEntitlement: currentEntitlementFixture({ membershipId: member.membershipId, currentPeriodEnd: null, validUntil: until, source: { ...currentEntitlementFixture().source, billingKind: 'free', orderId: null } }),
     } })
-    expect(screen.getByTestId('circle-subscription-status').getAttribute('data-status')).toBe('active')
-    await waitFor(() => expect(screen.getByTestId('circle-subscription-status').getAttribute('data-status')).not.toBe('active'))
+    expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).toBe('active')
+    await waitFor(() => expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).not.toBe('active'))
   })
 })
 

@@ -131,6 +131,7 @@ import {
   type PendingUsedSkillSelect,
 } from "@/components/project-skills/project-skills-utils"
 import { ProjectPromptsPage, ProjectPromptDetailPage, ProjectPromptEditorDialog } from "@/components/project-prompts/ProjectPromptsPage"
+import { ProjectPromptsEmptyState } from "@/components/project-prompts/ProjectPromptsEmptyState"
 import { ProjectPromptReviewPanel } from "@/components/project-prompts/ProjectPromptReviewPanel"
 import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkillsViewOpen } from "@/atoms/projectPrompts"
 import {
@@ -3336,10 +3337,16 @@ function AppShellContent({
         />
       )
     }
-    // Desktop 'empty': the navigator list already shows the project's empty
-    // state with its 新建 entry — no duplicate overlay (deviation from the
-    // skills view's dual-entry empty page, noted in the card report).
-    return null
+    // Desktop 'empty': POO-453 B3 U7 (BUG-048) — the navigator list shows the
+    // empty list with its 新建 entry AND the content overlay now carries the
+    // prompts empty face (same dual-entry language as the skills view; the
+    // blank right column was the registered BUG-048 inconsistency).
+    return (
+      <ProjectPromptsEmptyState
+        onBack={handleProjectPromptsCloseView}
+        onCreate={() => { setProjectPromptsCreateOpen(true); setProjectPromptsCreateError(null) }}
+      />
+    )
   }, [
     isProjectTab,
     isAutoCompact,

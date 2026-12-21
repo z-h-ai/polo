@@ -348,12 +348,7 @@ export function CircleSubscriptionPanel({
     currentPeriodEnd: currentPeriodEnd ?? null,
   }, now)
 
-  const accessState = memberCircleAccessState(membership, circle, now)
-  const statusLabel = accessState === 'valid'
-    ? t('poo70.c6.status.active')
-    : accessState === 'expired'
-      ? t('poo70.c6.status.expired')
-      : t('poo70.c3.entitlement.restore')
+  // POO-453 B3 U7 (DEV-26)：状态 pill 移除后状态文案由页头承载，这里不再计算。
 
   // Price rendering follows the resolved i18n language for a stable locale.
   const locale = i18n.resolvedLanguage ?? undefined
@@ -385,31 +380,18 @@ export function CircleSubscriptionPanel({
       className="mt-[34px]"
       data-testid="circle-subscription-panel"
       data-circle-id={circle.circle.circleId}
+      data-status={status}
     >
       {/* 页头 region (P70-SUBSCRIPTION-01): circle identity + effective status.
       The detail page shell (C9) may render its own page heading; this region
       keeps the subscription-section header facts authoritative and single. */}
+      {/* POO-453 B3 U7 (BUG-026→DEV-26): 圈子名与状态只由页头展示一次
+          （CircleDetailPage 的 circle-detail-title / circle-detail-status），
+          分区头不再重复（Spec §13.13 各展示一次）。 */}
       <div className="flex flex-wrap items-center gap-[10px]">
         <h2 className="m-0 text-[15px] font-semibold tracking-[-0.01em] text-foreground">
           {t('poo70.c6.title')}
         </h2>
-        <span
-          className="m-0 text-[14px] font-medium text-foreground"
-          data-testid="circle-subscription-circle-name"
-        >
-          {circle.circle.name}
-        </span>
-        <span
-          className={`inline-flex min-h-[20px] items-center rounded-full px-[8px] text-[14px] font-medium ${
-            status === 'active'
-              ? 'bg-success/10 text-success-text'
-              : 'bg-foreground/6 text-muted-foreground'
-          }`}
-          data-testid="circle-subscription-status"
-          data-status={status}
-        >
-          {statusLabel}
-        </span>
       </div>
 
       {suspensionReason && status === 'suspended' && (

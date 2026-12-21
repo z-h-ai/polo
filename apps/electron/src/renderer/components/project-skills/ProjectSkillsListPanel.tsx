@@ -526,7 +526,7 @@ export function ProjectSkillsListPanel({
                   data-testid="project-skills-group-review-badge"
                   className="ml-auto inline-flex items-center rounded-md bg-info/10 px-1.5 py-0 text-[10px] font-bold text-info-text"
                 >
-                  {t('projectSkills.reviewsNav')}
+                  {t('projectSkills.reviewsNavCount', { count: pendingReviewCount })}
                 </span>
               )}
               {(pendingReviewCount ?? 0) <= 0 && (

@@ -650,3 +650,29 @@ typecheck:all / lint / i18n 三项过；再生链七步全绿。
 **回归图**：after-u6-b3/ 8 张（conversation、chat-turn-card、genui-card、
 product-space-select 浅深）目检通过；client-workbench 主按钮（空间选择 CTA）
 `text-accent-foreground` 默认主题零视觉变化（修正④单独回归面）。
+
+## U7 · 体验项（D9 冻结清单，2026-12-21）
+
+| 项 | 落地 |
+|---|---|
+| DEV-18 | zh-Hans 20 处「Skill/Creator Skill/workspace Skill」→「技能」（creatorSkills 段 18 值 + project.entry.emptyHint + projectSkills.emptyBody；其余 6 语言本就合法） |
+| DEV-24 | 补 `settings.messaging.{telegram,whatsapp,lark}.notConnected` × 7 语言（:894 的英文回退消除） |
+| DEV-26 | CircleSubscriptionPanel 分区头去重：圈子名+状态 pill 删除（页头 circle-detail-title/status 承载一次）；分区根加 `data-status` 机器可读状态 |
+| BUG-037 | 待审核徽标改 `projectSkills.reviewsNavCount`（带数字「待审核 (N)」；AppShell 同款键复用，无新键） |
+| BUG-048 | 新组件 ProjectPromptsEmptyState（镜像技能空态双入口语言）+ AppShell empty overlay 接线（原返回 null 留白处）；4 新键 × 7 语言 |
+| BUG-060 | errors.crash.description 7 语言改「界面出现问题。重新加载即可恢复。」（去「请重启」与「错误已被上报」两处不实文案） |
+| DEV-13 | topbar.account.logoutConfirmDescription 7 语言改「本机的会话与草稿会保留，云端数据不受影响」（对齐 PC-F09 实况） |
+
+**随单元更新的断言**（修正⑥口径，逐条）：ProjectSkillsListPanel.isolated 徽标
+`'待审核'`→`'待审核 (2)'`、拖入安装文案两处 Skill→技能；CircleSubscriptionPanel
+.interaction 17 处 status pill 引用改分区根 `data-status`/去重断言；
+CircleDetailPage.interaction R7 时钟到期断言同改。行为断言（validity/restore/cap/
+suspension/价格单次）全部保留。
+
+**定向测试**：skills list 14、prompts page 33、新 ProjectPromptsEmptyState 2、
+subscription 41、CircleDetailPage 30、Messaging forget 4——全 0 fail。i18n 三项过
+（parity 4435 键 × 6、sorted、coverage）；typecheck:all / lint / 再生链七步全绿。
+
+**证据图**：after-u7-b3/ 4 张——skills 徽标带数、订阅分区头仅「订阅与权益」一次。
+提示词空态面挂在真实 AppShell 覆盖层，基线场景（面板直挂）不可达，留真机出图清单；
+其 face 由新增孤立测试钉住。
