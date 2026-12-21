@@ -350,11 +350,20 @@ describe('POO-437 enqueueTimingEvent — caps', () => {
 
 describe('POO-437 flushTimingQueue — endpoint failures', () => {
   it('a 404 backs off one hour: the whole queue is dropped, nothing is queued meanwhile, no error surfaced', async () => {
+    // The first batch must be IN FLIGHT when the 404 answers, with records
+    // still queued behind it — only then is "drop everything queued" an
+    // observable act (the in-flight batch itself was already spliced out).
     submitRejection = { status: 404, errorCode: 'NOT_FOUND' };
+    pinFlush = true;
     recordTurnTiming(validRecord({ totalMs: 5 }));
-    recordTurnTiming(validRecord({ totalMs: 6 }));
-    expect(getTimingQueueLengthForTests()).toBeGreaterThan(0);
-    await expect(flushTimingQueue()).resolves.toBeUndefined();
+    const flush = flushTimingQueue();
+    await drainMicrotasks();
+    enqueueTimingEvent(validRecord({ totalMs: 6 }) as never);
+    enqueueTimingEvent(validRecord({ totalMs: 7 }) as never);
+    expect(getTimingQueueLengthForTests()).toBe(2);
+    pinFlush = false;
+    releaseFlush?.();
+    await expect(flush).resolves.toBeUndefined();
     // The 404 dropped EVERYTHING queued — the queue is verifiably empty, not
     // merely "nothing was submitted".
     expect(getTimingQueueLengthForTests()).toBe(0);
