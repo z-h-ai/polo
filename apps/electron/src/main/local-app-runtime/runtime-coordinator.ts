@@ -86,6 +86,8 @@ export interface CoordinatorExecutor {
     images?: string[]
     timeoutMs: number
     signal?: AbortSignal
+    /** POO-435 (review R4): the EFFECTIVE level resolved main-process side (caller → policy → built-in default max); absent = old host, worker keeps its previous behavior. */
+    thinkingLevel?: import('@polo-ai/shared/agent/host-llm-executor').HostLlmExecuteInput['thinkingLevel']
   }): Promise<HostLlmPublicResult>
   dispose(): Promise<void>
 }
