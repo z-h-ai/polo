@@ -1231,10 +1231,9 @@ export function EditPopover({
             <div
               ref={popoverRef}
               data-testid="edit-popover-panel"
-              className="relative bg-foreground-2 overflow-hidden w-full h-full shadow-modal-small"
+              className="relative bg-foreground-2 overflow-hidden w-full h-full rounded-2xl shadow-modal-small"
               style={{
                 transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)`,
-                borderRadius: 16,
               }}
             >
               {/* Drag handle - floating overlay */}

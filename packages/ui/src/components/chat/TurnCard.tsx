@@ -2625,7 +2625,7 @@ export function ResponseCard({
       <>
         {/* POO-434 安静纸面：回复白卡 = --surface 白面 + 1px 细边，无阴影。
             复审 L1: rounded-lg（0.5rem）在 renderer 15px 根字号下解析为
-            7.5px，与旧 rounded-lg 相差 0.5px——本卡刻意沿用 Tailwind
+            7.5px，与旧 rounded-[8px] 相差 0.5px——本卡刻意沿用 Tailwind
             刻度（不引主题 --radius-*），收敛到刻度就是决定。 */}
         <div className="bg-surface border border-border rounded-lg overflow-hidden relative group">
           {/* Fullscreen button - desktop only; compact mode keeps message chrome minimal */}
