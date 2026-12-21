@@ -125,6 +125,10 @@ mock.module('@polo-ai/ui', () => {
     ImagePreviewOverlay: passthrough('div'),
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     // POO-321 复查 (P2-6): FileTabContent → OfficeDocumentView imports these
     // two office components from the same barrel — without the named exports

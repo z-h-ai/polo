@@ -8,6 +8,8 @@ export { ContentFrame, type ContentFrameProps } from './ContentFrame'
 export { CopyButton, type CopyButtonProps } from './CopyButton'
 export { ItemNavigator, type ItemNavigatorProps } from './ItemNavigator'
 export { OverlayErrorBanner, type OverlayErrorBannerProps } from './OverlayErrorBanner'
+// POO-449 U4: the merged viewer zoom control (PDF/PPT/U9 overlays)
+export { ZoomControl, type ZoomControlProps, type ZoomControlFit } from './ZoomControl'
 
 // Specialized overlays
 export { CodePreviewOverlay, type CodePreviewOverlayProps } from './CodePreviewOverlay'

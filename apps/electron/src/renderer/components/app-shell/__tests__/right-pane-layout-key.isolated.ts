@@ -142,6 +142,9 @@ mock.module('@polo-ai/ui', () => {
     ImagePreviewOverlay: NullComponent,
     JSONPreviewOverlay: NullComponent,
     PDFPreviewOverlay: NullComponent,
+    // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+    PdfPagedViewer: NullComponent,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     MultiDiffPreviewOverlay: NullComponent,
     TerminalPreviewOverlay: NullComponent,
     GenericOverlay: NullComponent,

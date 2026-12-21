@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, RotateCw } from 'lucide-react'
-import { CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown } from '@polo-ai/ui'
+import { CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, Markdown, PdfPagedViewer, ViewerStateKeyProvider } from '@polo-ai/ui'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 
 export interface FilePreviewPaneProps {
@@ -38,7 +38,23 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     ...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {}),
   } as const
   if (state.type === 'image') return <ImagePreviewOverlay {...common} loadDataUrl={loadDataUrl} />
-  if (state.type === 'pdf') return <PDFPreviewOverlay {...common} loadPdfData={loadPdfData} />
+  // POO-449 (U5): the sidebar PDF renders the PAGED viewer (one canvas at a
+  // time, page nav + zoom + TOC) instead of the chat-side all-pages overlay.
+  // Its page/zoom/TOC survive the pane's unmounts through viewer-state — the
+  // bucket key rides the file path, so only a DIFFERENT file starts at page 1.
+  if (state.type === 'pdf') {
+    return (
+      <ViewerStateKeyProvider stateKey={`file-preview:${state.filePath}`}>
+        <PdfPagedViewer
+          filePath={state.filePath}
+          loadPdfData={loadPdfData}
+          onClose={onClose}
+          theme={theme}
+          {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
+        />
+      </ViewerStateKeyProvider>
+    )
+  }
   const text = state.content
   const code = state.type === 'code' || state.type === 'text'
   if (text !== null && !state.error && code) return <CodePreviewOverlay {...common} content={text} language={state.type === 'code' ? state.language : 'plaintext'} mode="read" />

@@ -27,3 +27,10 @@ export {
   useRegisterBodyLayer,
   type BodyLayerScopeProviderProps,
 } from './body-layer-scope'
+
+export {
+  ViewerStateKeyProvider,
+  useViewerViewState,
+  useUpdateViewerViewState,
+  type ViewerStateKeyProviderProps,
+} from './viewer-state'

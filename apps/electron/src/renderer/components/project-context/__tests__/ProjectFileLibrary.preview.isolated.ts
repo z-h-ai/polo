@@ -77,6 +77,10 @@ mock.module('@polo-ai/ui', async () => {
     ImagePreviewOverlay: passthrough('div'),
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,

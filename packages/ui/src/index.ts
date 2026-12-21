@@ -30,6 +30,10 @@ export {
   BodyLayerScopeProvider,
   useRegisterBodyLayer,
   type BodyLayerScopeProviderProps,
+  ViewerStateKeyProvider,
+  useViewerViewState,
+  useUpdateViewerViewState,
+  type ViewerStateKeyProviderProps,
 } from './context'
 
 // Chat components
@@ -213,6 +217,7 @@ export {
   PreviewOverlay,
   ContentFrame,
   CopyButton,
+  ZoomControl,
   type FullscreenOverlayBaseProps,
   type FullscreenOverlayBaseHeaderProps,
   type OverlayTypeBadge,
@@ -220,6 +225,8 @@ export {
   type ContentFrameProps,
   type BadgeVariant,
   type CopyButtonProps,
+  type ZoomControlProps,
+  type ZoomControlFit,
   // Specialized overlays
   CodePreviewOverlay,
   MultiDiffPreviewOverlay,
@@ -260,6 +267,13 @@ export {
   type OfficeTextVersionProps,
 } from './components/office/OfficeTextVersion'
 
+// PDF paged viewer (POO-449 U5 — the right-sidebar surface; chat side keeps
+// PDFPreviewOverlay untouched)
+export {
+  PdfPagedViewer,
+  type PdfPagedViewerProps,
+} from './components/pdf'
+
 // File classification (for link interceptor)
 export {
   classifyFile,
@@ -275,6 +289,13 @@ export {
   openExternalUrl,
   type OpenExternalUrlResult,
 } from './lib/open-external-url'
+// POO-449 U4: the unified clipboard write with toast-on-failure.
+export { copyTextWithFeedback } from './lib/clipboard'
+// POO-449 U4: the viewer-state store's test hooks (the store itself is
+// reached through the context hooks above).
+export {
+  resetViewerStateForTests,
+} from './lib/viewer-state'
 export {
   setDismissibleLayerBridge,
   getDismissibleLayerBridge,

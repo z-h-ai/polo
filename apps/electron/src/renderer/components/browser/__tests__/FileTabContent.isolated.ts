@@ -66,6 +66,10 @@ mock.module('@polo-ai/ui', async () => {
     ImagePreviewOverlay: passthrough('div'),
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     // The .cmd case (rule 10) must reach the cannot-render branch — every
     // other path in this file previews as plain text (html short-circuits in
