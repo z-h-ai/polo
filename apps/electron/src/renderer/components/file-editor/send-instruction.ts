@@ -47,6 +47,8 @@ export async function sendFileEditInstruction(
   fileEditorRegistry.setPendingInstruction(request.target.path, {
     point: request.userText,
     sentAt: Date.now(),
+    // U9: routes fork notifications (rule 3) back to the asked-on file.
+    ...(request.sessionId ? { sessionId: request.sessionId } : {}),
   })
   await send({ sessionId: request.sessionId, message: request.userText, fileEditSend: params })
   return params

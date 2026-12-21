@@ -1,10 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, ListTree, RotateCw } from 'lucide-react'
-import { CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, Markdown, PdfPagedViewer } from '@polo-ai/ui'
+import {
+  CodeBlock,
+  FullscreenOverlayBaseHeader,
+  CodePreviewOverlay,
+  ImagePreviewOverlay,
+  JSONPreviewOverlay,
+  Markdown,
+  PdfPagedViewer,
+  applyChangeHighlights,
+  clearChangeHighlights,
+  ensureFileEditorHighlightStyles,
+  findTextRange,
+  revealTextRange,
+} from '@polo-ai/ui'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { MarkdownOutlinePanel } from '@/components/browser/MarkdownOutlinePanel'
 import { activeHeadingIndex, collectHeadings, type MarkdownHeading } from '@/components/browser/markdown-outline'
+import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
+import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
 
 export interface FilePreviewPaneProps {
   state: FilePreviewState
@@ -82,6 +97,40 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     return () => container.removeEventListener('scroll', update)
   }, [outlineOpen, headings])
 
+  // ── POO-450 (U9): the assistant-change highlight on the markdown pane ──
+  // The read-only markdown DOM carries the changed text — find each record's
+  // after-text and register the shared Custom Highlight (the same helpers the
+  // docx viewer uses); the active record's range reveals. The U10 editor
+  // keeps this mechanism and moves it into the editable surface.
+  const editor = useOptionalFileEditorContext()
+  const changeHighlight = editor?.changeHighlight ?? null
+  useEffect(() => {
+    if (!isMarkdown) return
+    const container = markdownScrollRef.current
+    if (!container) {
+      clearChangeHighlights()
+      return
+    }
+    if (!changeHighlight || changeHighlight.records.length === 0 || changeHighlight.fading) {
+      clearChangeHighlights()
+      return
+    }
+    ensureFileEditorHighlightStyles()
+    const ranges: Range[] = []
+    let activeRange: Range | null = null
+    for (let index = 0; index < changeHighlight.records.length; index++) {
+      const record = changeHighlight.records[index]!
+      if (record.anchor.kind !== 'text' || !record.after) continue
+      const hit = findTextRange(container, record.after)
+      if (!hit) continue
+      ranges.push(hit.range)
+      if (index === changeHighlight.activeIndex) activeRange = hit.range
+    }
+    applyChangeHighlights(ranges)
+    if (activeRange) revealTextRange(activeRange)
+    return () => { clearChangeHighlights() }
+  }, [changeHighlight, isMarkdown, text])
+
   const selectHeading = useCallback((index: number) => {
     const heading = headings[index]
     heading?.el.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
@@ -102,6 +151,7 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
         onClose={onClose}
         theme={theme}
         {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
+        headerExtra={<AiQuietMarker />}
       />
     )
   }
@@ -129,13 +179,20 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     </button>
   )
 
+  // POO-450 (U9): the quiet 「助手改了 N 处」 marker rides the header's right
+  // actions (nothing renders when the file has no active assistant changes).
+  const quietMarker = <AiQuietMarker />
+
   return <div className="h-full min-h-0 flex flex-col" data-testid="file-preview-pane">
     <FullscreenOverlayBaseHeader
       onClose={onClose}
       {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : { filePath: state.filePath })}
-      headerActions={state.type === 'html'
-        ? <button type="button" title={t('browserPane.sidebar.viewSource')} aria-pressed={source} onClick={() => setSource(!source)} className="p-1 rounded hover:bg-muted"><Code className="w-3.5 h-3.5" /></button>
-        : outlineToggle}
+      headerActions={<>
+        {quietMarker}
+        {state.type === 'html'
+          ? <button type="button" title={t('browserPane.sidebar.viewSource')} aria-pressed={source} onClick={() => setSource(!source)} className="p-1 rounded hover:bg-muted"><Code className="w-3.5 h-3.5" /></button>
+          : outlineToggle}
+      </>}
     />
     {text === null ? <div role="status" className="p-4 text-xs text-muted-foreground">{t('common.loading')}</div> : state.error ? <div role="alert" className="p-4 text-xs"><p>{state.error}</p><button type="button" onClick={onRetry} title={t('browserPane.sidebar.reload')} className="p-1 mt-2 rounded hover:bg-muted"><RotateCw className="w-4 h-4" /></button></div> : state.type === 'html' ?
       <div className="flex-1 min-h-0 relative">

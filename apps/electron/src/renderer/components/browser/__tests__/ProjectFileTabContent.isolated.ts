@@ -60,6 +60,13 @@ mock.module('@polo-ai/ui', () => {
     // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
     // viewer and the viewer-state provider from '@polo-ai/ui'.
     PdfPagedViewer: passthrough('div'),
+    // POO-450 (U9): FilePreviewPane imports the shared change-highlight
+    // helpers from '@polo-ai/ui' — stubs (these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: (filePath: string) => {

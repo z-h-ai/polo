@@ -27,6 +27,8 @@ import type { FileEditorSendBridge } from './send-instruction'
 import type { FileEditInstructionTarget } from './build-instruction'
 import type { FileEditorFormat, FileSelection } from './file-selection'
 import type { FileSelectionAnchorHint } from '@polo-ai/ui/file-editor'
+import { useAiResultSurface } from './useAiResultSurface'
+import type { AiResultSurfaceController } from './useAiResultSurface'
 
 /** What a mount point (U8) provides to FileEditorHost. */
 export interface FileEditorMountOptions {
@@ -98,6 +100,17 @@ export interface FileEditorController {
    * first; without either, this throws.
    */
   sendInstruction(input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }): Promise<void>
+  /**
+   * U9: the transient result-surface controller — the result/compare/failure/
+   * plan-mode cards and the review checklist state machine, the change
+   * highlight lifecycle, the undo actions and the ⌘Z gate.
+   */
+  ai: AiResultSurfaceController
+  /**
+   * U9: the active assistant-change highlight (the UI viewer slice's optional
+   * member) — adapters reveal + mark from it; null when nothing is marked.
+   */
+  changeHighlight: AiResultSurfaceController['highlight']
 }
 
 interface FileEditorLoadBridge {
@@ -279,7 +292,7 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     ))
   }, [])
 
-  const sendInstruction = useCallback(async (input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }) => {
+  const sendInstructionBase = useCallback(async (input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }) => {
     const send = onSendInstructionRef.current
     if (!send) throw new Error('file-editor: no send bridge wired on this FileEditorHost')
     // U12: 发出指着说前获取租约 — best-effort (degrade open, UEE-34), never
@@ -306,6 +319,26 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     }, send)
   }, [options.realPath, options.fileName, options.project, options.sessionId, lease])
 
+  // ── U9: the transient result surfaces (cards / checklist / highlight) ──
+  // The surface hook's retry re-sends through the WRAPPED sendInstruction —
+  // a proxy ref breaks the sendInstruction ↔ surface cycle.
+  const sendProxyRef = useRef<(input: { userText: string; selection?: FileSelection | null }) => Promise<void>>(async () => {})
+  const ai = useAiResultSurface({
+    realPath: options.realPath,
+    format,
+    planMode: !!planMode,
+    snapshot,
+    sendInstruction: useCallback((input: { userText: string; selection?: FileSelection | null }) => sendProxyRef.current(input), []),
+  })
+
+  const sendInstruction = useCallback(async (input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }) => {
+    await sendInstructionBase(input)
+    // U9: the send is out — remember it for the failure card's 重试 and swap
+    // the pending card for the plan-mode card when nothing will be written.
+    ai.noteInstructionSent(input.userText, input.selection ?? null)
+  }, [sendInstructionBase, ai])
+  sendProxyRef.current = sendInstruction
+
   const status: FileEditorController['status'] = snapshot?.loaded ? 'ready' : 'loading'
   return {
     options,
@@ -313,7 +346,7 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     snapshot,
     status,
     lease,
-    // U8 adapter identity (the FileEditorViewerController slice).
+    // U8 adapter identity (the FileSelection every adapter emits carries it).
     realPath: options.realPath,
     fileName: options.fileName,
     selectionAllowed: policy.selectionAllowed,
@@ -326,6 +359,10 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     setContent,
     flushSave,
     sendInstruction,
+    // U9: the viewer adapters read the highlight through the SAME slice; the
+    // cards read the surface controller.
+    changeHighlight: ai.highlight,
+    ai,
   }
 }
 

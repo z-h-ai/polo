@@ -40,6 +40,20 @@ mock.module('@polo-ai/ui', () => {
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
     Markdown: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane imports the paged PDF viewer.
+    PdfPagedViewer: passthrough('div'),
+    // POO-449 (编排者改动): the viewer-state provider moved up to the hosts.
+    ViewerStateKeyProvider: passthrough('div'),
+    // POO-368 (U10): the legacy-office conversion face resolves through the
+    // real pure classifier (this suite previews plain text only).
+    legacyOfficeKind: () => false,
+    // POO-450 (U9): FilePreviewPane imports the shared change-highlight
+    // helpers from '@polo-ai/ui' — stubs (this suite never marks text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     classifyFile: (filePath: string) => (/\.md$/i.test(filePath) ? { type: 'markdown', canPreview: true } : { type: null, canPreview: false }),
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     OfficePreview: passthrough('div'),

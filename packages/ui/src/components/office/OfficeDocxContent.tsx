@@ -16,7 +16,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { renderAsync, type Options } from 'docx-preview'
 import { installLinkGuard, scrollToDocumentAnchor } from './office-link-guard'
-import { truncateFileSelectionText, useOptionalFileEditorViewerContext } from '../file-editor'
+import {
+  applyChangeHighlights,
+  clearChangeHighlights,
+  ensureFileEditorHighlightStyles,
+  findTextRange,
+  revealTextRange,
+  truncateFileSelectionText,
+  useOptionalFileEditorViewerContext,
+} from '../file-editor'
 import type { OfficeContentProps } from './OfficePreview'
 
 /** The contextBefore/contextAfter character window around the selection
@@ -222,6 +230,36 @@ export default function OfficeDocxContent({ bytes, isDark, onOpenLink, onReady, 
       editorContextRef.current?.clearSelection()
     }
   }, [selectionEnabled])
+
+  // ── POO-450 U9: the assistant-change highlight (mechanism 6) ────────────
+  // The rendered DOM carries the changed text — find each record's after-text
+  // across the docx text nodes and register the shared Custom Highlight; the
+  // active record's range scrolls into view (reveal). ::highlight styles do
+  // not transition, so the marks drop when the shared fade starts (the card
+  // itself still fades over 300ms).
+  const changeHighlight = editorContext?.changeHighlight ?? null
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    if (!changeHighlight || changeHighlight.records.length === 0 || changeHighlight.fading) {
+      clearChangeHighlights()
+      return
+    }
+    ensureFileEditorHighlightStyles()
+    const ranges: Range[] = []
+    let activeRange: Range | null = null
+    for (let index = 0; index < changeHighlight.records.length; index++) {
+      const record = changeHighlight.records[index]!
+      if (record.anchor.kind !== 'docx' || !record.after) continue
+      const hit = findTextRange(host, record.after)
+      if (!hit) continue
+      ranges.push(hit.range)
+      if (index === changeHighlight.activeIndex) activeRange = hit.range
+    }
+    applyChangeHighlights(ranges)
+    if (activeRange) revealTextRange(activeRange)
+    return () => { clearChangeHighlights() }
+  }, [changeHighlight])
 
   return <div ref={hostRef} data-testid="office-docx-content" data-office-preview-kind="docx" className="min-h-0 min-w-0" />
 }

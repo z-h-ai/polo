@@ -43,11 +43,15 @@ import {
 import { installLinkGuard, safeDocumentLink } from './office-link-guard'
 import { createPptxViewApi, PPTX_SEARCH_HIT_ACTIVE_CLASS, PPTX_SEARCH_HIT_CLASS, type PptxViewApiHandle } from './pptx-view-api'
 import {
+  PPTX_CHANGE_CLASS,
+  PPTX_CHANGE_FADING_CLASS,
   PPTX_HIT_CLASS,
   buildPptxElementIndex,
+  clearPptxChangeOverlays,
   collectSlideShapeNames,
   hitTestPptxElement,
   markPptxSelectedOverlay,
+  mountPptxChangeOverlays,
   mountPptxHitOverlays,
   pointerToIntrinsic,
 } from './pptx-selection-adapter'
@@ -131,6 +135,20 @@ function ensurePptxHitStyles(): void {
     `.${PPTX_HIT_CLASS}.is-selected {`,
     '  background: rgba(59, 130, 246, 0.12);',
     '  outline: 1.5px solid rgba(59, 130, 246, 0.8);',
+    '}',
+    // U9: the assistant-change marks (persistent pale yellow; they fade with
+    // the result card through the .is-fading transition).
+    `.${PPTX_CHANGE_CLASS} {`,
+    '  position: absolute;',
+    '  pointer-events: none;',
+    '  border-radius: 2px;',
+    '  background: rgba(250, 204, 21, 0.35);',
+    '  outline: 1px solid rgba(202, 138, 4, 0.55);',
+    '  z-index: 5;',
+    '  transition: opacity 300ms ease;',
+    '}',
+    `.${PPTX_CHANGE_CLASS}.${PPTX_CHANGE_FADING_CLASS} {`,
+    '  opacity: 0;',
     '}',
   ].join('\n')
   document.head.appendChild(style)
@@ -663,6 +681,48 @@ export default function OfficePptxContent({
       editorContextRef.current?.clearSelection()
     }
   }, [buildToken, selectionEnabled])
+
+  // ── POO-450 U9: the assistant-change highlight (mechanism 6) ────────────
+  // The hit-layer recipe again: each change record's element bounds draw a
+  // persistent pale-yellow mark INSIDE its slide host; the active record's
+  // slide renders + scrolls into view (reveal). The marks fade with the
+  // result card (`.is-fading` transition) and clear when the batch drops.
+  // Presentational only — it does not need selectionAllowed.
+  const changeHighlight = editorContext?.changeHighlight ?? null
+  const elementIndexRef = useRef<{ token: number; entries: TextIndexEntry[] } | null>(null)
+  useEffect(() => {
+    const currentPresentation = presentation.current
+    if (!currentPresentation || buildToken === 0) return
+    ensurePptxHitStyles()
+    if (!changeHighlight || changeHighlight.records.length === 0) {
+      for (const slot of slots.current) clearPptxChangeOverlays(slot.host)
+      elementIndexRef.current = null
+      return
+    }
+    // The element index is per DOCUMENT — a swapped/reloaded deck rebuilds it.
+    if (!elementIndexRef.current || elementIndexRef.current.token !== buildToken) {
+      elementIndexRef.current = { token: buildToken, entries: buildPptxElementIndex(currentPresentation) }
+    }
+    const entries = elementIndexRef.current.entries
+    const pptxRecords = changeHighlight.records.filter((record) => record.anchor.kind === 'pptx')
+    for (let index = 0; index < slots.current.length; index++) {
+      const slot = slots.current[index]
+      if (!slot) continue
+      mountPptxChangeOverlays(slot.host, entries, index, pptxRecords, changeHighlight.fading)
+    }
+    // Reveal the active place: render its slide, then scroll the frame to it.
+    const active = changeHighlight.records[changeHighlight.activeIndex]
+    if (active && active.anchor.kind === 'pptx') {
+      const slideIndex = active.anchor.slideIndex
+      void ensureRendered(slideIndex).then(() => {
+        const slot = slots.current[slideIndex]
+        slot?.frame.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      })
+    }
+    return () => {
+      for (const slot of slots.current) clearPptxChangeOverlays(slot.host)
+    }
+  }, [buildToken, changeHighlight])
 
   return (
     <div ref={scrollRef} data-office-preview-kind="pptx" data-testid="office-pptx-content" className="min-h-0 min-w-0 overflow-hidden">

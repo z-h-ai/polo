@@ -51,16 +51,58 @@ export function isFileEditorSessionEvent(event: unknown): event is FileEditorQue
   return type === 'file_edit_result' || type === 'open_file_in_sidebar'
 }
 
+/**
+ * The `browserArea.openFile` the interface-D contract names. Best-effort: the
+ * API is absent in hosts without the browser area (older builds) — the event
+ * stays queued for a later-mounted editor either way.
+ */
+function openInSidebar(event: { sessionId?: string; path: string; title?: string }): void {
+  if (!event.sessionId) return
+  const api = (window as unknown as {
+    electronAPI?: { browserArea?: { openFile?: (input: { sessionId: string; path: string; title?: string }) => Promise<unknown> } }
+  }).electronAPI
+  void api?.browserArea?.openFile?.({
+    sessionId: event.sessionId,
+    path: event.path,
+    ...(event.title ? { title: event.title } : {}),
+  })?.catch((error: unknown) => {
+    console.error('file-editor: open_file_in_sidebar rejected:', error)
+  })
+}
+
 /** Route one bridge event into the registry (pure apart from registry state). */
 export function dispatchFileEditorSessionEvent(event: FileEditorQueuedEvent): void {
   if (event.type === 'file_edit_result') {
     fileEditorRegistry.queueFileEditResult(event)
+    // U9 rule 3 (fork): the applied turn wrote a FORK — the original file the
+    // user asked on must hear about it (its pending card closes and the
+    // 「已另出一份新文件」 notice takes its place) and the fork opens as its
+    // own tab. The event itself routes to the fork's path (a different
+    // registry entry), so the notice rides this explicit side-channel.
+    if (event.forkedPath) {
+      fileEditorRegistry.notifyForkOpenRequest({ sessionId: event.sessionId, path: event.forkedPath })
+      openInSidebar({ sessionId: event.sessionId, path: event.forkedPath })
+    }
     return
   }
-  // open_file_in_sidebar: the actual `browserArea.openFile({ sessionId, path,
-  // title })` call is U8's wiring — until then the request is queued on the
-  // target path so a later-mounted editor sees it.
+  // open_file_in_sidebar (interface D): the renderer opens the file via the
+  // existing browserArea.openFile — a fork-named file additionally closes the
+  // asking file's pending card with the fork notice (U9 rule 3).
   fileEditorRegistry.queueOpenFileRequest(event)
+  if (isOpenFileEventFork(event)) {
+    fileEditorRegistry.notifyForkOpenRequest({ sessionId: event.sessionId, path: event.path })
+  }
+  openInSidebar(event)
+}
+
+/**
+ * The fork marker the trusted side bakes into fork file names
+ * (`<stem>（助手的版本）<ext>`). The `open_file_in_sidebar` event carries no
+ * explicit fork flag, so the NAME is the signal.
+ */
+export function isOpenFileEventFork(event: { path: string }): boolean {
+  const name = event.path.replaceAll('\\', '/').split('/').pop() ?? event.path
+  return name.includes('（助手的版本）')
 }
 
 let activeUnsubscribe: (() => void) | null = null

@@ -19,6 +19,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Document, Page } from 'react-pdf'
@@ -62,6 +63,11 @@ export interface PdfPagedViewerProps {
   theme?: 'light' | 'dark'
   /** Reserved (POO-450): same-file content refresh that KEEPS the current page. */
   reloadToken?: number
+  /**
+   * POO-450 (U9): extra RIGHT-side header content — the quiet
+   * 「助手改了 N 处」 marker the host mounts before the page nav.
+   */
+  headerExtra?: ReactNode
 }
 
 /** TOC becomes a persistent left column at this container width; narrower overlays it. */
@@ -78,6 +84,7 @@ export function PdfPagedViewer({
   badgeTitle,
   theme,
   reloadToken = 0,
+  headerExtra,
 }: PdfPagedViewerProps) {
   const { t } = useTranslation()
   // theme rides the props for viewer-host symmetry; the canvas chrome is theme-agnostic.
@@ -281,6 +288,23 @@ export function PdfPagedViewer({
 
   const goToPrev = useCallback(() => goToPage(pageNumber - 1), [goToPage, pageNumber])
   const goToNext = useCallback(() => goToPage(pageNumber + 1), [goToPage, pageNumber])
+
+  // ── POO-450 U9: the change reveal (pdf 引用跳页) ─────────────────────────
+  // PDFs are never edited in place — a pdf-anchored record is a REFERENCE,
+  // so the reveal is the page jump only (no in-page mark).
+  const changeHighlight = editorContext?.changeHighlight ?? null
+  const revealedRef = useRef('')
+  useEffect(() => {
+    if (!changeHighlight || changeHighlight.records.length === 0) return
+    const active = changeHighlight.records[changeHighlight.activeIndex]
+    if (!active || active.anchor.kind !== 'pdf') return
+    const page = active.anchor.pageNumber
+    if (typeof page !== 'number' || page < 1) return
+    const signature = `${changeHighlight.seq}:${changeHighlight.activeIndex}:${active.id}`
+    if (revealedRef.current === signature) return
+    revealedRef.current = signature
+    goToPage(page)
+  }, [changeHighlight, goToPage])
 
   // Keyboard paging — the viewer root receives focus on click (tabIndex -1);
   // the page input handles its own keys and is skipped here.
@@ -494,6 +518,7 @@ export function PdfPagedViewer({
         badgeTitle={badgeTitle}
         headerActions={(
           <div className="flex shrink-0 items-center gap-2">
+            {headerExtra}
             {pageNav}
             {zoomControl}
           </div>

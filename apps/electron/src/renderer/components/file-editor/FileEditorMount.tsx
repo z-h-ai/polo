@@ -18,7 +18,9 @@
 
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import type { ReactNode, RefObject } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useSetAtom, useStore } from 'jotai'
+import { toast } from 'sonner'
 import { classifyFile } from '@polo-ai/ui'
 import { fileSelectionDraftRefsAtomFamily, fileSelectionDraftTargetAtomFamily } from '@/atoms/file-selection-draft'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
@@ -27,6 +29,9 @@ import { useFileEditorContext } from './FileEditorContext'
 import { AnchoredLayer } from './AnchoredLayer'
 import { MiniInputCard, computeMiniInputPosition } from './MiniInputCard'
 import { PendingCard } from './PendingCard'
+import { AiResultLayer } from './AiResultLayer'
+import { countActiveChangeRecords } from './ai-change-model'
+import * as fileEditorRegistry from './fileEditorRegistry'
 import type { FileEditorMountOptions, UseFileEditorHooks } from './useFileEditor'
 import type { FileEditorSendBridge } from './send-instruction'
 import type { FileEditorFormat } from './file-selection'
@@ -121,13 +126,18 @@ function useFileEditorSendBridge(sessionId: string | undefined, workspaceId: str
 }
 
 /** The anchored layer content: the mini input while a selection is live, the
- * 「正在改…」 card while its result event is pending (发送后原地变). */
+ * 「正在改…」 card while its result event is pending (发送后原地变). U9: both
+ * yield to the result-position surfaces (result/compare/failure/plan-mode/
+ * review cards, the fork notice and the no-result notice). */
 function FileEditorCards({ containerRef }: { containerRef: RefObject<HTMLElement | null> }) {
   const editor = useFileEditorContext()
   const pending = editor.snapshot?.pendingInstruction ?? null
   const anchor = editor.selectionAnchor
-  const showInput = editor.currentSelection !== null && editor.policy.pointAndSay && pending === null
-  const showPending = pending !== null && anchor !== null
+  const surfaceUp = editor.ai.surface.kind !== 'none'
+    || (editor.snapshot?.forkNotice ?? null) !== null
+    || (editor.snapshot?.noResultNotice ?? null) !== null
+  const showInput = editor.currentSelection !== null && editor.policy.pointAndSay && pending === null && !surfaceUp
+  const showPending = pending !== null && anchor !== null && !surfaceUp
 
   const handleSend = useCallback((userText: string) => {
     void editor.sendInstruction({ userText, selection: editor.currentSelection })
@@ -226,6 +236,45 @@ function pendingCardStyle(
   return { left: position.left, top: Math.min(position.top, Math.max(8, layerRect.height - 48)) }
 }
 
+/**
+ * U9 (mechanism 5): the file-area root's ⌘Z capture — undo the most recent
+ * assistant change set through the inverse-op engine, NOT the editor's own
+ * undo. Capture-phase keydown on the area container; it stays out of the way
+ * whenever focus sits in an element that manages its own undo (inputs,
+ * textareas, contentEditable — the U10 editors) and, until those editors
+ * exist, only intercepts for the office/pdf formats at all.
+ */
+function CmdZCapture({ containerRef }: { containerRef: RefObject<HTMLElement | null> }) {
+  const { t } = useTranslation()
+  const editor = useFileEditorContext()
+  const editorRef = useRef(editor)
+  editorRef.current = editor
+
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey) return
+      if (event.key.toLowerCase() !== 'z') return
+      const target = event.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      const current = editorRef.current
+      if (!current.ai.cmdZEligible) return
+      const changeSets = fileEditorRegistry.getSnapshot(current.realPath)?.changeSets ?? []
+      if (countActiveChangeRecords(changeSets) === 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      void current.ai.undoLatestChangeSet().then((performed) => {
+        if (!performed) toast.error(t('fileEditor.undo.failed'))
+      })
+    }
+    container.addEventListener('keydown', onKeyDown, true)
+    return () => container.removeEventListener('keydown', onKeyDown, true)
+  }, [containerRef, t])
+
+  return null
+}
+
 export function FileEditorMount({ options, sessionId, workspaceId, children }: FileEditorMountProps) {
   const areaRef = useRef<HTMLDivElement | null>(null)
   const { onSendInstruction, resolveSessionId } = useFileEditorSendBridge(sessionId, workspaceId)
@@ -242,6 +291,8 @@ export function FileEditorMount({ options, sessionId, workspaceId, children }: F
       <div className="relative h-full min-h-0 w-full" ref={areaRef}>
         {children}
         <FileEditorCards containerRef={areaRef} />
+        <AiResultLayer containerRef={areaRef} />
+        <CmdZCapture containerRef={areaRef} />
       </div>
     </FileEditorHost>
   )

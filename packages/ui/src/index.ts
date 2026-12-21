@@ -273,11 +273,20 @@ export type { PptxViewApi, PptxSearchHit } from './components/office/pptx-view-a
 // POO-450 U8 (mechanism 2): the shared selection context the viewer adapters
 // read — the provider side is the renderer's FileEditorHost (subpath export
 // `@polo-ai/ui/file-editor` keeps the barrel lean for non-editor hosts).
+// POO-450 U9: the change-highlight type + the text-highlight helpers ride the
+// same block (the docx viewer and the markdown pane share them).
 export {
   FILE_SELECTION_TEXT_MAX,
+  FILE_EDITOR_CHANGE_HIGHLIGHT_NAME,
   FileEditorViewerContextProvider,
+  applyChangeHighlights,
+  clearChangeHighlights,
+  ensureFileEditorHighlightStyles,
+  findTextRange,
+  revealTextRange,
   truncateFileSelectionText,
   useOptionalFileEditorViewerContext,
+  type FileEditorChangeHighlight,
   type FileEditorViewerController,
   type FileSelection,
   type FileSelectionAnchorHint,

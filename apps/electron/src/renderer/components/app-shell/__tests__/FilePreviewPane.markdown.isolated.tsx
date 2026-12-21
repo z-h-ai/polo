@@ -41,6 +41,13 @@ const { createElement } = React
  */
 let markdownRenderCalls = 0
 mock.module('@polo-ai/ui', () => ({
+  // POO-450 (U9): the pane imports the shared change-highlight helpers from
+  // '@polo-ai/ui' — stubs (this suite never marks text).
+  applyChangeHighlights: () => {},
+  clearChangeHighlights: () => {},
+  ensureFileEditorHighlightStyles: () => {},
+  findTextRange: () => null,
+  revealTextRange: () => {},
   Markdown: ({ children }: { children?: React.ReactNode }) => {
     markdownRenderCalls += 1
     const lines = String(children ?? '').split('\n')

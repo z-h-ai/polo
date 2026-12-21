@@ -120,6 +120,13 @@ mock.module('@polo-ai/ui', () => {
   const PdfPagedViewer = () => createElement('div', null, 'PDF PAGED')
   const ViewerStateKeyProvider = ({ children }: any) => children ?? null
   const Markdown = ({ children }: any) => createElement('div', null, children ?? null)
+  // POO-450 (U9): the real FilePreviewPane imports the shared
+  // change-highlight helpers from '@polo-ai/ui' (this suite never marks text).
+  const applyChangeHighlights = () => {}
+  const clearChangeHighlights = () => {}
+  const ensureFileEditorHighlightStyles = () => {}
+  const findTextRange = () => null
+  const revealTextRange = () => {}
   const classifyFile = (path: string) =>
     path.endsWith('.zip')
       ? { canPreview: false, type: null }
@@ -144,7 +151,7 @@ mock.module('@polo-ai/ui', () => {
   const isPreviewableFileName = () => true
   // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
   const legacyOfficeKind = () => null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform }
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

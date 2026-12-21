@@ -65,6 +65,16 @@ export interface FileEditorDescribeInfo {
 export interface FileEditorPendingInstruction {
   point: string
   sentAt: number
+  /** U9: routes fork notifications (open_file_in_sidebar / forkedPath) back
+   * to the file the user actually asked on. */
+  sessionId?: string
+}
+
+/** U9: a light transient notice shown at the pending position. */
+export interface FileEditorTransientNotice {
+  reportedAt: number
+  /** 「已另出一份新文件：{{name}}」 — the fork's file name. */
+  name?: string
 }
 
 export interface FileEditorGrantRequest {
@@ -94,11 +104,22 @@ export interface FileEditorRegistrySnapshot {
   changeSets: readonly FileEditChangeSet[]
   /** Change sets not yet seen by the UI (quiet header badge). */
   quietBadgeCount: number
+  /**
+   * U9: bumped whenever the file's content changed OUTSIDE the editor's own
+   * write path (an applied `file_edit_result`, a successful undo) — the
+   * office/pdf viewers re-read their bytes on it (POO-449's reloadToken
+   * semantics: same file, content refresh, keep the page).
+   */
+  contentRevision: number
   queuedEvents: readonly FileEditorQueuedEvent[]
   grantRequests: readonly FileEditorGrantRequest[]
   /** Rev conflict reported to the caller (U13/U9 own the three-option card). */
   conflict: { currentRev: string; reportedAt: number } | null
   pendingInstruction: FileEditorPendingInstruction | null
+  /** 「助手没有改文件」 — the pending instruction timed out with no event (U9). */
+  noResultNotice: FileEditorTransientNotice | null
+  /** 「已另出一份新文件：{{name}}」 — a fork opened for this session's ask (U9). */
+  forkNotice: FileEditorTransientNotice | null
 }
 
 interface FileEditorEntry {
@@ -124,11 +145,14 @@ interface FileEditorEntry {
   changeSets: FileEditChangeSet[]
   changeSetSeq: number
   quietBadgeCount: number
+  contentRevision: number
   queuedEvents: FileEditorQueuedEvent[]
   grantRequests: FileEditorGrantRequest[]
   conflict: { currentRev: string; reportedAt: number } | null
   pendingInstruction: FileEditorPendingInstruction | null
-  timers: { debounce: unknown; retry: unknown; flash: unknown }
+  noResultNotice: FileEditorTransientNotice | null
+  forkNotice: FileEditorTransientNotice | null
+  timers: { debounce: unknown; retry: unknown; flash: unknown; noResult: unknown; notice: unknown }
   snapshot: FileEditorRegistrySnapshot | null
 }
 
@@ -138,6 +162,11 @@ interface FileEditorEntry {
 
 const MAX_QUEUED_EVENTS_PER_PATH = 50
 const MAX_QUEUE_ONLY_PATHS = 64
+
+/** U9 rule 2: 「本轮无结果（事件超时 5s）→ 助手没有改文件」. */
+export const PENDING_RESULT_TIMEOUT_MS = 5000
+/** U9: the transient light notices (no-result / fork) linger briefly. */
+export const TRANSIENT_NOTICE_MS = 4000
 
 const entries = new Map<string, FileEditorEntry>()
 const listeners = new Map<string, Set<() => void>>()
@@ -166,11 +195,14 @@ function newEntry(realPath: string): FileEditorEntry {
     changeSets: [],
     changeSetSeq: 0,
     quietBadgeCount: 0,
+    contentRevision: 0,
     queuedEvents: [],
     grantRequests: [],
     conflict: null,
     pendingInstruction: null,
-    timers: { debounce: null, retry: null, flash: null },
+    noResultNotice: null,
+    forkNotice: null,
+    timers: { debounce: null, retry: null, flash: null, noResult: null, notice: null },
     snapshot: null,
   }
 }
@@ -188,9 +220,13 @@ function clearEntryTimers(entry: FileEditorEntry): void {
   clock.clearTimeout(entry.timers.debounce)
   clock.clearTimeout(entry.timers.retry)
   clock.clearTimeout(entry.timers.flash)
+  clock.clearTimeout(entry.timers.noResult)
+  clock.clearTimeout(entry.timers.notice)
   entry.timers.debounce = null
   entry.timers.retry = null
   entry.timers.flash = null
+  entry.timers.noResult = null
+  entry.timers.notice = null
 }
 
 function buildSnapshot(entry: FileEditorEntry): FileEditorRegistrySnapshot {
@@ -209,10 +245,13 @@ function buildSnapshot(entry: FileEditorEntry): FileEditorRegistrySnapshot {
     lastWrittenRev: entry.lastWrittenRev,
     changeSets: entry.changeSets,
     quietBadgeCount: entry.quietBadgeCount,
+    contentRevision: entry.contentRevision,
     queuedEvents: entry.queuedEvents,
     grantRequests: entry.grantRequests,
     conflict: entry.conflict,
     pendingInstruction: entry.pendingInstruction,
+    noResultNotice: entry.noResultNotice,
+    forkNotice: entry.forkNotice,
   }
 }
 
@@ -429,19 +468,33 @@ function deriveChangeSet(event: Extract<FileEditorQueuedEvent, { type: 'file_edi
  * and grow the quiet badge. A settled result closes the pending instruction;
  * `deferred` keeps it (the assistant will still apply after the courtesy
  * wait — the 「正在改…」 card must survive until `appliedAfterWait`).
+ *
+ * U9: applied/partial also bump `contentRevision` (the viewers re-read their
+ * bytes) and adopt the event's `rev` as the file's known rev — the undo batch
+ * must validate against the POST-edit file, not the pre-edit one.
  */
 export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type: 'file_edit_result' }>): void {
   const entry = ensureEntry(event.path)
   const queued = [...entry.queuedEvents, event].slice(-MAX_QUEUED_EVENTS_PER_PATH)
   const changeSet = deriveChangeSet(event)
+  const changedContent = changeSet !== null
   const patch: Partial<FileEditorEntry> = {
     queuedEvents: queued,
-    ...(event.status === 'deferred' ? {} : { pendingInstruction: null }),
+    // ANY settled event answers the round — the no-result timer stops. A
+    // `deferred` keeps the pending instruction (the courtesy wait continues).
+    pendingInstruction: event.status === 'deferred' ? entry.pendingInstruction : null,
+    noResultNotice: null,
+    ...(changedContent ? { contentRevision: entry.contentRevision + 1 } : {}),
+    ...(changedContent && typeof event.rev === 'string'
+      ? { lastWrittenRev: event.rev, initialRev: event.rev }
+      : {}),
   }
   if (changeSet) {
     patch.changeSets = [...entry.changeSets, changeSet].slice(-MAX_QUEUED_EVENTS_PER_PATH)
     patch.quietBadgeCount = entry.quietBadgeCount + 1
   }
+  clock.clearTimeout(entry.timers.noResult)
+  entry.timers.noResult = null
   patchEntry(event.path, patch)
 }
 
@@ -501,9 +554,106 @@ export function clearGrantRequests(realPath: string): void {
   patchEntry(realPath, { grantRequests: [] })
 }
 
-/** A mini-input send is waiting for its result event (pending card, U9). */
+/**
+ * A mini-input send is waiting for its result event (pending card, U9). The
+ * no-result rule (rule 2) arms the 5s timer: with no `file_edit_result` for
+ * the file within the window the pending instruction closes and the light
+ * 「助手没有改文件」 notice takes the pending card's place.
+ */
 export function setPendingInstruction(realPath: string, instruction: FileEditorPendingInstruction): void {
-  patchEntry(realPath, { pendingInstruction: instruction })
+  const entry = ensureEntry(realPath)
+  clock.clearTimeout(entry.timers.noResult)
+  clock.clearTimeout(entry.timers.notice)
+  entry.timers.noResult = clock.setTimeout(() => {
+    entry.timers.noResult = null
+    const current = entries.get(realPath)
+    if (!current || !current.pendingInstruction) return
+    clock.clearTimeout(current.timers.notice)
+    current.timers.notice = clock.setTimeout(() => {
+      current.timers.notice = null
+      patchEntry(realPath, { noResultNotice: null })
+    }, TRANSIENT_NOTICE_MS)
+    patchEntry(realPath, {
+      pendingInstruction: null,
+      noResultNotice: { reportedAt: clock.now() },
+    })
+  }, PENDING_RESULT_TIMEOUT_MS)
+  patchEntry(realPath, { pendingInstruction: instruction, noResultNotice: null })
+}
+
+/**
+ * U9 rule 3: a fork opened for this session's ask (the `open_file_in_sidebar`
+ * event for a fork-named file, or a `file_edit_result` carrying
+ * `forkedPath`). The file the user ASKED on shows the light
+ * 「已另出一份新文件：{{name}}」 notice in the pending card's place and the
+ * fork opens as its own tab (the caller opens it — interface D).
+ */
+export function notifyForkOpenRequest(event: { sessionId?: string; path: string }): void {
+  const name = event.path.replaceAll('\\', '/').split('/').pop() ?? event.path
+  let routed = false
+  for (const [realPath, entry] of entries) {
+    const pending = entry.pendingInstruction
+    if (!pending) continue
+    if (event.sessionId && pending.sessionId && pending.sessionId !== event.sessionId) continue
+    clock.clearTimeout(entry.timers.noResult)
+    entry.timers.noResult = null
+    clock.clearTimeout(entry.timers.notice)
+    entry.timers.notice = clock.setTimeout(() => {
+      entry.timers.notice = null
+      patchEntry(realPath, { forkNotice: null })
+    }, TRANSIENT_NOTICE_MS)
+    patchEntry(realPath, {
+      pendingInstruction: null,
+      forkNotice: { reportedAt: clock.now(), name },
+    })
+    routed = true
+  }
+  if (!routed) return
+}
+
+/**
+ * U9: mark change records undone after a successful undo batch (the quiet
+ * marker's N and every panel read the same registry truth). `rev` adopts the
+ * post-undo file rev so a FOLLOW-UP undo validates correctly.
+ */
+export function markChangeRecordsUndone(realPath: string, recordIds: readonly string[], rev?: string): void {
+  const entry = entries.get(realPath)
+  if (!entry || recordIds.length === 0) return
+  const idSet = new Set(recordIds)
+  let changed = false
+  const nextSets = entry.changeSets.map((set) => {
+    const hits = set.records.filter((record) => idSet.has(record.id) && !set.undoneIds.includes(record.id))
+    if (hits.length === 0) return set
+    changed = true
+    return { ...set, undoneIds: [...set.undoneIds, ...hits.map((record) => record.id)] }
+  })
+  if (!changed && !rev) return
+  patchEntry(realPath, {
+    ...(changed ? { changeSets: nextSets } : {}),
+    ...(rev ? { lastWrittenRev: rev, initialRev: rev } : {}),
+  })
+}
+
+/** U9: bump the content revision so the viewers re-read their bytes. */
+export function bumpContentRevision(realPath: string): void {
+  const entry = entries.get(realPath)
+  if (!entry) return
+  patchEntry(realPath, { contentRevision: entry.contentRevision + 1 })
+}
+
+/**
+ * U9: show the light 「助手没有改文件」 notice in the pending card's place —
+ * armed directly when a settled event produced nothing (nothing-to-do) and by
+ * the no-result timeout above. The notice lingers `TRANSIENT_NOTICE_MS`.
+ */
+export function markNoResult(realPath: string): void {
+  const entry = ensureEntry(realPath)
+  clock.clearTimeout(entry.timers.notice)
+  entry.timers.notice = clock.setTimeout(() => {
+    entry.timers.notice = null
+    patchEntry(realPath, { noResultNotice: null })
+  }, TRANSIENT_NOTICE_MS)
+  patchEntry(realPath, { pendingInstruction: null, noResultNotice: { reportedAt: clock.now() } })
 }
 
 /* ------------------------------------------------------------------ */
@@ -566,6 +716,6 @@ export function __resetForTests(): void {
 }
 
 /** Timer handles live on the entry — exposed so tests can assert them. */
-export function __getTimersForTests(realPath: string): { debounce: unknown; retry: unknown; flash: unknown } {
+export function __getTimersForTests(realPath: string): { debounce: unknown; retry: unknown; flash: unknown; noResult: unknown; notice: unknown } {
   return ensureEntry(realPath).timers
 }

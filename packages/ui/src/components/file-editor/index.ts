@@ -8,5 +8,14 @@ export type {
   FileSelection,
   FileSelectionAnchorHint,
   FileSelectionFormat,
+  FileEditorChangeHighlight,
   FileEditorViewerController,
 } from './file-editor-context'
+export {
+  FILE_EDITOR_CHANGE_HIGHLIGHT_NAME,
+  applyChangeHighlights,
+  clearChangeHighlights,
+  ensureFileEditorHighlightStyles,
+  findTextRange,
+  revealTextRange,
+} from './highlight-range'

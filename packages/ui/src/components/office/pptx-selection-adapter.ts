@@ -17,11 +17,15 @@
 
 import { buildTextIndex } from '@aiden0z/pptx-renderer/browser'
 import type { PresentationData, SlideData, TextIndexEntry } from '@aiden0z/pptx-renderer/browser'
+import type { FileEditChangeRecord } from '@polo-ai/shared/protocol'
 
 /** The hit overlay marker — idle DOM (no FileEditorHost) renders none of these. */
 export const PPTX_HIT_CLASS = 'polo-pptx-selection-hit'
 /** Marks the overlay (and its data) of the CURRENTLY selected element. */
 export const PPTX_HIT_SELECTED_CLASS = 'is-selected'
+/** U9: the persistent assistant-change mark (the pale yellow place marker). */
+export const PPTX_CHANGE_CLASS = 'polo-pptx-change-mark'
+export const PPTX_CHANGE_FADING_CLASS = 'is-fading'
 
 /** Which model entries become hit targets. `includeTables: true` so table
  * cells are selectable (the anchor's rowIndex/cellIndex exist for them). */
@@ -149,6 +153,47 @@ export function markPptxSelectedOverlay(host: HTMLElement, slideIndex: number, n
       && overlay.dataset.hitShape === nodeId
     overlay.classList.toggle(PPTX_HIT_SELECTED_CLASS, isTarget)
   }
+}
+
+/**
+ * U9: draw the assistant-change marks on one slide — a persistent pale-yellow
+ * box at each record's element bounds (the model entries carry them; the hit
+ * layer's recipe). Fading toggles the CSS transition's target class; removal
+ * happens when the highlight batch clears. Returns the remove function.
+ */
+export function mountPptxChangeOverlays(
+  host: HTMLElement,
+  entries: TextIndexEntry[],
+  slideIndex: number,
+  records: readonly FileEditChangeRecord[],
+  fading: boolean,
+): () => void {
+  const overlays: HTMLDivElement[] = []
+  for (const record of records) {
+    const anchor = record.anchor
+    if (anchor.kind !== 'pptx' || anchor.slideIndex !== slideIndex) continue
+    const entry = slideElements(entries, slideIndex).find((candidate) => candidate.nodeId === anchor.shapeId)
+    if (!entry) continue
+    const overlay = document.createElement('div')
+    overlay.className = PPTX_CHANGE_CLASS
+    overlay.dataset.fileEditor = 'pptx-change'
+    overlay.dataset.changeId = record.id
+    overlay.style.left = `${entry.bounds.x}px`
+    overlay.style.top = `${entry.bounds.y}px`
+    overlay.style.width = `${entry.bounds.w}px`
+    overlay.style.height = `${entry.bounds.h}px`
+    if (fading) overlay.classList.add(PPTX_CHANGE_FADING_CLASS)
+    host.appendChild(overlay)
+    overlays.push(overlay)
+  }
+  return () => {
+    for (const overlay of overlays) overlay.remove()
+  }
+}
+
+/** Drop every change mark from a slide host. */
+export function clearPptxChangeOverlays(host: HTMLElement): void {
+  for (const overlay of Array.from(host.querySelectorAll(`.${PPTX_CHANGE_CLASS}`))) overlay.remove()
 }
 
 /** The selected-substring window sent alongside an element anchor. */

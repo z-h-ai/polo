@@ -178,9 +178,14 @@ export interface OfficePreviewProps {
    * → no-op. Only meaningful for pptx (the only kind with a find receiver).
    */
   findNonce?: number
+  /**
+   * POO-450 (U9): extra RIGHT-side header content — the quiet
+   * 「助手改了 N 处」 marker the host mounts beside the zoom control.
+   */
+  headerExtra?: ReactNode
 }
 
-export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed, findNonce }: OfficePreviewProps) {
+export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed, findNonce, headerExtra }: OfficePreviewProps) {
   const { t } = useTranslation()
   const isPptx = kind === 'pptx'
   // POO-449 U6b: slide/zoom/thumbs survive the viewer's unmounts through
@@ -330,18 +335,21 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   // kinds (the old ZoomControls + 适合宽度 text button is gone; docx/xlsx get
   // no 适合整页 entry, pptx does). 100% preset = reset.
   const headerActions = (
-    <ZoomControl
-      scale={scale}
-      fit={null}
-      onZoomIn={() => stepZoom(1)}
-      onZoomOut={() => stepZoom(-1)}
-      onFitWidth={fitWidth}
-      onFitPage={isPptx ? fitPptxPage : undefined}
-      onPreset={(percent) => setScale(percent / 100)}
-      presets={ZOOM_PRESETS}
-      minScale={MIN_SCALE}
-      maxScale={MAX_SCALE}
-    />
+    <span className="flex shrink-0 items-center gap-2">
+      {headerExtra}
+      <ZoomControl
+        scale={scale}
+        fit={null}
+        onZoomIn={() => stepZoom(1)}
+        onZoomOut={() => stepZoom(-1)}
+        onFitWidth={fitWidth}
+        onFitPage={isPptx ? fitPptxPage : undefined}
+        onPreset={(percent) => setScale(percent / 100)}
+        presets={ZOOM_PRESETS}
+        minScale={MIN_SCALE}
+        maxScale={MAX_SCALE}
+      />
+    </span>
   )
 
   // ── header (left): the pptx page chrome ────────────────────────────────

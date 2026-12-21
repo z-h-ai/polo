@@ -14,7 +14,7 @@
  */
 
 import { createContext, useContext } from 'react'
-import type { FileEditAnchor } from '@polo-ai/shared/protocol'
+import type { FileEditAnchor, FileEditChangeRecord } from '@polo-ai/shared/protocol'
 
 /** Formats a viewer can capture a selection from (mechanism 2). */
 export type FileSelectionFormat = 'pptx' | 'docx' | 'xlsx' | 'pdf' | 'markdown' | 'text'
@@ -71,6 +71,26 @@ export interface FileEditorViewerController {
   setSelection(selection: FileSelection, hint?: FileSelectionAnchorHint): void
   /** Drop the current selection (adapter teardown / Esc). */
   clearSelection(): void
+  /**
+   * U9: the active assistant-change highlight (null = none). OPTIONAL so the
+   * U8-era controller stubs stay valid — absent behaves as none.
+   */
+  changeHighlight?: FileEditorChangeHighlight | null
+}
+
+/**
+ * POO-450 (U9, mechanism 6): the assistant-change highlight the viewer
+ * adapters render while the result card / review checklist is up. `seq`
+ * bumps on every new batch (the adapters re-scan the fresh document),
+ * `activeIndex` names the record to REVEAL (‹ › navigation, checklist row
+ * clicks), `fading` starts the 300ms fade-out (adapters that cannot
+ * transition — canvas cells, ::highlight styles — drop the mark immediately).
+ */
+export interface FileEditorChangeHighlight {
+  seq: number
+  activeIndex: number
+  fading: boolean
+  records: FileEditChangeRecord[]
 }
 
 const FileEditorViewerContext = createContext<FileEditorViewerController | null>(null)
