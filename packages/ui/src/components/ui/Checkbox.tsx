@@ -16,7 +16,7 @@ export const Checkbox = React.forwardRef<HTMLInputElement, Omit<React.ComponentP
           onClick?.(event)
           if (readOnly) event.preventDefault()
         }}
-        className="peer client-material-control m-0 size-full appearance-none rounded-[4px] border border-foreground/30 bg-background checked:border-accent checked:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:border-border disabled:bg-muted disabled:checked:bg-muted-foreground"
+        className="peer client-material-control m-0 size-full appearance-none rounded-sm border border-foreground/30 bg-background checked:border-accent checked:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:border-border disabled:bg-muted disabled:checked:bg-muted-foreground"
       />
       <Check aria-hidden className="pointer-events-none absolute inset-0 hidden size-full p-[1px] text-[var(--on-accent,#fff)] peer-checked:block peer-disabled:text-background" strokeWidth={3} />
     </span>

@@ -265,7 +265,8 @@ const GRID_STROKE = 'var(--foreground-10)'
 const TOOLTIP_CONTENT_STYLE = {
   background: 'var(--background)',
   border: '1px solid var(--foreground-10)',
-  borderRadius: 8,
+  /* POO-452 B2 (D1): 内联 borderRadius: 8 收到刻度——recharts contentStyle 无类名入口，
+     圆角改经 Tooltip 的 wrapperClassName="rounded-lg" 下发（透传 DefaultTooltipContent）。 */
   fontSize: 12,
   padding: '6px 10px',
 } as const
@@ -278,6 +279,7 @@ function chartTooltip(unitFor: (seriesName: string) => string | undefined, curso
   return (
     <Tooltip
       cursor={cursor}
+      wrapperClassName="rounded-lg"
       contentStyle={TOOLTIP_CONTENT_STYLE}
       labelStyle={TOOLTIP_LABEL_STYLE}
       itemStyle={TOOLTIP_ITEM_STYLE}
@@ -290,7 +292,7 @@ function chartTooltip(unitFor: (seriesName: string) => string | undefined, curso
 /** Card chrome shared with the other GenUI renderers. */
 function ChartCard({ title, children }: { title?: string; children: React.ReactNode }) {
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       {title && (
         <div className="px-3 py-2 bg-muted/50 border-b">
           <span className="text-[14px] text-muted-foreground font-medium">{title}</span>
@@ -328,7 +330,7 @@ function SeriesLegendChips({
             aria-pressed={!isHidden}
             onClick={() => onToggle(series.name)}
             className={cn(
-              'flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] text-[14px] border transition-colors',
+              'flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[14px] border transition-colors',
               'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               isHidden
                 ? 'bg-background text-muted-foreground/50 border-foreground/10 line-through'
@@ -388,7 +390,7 @@ function ChartPlaceholder({
       ? t('genui.chart.empty')
       : t('genui.unknownType', { type: String(component.chartType ?? '') })
   return (
-    <div className="rounded-[8px] overflow-hidden border bg-muted/10">
+    <div className="rounded-lg overflow-hidden border bg-muted/10">
       <div className="px-3 py-2 bg-muted/50 border-b flex items-center gap-1.5">
         <AlertTriangle className="w-3 h-3 text-muted-foreground/60 shrink-0" />
         <span className="text-[14px] text-muted-foreground font-medium">{message}</span>
@@ -623,7 +625,7 @@ function InteractiveChartBody({ component, plan }: { component: GenUiChart; plan
           <button
             type="button"
             onClick={resetView}
-            className="text-muted-foreground underline-offset-2 hover:underline focus:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-[4px]"
+            className="text-muted-foreground underline-offset-2 hover:underline focus:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
           >
             {t('genui.chart.resetFilters')}
           </button>

@@ -1475,7 +1475,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
               <p
                 role="note"
                 data-testid="pc-readonly-notice"
-                className="m-0 mb-1 flex shrink-0 items-start gap-[8px] rounded-[10px] bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
+                className="m-0 mb-1 flex shrink-0 items-start gap-[8px] rounded-xl bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
               >
                 <Info className="mt-[2px] h-[14px] w-[14px] shrink-0" aria-hidden="true" />
                 <span>{t('projectContext.readOnlyNotice')}</span>
@@ -1483,7 +1483,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
             )}
             {errorKey && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
                 role="alert"
                 data-testid="pc-error"
               >
@@ -1496,7 +1496,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
 
             {factsWanted && facts.errorKey && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
                 role="alert"
                 data-testid="pc-facts-error"
               >
@@ -1528,7 +1528,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
                 over the 文件 view. */}
             {(staleError || (factsWanted && facts.staleError)) && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
                 role="status"
                 data-testid="pc-stale-banner"
               >
@@ -1558,7 +1558,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
                   <div
                     key={index}
                     aria-hidden="true"
-                    className="h-[52px] animate-pulse rounded-[10px] bg-foreground/[0.04]"
+                    className="h-[52px] animate-pulse rounded-xl bg-foreground/[0.04]"
                   />
                 ))}
               </div>
@@ -1566,33 +1566,33 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
 
             {!pendingLoad && visibleRowCount === 0 && !errorKey && !(factsWanted && facts.errorKey) && (
               displayMode === 'archived' ? (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
                   <Archive className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.facts.archivedEmptyTitle')}</p>
                   <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.archivedEmptyHint')}</p>
                 </div>
               ) : displayMode === 'facts-only' ? (
                 debouncedQ.length > 0 ? (
-                  <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty-filtered">
+                  <div className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty-filtered">
                     <SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                     <p className="text-[13px] text-foreground">{t('projectContext.facts.noMatchesTitle')}</p>
                     <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.noMatchesHint')}</p>
                   </div>
                 ) : (
-                  <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+                  <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
                     <BookmarkCheck className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                     <p className="text-[13px] text-foreground">{t('projectContext.facts.emptyTitle')}</p>
                     <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.emptyHint')}</p>
                   </div>
                 )
               ) : filtersActive ? (
-                <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
+                <div className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
                   <SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.library.noMatchesTitle')}</p>
                   <p className="text-[12px] text-muted-foreground">{t('projectContext.library.noMatchesHint')}</p>
                 </div>
               ) : (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
+                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
                   <FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitleMerged')}</p>
                   {/* POO-358 review round 4 (缺陷 5): a viewer WITHOUT the
@@ -1651,7 +1651,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
           {/* Wide (PFMERGE-06): the entry detail opens beside the list. */}
           {!isCompactMode && detailOpen && (
             <div
-              className="flex w-[380px] shrink-0 flex-col rounded-[12px] border border-border p-3"
+              className="flex w-[380px] shrink-0 flex-col rounded-xl border border-border p-3"
               data-testid="pc-facts-detail-column"
             >
               {detailPanel('wide')}

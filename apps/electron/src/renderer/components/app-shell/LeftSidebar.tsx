@@ -337,7 +337,8 @@ function SidebarUserMenu({ config }: { config: SidebarUserMenuConfig }) {
             type="button"
             className="group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-sidebar-hover data-[state=open]:bg-sidebar-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--accent),oklch(0.50_0.18_290))] text-xs font-semibold text-white">
+            {/* POO-452 B2 (D4): 紫色渐变头像跟主题强调色走（Q7-B 派生色） */}
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-accent-foreground text-xs font-semibold">
               {initials}
             </span>
             <span className="min-w-0 flex-1">

@@ -6,7 +6,7 @@
  * one footer hint line. A section header renders only when the panel carries
  * MORE than one section (ZCode's rule); rows are icon + name + a grey
  * description clamped into the remaining width (C4: description follows the
- * name). Styling uses the existing Polo float tokens (rounded-[8px] /
+ * name). Styling uses the existing Polo float tokens (rounded-lg /
  * shadow-modal-small / bg-background); the selected row keeps the panel
  * family's `bg-foreground/5`.
  *
@@ -28,9 +28,9 @@ export const FLAT_GAP = 4
 /** 列表区最高 440，超出内部滚动（底部提示行不计入，规则 04）。 */
 export const FLAT_LIST_MAX_HEIGHT = 440
 
-export const FLAT_PANEL = 'overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small'
+export const FLAT_PANEL = 'overflow-hidden rounded-lg bg-background text-foreground shadow-modal-small'
 const SECTION_HEADER = 'flex h-8 items-center px-3 text-[13px] font-medium text-muted-foreground'
-const ROW = 'flex h-8 w-full cursor-pointer select-none items-center rounded-[6px] px-3 text-left text-[14px] outline-none transition-colors'
+const ROW = 'flex h-8 w-full cursor-pointer select-none items-center rounded-md px-3 text-left text-[14px] outline-none transition-colors'
 const ROW_SELECTED = 'bg-foreground/5'
 const STATUS_ROW = 'flex h-8 w-full items-center gap-2 px-3 text-left text-[13px] text-muted-foreground'
 
@@ -38,7 +38,7 @@ const STATUS_ROW = 'flex h-8 w-full items-center gap-2 px-3 text-left text-[13px
  *  POO-306 技能行的图标规则，随页签面板退役迁入本文件）。 */
 export function FlatSkillIcon({ icon }: { icon: string | null | undefined }) {
   if (icon && /^(https?:\/\/|data:image\/)/.test(icon)) {
-    return <img src={icon} alt="" className="h-4 w-4 rounded-[2px] shrink-0 object-cover" />
+    return <img src={icon} alt="" className="h-4 w-4 rounded-xs shrink-0 object-cover" />
   }
   if (icon) {
     return <span className="h-4 w-4 flex items-center justify-center text-[14px] leading-none shrink-0">{icon}</span>
@@ -141,7 +141,7 @@ function FlatRowView({
             data-testid={`${row.testid ?? 'flat-status'}-retry`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={row.retry}
-            className="shrink-0 rounded-[6px] px-2 py-0.5 text-[13px] font-medium text-foreground hover:bg-foreground/5"
+            className="shrink-0 rounded-md px-2 py-0.5 text-[13px] font-medium text-foreground hover:bg-foreground/5"
           >
             {row.retryLabel}
           </button>
@@ -388,7 +388,7 @@ export function FlatFooter() {
     >
       {items.map(([key, label]) => (
         <span key={key} className="flex items-center gap-1.5">
-          <kbd className="flex h-5 min-w-5 items-center justify-center rounded-[4px] bg-foreground/5 px-1 font-mono text-[12px] leading-none text-foreground">
+          <kbd className="flex h-5 min-w-5 items-center justify-center rounded-sm bg-foreground/5 px-1 font-mono text-[12px] leading-none text-foreground">
             {key}
           </kbd>
           <span>{label}</span>

@@ -212,7 +212,7 @@ function CardLayout({ request, card, actionDigest, phase, onResponse, unstyled }
     };
     return (<div className={cn('overflow-hidden h-full flex flex-col bg-info/5', unstyled
             ? 'border-0'
-            : 'border border-info/30 rounded-[8px] shadow-middle')} data-tutorial="permission-banner">
+            : 'border border-info/30 rounded-lg shadow-middle')} data-tutorial="permission-banner">
       {/* Content - rule 5: four rows, all visible without scrolling in the default state */}
       <div className="p-4 space-y-3 flex-1 min-h-0 flex flex-col overflow-y-auto">
         {/* 1. Title */}
@@ -325,7 +325,7 @@ function LegacyLayout({ action, onResponse, unstyled }: {
     };
     return (<div className={cn('overflow-hidden h-full flex flex-col bg-info/5', unstyled
             ? 'border-0'
-            : 'border border-info/30 rounded-[8px] shadow-middle')} data-tutorial="permission-banner">
+            : 'border border-info/30 rounded-lg shadow-middle')} data-tutorial="permission-banner">
       {/* Content - grows to fill available space and scrolls before actions disappear */}
       <div className="p-4 space-y-3 flex-1 min-h-0 flex flex-col overflow-y-auto">
         <div className="space-y-2 pb-1">

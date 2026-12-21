@@ -175,8 +175,9 @@ function StackImage({
     <motion.li
       className={cn(
         'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2',
-        'overflow-hidden rounded-[10px] bg-background will-change-transform',
-        'shadow-[1px_3px_8px_rgba(0,0,0,0.28)]'
+        'overflow-hidden rounded-xl bg-background will-change-transform',
+        /* POO-452 B2 (D2): 真阴影退 1px 细线；ESLint 例外表同步移除本文件 */
+        'shadow-thin'
       )}
       style={{
         width: 'auto',

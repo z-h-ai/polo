@@ -119,7 +119,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
   return (
     <div className="flex min-w-0 flex-col gap-3" data-testid="pc-batch-view" data-phase={phase}>
       {/* Source summary */}
-      <div className="flex items-center justify-between gap-2 rounded-[10px] border border-border bg-foreground/[0.02] px-3 py-2 text-[12px]">
+      <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-foreground/[0.02] px-3 py-2 text-[12px]">
         <div className="flex min-w-0 flex-col" data-testid="pc-batch-summary">
           <span className="truncate font-medium text-foreground" title={sourceLabel || undefined}>
             {sourceLabel || t('projectContext.upload.batch.filesSource')}
@@ -158,7 +158,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
 
       {/* The checklist */}
       <div
-        className="flex max-h-[320px] min-h-[120px] flex-col overflow-y-auto rounded-[10px] border border-border"
+        className="flex max-h-[320px] min-h-[120px] flex-col overflow-y-auto rounded-xl border border-border"
         data-testid="pc-batch-list"
       >
         <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-background px-3 py-1.5 text-[11px] text-muted-foreground">

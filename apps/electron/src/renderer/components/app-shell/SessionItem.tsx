@@ -1,6 +1,7 @@
 import { formatDistanceToNowStrict } from "date-fns"
 import type { Locale } from "date-fns"
 import { Flag, ShieldAlert, MessageCircleQuestionMark } from "lucide-react"
+import { useTranslation } from "react-i18next"
 import { useActionLabel } from "@/actions"
 import { cn } from "@/lib/utils"
 import { rendererPerf } from "@/lib/perf"
@@ -55,6 +56,7 @@ export function SessionItem({
   onRangeSelect,
 }: SessionItemProps) {
   const ctx = useSessionListContext()
+  const { t } = useTranslation()
   const { workspaces, isCompactMode } = useAppShellContext()
   const hasRemoteWorkspaces = workspaces?.some(w => w.remoteServer) ?? false
   const { hotkey: nextHotkey } = useActionLabel('chat.nextSearchMatch')
@@ -215,7 +217,8 @@ export function SessionItem({
                   key={binding.id}
                   variant="text"
                   colorClass={pill.colorClass}
-                  tooltip={`Connected to ${pill.label}`}
+                  /* POO-452 B2 (D6): 写死英文提示接 i18n（BUG-035） */
+                  tooltip={t('session.connectedTo', { platform: pill.label })}
                 >
                   {pill.label}
                 </EntityListBadge>
@@ -235,7 +238,8 @@ export function SessionItem({
           style={{
             '--shadow-color': isSelected ? '234, 179, 8' : '133, 77, 14',
           } as React.CSSProperties}
-          title={`Matches found (${nextHotkey} next, ${prevHotkey} prev)`}
+          /* POO-452 B2 (D6): 写死英文提示接 i18n（BUG-035） */
+          title={t('session.matchesFoundHint', { next: nextHotkey, prev: prevHotkey })}
         >
           {chatMatchCount}
         </span>

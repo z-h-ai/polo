@@ -166,7 +166,7 @@ export function ChatTransferRow({ model, progress, actions }: ChatTransferRowPro
           onClick={() => setExpanded(value => !value)}
           aria-expanded={expanded}
           data-testid="chat-transfer-toggle"
-          className="flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           {expanded
             ? <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -263,7 +263,7 @@ export function ChatTransferRow({ model, progress, actions }: ChatTransferRowPro
       >
         {nameNode}
         {item.size !== undefined && <span>{formatBytes(item.size)}</span>}
-        {badge && <span className={`rounded-[4px] px-1 text-[11px] leading-[16px] ${badge.className}`}>{badge.label}</span>}
+        {badge && <span className={`rounded-sm px-1 text-[11px] leading-[16px] ${badge.className}`}>{badge.label}</span>}
         {stateCopy && <span>{stateCopy}</span>}
         {item.state === 'failed' && item.reason && (
           <span className="text-destructive">{skipReasonCopy(item.reason, t)}</span>
@@ -271,7 +271,7 @@ export function ChatTransferRow({ model, progress, actions }: ChatTransferRowPro
         {item.state === 'failed' && canRetry && (
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded-[6px] border border-border px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             data-testid="chat-transfer-retry"
             onClick={() => actions?.onRetry?.(model.transferId)}
           >
@@ -290,7 +290,7 @@ export function ChatTransferRow({ model, progress, actions }: ChatTransferRowPro
         onClick={() => setExpanded(value => !value)}
         aria-expanded={expanded}
         data-testid="chat-transfer-toggle"
-        className="flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         {expanded
           ? <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -355,7 +355,7 @@ export function ChatTransferRow({ model, progress, actions }: ChatTransferRowPro
         <div className="mt-0.5 ml-1 flex justify-end">
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded-[6px] border border-border px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             data-testid="chat-transfer-cancel"
             onClick={() => actions?.onCancel?.(model.transferId)}
           >

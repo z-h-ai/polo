@@ -23,6 +23,12 @@ import { SETTINGS_PAGE_COMPONENTS } from '@/pages/settings/settings-pages'
 import { NavigationProvider } from '@/contexts/NavigationContext'
 import { ActionRegistryProvider } from '@/actions/registry'
 import { chatComponents } from '@/playground/registry/chat'
+import { GenUiAppCard } from '@polo-ai/ui/chat/GenUiAppCard'
+import { ChatTransferRow } from '@polo-ai/ui/chat/ChatTransferRow'
+import { ImageCardStack } from '@polo-ai/ui/markdown'
+import { GenUICard } from '../../../../../../packages/ui/src/components/chat/GenUICard'
+import { GenUiChartView } from '../../../../../../packages/ui/src/components/chat/GenUiChart'
+import { DistillSuggestionCard } from '../../../../../../packages/ui/src/components/chat/DistillSuggestionCard'
 // Real built-in app constant for openApp — resolving outside the renderer
 // tree on purpose: the tab id/app id pair must stay the production one.
 import { POLO_APP_DEFINITION } from '../../../../../../apps/electron/src/shared/tab-browser-types'
@@ -166,6 +172,9 @@ function AssistantChatSurface(props: { session: BaselineAssistantSession }) {
               sessionStatuses={MOCK_SESSION_STATUSES}
               onSessionStatusChange={() => {}}
               workspaceId="playground-workspace"
+              /* POO-452 B2 (D5): pin the placeholder so before/after captures
+                 stay comparable — production rotates random hints by default. */
+              placeholder="输入 @ 提及文件…"
             />
           </div>
         ),
@@ -425,6 +434,160 @@ const chatScenes = [
   chatEntryScene('chat-turn-card-tasks', 'turn-card-multi-task', 'TurnCard（多任务嵌套）', '整体复用 playground chat 注册。'),
 ].filter((s): s is BaselineScene => s !== null)
 
+// ---------------------------------------------------------------------------
+// POO-452 B2 U1 闸门：六个回复内容块件（GenUICard / GenUiAppCard / GenUiChart /
+// ImageCardStack / DistillSuggestionCard / ChatTransferRow）的专用出图场景。
+// 全部真实生产组件 + 最小 fixture；回调为 no-op。i18n 用 renderer 全局单例
+// （ChatDisplay 场景同路径）。
+// ---------------------------------------------------------------------------
+
+/** 简单 SVG data URI（无网络依赖，深浅两态都确定）。 */
+function swatchUri(fill: string, label: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="${fill}"/><text x="40" y="90" font-size="44" fill="#ffffff" font-family="sans-serif">${label}</text></svg>`
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
+}
+
+const genuiCardScene: BaselineScene = {
+  id: 'genui-card',
+  region: '助手',
+  title: 'GenUICard（render_ui 卡家族：stat-card / alert / progress / action-buttons）',
+  note: '真实 GenUICard 注册表渲染；components fixture 覆盖四种常见块型，按钮无 sessionId 时禁用。',
+  render: () => (
+    <div className="w-[560px] p-4 rounded-lg border border-border bg-background">
+      <GenUICard
+        components={[
+          { type: 'stat-card', id: 's1', label: '本周会话', value: 128, unit: '次', delta: 0.152, trend: 'up' },
+          { type: 'alert', id: 'a1', severity: 'warning', title: '配额提醒', message: '本月用量已到 80%，建议关注。' },
+          { type: 'progress', id: 'p1', status: 'running', label: '正在部署…', percent: 62 },
+          {
+            type: 'action-buttons',
+            id: 'ab1',
+            title: '下一步',
+            buttons: [
+              { id: 'b1', label: '生成周报', style: 'primary', action: { kind: 'send-message', prompt: '生成本周周报' } },
+              { id: 'b2', label: '展开计划', style: 'secondary', action: { kind: 'fill-input', text: '请展开部署计划' } },
+            ],
+          },
+        ]}
+      />
+    </div>
+  ),
+}
+
+const genuiAppCardScene: BaselineScene = {
+  id: 'genui-app-card',
+  region: '助手',
+  title: 'GenUiAppCard（应用卡片：头部门栏 + 内容画布占位）',
+  note: '真实 GenUiAppCard；基线无 electron webview，画布区显示加载占位（真机有内容）。',
+  render: () => (
+    <div className="w-[680px] p-4 rounded-lg border border-border bg-background">
+      <GenUiAppCard
+        appId="app-baseline-weekly"
+        title="周报生成器"
+        html="<main><h1>周报生成器</h1><p>应用本体在 Electron 会话内渲染。</p></main>"
+      />
+    </div>
+  ),
+}
+
+const genuiChartScene: BaselineScene = {
+  id: 'genui-chart',
+  region: '助手',
+  title: 'GenUiChartView（图表块：双系列柱状图 + 图例切换）',
+  note: '真实 GenUiChartView（recharts）；fixture 为一周双系列，图例点击为真实受控交互。',
+  render: () => (
+    <div className="w-[640px] p-4 rounded-lg border border-border bg-background">
+      <GenUiChartView
+        component={{
+          type: 'chart',
+          id: 'c1',
+          title: '本周活跃',
+          chartType: 'bar',
+          categories: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'],
+          series: [
+            { name: '会话数', values: [18, 22, 31, 27, 35, 12, 9] },
+            { name: '任务数', values: [7, 11, 15, 12, 19, 5, 3] },
+          ],
+        }}
+      />
+    </div>
+  ),
+}
+
+const imageCardStackScene: BaselineScene = {
+  id: 'image-card-stack',
+  region: '助手',
+  title: 'ImageCardStack（图片卡堆叠：三张卡 + 底部圆点导航）',
+  note: '真实 ImageCardStack；卡片图为内联 SVG data URI（无网络依赖，深浅确定）。',
+  render: () => (
+    <div className="w-[520px] h-[360px] p-4 rounded-lg border border-border bg-background">
+      <ImageCardStack
+        items={[
+          { src: swatchUri('#7c5cff', '设计稿 A'), label: '设计稿 A', ratio: 4 / 3 },
+          { src: swatchUri('#2f9e6e', '设计稿 B'), label: '设计稿 B', ratio: 4 / 3 },
+          { src: swatchUri('#d97a2b', '设计稿 C'), label: '设计稿 C', ratio: 4 / 3 },
+        ]}
+        currentIndex={0}
+        onIndexChange={() => {}}
+      />
+    </div>
+  ),
+}
+
+const distillSuggestionCardScene: BaselineScene = {
+  id: 'distill-suggestion-card',
+  region: '助手',
+  title: 'DistillSuggestionCard（沉淀建议卡：三条建议 + 入库操作）',
+  note: '真实 DistillSuggestionCard；建议 fixture 三条，入库回调 no-op。',
+  render: () => (
+    <div className="w-[560px] p-4 rounded-lg border border-border bg-background">
+      <DistillSuggestionCard
+        suggestions={[
+          { id: 's1', title: '部署 SOP', body: '# 部署 SOP\n\n1. 构建\n2. 发布' },
+          { id: 's2', title: '结论记录', body: '## 结论\n采用 B 计划' },
+          { id: 's3', title: '会议要点', body: '- A 提案通过' },
+        ]}
+        onConfirm={async () => []}
+      />
+    </div>
+  ),
+}
+
+const chatTransferRowScene: BaselineScene = {
+  id: 'chat-transfer-row',
+  region: '助手',
+  title: 'ChatTransferRow（技能安装待确认 + 上传完成行）',
+  note: '真实 ChatTransferRow：awaiting_user 安装决策行 + done 上传行（含条目与计数）。',
+  render: () => (
+    <div className="w-[560px] p-4 space-y-2 rounded-lg border border-border bg-background">
+      <ChatTransferRow
+        model={{
+          key: 'msg-1',
+          transferId: 'dt-1',
+          kind: 'install',
+          status: 'awaiting_user',
+          name: '部署助手',
+          items: [],
+        }}
+      />
+      <ChatTransferRow
+        model={{
+          key: 'msg-2',
+          transferId: 'dt-2',
+          kind: 'upload',
+          status: 'done',
+          items: [
+            { name: 'requirements.txt', size: 1280, state: 'done', assetId: 'asset-1' },
+            { name: 'deploy.yml', size: 2410, state: 'done', assetId: 'asset-2' },
+            { name: 'README.md', size: 980, state: 'done', assetId: 'asset-3' },
+          ],
+          counts: { total: 3, done: 3, failed: 0, skipped: 0 },
+        }}
+      />
+    </div>
+  ),
+}
+
 export const baselineScenes: BaselineScene[] = [
   {
     id: 'components-gallery',
@@ -500,6 +663,12 @@ export const baselineScenes: BaselineScene[] = [
     render: () => <CircleDetailPage circleId="circle-baseline-monthly" section="subscription" />,
   },
   ...chatScenes,
+  genuiCardScene,
+  genuiAppCardScene,
+  genuiChartScene,
+  imageCardStackScene,
+  distillSuggestionCardScene,
+  chatTransferRowScene,
   assistantConversationScene(
     'assistant-conversation',
     'ChatDisplay（会话流 · 正常态）',

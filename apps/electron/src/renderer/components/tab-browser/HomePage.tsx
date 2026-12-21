@@ -2240,7 +2240,8 @@ export function HomePage({ onEnterProject }: {
                 && projectsState.reason === 'personal-unsupported'
                 && !defaultProjectEntryPending) && (
               /* C11 (R15): aligned with the client-workbench primary-button
-              spec (text-[14px] / rounded-[8px]) — POO-430 U2 raises the
+              spec (text-[14px] / rounded-lg — POO-452 batch 2 follows the
+              shared constant as it tightens the scale) — POO-430 U2 raises the
               height to min-h-[38px] (the shared constant keeps its own 32px;
               the appended utility wins, same idiom ProductSpaceSelectScreen
               uses for its 40px face). */

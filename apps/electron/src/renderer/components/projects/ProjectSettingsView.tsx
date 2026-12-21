@@ -207,7 +207,7 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
         <p
           role="note"
           data-testid="project-settings-readonly-hint"
-          className="m-0 flex items-start gap-[8px] rounded-[10px] bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
+          className="m-0 flex items-start gap-[8px] rounded-xl bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
         >
           <AlertCircle className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
           <span>{t('poo205.settings.forbidden')}</span>
@@ -248,7 +248,7 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
           <div
             role="alert"
             data-testid="project-settings-error"
-            className="flex items-start gap-[8px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
+            className="flex items-start gap-[8px] rounded-xl bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
           >
             <AlertCircle className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
             <span>{t(errorKey)}</span>
@@ -401,7 +401,7 @@ function PolicyRadio({ testId, checked, disabled, onCheck, children }: {
       disabled={disabled}
       onClick={onCheck}
       data-testid={testId}
-      className="flex min-h-[32px] w-full items-center gap-[8px] rounded-[10px] border border-border px-[12px] py-[8px] text-left text-[13px] leading-[1.6] text-foreground transition-colors hover:bg-foreground-5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
+      className="flex min-h-[32px] w-full items-center gap-[8px] rounded-xl border border-border px-[12px] py-[8px] text-left text-[13px] leading-[1.6] text-foreground transition-colors hover:bg-foreground-5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
     >
       <span
         aria-hidden="true"
@@ -448,13 +448,13 @@ function ReadOnlyField({ label, value, testId, multiline = false, emptyText }: {
       {value ? (
         <p className={
           multiline
-            ? 'm-0 whitespace-pre-wrap break-words rounded-[10px] border border-border px-[12px] py-[10px] text-[13px] leading-[1.6] text-foreground'
-            : 'm-0 break-words rounded-[10px] border border-border px-[12px] py-[10px] text-[13px] leading-[1.6] text-foreground'
+            ? 'm-0 whitespace-pre-wrap break-words rounded-xl border border-border px-[12px] py-[10px] text-[13px] leading-[1.6] text-foreground'
+            : 'm-0 break-words rounded-xl border border-border px-[12px] py-[10px] text-[13px] leading-[1.6] text-foreground'
         }>
           {value}
         </p>
       ) : (
-        <p className="m-0 rounded-[10px] border border-border px-[12px] py-[10px] text-[13px] leading-[1.6] text-muted-foreground">
+        <p className="m-0 rounded-xl border border-border px-[12px] py-[10px] text-[13px] leading-[1.6] text-muted-foreground">
           {emptyText ?? t('projectSettings.notSet')}
         </p>
       )}

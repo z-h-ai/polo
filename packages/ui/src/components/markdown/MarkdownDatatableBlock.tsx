@@ -732,7 +732,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
   // Loading state for file-backed datatable
   if (spec?.src && fileLoading) {
     return (
-      <div className={cn('rounded-[8px] overflow-hidden border bg-muted/10', className)}>
+      <div className={cn('rounded-lg overflow-hidden border bg-muted/10', className)}>
         <div className="px-3 py-2 bg-muted/50 border-b">
           <span className="text-[14px] text-muted-foreground font-medium">{spec.title || t('datatable.defaultTitle')}</span>
         </div>
@@ -744,7 +744,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
   // Error state for file-backed datatable
   if (spec?.src && fileError) {
     return (
-      <div className={cn('rounded-[8px] overflow-hidden border bg-muted/10', className)}>
+      <div className={cn('rounded-lg overflow-hidden border bg-muted/10', className)}>
         <div className="px-3 py-2 bg-muted/50 border-b">
           <span className="text-[14px] text-muted-foreground font-medium">{spec.title || t('datatable.defaultTitle')}</span>
         </div>
@@ -788,7 +788,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
             onChange={(e) => setRangeFilter(col.key, 'min', e.target.value)}
             placeholder={t('datatable.filterMin')}
             aria-label={`${col.label} ${t('datatable.filterMin')}`}
-            className="w-14 px-1 py-0.5 text-[14px] rounded-[4px] border border-foreground/10 bg-background text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="w-14 px-1 py-0.5 text-[14px] rounded-sm border border-foreground/10 bg-background text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
           <span className="text-muted-foreground/50 text-[14px]">–</span>
           <input
@@ -798,7 +798,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
             onChange={(e) => setRangeFilter(col.key, 'max', e.target.value)}
             placeholder={t('datatable.filterMax')}
             aria-label={`${col.label} ${t('datatable.filterMax')}`}
-            className="w-14 px-1 py-0.5 text-[14px] rounded-[4px] border border-foreground/10 bg-background text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="w-14 px-1 py-0.5 text-[14px] rounded-sm border border-foreground/10 bg-background text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
         </div>
       )
@@ -819,7 +819,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
               aria-pressed={isActive}
               onClick={() => toggleTextFilter(col.key, chip)}
               className={cn(
-                'px-1.5 py-0.5 rounded-[4px] text-[14px] border transition-colors max-w-full truncate',
+                'px-1.5 py-0.5 rounded-sm text-[14px] border transition-colors max-w-full truncate',
                 'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 isActive
                   ? 'bg-accent/10 text-accent border-accent/30 hover:bg-accent/15'
@@ -922,7 +922,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
       <DropdownMenuTrigger asChild>
         <button
           className={cn(
-            'p-1 rounded-[6px] transition-all select-none',
+            'p-1 rounded-md transition-all select-none',
             'bg-background shadow-minimal',
             'data-[state=open]:opacity-100',
             hasActiveControls
@@ -1062,7 +1062,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
 
   return (
     <DatatableErrorBoundary fallback={fallback}>
-      <div className={cn('relative group rounded-[8px] overflow-hidden border bg-muted/10', className)}>
+      <div className={cn('relative group rounded-lg overflow-hidden border bg-muted/10', className)}>
         {/* Control button */}
         <div className="absolute top-[7px] right-10 z-10">
           {renderControlsDropdown()}
@@ -1072,7 +1072,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
         <button
           onClick={() => setIsFullscreen(true)}
           className={cn(
-            "absolute top-[7px] right-2 p-1 rounded-[6px] transition-all z-10 select-none",
+            "absolute top-[7px] right-2 p-1 rounded-md transition-all z-10 select-none",
             "bg-background shadow-minimal",
             hasActiveControls ? "opacity-100" : "opacity-0 group-hover:opacity-100",
             "text-muted-foreground/50 hover:text-foreground",
@@ -1117,7 +1117,7 @@ export function MarkdownDatatableBlock({ code, className, renderColumnCell, rend
         }
       >
         <div className="px-6 w-max min-w-full">
-          <div className="bg-background shadow-minimal rounded-[12px] overflow-clip">
+          <div className="bg-background shadow-minimal rounded-xl overflow-clip">
             {/* F2: filters stay visible in fullscreen — the overlayed table's
                 subset is explainable and its clear control stays reachable. */}
             {renderFilterStatusBar()}

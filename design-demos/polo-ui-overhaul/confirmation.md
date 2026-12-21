@@ -170,3 +170,291 @@ SKILL.md、H2/M3(a) 契约测试）后，按同一再生链重跑：
 （status current）。本轮派生计数（theme-muted-contrast 25 组合）实跑：
 21 派生、2 回退（solarized 深浅）、2 跳过（default 深色 oklch 不参与
 派生、haze 半透明画布）。
+
+# POO-452 第 2 批（对话页与各面板收安静纸面）出图与记录
+
+## U0 · 准备（2026-12-21，分支 POO-452/feat/quiet-paper-batch2，基线 617c02ca5）
+
+**基线欠账清偿（单独提交，先于任何页面改动）**：`apps/electron/src/main/auto-update.ts`
+与两个 `main/__tests__/auto-update-*.isolated.ts` 自 POO-391 合并起从未进基线输入
+指纹，两边界 `prototype_refresh --check` 报 `unreviewed-input-changes`。按 POO-434
+复审先例在 `source-baseline/entries/baseline.css` 逐一按文件 `@source` 登记
+（非目录 glob），绑定哈希更新 + adopt.py --update 再生后走七步链（shared build /
+token-preview / build_review / source-baseline build.py / check_design_system /
+build.py --check，全 exit 0），两边界复查均转 current。
+
+**capture.js 扩对话页 6 场景**：`chat-input`→chat-input-container、
+`chat-turn-card`、`chat-turn-card-tasks`、`conversation`→assistant-conversation、
+`conversation-streaming`→assistant-conversation-streaming、
+`session-list`→assistant-session-list。六个场景均直接挂载无异步导航，
+`SCENE_READY_SELECTOR` 同步补 null（首跑漏补导致 `querySelector(undefined)`
+未就绪误判，已修）。
+
+**D5 出图确定性**：`AssistantChatSurface` 的两处 ChatDisplay 夹具传固定
+`placeholder="输入 @ 提及文件…"`（生产默认轮换随机提示，此前 confirmation.md
+已两次记为观察项）；chat-input-container 场景走 playground 注册默认
+`Message Polo AI...`，本就固定。
+
+**改前图（before-b2/，1440×900，6 场景 × 浅深共 12 张）**：全部成功渲染。
+逐张目检——
+- `before-conversation-light/dark.png`：回复白卡（暗面抬亮）+ 细边，用户气泡不变；
+  markdown、TypeScript 代码块、页脚复制/Markdown 行、输入区、完全访问徽章、
+  In Progress 状态条均正常（UIO2-01/02 改前现状）；固定占位生效。
+- `before-conversation-streaming-light/dark.png`：流式态渲染正常，与正常态同构。
+- `before-chat-input-light/dark.png`：InputContainer 输入区（playground 注册），
+  容器细线 + 徽章行正常。
+- `before-chat-turn-card-light/dark.png`、`before-chat-turn-card-tasks-light/dark.png`：
+  TurnCard 平铺/多任务嵌套卡内任务行、徽章、嵌套卡正常。
+- `before-session-list-light/dark.png`：SessionList 分组/旗标/未读/标签正常。
+- 已知既有现象：深色整页底部灰带为 capture 视口高于内容的工具侧现象
+  （第 1 批已记录，与 before/ 条件一致）；Shiki 高亮着色缺失同前（基线既有）。
+
+**D6 四条 HEAD 复核（2026-12-21 实测）**：
+- 仍成立、U6 修（渲染层展示标签，7 语言）：
+  1. `SendToWorkspaceDialog.tsx:277` `Sending...` / `Send`（BUG-035，修正节点名，仍在）；
+  2. `SendToWorkspaceDialog.tsx:243` `Cancel`（BUG-035 同弹窗另一键，修正节未点名，仍在）；
+  3. `ChatDisplay.tsx:3229` `Conversation Compacted`（DEV-15 压缩横线标签，仍在）；
+  4. `CodeBlock.tsx:187` `plain text`（DEV-16 代码块标签；**偏差**：修正节记
+     「HEAD 未查到写死」，实测 `packages/ui/src/components/markdown/CodeBlock.tsx:187`
+     仍在——按「仍成立的才修」纳入 U6）；
+  5. `SessionItem.tsx:218` `` `Connected to ${pill.label}` ``（BUG-035 平台徽章提示，
+     修正节未列，仍在，纳入）；
+  6. `SessionItem.tsx:238` `` `Matches found (${nextHotkey} next, ${prevHotkey} prev)` ``
+     （BUG-035 匹配计数提示，同上纳入）。
+- 仍存在但排除（修正节明令不碰）：`ChatDisplay.follow-ups.ts:64/81/91`
+  `**Follow-ups**` 落盘标记；`pi-agent.ts:2323` `Permission denied by user.`
+  拒绝理由。
+- **偏差（影响决策，待技术负责人裁定）**：修正节把 `ChatDisplay.tsx:992`
+  `Branch of …` 列入「实际改」，但 HEAD 该行上方有 POO-179 注释明示这是
+  **落盘会话元数据**（「localizing it here would freeze a translation into the
+  session list forever」），与修正节自己的排除规则（不碰落盘/会被解析回读的
+  标记）冲突；本执行按排除规则**不改**，记此待裁。
+- HEAD 已不存在、剔除成立：批量操作提示（N sessions flagged/archived/deleted）、
+  `# Commentary`、`Warning` 压缩标签（现仅 compaction_complete 一处横线标签）、
+  DEV-18 输入框「拖入 Skill 压缩包」提示、文件夹「单击展开、双击打开」提示。
+- 不在「渲染层展示标签」内、不动：`ChatDisplay.tsx:469` 等处 `formatElapsed`
+  的 `45s`/`1:02` 数字时长格式（修正节实际改清单未含，非文案标签）。
+
+## U1 · 回复内容（2026-12-21）与闸门出图
+
+**改动**：packages/ui 批内 51 个文件 162 处 `rounded-[Npx]` → 刻度类（D1 映射，
+含方位变体 rounded-l/r-[6px]→l/r-md、rounded-t-[16px]→t-2xl——首提 3 处误叠
+方位字母（rounded-l-l-md/rounded-r-r-md/rounded-t-t-2xl，Tailwind 不生成
+CSS），复审修正去重）；GenUiChart:268
+内联 `borderRadius: 8` → recharts `Tooltip wrapperClassName="rounded-lg"`（recharts 3
+把 Tooltip props 整包透传 DefaultTooltipContent，wrapperClassName 落在可见内容盒）；
+PreviewOverlay:206 内联 16 → `rounded-2xl` 类、MultiDiffPreviewOverlay:350 内联 12
+移除（rounded-xl 已在本体）；ImageCardStack:179 `shadow-[1px_3px_8px_…]` →
+`shadow-thin`；双线 3 处去描边类（GenUICard:751/948 去 `border
+border-foreground/[0.06]`、ElementReferenceChips:55 去 `border border-border`，
+均保留 shadow-minimal 细线）；office 两处注入 CSS（OfficeDocxContent/OfficePptxContent）
+真阴影退 `0 0 0 1px rgba(var(--foreground-rgb), 0.06)`，docx 纸面复审恢复恒白
+`#ffffff`（docx-preview 对节内文字写死 color: black，豁免注释随码；pptx 纸面
+仍 `var(--surface)`）；守卫测试 ×2 落地（app-shell 与 U/chat __tests__，renderer 侧带
+U2–U5 逐单元收缩豁免表 + 表内文件必须仍带任意值的反向检查；排除 `__tests__`
+自身与 EmptyStateHint；范围外 annotations/lazy 两文件不扫）；eslint 例外表移除
+ImageCardStack。TurnCard 容器（:2630 rounded-lg）未动，quiet-paper-face 契约
+测试过（364 pass 含全目录）。
+
+**偏差（与 Plan/修正节不符处）**：
+1. `BrowserControls.tsx` 未移出 eslint 例外表——修正节称「已过期」不准：该文件
+   :272 有内联 boxShadow，但是地址栏聚焦环（`0 0 0 1.5px var(--tb-focus-ring)`，
+   工具栏专属令牌），非卡片阴影；换 shadow-minimal 会改聚焦反馈颜色与宽度，
+   超出「只去真阴影」范围，故保留例外并在注释里写明。
+2. `ElementReferenceChips.tsx` 归属：修正节把它的双线（:55）与 GenUICard 并列，
+   未写单元；按内容块件归 U1 一并处理。
+
+**e2e 签名（修正节必改 4）**：apps-refactor-lib.ts:2153 GenUICard 容器签名
+`rounded-[8px]` → `rounded-lg`，并加 `bg-surface` 排除（TurnCard 回复卡容器同签名，
+不排除则每轮多计 1）；:2057 接口注释与 journeys/README.md:166/169/175 同步。
+内联卡基数不变（仅剔除回复卡本体）；apps-refactor.test.ts 132 pass（差值断言
+用夹具读数，不受基数影响）。重跑清单按修正节，全量泳道/electron:build 留给
+编排方统一跑（本单元只跑 lib 纯函数单测）。
+
+**闸门出图（after-u1-b2/，1440×900，10 场景 × 浅深共 20 张，逐张目检全过）**：
+
+- 对话页 3 场景 + 流式（conversation / chat-turn-card / chat-turn-card-tasks /
+  conversation-streaming 浅深）：回复白卡（暗面抬亮）+ 一条细边无阴影，圆角在
+  刻度上；卡内代码块/页脚/徽章无叠影；用户气泡不变；流式态末行渐隐为流式
+  预览语义（正常态无）。UIO2-01/02/09 基础面成立。
+- **「白底叠白底」重点核查**：GenUICard secondary 按钮（双线去除后只剩
+  shadow-minimal 细线）、ChatTransferRow 两行、DistillSuggestionCard 条目行、
+  GenUI 图例 chips——浅深两态全部靠细线分得开，无叠白（深色靠抬亮面 + 细边）。
+- genui-card 浅深：stat-card/alert/progress/action-buttons 四块型平涂细边正常；
+  按钮 fixture 无 sessionId 呈禁用态（场景注释已写明）。
+- genui-chart 浅深：双系列柱图 + 图例 chips 正常（tooltip 悬停态截图取不到，
+  wrapperClassName=rounded-lg 经类型检查与 recharts 3 透传源码核实）。
+- genui-app-card 浅深：只有头部门可见——`<webview>` 是 Electron 专属元素，
+  无头 Chrome 不渲染画布（320px 体区不出现）；卡片门/头部门细边圆角已可核，
+  应用画布本体留 electron:build/真机验收（与 confirmation.md 既有「隔离实例
+  验收」清单同类）。
+- image-card-stack 浅深：堆叠卡 + 细线边正常（shadow-thin 落地）；场景容器需
+  显式高度（首版塌成条，已加 h-[360px] 重出）。
+- distill-suggestion-card 浅深：条目行/主按钮/全选行细边正常。
+- chat-transfer-row 浅深：awaiting_user 决策行 + done 上传行细线可辨。
+- 已知既有现象（非回归，before-b2 同条件一致）：深色会话图代码区右侧渐隐
+  （Shiki 高亮缺失 + 暗色代码渲染既有表现）；视口底部灰带（capture 工具侧）。
+
+**再生与验证**：scenes.tsx 加 6 场景后哈希更新 + adopt.py --update + 七步链全
+exit 0（基线 44 场景）；`bun run typecheck:all` exit 0；`bun run lint` exit 0；
+i18n 三项 OK；定向测试：chat 364 / markdown 225 / overlay 11 / office 22
+（6 isolated + guard）/ renderer chat 5 / apps-refactor lib 132 / 守卫 ×2
+（ui 侧 2 pass、app-shell 侧 2 pass 89 断言）/ source-baseline tsc exit 0。
+
+## U2 · 输入区（2026-12-21）
+
+**改动**：input/**（13 文件）+ AttachmentPreview + ActiveOptionBadges 共 49 处
+`rounded-[Npx]` → 刻度类（含 ToolbarStatusSlot 的 2 处 `rounded-b-[12px]` →
+`rounded-b-xl`，修正节 D1 方位规则；首提误写 rounded-b-b-xl，复审修正去重）；
+守卫豁免表删去 U2 块（13 行，表剩
+U3/U4/U5 组）。本区无 shadow-[…]/boxShadow 字面量，无需 D2 项；InputContainer
+:276 `shadow-middle/minimal` 细线类不动（Plan 事实锚点 :266/:275/:276 与 HEAD
+一致）。
+
+**出图（after-u2-b2/，chat-input 浅深 2 张）**：InputContainer 容器细边 +
+meta chips（Bug/Priority/Due date）+ 底栏（变更前确认、In Progress、来源
+GitHub API Linear、repo chip、发送键）浅深两态平涂细线正常（UIO2-08 呈现面）。
+
+**再生与验证**：七步链全 exit 0（快照 6c37d8f88，44 场景）；typecheck:all
+exit 0；定向测试：input 65、AttachmentPreview 4+3、ActiveOptionBadges 8、
+守卫 2（豁免表 76 断言）。lint/i18n 见提交前最后一轮全量。
+
+## U3 · 消息流与状态（2026-12-21）
+
+**改动**：ChatDisplay 6 处、AuthRequestCard 2 处、ChatPage:766 1 处、C/ui/**
+27 文件 62 处 `rounded-[Npx]` → 刻度类（共 71 处）；双线 2 处去描边类——
+ChatDisplay:2321「跳到最新」按钮去 `border border-border/60` 与
+`hover:border-border`（保留 shadow-tinted 细线）、:2389 出错气泡去
+`border border-destructive/20`（保留 destructive 色 shadow-tinted）。
+修正节计数勘误核实：ChatDisplay 圆角实为 6 处（非 7）。:2437/:3261 是纯
+border 无 shadow（唯一分隔线），保留不动。守卫豁免表删 U3 块（31 行，表剩
+U4/U5 组）。
+
+**出图**：本单元 Plan 未要求出图；AuthRequestCard 四态（UIO2-07）与出错/
+加载失败/信息气泡（UIO2-06）的真机验收留 acceptance（基线无授权卡场景，
+出错/信息气泡需真实会话状态）。
+
+**再生与验证**：七步链全 exit 0（快照 81d94ab17）；typecheck:all exit 0；
+lint exit 0；i18n 三项 OK；定向测试：ChatDisplay 七个测试文件 51 pass、
+ChatPage 两个 23 pass、client-workbench-style 4 pass、ChatInputZone
+sync-banner 4 pass、守卫 2（豁免表 46 断言）。
+
+## U4 · 面板框架（2026-12-21，两个提交）
+
+**U4a（5cdc67c97）panel-constants**：RADIUS_INNER 10→12、RADIUS_EDGE mac
+14→16（其余平台 8 不变，isMac 分支与内联数字写法保留，7 处调用点不改）。
+理由落码注释：12/16 为 15px 根字号刻度取整；非 mac 改后为 8 与 12 的反差，
+mac 保「边角大于内角」层次。布局测试只引用 PANEL_EDGE_INSET/PANEL_GAP
+（session-list-layout 32 pass、right-pane-layout 41+3 pass、AppShell
+nav-history-split 3 pass）。**Mac/Win/Linux 面板真机图未出**（隔离实例截图
+归编排方统一跑，UIO2-03/13）。
+
+**U4b 本地清理**：会话列表件 4 文件 6 处 rounded（10→xl、14→2xl）；
+D4 三处清字面量——LeftSidebar 头像渐变紫 `linear-gradient(135deg,var(--accent),
+oklch(0.50_0.18_290))` + text-white → `bg-accent text-accent-foreground`；
+SendToWorkspaceDialog 进度描边 `#8B5CF6` → `var(--accent)` 并去双层
+drop-shadow 光晕；FabNewChat 去 `hover:shadow-strong`（保留 resting
+shadow-tinted）。新增源码契约 hardcoded-color-guard.test.ts（2 用例：头像
+无渐变/写死 oklch、描边无 #8B5CF6/139,92,246/drop-shadow）。守卫豁免表删
+U4 块（表剩 U5 组）。
+
+**再生与验证**：七步链全 exit 0（U4a 快照 2ddb334e1、U4b 快照 5cdc67c97）；
+typecheck:all exit 0；lint exit 0；i18n 三项 OK；定向测试：LeftSidebar
+user-menu 3、AppShell shell-compact-gate 3、PanelStackContainer compact-skills 2、
+守卫 2（42 断言）、无写死色契约 2 全绿。浮层轻投影（shadow-modal-small）、
+shadow-panel-focused（多面板聚焦）未动（不变项）。
+
+## U5 · 面板内容（2026-12-21）
+
+**改动**：browser 12 文件 26 处、project-context 18 文件 76 处、right-sidebar 1
+文件 2 处、C/info 7 文件 8 处、ProjectSettingsView 6 处——共 40 文件 110 处
+`rounded-[Npx]` → 刻度类。AssetRow 的强调色内描边（D2 保留项）未动。
+**守卫豁免表清空**（renderer 侧批内全清零；packages/ui 侧 U1 起即空），
+两表均带「保持为空」断言。
+
+**Plan §6 预期内断言更新（非检查让步——类名按 D1 设计变更，Plan 点名三处）**：
+BrowserAreaTabStrip.interaction.isolated.ts:1286 `rounded-[6px]` →
+`rounded-md`、:1376-1377 `rounded-[4px]` → `rounded-sm`（含 not 断言）与
+:1373 注释同步；ProjectFileLibrary.interaction.isolated.ts:1177
+`rounded-[10px]` → `rounded-xl`。ProjectContextViewButtons.isolated.ts:110
+无圆角断言，回归不红。
+
+**再生与验证**：七步链全 exit 0（快照 de6b9c56b）；typecheck:all exit 0；
+lint exit 0；i18n 三项 OK；定向测试：browser 10 文件 168 pass、
+project-context 30 文件 322 pass（ProjectFileLibrary.interaction 在批量
+连跑时出现一次失败，独立复跑与串行三连跑均 0 fail，判为并发环境抖动，
+建议验收泳道关注）；守卫 2（空表 2 断言）。文件/浏览器/来源/成员面板与
+右侧栏平涂细边的真机图（UIO2-04）留隔离实例验收。
+
+## U6 · 体验项（2026-12-21，D6 六处 + 七语言）
+
+按 U0 复核结论（本文件 U0 节）只修渲染层展示标签，排除规则严格执行：
+`**Follow-ups**`（ChatDisplay.follow-ups.ts 落盘标记）与 `Permission denied
+by user.`（pi-agent.ts 拒绝理由）未碰；`ChatDisplay.tsx:992` Branch of …
+（POO-179 落盘会话元数据，修正节列了它与自身规则冲突）**未改，待裁**。
+
+实际修 6 处：
+1. SendToWorkspaceDialog「Cancel」→ `t('common.cancel')`（复用既有键）；
+2. TransferButton「Send / Sending...」→ `sendToWorkspace.sendButton /
+   sendingButton`（新键；TransferButton 是独立组件，补 `useTranslation`——
+   首轮实现漏了它被 typecheck 抓住，修复后重跑全链绿）；
+3. ChatDisplay 压缩横线标签「Conversation Compacted」→
+   `chat.compactedLabel`（新键；落盘的 compaction_complete statusType 未动）；
+4. CodeBlock 代码块语言标签「plain text」→ `chat.codeBlockPlainText`（新键；
+   修正节曾误记「HEAD 未查到」）；
+5. SessionItem 平台徽章提示「Connected to …」→ `session.connectedTo`
+   （新键，pill.label 作 {{platform}} 插值；SessionItem 补 `useTranslation`）；
+6. SessionItem 搜索计数提示「Matches found (…)」→ `session.matchesFoundHint`
+   （新键，next/prev 快捷键插值）。
+
+**i18n**：6 个新键 × 7 语言（en/zh-Hans/ja/de/es/hu/pl）全部补齐；三项检查
+过（parity 4429 键 × 6 翻译语言、sorted、coverage）。中文界面下六处均显
+中文（UIO2-14 的静态面；真机截图留验收）。
+
+**再生与验证**：七步链 + typecheck:all + lint + i18n 三项（严格管道退出码）
+全 OK；定向测试：turn-details-localization 6、markdown 全目录 225、
+ChatDisplay follow-ups/jump-to-latest/source-url-routing 各 13 全绿。
+
+## U7 · 收尾（2026-12-21）
+
+- `docs/client-journey-review/spec.md` 追加 §13.16「对话页与各面板收安静
+  纸面（第 2 批）」：批内零任意值圆角（守卫钉住）、阴影只留细线（双线 5 处
+  去描边）、面板常量 12/16、D4 头像与描边跟主题、D6 六处接 i18n 7 语言、
+  不变项清单与出图索引。绑定哈希更新 + adopt.py --update + 七步链全 OK。
+- ESLint 例外表终态：仅剩 BrowserControls.tsx（聚焦环理由见 U1 偏差 1）与
+  styled-dropdown.test.ts；ImageCardStack 已移出。
+- 台账遗留记录（修正节「其它采纳」）：首页 `C/tab-browser/HomePage.tsx`
+  仍有 44 处任意值圆角（含 13/20px）属第 1 批残留，记台账不改（第 3 批
+  或清理卡处理）。
+- 全量泳道 `scripts/run-test-lanes.sh`、`run-isolated-tests.sh` 全量、
+  `electron:build`（含首屏体积预算）与 12 个 e2e 重跑（poo221、poo402、
+  poo398、poo368、poo304、poo265、poo196、poo359、poo261、poo392-393、
+  poo161、live-admin）按派发要求**留给编排方统一跑**；编码侧每单元已跑
+  所涉目录定向测试 + 再生链 + typecheck:all + lint + i18n 三项。
+- prototype_refresh 两边界检查在最终提交后复核（见 U7 提交说明）。
+
+## 批次终稿摘要（2026-12-21）
+
+提交序列（分支 POO-452/feat/quiet-paper-batch2，基线 617c02ca5）：
+2c707b3b5（U0 欠账）→ 00fb7d024（U0 capture/图/D6 复核）→ 69a00f53a
+（U1）→ 6c37d8f88（U1 再生收尾）→ 81d94ab17（U2）→ 2ddb334e1（U3）→
+5cdc67c97（U4a）→ de6b9c56b（U4b）→ 49246b93f（U5）→ 64e4547ee（U6）→
+U7（本提交）。
+
+出图清单：before-b2/ 12 张（改前对话页 6 场景浅深）；after-u1-b2/ 20 张
+（U1 闸门：对话页 3 + 6 内容块件 + 流式，浅深）；after-u2-b2/ 2 张
+（chat-input 浅深）。逐张目检结论见各单元节。
+
+## 复审修正（2026-12-21，两轮）
+
+第一轮（ca6223bf9 + b239e6ce2）：docx 纸面恢复恒白 `#ffffff`（docx-preview 写死
+黑字，豁免注释随码）、5 处方位类名字母重复去重、TurnCard:2628 注释恢复原词、
+EditPopover 内联 16 → `rounded-2xl`、annotations/lazy 两漏收件收刻度、守卫加
+反向断言；confirmation U1/U2 自述同步与代码一致。深色 office 验证图 capture
+管线无该场景，留隔离实例真机验收。
+
+第二轮守卫加固（复核通过后）：**守卫语义裁决——注释里的旧类名是文字引用，
+不算使用**；剥注释由正则改为 TypeScript 解析器取真实注释区间（字符串/模板串/
+正则字面量/JSX 文本内的 `//`、注释开始符不吞其后真实类名，复核方三条注入探针
+入库为自测），白名单补逻辑方位前缀 s/e/ss/se/es/ee，ui 侧补扫 annotations/lazy
+（两文件第一轮已收刻度）。两豁免表仍为空。

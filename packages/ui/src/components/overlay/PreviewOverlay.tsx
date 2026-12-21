@@ -197,13 +197,13 @@ export function PreviewOverlay({
         if (e.target === e.currentTarget) onClose()
       }}
     >
+      {/* POO-452 B2 (D1): 内联 borderRadius: 16 收到刻度类 rounded-2xl（15px@15px 根字号） */}
       <div
-        className={`flex flex-col ${bgClass} shadow-3xl overflow-hidden smooth-corners`}
+        className={`flex flex-col ${bgClass} shadow-3xl overflow-hidden smooth-corners rounded-2xl`}
         style={{
           width: '90vw',
           maxWidth: OVERLAY_LAYOUT.modalMaxWidth,
           height: `${OVERLAY_LAYOUT.modalMaxHeightPercent}vh`,
-          borderRadius: 16,
         }}
       >
         {header}

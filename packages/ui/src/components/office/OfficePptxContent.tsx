@@ -72,8 +72,9 @@ function ensurePptxFrameStyles(): void {
     '  position: relative;',
     '  margin: 0 auto 16px;',
     '  overflow: hidden;',
-    '  background: #ffffff;',
-    '  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);',
+    /* POO-452 B2 (D2): 真阴影退 1px 细线（shadow-thin 等值），写死白底/石板灰改令牌色跟主题走 */
+    '  background: var(--surface);',
+    '  box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), 0.06);',
     '}',
   ].join('\n')
   document.head.appendChild(style)

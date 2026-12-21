@@ -31,6 +31,22 @@
 @source '../../../../../../apps/electron/src/renderer/lib/__tests__/client-workbench-style.test.ts';
 @source '../../../../../../packages/shared/src/config/__tests__/theme-muted-contrast.test.ts';
 @source '../../../../../../packages/ui/src/styles/index.css';
+/* POO-452 B2 U0 债务清偿: same WATCH-prefix-but-never-consumed gap, this time
+   for the auto-update trio the POO-391 merge touched (main/auto-update.ts plus
+   its two isolated regression tests). No scene imports them, so build.py's
+   input fingerprint never saw their edits and prototype_refresh reported the
+   paths as unreviewed-input-changes. Registered per file, not per directory:
+   main/__tests__/ holds dozens of baseline-unconsumed tests. */
+@source '../../../../../../apps/electron/src/main/auto-update.ts';
+@source '../../../../../../apps/electron/src/main/__tests__/auto-update-toggle.isolated.ts';
+@source '../../../../../../apps/electron/src/main/__tests__/auto-update-import-fresh-home.isolated.ts';
+/* POO-452 B2 U1 债务: U1 触碰的三个 WATCH 覆盖却无场景消费的路径（e2e 旅程
+   文档/读数库与 packages/ui 的 ESLint 配置——后者决定 no-nonstandard-shadows
+   白名单，本身就是设计输入）。Register per file: e2e/journeys 与 config 根
+   目录各含大量基线不消费的文件。 */
+@source '../../../../../../apps/electron/e2e/live-admin/journeys/README.md';
+@source '../../../../../../apps/electron/e2e/live-admin/journeys/apps-refactor-lib.ts';
+@source '../../../../../../packages/ui/eslint.config.mjs';
 
 /* Browsing-shell override, scoped to this baseline document only.
    The renderer ships `overflow: hidden` on html/body because the Electron
