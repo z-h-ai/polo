@@ -144,7 +144,7 @@ describe('TopBar strip tabs carry stable identifiers (POO-339)', () => {
     const activeStripTab = document.querySelector('[data-testid="topbar-tab"][data-active="true"]')!
     expect(activeStripTab.className).toContain('bg-background')
     expect(activeStripTab.className).toContain('shadow-minimal')
-    for (const inactive of document.querySelectorAll('[data-testid="topbar-tab"][data-active="false"]')) {
+    for (const inactive of Array.from(document.querySelectorAll<HTMLElement>('[data-testid="topbar-tab"][data-active="false"]'))) {
       expect(inactive.className).not.toContain('shadow-minimal')
     }
     cleanup()

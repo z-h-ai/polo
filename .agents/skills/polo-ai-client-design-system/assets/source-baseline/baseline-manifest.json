@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "bc0c394e5661a8749758e6d69aca096047e10061e3b9000552599dcd1055566e",
+  "input_fingerprint": "c4264295a8f4173cfe55227ad0c3602a7434a44faba65af8fdf304d55a0ab2e8",
   "inputs": {
     "lockfiles": {
       "bun.lock": "91e9f1f84f2c42ef53c7716a2d60d3771fe1c2d12fe294593234e4a8490e191d",
@@ -486,7 +486,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.product-space-menu.isolated.ts": "6c90a36630f9f601953d60d609dfb7cd95aeec12607d2fc843ba0129e3262786",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.settings-navigation.isolated.ts": "54335f7dcb55b3ebd3b28246177feecedb6aa9fb329db121b0038b274ad7a912",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-reactivate.interaction.isolated.ts": "0800992a231a6d90360e123f679220f36753d4ef62da03a955163fd9a276bbbb",
-      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-strip-testids.isolated.ts": "1e76b423777f2e8f876d79284005f674932789aef88144b69c55d68bfdcd6e28",
+      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-strip-testids.isolated.ts": "9f1fc366fc71ea4112cfb9e8d03108b0bc07409c0c84c9a8f7bca8062f7f49ae",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.view-controls.isolated.ts": "064be8bb3cd41efcfbd344468f5a51cd1677edc027f2eb4fc21f6694a1a32e15",
       "apps/electron/src/renderer/components/app-shell/__tests__/UserMessageBubble.folder.test.tsx": "fd0ecde353d417fb9d14040af5dde64766b5ffa86fd9c5ac9e5b7390442bdbb0",
       "apps/electron/src/renderer/components/app-shell/__tests__/billing-refresh-banner.isolated.ts": "14b0e8219444bce900caac79f4624a41d80d11c6e98bd0ccc12719cc62b82193",
@@ -1868,8 +1868,10 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "3ca8055ddb9bf120700320a21ea51d3d7e4e6dad",
-    "head_dirty": [],
+    "head": "dd2f279e3c3263157fe3d8a480e9162bcd2ceaea",
+    "head_dirty": [
+      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.tab-strip-testids.isolated.ts"
+    ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
