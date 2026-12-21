@@ -23,6 +23,11 @@ export const RPC_CHANNELS = {
     MARK_ALL_READ: 'sessions:markAllRead',
     UNREAD_SUMMARY_CHANGED: 'sessions:unreadSummaryChanged',
     CREATE: 'sessions:create',
+    // POO-438: the renderer's project new-conversation page asks the local
+    // server to pre-spawn ONE managed-desktop assistant subprocess so the
+    // first send can adopt it. No payload, no result data — best-effort by
+    // contract (every failure is swallowed server-side).
+    PREWARM_AGENT: 'sessions:prewarmAgent',
     CREATE_EDIT_POPOVER_SESSION: 'sessions:createEditPopoverSession',
     DELETE: 'sessions:delete',
     GET_MESSAGES: 'sessions:getMessages',

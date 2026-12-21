@@ -5,21 +5,16 @@
  * Extracted here to avoid circular imports between pi-agent.ts and event-adapter.ts.
  */
 
-import type { ThinkingLevel as PiThinkingLevel } from '@mariozechner/pi-agent-core';
-import type { ThinkingLevel } from '../../thinking-levels.ts';
-
 /**
- * Map Polo AI's {@link ThinkingLevel} to Pi's `ThinkingLevel`.
+ * Map Polo AI's `ThinkingLevel` to Pi's `ThinkingLevel`.
  * Pi's ceiling is `xhigh`; Polo AI's `max` saturates there.
+ *
+ * POO-435 (review R4/F1): the constant itself lives in the zero-runtime-import
+ * leaf module `thinking-levels.ts` so the Host LLM worker path can resolve it
+ * without importing THIS module (poison-listed by `host-bootstrap.test.ts`).
+ * Re-exported here for the session path — the export shape is unchanged.
  */
-export const THINKING_TO_PI: Record<ThinkingLevel, PiThinkingLevel> = {
-  off: 'off',
-  low: 'low',
-  medium: 'medium',
-  high: 'high',
-  xhigh: 'xhigh',
-  max: 'xhigh',
-};
+export { THINKING_TO_PI } from '../../thinking-levels.ts';
 
 /**
  * Map Pi SDK lowercase tool names to PascalCase names used by our permission system.

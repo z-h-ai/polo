@@ -54,6 +54,24 @@ describe('buildBackendRuntimeSignature', () => {
     expect(disabled).not.toBe(enabled)
   })
 
+  it('changes when only a model thinkingFamily changes (review L1)', () => {
+    const detected = sig({
+      ...baseCompat,
+      models: [{ id: 'gemma', supportsImages: true } as never],
+    })
+    const explicitFamily = sig({
+      ...baseCompat,
+      models: [{ id: 'gemma', supportsImages: true, thinkingFamily: 'deepseek' } as never],
+    })
+    const otherFamily = sig({
+      ...baseCompat,
+      models: [{ id: 'gemma', supportsImages: true, thinkingFamily: 'glm' } as never],
+    })
+
+    expect(explicitFamily).not.toBe(detected)
+    expect(otherFamily).not.toBe(explicitFamily)
+  })
+
   it('ignores non-runtime metadata such as lastUsedAt', () => {
     expect(sig({ ...baseCompat, lastUsedAt: 1 })).toBe(sig({ ...baseCompat, lastUsedAt: 2 }))
   })

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { parseThinkingPolicy } from '../agent/thinking-levels.ts'
 export {
   CreatorArtifactCapabilitySchema,
   CreatorArtifactCatalogPageSchema,
@@ -126,6 +127,17 @@ export const SendPhoneAuthCodeResponseSchema = z.object({
 export const SetAdminPasswordResponseSchema = z.object({
   success: z.literal(true),
 })
+
+/**
+ * POO-435 / POL-398: the optional top-level `thinkingPolicy` field on the
+ * llm-connections response. LENIENT BY CONTRACT: anything that is not a
+ * well-formed v1 policy parses as `undefined` ("no policy"), never a throw —
+ * the single validation logic lives in `parseThinkingPolicy` so the wire
+ * schema and the session resolution layer cannot drift.
+ */
+export const thinkingPolicySchema = z
+  .custom<Parameters<typeof parseThinkingPolicy>[0]>(value => parseThinkingPolicy(value) !== undefined)
+  .transform(value => parseThinkingPolicy(value)!)
 
 const entityId = AdminEntityIdSchema
 const organizationDate = z.string().datetime({ offset: true })

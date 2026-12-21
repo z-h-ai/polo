@@ -1834,3 +1834,92 @@ describe('ProjectConversationEmptyState compute-selection prefetch (POO-415)', (
   })
 })
 
+
+// ============================================================================
+// POO-438: the prewarm trigger is gated to the managed-desktop shape.
+// Final arbitration: the PRODUCTION managed connection is pi_compat + a
+// gateway customEndpoint + managedBy 'admin' — so `managedBy` (not
+// `customEndpoint`) is the user-endpoint signal, and the production shape
+// MUST trigger. Pins the Bedrock exclusion (review low) and the non-managed
+// user custom endpoint exclusion. The renderer is the trigger gate; the
+// server re-checks the shape and the fingerprint before any adoption.
+// ============================================================================
+describe('POO-438: the prewarm trigger fires only for the managed-desktop shape', () => {
+  /** A harness with the pm/prompt stubs (same as makeHarness) plus a
+   *  counted `prewarmAgent` — the observable of the trigger. */
+  function makePrewarmHarness(): { prewarmCalls: number } {
+    const calls = { prewarmCalls: 0 }
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pmListProjectMembers: async () => ({
+          contractVersion: 'poo205-contract-r1',
+          projectId: ACTIVE_PROJECT.projectId,
+          members: [],
+        }),
+        pmListOrganizationColleagues: async () => ({
+          contractVersion: 'poo205-contract-r1',
+          organizationEnterpriseId: SCOPE.enterpriseId,
+          colleagues: [],
+        }),
+        pcSearchAssets: async () => [],
+        ppromptList: async () => ({
+          contractVersion: 1,
+          projectId: ACTIVE_PROJECT.projectId,
+          revision: 'r-prewarm',
+          canReview: false,
+          prompts: [],
+        }),
+        adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
+        prewarmAgent: async () => { calls.prewarmCalls += 1 },
+      },
+    })
+    return calls
+  }
+
+  // The PRODUCTION managed shape (final arbitration): the Polo Admin gateway
+  // wire sample through the sync transform — pi_compat + customEndpoint
+  // openai-completions + managedBy 'admin' retained.
+  const managedConnection = (extra: Record<string, unknown> = {}) => ({
+    slug: 'eff-conn', name: 'Effective',
+    providerType: 'pi_compat', authType: 'api_key_with_endpoint',
+    baseUrl: 'https://gateway.fixture.invalid/v1',
+    customEndpoint: { api: 'openai-completions' },
+    defaultModel: 'unit-main', managedBy: 'admin', createdAt: 1,
+    isAuthenticated: true,
+    ...extra,
+  })
+
+  it('托管网关：the production managed connection (admin + gateway customEndpoint) fires exactly one prewarm', async () => {
+    const calls = makePrewarmHarness()
+    renderEmptyState({ onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false, llmConnections: [managedConnection()] })
+    // Before the final-arbitration fix this stayed at 0: `!customEndpoint`
+    // excluded the production gateway shape, so the IPC never fired.
+    await waitFor(() => expect(calls.prewarmCalls).toBe(1))
+    await act(async () => {})
+    // Re-fires are cheap no-ops server-side; the renderer still only fires
+    // per eligibility change, not per render.
+    expect(calls.prewarmCalls).toBe(1)
+  })
+
+  it('用户自定义端点：a non-managed USER custom endpoint does NOT prewarm', async () => {
+    const calls = makePrewarmHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false,
+      llmConnections: [managedConnection({ managedBy: undefined, customEndpoint: { api: 'anthropic-messages' } })],
+    })
+    await act(async () => {})
+    expect(calls.prewarmCalls).toBe(0)
+  })
+
+  it('Bedrock：a bedrock effective connection does NOT prewarm (review low)', async () => {
+    const calls = makePrewarmHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {}, filePreview: null, filePreviewVisible: false,
+      // Production managed Bedrock is providerType 'pi' with no gateway endpoint.
+      llmConnections: [managedConnection({ providerType: 'pi', customEndpoint: undefined, piAuthProvider: 'amazon-bedrock' })],
+    })
+    await act(async () => {})
+    expect(calls.prewarmCalls).toBe(0)
+  })
+})

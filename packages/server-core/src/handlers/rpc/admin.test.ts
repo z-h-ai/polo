@@ -444,6 +444,7 @@ const configState: {
   generativeUiRemoteCapability?: unknown
   webAppArtifactPolicy?: unknown
   browserFastDeciderEnabled?: boolean
+  thinkingPolicy?: unknown
 } = {
   adminUrl: 'https://admin.example.com',
   adminConfigVersion: undefined,
@@ -452,7 +453,12 @@ const configState: {
   generativeUiRemoteCapability: undefined,
   webAppArtifactPolicy: undefined,
   browserFastDeciderEnabled: undefined,
+  thinkingPolicy: undefined,
 }
+
+// POO-435: exposed so tests can observe the thinking-policy re-resolution
+// hook the sync fires on the session manager.
+const harnessSessionManager: { applyThinkingPolicyChange?: () => void } = {}
 
 const managerState: {
   tokens: StoredTokens | null
@@ -624,6 +630,11 @@ mock.module('@polo-ai/shared/config', () => ({
   setBrowserFastDeciderEnabled: (enabled: boolean) => {
     configState.browserFastDeciderEnabled = enabled
   },
+  // POO-435: the backend thinking policy sync lands here the same way.
+  getAdminThinkingPolicy: () => configState.thinkingPolicy,
+  setAdminThinkingPolicy: (policy: unknown) => {
+    configState.thinkingPolicy = policy
+  },
 }))
 
 mock.module('@polo-ai/shared/credentials', () => ({
@@ -671,7 +682,7 @@ function createHarness() {
     },
   }
   const deps = {
-    sessionManager: {} as HandlerDeps['sessionManager'],
+    sessionManager: harnessSessionManager as HandlerDeps['sessionManager'],
     oauthFlowStore: {} as HandlerDeps['oauthFlowStore'],
     platform: {
       appRootPath: '/',
@@ -795,6 +806,8 @@ beforeEach(() => {
   configState.generativeUiRemoteCapability = undefined
   configState.webAppArtifactPolicy = undefined
   configState.browserFastDeciderEnabled = undefined
+  configState.thinkingPolicy = undefined
+  delete harnessSessionManager.applyThinkingPolicyChange
   managerState.tokens = null
   managerState.llmApiKeys = new Map()
   managerState.deletedCredentialSlugs = []
@@ -2170,6 +2183,190 @@ describe('registerAdminHandlers', () => {
 
     expect(result).toMatchObject({ success: true })
     expect(configState.browserFastDeciderEnabled).toBe(true)
+  })
+
+  it('persists a valid thinkingPolicy from the sync response (POO-435)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: {
+        version: 1,
+        defaultLevel: 'max',
+        models: { 'deepseek-flash': 'xhigh' },
+        callerOverride: 'allowed',
+        callerAllowedLevels: ['low', 'max'],
+      },
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true })
+    expect(configState.thinkingPolicy).toEqual({
+      version: 1,
+      defaultLevel: 'max',
+      models: { 'deepseek-flash': 'xhigh' },
+      callerOverride: 'allowed',
+      callerAllowedLevels: ['low', 'max'],
+    })
+  })
+
+  it('treats an invalid thinkingPolicy as no policy and clears the stored value (POO-435)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    configState.thinkingPolicy = { version: 1, defaultLevel: 'high' }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      // Wrong version — the whole policy counts as absent (THK-06 rollback).
+      thinkingPolicy: { version: 2, defaultLevel: 'low' },
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true })
+    expect(configState.thinkingPolicy).toBeUndefined()
+  })
+
+  it('fires the session manager thinking-policy re-resolution only when the policy changed (POO-435)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    const policy = { version: 1, defaultLevel: 'high' }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: policy,
+    })
+    const reapply = jest.fn()
+    harnessSessionManager.applyThinkingPolicyChange = reapply
+    const { syncConnections } = createHarness()
+
+    // First sync: no stored policy -> policy — changed, must fire.
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(reapply).toHaveBeenCalledTimes(1)
+
+    // Second sync with the identical policy — unchanged, must not fire.
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(reapply).toHaveBeenCalledTimes(1)
+
+    // Third sync without the field — policy rolled back to "no policy",
+    // changed again, must fire (THK-06).
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+    })
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(reapply).toHaveBeenCalledTimes(2)
+  })
+
+  it('a throwing thinking-policy re-resolution never fails the sync (POO-435)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: { version: 1, defaultLevel: 'high' },
+    })
+    harnessSessionManager.applyThinkingPolicyChange = () => {
+      throw new Error('reapply exploded')
+    }
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(result).toMatchObject({ success: true })
+    expect(configState.thinkingPolicy).toEqual({ version: 1, defaultLevel: 'high' })
+  })
+
+  it('the start-up VALIDATE sync carries deps so a changed policy re-resolves sessions (POO-435 review M2)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    // Stored config version differs from the validate verdict → the validate
+    // path runs syncAdminConnections. It must receive deps so the committed
+    // policy reaches applyThinkingPolicyChange (review M2: previously the
+    // recompute never fired on the login/start-up path).
+    configState.adminConfigVersion = 'config-v0'
+    adminClientBehavior.validate = async () => ({
+      valid: true,
+      configVersion: 'config-v1',
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Admin User',
+        role: 'admin',
+        groupIds: [],
+      },
+    })
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: { version: 1, defaultLevel: 'high' },
+    })
+    const reapply = jest.fn()
+    harnessSessionManager.applyThinkingPolicyChange = reapply
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ loggedIn: true })
+    expect(configState.thinkingPolicy).toEqual({ version: 1, defaultLevel: 'high' })
+    expect(reapply).toHaveBeenCalledTimes(1)
+  })
+
+  it('the post-login (account replacement) sync carries deps so a changed policy re-resolves sessions (POO-435 review M2)', async () => {
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      thinkingPolicy: { version: 1, defaultLevel: 'high' },
+    })
+    const reapply = jest.fn()
+    harnessSessionManager.applyThinkingPolicyChange = reapply
+    const { login } = createHarness()
+
+    const result = await login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+
+    expect(result).toMatchObject({ success: true })
+    expect(configState.thinkingPolicy).toEqual({ version: 1, defaultLevel: 'high' })
+    expect(reapply).toHaveBeenCalledTimes(1)
   })
 
   it('treats an absent browserFastDecider field as enabled during sync', async () => {

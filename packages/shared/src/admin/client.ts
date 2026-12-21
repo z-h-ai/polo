@@ -429,7 +429,10 @@ import {
   CONSOLE_HANDOFF_ERROR_CODES,
   type ClientErrorEventPayload,
   type ClientErrorsReceipt,
+  type ClientTimingRecord,
+  type ClientTimingsReceipt,
   type SupportReportRateLimitWindow,
+  CLIENT_TIMINGS_PATH,
 } from './types.ts';
 import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
 import { buildAdminDeviceIdentityHeaders } from '../device-identity.ts';
@@ -654,6 +657,13 @@ const CLIENT_ERRORS_RECEIPT_SCHEMA = z.object({
   rejected: z.number(),
 }).passthrough();
 
+// POO-437: the 202 body of `POST /api/client-timings` — the same two-count
+// shape, so the reading discipline above carries over unchanged.
+const CLIENT_TIMINGS_RECEIPT_SCHEMA = z.object({
+  accepted: z.number(),
+  rejected: z.number(),
+}).passthrough();
+
 /**
  * Login consumption boundary declared to Polo Admin via the `x-client`
  * header. POO-77 V1 acceptance (API-AUTH-01a / API-AUTH-01a-CLIENT-BOUNDARY):
@@ -839,6 +849,17 @@ export function setAdminClientIdentity(identity: AdminClientIdentity | null): bo
   }
   adminClientIdentity = { version: identity.version, os: identity.os, arch: identity.arch };
   return true;
+}
+
+/**
+ * POO-437: the injected process identity, `null` until
+ * `setAdminClientIdentity` ran (the desktop main process injects it at
+ * startup). Consumers that stamp records with the app version and platform —
+ * the per-turn timing records — read this instead of re-deriving the
+ * version; a `null` here is the signal that this runtime records nothing.
+ */
+export function getAdminClientIdentity(): AdminClientIdentity | null {
+  return adminClientIdentity;
 }
 
 /** `null` when the identity is acceptable, otherwise the segment class the
@@ -1410,6 +1431,32 @@ export class AdminClient {
     const parsed = CLIENT_ERRORS_RECEIPT_SCHEMA.safeParse(response);
     if (!parsed.success) {
       throw new AdminError('Admin client-errors response is invalid', 'SERVER_ERROR');
+    }
+    return parsed.data;
+  }
+
+  /**
+   * POO-437: upload per-turn timing records to polo-admin's lightweight
+   * `POST /api/client-timings` — deliberately NOT the client-errors endpoint,
+   * which groups and rate-limits by error signature and is the wrong home for
+   * routine statistics. The records carry durations, counts and enum values
+   * only (validated against the diagnostics whitelist before they were
+   * queued); they are not account-bound, so like `submitClientErrors` this
+   * goes out anonymously with `redirect: 'manual'` — following a redirect
+   * could carry the batch to another origin. The answer is a 202 count pair;
+   * anything else fails as an ordinary AdminError — in particular a 404 from
+   * an admin that predates the timings endpoint is the caller's signal to
+   * back off, not an error to surface.
+   */
+  async submitClientTimings(records: readonly ClientTimingRecord[]): Promise<ClientTimingsReceipt> {
+    const response = await this.request<unknown>(CLIENT_TIMINGS_PATH, {
+      method: 'POST',
+      body: { records },
+      redirect: 'manual',
+    });
+    const parsed = CLIENT_TIMINGS_RECEIPT_SCHEMA.safeParse(response);
+    if (!parsed.success) {
+      throw new AdminError('Admin client-timings response is invalid', 'SERVER_ERROR');
     }
     return parsed.data;
   }
