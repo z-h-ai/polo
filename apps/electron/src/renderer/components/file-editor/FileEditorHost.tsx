@@ -20,10 +20,16 @@ export interface FileEditorHostProps {
    * optional argument).
    */
   onSendInstruction?: FileEditorSendBridge
+  /**
+   * U8: resolve a session at SEND time — the project-file overlay (no
+   * conversation bound) creates a visible ordinary session through the
+   * shell's onCreateSession before the first send.
+   */
+  resolveSessionId?: () => Promise<string | null> | string | null
   children?: ReactNode
 }
 
-export function FileEditorHost({ options, onSendInstruction, children }: FileEditorHostProps) {
-  const controller = useFileEditor(options, { onSendInstruction })
+export function FileEditorHost({ options, onSendInstruction, resolveSessionId, children }: FileEditorHostProps) {
+  const controller = useFileEditor(options, { onSendInstruction, resolveSessionId })
   return <FileEditorContextProvider value={controller}>{children}</FileEditorContextProvider>
 }

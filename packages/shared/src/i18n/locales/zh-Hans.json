@@ -1326,6 +1326,7 @@
   "fileEditor.history.title": "历史版本",
   "fileEditor.input.answerPlaceholder": "回答助手…",
   "fileEditor.input.placeholder": "想让助手怎么改这里…",
+  "fileEditor.input.send": "发送",
   "fileEditor.lease.heldByOther": "{{name}} 正在编辑",
   "fileEditor.lease.heldByOtherGeneric": "有人正在编辑",
   "fileEditor.lease.interrupted": "{{name}} 的编辑已中断",

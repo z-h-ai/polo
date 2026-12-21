@@ -1332,6 +1332,7 @@
   "fileEditor.history.title": "Historia wersji",
   "fileEditor.input.answerPlaceholder": "Odpowiedz asystentowi…",
   "fileEditor.input.placeholder": "Powiedz asystentowi, jak to zmienić…",
+  "fileEditor.input.send": "Wyślij",
   "fileEditor.lease.heldByOther": "{{name}} właśnie edytuje",
   "fileEditor.lease.heldByOtherGeneric": "Ktoś właśnie edytuje",
   "fileEditor.lease.interrupted": "Edytowanie przez {{name}} zostało przerwane",

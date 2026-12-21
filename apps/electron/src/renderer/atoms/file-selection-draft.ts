@@ -15,3 +15,13 @@ import type { FileSelectionReference } from '@polo-ai/shared/protocol'
 export const fileSelectionDraftRefsAtomFamily = atomFamily((_sessionId: string) =>
   atom<FileSelectionReference[]>([]),
 )
+
+/**
+ * POO-450 (U8): the file-edit TARGET of a composer handoff (the mini input's
+ * selection moved into the main composer — 点击主输入框带入引用). The send's
+ * 8th parameter wraps it (`fileEdit: { target }`) alongside the reference
+ * snapshots; App clears it with the refs when the send lands.
+ */
+export const fileSelectionDraftTargetAtomFamily = atomFamily((_sessionId: string) =>
+  atom<import('@/components/file-editor/pending-handoff').FileEditHandoffTarget | null>(null),
+)

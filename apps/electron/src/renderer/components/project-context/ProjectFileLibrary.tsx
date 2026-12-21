@@ -1715,6 +1715,21 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
             state={preview.state}
             tooLarge={preview.tooLarge}
             sizeBytes={preview.sizeBytes}
+            // POO-450 (U8): the 指着说 mount binds the asset's identity +
+            // lifecycle verdicts; with no conversation bound on this overlay
+            // the first send creates a visible session in this workspace.
+            project={{
+              productSpaceId: scopeRef.current.productSpaceId,
+              projectId: scopeRef.current.projectId,
+              assetId: preview.asset.id,
+            }}
+            fileEditorPolicy={{
+              projectPolicy: {
+                assetStatus: preview.asset.status,
+                trashedAt: preview.asset.trashedAt ?? null,
+              },
+              workspaceId: scopeRef.current.workspaceId,
+            }}
             isDark={isDark}
             onClose={() => setPreview(null)}
           />

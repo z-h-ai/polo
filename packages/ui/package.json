@@ -25,6 +25,7 @@
     "./ui/select": "./src/components/ui/Select.tsx",
     "./ui/option-select": "./src/components/ui/OptionSelect.tsx",
     "./ui/checkbox": "./src/components/ui/Checkbox.tsx",
+    "./file-editor": "./src/components/file-editor/index.ts",
     "./tiptap": "./src/tiptap.ts"
   },
   "dependencies": {

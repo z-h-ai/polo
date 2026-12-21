@@ -26,6 +26,7 @@ import { sendFileEditInstruction } from './send-instruction'
 import type { FileEditorSendBridge } from './send-instruction'
 import type { FileEditInstructionTarget } from './build-instruction'
 import type { FileEditorFormat, FileSelection } from './file-selection'
+import type { FileSelectionAnchorHint } from '@polo-ai/ui/file-editor'
 
 /** What a mount point (U8) provides to FileEditorHost. */
 export interface FileEditorMountOptions {
@@ -66,13 +67,36 @@ export interface FileEditorController {
    * `requestForDirectEdit()`, point-and-say acquires inside `sendInstruction`.
    */
   lease: EditLeaseController
+  /** U8: mount identity — the FileSelection every adapter emits carries it. */
+  realPath: string
+  fileName: string
+  /** U8: the capability verdict the viewer adapters gate on. */
+  selectionAllowed: boolean
+  /**
+   * U8: the live captured selection (null = none). The viewer adapters write
+   * it through `setSelection`; the mini input renders from it and sends with
+   * it; Esc clears it.
+   */
+  currentSelection: FileSelection | null
+  /** Bumped on every selection set/clear — stale-closure guard for adapters. */
+  selectionVersion: number
+  /** The anchor hint of the live selection (where the card sits). */
+  selectionAnchor: FileSelectionAnchorHint | null
+  /** Capture a selection (viewer adapters; opt-in — no context, no writes). */
+  setSelection(selection: FileSelection, hint?: FileSelectionAnchorHint): void
+  /** Drop the live selection (adapter teardown / Esc / after handoff). */
+  clearSelection(): void
   /** Current serialized editor content (registry truth, not React state). */
   getContent(): string | null
   /** Feed new serialized content — dirties the file and drives autosave. */
   setContent(content: string): void
   /** Write immediately (bypasses the 1s debounce). */
   flushSave(): Promise<void>
-  /** Point-and-say send (throws without a sessionId — U8 binds one first). */
+  /**
+   * Point-and-say send. With no bound session, the mount's `resolveSessionId`
+   * hook (U8: the project-file overlay's onCreateSession flow) binds one
+   * first; without either, this throws.
+   */
   sendInstruction(input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }): Promise<void>
 }
 
@@ -102,12 +126,20 @@ function describeToInfo(result: Extract<FileEditResponse, { op: 'describe' }>['r
 export interface UseFileEditorHooks {
   /** Send bridge from the mount point (U8 wires the shell context). */
   onSendInstruction?: FileEditorSendBridge
+  /**
+   * U8: resolve a session at SEND time — the project-file overlay mounts with
+   * no conversation and creates one through the shell's onCreateSession on
+   * the first point-and-say (the new session is a visible ordinary session).
+   */
+  resolveSessionId?: () => Promise<string | null> | string | null
 }
 
 export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEditorHooks = {}): FileEditorController {
   const { realPath, fileName, format, project, projectPolicy, planMode, officeRenderFallback } = options
   const onSendInstructionRef = useRef(hooks.onSendInstruction)
   onSendInstructionRef.current = hooks.onSendInstruction
+  const resolveSessionIdRef = useRef(hooks.resolveSessionId)
+  resolveSessionIdRef.current = hooks.resolveSessionId
 
   // Register + bridge + initial load. realPath is the only dependency that
   // re-runs this: the rest of the options are stable per mount point.
@@ -226,6 +258,27 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
 
   const flushSave = useCallback(() => flushEditorSave(realPath), [realPath])
 
+  // ── U8: the live selection ────────────────────────────────────────────
+  const [selectionState, setSelectionState] = useState<{
+    selection: FileSelection | null
+    hint: FileSelectionAnchorHint | null
+    version: number
+  }>(() => ({ selection: null, hint: null, version: 0 }))
+  const setSelection = useCallback((selection: FileSelection, hint?: FileSelectionAnchorHint) => {
+    setSelectionState((previous) => ({
+      selection,
+      hint: hint ?? null,
+      version: previous.version + 1,
+    }))
+  }, [])
+  const clearSelection = useCallback(() => {
+    setSelectionState((previous) => (
+      previous.selection === null
+        ? previous
+        : { selection: null, hint: null, version: previous.version + 1 }
+    ))
+  }, [])
+
   const sendInstruction = useCallback(async (input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }) => {
     const send = onSendInstructionRef.current
     if (!send) throw new Error('file-editor: no send bridge wired on this FileEditorHost')
@@ -238,8 +291,14 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
       fileName: options.fileName,
       ...(options.project ? { project: options.project } : {}),
     }
+    // U8: no bound conversation (the project-file overlay) — the mount's
+    // resolveSessionId binds one (shell onCreateSession) before the send.
+    let sessionId = options.sessionId ?? ''
+    if (!sessionId && resolveSessionIdRef.current) {
+      sessionId = (await resolveSessionIdRef.current()) ?? ''
+    }
     await sendFileEditInstruction({
-      sessionId: options.sessionId ?? '',
+      sessionId,
       target,
       selection: input.selection ?? null,
       userText: input.userText,
@@ -248,7 +307,26 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
   }, [options.realPath, options.fileName, options.project, options.sessionId, lease])
 
   const status: FileEditorController['status'] = snapshot?.loaded ? 'ready' : 'loading'
-  return { options, policy, snapshot, status, lease, getContent, setContent, flushSave, sendInstruction }
+  return {
+    options,
+    policy,
+    snapshot,
+    status,
+    lease,
+    // U8 adapter identity (the FileEditorViewerController slice).
+    realPath: options.realPath,
+    fileName: options.fileName,
+    selectionAllowed: policy.selectionAllowed,
+    currentSelection: selectionState.selection,
+    selectionVersion: selectionState.version,
+    selectionAnchor: selectionState.hint,
+    setSelection,
+    clearSelection,
+    getContent,
+    setContent,
+    flushSave,
+    sendInstruction,
+  }
 }
 
 function useRegistrySnapshot(realPath: string): FileEditorRegistrySnapshot | null {

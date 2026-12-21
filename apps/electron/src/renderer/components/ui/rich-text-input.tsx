@@ -830,6 +830,10 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
           ref={divRef}
           contentEditable={!disabled}
           suppressContentEditableWarning
+          // POO-450 U8: the composer-focus marker — the file editor's mini
+          // input handoff (点击主输入框带入引用) recognizes the main input
+          // through this attribute. Pure marker, no behavior.
+          data-composer-input="true"
           tabIndex={disabled ? -1 : 0}
           className={cn(
             'outline-none text-sm whitespace-pre-wrap break-words',

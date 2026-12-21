@@ -27,6 +27,7 @@ import { ChevronLeft, ChevronRight, FileText, ListTree, RotateCw } from 'lucide-
 import { FullscreenOverlayBaseHeader } from '../overlay/FullscreenOverlayBaseHeader'
 import { OverlayErrorBanner } from '../overlay/OverlayErrorBanner'
 import { ZoomControl } from '../overlay/ZoomControl'
+import { truncateFileSelectionText, useOptionalFileEditorViewerContext } from '../file-editor'
 import { useViewerViewState, useUpdateViewerViewState } from '../../context/viewer-state'
 import { flattenPdfOutline, computeActiveOutlineIndices, type PdfOutlineEntry } from './pdf-outline'
 import {
@@ -80,6 +81,16 @@ export function PdfPagedViewer({
 }: PdfPagedViewerProps) {
   const { t } = useTranslation()
   // theme rides the props for viewer-host symmetry; the canvas chrome is theme-agnostic.
+
+  // ── POO-450 U8: the selection adapter (opt-in) ──────────────────────────
+  // PDF is reference-only (mechanism 1): a text-layer selection reduces to
+  // `{ kind: 'pdf', pageNumber }` + the selected words — the assistant forks
+  // a NEW file and the original stays put. Without a FileEditorHost above
+  // this stays inert — zero extra DOM (UEE-33).
+  const editorContext = useOptionalFileEditorViewerContext()
+  const selectionEnabled = !!editorContext && editorContext.selectionAllowed
+  const editorContextRef = useRef(editorContext)
+  editorContextRef.current = editorContext
 
   // ── persisted viewer state (restore on mount, write on change) ────────
   const savedState = useViewerViewState()
@@ -211,6 +222,44 @@ export function PdfPagedViewer({
   useEffect(() => {
     updateViewerState({ pageNumber })
   }, [pageNumber, updateViewerState])
+
+  // ── POO-450 U8: the text-layer selection → reference anchor ────────────
+  // One page renders at a time, so any non-collapsed selection inside the
+  // scroller IS the current page's selection. Selecting elsewhere (the mini
+  // input, the composer) collapses the DOCUMENT selection and is ignored —
+  // the captured reference survives until Esc/teardown.
+  useEffect(() => {
+    if (!selectionEnabled) return
+    const onSelectionChange = () => {
+      const editor = editorContextRef.current
+      const scroller = scrollRef.current
+      if (!editor || !scroller) return
+      const domSelection = window.getSelection()
+      if (!domSelection || domSelection.isCollapsed || domSelection.rangeCount === 0) return
+      const range = domSelection.getRangeAt(0)
+      const startNode = range.startContainer
+      const startElement = startNode instanceof Element ? startNode : startNode.parentElement
+      if (!startElement || !scroller.contains(startElement)) return
+      const selectedText = domSelection.toString()
+      if (!selectedText.trim()) return
+      const clipped = truncateFileSelectionText(selectedText)
+      const pageEl = startElement.closest('.pdf-page')
+      editor.setSelection({
+        realPath: editor.realPath,
+        fileName: editor.fileName,
+        format: 'pdf',
+        anchor: { kind: 'pdf', pageNumber },
+        text: clipped.text,
+        truncated: clipped.truncated,
+        locate: { page: pageNumber },
+      }, { element: ((pageEl ?? startElement) as HTMLElement), rect: null })
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      editorContextRef.current?.clearSelection()
+    }
+  }, [selectionEnabled, pageNumber])
   useEffect(() => {
     updateViewerState({ zoomMode: zoom.mode, zoomScale: zoom.scale })
   }, [zoom, updateViewerState])

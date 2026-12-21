@@ -11,7 +11,7 @@ import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredA
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
-import { fileSelectionDraftRefsAtomFamily } from '@/atoms/file-selection-draft'
+import { fileSelectionDraftRefsAtomFamily, fileSelectionDraftTargetAtomFamily } from '@/atoms/file-selection-draft'
 import type { FileEditSendParams } from '@/components/file-editor/build-instruction'
 // POO-368 FIX4 P1-1: the project-context list caches (files/trash + facts)
 // are account-scoped surfaces — torn down with the rest of the account exit.
@@ -3139,6 +3139,9 @@ export default function App() {
       // same as the element/project-asset queues above.
       if (fileEditSend?.fileSelectionReferences && fileEditSend.fileSelectionReferences.length > 0) {
         store.set(fileSelectionDraftRefsAtomFamily(sessionId), [])
+        // U8: the composer handoff's file-edit target rides the same send —
+        // clear it with the refs.
+        store.set(fileSelectionDraftTargetAtomFamily(sessionId), null)
       }
     } catch (error) {
       console.error('Failed to send message:', error)

@@ -56,6 +56,7 @@ import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace 
 import { ProjectFileTabContent } from './ProjectFileTabContent'
 import { FactEntryTabContent } from './FactEntryTabContent'
 import { HistoryVersionsPanel } from '../file-editor/HistoryVersionsPanel'
+import { FileEditorMount, localPreviewFormat } from '../file-editor/FileEditorMount'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
 
@@ -146,7 +147,7 @@ export function FileTabContent({
                     ? <ReferencePendingFace tab={tab} />
                     : tab.url.startsWith('polo-file://')
                       ? <FileDocSlot tab={tab} />
-                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
+                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} workspaceId={workspaceId} />}
       </div>
       {historyOpen && (
         <HistoryVersionsPanel tab={tab} onClose={() => setHistoryOpen(false)} />
@@ -346,8 +347,12 @@ function ProjectLegacyOfficeFace({ tab, sessionId, workspaceId }: {
  * face BEFORE any viewer/office dispatch reads the file; the recovered
  * notice's cleanup logic is untouched (a recovered REAL file is gated the
  * same way, beneath its notice).
+ *
+ * POO-450 (U8): the viewer rides inside a FileEditorMount — the local tab's
+ * 指着说 surface (office selection adapters + mini input, both opt-in: no
+ * capability ⇒ zero DOM, UEE-33).
  */
-function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
+function FileViewerWithStatusSlot({ tab, sessionId, workspaceId }: { tab: BrowserAreaTabInfo; sessionId?: string; workspaceId?: string | null }) {
   const recovered = tab.file?.state === 'recovered'
   const path = fileTabPathFromUrl(tab.url)
   const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
@@ -387,12 +392,25 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
       {viewer}
     </ViewerStateKeyProvider>
   )
-  if (!recovered) return keyedViewer
+  // POO-450 (U8): the editor mount wraps BOTH office and FilePreviewPane
+  // viewers; an unpreviewable face (oversized) still mounts the host but the
+  // capability matrix answers 「other」 — the cards render nothing.
+  const editorFormat = kind ?? localPreviewFormat(path)
+  const mountedViewer = (
+    <FileEditorMount
+      options={{ realPath: path, fileName: path.replaceAll('\\', '/').split('/').pop() ?? path, format: editorFormat }}
+      sessionId={sessionId}
+      workspaceId={workspaceId}
+    >
+      {keyedViewer}
+    </FileEditorMount>
+  )
+  if (!recovered) return mountedViewer
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
       <RecoveredNotice path={tab.url} />
       <div className="min-h-0 flex-1">
-        {keyedViewer}
+        {mountedViewer}
       </div>
     </div>
   )

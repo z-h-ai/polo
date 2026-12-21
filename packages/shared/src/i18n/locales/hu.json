@@ -1326,6 +1326,7 @@
   "fileEditor.history.title": "Verzióelőzmények",
   "fileEditor.input.answerPlaceholder": "Válasz az asszisztensnek…",
   "fileEditor.input.placeholder": "Mondd el az asszisztensnek, hogyan módosítsa ezt…",
+  "fileEditor.input.send": "Küldés",
   "fileEditor.lease.heldByOther": "{{name}} éppen szerkeszti",
   "fileEditor.lease.heldByOtherGeneric": "Valaki éppen szerkeszti",
   "fileEditor.lease.interrupted": "{{name}} szerkesztése megszakadt",

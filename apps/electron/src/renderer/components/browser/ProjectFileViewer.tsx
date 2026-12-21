@@ -28,9 +28,21 @@ import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
+import { FileEditorMount, localPreviewFormat } from '@/components/file-editor/FileEditorMount'
+import type { FileEditorMountOptions } from '@/components/file-editor/useFileEditor'
 import { UnsupportedFileNotice } from './UnsupportedFileNotice'
 import { LegacyOfficeConvertFace } from './LegacyOfficeConvertFace'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
+
+/** POO-450 (U8): the mount-enriching inputs the callers know better than the
+ * viewer — the project identity, the policy/plan-mode policy fields and the
+ * workspace for the lease scope + no-session creation. */
+export interface ProjectFileViewerFileEditorInput {
+  project?: { productSpaceId: string; projectId: string; assetId: string }
+  projectPolicy?: FileEditorMountOptions['projectPolicy']
+  planMode?: boolean
+  workspaceId?: string | null
+}
 
 export interface ProjectFileViewerProps {
   /** The local copy's absolute path. */
@@ -49,9 +61,12 @@ export interface ProjectFileViewerProps {
    * pptx viewer (absent on the no-session overlay, which has no tab).
    */
   tabId?: string
+  /** POO-450 (U8): the 指着说 mount inputs — absent = the host still mounts
+   * (with the identity it can derive) and the capability matrix decides. */
+  fileEditor?: ProjectFileViewerFileEditorInput
 }
 
-export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, fileEditor }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -119,15 +134,31 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId }
   // family alike.
   const viewerStateKey = `project-file:${path}`
 
+  // POO-450 (U8): the 指着说 mount options — the bound copy's identity plus
+  // whatever the caller enriched (policy fields / plan mode / workspace).
+  const fileEditorOptions: FileEditorMountOptions = {
+    realPath: path,
+    fileName: path.replaceAll('\\', '/').split('/').pop() ?? path,
+    format: officeKind ?? localPreviewFormat(path),
+    ...(fileEditor?.project ? { project: fileEditor.project } : {}),
+    ...(fileEditor?.projectPolicy ? { projectPolicy: fileEditor.projectPolicy } : {}),
+    ...(fileEditor?.planMode ? { planMode: true } : {}),
+  }
+
   // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with
   // the full fallback chain (the 100 MB render gate lives with the tab/overlay
   // callers; this viewer never mounts over it). The caller's size snapshot is
   // forwarded so the entry can judge the xlsx LIBRARY cap pre-read.
+  // POO-450 (U8): the FileEditorMount wraps BOTH viewer branches — the
+  // adapters inside the office/text viewers are opt-in (no capability ⇒ zero
+  // DOM, UEE-33).
   if (officeKind) {
     return (
-      <ViewerStateKeyProvider stateKey={viewerStateKey}>
-        <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} onClose={onClose} />
-      </ViewerStateKeyProvider>
+      <FileEditorMount options={fileEditorOptions} sessionId={sessionId} workspaceId={fileEditor?.workspaceId}>
+        <ViewerStateKeyProvider stateKey={viewerStateKey}>
+          <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} onClose={onClose} />
+        </ViewerStateKeyProvider>
+      </FileEditorMount>
     )
   }
   if (unpreviewable) {
@@ -219,17 +250,19 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId }
     )
   }
   return (
-    <ViewerStateKeyProvider stateKey={viewerStateKey}>
-      <FilePreviewPane
-        key={path}
-        state={state}
-        onClose={onClose}
-        onRetry={() => setReloadToken((token) => token + 1)}
-        loadDataUrl={guardedLoadDataUrl}
-        loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
-        isDark={isDark}
-        headerBadgeTitle={headerBadgeTitle}
-      />
-    </ViewerStateKeyProvider>
+    <FileEditorMount options={fileEditorOptions} sessionId={sessionId} workspaceId={fileEditor?.workspaceId}>
+      <ViewerStateKeyProvider stateKey={viewerStateKey}>
+        <FilePreviewPane
+          key={path}
+          state={state}
+          onClose={onClose}
+          onRetry={() => setReloadToken((token) => token + 1)}
+          loadDataUrl={guardedLoadDataUrl}
+          loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
+          isDark={isDark}
+          headerBadgeTitle={headerBadgeTitle}
+        />
+      </ViewerStateKeyProvider>
+    </FileEditorMount>
   )
 }

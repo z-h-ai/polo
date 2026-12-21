@@ -270,6 +270,20 @@ export {
 // chrome and hosts see; the implementation stays internal to OfficePptxContent).
 export type { PptxViewApi, PptxSearchHit } from './components/office/pptx-view-api'
 
+// POO-450 U8 (mechanism 2): the shared selection context the viewer adapters
+// read — the provider side is the renderer's FileEditorHost (subpath export
+// `@polo-ai/ui/file-editor` keeps the barrel lean for non-editor hosts).
+export {
+  FILE_SELECTION_TEXT_MAX,
+  FileEditorViewerContextProvider,
+  truncateFileSelectionText,
+  useOptionalFileEditorViewerContext,
+  type FileEditorViewerController,
+  type FileSelection,
+  type FileSelectionAnchorHint,
+  type FileSelectionFormat,
+} from './components/file-editor'
+
 // PDF paged viewer (POO-449 U5 — the right-sidebar surface; chat side keeps
 // PDFPreviewOverlay untouched)
 export {

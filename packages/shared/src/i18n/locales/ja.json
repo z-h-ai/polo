@@ -1326,6 +1326,7 @@
   "fileEditor.history.title": "履歴バージョン",
   "fileEditor.input.answerPlaceholder": "アシスタントに返信…",
   "fileEditor.input.placeholder": "ここをどう変更するかアシスタントに伝えてください…",
+  "fileEditor.input.send": "送信",
   "fileEditor.lease.heldByOther": "{{name}} が編集中",
   "fileEditor.lease.heldByOtherGeneric": "誰かが編集中",
   "fileEditor.lease.interrupted": "{{name}} の編集が中断されました",

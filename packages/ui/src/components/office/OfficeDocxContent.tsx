@@ -16,7 +16,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { renderAsync, type Options } from 'docx-preview'
 import { installLinkGuard, scrollToDocumentAnchor } from './office-link-guard'
+import { truncateFileSelectionText, useOptionalFileEditorViewerContext } from '../file-editor'
 import type { OfficeContentProps } from './OfficePreview'
+
+/** The contextBefore/contextAfter character window around the selection
+ * (plan 机制 2 — the anchor is TEXT-based: 前文 + find + 后文 identifies the
+ * paragraph; a bounded window keeps the wire payload small). */
+const DOCX_CONTEXT_WINDOW_CHARS = 80
 
 const DOCX_RENDER_OPTIONS = {
   breakPages: true,
@@ -76,6 +82,16 @@ export default function OfficeDocxContent({ bytes, isDark, onOpenLink, onReady, 
   // `unique per component instance` — a re-render of the SAME document keeps
   // its class (the effect keyed on bytes re-renders into a fresh container).
   const [className] = useState(() => `polo-docx-preview-${++docxClassCounter}`)
+
+  // ── POO-450 U8: the selection adapter (opt-in) ──────────────────────────
+  // Native DOM selection → the containing <p> → a TEXT-based anchor
+  // ({ contextBefore?, contextAfter? } + find = the selected words — plan
+  // 机制 2: docx-preview 拆跨页段落，段落下标不可靠). Without a FileEditorHost
+  // above this stays inert — zero extra DOM (UEE-33).
+  const editorContext = useOptionalFileEditorViewerContext()
+  const selectionEnabled = !!editorContext && editorContext.selectionAllowed
+  const editorContextRef = useRef(editorContext)
+  editorContextRef.current = editorContext
 
   useEffect(() => {
     const host = hostRef.current
@@ -137,5 +153,75 @@ export default function OfficeDocxContent({ bytes, isDark, onOpenLink, onReady, 
   // The paper stays white in both themes — `isDark` is part of the content
   // contract and intentionally unused here.
   void isDark
+
+  // ── POO-450 U8: the selectionchange adapter (mechanism 2) ───────────────
+  // A non-collapsed selection inside the rendered document reduces to the
+  // containing <p>: text = the selected words, contextBefore/After = the
+  // bounded windows either side within that paragraph. Selecting elsewhere
+  // (the mini input, the composer) collapses the DOCUMENT selection and is
+  // ignored — the live selection survives until Esc/teardown.
+  useEffect(() => {
+    if (!selectionEnabled) return
+    const onSelectionChange = () => {
+      const editor = editorContextRef.current
+      const host = hostRef.current
+      if (!editor || !host) return
+      const domSelection = window.getSelection()
+      if (!domSelection || domSelection.isCollapsed || domSelection.rangeCount === 0) return
+      const range = domSelection.getRangeAt(0)
+      const startNode = range.startContainer
+      const startElement = startNode instanceof Element ? startNode : startNode.parentElement
+      if (!startElement || !host.contains(startElement)) return
+      const paragraph = startElement.closest('p')
+      if (!paragraph || !host.contains(paragraph)) return
+      const selectedText = domSelection.toString()
+      if (!selectedText.trim()) return
+      // Offsets of the selection within the paragraph's plain text: measure
+      // the pre-range (paragraph start → selection start) by its string form.
+      const paragraphText = paragraph.textContent ?? ''
+      let before = ''
+      try {
+        const preRange = document.createRange()
+        const paragraphStart = paragraph.firstChild
+        if (paragraphStart) {
+          preRange.setStart(paragraphStart, 0)
+          preRange.setEnd(range.startContainer, range.startOffset)
+          before = preRange.toString()
+        }
+      } catch {
+        before = ''
+      }
+      const findIndex = before.length > 0 && paragraphText.startsWith(before)
+        ? before.length
+        : paragraphText.indexOf(selectedText)
+      const after = findIndex >= 0
+        ? paragraphText.slice(findIndex + selectedText.length, findIndex + selectedText.length + DOCX_CONTEXT_WINDOW_CHARS)
+        : ''
+      const contextBefore = findIndex > 0
+        ? paragraphText.slice(Math.max(0, findIndex - DOCX_CONTEXT_WINDOW_CHARS), findIndex)
+        : undefined
+      const clipped = truncateFileSelectionText(selectedText)
+      editor.setSelection({
+        realPath: editor.realPath,
+        fileName: editor.fileName,
+        format: 'docx',
+        anchor: {
+          kind: 'docx',
+          ...(contextBefore ? { contextBefore } : {}),
+          ...(after ? { contextAfter: after } : {}),
+        },
+        text: clipped.text,
+        truncated: clipped.truncated,
+        locate: {},
+      }, { element: paragraph as HTMLElement, rect: null })
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      // The file fell back / swapped / unmounted — 无选区、无输入框.
+      editorContextRef.current?.clearSelection()
+    }
+  }, [selectionEnabled])
+
   return <div ref={hostRef} data-testid="office-docx-content" data-office-preview-kind="docx" className="min-h-0 min-w-0" />
 }

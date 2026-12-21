@@ -289,8 +289,30 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
                 chain (ProjectFileViewer → OfficeDocumentView) holds mount-time
                 state, so a same-instance path switch must remount it. The tab
                 mirror's `sizeBytes` rides along so the office entry can judge
-                the xlsx library cap BEFORE reading (U4b 随批改进 1). */}
-            <ProjectFileViewer key={tab.url} path={tab.url} sizeBytes={tab.sizeBytes} onClose={closeTab} sessionId={sessionId} tabId={tab.id} />
+                the xlsx library cap BEFORE reading (U4b 随批改进 1).
+                POO-450 (U8): the 指着说 mount inputs ride along — identity,
+                the U12 policy/asset verdicts already read for the notices,
+                and the session's plan mode. */}
+            <ProjectFileViewer
+              key={tab.url}
+              path={tab.url}
+              sizeBytes={tab.sizeBytes}
+              onClose={closeTab}
+              sessionId={sessionId}
+              tabId={tab.id}
+              fileEditor={{
+                ...(file.productSpaceId && file.projectId
+                  ? { project: { productSpaceId: file.productSpaceId, projectId: file.projectId, assetId: file.assetId } }
+                  : {}),
+                projectPolicy: {
+                  ...(policyVerdict?.role ? { myRole: policyVerdict.role } : {}),
+                  ...(assetVerdict?.status !== undefined ? { assetStatus: assetVerdict.status } : {}),
+                  trashedAt: assetVerdict?.trashedAt ?? null,
+                },
+                planMode,
+                workspaceId,
+              }}
+            />
           </div>
         </>
       )}

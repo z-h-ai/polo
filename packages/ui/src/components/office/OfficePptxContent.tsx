@@ -38,9 +38,20 @@ import {
   renderSlide,
   type PresentationData,
   type SlideHandle,
+  type TextIndexEntry,
 } from '@aiden0z/pptx-renderer/browser'
 import { installLinkGuard, safeDocumentLink } from './office-link-guard'
 import { createPptxViewApi, PPTX_SEARCH_HIT_ACTIVE_CLASS, PPTX_SEARCH_HIT_CLASS, type PptxViewApiHandle } from './pptx-view-api'
+import {
+  PPTX_HIT_CLASS,
+  buildPptxElementIndex,
+  collectSlideShapeNames,
+  hitTestPptxElement,
+  markPptxSelectedOverlay,
+  mountPptxHitOverlays,
+  pointerToIntrinsic,
+} from './pptx-selection-adapter'
+import { truncateFileSelectionText, useOptionalFileEditorViewerContext } from '../../components/file-editor'
 import { useViewerViewState } from '../../context/viewer-state'
 import type { OfficeContentProps } from './OfficePreview'
 
@@ -96,11 +107,53 @@ function ensurePptxFrameStyles(): void {
   document.head.appendChild(style)
 }
 
+/** The selection hit-layer stylesheet (POO-450 U8) — mounted once, like the
+ * frame styles above, and keyed on its own id so idle hosts never add it. */
+const PPTX_HIT_STYLE_ID = 'polo-pptx-selection-hit-style'
+
+function ensurePptxHitStyles(): void {
+  if (document.getElementById(PPTX_HIT_STYLE_ID)) return
+  const style = document.createElement('style')
+  style.id = PPTX_HIT_STYLE_ID
+  style.textContent = [
+    `.${PPTX_HIT_CLASS} {`,
+    '  position: absolute;',
+    '  border-radius: 2px;',
+    '  background: transparent;',
+    '  outline: 1px dashed transparent;',
+    '  cursor: pointer;',
+    '  z-index: 6;',
+    '}',
+    `.${PPTX_HIT_CLASS}:hover {`,
+    '  background: rgba(59, 130, 246, 0.08);',
+    '  outline-color: rgba(59, 130, 246, 0.45);',
+    '}',
+    `.${PPTX_HIT_CLASS}.is-selected {`,
+    '  background: rgba(59, 130, 246, 0.12);',
+    '  outline: 1.5px solid rgba(59, 130, 246, 0.8);',
+    '}',
+  ].join('\n')
+  document.head.appendChild(style)
+}
+
 interface Slot {
   frame: HTMLDivElement
   host: HTMLDivElement
   handle?: SlideHandle
   ready?: Promise<void>
+}
+
+/** POO-450 U8: which slide a DOM node belongs to (host containment walk),
+ * null when the node sits outside every slide host. */
+function slideIndexOfNode(node: Node | null, currentSlots: Slot[]): number | null {
+  if (!node) return null
+  const element = node instanceof Element ? node : node.parentElement
+  if (!element) return null
+  for (let index = 0; index < currentSlots.length; index++) {
+    const slot = currentSlots[index]
+    if (slot && slot.host.contains(element)) return index
+  }
+  return null
 }
 
 export default function OfficePptxContent({
@@ -163,6 +216,15 @@ export default function OfficePptxContent({
   // the current-page source of truth (§U6a: the frame the top edge line rests
   // on; in the gaps between frames the set empties and the value HOLDS).
   const topEdgeSlidesRef = useRef<Set<number>>(new Set())
+
+  // ── POO-450 U8: the point-and-say selection adapter (opt-in) ────────────
+  // Without a FileEditorHost above (or with selection disallowed) this stays
+  // completely inert — zero extra DOM (UEE-33). The latest context rides a
+  // ref so the hit handlers never capture a stale closure.
+  const editorContext = useOptionalFileEditorViewerContext()
+  const selectionEnabled = !!editorContext && editorContext.selectionAllowed
+  const editorContextRef = useRef(editorContext)
+  editorContextRef.current = editorContext
 
   // POO-449 U6a: report the current slide to the chrome (header indicator +
   // viewer-state persistence). `total` rides along so the chrome can render
@@ -492,6 +554,115 @@ export default function OfficePptxContent({
     const scroll = scrollRef.current
     return scroll ? installLinkGuard(scroll, (url) => callbacks.current.onOpenLink(url)) : undefined
   }, [])
+
+  // ── POO-450 U8: the selection hit layer (mechanism 2) ───────────────────
+  // Mounted per document only when a FileEditorHost with selectionAllowed
+  // sits above: `buildTextIndex` element bounds → transparent overlays inside
+  // each slide host (intrinsic units; the transform carries them). A click
+  // selects the whole element; a native drag-selection over a rendered slide
+  // refines `text` to the substring (plan: 工具用 find 只换这段). The layer
+  // tears down on document swap/unmount and CLEARS the selection then — an
+  // office file that falls back to the text version gets 无选区、无输入框.
+  useEffect(() => {
+    const currentPresentation = presentation.current
+    if (!selectionEnabled || !currentPresentation || buildToken === 0) return
+    ensurePptxHitStyles()
+    const editor = editorContextRef.current
+    if (!editor) return
+    const realPath = editor.realPath
+    const fileName = editor.fileName
+    const entries = buildPptxElementIndex(currentPresentation)
+    const shapeNames = new Map<number, Map<string, string>>()
+    const shapeNameFor = (entry: TextIndexEntry): string | undefined => {
+      let perSlide = shapeNames.get(entry.slideIndex)
+      if (!perSlide) {
+        const slide = currentPresentation.slides[entry.slideIndex]
+        perSlide = slide ? collectSlideShapeNames(slide) : new Map()
+        shapeNames.set(entry.slideIndex, perSlide)
+      }
+      return perSlide.get(entry.nodeId)
+    }
+    const disposers: Array<() => void> = []
+
+    const emitSelection = (entry: TextIndexEntry, textOverride?: string, element?: HTMLElement | null) => {
+      const current = editorContextRef.current
+      if (!current) return
+      const clipped = truncateFileSelectionText(textOverride ?? entry.text)
+      current.setSelection({
+        realPath,
+        fileName,
+        format: 'pptx',
+        anchor: {
+          kind: 'pptx',
+          slideIndex: entry.slideIndex,
+          shapeId: entry.nodeId,
+          ...(entry.rowIndex !== undefined ? { rowIndex: entry.rowIndex } : {}),
+          ...(entry.cellIndex !== undefined ? { cellIndex: entry.cellIndex } : {}),
+          ...(entry.paragraphIndex !== undefined ? { paragraphIndex: entry.paragraphIndex } : {}),
+        },
+        text: clipped.text,
+        truncated: clipped.truncated,
+        locate: {
+          page: entry.slideIndex + 1,
+          ...(shapeNameFor(entry) ? { shapeName: shapeNameFor(entry) } : {}),
+          ...(entry.paragraphIndex !== undefined ? { paragraph: entry.paragraphIndex } : {}),
+        },
+      }, { element: element ?? null })
+    }
+
+    // Per-slide overlays. The slide hosts exist from the build; the overlays
+    // need only the MODEL bounds, not a rendered slide.
+    for (let index = 0; index < slots.current.length; index++) {
+      const slot = slots.current[index]
+      if (!slot) continue
+      disposers.push(mountPptxHitOverlays(slot.host, entries, index, {
+        onElementClick: (entry, event) => {
+          const current = editorContextRef.current
+          if (!current) return
+          // Mark first (the overlay div carries the selected cue), then emit.
+          markPptxSelectedOverlay(slot.host, entry.slideIndex, entry.nodeId)
+          const target = event.target instanceof HTMLElement ? event.target : null
+          emitSelection(entry, undefined, target)
+        },
+      }))
+    }
+
+    // Native text-selection refinement: a drag-selection over a rendered
+    // slide lands on the rendered SVG/DOM (the overlays only cover element
+    // bounds, so text glyphs stay selectable); on settle the selection's
+    // start point hit-tests back to an element and `text` becomes the
+    // substring (plan: 工具用 find 只换这段).
+    const onSelectionChange = () => {
+      const current = editorContextRef.current
+      if (!current) return
+      const domSelection = window.getSelection()
+      if (!domSelection || domSelection.isCollapsed || domSelection.rangeCount === 0) return
+      const range = domSelection.getRangeAt(0)
+      const slideIndex = slideIndexOfNode(range.startContainer, slots.current)
+      if (slideIndex === null) return
+      const slot = slots.current[slideIndex]
+      if (!slot) return
+      const text = domSelection.toString()
+      if (!text.trim()) return
+      const startRect = range.startContainer instanceof Element
+        ? range.startContainer.getBoundingClientRect()
+        : (range.startContainer.parentElement?.getBoundingClientRect() ?? null)
+      if (!startRect) return
+      const point = pointerToIntrinsic(slot.host, currentPresentation, { clientX: startRect.left, clientY: startRect.top })
+      const entry = hitTestPptxElement(entries, slideIndex, point)
+      if (!entry) return
+      markPptxSelectedOverlay(slot.host, slideIndex, entry.nodeId)
+      emitSelection(entry, text, null)
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      for (const dispose of disposers) dispose()
+      // The file fell back / swapped / unmounted — 无选区、无输入框.
+      editorContextRef.current?.clearSelection()
+    }
+  }, [buildToken, selectionEnabled])
 
   return (
     <div ref={scrollRef} data-office-preview-kind="pptx" data-testid="office-pptx-content" className="min-h-0 min-w-0 overflow-hidden">

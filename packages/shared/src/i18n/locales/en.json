@@ -1326,6 +1326,7 @@
   "fileEditor.history.title": "Version history",
   "fileEditor.input.answerPlaceholder": "Reply to the assistant…",
   "fileEditor.input.placeholder": "Tell the assistant how to change this…",
+  "fileEditor.input.send": "Send",
   "fileEditor.lease.heldByOther": "{{name}} is editing",
   "fileEditor.lease.heldByOtherGeneric": "Someone is editing",
   "fileEditor.lease.interrupted": "{{name}}'s editing was interrupted",
