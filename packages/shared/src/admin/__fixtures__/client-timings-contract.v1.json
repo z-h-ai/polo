@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "endpoint": "POST /api/client-timings",
+  "identifierPattern": "^[A-Za-z0-9._+-]{1,64}$",
+  "platformFormat": "<os>-<arch>",
+  "platformExamples": ["darwin-arm64", "darwin-x64", "win32-x64", "linux-x64"],
+  "stopReasonPattern": "^[a-z_]{1,32}$",
+  "enums": {
+    "sessionKind": ["desktop", "sdk"],
+    "billing": ["none", "legacy", "v2"],
+    "modelFamily": ["deepseek", "glm", "unknown"]
+  },
+  "integers": {
+    "sendToAgentReadyMs": { "min": 0, "max": 86400000, "nullable": true },
+    "agentReadyToChatStartingMs": { "min": 0, "max": 86400000, "nullable": true },
+    "chatStartingToFirstActivityMs": { "min": 0, "max": 86400000, "nullable": true },
+    "chatStartingToFirstTextMs": { "min": 0, "max": 86400000, "nullable": true },
+    "totalMs": { "min": 0, "max": 86400000, "nullable": false },
+    "steps": { "min": 0, "max": 1000, "nullable": false },
+    "retries": { "min": 0, "max": 50, "nullable": false },
+    "httpErrors": { "min": 0, "max": 50, "nullable": false }
+  },
+  "batch": { "minRecords": 1, "maxRecords": 50 },
+  "notes": {
+    "nullable": "null means the phase was not reached before the turn ended; the backend aggregates only non-null values",
+    "sendToAgentReadyMs": "0 when no new assistant process was created (newSession false); null when the turn ended before the assistant was ready",
+    "platform": "os and arch joined with a single hyphen; must match identifierPattern"
+  }
+}

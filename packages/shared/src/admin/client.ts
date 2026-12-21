@@ -432,6 +432,7 @@ import {
   type ClientTimingRecord,
   type ClientTimingsReceipt,
   type SupportReportRateLimitWindow,
+  CLIENT_TIMINGS_PATH,
 } from './types.ts';
 import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
 import { buildAdminDeviceIdentityHeaders } from '../device-identity.ts';
@@ -1448,7 +1449,7 @@ export class AdminClient {
    * back off, not an error to surface.
    */
   async submitClientTimings(records: readonly ClientTimingRecord[]): Promise<ClientTimingsReceipt> {
-    const response = await this.request<unknown>('/api/client-timings', {
+    const response = await this.request<unknown>(CLIENT_TIMINGS_PATH, {
       method: 'POST',
       body: { records },
       redirect: 'manual',

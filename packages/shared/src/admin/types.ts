@@ -708,6 +708,14 @@ export type ClientErrorsErrorCode = (typeof CLIENT_ERRORS_ERROR_CODES)[keyof typ
 export const CLIENT_ERRORS_PATH = '/api/client-errors';
 
 /**
+ * POO-437: the timings mirror route in one place, mirroring
+ * {@link CLIENT_ERRORS_PATH}: the admin client posts here and the diag-log
+ * failure-observer exclusion matches against it — one literal, two
+ * consumers, no drift.
+ */
+export const CLIENT_TIMINGS_PATH = '/api/client-timings';
+
+/**
  * POO-343: one mirrored error event, exactly what polo-admin's public
  * `POST /api/client-errors` accepts per POL-358. The text fields are already
  * scrubbed by the sender (the same rules the Alibaba Cloud RUM report went
@@ -742,27 +750,36 @@ export interface ClientErrorsReceipt {
 
 /**
  * POO-437: one per-turn timing record, exactly what the desktop sends to
- * polo-admin's `POST /api/client-timings`. Numbers and enum values only —
- * the shape mirrors `TurnTimingRecord` (packages/shared/src/diagnostics)
- * structurally, without importing it: the admin surface must stay importable
- * from the renderer bundle, and the diagnostics entry pulls `node:fs`.
- * The client validates against the diagnostics whitelist before queueing, so
- * a record that reaches this type is already bounded.
+ * polo-admin's `POST /api/client-timings` (see {@link CLIENT_TIMINGS_PATH}).
+ * Numbers and enum values only — the shape is the diagnostics'
+ * `TurnTimingRecord` (packages/shared/src/diagnostics), bound to it by the
+ * type-level assertion at the bottom of this file (a TYPE-only import, erased
+ * at runtime: the admin surface must stay importable from the renderer
+ * bundle, and the diagnostics entry pulls `node:fs`). The client validates
+ * against the diagnostics whitelist before queueing, so a record that reaches
+ * this type is already bounded; the field bounds and the platform/enums
+ * vocabulary live in the contract file
+ * `packages/shared/src/admin/__fixtures__/client-timings-contract.v1.json`,
+ * which the contract-consistency test pins against this validator.
  */
 export interface ClientTimingRecord {
   v: 1;
   appVersion: string;
-  /** `<os>/<arch>` (e.g. `darwin/arm64`). */
+  /** `<os>-<arch>` (e.g. `darwin-arm64`) — the contract's `identifierPattern`. */
   platform: string;
   sessionKind: 'desktop' | 'sdk';
   billing: 'none' | 'legacy' | 'v2';
   newSession: boolean;
   modelFamily: 'deepseek' | 'glm' | 'unknown';
   stopReason: 'end_turn' | 'tool_use' | 'aborted' | 'error' | 'unknown';
-  sendToAgentReadyMs: number;
-  agentReadyToChatStartingMs: number;
-  chatStartingToFirstActivityMs: number;
-  chatStartingToFirstTextMs: number;
+  /** `null` = the phase was not reached before the turn ended. */
+  sendToAgentReadyMs: number | null;
+  /** `null` = the phase was not reached before the turn ended. */
+  agentReadyToChatStartingMs: number | null;
+  /** `null` = the phase was not reached before the turn ended. */
+  chatStartingToFirstActivityMs: number | null;
+  /** `null` = the phase was not reached before the turn ended. */
+  chatStartingToFirstTextMs: number | null;
   totalMs: number;
   steps: number;
   retries: number;
@@ -774,6 +791,17 @@ export interface ClientTimingsReceipt {
   accepted: number;
   rejected: number;
 }
+
+/**
+ * POO-437 review: bind the wire type to the validated record type so the two
+ * can never drift apart by hand again. TYPE-only import (erased at runtime —
+ * the admin surface must stay importable from the renderer bundle, and the
+ * diagnostics entry pulls `node:fs`). If `TurnTimingRecord` ever stops being
+ * assignable to `ClientTimingRecord`, this declaration fails to compile.
+ */
+type _TurnTimingRecordSatisfiesClientTimingRecord =
+  import('../diagnostics/diag-log.ts').TurnTimingRecord extends ClientTimingRecord ? true : never;
+const _TURN_TIMING_RECORD_MATCHES_CLIENT_TIMING_RECORD: _TurnTimingRecordSatisfiesClientTimingRecord = true;
 
 /** POO-326: which embedded console a handoff ticket/capability refers to. */
 export type ConsoleHandoffTarget = 'enterprise' | 'creator';

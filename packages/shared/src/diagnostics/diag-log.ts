@@ -21,7 +21,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { dirname, join } from 'node:path';
 import { CONFIG_DIR } from '../config/paths.ts';
 import { setAdminRequestObserver, type AdminRequestFailureObservation } from '../admin/client.ts';
-import { CLIENT_ERRORS_PATH } from '../admin/types.ts';
+import { CLIENT_ERRORS_PATH, CLIENT_TIMINGS_PATH } from '../admin/types.ts';
 import { coerceDiagField, type DiagFieldValue } from './sanitize.ts';
 import { recordRecentAdminFailure } from './recent-failures.ts';
 
@@ -167,11 +167,22 @@ const EVENT_FIELDS = {
   // `normalizeTurnTimingRecord` below). One record per turn is the sample:
   // this family is deliberately NOT in COALESCE_KEY_FIELDS, so the
   // coalescing gate never folds, samples or budgets it away.
+  // Timing baseline (contract note): the clock starts AFTER the turn is
+  // committed (the message is persisted and flushed), not at the literal
+  // "send" click — a cold session's lazy agent load is part of the measured
+  // window. `retries` is currently always 0 (pi's automatic retries do not
+  // cross the event adapter yet) and an app-SDK record's `httpErrors` is
+  // currently always 0 (the sandboxed backend does not surface them).
   turn_timing: [
     'v', 'appVersion', 'platform', 'sessionKind', 'billing', 'newSession', 'modelFamily', 'stopReason',
     'sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs',
     'totalMs', 'steps', 'retries', 'httpErrors',
   ],
+  // POO-437 review: the server accepted the batch but refused some records —
+  // counts ONLY (never the refused records themselves). Mergeable, never
+  // retried: this is the client-side visibility of a client/admin contract
+  // drift (the whole batch silently vanishing from the aggregates).
+  timing_upload_rejected: ['accepted', 'rejected'],
 } as const;
 
 /**
@@ -210,12 +221,26 @@ export type TurnTimingStopReason = (typeof TURN_TIMING_STOP_REASONS)[number];
 
 /** Same segment vocabulary the `x-polo-client` identity header validates. */
 const TURN_TIMING_APP_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
-/** `<os>/<arch>` (e.g. `darwin/arm64`) — the same segments the identity carries. */
-const TURN_TIMING_PLATFORM_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}\/[a-z0-9][a-z0-9_-]{0,31}$/;
-/** Durations are non-negative integers within int32. */
-const TURN_TIMING_MAX_DURATION_MS = 2_147_483_647;
-/** Counts are bounded too, so one pathological turn cannot skew an aggregate. */
-const TURN_TIMING_MAX_COUNT = 1_000_000;
+/**
+ * `<os>-<arch>` (e.g. `darwin-arm64`) — EXACTLY the contract's
+ * `identifierPattern` (packages/shared/src/admin/__fixtures__/
+ * client-timings-contract.v1.json): one pattern, one source of truth, so the
+ * admin's SAFE_IDENTIFIER_PATTERN can never disagree with this validator.
+ * The historical `darwin/arm64` shape is rejected — the backend's parser
+ * never accepted it.
+ */
+const TURN_TIMING_PLATFORM_PATTERN = /^[A-Za-z0-9._+-]{1,64}$/;
+/**
+ * Field bounds come from the contract file (see the contract-consistency
+ * test): durations are bounded at one day, steps at 1000, the failure counts
+ * at 50 — the backend refuses anything beyond these, and a record this
+ * client accepts but the backend rejects would be silently lost anyway
+ * (worse: it would burn the hourly budget). Anything off-bounds is dropped
+ * HERE, before the record can consume quota.
+ */
+const TURN_TIMING_MAX_DURATION_MS = 86_400_000;
+const TURN_TIMING_MAX_STEPS = 1_000;
+const TURN_TIMING_MAX_FAILURES = 50;
 
 export interface TurnTimingRecord {
   v: typeof TURN_TIMING_VERSION;
@@ -226,10 +251,16 @@ export interface TurnTimingRecord {
   newSession: boolean;
   modelFamily: TurnTimingModelFamily;
   stopReason: TurnTimingStopReason;
-  sendToAgentReadyMs: number;
-  agentReadyToChatStartingMs: number;
-  chatStartingToFirstActivityMs: number;
-  chatStartingToFirstTextMs: number;
+  /**
+   * Phase durations. `null` means the phase was NOT reached before the turn
+   * ended (the backend aggregates only non-null values) — the exit moment is
+   * never substituted for a phase the turn never got to. `totalMs` is always
+   * a number.
+   */
+  sendToAgentReadyMs: number | null;
+  agentReadyToChatStartingMs: number | null;
+  chatStartingToFirstActivityMs: number | null;
+  chatStartingToFirstTextMs: number | null;
   totalMs: number;
   steps: number;
   retries: number;
@@ -260,8 +291,9 @@ function isTurnTimingDuration(value: unknown): value is number {
  * as-is when every field is legal, and `null` — never a partial record —
  * when anything is off: a missing field, an unknown field, a non-integer or
  * negative duration, an out-of-vocabulary enum, or a string field that is
- * not a bounded identifier/enum value. This is the ONLY shape that may be
- * written to the diagnostic log or queued for upload.
+ * not a bounded identifier/enum value. The four phase fields may also be
+ * `null` (the phase was not reached); `totalMs` may not. This is the ONLY
+ * shape that may be written to the diagnostic log or queued for upload.
  */
 export function normalizeTurnTimingRecord(input: unknown): TurnTimingRecord | null {
   if (typeof input !== 'object' || input === null) return null;
@@ -277,11 +309,16 @@ export function normalizeTurnTimingRecord(input: unknown): TurnTimingRecord | nu
   if (typeof record.newSession !== 'boolean') return null;
   if (!isTurnTimingEnum(record.modelFamily, TURN_TIMING_MODEL_FAMILIES)) return null;
   if (!isTurnTimingEnum(record.stopReason, TURN_TIMING_STOP_REASONS)) return null;
-  for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs', 'totalMs'] as const) {
-    if (!isTurnTimingDuration(record[field])) return null;
+  // The phase fields are nullable: `null` is "not reached", a number must be
+  // a bounded duration. `totalMs` is never null.
+  for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs'] as const) {
+    const value = record[field];
+    if (value !== null && !isTurnTimingDuration(value)) return null;
   }
-  for (const field of ['steps', 'retries', 'httpErrors'] as const) {
-    if (!isTurnTimingCount(record[field], TURN_TIMING_MAX_COUNT)) return null;
+  if (!isTurnTimingDuration(record.totalMs)) return null;
+  if (!isTurnTimingCount(record.steps, TURN_TIMING_MAX_STEPS)) return null;
+  for (const field of ['retries', 'httpErrors'] as const) {
+    if (!isTurnTimingCount(record[field], TURN_TIMING_MAX_FAILURES)) return null;
   }
   return record as unknown as TurnTimingRecord;
 }
@@ -320,6 +357,11 @@ export const COALESCE_KEY_FIELDS = {
   // gate at all (COALESCE_SUCCESS_ONLY_FAMILIES below), so `ok` is the only
   // key field and the failures keep their verbatim errorCode lines.
   credential_proxy_admission: ['ok'],
+  // POO-437: one counts-only line per refused timings batch — consecutive
+  // refusals of the same shape fold (the drift is visible without flooding
+  // the tail). The counts are the signature: a different (accepted,
+  // rejected) split keeps its own bucket.
+  timing_upload_rejected: ['accepted', 'rejected'],
 } as const;
 
 /**
@@ -512,6 +554,13 @@ function recordAdminRequestFailure(observation: AdminRequestFailureObservation):
     // batch, so the generic `admin_request_failed` record would only
     // duplicate it.
     if (observation.method.toUpperCase() === 'POST' && observation.pathTemplate === CLIENT_ERRORS_PATH) return;
+    // POO-437 review: the timing upload rides the same failure observer as
+    // every admin request, but it is background statistics traffic, not "the
+    // request that went wrong for the user" — offline it would emit one
+    // record per turn and evict real failures from the 50-entry ring. The
+    // sink stays silent on its failures by design (drop, never retry), so
+    // like the client-error mirror's POSTs it is excluded wholesale.
+    if (observation.method.toUpperCase() === 'POST' && observation.pathTemplate === CLIENT_TIMINGS_PATH) return;
     recordRecentAdminFailure(observation);
     writeDiagEvent({ event: 'admin_request_failed', ...observation });
   } catch {

@@ -54,6 +54,7 @@ import { loadConfigDefaults, loadStoredConfigReadonly } from '@polo-ai/shared/co
 // module of this file, so there is no cycle).
 import { isDebugMode } from './logger'
 import {
+  clearTimingQueue,
   initTimingSink,
   onDiagEvent,
   writeDiagEvent,
@@ -359,6 +360,14 @@ export function applyErrorReportingToggle(enabled: boolean): void {
   }
   try {
     clearErrorEventSinkQueue()
+  } catch {
+    // Best effort: the flush gate alone already refuses every send.
+  }
+  // POO-437 review: the timing queue clears with the error queue — already
+  // recorded but unsent timings never leave the machine once the toggle is
+  // off, so a quick off/on cycle cannot flush the pre-toggle records.
+  try {
+    clearTimingQueue()
   } catch {
     // Best effort: the flush gate alone already refuses every send.
   }

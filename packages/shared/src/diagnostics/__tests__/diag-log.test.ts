@@ -568,6 +568,36 @@ describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
     expect(readAllLines(filePath).map(line => line.event)).toEqual(['admin_request_failed']);
   });
 
+  it('keeps timing-upload failures out of the ring and off admin_request_failed (POO-437 review)', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    mockFetch(404, { errorCode: 'NOT_FOUND', requestId: 'req_timings_404' });
+
+    // The timings upload's own POST: refused by a polo-admin that predates
+    // the endpoint. Offline, one of these would otherwise fire per turn.
+    await expect(new AdminClient('https://admin.example.com').submitClientTimings([
+      {
+        v: 1, appVersion: '0.83.0', platform: 'darwin-arm64', sessionKind: 'desktop', billing: 'none',
+        newSession: false, modelFamily: 'unknown', stopReason: 'end_turn',
+        sendToAgentReadyMs: null, agentReadyToChatStartingMs: null,
+        chatStartingToFirstActivityMs: null, chatStartingToFirstTextMs: null,
+        totalMs: 5, steps: 0, retries: 0, httpErrors: 0,
+      },
+    ])).rejects.toMatchObject({ errorCode: 'NOT_FOUND', status: 404 });
+
+    // No ring entry and no admin_request_failed record: the upload is
+    // background statistics traffic whose failures the sink swallows by
+    // design — a 50-entry ring must keep the user's real failures.
+    expect(getRecentAdminFailures()).toEqual([]);
+    expect(existsSync(filePath)).toBe(false);
+
+    // A real user request failing right after still lands.
+    mockFetch(500, { errorCode: 'SERVER_ERROR' });
+    await expect(new AdminClient('https://admin.example.com').listOrganizations('token')).rejects.toBeInstanceOf(AdminError);
+    expect(getRecentAdminFailures().map(entry => entry.pathTemplate)).toEqual(['/api/me/organizations']);
+    expect(readAllLines(filePath).map(line => line.event)).toEqual(['admin_request_failed']);
+  });
+
   it('keeps the client trace id when the server echoes a different request id (OBS-SRV-05)', async () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });
@@ -2024,7 +2054,7 @@ describe('POO-437 turn_timing — the per-turn timing record family', () => {
     return {
       v: TURN_TIMING_VERSION,
       appVersion: '0.83.0',
-      platform: 'darwin/arm64',
+      platform: 'darwin-arm64',
       sessionKind: 'desktop',
       billing: 'v2',
       newSession: false,
@@ -2080,25 +2110,38 @@ describe('POO-437 turn_timing — the per-turn timing record family', () => {
       ['appVersion', '0.83.0; rm -rf /'],
       ['appVersion', ''],
       ['appVersion', '0'.repeat(33)],
-      ['platform', 'darwin'],
+      // The platform pattern IS the contract's identifierPattern (one
+      // hyphen-joined `<os>-<arch>` shape is what the client produces; the
+      // parser enforces the same bounded identifier charset the backend
+      // does). The slash shapes are the REJECTED history here.
+      ['platform', 'darwin/arm64'],
       ['platform', 'darwin/arm64/extra'],
       ['platform', 'Darwin/ARM64'],
       ['platform', 'darwin/arm 64'],
       ['platform', 'darwin//arm64'],
+      ['platform', 'a'.repeat(65)],
     ] as const) {
       expect(normalizeTurnTimingRecord({ ...base, [field]: rejected })).toBeNull();
     }
   });
 
-  it('accepts only non-negative integer durations and counts', () => {
+  it('accepts the contract bounds: durations to one day, steps to 1000, failure counts to 50', () => {
     const base = validTurnTiming();
     for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs', 'totalMs'] as const) {
       expect(normalizeTurnTimingRecord({ ...base, [field]: -1 })).toBeNull();
       expect(normalizeTurnTimingRecord({ ...base, [field]: 1.5 })).toBeNull();
       expect(normalizeTurnTimingRecord({ ...base, [field]: Number.NaN })).toBeNull();
       expect(normalizeTurnTimingRecord({ ...base, [field]: Number.POSITIVE_INFINITY })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 86_400_000 })).not.toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 86_400_001 })).toBeNull();
       expect(normalizeTurnTimingRecord({ ...base, [field]: 2_147_483_648 })).toBeNull();
     }
+    expect(normalizeTurnTimingRecord({ ...base, steps: 1_000 })).not.toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, steps: 1_001 })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, retries: 50 })).not.toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, retries: 51 })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, httpErrors: 50 })).not.toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, httpErrors: 51 })).toBeNull();
     for (const field of ['steps', 'retries', 'httpErrors'] as const) {
       expect(normalizeTurnTimingRecord({ ...base, [field]: -3 })).toBeNull();
       expect(normalizeTurnTimingRecord({ ...base, [field]: 2.2 })).toBeNull();
@@ -2108,6 +2151,38 @@ describe('POO-437 turn_timing — the per-turn timing record family', () => {
     expect(normalizeTurnTimingRecord({ ...base, newSession: 'yes' })).toBeNull();
     expect(normalizeTurnTimingRecord(null)).toBeNull();
     expect(normalizeTurnTimingRecord('turn_timing')).toBeNull();
+  });
+
+  it('accepts null for the four phase fields (not reached) and never for totalMs or the counts', () => {
+    const base = validTurnTiming();
+    for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs'] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: null })).not.toBeNull();
+    }
+    expect(normalizeTurnTimingRecord({ ...base, totalMs: null })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, steps: null })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, retries: null })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, httpErrors: null })).toBeNull();
+  });
+
+  it('timing_upload_rejected lands as counts only and folds by its (accepted, rejected) signature', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < COALESCE_PASS_THROUGH + 4; index += 1) {
+      writeDiagEvent({ event: 'timing_upload_rejected', accepted: 0, rejected: 3 } as never);
+    }
+    // A different (accepted, rejected) split keeps its own bucket.
+    writeDiagEvent({ event: 'timing_upload_rejected', accepted: 1, rejected: 2 } as never);
+    flushCoalescedDiagEvents();
+
+    const lines = readAllLines(filePath);
+    const foldeds = lines.filter(line => line.event === 'timing_upload_rejected');
+    // Pass-through verbatim + ONE closure for the folded run + the distinct
+    // signature verbatim.
+    const closures = foldeds.filter(line => typeof line.suppressedCount === 'number');
+    expect(foldeds.every(line => line.accepted !== undefined && line.rejected !== undefined)).toBe(true);
+    expect(closures.length).toBe(1);
+    expect(closures[0]!.accepted).toBe(0);
+    expect(closures[0]!.rejected).toBe(3);
   });
 
   it('lands verbatim past the coalescing pass-through and per-family budget — one record per turn is never sampled away', () => {

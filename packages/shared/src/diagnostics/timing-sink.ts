@@ -1,11 +1,12 @@
 /**
  * POO-437 — the client-timing upload sink (the per-turn `turn_timing`
  * records), deliberately independent of the client-error mirror
- * (`apps/electron/src/main/error-event-sink.ts`, POL-358): the two queues,
- * their caps and their budgets share nothing. The error endpoint groups by
- * error signature and rate-limits per signature — the wrong home for routine
- * statistics — so timings go to their own lightweight endpoint
- * (`POST /api/client-timings`, 202 `{ accepted, rejected }`).
+ * (`apps/electron/src/main/error-event-sink.ts`, POL-358 — the file whose
+ * name this module previously shared, hence `timing-sink.ts`): the two
+ * queues, their caps and their budgets share nothing. The error endpoint
+ * groups by error signature and rate-limits per signature — the wrong home
+ * for routine statistics — so timings go to their own lightweight endpoint
+ * (`CLIENT_TIMINGS_PATH`, 202 `{ accepted, rejected }`).
  *
  * The product decision folds timings into the existing "错误报告" switch (no
  * new setting): while the switch is off, `recordTurnTiming` writes NOTHING to
@@ -30,7 +31,7 @@
  * never wait on, or fail because of, its timing record.
  */
 import { AdminClient } from '../admin/client.ts'
-import type { ClientTimingRecord, ClientTimingsReceipt } from '../admin/types.ts'
+import { CLIENT_TIMINGS_PATH, type ClientTimingRecord, type ClientTimingsReceipt } from '../admin/types.ts'
 import { getAdminUrl, getErrorReportingEnabled } from '../config/storage.ts'
 import { normalizeTurnTimingRecord, writeDiagEvent, type TurnTimingRecord } from './diag-log.ts'
 
@@ -249,9 +250,14 @@ export async function flushTimingQueue(): Promise<void> {
         continue
       }
       try {
-        // The 202 receipt counts records the server refused; they are lost
-        // too (never retried) and stay silent.
-        await timingPorts.submitClientTimings(adminUrl, batch)
+        // The 202 receipt counts records the server refused. They are lost
+        // too (never retried), but not invisible: one counts-only local diag
+        // record (mergeable, never retried) makes a client/admin contract
+        // drift visible on the machine that produced the refused records.
+        const receipt = await timingPorts.submitClientTimings(adminUrl, batch)
+        if (receipt.rejected > 0) {
+          writeDiagEvent({ event: 'timing_upload_rejected', accepted: receipt.accepted, rejected: receipt.rejected })
+        }
       } catch (error) {
         const status = (error as { status?: unknown } | null)?.status
         if (status === 404) {
