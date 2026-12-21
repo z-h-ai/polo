@@ -454,6 +454,24 @@ export function installBaselineApiFixtures(api: Record<string, unknown>) {
   api.getErrorReportingEnabled = () => Promise.resolve(true)
   api.setErrorReportingEnabled = () => Promise.resolve()
   api.openUrl = () => Promise.resolve()
+  // POO-391 U5: launch-at-login as the app reads it (typed shape from
+  // shared/types.ts — the real API returns the OS login-item pair). The
+  // baseline is not a packaged build, so `supported: false` is the honest
+  // state and the「登录时启动」row stays hidden like on a dev machine; the
+  // write completes in-memory like the toggles above.
+  api.getLaunchAtLogin = () => Promise.resolve({ supported: false, enabled: false })
+  api.setLaunchAtLogin = () => Promise.resolve()
+  // Native-menu broadcast subscriptions (the workspace-* scenes' TabShell
+  // subscribes to onMenuCloseTab on mount; the baseline has no native menu).
+  // Every member of the family is stubbed as a no-op returning its
+  // unsubscribe function — pure listener registration, no backend data.
+  api.onMenuNewChat = () => () => {}
+  api.onMenuCloseTab = () => () => {}
+  api.onMenuOpenSettings = () => () => {}
+  api.onMenuKeyboardShortcuts = () => () => {}
+  api.onMenuToggleSessionList = () => () => {}
+  api.onMenuToggleSidebar = () => () => {}
+  api.onMenuNewWindowFailed = () => () => {}
   // Diagnostics facts (the「关于与帮助」page's collapsed section): no admin
   // service configured — adminUrl stays null, so the terms/privacy rows hide
   // and the connectivity probe reports not_configured honestly.
