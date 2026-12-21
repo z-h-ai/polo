@@ -50,7 +50,7 @@ beforeEach(() => {
   sm = new SessionManager({ workspace } as any)
   managed = createManagedSession({ id: 'owned', name: 'Owned' }, workspace, { messagesLoaded: true })
   Object.assign(managed, { accountId: 'account-owned', productSpaceId: 'enterprise', llmConnection: 'polo-space-personal' })
-  sm.sessions.set(managed.id, managed)
+  ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(managed.id, managed)
 })
 
 afterAll(() => {
