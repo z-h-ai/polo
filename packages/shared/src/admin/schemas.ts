@@ -571,6 +571,9 @@ export {
   billingRuntimeStartResponseSchema as AdminStartAppRunResponseSchema,
   billingRuntimeUsageResponseSchema as AdminRecordAppUsageResponseSchema,
   billingRuntimeFinishResponseSchema as AdminFinishAppRunResponseSchema,
+  billingAssistantPreparationResponseSchema as AdminAssistantPreparationResponseSchema,
+  billingAssistantStartRejectionSchema as AdminAssistantPreparationRejectionSchema,
+  billingAssistantSettlementResponseSchema as AdminAssistantSettlementResponseSchema,
 } from './billing-runtime-contract'
 
 // POO-177 (POL-288 consumer): the caller's own billing availability. The wire

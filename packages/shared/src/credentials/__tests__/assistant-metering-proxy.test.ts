@@ -67,7 +67,7 @@ test('each real request gets private admission and provider-final usage; cache t
   const admissions: any[] = [], receipts: any[] = []
   const f = await fixture({ beforeSend: async (facts: any) => {
     admissions.push(facts)
-    return { providerCorrelation: correlation, assertCurrent() {}, complete: async (result: any) => { receipts.push(result) } }
+    return { providerCorrelation: correlation, assertCurrent() {}, stage: async (result: any) => { receipts.push(result) }, settle: async () => {} }
   } })
   for (let i = 0; i < 2; i++) { const r = await f.send(); expect(r.ok).toBe(true); expect(await r.text()).toContain('answer') }
   expect(admissions).toHaveLength(2)
@@ -86,7 +86,7 @@ test('each real request gets private admission and provider-final usage; cache t
 })
 test('scope is rechecked after asynchronous admission before sending', async () => {
   const receipts: unknown[] = []
-  const f = await fixture({ beforeSend: async () => ({ providerCorrelation: correlation, assertCurrent() { throw new Error('space changed') }, complete: async (result: unknown) => { receipts.push(result) } }) })
+  const f = await fixture({ beforeSend: async () => ({ providerCorrelation: correlation, assertCurrent() { throw new Error('space changed') }, stage: async (result: unknown) => { receipts.push(result) }, settle: async () => {} }) })
   const r = await f.send(); await r.text()
   expect(r.ok).toBe(false); expect(f.seen).toHaveLength(0)
   expect(receipts).toHaveLength(1)
@@ -94,13 +94,13 @@ test('scope is rechecked after asynchronous admission before sending', async () 
 })
 test('unsupported managed transport fails closed without a provider call', async () => {
   let admitted = false
-  const f = await fixture({ beforeSend: async () => { admitted = true; return { providerCorrelation: correlation, assertCurrent() {}, complete: async () => {} } } })
+  const f = await fixture({ beforeSend: async () => { admitted = true; return { providerCorrelation: correlation, assertCurrent() {}, stage: async () => {}, settle: async () => {} } } })
   const r = await f.send('/v1/responses'); await r.text()
   expect(r.ok).toBe(false); expect(f.seen).toHaveLength(0); expect(admitted).toBe(false)
 })
 test('non-stream utility/tool response uses the same billing boundary', async () => {
   const receipts: any[] = []
-  const f = await fixture({ beforeSend: async () => ({ providerCorrelation: correlation, assertCurrent() {}, complete: async (r: any) => { receipts.push(r) } }) }, false)
+  const f = await fixture({ beforeSend: async () => ({ providerCorrelation: correlation, assertCurrent() {}, stage: async (r: any) => { receipts.push(r) }, settle: async () => {} }) }, false)
   const r = await f.send(); expect(r.ok).toBe(true); await r.text()
   expect(receipts[0]).toMatchObject({ inputTokens: 11, outputTokens: 3, outputDisposition: 'usable', provenance: 'provider_final' })
 })
@@ -117,7 +117,7 @@ test.each([
 })
 test('explicit completion limit and choice count bind the forwarded body', async () => {
  let facts: any
- const f = await fixture({ beforeSend: async (value: any) => { facts = value; return { providerCorrelation: correlation, assertCurrent() {}, complete: async () => {} } } })
+ const f = await fixture({ beforeSend: async (value: any) => { facts = value; return { providerCorrelation: correlation, assertCurrent() {}, stage: async () => {}, settle: async () => {} } } })
  const response = await f.send('/v1/chat/completions', { max_completion_tokens: 31, n: 2 }); await response.text()
  expect(response.ok).toBe(true); expect(facts.requestBounds.maxOutputTokens).toBe(62)
  expect(f.seen[0]!.body.max_tokens).toBeUndefined(); expect(f.seen[0]!.body.max_completion_tokens).toBe(31)

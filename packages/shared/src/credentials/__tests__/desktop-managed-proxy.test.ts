@@ -12,7 +12,7 @@ test('desktop managed proxy rejects Host/Origin/model/path/auth before admission
   const address = upstream.address() as { port: number }
   const proxy = await startInvocationCredentialProxy({ upstreamBaseUrl: `http://127.0.0.1:${address.port}/v1`, credential: 'fixture-private-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] }, {
     managedPolicy: { allowedModels: ['allowed-model'] }, assertExecutionCurrent() { if (!current) throw new Error('revoked') },
-    billing: { async beforeSend() { admissions++; return { providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) }, assertCurrent() {}, async complete(result) { receipts++; expect(result.outputDisposition).toBe('usable') } } } },
+    billing: { async beforeSend() { admissions++; return { providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) }, assertCurrent() {}, async stage(result) { receipts++; expect(result.outputDisposition).toBe('usable') }, async settle() {} } } },
   })
   const send = async (path: string, headers: Record<string, string> = {}, model = 'allowed-model') => {
     const res = await fetch(proxy.url + path, { method: 'POST', headers: { authorization: `Bearer ${proxy.capability}`, 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model, stream: true, messages: [] }) })

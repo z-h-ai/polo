@@ -35,14 +35,14 @@ test('assistant scope is durable without fictitious App identity; successful ori
   expect(before).toHaveLength(1); expect(before[0]!.scope).toEqual(scope)
   expect(f.events[0][1]).toMatchObject({ subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId })
   expect(f.events[0][1]).not.toHaveProperty('artifactInstanceId')
-  await lease.complete(result)
+  await lease.stage(result); await lease.settle()
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   const report = f.events.find(e => e[0] === 'report')[2]
   expect(report).toMatchObject({ ...result, productSpaceId: scope.productSpaceId, runId: before[0]!.runId, requestId: before[0]!.admission.requestId })
 })
 test('offline receipt survives restart and replays original identities only, never model execution', async () => {
   const f = setup(), lease = await f.coordinator.hooks(scope, () => true).beforeSend(facts)
-  f.setUnavailable(true); await lease.complete(result)
+  f.setUnavailable(true); await lease.stage(result); await lease.settle()
   const saved = f.outbox.entries(scope.accountId, scope.adminOrigin)[0]!
   expect(saved.phase).toBe('receipt')
   expect(readFileSync(join(f.dir, readdirSync(f.dir)[0]!), 'utf8')).not.toContain('nonce')
@@ -62,7 +62,7 @@ test('account switch keeps receipt queued for original account; space switch nev
   const lease = await f.coordinator.hooks(scope, () => current).beforeSend(facts)
   current = false; f.setAccount(randomUUID())
   expect(() => lease.assertCurrent()).toThrow()
-  await lease.complete(result)
+  await lease.stage(result); await lease.settle()
   expect(f.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
   f.setAccount(scope.accountId); await f.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(f.events.find(e => e[0] === 'report')[1]).toEqual(scope)

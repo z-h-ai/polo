@@ -166,7 +166,7 @@ export function createSessionlessHostLlmExecutor(options: HostLlmExecutorOptions
             if (!currentCredential.ok || currentCredential.credential.type !== 'api_key' || currentCredential.credential.value !== originalCredential) throw new Error('Original credential changed')
             const correlation = parseProviderCorrelation(decision?.providerCorrelation)
             if (!correlation) throw new Error('Managed admission correlation is invalid')
-            return { providerCorrelation: correlation, assertCurrent, complete: async () => {} }
+            return { providerCorrelation: correlation, assertCurrent, stage: async () => {}, settle: async () => {} }
           } },
         })
         descriptor.wireRoute = { ...descriptor.wireRoute, baseUrl: billingProxy.url + '/v1/' }

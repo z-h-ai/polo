@@ -282,7 +282,8 @@ describe('POO-250: managed-billing-observation (images + multimodal chat)', () =
             return {
               providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'b'.repeat(32) },
               assertCurrent() {},
-              async complete(result) { receipts.push(result) },
+              async stage(result) { receipts.push(result) },
+              async settle() {},
             }
           },
         },
@@ -507,7 +508,8 @@ describe('POO-288: prune oldest inline images beyond the recent-8 limit', () => 
             return {
               providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'c'.repeat(32) },
               assertCurrent() {},
-              async complete() {},
+              async stage() {},
+              async settle() {},
             }
           },
         },

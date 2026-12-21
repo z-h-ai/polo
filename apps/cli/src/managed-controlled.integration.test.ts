@@ -109,6 +109,91 @@ test('controlled real CLI → desktop Broker/proxy → Admin/Provider: personal+
     expect((await state()).providerCalls).toBe(stoppedCalls)
     expect((await state()).secretsOnDisk).toEqual([])
     expect(await control({ quit: true })).toEqual({ stopped: true })
+
+    // ---- POO-409 review M2: the v2 protocol (combined prepare + single
+    // settle) through the real CLI → Broker/proxy → AdminClient HTTP chain.
+    // A dedicated fixture instance advertises preparation+settlement (never
+    // recovery — the real Admin does not) from process start: the desktop's
+    // capability cache is per process and must not ride the legacy answers the
+    // journey above negotiated.
+    const v2Root = await mkdtemp(join(tmpdir(), 'polo-cli-managed-v2-'))
+    const desktopV2 = Bun.spawn([process.execPath, resolve('apps/cli/src/__fixtures__/managed-desktop.ts'), v2Root, 'v2'], { stdout: 'pipe', stderr: 'pipe' })
+    const errorsV2 = new Response(desktopV2.stderr).text()
+    const readerV2 = desktopV2.stdout.getReader()
+    let stdoutV2 = ''
+    const readyV2 = (async () => {
+      while (true) {
+        const { done, value } = await readerV2.read()
+        if (done) throw new Error(`v2 fixture desktop failed: ${await errorsV2}`)
+        stdoutV2 += new TextDecoder().decode(value)
+        if (stdoutV2.includes('\n')) return JSON.parse(stdoutV2.split('\n')[0]!)
+      }
+    })()
+    const startupV2Deadline = setTimeout(() => desktopV2.kill('SIGKILL'), 15000)
+    let currentV2: ReturnType<typeof Bun.spawn> | undefined
+    try {
+      const fixtureV2 = await readyV2
+      clearTimeout(startupV2Deadline)
+      const stateV2 = async () => await (await fetch(fixtureV2.admin + '/fixture/state')).json() as any
+      const runV2 = async (args: string[]) => {
+        const child = Bun.spawn([process.execPath, resolve('apps/cli/src/index.ts'), ...args], { env: { ...process.env, HOME: v2Root, POLO_AI_CONFIG_DIR: v2Root, POLO_AI_RUNTIME_DISCOVERY_FILE: join(v2Root, 'runtime/electron.json'), LLM_API_KEY: '', LLM_BASE_URL: '', POLO_AI_BUNDLED_ASSETS_ROOT: resolve('apps/electron') }, stdout: 'pipe', stderr: 'pipe' })
+        currentV2 = child
+        const timer = setTimeout(() => child.kill('SIGTERM'), 40000)
+        const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]).finally(() => clearTimeout(timer))
+        if (code !== 0) throw new Error(`CLI ${code}: ${err}\n${out}`)
+        return { out, err }
+      }
+      await runV2(['exec', '--provider', 'polo', '--json', '-C', join(v2Root, 'work'), 'V2 first minimal reply.'])
+      await runV2(['exec', '--provider', 'polo', '--json', '-C', join(v2Root, 'work'), 'V2 second minimal reply.'])
+      let v2State = await stateV2()
+      // The confirmed settle retires each receipt; give the post-end settle a
+      // beat to drain before reading the final journal state.
+      for (let i = 0; i < 60 && v2State.outbox.length > 0; i++) {
+        await new Promise(r => setTimeout(r, 50))
+        v2State = await stateV2()
+      }
+      expect(v2State.advertisedConfig).toEqual({ phoneAuthEnabled: true, browserLoginEnabled: false, assistantPreparationVersion: 1, assistantSettlementVersion: 1 })
+      // Exactly one prepare and one settle per model request — and no separate
+      // start/admit/usage/finish hop ever leaves the client.
+      expect(v2State.providerCalls).toBe(2)
+      expect(v2State.billing.map((hop: any) => hop.kind)).toEqual(['prepare', 'settle', 'prepare', 'settle'])
+      // Settle happens after the provider response ended: each settle hop
+      // carries the provider-end stamp of its own request. POO-409 re-review
+      // N4: the provider-stream end is NECESSARILY earlier than the
+      // child-facing response.end(), so the provider stamp alone cannot kill a
+      // settle moved before response.end(). The proxy's admission record
+      // stamps the child-facing end itself (`endedAt`, right after
+      // response.end() and before the post-end settle) — the settle hop must
+      // arrive at the admin after THAT moment of its own request.
+      const settleHops = v2State.billing.filter((hop: any) => hop.kind === 'settle')
+      const admissions = v2State.admissions.filter((row: any) => row.ok === true && typeof row.endedAt === 'number')
+      expect(settleHops).toHaveLength(2)
+      expect(admissions).toHaveLength(2)
+      for (const [index, settleHop] of settleHops.entries()) {
+        expect(settleHop.at).toBeGreaterThanOrEqual(settleHop.providerEndedAt)
+        expect(settleHop.at - settleHop.providerEndedAt).toBeLessThan(10000)
+        expect(settleHop.at).toBeGreaterThanOrEqual(admissions[index]!.endedAt)
+        expect(admissions[index]!.settledAt).toBeGreaterThanOrEqual(admissions[index]!.endedAt)
+        expect(admissions[index]!.endedAt).toBeGreaterThanOrEqual(admissions[index]!.stageAt)
+      }
+      // Legacy journal timing: the intent is already durably staged in the
+      // ROOT journal when the prepare arrives, and the deferred `admitted/`
+      // journal stays empty — recovery is not advertised, so W8 keeps dormant.
+      for (const prepareHop of v2State.billing.filter((hop: any) => hop.kind === 'prepare')) {
+        expect(prepareHop.journaledRunIds).toContain(prepareHop.input.runId)
+      }
+      expect(v2State.outbox).toEqual([])
+      expect(v2State.secretsOnDisk).toEqual([])
+      expect(await (await fetch(fixtureV2.admin + '/fixture/control', { method: 'POST', body: JSON.stringify({ quit: true }) })).json()).toEqual({ stopped: true })
+    } finally {
+      clearTimeout(startupV2Deadline)
+      currentV2?.kill('SIGTERM')
+      desktopV2.kill('SIGTERM')
+      await desktopV2.exited
+      const v2FixtureErrors = await errorsV2
+      if (v2FixtureErrors.trim()) console.error(v2FixtureErrors)
+      await rm(v2Root, { recursive: true, force: true })
+    }
   } finally {
     clearTimeout(startupDeadline)
     current?.kill('SIGTERM')
@@ -118,4 +203,4 @@ test('controlled real CLI → desktop Broker/proxy → Admin/Provider: personal+
     if (fixtureErrors.trim()) console.error(fixtureErrors)
     await rm(root, { recursive: true, force: true })
   }
-}, 150000)
+}, 240000)

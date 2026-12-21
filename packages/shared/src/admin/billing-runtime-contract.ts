@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/billing/runtime-contract.ts
-// Source SHA-256: f7dcf5dc5edf0f6e0155807f3554a2b48506e90e5602f07e62a9254531b55745
+// Source SHA-256: 60d59b1b91381b4c74047f0f8166af9afeb10af59007aaa19b9629e889deead8
 // Run backend scripts/sync-billing-runtime-contract.mjs --client <checkout>; do not edit.
 
 // Authority for the deployed billing runtime HTTP boundary. Client copies are
@@ -134,3 +134,39 @@ export type AppRuntimeStartInput = z.infer<typeof billingRunStartSchema> & {
 export type BillingRuntimeUsageInput = z.infer<typeof billingUsageSchema>;
 export type BillingRuntimeAdmissionInput = z.infer<typeof billingRequestAdmissionSchema>;
 export type BillingRuntimeFinishInput = z.infer<typeof billingRunFinishSchema>;
+
+/** POO-408 (POO-194 route A): one assistant HTTP attempt. Space and payer
+ * cannot disagree across stages because the admission carries the same space
+ * the start re-derives, and no client-supplied subject or payer field exists. */
+export const billingAssistantPreparationSchema = z.object({
+  runId: billingExternalIdSchema,
+  admission: billingRequestAdmissionSchema,
+}).strict();
+export const billingAssistantPreparationResponseSchema = billingRuntimeAdmissionResponseSchema.extend({
+  runId: billingExternalIdSchema,
+}).strict();
+// This describes only this attempt. It is NOT evidence that no earlier run exists.
+// Contract documentation plus a unit-test `safeParse` shape only: the prepare
+// route hand-assembles the refusal receipt into `details.assistantPreparation`
+// (`errorJson`) and never parses a response through this schema.
+export const billingAssistantStartRejectionSchema = z.object({
+  runId: billingExternalIdSchema,
+  requestId: billingExternalIdSchema,
+  phase: z.literal("start_rejected"),
+}).strict();
+
+/** POO-408: one assistant settlement round trip — the usage report plus the
+ * caller's terminal decision. `status` is optional: a mid-execution report
+ * carries no terminal decision, and the run stays open for its next report. */
+export const billingAssistantSettlementSchema = z.object({
+  usage: billingUsageSchema,
+  status: terminalStatus.optional(),
+}).strict();
+export const billingAssistantSettlementResponseSchema = billingRuntimeUsageResponseSchema.extend({
+  // Present only when THIS round trip attempted the run's closure; `status`
+  // is the run's live terminal projection and may stay "running" when the
+  // financial authority withholds the closure for a sibling fact.
+  run: z.object({ runId: billingExternalIdSchema, status: z.enum(["running", "completed", "failed", "cancelled", "unknown", "timed_out"]) }).strip().optional(),
+});
+export type BillingAssistantSettlementInput = z.infer<typeof billingAssistantSettlementSchema>;
+export type BillingAssistantPreparationInput = z.infer<typeof billingAssistantPreparationSchema>;
