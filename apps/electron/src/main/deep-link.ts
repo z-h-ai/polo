@@ -65,6 +65,7 @@ import {
   LEGACY_OPEN_DEEP_LINK_SCHEME,
 } from '@polo-ai/shared/protocol'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
+import { clampDeepLinkPermissionMode } from '@polo-ai/shared/protocol/deep-link-clamp'
 import { describeDeepLinkForLog } from './deep-link-log'
 import { captureCircleReturnAccountView, getCircleReturnCandidateStore } from './circle-return-candidate-store'
 
@@ -375,21 +376,6 @@ export function parseDeepLink(url: string): DeepLinkTarget | null {
 }
 
 /**
- * Actions whose `mode` query parameter must never resolve to full access when
- * the URL arrives from a protocol source (POO-433, BUG-002).
- */
-const CLAMP_MODE_ACTIONS = new Set(['new-session', 'set-mode'])
-
-/**
- * Full-access mode values accepted on the wire: `allow-all` is the internal
- * mode key and `execute` is its canonical name (see
- * packages/shared/src/agent/mode-types.ts). Matching is case-insensitive —
- * the renderer parses mode values through `parsePermissionMode`, which
- * lowercases.
- */
-const FULL_ACCESS_MODE_VALUES = new Set(['allow-all', 'execute'])
-
-/**
  * POO-433 (BUG-002): rewrite `mode=allow-all` / `mode=execute` to `mode=ask`
  * on `new-session` and `set-mode` deep links — with or without a callbackId —
  * so a webpage can never open the client (or a session) directly into full
@@ -400,44 +386,19 @@ const FULL_ACCESS_MODE_VALUES = new Set(['allow-all', 'execute'])
  * `{ origin: 'internal' }` to `openUrl` and the OPEN_URL handler forwards it),
  * so the clamp lives at the handleDeepLink boundary only.
  *
- * Returns the original string untouched when nothing needs rewriting.
+ * The rewrite itself lives in @polo-ai/shared/protocol/deep-link-clamp — THE
+ * one implementation, shared with the LIVE server-core OPEN_URL handler so
+ * the two entry paths can never drift (POO-433 hotfix: the electron-local
+ * copy was dead code while the server-core handler routed poloai:// URLs
+ * straight to deeplink:navigate, unclamped). This wrapper only adds the
+ * main-process log line.
  */
 export function clampProtocolPermissionMode(url: string): string {
-  // POO-433 (review L3): parse ONCE and reuse — the target shape AND the
-  // query rewrite both work off this URL. A malformed link (bad URL or a bad
-  // percent-escape inside it) fails silently here; handleDeepLink's own
-  // parseDeepLink logs the single redacted "Failed to parse URL" line.
-  let parsed: URL
-  try {
-    parsed = new URL(url)
-  } catch {
-    return url
+  const clamped = clampDeepLinkPermissionMode(url)
+  if (clamped !== url) {
+    mainLog.info('[DeepLink] Clamped protocol-source permission mode to ask', describeDeepLinkForLog(url))
   }
-
-  let target: DeepLinkTarget | null
-  try {
-    target = parseDeepLinkFromUrl(parsed)
-  } catch {
-    target = null
-  }
-  if (!target?.action || !CLAMP_MODE_ACTIONS.has(target.action)) return url
-
-  const entries = [...parsed.searchParams.entries()]
-  let clamped = false
-  const rewritten = new URLSearchParams()
-  for (const [key, value] of entries) {
-    if (key === 'mode' && FULL_ACCESS_MODE_VALUES.has(value.trim().toLowerCase())) {
-      rewritten.append(key, 'ask')
-      clamped = true
-    } else {
-      rewritten.append(key, value)
-    }
-  }
-  if (!clamped) return url
-
-  parsed.search = rewritten.toString()
-  mainLog.info('[DeepLink] Clamped protocol-source permission mode to ask', describeDeepLinkForLog(url))
-  return parsed.toString()
+  return clamped
 }
 
 /**

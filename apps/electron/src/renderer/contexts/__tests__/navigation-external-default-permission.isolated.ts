@@ -54,6 +54,7 @@ const { projectEmptyPrefillAtom } = await import('@/atoms/project-entry')
 let createSessionCalls: Array<{ workspaceId: string; options: Record<string, unknown> }> = []
 let deepLinkNavListener: ((nav: Record<string, unknown>) => void) | null = null
 let receipts: Array<Record<string, unknown>> = []
+let sessionCommandCalls: Array<{ sessionId: string; command: Record<string, unknown> }> = []
 /** Set by mountProvider when it renders with isReady:false — flips the SAME
  * provider instance back to ready (the pending-navigation replay). */
 let rerenderReadyRef: (() => void) | null = null
@@ -66,6 +67,7 @@ function mountProvider(options?: {
   createSessionCalls = []
   deepLinkNavListener = null
   receipts = []
+  sessionCommandCalls = []
   rerenderReadyRef = null
   window.electronAPI = {
     ...window.electronAPI,
@@ -74,6 +76,10 @@ function mountProvider(options?: {
       return () => {}
     },
     sendDeepLinkActionResult: (result: Record<string, unknown>) => { receipts.push(result) },
+    sessionCommand: (sessionId: string, command: Record<string, unknown>) => {
+      sessionCommandCalls.push({ sessionId, command })
+      return Promise.resolve()
+    },
     getSessions: async () => [],
     getWorkspaceSettings: options?.getWorkspaceSettings ?? (async () => ({ permissionMode: 'allow-all' })),
     sendMessage: mock(async () => {}),
@@ -222,6 +228,20 @@ describe('external new-session links without a mode are capped at ask (POO-433 r
     expect(createdPermissionMode()).toBe('ask')
     // …and the action still reports its session.
     expect(receipts).toEqual([{ callbackId: 'cb-12345678', sessionId: 'session-new' }])
+  })
+
+  it('set-mode via a clamped NAVIGATE payload lands setPermissionMode ask (POO-433 hotfix wiring)', async () => {
+    mountProvider()
+
+    // The LIVE OPEN_URL path (server-core) now clamps chat-content
+    // set-mode links to mode=ask and tags origin before pushing — this is
+    // the payload the renderer receives.
+    await dispatchNav(newSessionNav({ action: 'set-mode', actionParams: { id: 'session-9', mode: 'ask' }, origin: 'external' }), 100)
+
+    expect(createSessionCalls).toHaveLength(0)
+    expect(sessionCommandCalls).toEqual([
+      { sessionId: 'session-9', command: { type: 'setPermissionMode', mode: 'ask' } },
+    ])
   })
 
   it('external + no mode arriving BEFORE the renderer is ready: the pending replay keeps the origin (review L-C③)', async () => {

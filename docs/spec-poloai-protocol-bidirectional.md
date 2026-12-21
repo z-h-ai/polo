@@ -289,7 +289,7 @@ Web App 收到 ack + 流式事件
 
 ### 5.4 权限模式
 
-- 链接带**显式 `mode`** 时按降级规则：协议来源的 URL 带 `allow-all` 或其规范名 `execute` **一律降级为 `ask`，不论是否带 `callbackId`，适用于 `new-session` 与 `set-mode`**（POO-433：降级在主进程 `handleDeepLink` 按来源判定，`window=` 新窗口同样生效）；
+- 链接带**显式 `mode`** 时按降级规则：协议来源的 URL 带 `allow-all` 或其规范名 `execute` **一律降级为 `ask`，不论是否带 `callbackId`，适用于 `new-session` 与 `set-mode`**（POO-433：钳制在**两条入口共用同一份实现**（packages/shared 的 deep-link-clamp）——主进程 `handleDeepLink`（系统 open-url、OS 回环、second-instance 参数）与实际注册生效的 server-core `OPEN_URL` 处理器（渲染层 `openUrl` 直推 `deeplink:navigate` 的路径，POO-433 热修补上）；`window=` 新窗口同样生效）；
 - 链接**不带 `mode` 或 `mode` 非法**（缺失、空串、未知值如 `yolo`）时（POO-433 审查修正，未提交空间）：不再隐式继承出厂默认的完全访问——会话使用**用户自己的默认权限**（工作区默认 → 全局默认），但当该默认是完全访问（`allow-all`）时**降为 `ask`**（与显式 `allow-all` 的降级目标一致）；默认为 `safe` / `ask` 的用户不受影响；读取默认权限失败时也按 `ask` 处理。已提交空间不建会话（走项目空态路由），不受此条影响；
 - 应用内部派发（编辑弹层、侧栏「新窗口新对话」等——渲染层经 `openUrl(url, { origin: 'internal' })` **显式声明**的第一方 URL）不属于协议来源，既不降级也不适用默认权限上限；其余一切入口（系统 open-url、标签页 webview、应用窗口内导航、对话内容里的 `poloai://` 链接、second-instance 参数）以及未声明 internal 的 `openUrl` 调用都按协议来源处理；
 - 会话在宿主 UI 中正常可见（不使用 `hidden`），用户可随时接管、审批或终止。

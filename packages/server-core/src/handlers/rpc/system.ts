@@ -3,6 +3,7 @@ import { join } from 'path'
 import { homedir } from 'os'
 import { execSync } from 'child_process'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { clampDeepLinkPermissionMode } from '@polo-ai/shared/protocol/deep-link-clamp'
 import { getWorkspaceByNameOrId, getGitBashPath, setGitBashPath, clearGitBashPath } from '@polo-ai/shared/config'
 import { classifyExternalUrl, formatBlockedUrlError } from '@polo-ai/shared/utils/url-safety'
 import { isUsableGitBashPath, validateGitBashPath } from '@polo-ai/server-core/services'
@@ -278,7 +279,7 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
   })
 
   // Shell operations - open URL in external browser (or handle poloai:// internally)
-  server.handle(RPC_CHANNELS.shell.OPEN_URL, async (ctx, url: string) => {
+  server.handle(RPC_CHANNELS.shell.OPEN_URL, async (ctx, url: string, options?: { origin?: 'internal' }) => {
     deps.platform.logger.info('[OPEN_URL] Received request:', url)
     try {
       const classification = classifyExternalUrl(url)
@@ -286,10 +287,17 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
         throw new Error(formatBlockedUrlError(classification))
       }
 
-      const parsed = new URL(url)
-
       if (classification.kind === 'internal-deeplink') {
-        const deepLink = parseInternalPoloAiDeepLink(parsed)
+        // POO-433 (BUG-002, hotfix): THIS handler is the LIVE OPEN_URL path
+        // (the origin-aware electron-local handler is dead code). Read the
+        // renderer's opt-in internal flag — the app's own assembled URLs
+        // (EditPopover / SidebarMenu / playground) — and treat everything
+        // else (missing, unknown value) as a protocol source: the URL MUST
+        // pass the shared permission clamp before its payload reaches the
+        // renderer, exactly like handleDeepLink does.
+        const originInternal = options?.origin === 'internal'
+        const effectiveUrl = originInternal ? url : clampDeepLinkPermissionMode(url)
+        const deepLink = parseInternalPoloAiDeepLink(new URL(effectiveUrl))
 
         if (deepLink?.handledNoop) {
           deps.platform.logger.info('[OPEN_URL] Ignoring auth-callback deep link in OPEN_URL handler')
@@ -302,14 +310,23 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
             : { to: 'client' as const, clientId: ctx.clientId }
 
           deps.platform.logger.info('[OPEN_URL] Routing poloai:// URL internally via deeplink:navigate')
-          server.push(RPC_CHANNELS.deeplink.NAVIGATE, target, deepLink.navigation)
+          // Same payload shape as the electron handleDeepLink emissions: the
+          // renderer reads `origin` to clamp the default permission of
+          // external no-mode new-session links (missing field → external).
+          server.push(RPC_CHANNELS.deeplink.NAVIGATE, target, {
+            ...deepLink.navigation,
+            origin: originInternal ? ('internal' as const) : ('external' as const),
+          })
           return
         }
 
         // For links requiring window management (e.g. window=focused/full), or
         // unknown deep-link shapes, fall back to the client protocol handler.
+        // Hand over the EFFECTIVE url: external links arrive pre-clamped (the
+        // OS round trip re-runs the full handleDeepLink clamp — idempotent),
+        // internal links keep their URL verbatim.
         deps.platform.logger.info('[OPEN_URL] Falling back to client openExternal for poloai:// URL')
-        const deepLinkResult = await requestClientOpenExternal(server, ctx.clientId, url)
+        const deepLinkResult = await requestClientOpenExternal(server, ctx.clientId, effectiveUrl)
         if (!deepLinkResult.opened) {
           deps.platform.logger.error(`[OPEN_URL] Client capability failed: ${deepLinkResult.error}`)
           throw new Error(`Cannot open URL on client: ${deepLinkResult.error}`)
