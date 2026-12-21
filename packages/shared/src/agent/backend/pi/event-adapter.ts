@@ -96,6 +96,13 @@ export class PiEventAdapter extends BaseEventAdapter {
   // Track whether a final (non-intermediate) text_complete has been emitted this turn
   private hasEmittedFinalText: boolean = false;
 
+  // POO-436: whether a thinking stretch is currently open. `thinking_start`
+  // opens it, `thinking_end` / `text_start` / the first `toolcall_start` /
+  // `toolcall_delta` / message end / abort / error close it — exactly one
+  // `end` per open stretch, and `thinking_delta` never produces any event
+  // (its text must never leave the adapter).
+  private thinkingActive: boolean = false;
+
   // Sub-turnId isolation for tool calls within a single Pi turn
   private subTurnCounter: number = 0;
   private messageSubTurnId: string | null = null;
@@ -269,6 +276,21 @@ export class PiEventAdapter extends BaseEventAdapter {
     return `${base}__${prefix}${this.subTurnCounter++}`;
   }
 
+  /**
+   * POO-436: close the open thinking stretch with exactly one content-free
+   * `thinking_activity:end`. No-op when no stretch is open. The event carries
+   * only the phase and the turn correlation id — never thinking text.
+   */
+  private* endThinkingActivity(): Generator<PoloAiEvent> {
+    if (!this.thinkingActive) return;
+    this.thinkingActive = false;
+    yield {
+      type: 'thinking_activity',
+      phase: 'end',
+      turnId: this.currentTurnId ?? undefined,
+    };
+  }
+
   protected onTurnStart(): void {
     // A turn interrupted mid-recovery (user Stop, redirect, abort) leaves the
     // overflow state latched — the queue for THAT turn is already closed by
@@ -287,6 +309,11 @@ export class PiEventAdapter extends BaseEventAdapter {
     this.hasEmittedFinalText = false;
     this.subTurnCounter = 0;
     this.messageSubTurnId = null;
+    // POO-436: a turn interrupted mid-thinking leaves the stretch latched —
+    // the abort path's own `end` (message_end / agent_end) or the renderer's
+    // turn-end clears already cover the UI; here we just make sure a stale
+    // open stretch cannot leak into the new turn as a duplicate `end`.
+    this.thinkingActive = false;
     this.log.debug('Turn started', { turnIndex: this.turnIndex });
   }
 
@@ -321,6 +348,9 @@ export class PiEventAdapter extends BaseEventAdapter {
         break;
 
       case 'agent_end':
+        // POO-436: agent run ended (normal completion, abort or error) —
+        // close any open thinking stretch so the UI timer never dangles.
+        yield* this.endThinkingActivity();
         // Overflow recovery: hold the queue open while the SDK runs
         // _runAutoCompaction("overflow") + agent.continue(). The recovered
         // turn will arrive as a fresh agent_start … agent_end pair.
@@ -377,6 +407,8 @@ export class PiEventAdapter extends BaseEventAdapter {
       case 'turn_end':
         // Don't emit 'complete' here — agent_end handles it.
         // Emitting from both causes duplicate messages in session persistence.
+        // POO-436: defensive thinking-stretch close at the turn boundary.
+        yield* this.endThinkingActivity();
         this.currentTurnId = null;
         this.hasStreamedDeltas = false;
         this.hasEmittedFinalText = false;
@@ -395,6 +427,34 @@ export class PiEventAdapter extends BaseEventAdapter {
       case 'message_update': {
         // Pi SDK emits message_update only for assistant messages (streaming deltas)
         const amEvent: AssistantMessageEvent = event.assistantMessageEvent;
+        // POO-436: thinking lifecycle → content-free progress events. Only the
+        // event TYPE is inspected; `thinking_delta`'s text and
+        // `thinking_end`'s accumulated content are never read or forwarded.
+        if (amEvent.type === 'thinking_start') {
+          if (!this.thinkingActive) {
+            this.thinkingActive = true;
+            yield {
+              type: 'thinking_activity',
+              phase: 'start',
+              turnId: this.currentTurnId ?? undefined,
+            };
+          }
+        } else if (amEvent.type === 'thinking_end') {
+          yield* this.endThinkingActivity();
+        } else if (amEvent.type === 'text_start') {
+          // Text starting means the model left the thinking block — close the
+          // stretch even if a `thinking_end` was dropped by the provider.
+          yield* this.endThinkingActivity();
+        } else if (amEvent.type === 'toolcall_start' || amEvent.type === 'toolcall_delta') {
+          // POO-436 (review): pi-ai's openai-completions stream only emits
+          // `thinking_end` when the WHOLE stream finishes. A stretch followed
+          // directly by tool-call argument generation (no text in between)
+          // would otherwise keep the timer running while the model writes
+          // tool args — tens of seconds of over-counted thinking on large
+          // Write/Edit calls. Close on the first toolcall event; later
+          // deltas are no-ops.
+          yield* this.endThinkingActivity();
+        }
         if (amEvent.type === 'text_delta' && amEvent.delta) {
           this.hasStreamedDeltas = true;
           if (!this.messageSubTurnId) {
@@ -418,6 +478,11 @@ export class PiEventAdapter extends BaseEventAdapter {
         // event to the Polo AI assistant message created here (#782).
         const sdkMessageId = (event as { sdkMessageId?: string }).sdkMessageId ?? msg?.id;
         if (msg?.role !== 'assistant') break;
+
+        // POO-436: message end covers every terminal shape — normal end,
+        // stopReason 'aborted' (user Stop) and stopReason 'error' — so close
+        // the open thinking stretch exactly once before anything else.
+        yield* this.endThinkingActivity();
 
         // Surface API errors — Pi SDK sets stopReason: 'error' and errorMessage on failures
         if (msg.stopReason === 'error' && msg.errorMessage) {

@@ -701,6 +701,7 @@
   "chat.processing.spinningUp": "Odpalam...",
   "chat.processing.stirring": "Mieszam w kotle...",
   "chat.processing.thinking": "Myślę...",
+  "chat.processing.thinkingElapsed": "Głębokie myślenie · {{elapsed}}",
   "chat.processing.ticking": "Tykam...",
   "chat.processing.trucking": "Jadę...",
   "chat.processing.warmingUp": "Rozgrzewam się...",

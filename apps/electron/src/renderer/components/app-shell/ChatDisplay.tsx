@@ -478,6 +478,9 @@ interface ProcessingIndicatorProps {
   startTime?: number
   /** Override cycling messages with explicit status (e.g., "Compacting...") */
   statusMessage?: string
+  /** POO-436: epoch ms of the OPEN thinking stretch — shows the real
+   *  thinking-progress copy while set; the timer clears with the stretch. */
+  thinkingSince?: number
 }
 
 /**
@@ -485,28 +488,34 @@ interface ProcessingIndicatorProps {
  * Matches TurnCard header layout for visual continuity
  * Exported so tests/evidence harnesses can render it in isolation.
  */
-export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndicatorProps) {
+export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }: ProcessingIndicatorProps) {
   const { t } = useTranslation()
-  const [elapsed, setElapsed] = React.useState(0)
+  // Wall-clock snapshot ticked every second; elapsed values derive from it.
+  const [now, setNow] = React.useState(() => Date.now())
+  const mountedAt = React.useRef(Date.now())
   const [messageIndex, setMessageIndex] = React.useState(() =>
     Math.floor(Math.random() * PROCESSING_MESSAGE_KEYS.length)
   )
 
-  // Update elapsed time every second using provided startTime
+  // Tick every second; re-sync immediately when the thinking stretch (re)starts
+  // so its counter begins at 0 instead of showing a stale wall-clock gap.
   React.useEffect(() => {
-    const start = startTime || Date.now()
-    // Set initial elapsed immediately
-    setElapsed(Math.floor((Date.now() - start) / 1000))
-
+    setNow(Date.now())
     const interval = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - start) / 1000))
+      setNow(Date.now())
     }, 1000)
     return () => clearInterval(interval)
-  }, [startTime])
+  }, [startTime, thinkingSince])
 
-  // Cycle through messages every 10 seconds (only when not showing status)
+  const isThinking = typeof thinkingSince === 'number'
+  const elapsed = Math.floor((now - (startTime || mountedAt.current)) / 1000)
+  // POO-436: each thinking stretch is timed on its own, from its own start.
+  const thinkingElapsed = isThinking ? Math.max(0, Math.floor((now - thinkingSince) / 1000)) : 0
+
+  // Cycle through messages every 10 seconds (only when not showing status or
+  // the real thinking progress)
   React.useEffect(() => {
-    if (statusMessage) return  // Don't cycle when showing status
+    if (statusMessage || isThinking) return  // Don't cycle when showing status or thinking progress
     const interval = setInterval(() => {
       setMessageIndex(prev => {
         // Pick a random different message
@@ -518,10 +527,22 @@ export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndi
       })
     }, 10000)
     return () => clearInterval(interval)
-  }, [statusMessage])
+  }, [statusMessage, isThinking])
 
-  // Use status message if provided, otherwise cycle through default messages
-  const displayMessage = statusMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
+  // Use status message if provided, then the real thinking progress
+  // ("深度思考中 · 已 N 秒" — content-free, only the elapsed time), otherwise
+  // cycle through default messages.
+  const thinkingMessage = isThinking
+    ? t('chat.processing.thinkingElapsed', { elapsed: formatElapsed(thinkingElapsed) })
+    : undefined
+  const displayMessage = statusMessage || thinkingMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
+  // Stable crossfade identity ONLY while the thinking progress is what's
+  // displayed: the timer keeps ONE identity so per-second elapsed updates
+  // swap in place. Status and rotation copy key on their own text so
+  // consecutive DIFFERENT messages still crossfade (POO-436 review: pinning
+  // 'status' killed that fade). A statusMessage wins the display, so it also
+  // owns the key while present.
+  const crossfadeKey = isThinking && !statusMessage ? 'thinking' : displayMessage
 
   return (
     <div className="flex items-center gap-2 px-3 py-1 -mb-1 text-[14px] text-muted-foreground">
@@ -529,11 +550,13 @@ export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndi
       <div className="w-3 h-3 flex items-center justify-center shrink-0">
         <Spinner className="text-[14px]" />
       </div>
-      {/* Label with crossfade animation on content change only */}
+      {/* Label with crossfade animation on content change only. While the
+          thinking timer is up the key is pinned so the per-second elapsed
+          updates swap text in place instead of re-running the fade. */}
       <span className="relative h-5 flex items-center">
         <AnimatePresence mode="wait" initial={false}>
           <motion.span
-            key={displayMessage}
+            key={crossfadeKey}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -542,7 +565,7 @@ export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndi
             {displayMessage}
           </motion.span>
         </AnimatePresence>
-        {elapsed >= 1 && (
+        {!thinkingMessage && elapsed >= 1 && (
           <span className="text-muted-foreground/60 ml-1 tabular-nums">
             {formatElapsed(elapsed)}
           </span>
@@ -2777,6 +2800,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     <ProcessingIndicator
                       startTime={lastUserMsg?.timestamp}
                       statusMessage={session.currentStatus?.message}
+                      thinkingSince={session.thinkingSince}
                     />
                   )
                 })()}

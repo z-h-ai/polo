@@ -256,6 +256,18 @@ export interface InterruptedEvent {
 }
 
 /**
+ * POO-436: content-free thinking-progress signal ("深度思考中 · 已 N 秒").
+ * Carries phase + turnId only — NEVER thinking text (the Pi adapter emits
+ * nothing for thinking_delta). Transient UI channel: never persisted.
+ */
+export interface ThinkingActivityEvent {
+  type: 'thinking_activity'
+  sessionId: string
+  phase: 'start' | 'end'
+  turnId?: string
+}
+
+/**
  * Title generated event
  */
 export interface TitleGeneratedEvent {
@@ -565,6 +577,7 @@ export type AgentEvent =
   | QuestionResolvedEvent
   | UsageUpdateEvent
   | GoalProjectionEvent
+  | ThinkingActivityEvent
 
 /**
  * Side effects that need to be handled outside the pure processor
