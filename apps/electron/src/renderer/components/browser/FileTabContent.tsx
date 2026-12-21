@@ -41,7 +41,7 @@ import { CodeBlock, classifyFile, isPreviewableFileName, usePlatform } from '@po
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useOptionalTheme } from '@/context/ThemeContext'
-import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
+import { fileTabHistoryPanelAtomFamily, fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { cn } from '@/lib/utils'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
@@ -54,6 +54,7 @@ import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTransco
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 import { ProjectFileTabContent } from './ProjectFileTabContent'
 import { FactEntryTabContent } from './FactEntryTabContent'
+import { HistoryVersionsPanel } from '../file-editor/HistoryVersionsPanel'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
 
@@ -100,6 +101,11 @@ export function FileTabContent({
   // pcFetchProjectFile fetch the row menu uses.
   const fileState = tab.file?.state
   const unpreviewableProjectFile = fileState === 'project' && !isPreviewableFileName(tab.title)
+  // POO-450 (U11): the ⋯ menu's 「历史版本」 item flips this per-tab atom; the
+  // panel overlays INSIDE the file area DOM (never a body portal) and the
+  // rendered-document slot withdraws its native embed while it is up.
+  const historyOpen = useAtomValue(fileTabHistoryPanelAtomFamily(tab.id))
+  const setHistoryOpen = useSetAtom(fileTabHistoryPanelAtomFamily(tab.id))
   return (
     <div
       data-testid="browser-area-content-file"
@@ -135,6 +141,9 @@ export function FileTabContent({
                       ? <FileDocSlot tab={tab} />
                       : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
       </div>
+      {historyOpen && (
+        <HistoryVersionsPanel tab={tab} onClose={() => setHistoryOpen(false)} />
+      )}
     </div>
   )
 }
@@ -331,6 +340,10 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
   const slotRef = useRef<HTMLDivElement | null>(null)
   const sourceMode = useAtomValue(fileTabSourceModeAtomFamily(tab.id))
   const setSourceMode = useSetAtom(fileTabSourceModeAtomFamily(tab.id))
+  // POO-450 (U11): the history panel overlays this slot too — the native view
+  // withdraws while EITHER overlay is up (same POO-198 layering discipline).
+  const historyOpen = useAtomValue(fileTabHistoryPanelAtomFamily(tab.id))
+  const overlayUp = sourceMode || historyOpen
 
   // Embed + bounds reporting for THIS tab — same contract and same
   // partial-zero-size park guard as the web slot (decision A: a report with a
@@ -348,7 +361,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
     const api = window.electronAPI?.browserPane
     if (!api?.embed || !slot) return
 
-    if (sourceMode) {
+    if (overlayUp) {
       void api.unembed?.(tab.id).catch(() => {})
       return
     }
@@ -401,7 +414,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
       // overlay takes over.
       void api.unembed?.(tab.id).catch(() => {})
     }
-  }, [tab.id, sourceMode])
+  }, [tab.id, overlayUp])
 
   return (
     <div className="relative flex h-full min-h-0 w-full flex-col">
@@ -410,7 +423,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
         data-testid="browser-area-file-doc-slot"
         data-embed-tab-id={tab.id}
         data-native-surface="true"
-        className={cn('flex-1 bg-white', sourceMode && 'invisible')}
+        className={cn('flex-1 bg-white', overlayUp && 'invisible')}
       >
         {/* the native pageView composites over this div while embedded */}
       </div>

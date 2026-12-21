@@ -21,20 +21,62 @@
  * tab id and the session are both in hand — the same wiring the local file
  * tab uses); the header itself shows the file NAME only (FP-09: the cache
  * path and its open/reveal menu never render).
+ *
+ * POO-450 (U12): a read-only REASON notice rides the same top slot —
+ * 回收站/非 active asset (editability's predicates, UEE-30), the managers
+ * policy against a member (UEE-29, 「这个项目只有管理员能改文件」 — the input
+ * box never appears for one), and plan mode (指着说可发、助手不写). The
+ * verdicts are the pure `projectFileTabNoticeReason` mapping over the asset
+ * detail (`pcGetAsset`), the per-user write capability (`pcListCapabilities`,
+ * the same member+!canShare signal the write refusal classifier uses) and
+ * the session's permission mode; every fetch degrades silently — the notice
+ * NEVER blocks the tab.
  */
 
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import { Info, Loader2, X } from 'lucide-react'
 import {
   PROJECT_FILE_PREVIEW_MAX_BYTES,
   useProjectFileSource,
   type ProjectFileFailureReason,
 } from '@/hooks/use-project-file-source'
+import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { ProjectFileViewer } from './ProjectFileViewer'
 import { FileOsActionButtons } from './FileOsActionButtons'
 import { ReferenceFailureFace } from './FileTabStatusFaces'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
+
+/** Why the project file tab shows the read-only reason notice (U12). */
+export type ProjectFileTabNoticeReason = 'trashed' | 'not-active' | 'managers-only' | 'plan-mode'
+
+/**
+ * The ONE precedence chain for the tab notice: 回收站 → 非 active →
+ * managers-only → plan mode (highest blocker first — plan mode is
+ * informational, the rest are read-only verdicts).
+ */
+export function projectFileTabNoticeReason(input: {
+  assetStatus?: string
+  trashedAt?: string | null
+  role?: 'owner' | 'manager' | 'member' | null
+  canShare?: boolean | null
+  planMode?: boolean
+}): ProjectFileTabNoticeReason | null {
+  if (input.trashedAt) return 'trashed'
+  if (input.assetStatus !== undefined && input.assetStatus !== 'active') return 'not-active'
+  if (input.role === 'member' && input.canShare === false) return 'managers-only'
+  if (input.planMode) return 'plan-mode'
+  return null
+}
+
+/** The notice copy per reason (fileEditor.* namespace, Plan §接口约定 F). */
+export const PROJECT_FILE_TAB_NOTICE_KEYS: Record<ProjectFileTabNoticeReason, string> = {
+  trashed: 'fileEditor.readOnly.trashed',
+  'not-active': 'fileEditor.readOnly.notActive',
+  'managers-only': 'fileEditor.readOnly.managersOnly',
+  'plan-mode': 'fileEditor.readOnly.planMode',
+}
 
 export interface ProjectFileTabContentProps {
   tab: BrowserAreaTabInfo
@@ -119,6 +161,7 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
 
   const [versionNoticeDismissed, setVersionNoticeDismissed] = useState(false)
   const [unverifiedDismissed, setUnverifiedDismissed] = useState(false)
+  const [readonlyNoticeDismissed, setReadonlyNoticeDismissed] = useState(false)
   // A NEW notice value re-arms its bar (the dismissal is per value, the same
   // per-identity discipline as the recovered notice's per-path memory).
   const versionNoticeKey = source.versionNotice
@@ -128,6 +171,63 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
   useEffect(() => {
     if (!source.unverified) setUnverifiedDismissed(false)
   }, [source.unverified])
+
+  // POO-450 (U12): the read-only reason verdicts. Two silent reads (the
+  // asset's lifecycle state; this user's project write capability) plus the
+  // session's plan mode; any failure keeps the verdicts unset — the notice
+  // simply never fires (degrade open, UEE-34 discipline).
+  const sessionMetaMap = useAtomValue(sessionMetaMapAtom)
+  const planMode = sessionId ? sessionMetaMap.get(sessionId)?.permissionMode === 'safe' : false
+  const [assetVerdict, setAssetVerdict] = useState<{ status?: string; trashedAt?: string | null } | null>(null)
+  const [policyVerdict, setPolicyVerdict] = useState<{ role?: 'owner' | 'manager' | 'member'; canShare?: boolean } | null>(null)
+  const scopeKey = file && workspaceId && file.productSpaceId && file.projectId
+    ? `${workspaceId}:${file.productSpaceId}:${file.projectId}:${file.assetId}`
+    : null
+  useEffect(() => {
+    if (!scopeKey) return
+    let cancelled = false
+    setAssetVerdict(null)
+    setPolicyVerdict(null)
+    const api = window.electronAPI
+    void (async () => {
+      try {
+        if (typeof api?.pcGetAsset === 'function' && file) {
+          const detail = await api.pcGetAsset({
+            workspaceId: workspaceId!,
+            productSpaceId: file.productSpaceId!,
+            projectId: file.projectId!,
+            assetId: file.assetId,
+          })
+          if (!cancelled) setAssetVerdict({ status: detail.asset?.status, trashedAt: detail.asset?.trashedAt ?? null })
+        }
+      } catch {
+        // No verdict — the notice stays hidden.
+      }
+      try {
+        if (typeof api?.pcListCapabilities === 'function' && file) {
+          const capabilities = await api.pcListCapabilities({
+            workspaceId: workspaceId!,
+            productSpaceId: file.productSpaceId!,
+            projectId: file.projectId!,
+          })
+          if (!cancelled) setPolicyVerdict({ role: capabilities.role, canShare: capabilities.canShare })
+        }
+      } catch {
+        // No verdict — the notice stays hidden.
+      }
+    })()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeKey])
+
+  const readonlyNoticeKey = projectFileTabNoticeReason({
+    assetStatus: assetVerdict?.status,
+    trashedAt: assetVerdict?.trashedAt,
+    role: policyVerdict?.role,
+    canShare: policyVerdict?.canShare,
+    planMode,
+  })
+  useEffect(() => { setReadonlyNoticeDismissed(false) }, [readonlyNoticeKey])
 
   // P2 review: the viewer header's close closes THIS tab (same as the local
   // file tab's viewer); without the area's conversation it cannot act.
@@ -158,6 +258,14 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
         <TooLargeFace path={tab.url} />
       ) : (
         <>
+          {readonlyNoticeKey && !readonlyNoticeDismissed && (
+            <NoticeBar
+              testId="browser-area-file-project-readonly-notice"
+              onDismiss={() => setReadonlyNoticeDismissed(true)}
+            >
+              {t(PROJECT_FILE_TAB_NOTICE_KEYS[readonlyNoticeKey])}
+            </NoticeBar>
+          )}
           {source.versionNotice && !versionNoticeDismissed && (
             <NoticeBar
               testId="browser-area-file-project-version-notice"

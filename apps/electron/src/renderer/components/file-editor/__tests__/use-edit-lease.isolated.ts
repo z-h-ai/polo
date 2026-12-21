@@ -1,0 +1,359 @@
+/**
+ * POO-450 (U12, mechanism 6) — the edit-lease controller:
+ * acquire at the first edit intent / before a send, renew every 30s only
+ * while the renew conditions hold (stop otherwise), release on leaving a
+ * clean file, held-by-other → read-only capability input, expired other-lease
+ * + empty read → 「XX 的编辑已中断」, and the UEE-34 degradation trio
+ * (not-deployed / feature-disabled / network) that never blocks editing.
+ * Plus the pure U3-outcome → capability-matrix mappers.
+ *
+ * Run per-file: `bun test ./apps/electron/src/renderer/components/file-editor/__tests__/use-edit-lease.isolated.ts`
+ */
+
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+import { createElement } from 'react'
+import { useEditLease, leaseInputFromPcEditLeaseResult, leaseInputFromAssetLease, EDIT_LEASE_RENEW_INTERVAL_MS, EDIT_LEASE_INTERACTION_WINDOW_MS } from '../useEditLease'
+import type { EditLeaseController, EditLeaseScope } from '../useEditLease'
+import { resolveFileEditorPolicy } from '../editability'
+import { ManualClock } from './manual-clock'
+import type { PcEditLeaseInput, PcEditLeaseResult } from '@polo-ai/shared/protocol'
+
+const { render, cleanup, act } = await import('@testing-library/react')
+
+const SCOPE: EditLeaseScope = {
+  workspaceId: 'ws-1',
+  productSpaceId: 'ps-1',
+  projectId: 'pj-1',
+  assetId: 'asset-1',
+}
+
+const LEASE = (expiresAt: string, name = '阿珍') => ({
+  holderUserId: 'u-other',
+  holderDisplayName: name,
+  holderDeviceName: 'MacBook',
+  acquiredAt: '2026-01-01T00:00:00Z',
+  expiresAt,
+})
+
+interface LeaseCalls {
+  ops: Array<{ op: string; scope?: EditLeaseScope }>
+  getAssetIncludeLease: number
+  /** The answer per op, consumed in order (last one repeats). */
+  answers: PcEditLeaseResult[]
+  failNext: boolean
+}
+
+function leaseFor(expiresAtMs: number): PcEditLeaseResult {
+  return { status: 'held', lease: LEASE(new Date(expiresAtMs).toISOString()) }
+}
+
+function installElectronApi(calls: LeaseCalls, options: { assetEditLease?: unknown } = {}) {
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      pcEditLease: async (input: PcEditLeaseInput) => {
+        calls.ops.push({ op: input.op, scope: input })
+        if (calls.failNext) throw new Error('network gone')
+        const answer = calls.answers.shift() ?? calls.answers[calls.answers.length - 1]
+        if (!answer) throw new Error('no scripted lease answer')
+        return answer
+      },
+      pcGetAsset: async (input: Record<string, unknown>) => {
+        if (input.includeEditLease !== true) throw new Error('expected includeEditLease')
+        calls.getAssetIncludeLease += 1
+        return { asset: { id: input.assetId, ...(options.assetEditLease !== undefined ? { editLease: options.assetEditLease } : {}) } }
+      },
+    },
+  })
+}
+
+let captured: EditLeaseController | null = null
+let clock: ManualClock
+let calls: LeaseCalls
+
+function Probe({ scope, dirty }: { scope: EditLeaseScope | null; dirty?: () => boolean }) {
+  captured = useEditLease(scope, {
+    hasUnwrittenChanges: dirty ?? (() => false),
+  })
+  return null
+}
+
+async function renderLease(scope: EditLeaseScope | null = SCOPE, options: { dirty?: () => boolean; assetEditLease?: unknown } = {}) {
+  await act(async () => {
+    render(createElement(Probe, { scope, dirty: options.dirty, key: scope ? scope.assetId : 'none' }))
+  })
+  await settle()
+  return { cleanup }
+}
+
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+beforeEach(() => {
+  clock = new ManualClock()
+  const { setEditLeaseClockForTests } = require('../useEditLease') as typeof import('../useEditLease')
+  setEditLeaseClockForTests(clock)
+  calls = { ops: [], getAssetIncludeLease: 0, answers: [], failNext: false }
+  captured = null
+})
+
+afterEach(() => {
+  cleanup()
+  const { setEditLeaseClockForTests } = require('../useEditLease') as typeof import('../useEditLease')
+  setEditLeaseClockForTests(null)
+  captured = null
+  return settle()
+})
+
+describe('POO-450 U12 useEditLease: acquire / renew / stop / release', () => {
+  it('the first direct-edit intent ACQUIRES; held arms the 30s renew loop', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    await renderLease()
+    // Mount read rides pcGetAsset includeEditLease (a NON-mutating read).
+    expect(calls.getAssetIncludeLease).toBe(1)
+    expect(captured?.state.phase).toBe('idle')
+
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire'])
+    expect(captured?.state.phase).toBe('held')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+    // Renew timer armed exactly once.
+    expect(clock.pendingCount()).toBe(1)
+
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+    expect(captured?.state.phase).toBe('held')
+    expect(clock.pendingCount()).toBe(1)
+  })
+
+  it('renews only while a condition holds — the acquire itself counts as one interaction, then 停续 when clean', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+
+    // The edit intent happened just now → the first tick renews.
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+
+    // Clean + no interaction for 60s+ → the next tick STOPS renewing (the
+    // marker expires server-side).
+    clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+    expect(captured?.state.phase).toBe('idle')
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  it('unwritten changes keep it renewing even with a stale interaction; an interaction alone covers its 60s window', async () => {
+    let dirty = false
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    await renderLease(SCOPE, { dirty: () => dirty })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+
+    // t=30: inside the acquire's interaction window → renew.
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+
+    // t=60 / t=90: interaction stale, but unwritten changes → renew (机制 6).
+    dirty = true
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew', 'renew', 'renew'])
+
+    // A fresh interaction covers the window alone…
+    dirty = false
+    await act(async () => { captured?.noteInteraction() })
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew', 'renew', 'renew', 'renew'])
+
+    // …until the window passes with nothing pending → stop.
+    clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew', 'renew', 'renew', 'renew'])
+    expect(captured?.state.phase).toBe('idle')
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  it('leaving a CLEAN held file releases immediately; a dirty file does NOT', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    const view = await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+
+    await act(async () => { view.cleanup() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'release'])
+
+    // Dirty: the marker must survive the departure (the write may still land).
+    calls.ops.length = 0
+    calls.answers = [leaseFor(300_000)]
+    const dirtyView = await renderLease(SCOPE, { dirty: () => true })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    await act(async () => { dirtyView.cleanup() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire'])
+  })
+
+  it('a session/local mount (no scope) is dormant — no lease calls at all', async () => {
+    installElectronApi(calls)
+    await renderLease(null)
+    expect(captured?.state.phase).toBe('dormant')
+    expect(captured?.leaseInput).toBeNull()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(calls.ops).toEqual([])
+    expect(calls.getAssetIncludeLease).toBe(0)
+  })
+})
+
+describe('POO-450 U12 useEditLease: held-by-other → 只读, expiry → 已中断', () => {
+  it('held-by-other names the holder and feeds heldByOther:true into the matrix (direct edit OFF, point-and-say ON)', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [{ status: 'held-by-other', lease: LEASE('2026-01-01T01:00:00Z') }]
+    await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('阿珍')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
+    const policy = resolveFileEditorPolicy({ format: 'markdown', sizeBytes: 10, writeScope: 'own', lease: captured?.leaseInput ?? null })
+    expect(policy.directEdit).toBe(false)
+    expect(policy.directEditBlockedReason).toBe('lease-held-by-other')
+    expect(policy.pointAndSay).toBe(true)
+  })
+
+  it('acquiring after the observed other-lease EXPIRED → held again + 「XX 的编辑已中断」', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    // First attempt: 阿珍 holds, marker expires at t=60s.
+    calls.answers = [{ status: 'held-by-other', lease: LEASE(new Date(60_000).toISOString()) }]
+    await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held-by-other')
+
+    // Past the expiry, the second attempt gains the lease…
+    clock.advance(120_000)
+    calls.answers = [leaseFor(600_000)]
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    // …and the interrupt message names her.
+    expect(captured?.state.interruptedHolderName).toBe('阿珍')
+    // Editable again while the message lingers.
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+  })
+
+  it('an empty read BEFORE the other-lease expiry is a normal leave — no 「已中断」', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [{ status: 'held-by-other', lease: LEASE(new Date(600_000).toISOString()) }]
+    await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held-by-other')
+
+    // 阿珍 releases before her marker expires; our acquire succeeds with no
+    // expired predecessor → no interrupt message.
+    calls.answers = [leaseFor(1_200_000)]
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    expect(captured?.state.interruptedHolderName).toBeNull()
+  })
+
+  it('the mount read surfaces an ALREADY-held marker as 「正在编辑」 before any intent', async () => {
+    installElectronApi(calls, { assetEditLease: LEASE('2026-01-01T09:00:00Z', '小周') })
+    await renderLease()
+    expect(calls.getAssetIncludeLease).toBe(1)
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('小周')
+  })
+})
+
+describe('POO-450 U12 useEditLease: degradation (UEE-34) — never blocks', () => {
+  it('unavailable/feature-disabled → no 「正在编辑」, editing usable; network keeps the last state', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [{ status: 'unavailable', reason: 'feature-disabled' }]
+    await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('unavailable')
+    expect(captured?.leaseInput).toEqual({ availability: 'unavailable' })
+    const policy = resolveFileEditorPolicy({ format: 'markdown', sizeBytes: 10, writeScope: 'own', lease: captured?.leaseInput ?? null })
+    expect(policy.directEdit).toBe(true)
+
+    // A network blip keeps the previous (degraded) state.
+    calls.answers = [{ status: 'unavailable', reason: 'network' }]
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('unavailable')
+
+    calls.answers = [{ status: 'forbidden' }]
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('forbidden')
+    expect(resolveFileEditorPolicy({ format: 'text', sizeBytes: 10, writeScope: 'own', lease: captured?.leaseInput ?? null }).directEdit).toBe(true)
+  })
+
+  it('a transport failure during acquire keeps the last known state and never throws', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.failNext = true
+    await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire'])
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+  })
+})
+
+describe('POO-450 U12: the U3 outcome → capability-matrix mappers (pure)', () => {
+  it('leaseInputFromPcEditLeaseResult maps the six structured outcomes', () => {
+    expect(leaseInputFromPcEditLeaseResult({ status: 'held', lease: null }, null)).toEqual({ availability: 'available', heldByOther: false })
+    expect(leaseInputFromPcEditLeaseResult({ status: 'held-by-other', lease: LEASE('x') }, null)).toEqual({ availability: 'available', heldByOther: true })
+    expect(leaseInputFromPcEditLeaseResult({ status: 'unavailable', reason: 'not-deployed' }, null)).toEqual({ availability: 'unavailable' })
+    expect(leaseInputFromPcEditLeaseResult({ status: 'unavailable', reason: 'feature-disabled' }, null)).toEqual({ availability: 'unavailable' })
+    // network → 沿用上次状态 (the previous input rides through).
+    const previous = { availability: 'available' as const, heldByOther: true }
+    expect(leaseInputFromPcEditLeaseResult({ status: 'unavailable', reason: 'network' }, previous)).toEqual(previous)
+    expect(leaseInputFromPcEditLeaseResult({ status: 'forbidden' }, previous)).toEqual({ availability: 'unavailable' })
+    // release → previous state (the controller drives its own phase).
+    expect(leaseInputFromPcEditLeaseResult({ released: true }, previous)).toEqual(previous)
+  })
+
+  it('leaseInputFromAssetLease maps the pcGetAsset includeEditLease marker', () => {
+    expect(leaseInputFromAssetLease(null, false)).toEqual({ availability: 'available', heldByOther: false })
+    expect(leaseInputFromAssetLease(undefined, false)).toEqual({ availability: 'available', heldByOther: false })
+    expect(leaseInputFromAssetLease(LEASE('x'), false)).toEqual({ availability: 'available', heldByOther: true })
+    // Our own marker is not 「他人正在编辑」.
+    expect(leaseInputFromAssetLease(LEASE('x'), true)).toEqual({ availability: 'available', heldByOther: false })
+  })
+})

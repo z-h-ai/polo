@@ -90,14 +90,20 @@ export interface FileEditorPolicy {
   writeBlocked: boolean
 }
 
-function projectAssetReadOnlyReason(project: FileEditorPolicyInput['project']): FileEditorBlockReason | null {
+/** POO-450 (U12): why a project ASSET is read-only right now (回收站 /
+ * 非 active — 裁决 2), null when writable. Exported for the tab-surface
+ * notice (ProjectFileTabContent top bar) and its direct unit tests. */
+export function projectAssetReadOnlyReason(project: FileEditorPolicyInput['project']): FileEditorBlockReason | null {
   if (!project) return null
   if (project.trashedAt) return 'asset-trashed'
   if (project.assetStatus !== undefined && project.assetStatus !== 'active') return 'asset-not-active'
   return null
 }
 
-function projectPolicyBlockedReason(project: FileEditorPolicyInput['project']): FileEditorBlockReason | null {
+/** POO-450 (U12): why the project POLICY blocks this role (managers 策略下
+ * 非管理员), null when the role may edit. Exported for the tab-surface
+ * notice and its direct unit tests. */
+export function projectPolicyBlockedReason(project: FileEditorPolicyInput['project']): FileEditorBlockReason | null {
   if (!project) return null
   if (project.fileEditPolicy !== 'managers') return null
   return project.myRole === 'owner' || project.myRole === 'manager' ? null : 'policy-forbidden'

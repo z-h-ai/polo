@@ -6,8 +6,9 @@
  */
 
 import { describe, expect, it } from 'bun:test'
-import { resolveFileEditorPolicy, MARKDOWN_SOURCE_ONLY_BYTES, FILE_EDITOR_READONLY_BYTES } from '../editability'
+import { resolveFileEditorPolicy, projectAssetReadOnlyReason, projectPolicyBlockedReason, MARKDOWN_SOURCE_ONLY_BYTES, FILE_EDITOR_READONLY_BYTES } from '../editability'
 import type { FileEditorPolicy, FileEditorPolicyInput } from '../editability'
+import { leaseInputFromPcEditLeaseResult, leaseInputFromAssetLease } from '../useEditLease'
 import type { FileEditorFormat } from '../file-selection'
 
 const FORMATS: FileEditorFormat[] = ['markdown', 'text', 'pptx', 'docx', 'xlsx', 'pdf', 'other']
@@ -261,5 +262,93 @@ describe('POO-450 U7 capability matrix: the pinned cells (mechanism 1 table)', (
     // PDF reference mode does not touch the original — the blocked scope does
     // not gate the send.
     expect(policyOf({ format: 'pdf', writeScope: 'blocked' }).pointAndSay).toBe(true)
+  })
+})
+
+describe('POO-450 U12 capability matrix supplements: the read-only predicates (direct unit tests)', () => {
+  it('projectAssetReadOnlyReason: trashed wins over non-active; active/no project is writable', () => {
+    // 回收站 (trashedAt beats everything — 裁决 2).
+    expect(projectAssetReadOnlyReason({ assetStatus: 'active', trashedAt: '2026-01-01T00:00:00Z' })).toBe('asset-trashed')
+    expect(projectAssetReadOnlyReason({ assetStatus: 'archived', trashedAt: '2026-01-01T00:00:00Z' })).toBe('asset-trashed')
+    // 非 active (status missing = unknown, not blocked — old backends omit it).
+    expect(projectAssetReadOnlyReason({ assetStatus: 'archived' })).toBe('asset-not-active')
+    expect(projectAssetReadOnlyReason({ assetStatus: 'active' })).toBeNull()
+    expect(projectAssetReadOnlyReason({})).toBeNull()
+    expect(projectAssetReadOnlyReason(undefined)).toBeNull()
+    expect(projectAssetReadOnlyReason({ assetStatus: 'active', trashedAt: null })).toBeNull()
+  })
+
+  it('projectPolicyBlockedReason: only the managers × non-admin cell blocks', () => {
+    expect(projectPolicyBlockedReason({ fileEditPolicy: 'managers', myRole: 'member' })).toBe('policy-forbidden')
+    expect(projectPolicyBlockedReason({ fileEditPolicy: 'managers', myRole: 'manager' })).toBeNull()
+    expect(projectPolicyBlockedReason({ fileEditPolicy: 'managers', myRole: 'owner' })).toBeNull()
+    expect(projectPolicyBlockedReason({ fileEditPolicy: 'everyone', myRole: 'member' })).toBeNull()
+    expect(projectPolicyBlockedReason({})).toBeNull()
+    expect(projectPolicyBlockedReason(undefined)).toBeNull()
+    // Unknown role under managers blocks (fail closed for the affordance; the
+    // trusted-side write gate remains the authority).
+    expect(projectPolicyBlockedReason({ fileEditPolicy: 'managers' })).toBe('policy-forbidden')
+  })
+
+  it('the predicates drive the FULL read-only surface: no input box, no selection, no point-and-say', () => {
+    // 回收站/非 active 资产选中 → 只读、不出现输入框 (UEE-30).
+    for (const project of [
+      { fileEditPolicy: 'everyone' as const, myRole: 'member' as const, trashedAt: '2026-01-01T00:00:00Z' },
+      { fileEditPolicy: 'everyone' as const, myRole: 'owner' as const, assetStatus: 'archived' },
+    ]) {
+      const policy = resolveFileEditorPolicy({ format: 'markdown', sizeBytes: 10, writeScope: 'own', project })
+      expect(policy.directEdit).toBe(false)
+      expect(policy.pointAndSay).toBe(false)
+      expect(policy.selectionAllowed).toBe(false)
+    }
+    // managers 拦截 (成员选中): the editing entries close; selection capture
+    // itself stays (the input box never appears because pointAndSay is off).
+    const member = resolveFileEditorPolicy({
+      format: 'markdown', sizeBytes: 10, writeScope: 'own',
+      project: { fileEditPolicy: 'managers', myRole: 'member', assetStatus: 'active' },
+    })
+    expect(member.directEdit).toBe(false)
+    expect(member.directEditBlockedReason).toBe('policy-forbidden')
+    expect(member.pointAndSay).toBe(false)
+    expect(member.selectionAllowed).toBe(true)
+    // 管理员正常.
+    const manager = resolveFileEditorPolicy({
+      format: 'markdown', sizeBytes: 10, writeScope: 'own',
+      project: { fileEditPolicy: 'managers', myRole: 'manager', assetStatus: 'active' },
+    })
+    expect(manager.directEdit).toBe(true)
+    expect(manager.pointAndSay).toBe(true)
+  })
+
+  it('the wired lease input (useEditLease mappers) keeps the U3 verdicts: held-by-other read-only, degraded open', () => {
+    const mk = (result: Parameters<typeof leaseInputFromPcEditLeaseResult>[0]) =>
+      resolveFileEditorPolicy({ format: 'markdown', sizeBytes: 10, writeScope: 'own', lease: leaseInputFromPcEditLeaseResult(result, null) })
+    // held-by-other → 只读 + 指着说仍可 (no 「请她让我改」 affordance exists).
+    expect(mk({ status: 'held-by-other', lease: null })).toMatchObject({
+      directEdit: false, directEditBlockedReason: 'lease-held-by-other', pointAndSay: true,
+    })
+    // held → direct edit stays on.
+    expect(mk({ status: 'held', lease: null }).directEdit).toBe(true)
+    // unavailable (not-deployed / feature-disabled / network-fallback) and
+    // forbidden degrade open — 不显示「正在编辑」照常可用 (UEE-34).
+    expect(mk({ status: 'unavailable', reason: 'not-deployed' }).directEdit).toBe(true)
+    expect(mk({ status: 'unavailable', reason: 'feature-disabled' }).directEdit).toBe(true)
+    expect(mk({ status: 'unavailable', reason: 'network' }).directEdit).toBe(true)
+    expect(mk({ status: 'forbidden' }).directEdit).toBe(true)
+    // The mount-time asset read maps the same way (own marker ≠ 他人持有).
+    const heldByOther = resolveFileEditorPolicy({
+      format: 'markdown', sizeBytes: 10, writeScope: 'own',
+      lease: leaseInputFromAssetLease({
+        holderUserId: 'u2', holderDisplayName: '阿珍', holderDeviceName: null, acquiredAt: 'x', expiresAt: 'x',
+      }, false),
+    })
+    expect(heldByOther.directEdit).toBe(false)
+    const ownMarker = resolveFileEditorPolicy({
+      format: 'markdown', sizeBytes: 10, writeScope: 'own',
+      lease: leaseInputFromAssetLease({
+        holderUserId: 'me', holderDisplayName: null, holderDeviceName: null, acquiredAt: 'x', expiresAt: 'x',
+      }, true),
+    })
+    expect(ownMarker.directEdit).toBe(true)
   })
 })

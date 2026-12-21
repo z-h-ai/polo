@@ -99,6 +99,9 @@ export type FileTabMenuItemId =
   | 'show-in-facts-page'
   /** POO-304 (D11 / FP-22): copy the file's absolute path. */
   | 'copy-path'
+  /** POO-450 (U11): open the file area's history-versions panel (local/session
+   * files only — project tabs keep the project versions surface,裁决 3). */
+  | 'history-versions'
 
 export interface FileTabMenuItem {
   id: FileTabMenuItemId
@@ -118,6 +121,10 @@ const OPEN_IN_SYSTEM_BROWSER: FileTabMenuItem = { id: 'open-in-system-browser', 
 const SHOW_IN_FILES_PAGE: FileTabMenuItem = { id: 'show-in-files-page', i18nKey: 'browserArea.file.showInFilesPage' }
 const SHOW_IN_FACTS_PAGE: FileTabMenuItem = { id: 'show-in-facts-page', i18nKey: 'browserArea.file.viewFactEntry' }
 const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file.copyPath' }
+/** POO-450 (U11): LAST item on local/session file tabs — the file area's own
+ * history panel (never on project tabs: their versions stay the existing
+ * read-only/download records, 裁决 3). */
+const HISTORY_VERSIONS: FileTabMenuItem = { id: 'history-versions', i18nKey: 'fileEditor.history.title' }
 
 /**
  * The 「⋯」 action menu for a file tab (U8b; recomposed by POO-304 D11 /
@@ -129,7 +136,9 @@ const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file
  * OS trio only once the local copy is BOUND; local file = POO-367's
  * 「上传到项目文件」 FIRST (Q3-B: 顶栏零新增图标，上传只进 ⋯ 菜单首项),
  * then the OS trio, with 「查看源码」 kept after them for browser-rendered
- * documents; a `missing` tab = 「复制路径」 only (its face carries the
+ * documents and POO-450 U11's 「历史版本」 at the very END (local/session
+ * files only — project tabs keep the existing project versions records,
+ * 裁决 3); a `missing` tab = 「复制路径」 only (its face carries the
  * session folder).
  */
 export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'file'>): FileTabMenuItem[] {
@@ -140,6 +149,8 @@ export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'fi
     return [
       SHOW_IN_FILES_PAGE,
       // The OS trio acts on the LOCAL COPY — absent until U3 binds it.
+      // POO-450 (裁决 3): NO history-versions item — project tabs never show
+      // LOCAL history; their version records stay the existing surface.
       ...(isFileTabUnboundReference(tab.url) ? [] : [OPEN_DEFAULT_APP, REVEAL_IN_FOLDER, COPY_PATH]),
     ]
   }
@@ -150,6 +161,7 @@ export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'fi
     REVEAL_IN_FOLDER,
     COPY_PATH,
     ...(rendered ? [VIEW_SOURCE] : []),
+    HISTORY_VERSIONS,
   ]
 }
 

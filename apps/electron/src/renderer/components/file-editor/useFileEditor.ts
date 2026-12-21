@@ -19,6 +19,8 @@ import type { FileEditorPolicy, FileEditorPolicyInput } from './editability'
 import { notifyEditorContentChanged, flushEditorSave } from './useAutoSave'
 import * as fileEditorRegistry from './fileEditorRegistry'
 import type { FileEditorDescribeInfo, FileEditorRegistrySnapshot } from './fileEditorRegistry'
+import { useEditLease } from './useEditLease'
+import type { EditLeaseController, EditLeaseScope } from './useEditLease'
 import { ensureFileEditorEventBridge } from './session-events'
 import { sendFileEditInstruction } from './send-instruction'
 import type { FileEditorSendBridge } from './send-instruction'
@@ -35,7 +37,8 @@ export interface FileEditorMountOptions {
   workspaceId?: string
   /**
    * Capability-matrix inputs a mount knows better than the describe call —
-   * U8/U12 wire them; the lease stays a local type until U3 lands.
+   * U8/U12 wire them. The lease itself is U12's `useEditLease` controller
+   * driven by the U3 `pc:editLease` outcomes; mounts do not pass it in.
    */
   projectPolicy?: {
     fileEditPolicy?: 'everyone' | 'managers'
@@ -57,6 +60,12 @@ export interface FileEditorController {
   snapshot: FileEditorRegistrySnapshot | null
   /** 'loading' until the baseline (read or restore) is available. */
   status: 'loading' | 'ready'
+  /**
+   * U12: the edit-lease controller for project files (`dormant` on session /
+   * local files — every call is a no-op there). Direct-edit focus calls
+   * `requestForDirectEdit()`, point-and-say acquires inside `sendInstruction`.
+   */
+  lease: EditLeaseController
   /** Current serialized editor content (registry truth, not React state). */
   getContent(): string | null
   /** Feed new serialized content — dirties the file and drives autosave. */
@@ -164,12 +173,44 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
 
   const snapshot = useRegistrySnapshot(realPath)
 
+  // 机制 6 renew probes, read from the registry truth at call time.
+  const leaseHasUnwrittenChanges = useCallback(() => fileEditorRegistry.hasUnwrittenChanges(
+    fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
+    fileEditorRegistry.getPendingContent(realPath),
+  ), [realPath])
+  // U13 wires the pending-upload journal; nothing pends until then.
+  const leaseUploadPending = useCallback(() => false, [])
+  const leaseAssistantEditInFlight = useCallback(() => (
+    fileEditorRegistry.getInFlightWrite(realPath) !== null
+    || fileEditorRegistry.getSnapshot(realPath)?.pendingInstruction != null
+  ), [realPath])
+
+  // U12: the lease controller lives ONLY on project-file mounts (scope null =
+  // dormant on session/local files — requests no-op, the policy input degrades
+  // open per UEE-34).
+  const leaseScope = useMemo<EditLeaseScope | null>(() => (
+    project && options.workspaceId
+      ? {
+          workspaceId: options.workspaceId,
+          productSpaceId: project.productSpaceId,
+          projectId: project.projectId,
+          assetId: project.assetId,
+        }
+      : null
+  ), [project, options.workspaceId])
+  const lease = useEditLease(leaseScope, {
+    hasUnwrittenChanges: leaseHasUnwrittenChanges,
+    uploadPending: leaseUploadPending,
+    assistantEditInFlight: leaseAssistantEditInFlight,
+  })
+
   const policy = useMemo(
     () => resolveFileEditorPolicy(buildPolicyInput(
       { realPath, format, project, projectPolicy, planMode, officeRenderFallback },
       snapshot?.describe ?? null,
+      lease.leaseInput,
     )),
-    [realPath, format, project, projectPolicy, planMode, officeRenderFallback, snapshot?.describe],
+    [realPath, format, project, projectPolicy, planMode, officeRenderFallback, snapshot?.describe, lease.leaseInput],
   )
 
   const getContent = useCallback(() => {
@@ -179,14 +220,19 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
   }, [realPath])
 
   const setContent = useCallback((content: string) => {
+    lease.noteInteraction()
     notifyEditorContentChanged(realPath, content)
-  }, [realPath])
+  }, [realPath, lease])
 
   const flushSave = useCallback(() => flushEditorSave(realPath), [realPath])
 
   const sendInstruction = useCallback(async (input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }) => {
     const send = onSendInstructionRef.current
     if (!send) throw new Error('file-editor: no send bridge wired on this FileEditorHost')
+    // U12: 发出指着说前获取租约 — best-effort (degrade open, UEE-34), never
+    // blocks or delays the send.
+    lease.requestForInstruction()
+    lease.noteInteraction()
     const target: FileEditInstructionTarget = {
       path: options.realPath,
       fileName: options.fileName,
@@ -199,10 +245,10 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
       userText: input.userText,
       forkOnWrite: input.forkOnWrite,
     }, send)
-  }, [options.realPath, options.fileName, options.project, options.sessionId])
+  }, [options.realPath, options.fileName, options.project, options.sessionId, lease])
 
   const status: FileEditorController['status'] = snapshot?.loaded ? 'ready' : 'loading'
-  return { options, policy, snapshot, status, getContent, setContent, flushSave, sendInstruction }
+  return { options, policy, snapshot, status, lease, getContent, setContent, flushSave, sendInstruction }
 }
 
 function useRegistrySnapshot(realPath: string): FileEditorRegistrySnapshot | null {
@@ -219,6 +265,7 @@ function useRegistrySnapshot(realPath: string): FileEditorRegistrySnapshot | nul
 function buildPolicyInput(
   options: Pick<FileEditorMountOptions, 'realPath' | 'format' | 'project' | 'projectPolicy' | 'planMode' | 'officeRenderFallback'>,
   describe: FileEditorDescribeInfo | null,
+  leaseInput: FileEditorPolicyInput['lease'],
 ): FileEditorPolicyInput {
   return {
     format: options.format,
@@ -229,7 +276,9 @@ function buildPolicyInput(
     // projectId / assetId) is only consumed by the send bridge.
     ...(options.project ? { project: options.projectPolicy ?? {} } : {}),
     planMode: options.planMode,
-    lease: null,
+    // U12 wiring: the live lease state (null = dormant/unwired — degrades
+    // open; unavailable/forbidden never block, UEE-34).
+    lease: leaseInput,
     ...(describe ? { writeScope: describe.writeScope } : {}),
   }
 }
