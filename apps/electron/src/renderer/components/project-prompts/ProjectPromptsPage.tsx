@@ -41,9 +41,9 @@ export interface ProjectPromptsScope {
 // Shared styles (the skills page's card/row language)
 // ============================================================================
 
-const ROW_CLASS = 'flex w-full cursor-pointer select-none items-start gap-2.5 rounded-[6px] px-3 py-2 text-left text-[14px] outline-none'
+const ROW_CLASS = 'flex w-full cursor-pointer select-none items-start gap-2.5 rounded-md px-3 py-2 text-left text-[14px] outline-none'
 const FIELD_LABEL_CLASS = 'text-[12.5px] font-medium text-foreground'
-const FIELD_INPUT_CLASS = 'w-full resize-none rounded-[8px] border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50'
+const FIELD_INPUT_CLASS = 'w-full resize-none rounded-lg border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50'
 
 // ============================================================================
 // Create / edit dialog
@@ -262,7 +262,7 @@ export function ProjectPromptEditorDialog({
             data-testid="project-prompt-editor-cancel"
             disabled={saving}
             onClick={onCancel}
-            className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05] disabled:opacity-40"
+            className="h-8 px-3 rounded-md text-[13px] text-muted-foreground hover:bg-foreground/[0.05] disabled:opacity-40"
           >
             {t('common.cancel')}
           </button>
@@ -271,7 +271,7 @@ export function ProjectPromptEditorDialog({
             data-testid="project-prompt-editor-save"
             disabled={!canSave}
             onClick={handleSave}
-            className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-accent text-accent-foreground disabled:opacity-40 hover:opacity-90"
+            className="h-8 px-3 rounded-md text-[13px] font-medium bg-accent text-accent-foreground disabled:opacity-40 hover:opacity-90"
           >
             {editing ? t('projectPrompts.save') : t('projectPrompts.create')}
           </button>
@@ -340,7 +340,7 @@ export function ProjectPromptsPage({
         {!hideTitle && (
           <span className="truncate text-[13px] font-semibold text-foreground">{t('projectPrompts.title')}</span>
         )}
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[8px] border border-border/70 bg-background px-2 py-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border/70 bg-background px-2 py-1">
           <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <input
             data-testid="project-prompts-search"
@@ -356,7 +356,7 @@ export function ProjectPromptsPage({
           data-testid="project-prompts-create"
           onClick={onCreate}
           title={t('projectPrompts.create')}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] border border-border/70 bg-background text-foreground hover:bg-foreground/[0.04]"
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background text-foreground hover:bg-foreground/[0.04]"
         >
           <Plus className="size-3.5" aria-hidden="true" />
         </button>
@@ -370,7 +370,7 @@ export function ProjectPromptsPage({
             type="button"
             data-testid="project-prompts-open-review"
             onClick={onOpenReview}
-            className="flex w-full items-center gap-2 rounded-[6px] px-3 py-2 text-left text-[13px] font-medium text-amber-700 dark:text-amber-400 hover:bg-amber-500/[0.06]"
+            className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-[13px] font-medium text-info-text hover:bg-info/[0.06]"
           >
             {t('projectPrompts.review.navCount', { count: pendingReviewCount })}
           </button>
@@ -388,7 +388,7 @@ export function ProjectPromptsPage({
               type="button"
               data-testid="project-prompts-retry"
               onClick={onRetry}
-              className="shrink-0 rounded-[6px] px-2 py-1 text-[14px] font-medium text-foreground hover:bg-foreground/5"
+              className="shrink-0 rounded-md px-2 py-1 text-[14px] font-medium text-foreground hover:bg-foreground/5"
             >
               {t('projectPrompts.retry')}
             </button>
@@ -402,7 +402,7 @@ export function ProjectPromptsPage({
               type="button"
               data-testid="project-prompts-empty-create"
               onClick={onCreate}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border/70 bg-background px-3 text-[13px] font-medium text-foreground hover:bg-foreground/[0.04]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/70 bg-background px-3 text-[13px] font-medium text-foreground hover:bg-foreground/[0.04]"
             >
               <Plus className="size-3.5" aria-hidden="true" />
               {t('projectPrompts.create')}
@@ -606,7 +606,7 @@ export function ProjectPromptDetailPage({
             type="button"
             data-testid="project-prompt-detail-back"
             onClick={isCompact ? onBackToList : onBack}
-            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t(isCompact ? 'projectPrompts.backToList' : 'projectPrompts.backToChat')}</span>
@@ -625,7 +625,7 @@ export function ProjectPromptDetailPage({
               data-testid="project-prompt-detail-delete"
               disabled={deleting}
               onClick={() => void handleDelete()}
-              className="titlebar-no-drag inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-destructive hover:bg-destructive/[0.06] transition-colors disabled:opacity-40"
+              className="titlebar-no-drag inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-border/70 bg-background text-[12px] font-medium text-destructive hover:bg-destructive/[0.06] transition-colors disabled:opacity-40"
             >
               {t('projectPrompts.delete')}
             </button>
@@ -638,7 +638,7 @@ export function ProjectPromptDetailPage({
           {/* Hero: icon + name + meta line */}
           <div className="flex items-start justify-between gap-4">
             <div className="flex min-w-0 items-center gap-3.5">
-              <div className="flex size-12 shrink-0 items-center justify-center rounded-[12px] bg-background shadow-minimal">
+              <div className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-background shadow-minimal">
                 <NotebookPen className="size-5 text-muted-foreground" aria-hidden="true" />
               </div>
               <div className="min-w-0">
@@ -662,7 +662,7 @@ export function ProjectPromptDetailPage({
                   type="button"
                   data-testid="project-prompt-detail-edit"
                   onClick={() => { setEditorError(null); setEditorOpen(true) }}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-border/70 bg-background px-2.5 text-[12px] font-medium text-foreground hover:bg-foreground/[0.04]"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-[12px] font-medium text-foreground hover:bg-foreground/[0.04]"
                 >
                   {t('projectPrompts.edit')}
                 </button>
@@ -672,7 +672,7 @@ export function ProjectPromptDetailPage({
                   type="button"
                   data-testid="project-prompt-detail-submit-proposal"
                   onClick={() => { setSubmitError(null); setSubmitOpen(true) }}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-border/70 bg-background px-2.5 text-[12px] font-medium text-foreground hover:bg-foreground/[0.04]"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-[12px] font-medium text-foreground hover:bg-foreground/[0.04]"
                 >
                   {t('projectPrompts.submit.open')}
                 </button>
@@ -684,7 +684,7 @@ export function ProjectPromptDetailPage({
               description still rides the navigator list's second line. */}
 
           {/* Read-only body */}
-          <div className="rounded-[10px] border border-border/60 bg-background p-3 shadow-minimal">
+          <div className="rounded-xl bg-background p-3 shadow-minimal">
             <div className="text-[12px] font-medium text-muted-foreground">{t('projectPrompts.bodyLabel')}</div>
             <pre
               data-testid="project-prompt-detail-body"

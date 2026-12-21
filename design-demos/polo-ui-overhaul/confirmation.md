@@ -509,3 +509,32 @@ messaging-pairing-code-dialog / messaging-whatsapp-connect-dialog / circle-detai
 
 **13 道产品拍板项**：只整理待问清单（编号/现状/问题/改前图引用）交编排方统一问
 （决定 30），本批不加入口不改行为；答复除纯文案外转功能缺陷卡（修正⑦）。
+
+## U1 · 技能（2026-12-21）
+
+**改动**（118 处替换，全部带计数断言落地）：
+- 圆角收刻度 79（project-skills 7 文件）+ 34（project-prompts 4 文件）+ 5（automations
+  5 文件）；映射 4→sm、5/6→md、7/8→lg、10/12→xl、14→2xl。
+- 语义色：amber/orange→info 家族、emerald→success 家族（ProjectSkillDetailPage 五处、
+  ProjectSkillsListPanel 徽标与改动点、ProjectSkillDraftCard/PromptDraftCard 已保存态、
+  ProjectPromptReviewPanel 冲突条与待审徽标、ProjectPromptsPage 待审入口、SkillInfoPage
+  三条警示条、app-shell/SkillsListPanel:162 安全过期徽标）；warning 假令牌 5 处改 info
+  （AutomationAvatar ×2 组、AutomationEventTimeline blocked）；成对 dark: 变体删除。
+- 双线 5 处去 `border border-*` 留细线类（ProjectSkillDraftCard:124、PromptDraftCard:122、
+  PromptReviewPanel:155、ProjectPromptsPage:687、ProjectSkillsEmptyState:83 只删
+  `border border-accent`——shadow-minimal 被测试钉住保留，Plan D2 细则）。
+- `shadow-panel-focused`（HistoryDrawer 抽屉）按 Plan 保留不动。
+
+**守卫**：两表删 U1 组行（圆角 16、颜色 11+SINGLE_FILES 恢复 SkillInfoPage 扫描行——
+首版脚本误删已复原）；守卫 17 pass。
+
+**定向测试**：project-skills 7 文件 105、project-prompts 3 文件 46、automations 3 文件
+25、SkillInfoPage 2 文件 7、SkillsListPanel 13——全 0 fail。typecheck:all / lint /
+i18n 三项全过；再生链七步全绿（build.py 52 场景再生；check_design_system 与
+build.py --check 需带发布时 VITE_BIN 环境变量——check_design_system 内部裸跑
+build.py --check，U0 记录适用）。
+
+**闸门图**：after-u1-b3/ 10 张（5 场景浅深）逐张目检通过。深色对比重点：本地改动小标
+与待审核徽标换 text-info-text 后暗部亮度与改前 dark:text-amber-400 相当（逐像素
+ΔB≈+6，清晰可读）；已保存态 text-success-text 在深浅两态均清晰。默认主题 --info
+本身即琥珀（hue 70），故浅色外观与改前一致属预期（联动换主题才是差异点）。

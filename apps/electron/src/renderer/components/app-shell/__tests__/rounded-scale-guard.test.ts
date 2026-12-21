@@ -181,23 +181,7 @@ const EXEMPT_MARKER = 'uio3-exempt'
  * U0 落地时列全量待改文件（POO-453 B3 U1–U6）；U6 收口时表清空并恢复空断言。
  */
 const EXEMPTED_FILES: string[] = [
-  // --- U1 技能与自动化（POO-453 B3） ---
-  'components/project-skills/ProjectSkillHistoryDrawer.tsx',
-  'components/project-skills/ProjectSkillSubmitDialog.tsx',
-  'components/project-skills/ProjectSkillDraftCard.tsx',
-  'components/project-skills/ProjectSkillsEmptyState.tsx',
-  'components/project-skills/ProjectSkillsListPanel.tsx',
-  'components/project-skills/ProjectSkillDetailPage.tsx',
-  'components/project-skills/ProjectSkillReviewPanel.tsx',
-  'components/project-prompts/ProjectPromptReviewPanel.tsx',
-  'components/project-prompts/ProjectPromptSubmitDialog.tsx',
-  'components/project-prompts/ProjectPromptDraftCard.tsx',
-  'components/project-prompts/ProjectPromptsPage.tsx',
-  'components/automations/AutomationCard.tsx',
-  'components/automations/AutomationInfoPage.tsx',
-  'components/automations/AutomationsListPanel.tsx',
-  'components/automations/AutomationAvatar.tsx',
-  'components/automations/CronBuilder.tsx',
+  // --- （U1 已落地清空） ---
   // --- U2 圈子与企业 ---
   'components/circles/CircleDetailPage.tsx',
   'components/circles/CircleContentPanel.tsx',

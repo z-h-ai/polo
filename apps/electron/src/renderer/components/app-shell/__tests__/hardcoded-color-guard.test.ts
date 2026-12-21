@@ -181,18 +181,7 @@ const PERMANENT_EXCLUSIONS = [
  * U0 落地时列全量待改文件（POO-453 B3 U1–U6）；U6 收口时表清空并恢复空断言。
  */
 const EXEMPTED_FILES: string[] = [
-  // --- U1 技能与自动化 ---
-  'components/automations/AutomationAvatar.tsx',
-  'components/automations/AutomationEventTimeline.tsx',
-  'components/automations/AutomationsListPanel.tsx',
-  'components/project-skills/ProjectSkillDetailPage.tsx',
-  'components/project-skills/ProjectSkillDraftCard.tsx',
-  'components/project-skills/ProjectSkillsListPanel.tsx',
-  'components/project-prompts/ProjectPromptDraftCard.tsx',
-  'components/project-prompts/ProjectPromptReviewPanel.tsx',
-  'components/project-prompts/ProjectPromptsPage.tsx',
-  'pages/SkillInfoPage.tsx',
-  'components/app-shell/SkillsListPanel.tsx',
+  // --- （U1 已落地清空） ---
   // --- U2 圈子与企业 ---
   // MessagingPlatformIcon 的品牌色是 hex 字面量（#229ED9 等），不属调色板类，
   // 不在本表；U2 改该文件时按 D3 加行内豁免标记（品牌色永久豁免）。

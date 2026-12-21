@@ -121,11 +121,11 @@ function ProjectSkillDraftCardItem({
     <div
       data-testid={`project-skill-draft-card-${draft.draftId}`}
       data-draft-card="true"
-      className="rounded-[10px] border border-border bg-background/95 p-3.5 shadow-minimal space-y-3"
+      className="rounded-xl bg-background/95 p-3.5 shadow-minimal space-y-3"
     >
       {/* Header: icon + name + badge + description */}
       <div className="flex items-start gap-2.5">
-        <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-[8px] bg-foreground/[0.06] text-[18px]">
+        <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06] text-[18px]">
           {draft.icon ? <span>{draft.icon}</span> : <Zap className="size-4 text-muted-foreground" aria-hidden="true" />}
         </div>
 
@@ -142,7 +142,7 @@ function ProjectSkillDraftCardItem({
               className={cn(
                 'shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium',
                 isSaved
-                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  ? 'bg-success/15 text-success-text'
                   : 'bg-foreground/[0.06] text-muted-foreground',
               )}
             >
@@ -163,7 +163,7 @@ function ProjectSkillDraftCardItem({
       {slugConflict && !isSaved && (
         <div
           data-testid="project-skill-draft-conflict-panel"
-          className="rounded-[8px] border border-destructive/30 bg-destructive/5 p-2.5 space-y-2"
+          className="rounded-lg border border-destructive/30 bg-destructive/5 p-2.5 space-y-2"
         >
           <div
             data-testid="project-skill-draft-conflict-error"
@@ -183,7 +183,7 @@ function ProjectSkillDraftCardItem({
               onChange={(e) => setEditableName(e.target.value)}
               disabled={saving}
               placeholder={t('projectSkills.draft.renamePlaceholder')}
-              className="w-full rounded-[6px] border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
+              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
             />
           </label>
         </div>
@@ -191,7 +191,7 @@ function ProjectSkillDraftCardItem({
 
       {/* Collapsible SKILL.md preview */}
       {skillMdPreview && (
-        <div className="rounded-[8px] border border-border/60 bg-foreground/[0.02]">
+        <div className="rounded-lg border border-border/60 bg-foreground/[0.02]">
           <button
             type="button"
             data-testid="project-skill-draft-preview-toggle"
@@ -231,7 +231,7 @@ function ProjectSkillDraftCardItem({
           {draft.files.map((file) => (
             <li
               key={file.path}
-              className="flex items-center justify-between gap-2 rounded-[6px] bg-foreground/[0.03] px-2 py-1 text-[11px]"
+              className="flex items-center justify-between gap-2 rounded-md bg-foreground/[0.03] px-2 py-1 text-[11px]"
             >
               <span className="flex items-center gap-1.5 min-w-0">
                 <FileText className="size-3 text-muted-foreground shrink-0" aria-hidden="true" />
@@ -250,7 +250,7 @@ function ProjectSkillDraftCardItem({
         <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/50">
           <span
             data-testid="project-skill-draft-saved-status"
-            className="inline-flex items-center gap-1 text-[12px] text-emerald-600 dark:text-emerald-400"
+            className="inline-flex items-center gap-1 text-[12px] text-success-text"
           >
             <Check className="size-3.5 shrink-0" aria-hidden="true" />
             <span>{t('projectSkills.draft.savedMessage')}</span>
@@ -259,7 +259,7 @@ function ProjectSkillDraftCardItem({
             type="button"
             data-testid="project-skill-draft-view-skill"
             onClick={() => onViewSkill?.(savedSkill)}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
           >
             <span>{t('projectSkills.draft.viewSkill')}</span>
             <ExternalLink className="size-3" aria-hidden="true" />
@@ -272,7 +272,7 @@ function ProjectSkillDraftCardItem({
             data-testid="project-skill-draft-dismiss"
             disabled={saving}
             onClick={handleContinueEditing}
-            className="inline-flex items-center h-7 px-2.5 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
+            className="inline-flex items-center h-7 px-2.5 rounded-md text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
           >
             {t('projectSkills.draft.continueEditing')}
           </button>
@@ -281,7 +281,7 @@ function ProjectSkillDraftCardItem({
             data-testid="project-skill-draft-save"
             disabled={saving || editableName.trim().length === 0}
             onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1 h-7 px-3 rounded-[6px] text-[12px] font-medium bg-foreground text-background hover:opacity-90 disabled:opacity-40 transition-opacity"
+            className="inline-flex items-center gap-1 h-7 px-3 rounded-md text-[12px] font-medium bg-foreground text-background hover:opacity-90 disabled:opacity-40 transition-opacity"
           >
             {saving ? t('projectSkills.draft.saving') : t('projectSkills.draft.save')}
           </button>

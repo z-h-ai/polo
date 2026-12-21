@@ -448,7 +448,7 @@ export default function SkillInfoPage({
       {skill && (
         <Info_Page.Content>
           {isDisabledLocally && (
-            <div className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-sm text-amber-700">
+            <div className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-info/20 bg-info/10 px-3 py-2 text-sm text-info-text">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>{t('skillInfo.disabledLocallyHint')}</span>
             </div>
@@ -459,7 +459,7 @@ export default function SkillInfoPage({
               <span>{t('creatorSkills.safety.revoked')}</span>
             </div>
           ) : skill.creatorInstallation?.lastKnownStatus === 'archived' ? (
-            <div className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-sm text-amber-700">
+            <div className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-info/20 bg-info/10 px-3 py-2 text-sm text-info-text">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>{t('creatorSkills.safety.archived')}</span>
             </div>
@@ -468,7 +468,7 @@ export default function SkillInfoPage({
             ...skill,
             creatorSafetyCheckStatus: currentSafetyCheckStatus,
           }) ? (
-            <div className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-sm text-amber-700">
+            <div className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-info/20 bg-info/10 px-3 py-2 text-sm text-info-text">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>{t('creatorSkills.safety.stale')}</span>
             </div>
