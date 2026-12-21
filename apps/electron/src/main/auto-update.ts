@@ -143,9 +143,6 @@ function applyAutoUpdateMode(enabled: boolean): void {
   autoUpdater.autoInstallOnAppQuit = enabled
 }
 
-// Startup: apply the stored toggle before the first launch check runs.
-applyAutoUpdateMode(getAutoUpdateEnabled())
-
 /**
  * Re-apply the updater mode after the user flips the「自动更新」toggle
  * (called by the update:setAutoUpdateEnabled handler).
@@ -551,6 +548,12 @@ export interface UpdateOnLaunchResult {
  */
 export async function checkForUpdatesOnLaunch(): Promise<UpdateOnLaunchResult> {
   const autoDownload = getAutoUpdateEnabled()
+  // POO-391 U6 regression fix: this is the first launch check, so the stored
+  // toggle is applied HERE, not at module evaluation. Reading the config at
+  // module scope throws on a fresh machine (~/.polo-ai/config-defaults.json
+  // only exists after ensureConfigDir() runs post app-ready), which used to
+  // leave the packaged app stuck on a modal error dialog before any window.
+  applyAutoUpdateMode(autoDownload)
   mainLog.info(`[auto-update] Checking for updates on launch (autoDownload: ${autoDownload})...`)
 
   const info = await checkForUpdates({ autoDownload })
