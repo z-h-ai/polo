@@ -137,6 +137,13 @@ describe('POO-434 quiet-paper token rules in the renderer stylesheet', () => {
     expect(indexCss.match(/--shadow-xs:\s*[^;]*\d+px\s+\d+px/g) ?? []).toEqual([])
   })
 
+  it('复审 M3(a): the scenic (Haze) TopBar keeps its glass — html[data-scenic] restores an 18px backdrop blur on the material bar', () => {
+    // 安静纸面把顶栏改实色平涂（U4 去掉了 backdrop-blur-[18px]）；scenic 下
+    // --background 本身 55% 半透明，这条风景专属规则保留毛玻璃。source
+    // contract：字符串钉住选择器与数值（出图佐证之外的回归闸）。
+    expect(indexCss).toContain('html[data-scenic] .client-material-bar {\n  backdrop-filter: blur(18px);\n}')
+  })
+
   it('shadows collapse to 1px hairlines while floating layers keep their light projection', () => {
     // 卡片/按钮/输入框/工具条：--shadow-minimal 与 .shadow-middle 是细线。
     expect(indexCss).toContain('--shadow-minimal:\n    rgba(0, 0, 0, 0) 0px 0px 0px 0px,\n    rgba(0, 0, 0, 0) 0px 0px 0px 0px,\n    rgba(var(--foreground-rgb), var(--shadow-border-opacity)) 0px 0px 0px 1px;')

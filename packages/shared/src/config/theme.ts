@@ -257,20 +257,6 @@ function compositeOver(fg: ParsedColor, backdrop: ParsedColor): ParsedColor {
   };
 }
 
-/** Linear interpolation between two opaque colors in sRGB space (the same
- * interpolation `color-mix(in srgb, …)` performs for opaque inputs). */
-function mixChannels(
-  a: ParsedColor,
-  b: ParsedColor,
-  keepA: number
-): { r: number; g: number; b: number } {
-  return {
-    r: Math.round(a.r * keepA + b.r * (1 - keepA)),
-    g: Math.round(a.g * keepA + b.g * (1 - keepA)),
-    b: Math.round(a.b * keepA + b.b * (1 - keepA)),
-  };
-}
-
 /**
  * POO-434 复审 M2: what `color-mix(in srgb, var(--foreground) keep%,
  * var(--background))` RENDERS on `backdrop`, exactly. CSS color-mix
