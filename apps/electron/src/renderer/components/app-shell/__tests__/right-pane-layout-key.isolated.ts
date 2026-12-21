@@ -137,6 +137,13 @@ mock.module('@polo-ai/ui', () => {
     getFileTypeLabel: () => 'File',
     CodeBlock: NullComponent,
     Markdown: NullComponent,
+    // POO-450 (U9): change-highlight helper stubs (PdfPagedViewer /
+    // ViewerStateKeyProvider are stubbed in the overlay block above).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     FullscreenOverlayBaseHeader: NullComponent,
     CodePreviewOverlay: NullComponent,
     ImagePreviewOverlay: NullComponent,

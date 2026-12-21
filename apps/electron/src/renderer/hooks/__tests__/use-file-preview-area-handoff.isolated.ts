@@ -99,6 +99,16 @@ mock.module('@polo-ai/ui', () => {
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
     CodeBlock: passthrough('pre'),
+    // POO-449 (U5) + POO-450 (U9): the real pane graph imports the paged PDF
+    // viewer, the viewer-state provider and the change-highlight helpers from
+    // '@polo-ai/ui' — inert stubs close the imports.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
     ImagePreviewOverlay: passthrough('div'),

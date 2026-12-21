@@ -82,6 +82,13 @@ mock.module('@polo-ai/ui', async () => {
     PdfPagedViewer: passthrough('div'),
     ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
+    // POO-450 (U9): change-highlight helper stubs (the U5 viewer stubs above
+    // already cover PdfPagedViewer / ViewerStateKeyProvider).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
     legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
