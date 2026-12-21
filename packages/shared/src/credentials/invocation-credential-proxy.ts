@@ -572,7 +572,20 @@ export async function startInvocationCredentialProxy(
           writeDiagEvent({ event: 'credential_proxy_rejected', status, reason: safeMessage })
         } catch { /* observation must never break the request path */ }
       }
-      if (!response.headersSent) response.writeHead(rejectionStatus, { 'content-type': 'text/plain; charset=utf-8' })
+      if (!response.headersSent) {
+        response.writeHead(rejectionStatus, {
+          'content-type': 'text/plain; charset=utf-8',
+          // POO-439: the proxy's OWN in-flight-limit 409 is a definitive
+          // admission verdict — but the model-call SDKs (openai 6.x,
+          // @anthropic-ai/sdk 0.x) retry a 409 twice by default unless the
+          // response says otherwise. `x-should-retry: false` makes the SDK
+          // surface the rejection at once instead of re-occupying an
+          // in-flight slot. Only stamped here, on the locally generated
+          // answer; upstream pass-through responses (proxyResponse) are
+          // relayed untouched.
+          ...(inFlightLimit ? { 'x-should-retry': 'false' } : {}),
+        })
+      }
       response.end(insufficientCredit ? `POLO_INSUFFICIENT_CREDIT: ${setupI18n().t('billing.insufficientCredit')}` : inFlightLimit ? `POLO_IN_FLIGHT_LIMIT: ${setupI18n().t('billing.inFlightLimit')}` : admissionTimeout ? 'POLO_BILLING_ADMISSION_TIMEOUT' : 'Credential proxy upstream request failed')
     } finally { done() }
   })
