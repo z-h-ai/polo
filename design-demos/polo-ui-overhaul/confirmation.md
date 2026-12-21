@@ -158,3 +158,15 @@ baseline.css` 逐一 `@source` 登记这 4 个路径（组件目录测试之所�
 再生：`check_design_system.py`、`build.py --check` 与两个边界的
 `prototype_refresh.py --check` 全部 exit 0（status current），
 `scripts/__tests__/test_prototype_refresh.py` 30 用例全过。
+
+## 第二轮复查修正轮再生记录（2026-12-20）
+
+复查「修正后可合入」的两高一中修完（TopBar 断言随 L3、H1 让位带改
+「假设偏好开」派生、浮层点击限定导航行）加随手项（删 mixChannels、
+24px blur 文档源头改为 §13.15 取代表述并 adopt.py --update 再生
+SKILL.md、H2/M3(a) 契约测试）后，按同一再生链重跑：
+`check_design_system.py` exit 0、`build.py --check` exit 0（35 场景，
+快照落新 HEAD）、两个边界的 `prototype_refresh.py --check` 均 exit 0
+（status current）。本轮派生计数（theme-muted-contrast 25 组合）实跑：
+21 派生、2 回退（solarized 深浅）、2 跳过（default 深色 oklch 不参与
+派生、haze 半透明画布）。

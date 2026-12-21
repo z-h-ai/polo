@@ -106,7 +106,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/references/component-usage.md",
-      "sha256": "e5eb04beabff3dcf74c88e30ba0bbaee8459b288d536aa8f1bd5cd10b3cb570f",
+      "sha256": "a11180e57ab10ed81c99b7eae8c7099c078a9eee08a49edef4e06860124c4a52",
       "role": "authority",
       "scope": "组件素材索引：playground 与基线画廊双通道可再生展示注册、生产落点、token 桥梁；非权威素材边界"
     },
@@ -295,7 +295,7 @@
     {
       "name": "微透材质表面",
       "source": ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css",
-      "reuse": "data-client-material=light 且非 dark 才生效；canvas/list/reading/card/brand 表面加 24px blur，前景与 placeholder 实色，真禁用实色灰；缺标记回落既有不透明样式"
+      "reuse": "data-client-material=light 且非 dark 才生效；POO-434 §13.15 安静纸面取代 24px blur 微透——canvas/list/reading/card/brand 表面改不透明 color-mix（blur 令牌 0px，backdrop-filter 声明保留），前景与 placeholder 仍实色，真禁用实色灰；缺标记回落既有不透明样式"
     }
   ],
   "interaction_states": [
@@ -321,7 +321,7 @@
     "管理技能页面和Polo助手内部代码暂缓；真实助手UI继续复用Renderer，转译示意不能成为重写标准。",
     "仅产品页面可进入客户端；review-shell按钮、模拟结果、虚构账号金额订单及第三方应用内部内容不进入生产。",
     "未建立完整政策注册或生产parity绑定；来源/结构检查不证明execution_ready或业务验收。",
-    "POO-105微透材质只在data-client-material=light且非dark的作用域消费：表面用--client-material-*加24px blur，前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。",
+    "POO-105微透材质只在data-client-material=light且非dark的作用域消费：POO-434 §13.15 起表面为不透明 color-mix（blur 令牌 0px，不再 24px blur），前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。",
     "生产组件盘点读references/component-inventory.md（2026-10-18 dev@e7c0e6bd只读登记）：modules之外的renderer面仅为登记不获得设计授权；skill组件与生产落点交叉映射在清单§4，token桥梁为apps/electron/src/renderer/lib/client-workbench-style.ts；配套展示docs/reports/2026-10-18-polo-design-component-library.html非权威。"
   ],
   "checks": [

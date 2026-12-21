@@ -47,7 +47,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - `.agents/skills/polo-ai-client-design-system/assets/components/circle-membership-feedback.js` — implementation; 原型共享行为脚本；生产须接真实状态/服务，不移植模拟结果; SHA-256 `b26fcc98fb62dc2d9ee91ddbed21a5bd83a23f830b9acea9028a40f747934808`
 - `.agents/skills/polo-ai-client-design-system/references/usage-playbook.md` — authority; 新需求实施流程手册：当前实现基线→真实组件→设计变量的复用顺序、当前基线与目标设计分层、范围外降级路径、Placeholder 规则、常见坑; SHA-256 `6c8a715d44d85323ba5195cb3fd54d88c64e8204c08821c232400017e2dc40da`
 - `.agents/skills/polo-ai-client-design-system/references/page-baselines.md` — authority; 页面/区域高保真基线索引：当前实现基线与目标设计模板分层、场景ID→打开方式→生产落点；覆盖缺口明确列出; SHA-256 `d08c242cd9d1af686e6b51b597661efcf0013ef06c3aad71eba14345ff34627b`
-- `.agents/skills/polo-ai-client-design-system/references/component-usage.md` — authority; 组件素材索引：playground 与基线画廊双通道可再生展示注册、生产落点、token 桥梁；非权威素材边界; SHA-256 `e5eb04beabff3dcf74c88e30ba0bbaee8459b288d536aa8f1bd5cd10b3cb570f`
+- `.agents/skills/polo-ai-client-design-system/references/component-usage.md` — authority; 组件素材索引：playground 与基线画廊双通道可再生展示注册、生产落点、token 桥梁；非权威素材边界; SHA-256 `a11180e57ab10ed81c99b7eae8c7099c078a9eee08a49edef4e06860124c4a52`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs` — implementation; 当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）; SHA-256 `11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.scene-ids.config.mjs` — implementation; 场景清单 SSR 提取构建（ssr noExternal 全打包，单 cjs 输出）; SHA-256 `eff52dc6b1854c66cddd6242ad42735092cece0c77a2b197b160caf5e6b03252`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/scene-ids-runner.cjs` — implementation; happy-dom 下执行场景清单 SSR bundle，stdout 输出 JSON 行（只求值模块作用域，不渲染组件）; SHA-256 `4af8277faaf90e266f9a5051f5379d8abde722fb0f9c187f598fd969de9f2975`
@@ -81,7 +81,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - `确认对话框` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css`: 明确原对象的确认/取消及失败恢复；用edge圆角/panel阴影，不以模拟按钮选择业务结果
 - `系统态与恢复` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css`: 准备/加载/错误/离线/失权/主动重试，各自保留真实事实和最小恢复操作
 - `浏览器交接` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css`: 只承接原对象并主动核对，不复制网页支付/管理，不自动重复业务写
-- `微透材质表面` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css`: data-client-material=light 且非 dark 才生效；canvas/list/reading/card/brand 表面加 24px blur，前景与 placeholder 实色，真禁用实色灰；缺标记回落既有不透明样式
+- `微透材质表面` from `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css`: data-client-material=light 且非 dark 才生效；POO-434 §13.15 安静纸面取代 24px blur 微透——canvas/list/reading/card/brand 表面改不透明 color-mix（blur 令牌 0px，backdrop-filter 声明保留），前景与 placeholder 仍实色，真禁用实色灰；缺标记回落既有不透明样式
 
 ## Themes and viewports
 
@@ -109,7 +109,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - 管理技能页面和Polo助手内部代码暂缓；真实助手UI继续复用Renderer，转译示意不能成为重写标准。
 - 仅产品页面可进入客户端；review-shell按钮、模拟结果、虚构账号金额订单及第三方应用内部内容不进入生产。
 - 未建立完整政策注册或生产parity绑定；来源/结构检查不证明execution_ready或业务验收。
-- POO-105微透材质只在data-client-material=light且非dark的作用域消费：表面用--client-material-*加24px blur，前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。
+- POO-105微透材质只在data-client-material=light且非dark的作用域消费：POO-434 §13.15 起表面为不透明 color-mix（blur 令牌 0px，不再 24px blur），前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。
 - 生产组件盘点读references/component-inventory.md（2026-10-18 dev@e7c0e6bd只读登记）：modules之外的renderer面仅为登记不获得设计授权；skill组件与生产落点交叉映射在清单§4，token桥梁为apps/electron/src/renderer/lib/client-workbench-style.ts；配套展示docs/reports/2026-10-18-polo-design-component-library.html非权威。
 
 ## Checks
