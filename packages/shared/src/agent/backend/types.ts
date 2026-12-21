@@ -47,7 +47,7 @@ export interface BackendRuntimeUpdate {
     baseUrl?: string;
     piAuthProvider?: string;
     customEndpoint?: { api: string; supportsImages?: boolean };
-    customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
+    customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: import('../thinking-levels.ts').ThinkingFamily }>;
     [key: string]: unknown;
   };
 }

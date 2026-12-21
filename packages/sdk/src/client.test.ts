@@ -468,7 +468,7 @@ test('POO-250 publish_binary: contentBase64, storagePath, verifyUrl, and degrada
 })
 
 // ---- POO-242: sandboxed Agent session + bundled app_skills ----
-const ALL_POO242_FEATURES: readonly HostFeature[] = [...ALL_V04_FEATURES, 'session', 'app_skills']
+const ALL_POO242_FEATURES: readonly HostFeature[] = [...ALL_V04_FEATURES, 'session', 'app_skills', 'thinking_level']
 
 // POO-277: maxSteps 0 means unlimited steps; 1–32 finite bounds unchanged.
 test('POO-277 validSessionLimits: maxSteps 0 (unlimited) is valid; 1–32 pass; 33, negative, fractional and string fail', () => {
@@ -592,6 +592,9 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
     { limits: { turnTimeoutMs: 1_800_001 } },
     { tools: [{ name: '1bad', description: 'x', parameters: {} }] },
     { compaction: { instructions: 'x'.repeat(4097) } },
+    // POO-435: unknown thinking levels are rejected client-side.
+    { thinkingLevel: 'louder' },
+    { thinkingLevel: 3 },
   ]) {
     await expect(polo.session.create(bad as any)).rejects.toMatchObject({ code: 'invalid_request' })
   }
@@ -599,6 +602,8 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
 
   const session = await polo.session.create({
     projectDir: 'projects/demo',
+    // POO-435: an explicit thinking level rides the whitelist to the host.
+    thinkingLevel: 'high',
     hostTools: ['file_sandbox', 'image_batch', 'preview_screenshot', 'publish_airdrop'],
     tools: [
       {
@@ -615,6 +620,8 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
   expect(session.bundledSkills).toEqual([sampleSkill])
   // Handler function must be stripped before IPC wire input.
   expect('handler' in createdInputs[0].tools[0]).toBe(false)
+  // POO-435: the explicit thinking level reaches the host untouched.
+  expect(createdInputs[0].thinkingLevel).toBe('high')
 
   const seenEvents: string[] = []
   const turn = session.prompt('trigger-tool')
@@ -645,6 +652,49 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
   expect(toolListeners.size).toBe(0)
   await expect(session.getMessages()).rejects.toMatchObject({ code: 'session_disposed' })
   await expect(session.prompt('after-dispose').result).rejects.toMatchObject({ code: 'session_disposed' })
+})
+
+// POO-435 review M5: an older host that does not list the `thinking_level`
+// feature receives the create request WITHOUT the key (the older host would
+// reject unknown keys with invalid_request); a current host gets it verbatim.
+test('POO-435 review M5: thinkingLevel dropped on a host without the thinking_level feature, passed through on one that lists it', async () => {
+  const createdInputs: any[] = []
+  const minimalSession = {
+    create: async input => {
+      createdInputs.push(structuredClone(input))
+      return { ok: true, data: { sessionId: '22222222-2222-4222-8222-222222222222', bundledSkills: [] } }
+    },
+    prompt: async () => ({ ok: true, data: { status: 'completed', text: 'ok', steps: 1, toolCalls: 0, settlement: 'confirmed' } }),
+    cancel: async () => ({ ok: true, data: { accepted: true } }),
+    getMessages: async () => ({ ok: true, data: { messages: [], summary: null } }),
+    dispose: async () => ({ ok: true, data: { disposed: true } }),
+    onEvent: () => () => {},
+    onToolCall: () => () => {},
+    submitToolResult: async () => ({ ok: true, data: { accepted: true } }),
+  }
+
+  // Old host: session works, thinkingLevel key is gone from the wire input.
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES, 'session', 'app_skills'] } }),
+    session: minimalSession,
+  })
+  const oldSession = await polo.session.create({ projectDir: 'projects/demo', thinkingLevel: 'max' })
+  expect(oldSession.sessionId).toBe('22222222-2222-4222-8222-222222222222')
+  expect(createdInputs).toHaveLength(1)
+  expect('thinkingLevel' in createdInputs[0]!).toBe(false)
+  await oldSession.dispose()
+
+  // Current host: the level is forwarded verbatim.
+  createdInputs.length = 0
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: minimalSession,
+  })
+  const newSession = await polo.session.create({ projectDir: 'projects/demo', thinkingLevel: 'max' })
+  expect(newSession.sessionId).toBe('22222222-2222-4222-8222-222222222222')
+  expect(createdInputs).toHaveLength(1)
+  expect(createdInputs[0]!.thinkingLevel).toBe('max')
+  await newSession.dispose()
 })
 
 test('POO-242 session: session_busy rejection does not pollute cached session.messages', async () => {

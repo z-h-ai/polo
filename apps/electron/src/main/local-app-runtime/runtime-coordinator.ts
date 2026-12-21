@@ -37,6 +37,9 @@ import type {
 import { billingUsageSchema } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { HostLlmBeforeSendFacts, HostLlmAdmissionDecision, HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
+// POO-435 (review R4): resolve the effective thinking level for polo.ai.query.
+import { parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { getAdminThinkingPolicy } from '@polo-ai/shared/config'
 import { AppBillingOutbox, type AppBillingJournalScope } from './app-billing-outbox'
 import { isAdminAuthError } from './admin-session-refresh'
 import { getAppRuntimeCenter } from '@polo-ai/server-core/runtime'
@@ -83,6 +86,8 @@ export interface CoordinatorExecutor {
     images?: string[]
     timeoutMs: number
     signal?: AbortSignal
+    /** POO-435 (review R4): the EFFECTIVE level resolved main-process side (caller → policy → built-in default max); absent = old host, worker keeps its previous behavior. */
+    thinkingLevel?: import('@polo-ai/shared/agent/host-llm-executor').HostLlmExecuteInput['thinkingLevel']
   }): Promise<HostLlmPublicResult>
   dispose(): Promise<void>
 }
@@ -1879,6 +1884,21 @@ export class LocalAppRuntimeCoordinator {
     }
     const completion = (async (): Promise<QueryOutcome> => {
       try {
+        // POO-435 (review R4): polo.ai.query must carry the EFFECTIVE thinking
+        // level — the same resolver rule as app sessions: caller did not
+        // specify (no per-call level parameter in this card) → backend policy
+        // → built-in default max. Previously this path silently DISABLED
+        // thinking on reasoning families. Review F2: resolve against the model
+        // the request ACTUALLY runs on — a per-call `model` must see its own
+        // per-model policy entry, not the space/workspace default's. When the
+        // call omits `model`, the executor falls back to its connection's
+        // defaultModel chain (`input.model ?? options.model`,
+        // host-llm-executor.ts) whose options.model IS the `model` resolved
+        // above, so the fallback below mirrors the executor's resolution.
+        const effectiveThinkingLevel = resolveEffectiveThinkingLevel({
+          modelId: parsed.data.model ?? model,
+          policy: parseThinkingPolicy(getAdminThinkingPolicy()),
+        })
         const result = await executor.execute({
           prompt: parsed.data.prompt,
           ...(parsed.data.systemPrompt ? { systemPrompt: parsed.data.systemPrompt } : {}),
@@ -1891,6 +1911,7 @@ export class LocalAppRuntimeCoordinator {
           // POO-250: optional inline base64 images for multimodal vision queries.
           ...(parsed.data.images ? { images: parsed.data.images } : {}),
           timeoutMs: parsed.data.timeoutMs,
+          thinkingLevel: effectiveThinkingLevel,
           signal: controller.signal,
         })
         // Match managed CLI billing: actualModel is the authorized model sent

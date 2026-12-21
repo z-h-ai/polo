@@ -77,6 +77,13 @@ export interface ModelDefinition {
   supportsThinking?: boolean;
   /** Explicit per-model image input capability hint, primarily for custom endpoints. */
   supportsImages?: boolean;
+  /**
+   * POO-435: how thinking parameters are sent for this model on a custom
+   * endpoint ('deepseek' → thinking.type + reasoning_effort, 'glm' →
+   * enable_thinking, 'unknown' → none). Detected from the model id when
+   * absent; the explicit value comes from the admin connection config.
+   */
+  thinkingFamily?: import('../agent/thinking-levels.ts').ThinkingFamily;
 }
 
 // ============================================

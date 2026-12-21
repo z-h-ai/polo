@@ -66,6 +66,15 @@ export const SESSION_PERSISTENT_FIELDS = [
   'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'workingDirectory',
   // Model/Connection
   'model', 'llmConnection', 'connectionLocked', 'thinkingLevel',
+  // POO-435 (review M1): the thinking level's origin, persisted so a hydrated
+  // session knows whether its stored level is caller-owned ('caller') or
+  // rule/policy-derived ('policy') and may be re-resolved. Legacy records
+  // written before this field have neither it nor an override.
+  'thinkingLevelOrigin',
+  // POO-435: the caller-specified level (app / automation / spawn / explicit
+  // set) when the policy allows it. Persisted so spawn inherits the caller's
+  // intent across restarts.
+  'thinkingLevelOverride',
   // System prompt preset ('mini' edit-popover sessions must survive restarts
   // — the request_user_input eligibility matrix re-derives isMini from it)
   'systemPromptPreset',
@@ -102,6 +111,15 @@ export const SESSION_PERSISTENT_FIELDS = [
 ] as const;
 
 export type SessionPersistentField = typeof SESSION_PERSISTENT_FIELDS[number];
+
+/**
+ * POO-435 (review M1): the persisted origin of a session's stored thinking
+ * level. 'caller' = the level is owned by an explicit caller override and is
+ * kept as stored; 'policy' = the level was produced by the resolution rules
+ * (backend policy / built-in default) and is re-resolved under the current
+ * rules when the policy changes or a new agent is built.
+ */
+export type ThinkingLevelOrigin = 'caller' | 'policy';
 
 /**
  * POO-240: optional first-line stamp written by the personal-history
@@ -224,6 +242,14 @@ export interface SessionConfig {
   connectionLocked?: boolean;
   /** Thinking level for this session ('off', 'think', 'max') */
   thinkingLevel?: ThinkingLevel;
+  /** POO-435: caller-specified level (app / automation / spawn / explicit set)
+   *  when the backend policy allows it; absent otherwise. */
+  thinkingLevelOverride?: ThinkingLevel;
+  /** POO-435 (review M1): where the stored level came from — 'caller'
+   *  (caller-owned, kept as stored) or 'policy' (rule/policy-derived and may
+   *  be re-resolved). Absent on records written before POO-435; those follow
+   *  the legacy load rules (only the old 'medium' default re-resolves). */
+  thinkingLevelOrigin?: ThinkingLevelOrigin;
   /** System prompt preset for this session ('default' | 'mini' or custom) */
   systemPromptPreset?: string;
   /**
@@ -402,6 +428,14 @@ export interface SessionHeader {
   connectionLocked?: boolean;
   /** Thinking level for this session ('off', 'think', 'max') */
   thinkingLevel?: ThinkingLevel;
+  /** POO-435: caller-specified level (app / automation / spawn / explicit set)
+   *  when the backend policy allows it; absent otherwise. */
+  thinkingLevelOverride?: ThinkingLevel;
+  /** POO-435 (review M1): where the stored level came from — 'caller'
+   *  (caller-owned, kept as stored) or 'policy' (rule/policy-derived and may
+   *  be re-resolved). Absent on records written before POO-435; those follow
+   *  the legacy load rules (only the old 'medium' default re-resolves). */
+  thinkingLevelOrigin?: ThinkingLevelOrigin;
   /** System prompt preset for this session ('default' | 'mini' or custom) */
   systemPromptPreset?: string;
   /**
@@ -501,6 +535,14 @@ export interface SessionMetadata {
   connectionLocked?: boolean;
   /** Thinking level for this session ('off', 'think', 'max') */
   thinkingLevel?: ThinkingLevel;
+  /** POO-435: caller-specified level (app / automation / spawn / explicit set)
+   *  when the backend policy allows it; absent otherwise. */
+  thinkingLevelOverride?: ThinkingLevel;
+  /** POO-435 (review M1): where the stored level came from — 'caller'
+   *  (caller-owned, kept as stored) or 'policy' (rule/policy-derived and may
+   *  be re-resolved). Absent on records written before POO-435; those follow
+   *  the legacy load rules (only the old 'medium' default re-resolves). */
+  thinkingLevelOrigin?: ThinkingLevelOrigin;
   /** System prompt preset for this session ('default' | 'mini' or custom) */
   systemPromptPreset?: string;
   /** ID of last message user has read - for unread detection */

@@ -80,6 +80,12 @@ export interface ISessionManager {
 
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void
+  /**
+   * POO-435: re-resolve the effective thinking level of sessions without a
+   * caller override after the backend thinking policy changed (live agents
+   * get the new level pushed before their next turn).
+   */
+  applyThinkingPolicyChange?(): void
   updateWorkingDirectory(sessionId: string, path: string): void
   setSessionSources(sessionId: string, sourceSlugs: string[]): Promise<void>
   setSessionLabels(sessionId: string, labels: string[]): void

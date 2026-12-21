@@ -118,7 +118,7 @@ import {
   type BackendHostRuntimeContext,
   type PostInitResult,
 } from '@polo-ai/shared/agent/backend'
-import { getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
+import { getAdminThinkingPolicy, getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
 import { PrivilegedExecutionBroker } from '@polo-ai/server-core/services'
 import { isValidWorkingDirectory } from '../utils/path-validation'
 import {
@@ -241,7 +241,8 @@ import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
 import type { SummarizeCallback } from '@polo-ai/shared/sources'
-import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, normalizeThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
@@ -1154,6 +1155,22 @@ interface ManagedSession {
   connectionLocked?: boolean
   // Thinking level for this session ('off', 'think', 'max')
   thinkingLevel?: ThinkingLevel
+  // POO-435: the caller-specified level (app / automation / spawn / explicit
+  // set), kept separately from the effective `thinkingLevel` above. Recorded
+  // only when the current backend policy allows it and persisted (review M1)
+  // so spawn inherits the caller's intent across restarts.
+  thinkingLevelOverride?: ThinkingLevel
+  // POO-435 (review M1): persisted origin of the stored `thinkingLevel` —
+  // 'caller' (override owns it, kept as stored) or 'policy' (produced by the
+  // resolution rules, re-resolved on policy change / agent build). Absent on
+  // records written before this field: those follow the legacy load rules
+  // (only the old default 'medium' is re-resolved; other stored values stay
+  // frozen). Restored in createManagedSession from the on-disk header.
+  thinkingLevelOrigin?: ThinkingLevelOrigin
+  // POO-435: runtime mirror of `thinkingLevelOrigin` (true ⇔ policy-derived).
+  // Recomputed at hydration from the persisted origin — the persisted field
+  // itself stays the source of truth across restarts.
+  thinkingLevelDerivedFromPolicy?: boolean
   // System prompt preset for mini agents ('default' | 'mini')
   systemPromptPreset?: 'default' | 'mini' | string
   // Role/type of the last message (for badge display without loading messages)
@@ -1770,10 +1787,38 @@ export function createManagedSession(
     // TODO: Remove legacy 'think' normalization after old persisted session
     // headers have realistically aged out across upgrades.
     const normalizedThinkingLevel = normalizeThinkingLevel(sourceFields.thinkingLevel)
+    // POO-435 (review M1): a persisted origin stamps the stored level as
+    // caller-owned ('caller') or rule/policy-derived ('policy'). Records
+    // written before the field existed have neither origin nor override.
+    const origin = sourceFields.thinkingLevelOrigin
+    const hasOrigin = origin === 'caller' || origin === 'policy'
     if (normalizedThinkingLevel) {
-      sourceFields.thinkingLevel = normalizedThinkingLevel
+      // 'medium' was the pre-2026-12 built-in default and no UI could ever
+      // set it deliberately (POL-48 removed the picker), so a stored
+      // 'medium' WITHOUT an origin/override counts as "unspecified" — drop
+      // it here and let the first agent build re-resolve under the current
+      // rules (built-in 'max', or the backend policy levels). A 'medium'
+      // stamped origin:'policy' is a LIVE policy value and is kept. Any
+      // other stored level with an origin is kept exactly as persisted
+      // (caller origin: frozen; policy origin: re-resolved on policy change
+      // / agent build); legacy levels without an origin keep the old
+      // behavior (kept frozen, only 'medium' re-resolves).
+      const hasOverride = 'thinkingLevelOverride' in sourceFields
+        && sourceFields.thinkingLevelOverride !== undefined
+      if (!hasOrigin && !hasOverride && isLegacyDefaultThinkingLevel(normalizedThinkingLevel)) {
+        delete sourceFields.thinkingLevel
+      } else {
+        sourceFields.thinkingLevel = normalizedThinkingLevel
+        if (hasOrigin) {
+          sourceFields.thinkingLevelDerivedFromPolicy = origin === 'policy'
+        }
+      }
     } else {
+      // Invalid stored level: drop it (and any stale origin/override) so the
+      // agent build re-resolves under the current rules.
       delete sourceFields.thinkingLevel
+      delete sourceFields.thinkingLevelOrigin
+      delete sourceFields.thinkingLevelOverride
     }
   }
 
@@ -2332,7 +2377,10 @@ export class SessionManager implements ISessionManager {
       model: request.model ?? managed.model,
       enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
       permissionMode: request.permissionMode ?? managed.permissionMode,
-      thinkingLevel: request.thinkingLevel ?? managed.thinkingLevel,
+      // POO-435: the child's CALLER level is the explicit request level, or
+      // the parent's caller override — never the parent's effective level,
+      // which may be a policy-derived value the child must re-resolve itself.
+      thinkingLevel: request.thinkingLevel ?? managed.thinkingLevelOverride,
       labels: request.labels ?? managed.labels,
       workingDirectory: request.workingDirectory,
       hidden: managed.hidden,
@@ -5792,13 +5840,14 @@ export class SessionManager implements ISessionManager {
       ?? globalDefaults.workspaceDefaults.permissionMode
 
     const userDefaultWorkingDir = wsConfig?.defaults?.workingDirectory || undefined
-    // Resolve thinking level with caller-first precedence, matching permissionMode above:
-    //   caller override → workspace default → global default.
-    // normalizeThinkingLevel() tolerates undefined/unknown inputs.
-    const defaultThinkingLevel =
-      normalizeThinkingLevel(options?.thinkingLevel)
-      ?? normalizeThinkingLevel(wsConfig?.defaults?.thinkingLevel)
-      ?? getDefaultThinkingLevel()
+    // POO-435: the caller's explicit level is carried as an override; the
+    // effective level is resolved against the backend thinking policy at the
+    // moment the session's model is known (see createManagedSession call
+    // below). Workspace/global defaults no longer participate in session
+    // resolution — the built-in default ('max') applies when there is no
+    // caller level and no policy. normalizeThinkingLevel() tolerates
+    // undefined/unknown inputs.
+    const callerThinkingLevelOverride = normalizeThinkingLevel(options?.thinkingLevel)
     // Get default model from workspace config (used when no session-specific model is set)
     const defaultModel = wsConfig?.defaults?.model
     // Get default enabled sources from workspace config
@@ -6327,6 +6376,24 @@ export class SessionManager implements ISessionManager {
 
     const isBranch = !!validatedBranch
 
+    // POO-435: resolve the effective level against the backend policy now
+    // that the session's concrete model id is known. A caller override that
+    // the policy does not allow silently falls through to the policy levels
+    // (the app SDK and automations enforce their own explicit failure paths).
+    const effectiveThinkingLevel = resolveEffectiveThinkingLevel({
+      modelId: resolvedModel,
+      callerLevel: callerThinkingLevelOverride,
+      policy: getAdminThinkingPolicy(),
+    })
+
+    // Review L2: record the caller override only when the current policy
+    // allows it — otherwise the session would be marked caller-owned
+    // (frozen on future policy changes) even though its effective level is
+    // the policy's choice.
+    const creationPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    const overrideAllowed = callerThinkingLevelOverride !== undefined
+      && (!creationPolicy || isCallerLevelAllowed(creationPolicy, callerThinkingLevelOverride))
+
     const managed = createManagedSession(storedSession, workspace, {
       permissionMode: defaultPermissionMode,
       workingDirectory: resolvedWorkingDir,
@@ -6335,7 +6402,13 @@ export class SessionManager implements ISessionManager {
       productSpaceId: trustedScope?.productSpaceId,
       accountId: trustedScope?.accountId,
       projectId: effectiveProjectId,
-      thinkingLevel: defaultThinkingLevel,
+      thinkingLevel: effectiveThinkingLevel,
+      thinkingLevelOverride: overrideAllowed ? callerThinkingLevelOverride : undefined,
+      // Levels resolved here follow the policy/rules and may be re-resolved
+      // when the policy changes or a new agent is built. The persisted origin
+      // (review M1) keeps that distinction alive across restarts.
+      thinkingLevelDerivedFromPolicy: !overrideAllowed,
+      thinkingLevelOrigin: overrideAllowed ? 'caller' : 'policy',
       systemPromptPreset: options?.systemPromptPreset,
       enabledSourceSlugs: defaultEnabledSourceSlugs,
       branchFromMessageId: validatedBranch?.sourceMessageId,
@@ -7515,11 +7588,14 @@ export class SessionManager implements ISessionManager {
               const supportsImages = typeof model.supportsImages === 'boolean'
                 ? model.supportsImages
                 : perModelImageInputOverride(connection, model.id)
-              if (model.contextWindow || supportsImages !== undefined) {
+              // POO-435: keep the explicit per-model thinking family in the
+              // in-place refresh so it reaches the same Pi model defs as init.
+              if (model.contextWindow || supportsImages !== undefined || model.thinkingFamily !== undefined) {
                 return {
                   id: model.id,
                   ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
                   ...(supportsImages !== undefined ? { supportsImages } : {}),
+                  ...(model.thinkingFamily !== undefined ? { thinkingFamily: model.thinkingFamily } : {}),
                 }
               }
               return model.id
@@ -7982,7 +8058,11 @@ export class SessionManager implements ISessionManager {
         // project session that is the project store, never the legacy root.
         sessionDir: sessionDirForMetadata,
         miniModel,
-        thinkingLevel: managed.thinkingLevel,
+        // POO-435: caller-owned levels and legacy persisted levels (anything
+        // not produced by the resolution rules) are kept as stored; levels
+        // that came from the rules/policy are re-resolved here so a policy
+        // synced after session creation applies from this agent's first turn.
+        thinkingLevel: this.resolveSessionThinkingLevelForAgent(managed, backendContext.resolvedModel),
         session: sessionConfig,
         onSdkSessionIdUpdate,
         onSdkSessionIdCleared,
@@ -10151,6 +10231,19 @@ export class SessionManager implements ISessionManager {
         const effectiveModel = model ?? wsConfig?.defaults?.model ?? sessionConn?.defaultModel!
         sessionLog.info(`[updateSessionModel] Calling agent.setModel(${effectiveModel}) [agent exists=${!!managed.agent}, connectionLocked=${managed.connectionLocked}]`)
         managed.agent.setModel(effectiveModel)
+        // POO-435: the model changed, so the policy's per-model level may
+        // differ. Sessions with a valid caller override keep their resolved
+        // level; everyone else re-resolves against the new model (and the
+        // current policy) and pushes the change into the live agent.
+        const previousThinkingLevel = managed.thinkingLevel
+        const nextThinkingLevel = this.resolveSessionThinkingLevel(managed, effectiveModel)
+        if (nextThinkingLevel !== previousThinkingLevel) {
+          managed.agent.setThinkingLevel(nextThinkingLevel)
+          sessionLog.info(`[updateSessionModel] Thinking level re-resolved ${previousThinkingLevel ?? 'unset'} → ${nextThinkingLevel} for model ${effectiveModel}`)
+        }
+        // Review L2: the recompute (and its persisted origin) must survive a
+        // restart — persist the session alongside the model change.
+        this.persistSession(managed)
       } else {
         sessionLog.info(`[updateSessionModel] No agent yet, model will apply on next agent creation`)
       }
@@ -16635,21 +16728,137 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-435: resolve the session's effective thinking level under the ONE
+   * resolution rule (caller override when the policy allows it → backend
+   * per-model level → backend default → built-in default 'max') and store it
+   * as `managed.thinkingLevel`. Levels resolved WITHOUT a caller override are
+   * marked policy-derived so a later policy sync (or a new agent build) may
+   * re-resolve them; levels with an override are caller-owned.
+   */
+  private resolveSessionThinkingLevel(managed: ManagedSession, modelId?: string, policy?: ThinkingPolicy): ThinkingLevel {
+    // Review R10: an override the CURRENT policy does not allow no longer
+    // owns the level — it is dropped here (same semantics as the denied path
+    // of setSessionThinkingLevel) so the session follows the policy instead
+    // of freezing on a stale caller choice recorded under an earlier policy.
+    const activePolicy = parseThinkingPolicy(policy ?? getAdminThinkingPolicy())
+    if (
+      managed.thinkingLevelOverride !== undefined
+      && activePolicy && !isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+    ) {
+      managed.thinkingLevelOverride = undefined
+    }
+    const level = resolveEffectiveThinkingLevel({
+      modelId: modelId ?? managed.model,
+      callerLevel: managed.thinkingLevelOverride,
+      // Review L3: callers that resolve MANY sessions in one pass (the policy
+      // change loop) pass a pre-read policy so the synchronous config read
+      // happens once, not once per session.
+      policy: policy ?? getAdminThinkingPolicy(),
+    })
+    managed.thinkingLevel = level
+    managed.thinkingLevelDerivedFromPolicy = managed.thinkingLevelOverride === undefined
+    // Review M1: persist the level's origin so a reload restores the same
+    // semantics (caller-owned levels stay; policy-derived ones re-resolve).
+    managed.thinkingLevelOrigin = managed.thinkingLevelOverride !== undefined ? 'caller' : 'policy'
+    return level
+  }
+
+  /**
+   * POO-435: the thinking level handed to a freshly built agent. After
+   * review R10 only a caller override the CURRENT policy still allows, and
+   * legacy persisted levels (stored, not policy-derived, no override), keep
+   * their stored value; everything else — including an override the current
+   * policy no longer allows, which is dropped here — is re-resolved against
+   * the CURRENT policy with the agent's concrete model id, so a policy synced
+   * after session creation still applies.
+   */
+  private resolveSessionThinkingLevelForAgent(managed: ManagedSession, modelId: string): ThinkingLevel {
+    // Review R10: an override the CURRENT policy does not allow must not keep
+    // its stale stored level on agent builds either — only overrides the
+    // policy still allows are caller-owned here; everything else re-resolves
+    // (which also drops the disallowed override and re-marks the origin).
+    const activePolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    const overrideDisallowed = managed.thinkingLevelOverride !== undefined
+      && activePolicy !== undefined && !isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+    const keepStored =
+      (managed.thinkingLevel !== undefined && managed.thinkingLevelOverride !== undefined && !overrideDisallowed)
+      || (managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true && managed.thinkingLevelOverride === undefined)
+    if (keepStored) return managed.thinkingLevel!
+    return this.resolveSessionThinkingLevel(managed, modelId)
+  }
+
+  /**
+   * POO-435: re-resolve sessions after the backend thinking policy changed.
+   * Sessions without a caller override follow the new policy immediately for
+   * sessions that already have an agent (their next turn must not run with a
+   * stale level); sessions with an agent-less runtime pick it up when their
+   * next agent is built. Caller-owned levels the policy STILL ALLOWS are
+   * never silently downgraded here; an override the current policy no longer
+   * allows is dropped and the session follows the policy (review R10). Legacy
+   * persisted non-'medium' levels are preserved (they only re-resolve on an
+   * explicit model switch / level set).
+   */
+  applyThinkingPolicyChange(): void {
+    // Review L3: ONE synchronous config read for the whole loop — the
+    // previous per-session read stretched the synchronous window linearly
+    // with the session count.
+    const policy = getAdminThinkingPolicy()
+    const activePolicy = parseThinkingPolicy(policy)
+    for (const managed of this.sessions.values()) {
+      // Review R10: an override the CURRENT policy does not allow must NOT
+      // freeze the session — it is dropped inside resolveSessionThinkingLevel
+      // and the session re-resolves from the policy. Overrides the policy
+      // still allows keep their caller-owned semantics (never silently
+      // downgraded here).
+      const overrideStillAllowed = managed.thinkingLevelOverride === undefined
+        || !activePolicy
+        || isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+      if (managed.thinkingLevelOverride !== undefined && overrideStillAllowed) continue
+      if (
+        managed.thinkingLevelOverride === undefined
+        && managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true
+      ) continue
+      const previous = managed.thinkingLevel
+      const next = this.resolveSessionThinkingLevel(managed, undefined, policy)
+      if (next === previous) continue
+      if (managed.agent) {
+        try {
+          managed.agent.setThinkingLevel(next)
+        } catch (error) {
+          sessionLog.warn(`Session ${managed.id}: applying thinking policy change to agent failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      sessionLog.info(`Session ${managed.id}: thinking level re-resolved to ${next} after thinking policy change (was ${previous ?? 'unset'})`)
+      this.persistSession(managed)
+    }
+  }
+
+  /**
    * Set the thinking level for a session. See {@link ThinkingLevel} for valid values.
-   * This is sticky and persisted across messages.
+   * This is sticky and persisted across messages. The given level is recorded
+   * as the caller's explicit override (POO-435) and the effective level is
+   * re-resolved under the current backend policy.
    */
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      // Update thinking level in managed session
-      managed.thinkingLevel = level
+      // Record the caller's explicit level ONLY when the current policy
+      // allows it (review L2) — a denied override must not flip the session
+      // to caller-owned/frozen. The effective level is then re-resolved
+      // under the current policy (falls back to policy/built-in defaults
+      // when the requested level is not allowed).
+      const requested = normalizeThinkingLevel(level) ?? level
+      const activePolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+      const overrideAllowed = !activePolicy || isCallerLevelAllowed(activePolicy, requested)
+      managed.thinkingLevelOverride = overrideAllowed ? requested : undefined
+      const effective = this.resolveSessionThinkingLevel(managed)
 
       // Update the agent's thinking level if it exists
       if (managed.agent) {
-        managed.agent.setThinkingLevel(level)
+        managed.agent.setThinkingLevel(effective)
       }
 
-      sessionLog.info(`Session ${sessionId}: thinking level set to ${level}`)
+      sessionLog.info(`Session ${sessionId}: thinking level set to ${effective} (override ${managed.thinkingLevelOverride})`)
       // Persist to disk
       this.persistSession(managed)
     }
@@ -16694,6 +16903,10 @@ export class SessionManager implements ISessionManager {
             id: `title-${managed.id}`,
             workspaceRootPath: managed.workspace.rootPath,
             llmConnection: managed.llmConnection,
+            // POO-435 (review M4): the title agent is a helper call — pinned
+            // to thinking off (without an explicit level it would inherit
+            // the built-in 'max' default).
+            thinkingLevel: HELPER_THINKING_LEVEL,
             createdAt: Date.now(),
             lastUsedAt: Date.now(),
           },
@@ -17765,8 +17978,9 @@ export class SessionManager implements ISessionManager {
    *
    * The options-object form replaced the previous positional-args signature
    * once the param list outgrew readability — `thinkingLevel` was the trigger.
-   * When `thinkingLevel` is omitted, `createSession` falls back to the
-   * workspace default (then DEFAULT_THINKING_LEVEL).
+   * POO-435: an explicitly configured `thinkingLevel` acts as the caller's
+   * level; when the backend policy does not allow it the RUN fails with a
+   * clear reason instead of silently running at a downgraded level.
    */
   async executePromptAutomation(
     input: ExecutePromptAutomationInput,
@@ -17784,6 +17998,20 @@ export class SessionManager implements ISessionManager {
       automationName,
       telegramTopic,
     } = input
+
+    // POO-435: fail the run loudly when the explicitly configured level is not
+    // allowed by the backend policy — never silently downgrade. Runs land in
+    // the automation history as failures (see the onPromptsReady allSettled
+    // handler), so the reason is recorded, not swallowed. The stored policy
+    // is re-parsed leniently (same as app-sdk-session): a corrupt value
+    // counts as "no policy" instead of being trusted shape-unchecked.
+    const automationCallerLevel = normalizeThinkingLevel(thinkingLevel)
+    const thinkingPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    if (automationCallerLevel && thinkingPolicy && !isCallerLevelAllowed(thinkingPolicy, automationCallerLevel)) {
+      const reason = `THINKING_LEVEL_NOT_ALLOWED: automation requested thinking level "${automationCallerLevel}" which the backend thinking policy does not allow`
+      sessionLog.warn(`[Automations] ${reason}`)
+      throw new Error(reason)
+    }
 
     // Warn if llmConnection was specified but doesn't resolve
     if (llmConnection) {
@@ -17920,6 +18148,10 @@ export class SessionManager implements ISessionManager {
         session: {
           id: `${managed.id}-remote-transfer-summary`,
           workspaceRootPath,
+          // POO-435 (review M4): the migration-summary agent is a helper
+          // call — pinned to thinking off (otherwise it would inherit the
+          // built-in 'max' default).
+          thinkingLevel: HELPER_THINKING_LEVEL,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
           workingDirectory: managed.workingDirectory,
@@ -18261,6 +18493,10 @@ export class SessionManager implements ISessionManager {
         }
         // Clear thinking level so the session inherits the workspace default
         storedSession.thinkingLevel = undefined
+        // The origin/override describe the cleared level — drop them with it
+        // so the imported fork re-resolves under the current rules (review M1).
+        storedSession.thinkingLevelOrigin = undefined
+        storedSession.thinkingLevelOverride = undefined
         // Clear working directory — the source path won't exist on a different server.
         // The user can set a new cwd after the session is transferred.
         storedSession.workingDirectory = undefined

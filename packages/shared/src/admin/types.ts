@@ -217,6 +217,13 @@ export interface AdminLlmConnectionsResponse {
   browserPolicy?: import("./browser-policy-contract").BrowserPolicy;
   /** Admin rollout switch for the browser fast decider (POO-113). Absent = enabled. */
   browserFastDecider?: { enabled: boolean };
+  /**
+   * POO-435 / POL-398: optional backend thinking policy. Leniently parsed by
+   * the consumer (`parseThinkingPolicy`) — an absent, malformed or
+   * wrong-versioned field counts as "no policy" and the client falls back to
+   * its built-in default thinking level.
+   */
+  thinkingPolicy?: import("../agent/thinking-levels").ThinkingPolicy;
   /** Server-authorized space owning these dedicated compute credentials. */
   productSpaceId?: string;
   configVersion: string;
