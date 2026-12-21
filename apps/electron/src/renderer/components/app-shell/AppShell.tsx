@@ -991,31 +991,37 @@ function AppShellContent({
   }, [navState])
 
   // [leak fix] SHELL-OWNED viewing registration — the single emission path
-  // (token model). ChatPage's own set/unmount emissions were removed: ChatPage
-  // can stay mounted (0x0 hidden) after "home" (unmount never fires) and its
-  // set effect was focus-gated (a blurred window pinned the old session).
-  // This effect watches the authoritative shell view state instead: each view
-  // change rotates the token — set(S_new, freshToken); when the view moves off
-  // S_old, clear(token, S_old). The main process CASes each clear against the
-  // token's own binding, so ordering against set(Y) is idempotent: whichever
-  // lands first, X is handed back and Y is never hurt. No focus gate:
-  // viewing = "which view is displayed", independent of window focus.
+  // (token model), with the TAB-VISIBILITY dimension (真机 98ecf6e90 复验:
+  // 「首页」是独立 tab，sessions 视图 keep-alive 隐藏——navState.details 不变、
+  // ChatPage 不卸载，只看 navState 的 effect 对回首页天然失明). Viewing now
+  // follows "which chat view is actually DISPLAYED":
+  //   visible = sessions surface on the active tab (polo workbench / project
+  //   tab — home / settings / webapp tabs hide it entirely) && a session selected
+  //   visible→hidden：clear(token, sessionId)（token CAS 幂等；ref 保留以便
+  //   回来时重注册对上同一会话）
+  //   hidden→visible 或 sessionId 变化：set(sessionId, 新 token)
+  // No focus gate: window blur is not a tab switch (shellActiveTab unchanged),
+  // 失焦≠离开. The main process CASes each clear against the token's own
+  // binding, so ordering is idempotent and the successor is never hurt.
   const activeViewingRegistrationRef = React.useRef<{ token: string; sessionId: string } | null>(null)
+  const sessionsSurfaceVisible = shellActiveTab.type === 'polo' || shellActiveTab.type === 'project'
+  const viewedSessionId = sessionsSurfaceVisible && isSessionsNavigation(navState)
+    ? navState.details?.sessionId ?? null
+    : null
   React.useEffect(() => {
-    const currentSessionId = isSessionsNavigation(navState) ? navState.details?.sessionId ?? null : null
     const registered = activeViewingRegistrationRef.current
-    if (registered?.sessionId === currentSessionId) return // same view (e.g. filter tweak) — keep the token
+    if (registered?.sessionId === viewedSessionId) return // same session still displayed (e.g. filter tweak) — keep the token
     if (registered) {
       onClearActiveViewingSession(registered.sessionId, registered.token)
       activeViewingRegistrationRef.current = null
     }
-    if (currentSessionId) {
+    if (viewedSessionId) {
       const token = crypto.randomUUID()
-      onSetActiveViewingSession(currentSessionId, token)
-      activeViewingRegistrationRef.current = { token, sessionId: currentSessionId }
+      onSetActiveViewingSession(viewedSessionId, token)
+      activeViewingRegistrationRef.current = { token, sessionId: viewedSessionId }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navState])
+  }, [viewedSessionId])
 
   const sessionFilter = sessionsContext?.filter ?? null
 

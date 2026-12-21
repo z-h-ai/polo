@@ -789,6 +789,72 @@ test('[leak fix] clearActiveViewing is order-idempotent against the viewing toke
   expect(childD.exited).toBe(false)
 }, 60_000)
 
+// [leak fix] TAB-VISIBILITY boundary (真机 98ecf6e90 复验): 「首页」是独立
+// tab——sessions 视图 keep-alive 隐藏、navState.details 不变、ChatPage 不卸载。
+// The shell therefore releases the token on visibility loss (no new session
+// registered): the session's runtime is handed back even though nothing about
+// its navState changed.
+test('[leak fix] tab switch away from the sessions view releases the token and hands the runtime back', async () => {
+  t0 = Date.now()
+
+  const sessionA = createSessionRecord(`tab-a-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-tab-1')
+  await sm.sendMessage(sessionA.id, 'A message one')
+  await waitForSessionSettled(sessionA)
+  const childA = fakeChildren[0]!
+  expect(childA.exited).toBe(false)
+
+  // User switches to the home tab: the sessions view is hidden (keep-alive),
+  // navState.details unchanged — the shell still releases A's token.
+  sm.clearActiveViewingSession('test-token-tab-1', sessionA.id, workspace.id)
+  const childAKilled = await waitForChildKilled(childA.pid, 10_000)
+  printTimeline('tab-visibility variant')
+  const alive = aliveChildCount()
+  console.log(`summary tab-visibility: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childAKilled=${childAKilled}`)
+  expect(childAKilled).toBe(true)
+  expect(alive).toBe(0)
+  expect(spawnRecords.length).toBe(1)
+}, 60_000)
+
+// [leak fix] Home round-trip: leaving to the home tab releases the token;
+// coming BACK to the SAME session re-registers it with a fresh token — the
+// runtime cold-starts exactly once on the next send and subsequent sends
+// reuse the new subprocess normally.
+test('[leak fix] home round-trip re-registers the same session: one cold start, then normal reuse', async () => {
+  t0 = Date.now()
+
+  const sessionA = createSessionRecord(`roundtrip-a-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-roundtrip-1')
+  await sm.sendMessage(sessionA.id, 'A first message')
+  await waitForSessionSettled(sessionA)
+  const childA = fakeChildren[0]!
+  expect(childA.exited).toBe(false)
+
+  // Home tab: token released, runtime handed back.
+  sm.clearActiveViewingSession('test-token-roundtrip-1', sessionA.id, workspace.id)
+  await waitForChildKilled(childA.pid, 10_000)
+  expect(childA.exited).toBe(true)
+  expect(spawnRecords.length).toBe(1)
+
+  // Back to the sessions tab, same session selected → fresh token registration.
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-roundtrip-2')
+  await sm.sendMessage(sessionA.id, 'A message after coming home')
+  await waitForSessionSettled(sessionA)
+  const newChild = fakeChildren[1]!
+
+  // And the new runtime is reused for the next send (no further spawn).
+  await sm.sendMessage(sessionA.id, 'A second message after coming home')
+  await waitForSessionSettled(sessionA)
+
+  printTimeline('home round-trip variant')
+  const alive = aliveChildCount()
+  console.log(`summary home round-trip: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} newChildAlive=${!newChild.exited}`)
+  expect(spawnRecords.length).toBe(2)
+  expect(killRecords.length).toBe(1)
+  expect(alive).toBe(1)
+  expect(newChild.exited).toBe(false)
+}, 60_000)
+
 // [fix-agent-subprocess-leak] auth-retry leg: the old attemptAuthRetry path did
 // a bare `managed.agent = null` — the live pi-agent-server child was orphaned
 // (never killed) on every auth-expired message. The fix routes the teardown
