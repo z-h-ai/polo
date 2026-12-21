@@ -16,6 +16,10 @@
  *     produce DIFFERENT fingerprints (never cross-adopt);
  *   - a Bedrock workspace default is REFUSED for prewarm outright
  *     (review low / Plan decision);
+ *   - a USER custom endpoint (non-managed) is refused too — the production
+ *     managed connection ITSELF carries a gateway customEndpoint (final
+ *     arbitration), so `managedBy` — never `customEndpoint` — is the user
+ *     signal, and every refusal NAMES its gate in the server log;
  *   - repeated triggers REUSE the slot's live child (kills M16) and a
  *     different project replaces it (single slot).
  *
@@ -29,6 +33,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DiagLogRecord } from '@polo-ai/shared/diagnostics/diag-log'
 import type { WarmPiSpawnSpec } from '@polo-ai/shared/agent/pi-warm-process'
+import { adminNewApiConnection } from '../../../shared/src/config/__fixtures__/admin-newapi'
 
 const scratch = mkdtempSync(join(tmpdir(), 'prewarm-managed-'))
 process.env.POLO_AI_CONFIG_DIR = join(scratch, 'config')
@@ -36,39 +41,60 @@ process.env.POLO_AI_CONFIG_DIR = join(scratch, 'config')
 const PROJECT_A = join(scratch, 'project-a')
 const PROJECT_B = join(scratch, 'project-b')
 const PROJECT_BEDROCK = join(scratch, 'project-bedrock')
+const PROJECT_USER_ENDPOINT = join(scratch, 'project-user-endpoint')
 const WORKSPACE_A = '11111111-1111-4111-8111-aaaaaaaaaaaa'
 const WORKSPACE_B = '22222222-2222-4222-8222-bbbbbbbbbbbb'
 const WORKSPACE_BEDROCK = '33333333-3333-4333-8333-cccccccccccc'
+const WORKSPACE_USER_ENDPOINT = '44444444-4444-4444-8444-dddddddddddd'
+
+// POO-438 final arbitration: the PRODUCTION-shaped managed connection — the
+// Polo Admin wire sample (pi_compat + gateway customEndpoint
+// openai-completions) put through the SAME transform the sync applies
+// (managedBy 'admin' stamped, customEndpoint kept).
+const managedUnitConnection = {
+  ...adminNewApiConnection('unit', 'https://gateway.fixture.invalid/v1'),
+  managedBy: 'admin' as const,
+  createdAt: 1,
+}
+// The SAME wire shape WITHOUT managedBy — a USER custom endpoint. The
+// negative case: it must never prewarm, and the refusal must name its gate.
+const userEndpointConnection = {
+  ...adminNewApiConnection('user-endpoint', 'https://user-endpoint.fixture.invalid/v1'),
+  createdAt: 4,
+}
 
 mkdirSync(process.env.POLO_AI_CONFIG_DIR, { recursive: true })
-for (const dir of [PROJECT_A, PROJECT_B, PROJECT_BEDROCK]) mkdirSync(dir, { recursive: true })
+for (const dir of [PROJECT_A, PROJECT_B, PROJECT_BEDROCK, PROJECT_USER_ENDPOINT]) mkdirSync(dir, { recursive: true })
 // Workspace C defaults to the Bedrock connection — the trigger/spec must
 // refuse it (AWS env can never match a non-Bedrock warm child).
 writeFileSync(join(PROJECT_BEDROCK, 'config.json'), JSON.stringify({
   defaults: { defaultLlmConnection: 'bedrock-unit' },
+}))
+// Workspace D defaults to the USER custom endpoint — refused as non-managed
+// (the gate log must say which gate, not stay silent).
+writeFileSync(join(PROJECT_USER_ENDPOINT, 'config.json'), JSON.stringify({
+  defaults: { defaultLlmConnection: userEndpointConnection.slug },
 }))
 writeFileSync(join(process.env.POLO_AI_CONFIG_DIR, 'config.json'), JSON.stringify({
   workspaces: [
     { id: WORKSPACE_A, name: 'Project A', rootPath: PROJECT_A, createdAt: 1 },
     { id: WORKSPACE_B, name: 'Project B', rootPath: PROJECT_B, createdAt: 2 },
     { id: WORKSPACE_BEDROCK, name: 'Bedrock Project', rootPath: PROJECT_BEDROCK, createdAt: 3 },
+    { id: WORKSPACE_USER_ENDPOINT, name: 'User Endpoint Project', rootPath: PROJECT_USER_ENDPOINT, createdAt: 4 },
   ],
   activeWorkspaceId: WORKSPACE_A,
   activeSessionId: null,
   authType: 'api_key',
   llmConnections: [
-    {
-      slug: 'managed-unit', name: 'Managed Unit', providerType: 'pi', authType: 'api_key',
-      piAuthProvider: 'anthropic', defaultModel: 'unit-main-model',
-      managedBy: 'admin', createdAt: 1,
-    },
+    managedUnitConnection,
     {
       slug: 'bedrock-unit', name: 'Bedrock Unit', providerType: 'pi', authType: 'iam_credentials',
       piAuthProvider: 'amazon-bedrock', defaultModel: 'unit-bedrock-model',
       managedBy: 'admin', createdAt: 2,
     },
+    userEndpointConnection,
   ],
-  defaultLlmConnection: 'managed-unit',
+  defaultLlmConnection: managedUnitConnection.slug,
 }))
 // loadConfigDefaults (context-on-demand etc.) requires the REAL fallback
 // shape: top-level workspaceDefaults + a nested defaults object.
@@ -105,11 +131,15 @@ const { resolveBackendRuntimePaths } = await import('@polo-ai/shared/agent/backe
 const { getLlmConnection, getMiniModel } = await import('@polo-ai/shared/config')
 const { disableDiagLog, enableDiagLog, onDiagEvent } = await import('@polo-ai/shared/diagnostics/diag-log')
 
+// Capture the server-side session log: the de-silenced prewarm gates must
+// NAME which gate rejected (final arbitration — no silent null paths).
+const sessionLogLines: string[] = []
+const captureLogLine = (...args: unknown[]) => { sessionLogLines.push(args.map(String).join(' ')) }
 setSessionPlatform({
   appRootPath: FAKE_APP_ROOT,
   resourcesPath: FAKE_APP_ROOT,
   isPackaged: false,
-  logger: { info() {}, warn() {}, error() {}, debug() {} },
+  logger: { info: captureLogLine, warn: captureLogLine, error: captureLogLine, debug() {} },
 } as never)
 
 const diagRecords: DiagLogRecord[] = []
@@ -159,7 +189,7 @@ function makeSessionAgent(workspaceRoot: string, sessionDir: string): any {
   const envOverrides = sm.buildManagedSessionEnvOverrides({
     workspaceRootPath: workspaceRoot,
     sessionDir,
-    miniModel: miniModelOf('managed-unit'),
+    miniModel: miniModelOf(managedUnitConnection.slug),
   }) as Record<string, string>
   const paths = sharedRuntimePaths()
   const agent = new (PiAgent as any)({
@@ -187,6 +217,16 @@ function expectWarmAdopted(adopted: boolean): void {
   expect(last?.adopted).toBe(adopted)
 }
 
+/** A TRUE adoption carries no `reason` — the reason enum is refusal-only
+ *  (final arbitration). Pinned on the record itself, fields and all. */
+function expectLastWarmAdoptedRecord(adopted: boolean, reason?: string): void {
+  const records = diagRecords.filter(record => record.event === 'agent_warm_adopted')
+  const last = records[records.length - 1]
+  expect(last).toEqual(reason === undefined
+    ? { ts: expect.any(String), event: 'agent_warm_adopted', adopted }
+    : { ts: expect.any(String), event: 'agent_warm_adopted', adopted, reason })
+}
+
 beforeEach(() => {
   disposeWarmPiSubprocess()
 })
@@ -198,6 +238,21 @@ afterAll(() => {
 })
 
 describe('POO-438: the managed-desktop warm spec is built by the real construction code', () => {
+  it('the PRODUCTION-shaped managed connection (gateway customEndpoint) gets a spawn spec and a visible prewarm', () => {
+    const logCursor = sessionLogLines.length
+    // Before the final-arbitration fix this returned null: the spec builder
+    // treated "has customEndpoint" as "user custom endpoint" even though the
+    // connection is admin-managed — the production shape never prewarmed.
+    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A) as WarmPiSpawnSpec
+    expect(spec).not.toBeNull()
+    expect(spec.cwd).toBe(PROJECT_A)
+
+    sm.prewarmManagedDesktopAssistant(WORKSPACE_A)
+    expect(hasWarmPiSubprocess(spec)).toBe(true)
+    // De-silenced: the positive outcome is logged.
+    expect(sessionLogLines.slice(logCursor).some(line => line.includes('Prewarmed managed-desktop assistant subprocess'))).toBe(true)
+  })
+
   it('a REAL managed-desktop session spawn claims the SessionManager-prewarmed child', async () => {
     const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A) as WarmPiSpawnSpec
     // The spec shape mirrors a real session's spawn in THIS project.
@@ -215,6 +270,8 @@ describe('POO-438: the managed-desktop warm spec is built by the real constructi
       // ADOPTED — the fingerprints matched through the REAL constructors.
       expect((agent as unknown as { subprocess: unknown }).subprocess).toBe(warmChild)
       expectWarmAdopted(true)
+      // True adoptions carry NO reason (the enum is refusal-only).
+      expectLastWarmAdoptedRecord(true)
       expect(hasWarmPiSubprocess(spec)).toBe(false)
     } finally {
       agent.destroy()
@@ -246,6 +303,21 @@ describe('POO-438: the managed-desktop warm spec is built by the real constructi
 
   it('a Bedrock workspace default is refused for prewarm (spec is null)', () => {
     expect(sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_BEDROCK)).toBeNull()
+  })
+
+  // Final arbitration: a USER custom endpoint (non-managed) stays excluded —
+  // through `managedBy`, NOT through a has-customEndpoint gate (the production
+  // managed connection itself carries one) — and the refusal NAMES its gate.
+  it('a USER custom endpoint is refused (non-managed) and the gate is named in the log', () => {
+    const logCursor = sessionLogLines.length
+    expect(sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_USER_ENDPOINT)).toBeNull()
+    expect(sm.buildManagedDesktopWarmSpawnSpec('no-such-workspace-id')).toBeNull()
+    const logged = sessionLogLines.slice(logCursor)
+    expect(logged.some(line => line.includes('Prewarm skipped: connection not admin-managed'))).toBe(true)
+    expect(logged.some(line => line.includes('Prewarm skipped: caller workspace not found'))).toBe(true)
+    // No gate may fall back to a custom-endpoint-shaped excuse: the user
+    // endpoint's refusal is the admin-managed gate, by slug-independent text.
+    expect(logged.some(line => line.includes('custom user endpoint'))).toBe(false)
   })
 
   // Kills M16: a repeated trigger must REUSE the live slot child; a

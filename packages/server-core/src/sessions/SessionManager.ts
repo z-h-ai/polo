@@ -7701,18 +7701,25 @@ export class SessionManager implements ISessionManager {
    * (buildPiSubprocessEnvironment + the shared env-override helper) for a
    * placeholder session in the caller's workspace; only session-specific
    * entries differ, and those are fingerprint-excluded. Anything that differs
-   * at send time — another project, another connection, a custom endpoint,
-   * Bedrock AWS env, an unauthorized spawn shape — simply fails the fingerprint
-   * match and takes the normal spawn path. An existing warm child for the
-   * SAME spec is kept (no kill/respawn churn on repeated mounts); the pool's
-   * TTL and app-quit dispose own its lifetime.
+   * at send time — another project, another connection, a user (non-managed)
+   * custom endpoint, Bedrock AWS env, an unauthorized spawn shape — simply
+   * fails the fingerprint match and takes the normal spawn path. An existing
+   * warm child for the SAME spec is kept (no kill/respawn churn on repeated
+   * mounts); the pool's TTL and app-quit dispose own its lifetime.
+   *
+   * POO-438 final arbitration: NO silent bail-out. Every rejection — and the
+   * reuse path — names itself in the server log, so a "never prewarmed"
+   * acceptance observation can always be attributed to a gate.
    */
   prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null): void {
     const spec = this.buildManagedDesktopWarmSpawnSpec(callerWorkspaceId)
     if (!spec) return
     // Keep the current warm child when it already matches — repeated mounts
     // of the new-conversation page must not recycle a healthy subprocess.
-    if (hasWarmPiSubprocess(spec)) return
+    if (hasWarmPiSubprocess(spec)) {
+      sessionLog.info('Managed-desktop assistant subprocess already warm; keeping it')
+      return
+    }
     const child = prewarmPiSubprocess(spec)
     // Log by return value: a failed (or refused) spawn is not "Prewarmed".
     if (!child) {
@@ -7757,9 +7764,18 @@ export class SessionManager implements ISessionManager {
    * handshake re-binds the adopted child), and AWS env is empty (Bedrock
    * sessions are excluded below AND would mismatch through
    * AWS_BEDROCK_FORCE_HTTP1 anyway).
+   *
+   * POO-438 final arbitration: the PRODUCTION managed connection IS a
+   * custom-endpoint wire shape (pi_compat + gateway openai-completions,
+   * managedBy 'admin') — so "has customEndpoint" is NOT a user-endpoint
+   * signal here and must not exclude; `managedBy === 'admin'` already is.
+   * Every null return NAMES its gate in the log (no silent skips).
    */
   private buildManagedDesktopWarmSpawnSpec(callerWorkspaceId?: string | null): WarmPiSpawnSpec | null {
-    if (!_platform) return null
+    if (!_platform) {
+      sessionLog.warn('Prewarm skipped: platform services unavailable')
+      return null
+    }
     try {
       // The workspace the new-conversation page belongs to — resolved from
       // the caller's Main-owned Workspace binding (never a renderer-supplied
@@ -7767,25 +7783,45 @@ export class SessionManager implements ISessionManager {
       const workspace = callerWorkspaceId
         ? this.getRuntimeWorkspaces().find(candidate => candidate.id === callerWorkspaceId)
         : undefined
-      if (!workspace) return null
+      if (!workspace) {
+        sessionLog.warn('Prewarm skipped: caller workspace not found')
+        return null
+      }
       // The connection a NEW session in this workspace resolves to: session
       // connection (none yet) → workspace default → global default — the
       // same resolution order resolveBackendContext applies at send time.
       const workspaceConfig = loadWorkspaceConfig(workspace.rootPath)
       const context = resolveBackendContext({ workspaceDefaultConnectionSlug: workspaceConfig?.defaults?.defaultLlmConnection })
       const connection = context.connection
-      // Managed-desktop shape only (Plan decision): admin-managed connection,
-      // Pi backend, no custom endpoint, no Bedrock (AWS env). Every excluded
-      // shape would also fail the fingerprint at claim time — this only
-      // avoids wasting the slot on a child nothing can adopt.
-      if (!connection || connection.managedBy !== 'admin') return null
-      if (context.provider !== 'pi') return null
-      if (connection.customEndpoint) return null
-      if (connection.piAuthProvider === 'amazon-bedrock') return null
+      // Managed-desktop shape only (Plan decision): admin-managed connection
+      // (a USER custom endpoint has no managedBy and is excluded here — the
+      // managed gateway connection's own customEndpoint passes, final
+      // arbitration), Pi backend, no Bedrock (AWS env). Every excluded shape
+      // would also fail the fingerprint at claim time — this only avoids
+      // wasting the slot on a child nothing can adopt.
+      if (!connection) {
+        sessionLog.warn('Prewarm skipped: no default connection resolved')
+        return null
+      }
+      if (connection.managedBy !== 'admin') {
+        sessionLog.warn('Prewarm skipped: connection not admin-managed')
+        return null
+      }
+      if (context.provider !== 'pi') {
+        sessionLog.warn('Prewarm skipped: backend provider is not pi')
+        return null
+      }
+      if (connection.piAuthProvider === 'amazon-bedrock') {
+        sessionLog.warn('Prewarm skipped: Bedrock provider (AWS env never matches a warm child)')
+        return null
+      }
       const miniModel = getMiniModel(connection) ?? connection.defaultModel
       const resolvedPaths = resolveBackendRuntimePaths(buildBackendHostRuntimeContext())
       const piServerPath = resolvedPaths.piServerPath
-      if (!piServerPath) return null
+      if (!piServerPath) {
+        sessionLog.warn('Prewarm skipped: pi server runtime path unavailable')
+        return null
+      }
       // The resolver guarantees nodeRuntimePath (host override → bundled bun
       // → current executable) — no caller-side fallback.
       const nodePath = resolvedPaths.nodeRuntimePath
@@ -7822,7 +7858,10 @@ export class SessionManager implements ISessionManager {
         profile: WARM_PI_PROFILE_MANAGED_DESKTOP,
       }
     } catch {
-      // Unresolvable runtime paths — no prewarm; sends take the cold path.
+      // Unresolvable runtime paths / unreadable workspace config — no
+      // prewarm; sends take the cold path. The error itself is never logged:
+      // its message may carry filesystem paths.
+      sessionLog.warn('Prewarm skipped: spawn spec construction failed')
       return null
     }
   }

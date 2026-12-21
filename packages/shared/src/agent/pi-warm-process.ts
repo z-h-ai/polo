@@ -174,6 +174,20 @@ export function hasWarmPiSubprocess(spec: WarmPiSpawnSpec): boolean {
 }
 
 /**
+ * POO-438 final arbitration (de-silencing): whether the slot currently holds
+ * a LIVE child whose fingerprint does NOT match this spec — a differently
+ * shaped warm child occupies the single slot. Read-only diagnostic probe for
+ * the adopter (pi-agent): an EMPTY slot and a slot held by another shape are
+ * different refusal reasons on `agent_warm_adopted`. Never a claim; the
+ * mismatched child stays put for its own shape.
+ */
+export function hasMismatchedWarmPiSubprocess(spec: WarmPiSpawnSpec): boolean {
+  return slot !== null
+    && slot.fingerprint !== computeWarmPiFingerprint(spec)
+    && isChildAlive(slot.child);
+}
+
+/**
  * Test-only probe (the M14 pin): whether the live slot's TTL timer is
  * unref'd — i.e. never holds the host's event loop open for the pool's
  * 10-minute lifetime. Null when the slot is empty. A process-level probe

@@ -162,9 +162,10 @@ import { createClaudeContext, type SessionToolContext } from './claude-context.t
 // POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
 import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
 // POO-438: managed-desktop spawns may adopt the prewarmed subprocess; the
-// adoption outcome lands in the diagnostic log as a boolean-only mark.
+// adoption outcome lands in the diagnostic log — a boolean plus, since the
+// final arbitration, a fixed `reason` token for every refusal/fallback.
 import { writeDiagEvent } from '../diagnostics/diag-log.ts';
-import { acquirePiSubprocess, WARM_PI_PROFILE_MANAGED_DESKTOP } from './pi-warm-process.ts';
+import { acquirePiSubprocess, hasMismatchedWarmPiSubprocess, WARM_PI_PROFILE_MANAGED_DESKTOP } from './pi-warm-process.ts';
 import { getPermissionModeDiagnostics } from './mode-manager.ts';
 
 // POO-349 U2b: context-on-demand gating. The interceptor-support predicate
@@ -218,6 +219,38 @@ import { saveBinaryResponse } from '../utils/binary-detection.ts';
 // API does the current model speak?).
 import { getModels } from '@mariozechner/pi-ai';
 import type { KnownProvider } from '@mariozechner/pi-ai';
+
+// ============================================================
+// POO-438 — the warm-adoption refusal vocabulary (final arbitration)
+// ============================================================
+
+/**
+ * Why a send's spawn did NOT end up on the prewarmed managed-desktop child
+ * (the `reason` of the `agent_warm_adopted` diag record). Fixed machine
+ * tokens only — never free text, never a path or a fingerprint (privacy
+ * posture unchanged; orchestrator-approved enum). A TRUE adoption carries no
+ * `reason` field at all.
+ *
+ *   - unauthorized         — the spawn had no explicit
+ *                            mayAdoptWarmPiSubprocess authorization (or was
+ *                            CLI-scoped, which never adopts);
+ *   - custom_endpoint      — a USER custom endpoint (no managed billing):
+ *                            never adopts the pooled child;
+ *   - bedrock              — a Bedrock provider: its AWS env can never
+ *                            match the pooled child;
+ *   - no_warm_child        — the pool was empty when this spawn asked;
+ *   - fingerprint_mismatch — the pool held a live child for a DIFFERENT
+ *                            spawn shape (kept for its own profile);
+ *   - handshake_failed     — an adopted child failed its init handshake;
+ *                            the send cold-started its fallback.
+ */
+export type AgentWarmAdoptedReason =
+  | 'unauthorized'
+  | 'custom_endpoint'
+  | 'bedrock'
+  | 'no_warm_child'
+  | 'fingerprint_mismatch'
+  | 'handshake_failed';
 
 // ============================================================
 // POO-349 U2b — pure on-demand helpers (exported for unit tests)
@@ -1116,18 +1149,32 @@ export class PiAgent extends BaseAgent {
     // marker (mayAdoptWarmPiSubprocess — set only by the interactive
     // managed-desktop session construction; never inferred from shapes like
     // managedBilling, per the POO-438 review) plus the spawn shape: never
-    // CLI-scoped, never custom-endpoint, never Bedrock (AWS env). The
-    // prewarmed child's fingerprint (profile + cwd + nodePath/args/env minus
-    // POLO_AI_SESSION_DIR) must match — cwd guards Bun's startup-time
-    // .env/bunfig.toml loading. Anything else — or nothing prewarmed —
-    // takes the exact pre-existing spawn path below: zero regression. The
-    // adopted child receives the SAME `init` message as a fresh one (its
-    // session dir was a placeholder and is re-bound by the init handshake),
-    // so nothing downstream can tell the difference.
-    const warmProfile = (this.config.mayAdoptWarmPiSubprocess
-      && !invocationScoped
-      && !isCustomEndpointMode
-      && runtime.piAuthProvider !== 'amazon-bedrock')
+    // CLI-scoped, never a USER custom endpoint, never Bedrock (AWS env).
+    // POO-438 final arbitration: the PRODUCTION managed connection IS a
+    // custom-endpoint wire shape (the admin gateway, openai-completions) —
+    // with managedBilling present it adopts like any other managed session.
+    // Nothing leaks: the prewarmed child's env carries no credentials
+    // (stripCredentialEnv), and the endpoint and key reach the child only in
+    // the `init` message below. The prewarmed child's fingerprint (profile +
+    // cwd + nodePath/args/env minus POLO_AI_SESSION_DIR) must match — cwd
+    // guards Bun's startup-time .env/bunfig.toml loading. Anything else — or
+    // nothing prewarmed — takes the exact pre-existing spawn path below: zero
+    // regression. The adopted child receives the SAME `init` message as a
+    // fresh one (its session dir was a placeholder and is re-bound by the
+    // init handshake), so nothing downstream can tell the difference.
+    let warmAdoptionRefusal: AgentWarmAdoptedReason | null;
+    if (!this.config.mayAdoptWarmPiSubprocess || invocationScoped) {
+      warmAdoptionRefusal = 'unauthorized';
+    } else if (isCustomEndpointMode && !this.config.managedBilling) {
+      // A user's own endpoint never adopts (the managed gateway endpoint,
+      // authorized via managedBilling, does — see above).
+      warmAdoptionRefusal = 'custom_endpoint';
+    } else if (runtime.piAuthProvider === 'amazon-bedrock') {
+      warmAdoptionRefusal = 'bedrock';
+    } else {
+      warmAdoptionRefusal = null;
+    }
+    const warmProfile = warmAdoptionRefusal === null
       ? WARM_PI_PROFILE_MANAGED_DESKTOP
       : null;
     // Set up ready promise BEFORE spawning — a child that dies within the
@@ -1139,6 +1186,13 @@ export class PiAgent extends BaseAgent {
     const warmChild = warmProfile
       ? acquirePiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile })
       : null;
+    if (warmProfile && !warmChild) {
+      // An authorized, eligible spawn found no child to adopt. An EMPTY slot
+      // and a slot held by another shape are different diagnoses — say which.
+      warmAdoptionRefusal = hasMismatchedWarmPiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile })
+        ? 'fingerprint_mismatch'
+        : 'no_warm_child';
+    }
     let child: ChildProcess = warmChild ?? spawn(nodePath, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1247,10 +1301,28 @@ export class PiAgent extends BaseAgent {
       }
     }
 
-    // POO-438 acceptance mark — boolean only, written ONCE per spawn with the
-    // FINAL outcome: did this send's agent actually START on the prewarmed
-    // child (true) or on a fresh spawn (claim refused / fallback cold start)?
-    writeDiagEvent({ event: 'agent_warm_adopted', adopted: warmChild !== null && this.subprocess === warmChild });
+    // POO-438 acceptance mark, written ONCE per spawn with the FINAL outcome:
+    // did this send's agent actually START on the prewarmed child (true) or
+    // on a fresh spawn (claim refused / fallback cold start)? A refusal or
+    // fallback carries its fixed `reason` token (final arbitration — the
+    // enum above); a true adoption carries no reason field at all.
+    const warmAdopted = warmChild !== null && this.subprocess === warmChild;
+    const warmAdoptedReason: AgentWarmAdoptedReason | null = warmAdopted
+      ? null
+      : warmProfile === null
+        // Spawn-shape refusal at the gate above.
+        ? (warmAdoptionRefusal ?? 'unauthorized')
+        : warmChild === null
+          // Pool had nothing to hand over.
+          ? (warmAdoptionRefusal ?? 'no_warm_child')
+          // An acquired child that failed its handshake — the fallback below
+          // cold-started instead.
+          : 'handshake_failed';
+    writeDiagEvent({
+      event: 'agent_warm_adopted',
+      adopted: warmAdopted,
+      ...(warmAdoptedReason ? { reason: warmAdoptedReason } : {}),
+    });
     this.debug('Pi subprocess is ready');
 
     // Ensure auto-compaction is explicitly enabled for embedded sessions.

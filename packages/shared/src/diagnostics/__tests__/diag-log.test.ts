@@ -289,6 +289,32 @@ describe('diagnostic log writer (OBS-LOG-01)', () => {
     expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 
+  it('persists agent_warm_adopted with the outcome and the fixed reason token only (POO-438)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // A true adoption carries NO reason — the reason enum is refusal-only.
+    writeDiagEvent({ event: 'agent_warm_adopted', adopted: true });
+    writeDiagEvent({ event: 'agent_warm_adopted', adopted: false, reason: 'fingerprint_mismatch' });
+    // Not whitelisted: anything beyond `adopted` + the fixed `reason` token —
+    // the slot fingerprint, the cwd, a free-text excuse, a secret by mistake.
+    writeDiagEvent({
+      event: 'agent_warm_adopted',
+      adopted: false,
+      reason: 'no_warm_child',
+      fingerprint: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b822cd15d6c15b0f00a08',
+      cwd: '/Users/alice/Projects/secret-roadmap',
+      detail: `Bearer ${knownSecrets.accessToken}`,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toEqual([
+      { ts: expect.any(String), event: 'agent_warm_adopted', adopted: true },
+      { ts: expect.any(String), event: 'agent_warm_adopted', adopted: false, reason: 'fingerprint_mismatch' },
+      { ts: expect.any(String), event: 'agent_warm_adopted', adopted: false, reason: 'no_warm_child' },
+    ]);
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
   it('persists admin_client_identity_rejected with its reason category only (POO-224 K5)', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });

@@ -185,8 +185,12 @@ const EVENT_FIELDS = {
   timing_upload_rejected: ['accepted', 'rejected'],
   // POO-438: whether a managed-desktop send's agent started on the prewarmed
   // assistant subprocess (`adopted: true`) or fell back to a fresh spawn
-  // (`adopted: false`). Boolean only — no paths, no fingerprints.
-  agent_warm_adopted: ['adopted'],
+  // (`adopted: false`). Boolean only — no paths, no fingerprints. Final
+  // arbitration: `reason` is a FIXED machine token for a refusal or fallback,
+  // declared by PiAgent's AgentWarmAdoptedReason — unauthorized |
+  // custom_endpoint | bedrock | no_warm_child | fingerprint_mismatch |
+  // handshake_failed. A true adoption carries no `reason` field at all.
+  agent_warm_adopted: ['adopted', 'reason'],
 } as const;
 
 /**

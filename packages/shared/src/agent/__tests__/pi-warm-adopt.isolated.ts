@@ -7,14 +7,22 @@
  * Pins (review findings + surviving mutations):
  *   - an AUTHORIZED managed-desktop spawn adopts a fingerprint-matching warm
  *     child, sends `init` ON it, and reports agent_warm_adopted: true
- *     (the SND-01 mechanism, killed-by-review HIGH is now impossible again);
+ *     (the SND-01 mechanism, killed-by-review HIGH is now impossible again).
+ *     The agent config is the PRODUCTION managed shape (final arbitration):
+ *     a gateway customEndpoint runtime + managedBilling — the wire shape
+ *     Polo Admin actually syncs — and it MUST adopt;
  *   - a spawn WITHOUT the explicit mayAdoptWarmPiSubprocess authorization
  *     never claims — even a fingerprint-perfect slot stays untouched
- *     (kills M9) — and reports adopted: false (kills M17's always-true);
+ *     (kills M9) — and reports adopted: false, reason: unauthorized
+ *     (kills M17's always-true);
  *   - an adopted child whose handshake FAILS (silent stub + the shortened
  *     init bound) is killed and cold-started exactly once — the send
  *     completes on a fresh child (SND-03, review medium), reports adopted:
- *     false (final outcome);
+ *     false, reason: handshake_failed (final outcome);
+ *   - a USER custom endpoint (no managedBilling) never claims — adopted:
+ *     false, reason: custom_endpoint;
+ *   - a slot held by a DIFFERENT-fingerprint child is not claimed — reason:
+ *     fingerprint_mismatch — and an EMPTY pool reports reason: no_warm_child;
  *   - a teardown (disposeForRestart / destroy) landing DURING the adopted
  *     handshake never cold-restarts: the child is killed, no second child
  *     appears, no prompt is sent and the send rejects (re-review must-fix 1);
@@ -49,6 +57,14 @@ import type { BackendConfig } from '../backend/types.ts'
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'warm-adopt-agent-')))
 const SESSION_DIR = join(ROOT, 'sessions', 'sess-1')
 const ENV_OVERRIDES = { POLO_AI_WORKSPACE_PATH: ROOT, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'unit-mini-model' }
+// POO-438 final arbitration: the PRODUCTION managed runtime shape — a gateway
+// customEndpoint (openai-completions against the admin gateway). The managed
+// connection that production actually syncs is this shape, so the adoption
+// tests must drive it, not a shape that never exists in production.
+const GATEWAY_RUNTIME = {
+  customEndpoint: { api: 'openai-completions' } as const,
+  baseUrl: 'https://gateway.fixture.invalid/v1',
+}
 
 /** JSONL stub that answers every init with ready (and auto-compaction pings). */
 const READY_SERVER = join(ROOT, 'ready-server.js')
@@ -121,25 +137,32 @@ function diagCursor(): number {
 }
 
 /** The agent_warm_adopted records written SINCE the cursor — this test's own. */
-function warmAdoptedSince(cursor: number): Array<{ adopted: boolean | undefined }> {
+function warmAdoptedSince(cursor: number): Array<{ adopted: boolean | undefined; reason?: string }> {
   return diagRecords
     .slice(cursor)
     .filter(record => record.event === 'agent_warm_adopted')
-    .map(record => ({ adopted: record.adopted as boolean | undefined }))
+    .map(record => ({
+      adopted: record.adopted as boolean | undefined,
+      ...(record.reason !== undefined ? { reason: record.reason as string } : {}),
+    }))
 }
 
 function makeAgentConfig(stubScript: string, overrides: Partial<BackendConfig> = {}): BackendConfig {
   return {
     provider: 'pi',
+    // The production managed connection is pi_compat + api_key_with_endpoint.
+    providerType: 'pi_compat',
+    authType: 'api_key_with_endpoint',
     workspace: { id: 'ws-unit', name: 'Warm Adopt', rootPath: ROOT } as never,
     session: { id: 'sess-1', workspaceRootPath: ROOT, createdAt: Date.now(), lastUsedAt: Date.now() } as never,
     sessionDir: SESSION_DIR,
     envOverrides: ENV_OVERRIDES,
-    // Admin-managed billing shape: stripCredentialEnv true at spawn time.
+    // Admin-managed billing shape: stripCredentialEnv true at spawn time, and
+    // the adopt gate's managed-gateway authorization context.
     managedBilling: {} as never,
     mayAdoptWarmPiSubprocess: true,
     isHeadless: true,
-    runtime: { paths: { node: process.execPath, piServer: stubScript } },
+    runtime: { paths: { node: process.execPath, piServer: stubScript }, ...GATEWAY_RUNTIME },
     ...overrides,
   }
 }
@@ -202,6 +225,20 @@ function probeLines(probePath: string): Array<Record<string, unknown>> {
 }
 
 /**
+ * Poll the stub child's captured stdin until the `init` line has REACHED it
+ * (generous cap). The mid-handshake teardown scenarios must tear down AFTER
+ * the handshake is provably pending — a fixed sleep raced the spawn on
+ * loaded machines and could land before the init was even sent.
+ */
+async function waitForInitLine(probePath: string): Promise<void> {
+  const deadline = Date.now() + 10_000
+  while (!probeLines(probePath).some(msg => msg.type === 'init')) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for the init line on the stub child')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+/**
  * POO-438 (re-review must-fix 1): drive the PUBLIC `chat()` on a silent
  * prewarmed child and tear the runtime down MID-HANDSHAKE — via
  * `disposeForRestart()` (session close/delete/refresh) or `destroy()`.
@@ -241,8 +278,10 @@ async function teardownMidHandshake(mode: 'dispose' | 'destroy'): Promise<void> 
       }
     })()
     // The adopted child is silent on init: the handshake is PENDING here.
-    // Tear the runtime down mid-handshake (well inside the 5s bound).
-    await new Promise(resolve => setTimeout(resolve, 250))
+    // Wait until the init line has actually REACHED the adopted child, then
+    // tear the runtime down mid-handshake (well inside the 5s bound) — the
+    // TEARDOWN, never the init bound, must be what ends the handshake.
+    await waitForInitLine(probe)
     expect(chatError).toBeNull()
     if (mode === 'dispose') await agent.disposeForRestart()
     else agent.destroy()
@@ -286,7 +325,7 @@ afterAll(() => {
 })
 
 describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assistant', () => {
-  it('an authorized spawn ADOPTS the warm child, sends init on it, and reports adopted:true', async () => {
+  it('an authorized PRODUCTION-SHAPE (managed gateway customEndpoint) spawn ADOPTS the warm child, sends init on it, and reports adopted:true', async () => {
     const diagStart = diagCursor()
     const probe = join(ROOT, "probe-adopt.log")
     process.env.WARM_ADOPT_PROBE = probe
@@ -301,7 +340,8 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       expect(hasWarmPiSubprocess(spec)).toBe(false)
       // init reached the stub through the adopted child's stdin.
       expect(probeLines(probe).some(msg => msg.type === 'init')).toBe(true)
-      // The acceptance mark: started on the prewarmed child.
+      // The acceptance mark: started on the prewarmed child. A true adoption
+      // carries NO reason — the reason enum is refusal-only.
       expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: true }])
     } finally {
       delete process.env.WARM_ADOPT_PROBE
@@ -326,7 +366,115 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       // …and the warm child is untouched: alive and still in the slot.
       expect(isExited(warmChild!)).toBe(false)
       expect(hasWarmPiSubprocess(spec)).toBe(true)
-      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false }])
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'unauthorized' }])
+    } finally {
+      agent.destroy()
+    }
+  })
+
+  // Final arbitration: a USER custom endpoint (the same wire shape but NO
+  // managedBilling) never claims a pooled child — the refusal is diagnosed,
+  // not silent.
+  it("a USER custom endpoint (no managedBilling) never claims a matching slot (adopted:false, custom_endpoint)", async () => {
+    const diagStart = diagCursor()
+    const spec = warmSpec(READY_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    const agent = await spawnAndWait(makeAgentConfig(READY_SERVER, { managedBilling: undefined }))
+    try {
+      const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess }).subprocess
+      // Cold child served the spawn; the warm child is untouched.
+      expect(subprocess).not.toBe(warmChild)
+      expect(isExited(warmChild!)).toBe(false)
+      expect(hasWarmPiSubprocess(spec)).toBe(true)
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'custom_endpoint' }])
+    } finally {
+      agent.destroy()
+    }
+  })
+
+  // POO-438 (final review suggestion 4): pin the remaining PiAgent-layer
+  // refusal branches BY NAME, in the reviewer's R9c/R9d probe shapes.
+  // A BEDROCK runtime (iam credentials, AWS env) never adopts — even in the
+  // fully authorized managed shape; the reason enum says `bedrock`.
+  it("a BEDROCK runtime never claims a matching slot (adopted:false, bedrock)", async () => {
+    const diagStart = diagCursor()
+    const spec = warmSpec(READY_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    // The production Bedrock runtime shape (providerType pi + iam_credentials
+    // at the connection): piAuthProvider amazon-bedrock, no gateway endpoint.
+    const agent = await spawnAndWait(makeAgentConfig(READY_SERVER, {
+      runtime: { paths: { node: process.execPath, piServer: READY_SERVER }, piAuthProvider: 'amazon-bedrock' },
+    }))
+    try {
+      const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess }).subprocess
+      // Cold child served the spawn; the warm child is untouched.
+      expect(subprocess).not.toBe(warmChild)
+      expect(isExited(warmChild!)).toBe(false)
+      expect(hasWarmPiSubprocess(spec)).toBe(true)
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'bedrock' }])
+    } finally {
+      agent.destroy()
+    }
+  })
+
+  // A CLI-scoped runtime (sessionStorage.owner === 'cli') is unauthorized even
+  // when EVERY other shape would qualify: the CLI one-shot's subprocesses run
+  // in another process from this pool. Pins the `|| invocationScoped` half of
+  // the gate's first branch (its `!mayAdoptWarmPiSubprocess` half is pinned
+  // by the never-authorized test above).
+  it("a CLI-scoped (invocationScoped) spawn never claims a matching slot (adopted:false, unauthorized)", async () => {
+    const diagStart = diagCursor()
+    const spec = warmSpec(READY_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    const agent = await spawnAndWait(makeAgentConfig(READY_SERVER, {
+      // The CLI runtime's rooted storage: owner 'cli' flips the gate's
+      // invocationScoped half while the shape stays fully authorized.
+      sessionStorage: {
+        owner: 'cli',
+        getSessionPath: (rootPath: string, sessionId: string) => join(rootPath, sessionId),
+        getPlansPath: (rootPath: string, sessionId: string) => join(rootPath, sessionId, 'plans'),
+        getDataPath: (rootPath: string, sessionId: string) => join(rootPath, sessionId, 'data'),
+      } as unknown as BackendConfig['sessionStorage'],
+    }))
+    try {
+      const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess }).subprocess
+      // Cold child served the spawn; the warm child is untouched.
+      expect(subprocess).not.toBe(warmChild)
+      expect(isExited(warmChild!)).toBe(false)
+      expect(hasWarmPiSubprocess(spec)).toBe(true)
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'unauthorized' }])
+    } finally {
+      agent.destroy()
+    }
+  })
+
+  // Final arbitration: a slot held by a DIFFERENT-fingerprint child is a
+  // distinct diagnosis from an empty pool — both cold-start, but the reason
+  // says which one happened.
+  it("a slot held by a DIFFERENT-fingerprint child is not claimed (adopted:false, fingerprint_mismatch)", async () => {
+    const diagStart = diagCursor()
+    const spec = warmSpec(READY_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    // The same spawn shape except the connection-derived mini model — the
+    // fingerprint (env) splits, so the pool refuses the handover.
+    const agent = await spawnAndWait(makeAgentConfig(READY_SERVER, {
+      envOverrides: { ...ENV_OVERRIDES, ANTHROPIC_DEFAULT_HAIKU_MODEL: 'other-connection-mini-model' },
+    }))
+    try {
+      const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess }).subprocess
+      expect(subprocess).not.toBe(warmChild)
+      // The mismatched warm child STAYS in the slot for its own shape.
+      expect(isExited(warmChild!)).toBe(false)
+      expect(hasWarmPiSubprocess(spec)).toBe(true)
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'fingerprint_mismatch' }])
     } finally {
       agent.destroy()
     }
@@ -346,8 +494,10 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
     expect(warmChild).not.toBeNull()
 
     const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
-    // Shorten the init bound so the wedged warm child is detected fast.
-    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 800
+    // Shorten the init bound so the wedged warm child is detected fast —
+    // generous enough to survive a loaded machine, still far under the
+    // default 25s.
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 2_000
     let agent: PiAgent | null = null
     try {
       agent = await spawnAndWait(makeAgentConfig(SILENT_FIRST_SERVER))
@@ -362,7 +512,7 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(2)
       expect(probeLines(probe).some(msg => msg.type === 'set_auto_compaction')).toBe(true)
       // Final-outcome diagnostic: this send did NOT end up on the warm child.
-      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false }])
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'handshake_failed' }])
     } finally {
       PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = previousBound
       delete process.env.WARM_ADOPT_PROBE
@@ -434,8 +584,10 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
         }
       })()
       // The adopted child is silent on init: the handshake is PENDING here.
-      // Tear the runtime down mid-handshake (well inside the 5s bound).
-      await new Promise(resolve => setTimeout(resolve, 250))
+      // Wait until the init line has actually REACHED the adopted child, then
+      // tear the runtime down mid-handshake (well inside the 5s bound) — the
+      // TEARDOWN, never the init bound, must be what ends the handshake.
+      await waitForInitLine(probe)
       expect(chatError).toBeNull()
       if (mode === 'dispose') await agent.disposeForRestart()
       else agent.destroy()
@@ -483,8 +635,9 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
     process.env.WARM_ADOPT_MARKER = marker
     const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
     // Attempt 1 (cold spawn, no marker → silent) hits the bound; the retry
-    // child sees the marker and answers — the turn completes on it.
-    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 400
+    // child sees the marker and answers — the turn completes on it. The
+    // bound is generous (loaded machines) but still far under the default.
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 1_500
     const agent = new PiAgent(makeAgentConfig(SILENT_FIRST_SERVER, {
       session: {
         id: 'sess-1',
@@ -538,8 +691,9 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
 
     const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
     // Short bound: BOTH handshakes (adopted, then the cold fallback) must hit
-    // the timeout fast — the scenario is two wedged children in a row.
-    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 400
+    // the timeout — the scenario is two wedged children in a row. Generous
+    // enough for a loaded machine, still far under the default 25s.
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 1_500
     const agent = new PiAgent(makeAgentConfig(SILENT_ALWAYS_SERVER))
     stubCredentials(agent)
     try {
@@ -573,7 +727,7 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
     try {
       const subprocess = (agent as unknown as { subprocess: import('node:child_process').ChildProcess | null }).subprocess
       expect(subprocess).not.toBeNull()
-      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false }])
+      expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'no_warm_child' }])
     } finally {
       agent.destroy()
     }
