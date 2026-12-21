@@ -1422,8 +1422,10 @@ function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnCo
   let forwardedEvent: OutboundAgentEvent = event;
 
   // POO-439: message_update no longer carries the full partial-message
-  // snapshot (it grew with every delta — long replies re-shipped their
-  // whole text per event). Only `assistantMessageEvent` is forwarded; see
+  // snapshot, the per-event `assistantMessageEvent.partial`, nor the
+  // `*_end` events' whole-block `content` (the first re-shipped the whole
+  // text per delta; the last is one shot per content block). The change
+  // fields reach consumers via `assistantMessageEvent`; see
   // event-forwarding.ts for the consumer search behind this.
   if (event.type === 'message_update') {
     forwardedEvent = stripMessageSnapshot(event as Record<string, unknown>) as unknown as OutboundAgentEvent;

@@ -82,4 +82,14 @@ describe('POO-439 message_update forwarding without the full-message snapshots',
     const wiring = /if \(event\.type === 'message_update'\) \{\s*\n\s*forwardedEvent = stripMessageSnapshot\(event as Record<string, unknown>\) as unknown as OutboundAgentEvent;/
     expect(wiring.test(SESSION_SERVER_SOURCE)).toBe(true)
   })
+
+  it('text_end events also shed the whole-block content (POO-439 review round 2)', () => {
+    const bigContent = 'x'.repeat(6000)
+    const forwarded = stripMessageSnapshot({
+      type: 'message_update',
+      message: { id: 'm2', role: 'assistant', stopReason: null, content: [{ type: 'text', text: bigContent }] },
+      assistantMessageEvent: { type: 'text_end', contentIndex: 0, content: bigContent },
+    } as never) as { assistantMessageEvent: Record<string, unknown> }
+    expect(forwarded.assistantMessageEvent).toEqual({ type: 'text_end', contentIndex: 0 })
+  })
 })

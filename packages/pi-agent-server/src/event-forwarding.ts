@@ -28,8 +28,13 @@ export function stripMessageSnapshot<T extends Record<string, unknown>>(event: T
   // change fields through the record view.
   const deltaFields = deltaOnly as Record<string, unknown>;
   const assistantMessageEvent = deltaFields.assistantMessageEvent as Record<string, unknown> | undefined;
-  if (assistantMessageEvent && typeof assistantMessageEvent === 'object' && 'partial' in assistantMessageEvent) {
-    const { partial: _partialMessageSnapshot, ...changeFields } = assistantMessageEvent;
+  if (assistantMessageEvent && typeof assistantMessageEvent === 'object') {
+    // pi-ai's incremental events also carry `partial` (the whole AssistantMessage
+    // so far) — grows with every delta; `*_end` events carry `content` (the whole
+    // block's text — one shot per content block, 34% of the stripped volume on a
+    // 60-segment reply). No consumer reads either (pi-event-adapter.ts and
+    // app-sdk-session.ts read only type/contentIndex/delta); strip both.
+    const { partial: _partialMessageSnapshot, content: _endContent, ...changeFields } = assistantMessageEvent as Record<string, unknown> & { partial?: unknown; content?: unknown };
     deltaFields.assistantMessageEvent = changeFields;
   }
   return deltaFields;

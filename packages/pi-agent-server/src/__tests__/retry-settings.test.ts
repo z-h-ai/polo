@@ -73,7 +73,7 @@ describe('POO-439 model-call retry convergence', () => {
     mkdirSync(agentDir, { recursive: true })
     return { cwd, agentDir }
   }
-  afterEach(() => { rmSync(tmpRoot, { recursive: true, force: true }) })
+  afterEach(() => { if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true }) })
 
   it('documents the stacking that exists WITHOUT the pinned policy (the multiplication)', () => {
     // What createAgentSession does today when Polo passes no settingsManager:
