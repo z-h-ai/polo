@@ -174,6 +174,18 @@ export function hasWarmPiSubprocess(spec: WarmPiSpawnSpec): boolean {
 }
 
 /**
+ * Test-only probe (the M14 pin): whether the live slot's TTL timer is
+ * unref'd — i.e. never holds the host's event loop open for the pool's
+ * 10-minute lifetime. Null when the slot is empty. A process-level probe
+ * cannot observe this: while the warm child lives, its stdio pipes keep the
+ * loop alive regardless of the timer's ref state.
+ */
+export function warmPiSlotTtlTimerIsUnrefForTests(): boolean | null {
+  if (!slot) return null;
+  return slot.ttlTimer.hasRef?.() === false;
+}
+
+/**
  * Adopt the warm child when the spec's fingerprint matches. The slot is
  * cleared on handover (exactly-once); a mismatch returns null and leaves the
  * decision (keep retrying later / spawn fresh) to the caller. A mismatched
