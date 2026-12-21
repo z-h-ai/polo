@@ -577,6 +577,12 @@ export const RPC_CHANNELS = {
     // project folder (Agent `original:true` reads and the 「下载到本机」 menu
     // action share this channel). LOCAL_ONLY like the rest of the pc block.
     FETCH_PROJECT_FILE: 'pc:fetchProjectFile',
+    // POO-450 U3 (POL-403): the asset edit lease ("正在编辑" marker) — acquire
+    // / renew / release ride the device's trusted Admin session like every pc
+    // channel. The structured outcome (held / held-by-other / unavailable /
+    // forbidden / released) carries the backend's downgrade so the renderer
+    // never branches on HTTP codes. LOCAL_ONLY like the rest of the pc block.
+    EDIT_LEASE: 'pc:editLease',
   },
   // Enterprise Project Skills (POO-253): team-collaborative skills scoped to a
   // Project plus per-account personal enablement switches and chat draft events.

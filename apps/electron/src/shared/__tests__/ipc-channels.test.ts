@@ -355,6 +355,7 @@ const EXPECTED_CHANNELS: string[] = [
   "pc:createEntry",
   "pc:deleteEntry",
   "pc:downloadAsset",
+  "pc:editLease",
   "pc:fetchProjectFile",
   "pc:getAsset",
   "pc:getDigest",

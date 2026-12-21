@@ -1689,6 +1689,10 @@ export interface ElectronAPI {
   pcGetSummary(input: import('@polo-ai/shared/protocol').PcGetSummaryInput): Promise<import('@polo-ai/shared/protocol').PcSummaryResponse>
   pcListAssets(input: import('@polo-ai/shared/protocol').PcListAssetsInput): Promise<import('@polo-ai/shared/protocol').PcAssetListResponse>
   pcGetAsset(input: import('@polo-ai/shared/protocol').PcGetAssetInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
+  // POO-450 U3 (POL-403): the edit lease commands answer the STRUCTURED
+  // outcome (held / held-by-other / unavailable / forbidden / released) —
+  // downgrades ride the return value, never a throw with details.
+  pcEditLease(input: import('@polo-ai/shared/protocol').PcEditLeaseInput): Promise<import('@polo-ai/shared/protocol').PcEditLeaseResult>
   pcUploadFile(input: import('@polo-ai/shared/protocol').PcUploadFileInput): Promise<import('@polo-ai/shared/protocol').PcCompleteUploadResponse>
   // POO-385: the upload engine — ONE streamed size+sha256 pass in the MAIN
   // process (the renderer never whole-reads a file to hash it), a cancel for

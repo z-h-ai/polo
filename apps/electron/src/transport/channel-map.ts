@@ -472,6 +472,10 @@ export const CHANNEL_MAP = {
   // POO-261 C6: fetch ONE file's current version into the on-device project
   // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
+  // POO-450 U3 (POL-403): the edit lease commands — the structured outcome
+  // rides the return value; invokeCoded keeps the exceptional pc_* throws
+  // (signin/validation) classable on the renderer side.
+  pcEditLease: invokeCoded(RPC_CHANNELS.projectContext.EDIT_LEASE),
 
   // POO-332: chat-side transfer controls (upload_project_files jobs) —
   // accept-and-return (`started`/`not_found`/`not_running`); the structured

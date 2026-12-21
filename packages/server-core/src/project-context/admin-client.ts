@@ -17,6 +17,8 @@ import type {
   PcDeleteEntryInput,
   PcDigestResponse,
   PcDownloadResponse,
+  PcEditLeaseReleaseResponse,
+  PcEditLeaseResponse,
   PcEntryMutationResponse,
   PcEntryRevisionInput,
   PcEntryVersionResponse,
@@ -84,7 +86,17 @@ export interface ProjectContextAdmin {
     limit?: number
     cursor?: string
   }): Promise<{ assets: PcMutationResponse['asset'][]; nextCursor?: string; canManage: boolean }>
-  getAsset(productSpaceId: string, projectId: string, assetId: string): Promise<PcMutationResponse>
+  /** POO-450 U3 (POL-403): `includeEditLease` rides the optional query
+   * parameter — the response is the frozen shape plus `editLease` (present
+   * only when the parameter rode the request). */
+  getAsset(productSpaceId: string, projectId: string, assetId: string, options?: { includeEditLease?: boolean }): Promise<PcMutationResponse>
+  /** POO-450 U3 (POL-403): the edit lease commands — acquire / renew answer
+   * `{ lease }`, release answers `{ released }` (idempotent false when nothing
+   * of ours was held). A 409 refusal surfaces as AdminError
+   * `pc_edit_lease_held` with the valid holder in `details.editLease`. */
+  acquireEditLease(productSpaceId: string, projectId: string, assetId: string): Promise<PcEditLeaseResponse>
+  renewEditLease(productSpaceId: string, projectId: string, assetId: string): Promise<PcEditLeaseResponse>
+  releaseEditLease(productSpaceId: string, projectId: string, assetId: string): Promise<PcEditLeaseReleaseResponse>
   createAsset(productSpaceId: string, projectId: string, input: PcCreateAssetInput): Promise<PcUploadGrantResponse>
   createUpload(productSpaceId: string, projectId: string, assetId: string, input: PcCreateUploadInput): Promise<PcUploadGrantResponse>
   completeUpload(productSpaceId: string, projectId: string, assetId: string, uploadId: string): Promise<PcCompleteUploadResponse>
@@ -231,9 +243,19 @@ export function getProjectContextAdmin(): ProjectContextAdmin {
     listAssets: (productSpaceId, projectId, listQuery) =>
       withAdmin((client, token) =>
         client.listProjectContextAssets(token, productSpaceId, projectId, listQuery)),
-    getAsset: (productSpaceId, projectId, assetId) =>
+    getAsset: (productSpaceId, projectId, assetId, options) =>
       withAdmin((client, token) =>
-        client.getProjectContextAsset(token, productSpaceId, projectId, assetId)),
+        client.getProjectContextAsset(token, productSpaceId, projectId, assetId, options)),
+    // POO-450 U3 (POL-403): the edit lease commands, passthrough verbatim.
+    acquireEditLease: (productSpaceId, projectId, assetId) =>
+      withAdmin((client, token) =>
+        client.acquireProjectContextEditLease(token, productSpaceId, projectId, assetId)),
+    renewEditLease: (productSpaceId, projectId, assetId) =>
+      withAdmin((client, token) =>
+        client.renewProjectContextEditLease(token, productSpaceId, projectId, assetId)),
+    releaseEditLease: (productSpaceId, projectId, assetId) =>
+      withAdmin((client, token) =>
+        client.releaseProjectContextEditLease(token, productSpaceId, projectId, assetId)),
     createAsset: (productSpaceId, projectId, input) =>
       withAdmin((client, token) =>
         client.createProjectContextAsset(token, productSpaceId, projectId, input)),

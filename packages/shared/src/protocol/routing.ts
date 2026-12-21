@@ -152,6 +152,12 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // never supplies a path component, so it can never be workspace-routable.
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
 
+  // POO-450 U3 — the asset edit lease commands (acquire/renew/release). The
+  // lease state is per-device: it rides THIS device's trusted Admin session
+  // and the structured downgrade outcome drives THIS device's editor UI, so
+  // like the rest of the pc block it can never be workspace-routable.
+  RPC_CHANNELS.projectContext.EDIT_LEASE,
+
   // POO-332 — chat-side transfer controls (upload_project_files jobs). The
   // job table lives in THIS process's memory (chat-transfer-registry.ts) and
   // the abort controller fires here; a remote server cannot reach either, so

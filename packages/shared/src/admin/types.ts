@@ -4,7 +4,7 @@ import type { AppRuntimeStartInput, BillingRuntimeUsageInput, BillingRuntimeFini
 // They join the AdminErrorCode union by type so AdminError can carry them
 // verbatim — the generated contract (project-context-contract.ts) stays the
 // single source of truth for the code list.
-import type { PcErrorCode } from './project-context-contract.ts';
+import type { PcEditLeaseDto, PcErrorCode } from './project-context-contract.ts';
 import type { ProjectErrorCode } from './project-contract.ts';
 import type { ProjectSkillsErrorCode } from './project-skills-contract.ts';
 // POO-305: the project-prompts surface puts stable `pprompt_*` codes on the
@@ -875,6 +875,13 @@ export interface AdminErrorDetails {
    * lose the fact it just banked.
    */
   assistantSettlement?: AssistantSettlementAcknowledgement;
+  /**
+   * POO-450 U3 (POL-403): the valid holder a `pc_edit_lease_held` 409 refused
+   * with. Present only when the server's own structured annex passes the
+   * contract shape (`PcEditLeaseDtoSchema`) — an off-shape body is dropped,
+   * never trusted as evidence about who holds the file.
+   */
+  editLease?: PcEditLeaseDto;
 }
 
 export class AdminError extends Error {

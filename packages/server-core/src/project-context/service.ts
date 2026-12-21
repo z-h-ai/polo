@@ -506,16 +506,126 @@ export async function pcListAssets(
 export async function pcGetAsset(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; assetId: string },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    assetId: string
+    /** POO-450 U3 (POL-403): `true` rides the admin's optional query parameter
+     * so the response asset carries its `editLease` key. Absent = the frozen
+     * old shape is requested (no parameter on the wire, PEL-08). */
+    includeEditLease?: true
+  },
 ): Promise<unknown> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
   try {
-    const result = await theAdmin().getAsset(input.productSpaceId, input.projectId, input.assetId)
+    const result = await theAdmin().getAsset(input.productSpaceId, input.projectId, input.assetId, {
+      includeEditLease: input.includeEditLease === true ? true : undefined,
+    })
     assertScopeCurrent(scope)
     return result
   } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-450 U3 — the asset edit lease ("正在编辑") channel               */
+/* ------------------------------------------------------------------ */
+
+export interface PcEditLeaseInput {
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+  assetId: string
+  op: 'acquire' | 'renew' | 'release'
+}
+
+/**
+ * POO-450 U3 (POL-403): maps a failed lease command onto the Plan interface E
+ * structured outcome. Expected outcomes are RETURNED, never thrown with
+ * details (the Electron context bridge strips custom error properties), so
+ * the renderer can always branch without touching HTTP codes:
+ * - 200 acquire/renew → `{ status: 'held', lease }`; 200 release → `{ released }`;
+ * - 409 `pc_edit_lease_held` → held-by-other (lease from `details.editLease`,
+ *   null when the annex is missing/off-contract); release → `{ released: false }`;
+ * - 403 → forbidden (also the pc 404 "not your file" refusal — a definite
+ *   cannot, distinct from an unknown feature state);
+ * - 404 WITHOUT a pc_* body code → `{ status: 'unavailable', reason:
+ *   'not-deployed' }` (the backend predates POL-403 — errorCodeForStatus's
+ *   NOT_FOUND fallback, `codeFromStatus`);
+ * - 503 `pc_feature_disabled` → unavailable / feature-disabled;
+ * - transport loss (NETWORK_ERROR / TIMEOUT) and a configured-but-signed-out
+ *   environment → unavailable / network (the renderer keeps its last state
+ *   and retries — UEE-34: unavailable NEVER blocks editing).
+ * Returns null for anything else — the caller falls through to the shared
+ * pc_* error mapping (401 → pc_signin_required, other 5xx → pc_service_unavailable).
+ */
+function mapEditLeaseFailure(error: unknown, op: PcEditLeaseInput['op']): unknown | null {
+  if (error instanceof ProjectContextAdminUnavailableError) {
+    // No admin URL configured = this deployment has no admin plane at all;
+    // signed-out is an environment state that can recover, same bucket as a
+    // transport loss.
+    if (error.code === 'pc_admin_unreachable') {
+      return { status: 'unavailable', reason: 'not-deployed' }
+    }
+    return { status: 'unavailable', reason: 'network' }
+  }
+  if (!(error instanceof AdminError)) return null
+  const pcCode = projectContextErrorCodeOf(error)
+  if (error.errorCode === 'pc_edit_lease_held' || (error.status === 409 && pcCode === 'pc_edit_lease_held')) {
+    if (op === 'release') return { released: false }
+    const lease = error.details?.editLease ?? null
+    return { status: 'held-by-other', lease }
+  }
+  if (error.status === 403) return { status: 'forbidden' }
+  if (error.status === 404 && !pcCode) {
+    return { status: 'unavailable', reason: 'not-deployed' }
+  }
+  if (error.status === 404 && pcCode) {
+    return { status: 'forbidden' }
+  }
+  if (error.errorCode === 'pc_feature_disabled') {
+    return { status: 'unavailable', reason: 'feature-disabled' }
+  }
+  if (error.errorCode === 'NETWORK_ERROR' || error.errorCode === 'TIMEOUT') {
+    return { status: 'unavailable', reason: 'network' }
+  }
+  return null
+}
+
+/**
+ * POO-450 U3 (POL-403): the `pc:editLease` service entry — acquire / renew /
+ * release the asset's edit lease through the admin wrapper, answering the
+ * Plan interface E structured outcome. This layer does NO orchestration
+ * (when to hold / renew / release is U12's renderer policy); it only gates
+ * the scope and translates the backend verdict.
+ */
+export async function pcEditLease(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: PcEditLeaseInput,
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const admin = theAdmin()
+    if (input.op === 'release') {
+      const result = await admin.releaseEditLease(input.productSpaceId, input.projectId, input.assetId)
+      assertScopeCurrent(scope)
+      return { released: result.released }
+    }
+    const result = input.op === 'acquire'
+      ? await admin.acquireEditLease(input.productSpaceId, input.projectId, input.assetId)
+      : await admin.renewEditLease(input.productSpaceId, input.projectId, input.assetId)
+    assertScopeCurrent(scope)
+    return { status: 'held', lease: result.lease }
+  } catch (error) {
+    const mapped = mapEditLeaseFailure(error, input.op)
+    if (mapped !== null) return mapped
     throw mapAdminFailure(error)
   }
 }
