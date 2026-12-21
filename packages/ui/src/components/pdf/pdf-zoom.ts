@@ -25,6 +25,14 @@ export const PDF_ZOOM_MAX: number = PDF_ZOOM_STEPS[PDF_ZOOM_STEPS.length - 1] ??
 /** fit-width keeps this much horizontal breathing room on both sides. */
 export const PDF_FIT_WIDTH_PADDING = 16
 
+/**
+ * Review P2-6: fit-page subtracts the viewer body's `p-4` padding from BOTH
+ * dimensions (PdfPagedViewer wraps the page in `p-4` — a page scaled to the
+ * bare container height left the bottom 16px under the fold and triggered a
+ * scrollbar).
+ */
+export const PDF_FIT_PAGE_PADDING = 16
+
 export function clampPdfScale(scale: number): number {
   if (!Number.isFinite(scale) || scale <= 0) return PDF_ZOOM_MIN
   return Math.min(PDF_ZOOM_MAX, Math.max(PDF_ZOOM_MIN, scale))
@@ -73,9 +81,13 @@ export function fitWidthScale(containerWidth: number, pageWidth: number): number
   return (containerWidth - 2 * PDF_FIT_WIDTH_PADDING) / pageWidth
 }
 
-/** fit-page scale: the whole page must fit the container. */
+/** fit-page scale: the whole page must fit the container MINUS the `p-4`
+ * body padding on both axes (review P2-6). */
 export function fitPageScale(container: PdfContainerSize, page: PdfPageSize): number {
-  return Math.min(container.width / page.width, container.height / page.height)
+  const usableWidth = container.width - 2 * PDF_FIT_PAGE_PADDING
+  const usableHeight = container.height - 2 * PDF_FIT_PAGE_PADDING
+  if (!(usableWidth > 0) || !(usableHeight > 0)) return 0
+  return Math.min(usableWidth / page.width, usableHeight / page.height)
 }
 
 /**
@@ -97,7 +109,9 @@ export function computePdfRenderWidth(
     if (!(container.width > 2 * PDF_FIT_WIDTH_PADDING)) return null
     return Math.max(1, container.width - 2 * PDF_FIT_WIDTH_PADDING)
   }
-  return Math.max(1, page.width * fitPageScale(container, page))
+  const pageScale = fitPageScale(container, page)
+  if (!(pageScale > 0)) return null
+  return Math.max(1, page.width * pageScale)
 }
 
 /**

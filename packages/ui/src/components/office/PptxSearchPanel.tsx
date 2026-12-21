@@ -59,7 +59,9 @@ export function PptxSearchPanel({ api, focusSignal, onClose }: PptxSearchPanelPr
   }, [onClose])
 
   // The debounced search. The latest api wins (the deck may still be building
-  // when the panel opens).
+  // when the panel opens) — review P2-4: `api` is a DEPENDENCY, so a query
+  // typed before the deck finished building re-runs the moment the api lands
+  // (otherwise the panel stuck on 「没有找到」 until retyping).
   const apiRef = useRef(api)
   apiRef.current = api
   useEffect(() => {
@@ -67,7 +69,7 @@ export function PptxSearchPanel({ api, focusSignal, onClose }: PptxSearchPanelPr
       setHits(apiRef.current?.search(query) ?? [])
     }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [query])
+  }, [query, api])
 
   const selectHit = useCallback((hit: PptxSearchHit) => {
     const current = apiRef.current

@@ -88,6 +88,9 @@
     },
     "vaul": {
       "optional": true
+    },
+    "sonner": {
+      "optional": true
     }
   }
 }

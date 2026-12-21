@@ -422,14 +422,16 @@ function HarnessBridge() {
        * from a U0 harness.
        *
        * Scans the DIRECT element children of document.body and reports every
-       * node outside the allowlist: #root, SCRIPT/STYLE/LINK,
+       * node outside the allowlist: #root, SCRIPT/STYLE/LINK/TEMPLATE,
        * vite-error-overlay, [data-sonner-toaster], section[aria-live],
        * [data-body-layer-persistent]. Attached signal: when the Radix modal
        * contract left body.style.pointerEvents === 'none', a
        * BODY_POINTER_EVENTS_NONE row is appended (Plan §U1 semantics).
+       * Review P3-5: the allowlist is now EXACTLY the renderer audit's
+       * (body-layer-audit.ts) — TEMPLATE absorbed from the poo368 probe.
        */
       bodyLayers: () => {
-        const ALLOWED_TAGS = new Set(['script', 'style', 'link'])
+        const ALLOWED_TAGS = new Set(['script', 'style', 'link', 'template'])
         const out: Array<Record<string, unknown>> = []
         for (const node of Array.from(document.body.children)) {
           const el = node as HTMLElement

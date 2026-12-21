@@ -106,10 +106,11 @@ describe('CodePreviewOverlay copy (POO-449 U8)', () => {
     mountOverlay({ embedded: true })
 
     fireEvent.click(screen.getByTestId('code-preview-copy'))
-    await Promise.resolve()
-    await Promise.resolve()
+    // Review P2-5: the failure toast rides a DYNAMIC sonner import — one
+    // promise hop more than the static import, so the wait replaces the old
+    // fixed two-microtask flush (the assertion below is unchanged).
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1))
 
-    expect(toastError).toHaveBeenCalledTimes(1)
     const [title, options] = toastError.mock.calls[0] as [string, { description?: string }]
     expect(title).toBe('Copy failed')
     expect(options?.description).toContain('clipboard')

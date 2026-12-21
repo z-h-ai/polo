@@ -35,7 +35,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -144,6 +144,12 @@ function withDeadline(run: Promise<void>, timeoutMs: number, engineId: string): 
  * Spawn a converter binary, kill it at the deadline (SIGTERM → SIGKILL), and
  * answer with its exit code. stdio is discarded — the renderer-facing result
  * is the closed status set, the local log gets codes, not chatter.
+ *
+ * Review P2-7: the child is spawned as its own PROCESS GROUP LEADER
+ * (`detached` on POSIX) and the deadline kills the whole GROUP
+ * (`process.kill(-pid)`) — LibreOffice's headless run can fork helper
+ * processes (`soffice.bin`, oosplash), and a direct-child kill could leave
+ * them orphaned and holding the profile/output locks.
  */
 function runProcess(bin: string, args: string[], timeoutMs: number): Promise<RunOutcome> {
   return new Promise((resolve) => {
@@ -151,17 +157,33 @@ function runProcess(bin: string, args: string[], timeoutMs: number): Promise<Run
     let timedOut = false
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(bin, args, { stdio: 'ignore', windowsHide: true })
+      child = spawn(bin, args, {
+        stdio: 'ignore',
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      })
     } catch {
       resolve({ code: -1, timedOut: false })
       return
     }
+    const killTree = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return
+      if (process.platform !== 'win32') {
+        // Negative pid = the whole process group (the child is its own group
+        // leader via `detached`).
+        try {
+          process.kill(-child.pid, signal)
+          return
+        } catch { /* already gone */ }
+      }
+      try { child.kill(signal) } catch { /* already gone */ }
+    }
     const timer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGTERM')
+      killTree('SIGTERM')
       // Some converters ignore SIGTERM — the SIGKILL follows so the deadline
       // is real even then.
-      setTimeout(() => { try { child.kill('SIGKILL') } catch { /* already gone */ } }, 1_000).unref?.()
+      setTimeout(() => { killTree('SIGKILL') }, 1_000).unref?.()
     }, timeoutMs)
     timer.unref?.()
     child.once('error', () => {
@@ -187,9 +209,11 @@ export const LIBREOFFICE_CANDIDATES = [
   'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
 ] as const
 
-/** Convert with LibreOffice's headless converter under an isolated profile. */
-async function libreOfficeConvert(binary: string, args: string[]): Promise<RunOutcome> {
-  return await runProcess(binary, args, LEGACY_OFFICE_CONVERT_LIMITS.timeoutMs)
+/** Convert with LibreOffice's headless converter under an isolated profile.
+ * Review P2-7: the budget is the ENGINE CALL's `ctx.timeoutMs` (the caller's
+ * contract), not the global constant. */
+async function libreOfficeConvert(binary: string, args: string[], timeoutMs: number): Promise<RunOutcome> {
+  return await runProcess(binary, args, timeoutMs)
 }
 
 /**
@@ -239,7 +263,7 @@ export const libreOfficeEngine: LegacyOfficeEngine = {
         '--outdir',
         ctx.outputDir,
         ctx.sourcePath,
-      ])
+      ], ctx.timeoutMs)
       if (outcome.timedOut) throw new Error(`LibreOffice conversion exceeded ${ctx.timeoutMs} ms (killed)`)
       if (outcome.code !== 0) throw new Error(`LibreOffice converter exited with code ${outcome.code}`)
       // soffice names the product `<source stem>.<new ext>` — move it to the
@@ -390,51 +414,68 @@ export async function convertLegacyOfficeFile(
     return { status: 'ok', path: join(request.outputDir, outputName) }
   }
 
-  let applicableCount = 0
-  let sawFailure = false
-  for (const engine of legacyOfficeEngines.list) {
-    if (!engine.appliesTo(kind)) continue
-    applicableCount += 1
-    let available = false
-    try {
-      available = await engine.isAvailable()
-    } catch (probeError) {
-      logger.warn(`convertLegacyOffice: engine ${engine.id} probe threw:`, probeError instanceof Error ? probeError.message : probeError)
-    }
-    if (!available) continue
+  // Review P2-7: the engines convert a COPY of the source in a private
+  // staging directory — the user's source directory is never a working
+  // directory. LibreOffice in particular writes lock artifacts
+  // (`.~lock.<name>#`) beside its INPUT and cannot clean them up when it is
+  // killed at the deadline; staging the copy makes that a non-event for the
+  // source folder. The copy is byte-identical, so the sha-prefixed product
+  // name (already computed from the original bytes) and the idempotency key
+  // are unchanged, and the staged file keeps the original BASENAME so
+  // soffice's `<stem>.<ext>` product name still matches the rename below.
+  const stagingDir = await mkdtemp(join(tmpdir(), 'polo-legacy-office-stage-'))
+  const stagedSource = join(stagingDir, basename(request.sourcePath))
+  try {
+    await copyFile(request.sourcePath, stagedSource)
 
-    const ctx: LegacyOfficeEngineContext = {
-      sourcePath: request.sourcePath,
-      outputDir: request.outputDir,
-      outputName,
-      kind,
-      targetExt: TARGET_EXTENSIONS[kind],
-      timeoutMs,
-      logger,
-    }
-    try {
-      await withDeadline(engine.convert(ctx), timeoutMs, engine.id)
-      const produced = await stat(join(request.outputDir, outputName)).catch(() => null)
-      if (produced?.isFile() && produced.size > 0) {
-        return { status: 'ok', path: join(request.outputDir, outputName) }
+    let applicableCount = 0
+    let sawFailure = false
+    for (const engine of legacyOfficeEngines.list) {
+      if (!engine.appliesTo(kind)) continue
+      applicableCount += 1
+      let available = false
+      try {
+        available = await engine.isAvailable()
+      } catch (probeError) {
+        logger.warn(`convertLegacyOffice: engine ${engine.id} probe threw:`, probeError instanceof Error ? probeError.message : probeError)
       }
-      // The engine claimed success but left nothing usable — treat it like a
-      // failure and fall through to the next engine.
-      logger.warn(`convertLegacyOffice: engine ${engine.id} produced no file`)
-      sawFailure = true
-    } catch (convertError) {
-      sawFailure = true
-      logger.error(
-        `convertLegacyOffice: engine ${engine.id} failed:`,
-        convertError instanceof Error ? convertError.message : convertError,
-      )
-      // Clean any torn product so a later engine (or retry) starts clean.
-      await unlink(join(request.outputDir, outputName)).catch(() => {})
-    }
-  }
+      if (!available) continue
 
-  // A converter that RAN and failed is 'failed'; only a machine with no
-  // usable converter at all is 'unavailable' (the renderer's install hint).
-  if (applicableCount === 0) return { status: 'unavailable' }
-  return sawFailure ? { status: 'failed' } : { status: 'unavailable' }
+      const ctx: LegacyOfficeEngineContext = {
+        sourcePath: stagedSource,
+        outputDir: request.outputDir,
+        outputName,
+        kind,
+        targetExt: TARGET_EXTENSIONS[kind],
+        timeoutMs,
+        logger,
+      }
+      try {
+        await withDeadline(engine.convert(ctx), timeoutMs, engine.id)
+        const produced = await stat(join(request.outputDir, outputName)).catch(() => null)
+        if (produced?.isFile() && produced.size > 0) {
+          return { status: 'ok', path: join(request.outputDir, outputName) }
+        }
+        // The engine claimed success but left nothing usable — treat it like a
+        // failure and fall through to the next engine.
+        logger.warn(`convertLegacyOffice: engine ${engine.id} produced no file`)
+        sawFailure = true
+      } catch (convertError) {
+        sawFailure = true
+        logger.error(
+          `convertLegacyOffice: engine ${engine.id} failed:`,
+          convertError instanceof Error ? convertError.message : convertError,
+        )
+        // Clean any torn product so a later engine (or retry) starts clean.
+        await unlink(join(request.outputDir, outputName)).catch(() => {})
+      }
+    }
+
+    // A converter that RAN and failed is 'failed'; only a machine with no
+    // usable converter at all is 'unavailable' (the renderer's install hint).
+    if (applicableCount === 0) return { status: 'unavailable' }
+    return sawFailure ? { status: 'failed' } : { status: 'unavailable' }
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {})
+  }
 }
