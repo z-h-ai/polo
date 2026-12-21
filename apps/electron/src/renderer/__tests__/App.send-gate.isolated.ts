@@ -8,16 +8,19 @@
  * the account-disabled copy; any other rejection or an offline-shaped answer
  * sends normally and keeps the bubble.
  *
- * POO-438: the check is now STARTED in parallel with the send preparation
- * (before the optimistic bubble) instead of serially between the bubble and
- * the send. The safety property is unchanged and re-pinned: delivery still
- * waits for the verdict, so a disabled account's message is never handed to
- * the model, the bubble rollback and admin-login takeover are unchanged, and
- * the attachment path keeps its serial order. The new parallel-order cases
- * prove the overlap: the validate RPC is issued BEFORE the optimistic bubble
- * exists, the bubble lands while the check is still in flight (the UI never
- * freezes behind it), and delivery fires the moment a healthy verdict lands
- * — with no second account round trip.
+ * POO-438: the check is ISSUED before the optimistic bubble (it used to run
+ * serially between the bubble and the send). Honest scope (review): the
+ * plain-text path between the issue and the delivery boundary runs
+ * SYNCHRONOUS preparation only — the admin round trip still sits on the
+ * click→delivery critical path, so there is no measurable parallel benefit;
+ * the send-order semantics are unchanged and re-pinned here: the verdict
+ * still gates delivery (check before send), so a disabled account's message
+ * is never handed to the model, the bubble rollback and admin-login takeover
+ * are unchanged, and the attachment path keeps its serial order. The cases
+ * below pin: the validate RPC is issued BEFORE the optimistic bubble exists,
+ * the bubble lands while the check is still in flight (the UI never freezes
+ * behind it), and delivery stays gated on the verdict — with no second
+ * account round trip.
  *
  * The ChatPage subtree is replaced by a shim (the established App.isolated
  * mock style): the shim reads onSendMessage off the REAL AppShellContext and
@@ -637,12 +640,13 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     expect(getDefaultStore().get(sessionAtomFamily(FIXTURE_SESSION_ID))).toBeNull()
   })
 
-  // POO-438: the parallel-start contract. The validate RPC must be ISSUED
-  // before the optimistic bubble exists (the check overlaps the send
-  // preparation), the bubble must land while the check is unresolved (the
-  // UI never freezes behind the round trip), and delivery must stay gated on
-  // the verdict in both directions.
-  describe('POO-438: the plain-text check starts in parallel with the send preparation', () => {
+  // POO-438: the issue-order contract. The validate RPC must be ISSUED
+  // before the optimistic bubble exists (everything until the delivery
+  // boundary is synchronous preparation — no parallel-benefit claim), the
+  // bubble must land while the check is unresolved (the UI never freezes
+  // behind the round trip), and delivery must stay gated on the verdict in
+  // both directions.
+  describe('POO-438: the plain-text check is issued before the send preparation lands', () => {
     interface DeferredValidate {
       promise: Promise<unknown>
       resolve: (value: unknown) => void
@@ -662,8 +666,8 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
       const bubbleCountAtValidateIssue: { value: number | null } = { value: null }
       sendPathValidateOverride = async () => {
         // Read synchronously at ISSUE time: under the old serial order the
-        // bubble was already on screen here; the parallel start must find the
-        // pre-send state.
+        // bubble was already on screen here; issuing before the bubble must
+        // find the pre-send state.
         bubbleCountAtValidateIssue.value = sessionState().messages.length
         return gate.promise
       }

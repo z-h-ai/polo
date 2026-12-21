@@ -2881,15 +2881,17 @@ export default function App() {
       // folder or any partial-failure warning bubble is appended, and the
       // early return needs no rollback because no optimistic bubble exists
       // yet.
-      // POO-438: the check is STARTED here for BOTH paths — as a plain
-      // promise — so the plain-text send overlaps the admin round trip with
-      // the rest of the send preparation (optimistic bubble, badges, session
-      // writes) instead of serializing behind it. The verdict is still
-      // awaited at the delivery boundaries below: an attachment send waits
-      // immediately (order unchanged), the plain-text send waits exactly
-      // where it always did — right before sendMessage — so a disabled
-      // account's message is never delivered to the model. The check runs
-      // exactly once per send (one promise, two await sites).
+      // POO-438: the check is ISSUED here for BOTH paths as a plain promise
+      // and the verdict is awaited at the delivery boundaries below: an
+      // attachment send waits immediately (order unchanged), the plain-text
+      // send waits exactly where it always did — right before sendMessage.
+      // Honest scope (review): the plain-text path between the issue and
+      // that await runs SYNCHRONOUS preparation only — the admin round trip
+      // still sits on the click→delivery critical path, and the send-order
+      // semantics are UNCHANGED: the verdict gates delivery (check before
+      // send), so a disabled account's message is never delivered to the
+      // model. The check runs exactly once per send (one promise, two await
+      // sites).
       const hasAttachmentsForSend = !!attachments?.length
       const accountDisabledVerdict = checkAdminAccountDisabledBeforeSend()
       if (hasAttachmentsForSend && await accountDisabledVerdict) {
@@ -3040,20 +3042,21 @@ export default function App() {
       // POO-415 (rule 01): for a plain-text send the account check runs AFTER
       // the optimistic bubble is on screen — the first send no longer waits
       // one admin round trip (87-243 ms) before the user's own message
-      // appears. POO-438: the round trip itself now runs IN PARALLEL with the
-      // send preparation — it was started above, before the bubble — and only
-      // the delivery boundary below waits for the verdict, so a healthy
-      // account's send proceeds the moment the check lands and a slow check
-      // never freezes the UI (the bubble and the composer stay live).
-      // A DISABLED verdict still blocks the send, but it no longer latches a
-      // banner: the verdict routes through the shared auth-failure flow,
-      // which takes the workbench — and with it the session table — down
-      // together with the login session. The rollback below is therefore the
-      // defensive fallback for the plain-text path (a no-op once the session
-      // table has been cleared); an unexpected throw from the check falls
-      // through to the shared failure path below, which strips the same
-      // bubble. Attachment sends already consumed the verdict at their store
-      // gate above — it never runs twice.
+      // appears. POO-438 (honest scope, review): the check was ISSUED above,
+      // before the bubble, but everything between that issue and THIS
+      // delivery boundary is synchronous — the admin round trip still lies
+      // on the click→delivery critical path and only this boundary waits for
+      // the verdict. Send-order semantics are UNCHANGED: check before send,
+      // and a slow check leaves the bubble and composer live (UI never
+      // freezes). A DISABLED verdict still blocks the send, but it no longer
+      // latches a banner: the verdict routes through the shared auth-failure
+      // flow, which takes the workbench — and with it the session table —
+      // down together with the login session. The rollback below is therefore
+      // the defensive fallback for the plain-text path (a no-op once the
+      // session table has been cleared); an unexpected throw from the check
+      // falls through to the shared failure path below, which strips the
+      // same bubble. Attachment sends already consumed the verdict at their
+      // store gate above — it never runs twice.
       if (!hasAttachmentsForSend && await accountDisabledVerdict) {
         updateSessionById(sessionId, (s) => ({
           // POO-415 review: the pre-send capture is a FALLBACK, not a verdict
