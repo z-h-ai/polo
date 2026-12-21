@@ -25,6 +25,7 @@
     "./handlers/rpc/automations": "./src/handlers/rpc/automations.ts",
     "./handlers/rpc/client-active-session": "./src/handlers/rpc/client-active-session.ts",
     "./handlers/rpc/files": "./src/handlers/rpc/files.ts",
+    "./handlers/rpc/file-edit": "./src/handlers/rpc/file-edit.ts",
     "./handlers/rpc/project-context": "./src/handlers/rpc/project-context.ts",
     "./handlers/rpc/project-skills": "./src/handlers/rpc/project-skills.ts",
     "./handlers/rpc/project-prompts": "./src/handlers/rpc/project-prompts.ts",
