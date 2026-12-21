@@ -99,9 +99,10 @@ test('stopReason: the closed enum, and every enum value matches the contract pat
 });
 
 test('the three enums match the contract value sets exactly', () => {
-  expect([...TURN_TIMING_SESSION_KINDS]).toEqual(CONTRACT.enums.sessionKind);
-  expect([...TURN_TIMING_BILLING_PROTOCOLS]).toEqual(CONTRACT.enums.billing);
-  expect([...TURN_TIMING_MODEL_FAMILIES]).toEqual(CONTRACT.enums.modelFamily);
+  const vocabularyOf = (values: readonly string[]): string[] => [...values];
+  expect(vocabularyOf(TURN_TIMING_SESSION_KINDS)).toEqual(CONTRACT.enums.sessionKind);
+  expect(vocabularyOf(TURN_TIMING_BILLING_PROTOCOLS)).toEqual(CONTRACT.enums.billing);
+  expect(vocabularyOf(TURN_TIMING_MODEL_FAMILIES)).toEqual(CONTRACT.enums.modelFamily);
   for (const [field, values] of Object.entries(CONTRACT.enums) as Array<[keyof typeof CONTRACT.enums, string[]]>) {
     for (const value of values) {
       expect(normalizeTurnTimingRecord(validRecord({ [field]: value }))).not.toBeNull();
