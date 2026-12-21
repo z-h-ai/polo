@@ -1549,7 +1549,14 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
     try {
       if (process.cwd() !== msg.cwd) process.chdir(msg.cwd);
     } catch (error) {
-      debugLog(`Failed to chdir to init cwd (continuing with resolved paths): ${error instanceof Error ? error.message : String(error)}`);
+      // POO-438 (review low): a failed chdir is a HANDSHAKE FAILURE, not
+      // "log and continue". Only an ADOPTED child can ever get here (a cold
+      // spawn's cwd already equals msg.cwd — a deleted directory fails the
+      // spawn itself). Exiting rejects the parent's init handshake, which
+      // kills this child and cold-starts ONCE — the same outcome a cold
+      // spawn would have produced for a vanished working directory.
+      debugLog(`Failed to chdir to init cwd (fatal for this child): ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
     }
   }
   if (msg.sessionPath) {

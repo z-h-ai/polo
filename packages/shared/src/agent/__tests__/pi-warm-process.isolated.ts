@@ -15,6 +15,7 @@
  *     the adopted child).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { tmpdir } from 'node:os'
 import {
   WARM_PI_PROFILE_MANAGED_DESKTOP,
   acquirePiSubprocess,
@@ -28,6 +29,7 @@ import {
 const BASE_SPEC: WarmPiSpawnSpec = {
   nodePath: process.execPath,
   args: ['-e', 'process.stdin.resume()'],
+  cwd: tmpdir(),
   env: { POLO_AI_DEBUG: '0', POLO_PROXY: 'http://unit' },
   profile: WARM_PI_PROFILE_MANAGED_DESKTOP,
 }

@@ -11,11 +11,17 @@
  *     on handover (exactly-once adoption);
  *   - an unused child is killed after a 10 minute TTL and on app quit.
  *
- * The fingerprint covers nodePath, args and env MINUS session-specific
- * entries (POLO_AI_SESSION_DIR — an adopted child is redirected to the real
- * session directory by the init handshake) plus an explicit `profile` tag so
- * differently-shaped spawns (managed desktop vs custom endpoint vs CLI) can
- * never adopt each other's children even when their environments coincide.
+ * The fingerprint covers cwd, nodePath, args and env MINUS session-specific
+ * entries (POLO_AI_SESSION_DIR is the only one — it is derived from the
+ * session id, and an adopted child is re-bound to the real session directory
+ * by the init handshake) plus an explicit `profile` tag so differently-shaped
+ * spawns (managed desktop vs custom endpoint vs CLI) can never adopt each
+ * other's children even when their environments coincide. cwd IS part of the
+ * fingerprint on purpose (POO-438 review): Bun auto-loads `.env*` and
+ * `bunfig.toml` from the process cwd at STARTUP — a warm child started in a
+ * different directory than the session's spawn cwd would behave differently
+ * from a cold child in ways no init-time chdir can undo, so it must never be
+ * adopted.
  *
  * The adopted child behaves exactly like a freshly spawned one from the
  * caller's point of view: it was spawned with the SAME executable, args and
@@ -27,7 +33,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-/** Env entries that describe ONE session and must never split the fingerprint. */
+/**
+ * Env entries that describe ONE session and must never split the fingerprint.
+ * Deliberately only session-ID-derived keys: `POLO_AI_WORKSPACE_PATH` (project
+ * directory) and `ANTHROPIC_DEFAULT_HAIKU_MODEL` (connection-derived mini
+ * model) are NOT session-specific — they are part of the prewarm spec, and
+ * the SessionManager builds both sides from ONE shared helper
+ * (SessionManager.buildManagedSessionEnvOverrides) so this list and the real
+ * session env can never drift again (the POO-438 review HIGH).
+ */
 const SESSION_SPECIFIC_ENV_KEYS: ReadonlySet<string> = new Set([
   'POLO_AI_SESSION_DIR',
 ]);
@@ -41,6 +55,12 @@ export const WARM_PI_TTL_MS = 10 * 60_000;
 export interface WarmPiSpawnSpec {
   nodePath: string;
   args: string[];
+  /** The directory the child is spawned in — for the managed-desktop prewarm
+   *  this is the project directory of the new-conversation page. Part of the
+   *  fingerprint (see the header comment: Bun loads .env files and
+   *  bunfig.toml from the startup cwd; the init handshake's chdir cannot
+   *  retrofit that). */
+  cwd: string;
   env: NodeJS.ProcessEnv;
   /** Spawn-shape discriminator (e.g. WARM_PI_PROFILE_MANAGED_DESKTOP). Two
    *  spawns with different profiles never adopt each other's child. */
@@ -70,13 +90,24 @@ function stableStringifyEnv(env: NodeJS.ProcessEnv | undefined): Array<[string, 
 }
 
 /**
- * Stable fingerprint over the spawn spec: profile + nodePath + args + env
- * minus session-specific entries. Same spec → same hash; a changed proxy,
+ * Stable fingerprint over the spawn spec: profile + cwd + nodePath + args +
+ * env minus session-specific entries. Same spec → same hash; a changed proxy,
  * credential-stripping shape, override or runtime path → a different hash.
+ *
+ * KNOWN LIMITATION (POO-438 review, accepted): the env side covers the MAIN
+ * process's entire `process.env` (that is what buildPiSubprocessEnvironment
+ * starts from), and the main process mutates its own env at runtime (login
+ * shell env refresh, Windows CLAUDE_CODE_GIT_BASH_PATH detection). One such
+ * refresh after the prewarm silently invalidates the slot — the next send's
+ * fingerprint mismatches and a cold child is spawned. That direction is SAFE
+ * (never a wrong adoption), only a lower hit rate; narrowing the hashed env
+ * to the keys that actually reach the child is a deliberate future decision,
+ * not a fix.
  */
 export function computeWarmPiFingerprint(spec: WarmPiSpawnSpec): string {
   const payload = JSON.stringify({
     profile: spec.profile ?? 'default',
+    cwd: spec.cwd,
     nodePath: spec.nodePath,
     args: [...spec.args],
     env: stableStringifyEnv(spec.env),
@@ -99,16 +130,16 @@ function isChildAlive(child: ChildProcess): boolean {
 /**
  * Pre-spawn ONE warm child for the given spec. Any child already in the slot
  * is disposed first (single slot). Best-effort: a spawn failure clears the
- * slot; the next real spawn simply takes the cold path.
+ * slot; the next real spawn simply takes the cold path. The child starts in
+ * spec.cwd — the SAME directory a cold spawn of the adopting session would
+ * use, so Bun's startup-time .env files and bunfig.toml loading matches.
  */
 export function prewarmPiSubprocess(spec: WarmPiSpawnSpec, options?: PrewarmPiSubprocessOptions): ChildProcess | null {
   disposeWarmPiSubprocess();
   let child: ChildProcess;
   try {
     child = spawn(spec.nodePath, spec.args, {
-      // The spawner's cwd is a placeholder — an adopted child is redirected
-      // by the init handshake (session-server handleInit chdir). cwd is
-      // deliberately NOT part of the fingerprint.
+      cwd: spec.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...spec.env },
     });
@@ -143,21 +174,22 @@ export function hasWarmPiSubprocess(spec: WarmPiSpawnSpec): boolean {
 }
 
 /**
- * Adopt the warm child when the spec's fingerprint matches and the process
- * is alive. The slot is cleared on handover (exactly-once); a mismatch or a
- * dead child returns null and leaves the decision (keep retrying later /
- * spawn fresh) to the caller. A mismatched child STAYS in the slot — the
- * prewarmed profile may still be claimed by its own shape, and the TTL
- * collects it otherwise.
+ * Adopt the warm child when the spec's fingerprint matches. The slot is
+ * cleared on handover (exactly-once); a mismatch returns null and leaves the
+ * decision (keep retrying later / spawn fresh) to the caller. A mismatched
+ * child STAYS in the slot — the prewarmed profile may still be claimed by its
+ * own shape, and the TTL collects it otherwise.
+ *
+ * No liveness re-check here, deliberately (POO-438 review nit): the exit/error
+ * listeners attached at prewarm time clear the slot the moment a death is
+ * OBSERVED, so a child sitting in the slot is alive as far as this module can
+ * know. A child that died within the un-dispatched-event window is handed to
+ * the adopter — whose init handshake detects the death and cold-starts
+ * (pi-agent spawnSubprocess), so the caller never hangs on it.
  */
 export function acquirePiSubprocess(spec: WarmPiSpawnSpec): ChildProcess | null {
   if (!slot) return null;
   if (slot.fingerprint !== computeWarmPiFingerprint(spec)) return null;
-  if (!isChildAlive(slot.child)) {
-    // Dead weight: free the slot so the next prewarm is not blocked by it.
-    clearSlot();
-    return null;
-  }
   const child = slot.child;
   clearSlot();
   return child;

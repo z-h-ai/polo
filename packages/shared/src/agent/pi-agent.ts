@@ -1083,22 +1083,28 @@ export class PiAgent extends BaseAgent {
       stripCredentialEnv: isCustomEndpointMode || !!this.config.managedBilling,
     });
 
-    // Spawn the subprocess — or adopt the POO-438 warm child when this is a
-    // managed-desktop-shaped spawn. Adoption is gated three ways: the spawn
-    // shape must be a managed desktop session (never CLI-scoped, never
-    // custom-endpoint, never un-managed), the prewarmed child's fingerprint
-    // (nodePath/args/env minus session-specific entries + profile tag) must
-    // match, and the child must still be alive. Anything else — or nothing
-    // prewarmed — takes the exact pre-existing spawn path below: zero
-    // regression. The adopted child receives the SAME `init` message as a
-    // fresh one (its session dir / cwd were placeholders and are re-bound by
-    // the init handshake), so nothing downstream can tell the difference.
-    const warmProfile = (!invocationScoped && !isCustomEndpointMode && !!this.config.managedBilling)
+    // Spawn the subprocess — or adopt the POO-438 warm child when this spawn
+    // is EXPLICITLY authorized to. Adoption is gated by an explicit config
+    // marker (mayAdoptWarmPiSubprocess — set only by the interactive
+    // managed-desktop session construction; never inferred from shapes like
+    // managedBilling, per the POO-438 review) plus the spawn shape: never
+    // CLI-scoped, never custom-endpoint, never Bedrock (AWS env). The
+    // prewarmed child's fingerprint (profile + cwd + nodePath/args/env minus
+    // POLO_AI_SESSION_DIR) must match — cwd guards Bun's startup-time
+    // .env*/bunfig.toml loading. Anything else — or nothing prewarmed —
+    // takes the exact pre-existing spawn path below: zero regression. The
+    // adopted child receives the SAME `init` message as a fresh one (its
+    // session dir was a placeholder and is re-bound by the init handshake),
+    // so nothing downstream can tell the difference.
+    const warmProfile = (this.config.mayAdoptWarmPiSubprocess
+      && !invocationScoped
+      && !isCustomEndpointMode
+      && runtime.piAuthProvider !== 'amazon-bedrock')
       ? WARM_PI_PROFILE_MANAGED_DESKTOP
       : null;
     let child: ChildProcess | null = null;
     if (warmProfile) {
-      child = acquirePiSubprocess({ nodePath, args, env: childEnv, profile: warmProfile });
+      child = acquirePiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile });
       // POO-438 acceptance mark — boolean only: did THIS send's agent start
       // on the prewarmed subprocess (true) or fall back to a fresh spawn?
       writeDiagEvent({ event: 'agent_warm_adopted', adopted: child !== null });

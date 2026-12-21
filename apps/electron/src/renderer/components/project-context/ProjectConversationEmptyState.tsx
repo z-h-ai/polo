@@ -274,13 +274,15 @@ export function ProjectConversationEmptyState({
   // POO-438: while the user is still reading/typing here, pre-spawn ONE
   // managed-desktop assistant subprocess on the server so the first send can
   // adopt it instead of paying the cold process start. Fired only for the
-  // managed-desktop shape — the effective connection is admin-managed and NOT
-  // a custom endpoint; a new conversation has no session yet, so there are no
-  // per-session env overrides, and this surface is never an app-SDK session
-  // or an automation. Every other shape (and any server-side mismatch, e.g.
-  // Bedrock AWS env) fails the fingerprint gate server-side and spawns cold.
-  // Fire-and-forget like the prefetch above; the server keeps a healthy warm
-  // child when one already matches, so re-fires are cheap no-ops.
+  // managed-desktop shape — the effective connection is admin-managed and
+  // NEITHER a custom endpoint NOR a Bedrock provider (Bedrock sessions carry
+  // AWS env; such a warm child could never be adopted, POO-438 review low).
+  // A new conversation has no session yet, so the only session-specific env
+  // entry (POLO_AI_SESSION_DIR) is absent by construction, and this surface
+  // is never an app-SDK session or an automation. Every other shape (and any
+  // server-side mismatch) fails the fingerprint gate server-side and spawns
+  // cold. Fire-and-forget like the prefetch above; the server keeps a healthy
+  // warm child when one already matches, so re-fires are cheap no-ops.
   const prewarmEligible = useMemo(() => {
     const connections = llmConnections ?? []
     const effectiveSlug = resolveEffectiveConnectionSlug(undefined, workspaceDefaultLlmConnection, connections)
@@ -288,6 +290,7 @@ export function ProjectConversationEmptyState({
     return !!connection
       && connection.managedBy === 'admin'
       && !connection.customEndpoint
+      && connection.piAuthProvider !== 'amazon-bedrock'
   }, [llmConnections, workspaceDefaultLlmConnection])
   useEffect(() => {
     if (!prewarmEligible) return
