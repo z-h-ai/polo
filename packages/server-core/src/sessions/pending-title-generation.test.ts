@@ -98,7 +98,7 @@ describe('deferred title generation timing (POO-439)', () => {
     if (pending) {
       ;(managed as unknown as { pendingTitleGeneration?: { userMessage: string; initialTitle: string } }).pendingTitleGeneration = {
         userMessage: pending.userMessage,
-        initialTitle: pending.initialTitle ?? stored.name,
+        initialTitle: pending.initialTitle ?? 'pending title session',
       }
     }
     ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)

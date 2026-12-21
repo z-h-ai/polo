@@ -24,10 +24,14 @@
 export function stripMessageSnapshot<T extends Record<string, unknown>>(event: T): Record<string, unknown> {
   if (event.type !== 'message_update') return event;
   const { message: _fullMessageSnapshot, ...deltaOnly } = event;
-  const assistantMessageEvent = deltaOnly.assistantMessageEvent as Record<string, unknown> | undefined;
+  // `deltaOnly` is Omit<T, 'message'> and carries no known keys — read the
+  // change fields through the record view.
+  const deltaFields = deltaOnly as Record<string, unknown>;
+  const assistantMessageEvent = deltaFields.assistantMessageEvent as Record<string, unknown> | undefined;
   if (assistantMessageEvent && typeof assistantMessageEvent === 'object' && 'partial' in assistantMessageEvent) {
     const { partial: _partialMessageSnapshot, ...changeFields } = assistantMessageEvent;
-    deltaOnly.assistantMessageEvent = changeFields;
+    deltaFields.assistantMessageEvent = changeFields;
   }
-  return deltaOnly;
+  return deltaFields;
 }
+
