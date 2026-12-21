@@ -8,10 +8,14 @@ import { mkdtempSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-const configDir = mkdtempSync(join(tmpdir(), 'polo450-journal-'))
-process.env.POLO_AI_CONFIG_DIR = configDir
+// The env var must be set BEFORE the first shared-config import in the
+// process; when another isolated suite (file-history) already set it, this
+// suite must follow THAT dir — so the journal's own paths derive from the
+// module's CONFIG_DIR, not a second mkdtemp.
+process.env.POLO_AI_CONFIG_DIR ??= mkdtempSync(join(tmpdir(), 'polo450-journal-'))
 
 const { listPendingUploads, enqueuePendingUpload, markPendingUploadAttempt, removePendingUpload, resetPendingUploadsForTests } = await import('../journal')
+const { CONFIG_DIR: configDir } = await import('@polo-ai/shared/config')
 const { describe: bunDescribe, it, expect } = await import('bun:test')
 
 const base = {
