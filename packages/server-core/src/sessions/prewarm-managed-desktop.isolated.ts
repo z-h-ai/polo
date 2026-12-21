@@ -115,8 +115,9 @@ const diagRecords: DiagLogRecord[] = []
 enableDiagLog({ filePath: join(scratch, 'diag.log') })
 const offDiag = onDiagEvent(record => { diagRecords.push(record) })
 
-const sm: InstanceType<typeof SessionManager> & Record<string, (...args: never[]) => unknown> =
-  new SessionManager() as never
+// `any` on purpose: the suite drives PRIVATE spec/env-override builders
+// (the single source of truth under test) through the instance.
+const sm: any = new SessionManager()
 
 const SESSION_DIR_A = join(PROJECT_A, 'sessions', 'sess-a')
 
@@ -152,7 +153,7 @@ function miniModelOf(slug: string): string | undefined {
   return connection ? ((getMiniModel(connection as never) as string | null) ?? connection.defaultModel) : undefined
 }
 
-function makeSessionAgent(workspaceRoot: string, sessionDir: string): PiAgent {
+function makeSessionAgent(workspaceRoot: string, sessionDir: string): any {
   // envOverrides come from the SAME shared helper constructAgentUnlocked uses.
   const envOverrides = sm.buildManagedSessionEnvOverrides({
     workspaceRootPath: workspaceRoot,
@@ -160,7 +161,7 @@ function makeSessionAgent(workspaceRoot: string, sessionDir: string): PiAgent {
     miniModel: miniModelOf('managed-unit'),
   }) as Record<string, string>
   const paths = sharedRuntimePaths()
-  const agent = new PiAgent({
+  const agent = new (PiAgent as any)({
     provider: 'pi',
     workspace: { id: 'ws-unit', name: 'Unit', rootPath: workspaceRoot } as never,
     session: { id: 'sess-unit', workspaceRootPath: workspaceRoot, createdAt: Date.now(), lastUsedAt: Date.now() } as never,
