@@ -27,7 +27,8 @@ import {
   type DiagLogRecord,
 } from '@polo-ai/shared/diagnostics'
 import { flushTimingQueue, initTimingSink, resetTimingSinkForTests } from '@polo-ai/shared/diagnostics/timing-sink'
-import { AssistantBillingCoordinator, readAssistantBillingProtocol, resetAssistantBillingProtocolForTests, type AssistantBillingTransport } from '../../runtime/assistant-billing'
+import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../../runtime/assistant-billing'
+import { readAssistantBillingProtocol, resetAssistantBillingProtocolForTests } from '../../runtime/assistant-billing-protocol'
 import { resetTurnTimingForTests, startSdkTurnTiming, startTurnTiming, TurnTimingTracker } from '../turn-timing'
 
 let tempDir: string
@@ -67,6 +68,7 @@ async function negotiateAdmission(preparation: boolean, routeGone = false): Prom
     async start() {},
     async admit(_s, _runId, input) { return { ...correlation, request: { ...correlation.request, requestId: input.requestId } } },
     async report() { return { settlement: 'confirmed' as const } },
+    async inspect() { return { settlement: 'pending' as const } },
     async finish() {},
   }
   const coordinator = new AssistantBillingCoordinator(

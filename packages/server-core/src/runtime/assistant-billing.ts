@@ -23,6 +23,7 @@ import {
 import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol'
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { noteAssistantBillingProtocol } from './assistant-billing-protocol'
 import { billingAssistantPreparationResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingAssistantSettlementInput, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
@@ -1263,55 +1264,20 @@ export function createAssistantBillingHooks(scope: AssistantBillingJournalScope,
 }
 
 /**
- * POO-437 review (high): the admission protocol each journal scope last
- * NEGOTIATED, recorded at the exact decision points inside `beforeSend` (the
- * `combined` capability negotiation and the "v2 route answered 404/405 → run
- * this attempt's admission over the legacy two-step" fallback). Purely
- * additive and behavior-neutral: two synchronous in-memory writes per
+ * POO-437 review (high): THIS module owns the admission negotiation, so it
+ * also records each attempt's negotiated protocol ('v2' | 'legacy') per
+ * journal scope — at the two decision points inside `beforeSend` below (the
+ * `combined` capability negotiation, and the "v2 route answered 404/405 →
+ * run the legacy two-step" fallback). The registry itself lives in
+ * `./assistant-billing-protocol` (a dependency-free satellite the turn
+ * tracker can read without importing this module's transport/config
+ * surface); the read is re-exported here unchanged.
+ *
+ * Purely additive and behavior-neutral: two synchronous in-memory writes per
  * admission attempt, no new network calls, no change to the negotiation or
  * the capability cache.
- *
- * Why this exists: the per-turn timing record carries the `billing` protocol
- * dimension, and nothing outside this module can observe which protocol an
- * attempt actually used — the admission diagnostic record's `settledAt`
- * stamp rides the same lease under BOTH protocols, so the old "saw
- * settledAt ⇒ v2" inference reported every legacy turn as `v2`. The turn
- * tracker reads this map read-only at the turn's exit; an un-negotiated
- * scope answers `null` and the turn produces no record rather than a guessed
- * one.
  */
-type AssistantBillingProtocol = 'v2' | 'legacy'
-const negotiatedAssistantBillingProtocols = new Map<string, AssistantBillingProtocol>()
-/** A process holds one scope per (admin, account, space) it bills under. */
-const MAX_NEGOTIATED_ASSISTANT_BILLING_PROTOCOLS = 128
-
-function assistantBillingProtocolKeyOf(scope: AssistantBillingJournalScope): string {
-  return `${scope.subjectKind}|${scope.adminOrigin}|${scope.accountId}|${scope.productSpaceId}`
-}
-
-function noteAssistantBillingProtocol(scope: AssistantBillingJournalScope, protocol: AssistantBillingProtocol): void {
-  const key = assistantBillingProtocolKeyOf(scope)
-  if (!negotiatedAssistantBillingProtocols.has(key) && negotiatedAssistantBillingProtocols.size >= MAX_NEGOTIATED_ASSISTANT_BILLING_PROTOCOLS) {
-    const oldest = negotiatedAssistantBillingProtocols.keys().next().value
-    if (oldest !== undefined) negotiatedAssistantBillingProtocols.delete(oldest)
-  }
-  negotiatedAssistantBillingProtocols.set(key, protocol)
-}
-
-/**
- * The admission protocol this process last negotiated for `scope`, or `null`
- * when THIS process has never negotiated one (no admission ran yet). The
- * caller decides what a null means — for the POO-437 turn timing it means
- * the turn produces no `billing` attribution and therefore no record.
- */
-export function readAssistantBillingProtocol(scope: AssistantBillingJournalScope): AssistantBillingProtocol | null {
-  return negotiatedAssistantBillingProtocols.get(assistantBillingProtocolKeyOf(scope)) ?? null
-}
-
-/** Test seam: forget every negotiated protocol. */
-export function resetAssistantBillingProtocolForTests(): void {
-  negotiatedAssistantBillingProtocols.clear()
-}
+export { readAssistantBillingProtocol, resetAssistantBillingProtocolForTests, type AssistantBillingProtocol } from './assistant-billing-protocol'
 
 /**
  * POO-177: the structured billing facts of a thrown send/turn failure, as

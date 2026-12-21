@@ -38,8 +38,12 @@
 import {
   getAdminClientIdentity,
 } from '@polo-ai/shared/admin'
-import type { AssistantBillingJournalScope } from '../runtime/assistant-billing'
-import { readAssistantBillingProtocol } from '../runtime/assistant-billing'
+import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
+// The dependency-free protocol registry — deliberately NOT the billing
+// module, whose transport/config surface must stay out of this module's
+// importers (the app-SDK session deep-imports turn-timing for exactly that
+// reason).
+import { readAssistantBillingProtocol } from '../runtime/assistant-billing-protocol'
 import {
   recordTurnTiming,
   TURN_TIMING_VERSION,
@@ -49,6 +53,8 @@ import {
   type TurnTimingSessionKind,
   type TurnTimingStopReason,
 } from '@polo-ai/shared/diagnostics'
+
+export type { TurnTimingStopReason } from '@polo-ai/shared/diagnostics'
 
 /** How a turn ended, at the send-path granularity. */
 export type TurnTimingExitKind = 'complete' | 'aborted' | 'error'
@@ -244,7 +250,8 @@ export class TurnTimingTracker {
     const chatStartingToFirstTextMs = this.chatStartingAt !== null && this.firstTextAt !== null
       ? nonNegativeMs(this.firstTextAt - this.chatStartingAt)
       : null
-    const totalMs = nonNegativeMs(exitAt - this.startedAt)
+    // Always a number — the one duration the contract never allows null.
+    const totalMs = Math.max(0, Math.round(exitAt - this.startedAt))
 
     const record: TurnTimingRecord = {
       v: TURN_TIMING_VERSION,

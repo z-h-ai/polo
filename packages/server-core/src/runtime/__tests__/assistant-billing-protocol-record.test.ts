@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { AdminError } from '../../../../shared/src/admin'
 import { BillingOutbox, type AssistantBillingJournalScope } from '../../../../shared/src/admin/billing-outbox'
-import { AssistantBillingCoordinator, readAssistantBillingProtocol, resetAssistantBillingProtocolForTests, type AssistantBillingTransport } from '../assistant-billing'
+import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../assistant-billing'
+import { readAssistantBillingProtocol, resetAssistantBillingProtocolForTests } from '../assistant-billing-protocol'
 
 // POO-437 review (high): the admission protocol a turn rode must come from
 // the billing module itself, not be inferred from diagnostic records (the
@@ -48,6 +49,7 @@ function setup(advertised: { preparation: boolean; recovery?: boolean; settlemen
     async start() {},
     async admit(_s, _runId, input) { return { ...correlation, request: { ...correlation.request, requestId: input.requestId } } },
     async report() { return { settlement: 'confirmed' as const } },
+    async inspect() { return { settlement: 'pending' as const } },
     async finish() {},
   }
   return {
@@ -90,6 +92,7 @@ test('a failed capability probe rides the legacy two-step and records `legacy`',
     async start() {},
     async admit(_s, _runId, input) { return { ...correlation, request: { ...correlation.request, requestId: input.requestId } } },
     async report() { return { settlement: 'confirmed' as const } },
+    async inspect() { return { settlement: 'pending' as const } },
     async finish() {},
   }
   const coordinator = new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(dir), () => transport, Date.now, Math.random)

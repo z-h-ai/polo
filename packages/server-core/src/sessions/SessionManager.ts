@@ -9,6 +9,7 @@ import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
 import { createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
+import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
 import { inferToolResultError } from './tool-result-error'
@@ -251,7 +252,7 @@ import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntr
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
-import { startTurnTiming, type TurnTimingTracker } from './turn-timing'
+import { startTurnTiming, type TurnTimingExitKind, type TurnTimingStopReason, type TurnTimingTracker } from './turn-timing'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -2788,6 +2789,26 @@ export class SessionManager implements ISessionManager {
     return context
   }
 
+  /**
+   * POO-437: the billing journal scope a turn's admission would ride — the
+   * same resolution `assistantBillingFor` performs below, without the
+   * CLI-authority assertions and NEVER throwing (the timing record must not
+   * break or throw the send). `undefined` means the turn's exit cannot
+   * attribute an admission protocol and (for an admin-managed connection)
+   * produces no record at all.
+   */
+  private assistantBillingScopeFor(managed: ManagedSession, connection: { slug: string; managedBy?: 'admin' } | null | undefined): AssistantBillingJournalScope | undefined {
+    if (this.cliAuthority?.desktopManaged) return undefined
+    if (connection?.managedBy !== 'admin') return undefined
+    try {
+      const original = this.managedTrustedScope(managed), adminOrigin = getAdminUrl()
+      if (!original || !adminOrigin || isRuntimeOfflineReadOnly()) return undefined
+      return { subjectKind: 'polo_assistant', adminOrigin, accountId: original.accountId, productSpaceId: original.productSpaceId }
+    } catch {
+      return undefined
+    }
+  }
+
   private assistantBillingFor(managed: ManagedSession, connection: { slug: string; managedBy?: 'admin' } | null | undefined) {
     if (this.cliAuthority?.desktopManaged) {
       this.assertCliSessionOwned(managed.id)
@@ -2795,14 +2816,14 @@ export class SessionManager implements ISessionManager {
       return undefined // The verified desktop proxy owns every HTTP billing attempt.
     }
     if (connection?.managedBy !== 'admin') return undefined
-    const original = this.managedTrustedScope(managed), adminOrigin = getAdminUrl()
-    if (!original || !adminOrigin || isRuntimeOfflineReadOnly()) throw new Error('Trusted assistant billing scope is unavailable')
+    const scope = this.assistantBillingScopeFor(managed, connection)
+    if (!scope) return undefined
     const fence = getRuntimeFenceGeneration(), accountGeneration = getTrustedAccountGeneration()
-    return createAssistantBillingHooks({ subjectKind: 'polo_assistant', adminOrigin, accountId: original.accountId, productSpaceId: original.productSpaceId }, () => {
+    return createAssistantBillingHooks(scope, () => {
       const current = this.managedTrustedScope(managed)
-      return !!current && current.accountId === original.accountId && current.productSpaceId === original.productSpaceId
+      return !!current && current.accountId === scope.accountId && current.productSpaceId === scope.productSpaceId
         && getRuntimeFenceGeneration() === fence && getTrustedAccountGeneration() === accountGeneration
-        && getAdminUrl() === adminOrigin && !isRuntimeOfflineReadOnly()
+        && getAdminUrl() === scope.adminOrigin && !isRuntimeOfflineReadOnly()
         && getLlmConnection(connection.slug)?.managedBy === 'admin'
         && this.sessions.get(managed.id) === managed
     }, this.sessionBillingRuns(managed))
@@ -11812,12 +11833,22 @@ export class SessionManager implements ISessionManager {
     // Start perf span for entire sendMessage flow
     const sendSpan = perf.span('session.sendMessage', { sessionId })
 
-    // POO-437: one timing record per turn, emitted once at the terminal exit
-    // (complete / aborted / error) with durations and enums only. Gating on
-    // the reporting switch, the local diag write and the upload queue all
-    // live in the shared `recordTurnTiming`; `undefined` here simply means a
-    // runtime with no declared client identity, which records nothing.
-    const turnTiming = startTurnTiming(sessionId, myGeneration)
+    // POO-437: one timing record per turn, emitted EXACTLY ONCE by the single
+    // exit at the bottom of this send (the outer `finally` below) with
+    // durations and enums only. Only an interactive desktop send is part of
+    // the sample: automation, headless CLI runs, internal continuations and
+    // goal multi-step runs ride the same send path but would pollute the
+    // "点发送到首字" population and burn the hourly budget. Gating on the
+    // reporting switch, the local diag write and the upload queue all live in
+    // the shared `recordTurnTiming`; `undefined` here simply means a runtime
+    // with no declared client identity or a non-desktop invocation source,
+    // which records nothing.
+    const turnTiming = invocationSource === 'desktop' ? startTurnTiming(sessionId, myGeneration) : undefined
+    // The exit classification each path resolves to; the outer finally turns
+    // it into the turn's ONE record. Defaults to 'error' so an unforeseen
+    // path can never silently skip the record.
+    let turnTimingExit: TurnTimingExitKind = 'error'
+    let turnTimingStopReason: TurnTimingStopReason | undefined
 
     // R31-5: the lifecycle state machine spans from the transition to
     // processing through ACTUAL agent/chat start — every post-confirm/
@@ -11893,6 +11924,7 @@ export class SessionManager implements ISessionManager {
         // already persisted/broadcast in the section; the delete's cleanup —
         // queued behind this section — owns the storage removal).
         sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted before agent start`)
+        turnTimingExit = 'aborted'
         return
       }
       agent = resolvedAgent
@@ -12060,6 +12092,7 @@ export class SessionManager implements ISessionManager {
     if (!turnAlive) {
       sendSpan.mark('turn.converged-deleted')
       sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted/stopped before chat start`)
+      turnTimingExit = 'aborted'
       await this.disposeManagedAgentRuntime(managed, 'session deleted or stopped before chat start')
       return
     }
@@ -12181,6 +12214,11 @@ export class SessionManager implements ISessionManager {
       turnTiming?.noteAdminManagedConnection(
         !this.cliAuthority?.desktopManaged && messageBackendContext.connection?.managedBy === 'admin',
       )
+      // POO-437: the billing scope this turn's admission would ride — the
+      // same resolution `assistantBillingFor` performs, resolved to a value
+      // the exit reads through `readAssistantBillingProtocol`. A turn that
+      // rides the chain without a resolvable scope produces no record.
+      turnTiming?.noteBillingScope(this.assistantBillingScopeFor(managed, messageBackendContext.connection))
       turnTiming?.noteModel(messageBackendContext.resolvedModel)
       if (this.cliAuthority) { this.assertCliSessionOwned(managed.id); this.cliAuthority.assertConnection(messageBackendContext.connection) }
       const cliTurnOwnerToken = managed.runtimeOwnerToken
@@ -12233,15 +12271,24 @@ export class SessionManager implements ISessionManager {
       // POO-437: the debug-only perf span records the first text once (the
       // mark call appends; every delta must not flood the marks array).
       let firstTextMarked = false
+      // POO-437: pi's turn-level stop reason, derived from the event stream —
+      // the raw `stopReason` stays inside the backend adapter, but the
+      // boundary it names is observable here: a `tool_start` follows an
+      // assistant message that ended to call tools (pi: toolUse); a final
+      // (non-intermediate) `text_complete` is the loop's ending response
+      // (pi: stop/end_turn). A turn that completes right after a tool
+      // boundary (step/limit cutoff) reports `tool_use`, not a hard-written
+      // `end_turn`.
+      let piEndedOnToolUse = false
 
       for await (const event of chatIterator) {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
         // POO-437: the first-activity/first-text marks, the step count (one
-        // `pi_turn_anchor` per assistant step) and the surfaced model/HTTP
-        // failures. No thinking-activity event exists in this tree yet, so
-        // the first text delta is also the earliest activity — the "thinking
-        // progress" card (POO-436) will supply the earlier mark through
-        // `markFirstActivity`.
+        // `pi_turn_anchor` per assistant step), the surfaced model/HTTP
+        // failures and the stop-reason derivation. No thinking-activity
+        // event exists in this tree yet, so the first text delta is also the
+        // earliest activity — the "thinking progress" card (POO-436) will
+        // supply the earlier mark through `markFirstActivity`.
         if (event.type === 'text_delta') {
           if (!firstTextMarked) {
             firstTextMarked = true
@@ -12252,6 +12299,10 @@ export class SessionManager implements ISessionManager {
           turnTiming?.noteStep()
         } else if (event.type === 'error' || event.type === 'typed_error') {
           turnTiming?.noteHttpError()
+        } else if (event.type === 'text_complete') {
+          piEndedOnToolUse = event.isIntermediate === true
+        } else if (event.type === 'tool_start') {
+          piEndedOnToolUse = true
         }
         // Log events (skip noisy text_delta)
         if (event.type !== 'text_delta') {
@@ -12330,6 +12381,9 @@ export class SessionManager implements ISessionManager {
             sessionLog.info('Chat completed but auth retry is in progress, skipping normal completion handling')
             sendSpan.mark('chat.complete.auth_retry_pending')
             sendSpan.end()
+            // POO-437: the attempt itself failed (the retry is a NEW turn
+            // with its own record); classify this one honestly.
+            turnTimingExit = 'error'
             return  // Exit function - retry will handle completion
           }
 
@@ -12340,6 +12394,7 @@ export class SessionManager implements ISessionManager {
             sessionLog.info('Chat completed after explicit handoff/stop; skipping normal completion handling')
             sendSpan.mark('chat.complete.already_stopped')
             sendSpan.end()
+            turnTimingExit = 'aborted'
             return
           }
 
@@ -12408,9 +12463,16 @@ export class SessionManager implements ISessionManager {
           }
 
           sendSpan.mark('chat.complete')
-          // POO-437: the turn's terminal exit — one record, deduped by the
-          // turn identity downstream.
-          turnTiming?.recordExit('complete')
+          // POO-437: the turn's terminal exit — the ONE record is emitted by
+          // the single exit at the bottom of the send. The stop reason is
+          // pi's, derived from the event stream (a loop that ended right
+          // after a tool boundary is `tool_use`, not a hard-written
+          // end_turn); a stop request that landed before the loop drained
+          // labels the turn `aborted` regardless of the complete event.
+          turnTimingExit = managed.stopRequested ? 'aborted' : 'complete'
+          if (turnTimingExit === 'complete') {
+            turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
+          }
           // POO-134 ICR-4: settle a DEFERRED candidate verification HERE — the
           // SDK turn has finished (no residual own-task execution) while
           // isProcessing is still true and the execution/admission lease is
@@ -12453,12 +12515,18 @@ export class SessionManager implements ISessionManager {
         sessionLog.info('Chat loop exited after explicit handoff/stop')
         sendSpan.mark('chat.exit.already_stopped')
         sendSpan.end()
-        turnTiming?.recordExit('aborted')
+        turnTimingExit = 'aborted'
       } else if (managed.stopRequested) {
         sessionLog.info('Chat loop completed after stop request - events drained successfully')
+        // POO-437: the user stopped this turn — it ends `aborted`, never a
+        // completion with a substituted first-text time.
+        turnTimingExit = 'aborted'
         this.onProcessingStopped(sessionId, 'interrupted')
       } else {
         sessionLog.info('Chat loop exited unexpectedly')
+        // POO-437: the generator died without a complete while the lease was
+        // still ours — an abnormal end.
+        turnTimingExit = 'aborted'
         // ICR-4 fallback: the generator ended without a complete event while
         // the lease is still ours — settle a pending candidate here too, before
         // the finally releases the lease. The same preconditions apply; an
@@ -12480,7 +12548,13 @@ export class SessionManager implements ISessionManager {
         }
       }
     } catch (error) {
-      if (this.cliAuthority && (error instanceof Error && error.message === 'CLI_EXECUTION_GENERATION_REVOKED' || managed.runtimeOwnerToken !== cliChatOwnerToken || this.sessions.get(managed.id) !== managed || managed.processingGeneration !== myGeneration || !this.isOwnedCliSession(managed))) return
+      if (this.cliAuthority && (error instanceof Error && error.message === 'CLI_EXECUTION_GENERATION_REVOKED' || managed.runtimeOwnerToken !== cliChatOwnerToken || this.sessions.get(managed.id) !== managed || managed.processingGeneration !== myGeneration || !this.isOwnedCliSession(managed))) {
+        // POO-437: the silent convergence for a revoked/superseded turn still
+        // ends the tracker's turn — as an abort (the superseding turn carries
+        // its own record).
+        turnTimingExit = 'aborted'
+        return
+      }
       // Check if this is an abort error (expected when interrupted)
       const isAbortError = error instanceof Error && (
         error.name === 'AbortError' ||
@@ -12496,7 +12570,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.aborted')
         sendSpan.setMetadata('abort_reason', reason || 'unknown')
         sendSpan.end()
-        turnTiming?.recordExit('aborted')
+        turnTimingExit = 'aborted'
 
         // UI handoff paths (plan submission, auth request) handle their own cleanup
         // by setting isProcessing = false directly. All other abort reasons route
@@ -12515,7 +12589,7 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.error')
         sendSpan.setMetadata('error', error instanceof Error ? error.message : String(error))
         sendSpan.end()
-        turnTiming?.recordExit('error')
+        turnTimingExit = 'error'
         this.sendEvent({
           type: 'error',
           sessionId,
@@ -12539,7 +12613,7 @@ export class SessionManager implements ISessionManager {
         sessionLog.info('Finally block cleanup - unexpected exit')
         sendSpan.mark('chat.unexpected_exit')
         sendSpan.end()
-        turnTiming?.recordExit('aborted')
+        turnTimingExit = 'aborted'
         this.onProcessingStopped(sessionId, 'interrupted')
       }
       if (taskWakeMessage && this.sessions.get(sessionId) === managed) await this.flushSession(managed.id)
@@ -12552,7 +12626,7 @@ export class SessionManager implements ISessionManager {
       releaseAssistantStartExecutionVersion(sessionId, ownedStartVersion)
       sendSpan.mark('agent.error')
       sendSpan.end()
-      turnTiming?.recordExit('error')
+      turnTimingExit = 'error'
       if (managed.processingGeneration === myGeneration) {
         sessionLog.error('Error during pre-agent send bootstrap:', error)
         if (this.cliAuthority) this.sendEvent({ type: 'error', sessionId, error: error instanceof Error ? error.message : 'Agent bootstrap failed' }, managed.workspace.id)
@@ -12561,6 +12635,15 @@ export class SessionManager implements ISessionManager {
         sessionLog.warn('Pre-agent send failure superseded by a newer send; releasing owned execution only')
       }
       throw error
+    } finally {
+      // POO-437: the send's SINGLE exit — exactly one record per turn,
+      // whatever path left this function (complete, handoff, stop, error,
+      // generation revoke, converged-as-deleted), and no listener can leak:
+      // the tracker holds no subscription at all (the billing protocol comes
+      // from the billing module's own record). `recordExit` itself is
+      // idempotent per tracker, and the shared identity registry is the
+      // last-resort dedupe.
+      turnTiming?.recordExit(turnTimingExit, { stopReason: turnTimingStopReason })
     }
   }
 
