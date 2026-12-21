@@ -63,17 +63,24 @@ afterAll(() => {
 
 const managedConnection = () => sharedConfig.getLlmConnection('polo-space-personal')
 
+// The methods under test are class-private; reach them through a record view
+// (the repo's established pattern for harnesses like this one).
+const privateSm = () => sm as unknown as {
+  assistantBillingFor: (m: unknown, connection: { slug: string; managedBy?: 'admin' } | null | undefined) => unknown
+  assistantBillingScopeFor: (m: unknown, connection: { slug: string; managedBy?: 'admin' } | null | undefined) => unknown
+}
+
 test('online with a trusted scope: billing hooks are constructed', () => {
-  const hooks = sm.assistantBillingFor(managed, managedConnection())
+  const hooks = privateSm().assistantBillingFor(managed, managedConnection())
   expect(hooks).toBeDefined()
 })
 
 test('offline read-only: construction-time billing fails closed (throws), the tracker scope stays silent', () => {
   runtime.setRuntimeOfflineReadOnly(true)
-  expect(() => sm.assistantBillingFor(managed, managedConnection()))
+  expect(() => privateSm().assistantBillingFor(managed, managedConnection()))
     .toThrow('Trusted assistant billing scope is unavailable')
   // The never-throwing variant (timing tracker only) stays silent.
-  expect(sm.assistantBillingScopeFor(managed, managedConnection())).toBeUndefined()
+  expect(privateSm().assistantBillingScopeFor(managed, managedConnection())).toBeUndefined()
   runtime.setRuntimeOfflineReadOnly(false)
 })
 
@@ -81,11 +88,11 @@ test('no trusted scope: construction-time billing fails closed (throws)', () => 
   account.setSyncTrustedProductSpaceAccountId(null)
   runtime.setRuntimeActiveProductSpaceAccount(null)
   runtime.setRuntimeActiveProductSpace(null)
-  expect(() => sm.assistantBillingFor(managed, managedConnection()))
+  expect(() => privateSm().assistantBillingFor(managed, managedConnection()))
     .toThrow('Trusted assistant billing scope is unavailable')
-  expect(sm.assistantBillingScopeFor(managed, managedConnection())).toBeUndefined()
+  expect(privateSm().assistantBillingScopeFor(managed, managedConnection())).toBeUndefined()
 })
 
 test('a user-managed connection needs no scope and returns undefined either way', () => {
-  expect(sm.assistantBillingFor(managed, sharedConfig.getLlmConnection('custom'))).toBeUndefined()
+  expect(privateSm().assistantBillingFor(managed, sharedConfig.getLlmConnection('custom'))).toBeUndefined()
 })
