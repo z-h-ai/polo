@@ -69,7 +69,9 @@ for (const line of clientSource.split('\n')) {
 const typesSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'types.ts'), 'utf8')
 const pathConstantCount = [...typesSource.matchAll(/export const [A-Z0-9_]+_PATH\s*=\s*(?:`|'|")\/api\/[^`'"]*(?:`|'|")/g)].length
 for (const match of typesSource.matchAll(/export const [A-Z0-9_]+_PATH\s*=\s*("\/api\/[^"]*"|'\/api\/[^']*'|`\/api\/[^`]*`)/g)) {
-  referenced.add(normalizeLiteral(match[1]))
+  const literal = match[1]
+  if (!literal) continue
+  referenced.add(normalizeLiteral(literal))
 }
 
 function matchesManifest(clientPath: string): boolean {
