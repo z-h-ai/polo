@@ -290,6 +290,16 @@ let unsubscribeEvents: (() => void) | null = null;
  */
 let lastPoloThinkingLevel: PiThinkingLevel | undefined;
 
+/**
+ * POO-435 (review R3): compaction-summary thinking pin state. While a
+ * compaction is running, the session's pi thinking level is temporarily
+ * pinned to off (HELPER_THINKING_LEVEL); `compactionPinnedLevel` holds the
+ * saved level so `compaction_end` can restore it. `unsubscribeCompactionPin`
+ * detaches the event watcher when a session is rebuilt.
+ */
+let compactionPinnedLevel: PiThinkingLevel | null = null;
+let unsubscribeCompactionPin: (() => void) | null = null;
+
 // Init config (set on 'init' message)
 let initConfig: Extract<InboundMessage, { type: 'init' }> | null = null;
 
@@ -707,6 +717,16 @@ async function ensureSession(): Promise<AgentSession> {
   // Create the session — tools flow through customTools + allowlist (see comment above).
   const { session } = await createAgentSession(sessionOptions);
   piSession = session;
+
+  // POO-435 (review R3): watch the session's PUBLIC event stream for
+  // compaction lifecycle events and pin the compaction summary to thinking
+  // off (see handleCompactionThinkingPin). This subscription lives for the
+  // whole session — auto-compaction can fire inside any prompt turn.
+  if (unsubscribeCompactionPin) {
+    unsubscribeCompactionPin();
+  }
+  compactionPinnedLevel = null;
+  unsubscribeCompactionPin = session.subscribe(event => handleCompactionThinkingPin(event, session));
 
   proxyToolRegistry.markConsumed();
   debugLog(`Created Pi session: ${session.sessionId} (${wrappedAll.length} tools)`);
@@ -1848,26 +1868,12 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
     // before starting a manual one. waitForCompaction has its own timeout
     // fallback so we don't deadlock on a stuck subprocess.
     await waitForCompaction(session);
-    // POO-435 (review M4): pi's compaction summary inherits the SESSION's
-    // current thinking level — AgentSession.compact() passes this.thinkingLevel
-    // into compact(), which sends `reasoning` only when the level is a
-    // non-off value, so a Polo max/xhigh session now compacts WITH thinking.
-    // Pinning it to off from here is NOT possible without reaching into
-    // pi-coding-agent internals:
-    // - session.setThinkingLevel('off') would append thinking_level_change
-    //   entries to the persisted .pi-sessions history, flip pi's PERSISTED
-    //   settings default (setDefaultThinkingLevel) and emit change events —
-    //   twice (set + restore), with a crash window leaving the user default
-    //   at 'off'; the same session state is also read by auto-compaction,
-    //   which this handler cannot wrap.
-    // - calling pi's exported compact(preparation, ..., 'off') directly would
-    //   mean reimplementing AgentSession's compaction pipeline (preparation,
-    //   session-file rewrite, result bookkeeping) against dependency
-    //   internals.
-    // Neither is acceptable for a dependency we do not patch, so the
-    // compaction summary keeps inheriting the session level; whether it
-    // should think is left as a separate product decision (orchestrator
-    // 2026-12-20).
+    // POO-435 (review R3): the compaction summary is pinned to thinking OFF by
+    // the session-lifetime event watcher installed at session creation
+    // (handleCompactionThinkingPin) — manual compact() AND pi's private
+    // auto-compaction both emit compaction_start/compaction_end around the
+    // summary request, so the level saved there is restored before the next
+    // normal prompt. No pinning logic needed at this call site.
     const result = await session.compact(msg.customInstructions ?? initConfig?.compactionInstructions);
     send({
       type: 'compact_result',
@@ -2031,6 +2037,40 @@ async function handleSetModel(msg: Extract<InboundMessage, { type: 'set_model' }
 }
 
 /**
+ * POO-435 (review R3): pin the COMPACTION SUMMARY to thinking off, like every
+ * other helper call (orchestrator ruling 2026-12-20; "should compaction
+ * think" stays a separate product decision).
+ *
+ * Mechanism — the session's PUBLIC event stream only. pi 0.73.1 has exactly
+ * two compaction paths and BOTH emit `compaction_start` synchronously through
+ * `AgentSession._emit` (which iterates listeners synchronously) BEFORE reading
+ * the level, and BOTH emit `compaction_end` on success, abort and failure:
+ * - manual: AgentSession.compact() → internal compact(..., this.thinkingLevel)
+ *   (dist/core/agent-session.js:1251 / :1297),
+ * - auto: the private _runAutoCompaction → the same internal compact(...)
+ *   (dist/core/agent-session.js:1452 / :1510).
+ * Saving the current level on `compaction_start` and writing 'off' into the
+ * public `agent.state.thinkingLevel` (public per pi-agent-core agent.d.ts
+ * `get state()`) therefore covers BOTH paths without touching private
+ * internals or wrapping methods pi may reimplement. The wire test
+ * (__tests__/thinking-level-compaction.wire.test.ts) proves auto compaction
+ * really flows through this pin.
+ */
+function handleCompactionThinkingPin(event: AgentSessionEvent, session: AgentSession): void {
+  if (event.type === 'compaction_start') {
+    if (compactionPinnedLevel !== null) return; // already pinned; compactions never nest (worker serializes them)
+    compactionPinnedLevel = session.thinkingLevel;
+    session.agent.state.thinkingLevel = THINKING_TO_PI[HELPER_THINKING_LEVEL];
+    debugLog(`[compaction_pin] compaction start (${event.reason}): pinned thinking off, saved session level ${compactionPinnedLevel}`);
+  } else if (event.type === 'compaction_end') {
+    if (compactionPinnedLevel === null) return;
+    session.agent.state.thinkingLevel = compactionPinnedLevel;
+    debugLog(`[compaction_pin] compaction end (${event.reason}): restored session level ${compactionPinnedLevel}`);
+    compactionPinnedLevel = null;
+  }
+}
+
+/**
  * POO-435 (review R2): pi's `AgentSession.setModel` re-derives the thinking
  * level from the model being REPLACED — when that model's family does not
  * support thinking, pi falls back to its own settings default (`medium`), so
@@ -2069,6 +2109,12 @@ async function handleSetThinkingLevel(msg: Extract<InboundMessage, { type: 'set_
     // POO-435 (review R2): keep the worker-side record of the Polo level in
     // sync so a later setModel can replay it (see lastPoloThinkingLevel).
     lastPoloThinkingLevel = piLevel;
+    // POO-435 (review R3): if a compaction is in flight (level pinned off),
+    // update the SAVED level too so the restore on compaction_end keeps the
+    // caller's new level instead of resurrecting the pre-compaction one.
+    if (compactionPinnedLevel !== null) {
+      compactionPinnedLevel = piLevel;
+    }
     debugLog(`[set_thinking_level] Thinking level changed to: ${msg.level} (mapped: ${piLevel})`);
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error);

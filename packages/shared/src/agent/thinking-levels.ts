@@ -76,10 +76,11 @@ export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'max';
  *   temporary agent),
  * - the remote-transfer migration summary agent,
  * - ephemeral queryLlm sessions (mini completions for titles / MCP /
- *   migration summaries, and call_llm queries).
- * NOT pinned: pi's own compaction summary — see the comment at the compact
- * handler in packages/pi-agent-server/src/session-server.ts for why it
- * cannot be pinned without reaching into pi-coding-agent internals.
+ *   migration summaries, and call_llm queries),
+ * - the COMPACTION summary, manual AND pi's auto-compaction, via the public
+ *   compaction_start/compaction_end event pin in
+ *   packages/pi-agent-server/src/session-server.ts (review R3,
+ *   handleCompactionThinkingPin).
  */
 export const HELPER_THINKING_LEVEL: ThinkingLevel = 'off';
 
