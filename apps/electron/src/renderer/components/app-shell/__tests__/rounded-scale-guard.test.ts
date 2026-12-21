@@ -54,11 +54,6 @@ const PERMANENT_EXCLUSIONS = ['components/chat/EmptyStateHint.tsx']
  * U1 落地时的存量 = U2/U3/U4/U5 尚未施工的文件。
  */
 const EXEMPTED_FILES: string[] = [
-  // —— U4 面板框架（会话列表件等；圆角常量在 panel-constants.ts 无类名）——
-  'components/app-shell/CompactSessionListFilter.tsx',
-  'components/app-shell/CompactSessionMenu.tsx',
-  'components/app-shell/CompactWorkspaceSwitcher.tsx',
-  'components/app-shell/SessionInfoPopover.tsx',
   // —— U5 面板内容（browser、project-context、right-sidebar、info、ProjectSettingsView）——
   'components/browser/BrowserAreaEntry.tsx',
   'components/browser/BrowserAreaNavRow.tsx',

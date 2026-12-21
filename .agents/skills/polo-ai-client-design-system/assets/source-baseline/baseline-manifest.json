@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "2f7f682a3db8d5bbdf782b6d14b85515343e550f44d5780d8bf7b70562e9081c"
+    "entries/baseline.html": "491f2ee512045a1a4b3519d6f5d18c0def5022f0b0d67c0d92f3811cf1102b44"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "39f6eb6b484198840daa9d7684fcd55e885a80924765fa55753b0f5ab96b570f",
+  "input_fingerprint": "85a4058dd9108f79bcde628523937b24ef777d1a1a40e3df1eb5d0cdac6211c7",
   "inputs": {
     "lockfiles": {
       "bun.lock": "05bfbd95064552e05a9245347cf88410306b003972112f5a20367fc1952d2da7",
@@ -416,13 +416,13 @@
       "apps/electron/src/renderer/components/app-shell/ChatDisplay.follow-ups.ts": "79b1e058fbadd0c031fc61491287651970935edaaa5573acd1415577220b8fb1",
       "apps/electron/src/renderer/components/app-shell/ChatDisplay.tsx": "78fddbcdab007e3a25c5a3d6c22ae5d3867882d00997439ed1ce7b950d6c897f",
       "apps/electron/src/renderer/components/app-shell/CompactPanelTransition.tsx": "dde028d62ba4d5ee4e75c6ff5a5cc9849ddfdcdb84dece84dabeb85666efb22a",
-      "apps/electron/src/renderer/components/app-shell/CompactSessionListFilter.tsx": "332925c2cba169da66038cc357b5031271cab443e51909be83dcc0f02ca41859",
-      "apps/electron/src/renderer/components/app-shell/CompactSessionMenu.tsx": "d5d95390dc5c843e74385572f9b32ff1e151eead731672caa4efde2d84d22105",
-      "apps/electron/src/renderer/components/app-shell/CompactWorkspaceSwitcher.tsx": "70826cd64b584a99dcec5b0f3c7854e32c35a9dae6392afad6cfb704420e6586",
-      "apps/electron/src/renderer/components/app-shell/FabNewChat.tsx": "d6ff138db2b37c743de45ec617000abeb14e8a07b2ed0033bb93f10c593d5823",
+      "apps/electron/src/renderer/components/app-shell/CompactSessionListFilter.tsx": "766d17792e8ebbb700cfd95d72a7db4c8b235599790ec57d0d54746c664a0a1c",
+      "apps/electron/src/renderer/components/app-shell/CompactSessionMenu.tsx": "257b832696f43102b886053ca98d5c0829cb211ad032b1797154591a8f8e05a4",
+      "apps/electron/src/renderer/components/app-shell/CompactWorkspaceSwitcher.tsx": "fd110eff3ba4cfb593c5c9a5ec68560e0150899af95a952c49117acd23dd9090",
+      "apps/electron/src/renderer/components/app-shell/FabNewChat.tsx": "95344286aa1e64fca2d0ad90a765589cb1029211e94c5f91b8b5986bc71a6f2e",
       "apps/electron/src/renderer/components/app-shell/FilePreviewPane.tsx": "dac69a82a1e96d5b82d2ecd4651f5e5c9931d5bf75fff5b3df5ca96326e0f339",
       "apps/electron/src/renderer/components/app-shell/GoalStrip.tsx": "ed7065d22f6ea63ea9f9b37fabc418498c62e3e1b3c37a285f63b94c39cb12dd",
-      "apps/electron/src/renderer/components/app-shell/LeftSidebar.tsx": "e34359ddf9ccccd11e00418c986e2cd7e66bc99a9cae507f162b6f5f16003dd2",
+      "apps/electron/src/renderer/components/app-shell/LeftSidebar.tsx": "b7459352dc0a37b64168b2caa4f9a8f255113836590c6d24e4a1e0ca0d6f7fb4",
       "apps/electron/src/renderer/components/app-shell/MainContentPanel.tsx": "04ad89fa62136b6c81b4ade546fd3013da4be684e0ed0db61bbd1c26dd48ba6e",
       "apps/electron/src/renderer/components/app-shell/MultiSelectPanel.tsx": "50cf1473d08ac6da83fd1a257726d5bfbbf1d92a02a0d447b6853687f5f5461e",
       "apps/electron/src/renderer/components/app-shell/NavigatorPanel.tsx": "483837289709a72d36b2efb2f6023f5438b14e2a5e920ea20058583913185005",
@@ -434,9 +434,9 @@
       "apps/electron/src/renderer/components/app-shell/ProjectTabSidebar.tsx": "22dec546a513db581e18495be9746478883c4d09083b02623d1b74cecc2a04f5",
       "apps/electron/src/renderer/components/app-shell/RightSidebarPane.tsx": "ad8e18ab5efab4399f6894b4fd9dcec2bc2b084d786d38e3a3b0c29cefc49dbc",
       "apps/electron/src/renderer/components/app-shell/SendResourceToWorkspaceDialog.tsx": "985b9dae5f075d5af077532dfcfe69fa208f4cee860e62249147ff60850242c9",
-      "apps/electron/src/renderer/components/app-shell/SendToWorkspaceDialog.tsx": "0cc46a4b62506ab08e9da8e9a6ca5a105f1cb662d2166d9a8b3cdae5e7f3e703",
+      "apps/electron/src/renderer/components/app-shell/SendToWorkspaceDialog.tsx": "54d94c407329719cc887d1c3a3a0a1b217f3a7708bff058e59dad3c4a5d7927d",
       "apps/electron/src/renderer/components/app-shell/SessionBadges.tsx": "80d99704714f626758eb95e57d7ed60d222f66ccdd0bb58d396b24cc07a82c8b",
-      "apps/electron/src/renderer/components/app-shell/SessionInfoPopover.tsx": "98ba0fa734e9f92a425d25ea7f1db80ec87cbe9c65c97b41c297dd4034f583de",
+      "apps/electron/src/renderer/components/app-shell/SessionInfoPopover.tsx": "b41f9c21d2e753b791424c6c587f258449e35a41beb4976f49a3b89e3d88ca59",
       "apps/electron/src/renderer/components/app-shell/SessionItem.tsx": "b8abe52ee6f0ee9bda3387339ee9d93827dfb552ffdc851ba9a063fcbce5207d",
       "apps/electron/src/renderer/components/app-shell/SessionList.tsx": "c1094c6eef93e0403522f68dacd1b3ed738d5188c4b69c3d2b91b4020cf527f2",
       "apps/electron/src/renderer/components/app-shell/SessionMenu.tsx": "f0fe635a7413a2efbe68012bf396dc70e7ea416a30620ef80a145bb73fe30426",
@@ -506,7 +506,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts": "4374dc68c60c9122afbd8151482293fb48d8296541ab440eb87b1c84f00fd6d5",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts": "f4462986c30fc6fa70b2c9f306c45e174e001e95a3579b808771c244d0b377b0",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout.test.ts": "0f98fa957db195775744f9352a91ebedc57f73c90876d02e6c462c45906166e5",
-      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "ca55c82f8aab75551f57ff628a34ffc23ba61d8f9a9bbd97d2e09194daf3e4cc",
+      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "029c7a1cbe80bd66a345f24c8d8a80803917ddca083c5ed582e70fc459d86276",
       "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts": "23cf0d7fa9b75a7046832c2fd0fe5462c06dfe684559087db51967941ecc5374",
       "apps/electron/src/renderer/components/app-shell/__tests__/transport-connection-banner.test.ts": "4223e51c3d4ea40a864aadb14d5d4c217d9e42be77668c2f401c8d1cd2a58793",
       "apps/electron/src/renderer/components/app-shell/__tests__/unread-scope.test.ts": "61d05eb754a352f883784c705443f418a48a10953eb9f59f83c961c3497ce551",
@@ -1948,10 +1948,17 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "2ddb334e1367564696f0d91ccb9ea178de09b239",
+    "head": "5cdc67c97f5a8cab9857958af21153c5ea51402e",
     "head_dirty": [
+      "apps/electron/src/renderer/components/app-shell/CompactSessionListFilter.tsx",
+      "apps/electron/src/renderer/components/app-shell/CompactSessionMenu.tsx",
+      "apps/electron/src/renderer/components/app-shell/CompactWorkspaceSwitcher.tsx",
+      "apps/electron/src/renderer/components/app-shell/FabNewChat.tsx",
+      "apps/electron/src/renderer/components/app-shell/LeftSidebar.tsx",
+      "apps/electron/src/renderer/components/app-shell/SendToWorkspaceDialog.tsx",
+      "apps/electron/src/renderer/components/app-shell/SessionInfoPopover.tsx",
       "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts",
-      "apps/electron/src/renderer/components/app-shell/panel-constants.ts"
+      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

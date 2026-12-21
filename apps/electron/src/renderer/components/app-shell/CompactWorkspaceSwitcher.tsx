@@ -252,7 +252,7 @@ export function CompactWorkspaceSwitcher({
                 <div
                   key={workspace.id}
                   className={cn(
-                    "flex items-center gap-3 px-3 py-3 rounded-[10px] transition-colors",
+                    "flex items-center gap-3 px-3 py-3 rounded-xl transition-colors",
                     isActive ? "bg-foreground/5" : "hover:bg-foreground/5",
                     disconnected && "opacity-60",
                   )}
@@ -315,7 +315,7 @@ export function CompactWorkspaceSwitcher({
               <button
                 type="button"
                 onClick={handleNewWorkspace}
-                className="mt-1 flex items-center gap-3 px-3 py-3 rounded-[10px] hover:bg-foreground/5 transition-colors text-left"
+                className="mt-1 flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-foreground/5 transition-colors text-left"
               >
                 <div className="h-7 w-7 rounded-full bg-foreground/5 flex items-center justify-center shrink-0">
                   <FolderPlus className="h-4 w-4 text-foreground/60" />

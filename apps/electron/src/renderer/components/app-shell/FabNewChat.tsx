@@ -33,7 +33,8 @@ export function FabNewChat({ onClick, className }: FabNewChatProps) {
         "flex items-center justify-center",
         "shadow-tinted",
         "transition-all duration-150",
-        "hover:scale-105 hover:shadow-strong",
+        /* POO-452 B2 (D2): hover 真阴影（shadow-strong）去除——安静纸面浮层只留轻投影 */
+        "hover:scale-105",
         "active:scale-95",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         "bottom-[calc(env(safe-area-inset-bottom,0px)+1rem)]",

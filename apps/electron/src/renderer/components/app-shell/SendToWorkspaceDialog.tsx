@@ -287,12 +287,12 @@ function TransferButton({ onClick, disabled, isTransferring, progress }: {
             width="calc(100% - 3px)" height="calc(100% - 3px)"
             rx="10" ry="10"
             fill="none"
-            stroke="#8B5CF6"
+            /* POO-452 B2 (D4): 描边跟主题强调色走（Q7-B），紫色光晕去除 */
+            stroke="var(--accent)"
             strokeWidth="2"
             strokeDasharray={perim > 0 ? `${progress * perim} ${perim}` : '0 999'}
             style={{
               transition: 'stroke-dasharray 0.2s ease-out',
-              filter: 'drop-shadow(0 0 3px #8B5CF6) drop-shadow(0 0 6px rgba(139,92,246,0.3))',
             }}
           />
         </svg>

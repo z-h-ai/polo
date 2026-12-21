@@ -334,3 +334,28 @@ U4/U5 组）。
 lint exit 0；i18n 三项 OK；定向测试：ChatDisplay 七个测试文件 51 pass、
 ChatPage 两个 23 pass、client-workbench-style 4 pass、ChatInputZone
 sync-banner 4 pass、守卫 2（豁免表 46 断言）。
+
+## U4 · 面板框架（2026-12-21，两个提交）
+
+**U4a（5cdc67c97）panel-constants**：RADIUS_INNER 10→12、RADIUS_EDGE mac
+14→16（其余平台 8 不变，isMac 分支与内联数字写法保留，7 处调用点不改）。
+理由落码注释：12/16 为 15px 根字号刻度取整；非 mac 改后为 8 与 12 的反差，
+mac 保「边角大于内角」层次。布局测试只引用 PANEL_EDGE_INSET/PANEL_GAP
+（session-list-layout 32 pass、right-pane-layout 41+3 pass、AppShell
+nav-history-split 3 pass）。**Mac/Win/Linux 面板真机图未出**（隔离实例截图
+归编排方统一跑，UIO2-03/13）。
+
+**U4b 本地清理**：会话列表件 4 文件 6 处 rounded（10→xl、14→2xl）；
+D4 三处清字面量——LeftSidebar 头像渐变紫 `linear-gradient(135deg,var(--accent),
+oklch(0.50_0.18_290))` + text-white → `bg-accent text-accent-foreground`；
+SendToWorkspaceDialog 进度描边 `#8B5CF6` → `var(--accent)` 并去双层
+drop-shadow 光晕；FabNewChat 去 `hover:shadow-strong`（保留 resting
+shadow-tinted）。新增源码契约 hardcoded-color-guard.test.ts（2 用例：头像
+无渐变/写死 oklch、描边无 #8B5CF6/139,92,246/drop-shadow）。守卫豁免表删
+U4 块（表剩 U5 组）。
+
+**再生与验证**：七步链全 exit 0（U4a 快照 2ddb334e1、U4b 快照 5cdc67c97）；
+typecheck:all exit 0；lint exit 0；i18n 三项 OK；定向测试：LeftSidebar
+user-menu 3、AppShell shell-compact-gate 3、PanelStackContainer compact-skills 2、
+守卫 2（42 断言）、无写死色契约 2 全绿。浮层轻投影（shadow-modal-small）、
+shadow-panel-focused（多面板聚焦）未动（不变项）。
