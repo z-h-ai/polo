@@ -568,4 +568,44 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     await waitFor(() => expect(createOptions).toHaveLength(1))
     expect(createOptions[0]!.permissionMode).toBe('ask')
   })
+
+  it('(d) a pick made during a RELOAD window survives the re-landed default, then follows the next real default move', async () => {
+    // fix-F E-1: the pick must stamp syncedDefaultPermissionMode with the
+    // IN-FLUX default (undefined) — otherwise the stamp from the PREVIOUS
+    // load stays stale and the sweep reads the re-landed default as "moved
+    // since sync", wiping a pick the user just made.
+    const scope = makeScope('acct-fixe-i', 'space-fixe-i', 'pj-fixe-i')
+    setActiveProject(activeProjectOf(scope))
+    makeHarness(scope)
+    const surface = (context: SurfaceContext) => createElement(Provider, { value: context }, createElement(
+      ProjectConversationEmptyState,
+      {
+        accountId: scope.accountId,
+        workspaceId: scope.workspaceId,
+        productSpaceId: scope.productSpaceId,
+        projectName: scope.projectName,
+        viewerRole: scope.viewerRole,
+        enterpriseId: scope.enterpriseId,
+      },
+    ))
+    // Step 1: defaults loaded once ('safe') — the draft's sync stamp is 'safe'.
+    const view = renderSurface(scope, { defaultPermissionMode: 'safe', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })
+    expect(badgeMode()).toBe('safe')
+
+    // Step 2: the defaults RELOAD — defaultPermissionMode passes through the
+    // undefined window, and the user picks 'ask' DURING it.
+    view.rerender(withProviders(surface({ defaultPermissionMode: undefined, enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
+    fireEvent.click(screen.getByTestId('pick-ask'))
+    expect(badgeMode()).toBe('ask')
+
+    // Step 3: the reload lands on a DIFFERENT default ('allow-all' ≠ the pick
+    // AND ≠ the stale stamp): the pick must SURVIVE — the stale 'safe' stamp
+    // must not sweep it.
+    view.rerender(withProviders(surface({ defaultPermissionMode: 'allow-all', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
+    expect(badgeMode()).toBe('ask')
+
+    // Step 4: a REAL default move afterwards wipes it — the draft follows Z.
+    view.rerender(withProviders(surface({ defaultPermissionMode: 'safe', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
+    expect(badgeMode()).toBe('safe')
+  })
 })

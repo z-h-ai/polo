@@ -175,8 +175,15 @@ export function ProjectConversationEmptyState({
 
   const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
     draft.permissionMode = mode
+    // POO-391 缺陷②收尾 (fix-F E-1): stamp the sync marker WITH the pick. A
+    // choice made while the workspace defaults are in flux (a reload window,
+    // defaultPermissionMode = undefined) must re-sync the marker to THAT
+    // in-flux default — otherwise the stale stamp from the previous load
+    // makes the sweep read the re-landed default as "moved since sync" and
+    // wipe a pick the user just made.
+    draft.syncedDefaultPermissionMode = defaultPermissionMode
     setModeState({ key: draftKey, mode })
-  }, [draft, draftKey])
+  }, [draft, draftKey, defaultPermissionMode])
 
   // POO-391 缺陷② (fix-E): a NEVER-MESSAGED empty draft follows the workspace
   // permission defaults. 「新建会话」 in a committed space re-lands THIS surface
