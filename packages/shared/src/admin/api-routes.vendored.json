@@ -312,6 +312,12 @@
       ]
     },
     {
+      "path": "/api/admin/operations/client-timings",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/admin/operations/closing-audit",
       "methods": [
         "GET"
@@ -1372,6 +1378,12 @@
       "path": "/api/client-errors",
       "methods": [
         "OPTIONS",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/client-timings",
+      "methods": [
         "POST"
       ]
     },
@@ -2801,6 +2813,19 @@
       "path": "/api/project-context/[productSpaceId]/assets/[assetId]/download",
       "methods": [
         "GET"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/edit-lease",
+      "methods": [
+        "DELETE",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/edit-lease/renew",
+      "methods": [
+        "POST"
       ]
     },
     {
