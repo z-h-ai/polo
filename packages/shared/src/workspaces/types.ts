@@ -46,7 +46,14 @@ export interface WorkspaceConfig {
     permissionMode?: PermissionMode; // Default permission mode ('safe', 'ask', 'allow-all')
     cyclablePermissionModes?: PermissionMode[]; // Which modes can be cycled with SHIFT+TAB (min 2, default: all 3)
     workingDirectory?: string;
-    thinkingLevel?: ThinkingLevel; // Default thinking level for new sessions (default: 'medium')
+    /**
+     * Workspace-level default thinking level for new sessions. Falls back to
+     * the app-level default (bundled config-defaults ships 'max'; since
+     * POO-435 the EFFECTIVE session level is resolved by the caller → backend
+     * policy → built-in rule, so this only seeds the app default). A stored
+     * 'medium' from pre-2026-12 versions counts as "unspecified".
+     */
+    thinkingLevel?: ThinkingLevel;
     colorTheme?: string; // Color theme override for this workspace (preset ID). Undefined = inherit from app default.
   };
 
