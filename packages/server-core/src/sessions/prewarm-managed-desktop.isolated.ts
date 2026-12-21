@@ -39,14 +39,9 @@ const PROJECT_BEDROCK = join(scratch, 'project-bedrock')
 const WORKSPACE_A = '11111111-1111-4111-8111-aaaaaaaaaaaa'
 const WORKSPACE_B = '22222222-2222-4222-8222-bbbbbbbbbbbb'
 const WORKSPACE_BEDROCK = '33333333-3333-4333-8333-cccccccccccc'
-// POO-438 acceptance fix: the future session's spawn cwd as a PROJECT
-// directory INSIDE the workspace root (the trigger payload contract) — plus a
-// second one for the fingerprint-mismatch leg.
-const PROJECT_DIR_A = join(PROJECT_A, 'project-dir-a')
-const PROJECT_DIR_A_OTHER = join(PROJECT_A, 'project-dir-a-other')
 
 mkdirSync(process.env.POLO_AI_CONFIG_DIR, { recursive: true })
-for (const dir of [PROJECT_A, PROJECT_B, PROJECT_BEDROCK, PROJECT_DIR_A, PROJECT_DIR_A_OTHER]) mkdirSync(dir, { recursive: true })
+for (const dir of [PROJECT_A, PROJECT_B, PROJECT_BEDROCK]) mkdirSync(dir, { recursive: true })
 // Workspace C defaults to the Bedrock connection — the trigger/spec must
 // refuse it (AWS env can never match a non-Bedrock warm child).
 writeFileSync(join(PROJECT_BEDROCK, 'config.json'), JSON.stringify({
@@ -159,7 +154,7 @@ function miniModelOf(slug: string): string | undefined {
   return connection ? ((getMiniModel(connection as never) as string | null) ?? connection.defaultModel) : undefined
 }
 
-function makeSessionAgent(workspaceRoot: string, sessionDir: string, workingDirectory?: string): any {
+function makeSessionAgent(workspaceRoot: string, sessionDir: string): any {
   // envOverrides come from the SAME shared helper constructAgentUnlocked uses.
   const envOverrides = sm.buildManagedSessionEnvOverrides({
     workspaceRootPath: workspaceRoot,
@@ -170,11 +165,7 @@ function makeSessionAgent(workspaceRoot: string, sessionDir: string, workingDire
   const agent = new (PiAgent as any)({
     provider: 'pi',
     workspace: { id: 'ws-unit', name: 'Unit', rootPath: workspaceRoot } as never,
-    // The session config MIRRORS constructAgentUnlocked's sessionConfig
-    // (workingDirectory rides it verbatim; projectId does NOT ride it —
-    // SessionManager builds the backend config without it), so resolvedCwd()
-    // resolves exactly like a real managed-desktop session's spawn.
-    session: { id: 'sess-unit', workspaceRootPath: workspaceRoot, createdAt: Date.now(), lastUsedAt: Date.now(), ...(workingDirectory !== undefined ? { workingDirectory } : {}) } as never,
+    session: { id: 'sess-unit', workspaceRootPath: workspaceRoot, createdAt: Date.now(), lastUsedAt: Date.now() } as never,
     sessionDir,
     envOverrides,
     managedBilling: {} as never,
@@ -279,101 +270,5 @@ describe('POO-438: the managed-desktop warm spec is built by the real constructi
     const specB = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_B) as WarmPiSpawnSpec
     expect(hasWarmPiSubprocess(specB)).toBe(true)
     expect(hasWarmPiSubprocess(specA)).toBe(false)
-  })
-})
-
-// ============================================================================
-// POO-438 acceptance fix (POO-440 finding 1): the prewarm spec cwd must be
-// the SAME directory the future session's subprocess spawns in. The trigger
-// now carries the future session's working directory (the renderer passes the
-// directory a session created from that page will get); the spec builder must
-// spec THAT cwd — not unconditionally the workspace root — or the fingerprint
-// (which includes cwd on purpose) can never match and every such session
-// cold-starts.
-// ============================================================================
-describe('POO-438 acceptance fix: the spec cwd follows the future session working directory', () => {
-  it('prewarm triggered WITH the project directory adopts a session created for THAT directory', async () => {
-    // The trigger payload: the directory a session created from that page
-    // will spawn in (inside the caller's workspace root).
-    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A, PROJECT_DIR_A) as WarmPiSpawnSpec
-    // THE fix: the spec cwd is the passed directory, not the workspace root.
-    expect(spec.cwd).toBe(PROJECT_DIR_A)
-
-    const warmChild = prewarmPiSubprocess(spec)
-    expect(warmChild).not.toBeNull()
-
-    // A session created FOR that directory (createSession persists the
-    // workingDirectory option; PiAgent spawns there) claims the child.
-    const agent = makeSessionAgent(PROJECT_A, SESSION_DIR_A, PROJECT_DIR_A)
-    try {
-      await (agent as unknown as { spawnSubprocess(): Promise<void> }).spawnSubprocess()
-      expect((agent as unknown as { subprocess: unknown }).subprocess).toBe(warmChild)
-      expectWarmAdopted(true)
-      expect(hasWarmPiSubprocess(spec)).toBe(false)
-    } finally {
-      agent.destroy()
-    }
-  })
-
-  it('a session for a DIFFERENT project directory does NOT adopt (fingerprint mismatch) and cold-starts', async () => {
-    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A, PROJECT_DIR_A) as WarmPiSpawnSpec
-    expect(spec.cwd).toBe(PROJECT_DIR_A)
-    const warmChild = prewarmPiSubprocess(spec)
-    expect(warmChild).not.toBeNull()
-
-    // A different directory → different spawn cwd → different fingerprint.
-    const agent = makeSessionAgent(PROJECT_A, SESSION_DIR_A, PROJECT_DIR_A_OTHER)
-    try {
-      await (agent as unknown as { spawnSubprocess(): Promise<void> }).spawnSubprocess()
-      const subprocess = (agent as unknown as { subprocess: unknown }).subprocess
-      expect(subprocess).not.toBe(warmChild)
-      // The cold spawn is a fresh child, NOT the prewarmed one.
-      expect(subprocess).not.toBeNull()
-      expectWarmAdopted(false)
-      // The mismatched child STAYS in the slot for its own shape.
-      expect(hasWarmPiSubprocess(spec)).toBe(true)
-    } finally {
-      agent.destroy()
-      warmChild!.kill()
-    }
-  })
-
-  it('a NON-project session (workspace-root cwd) still adopts when the trigger carries the workspace root', async () => {
-    // The renderer contract for a workspace-root session: payload = the root.
-    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A, PROJECT_A) as WarmPiSpawnSpec
-    expect(spec.cwd).toBe(PROJECT_A)
-
-    const warmChild = prewarmPiSubprocess(spec)
-    expect(warmChild).not.toBeNull()
-
-    const agent = makeSessionAgent(PROJECT_A, SESSION_DIR_A)
-    try {
-      await (agent as unknown as { spawnSubprocess(): Promise<void> }).spawnSubprocess()
-      expect((agent as unknown as { subprocess: unknown }).subprocess).toBe(warmChild)
-      expectWarmAdopted(true)
-    } finally {
-      agent.destroy()
-    }
-  })
-
-  it('OLD payload shape (no directory) degrades to today workspace-root spec — no error', () => {
-    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A) as WarmPiSpawnSpec
-    expect(spec).not.toBeNull()
-    expect(spec.cwd).toBe(PROJECT_A)
-  })
-
-  it('a payload OUTSIDE the caller workspace is ignored — Main-owned workspace root wins', () => {
-    // Trust boundary: a renderer-supplied directory may only narrow INTO the
-    // workspace it already names, never point the spawn elsewhere. PROJECT_B
-    // (workspace B's root) is outside workspace A.
-    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A, PROJECT_B) as WarmPiSpawnSpec
-    expect(spec).not.toBeNull()
-    expect(spec.cwd).toBe(PROJECT_A)
-  })
-
-  it('a payload that is not an existing directory is ignored (honest degrade, never an error)', () => {
-    const spec = sm.buildManagedDesktopWarmSpawnSpec(WORKSPACE_A, join(PROJECT_A, 'does-not-exist')) as WarmPiSpawnSpec
-    expect(spec).not.toBeNull()
-    expect(spec.cwd).toBe(PROJECT_A)
   })
 })

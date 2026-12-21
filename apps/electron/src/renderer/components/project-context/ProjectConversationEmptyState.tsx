@@ -131,11 +131,6 @@ export interface ProjectConversationEmptyStateProps {
   /** The committed organization's enterprise id (pm scope consistency).
    * POO-269 UI-2b (D13): optional — absent for a personal project. */
   enterpriseId?: string
-  /** POO-438 acceptance fix: the AppShell's snapshot of THIS workspace's
-   * rootPath — the directory a session created from this page spawns in.
-   * Optional (old hosts omit it → the trigger fires without the payload and
-   * the server degrades to the workspace root). */
-  workspaceRootPath?: string
 }
 
 export function ProjectConversationEmptyState({
@@ -145,7 +140,6 @@ export function ProjectConversationEmptyState({
   projectName: fallbackProjectName,
   viewerRole,
   enterpriseId,
-  workspaceRootPath,
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
@@ -289,16 +283,6 @@ export function ProjectConversationEmptyState({
   // server-side mismatch) fails the fingerprint gate server-side and spawns
   // cold. Fire-and-forget like the prefetch above; the server keeps a healthy
   // warm child when one already matches, so re-fires are cheap no-ops.
-  // POO-438 acceptance fix (POO-440 finding 1): the trigger carries the
-  // directory the future session's subprocess will spawn in — a project-bound
-  // session zeroes its workingDirectory (POO-205 C7b), so its spawn cwd
-  // resolves to the LIVE workspace root whether or not a project is entered;
-  // this page's project itself has no filesystem directory. Passing the
-  // AppShell's workspaceRootPath snapshot lets the server spec THAT cwd
-  // instead of a pinned workspace root; the server narrows the payload into
-  // the caller's Main-owned workspace (never trusts it blindly), and omitting
-  // it degrades to the previous behavior. The payload rides the effect deps:
-  // a workspace switch re-fires with the new root.
   const prewarmEligible = useMemo(() => {
     const connections = llmConnections ?? []
     const effectiveSlug = resolveEffectiveConnectionSlug(undefined, workspaceDefaultLlmConnection, connections)
@@ -310,8 +294,8 @@ export function ProjectConversationEmptyState({
   }, [llmConnections, workspaceDefaultLlmConnection])
   useEffect(() => {
     if (!prewarmEligible) return
-    void window.electronAPI.prewarmAgent?.(workspaceRootPath).catch(() => {})
-  }, [prewarmEligible, workspaceRootPath])
+    void window.electronAPI.prewarmAgent?.().catch(() => {})
+  }, [prewarmEligible])
 
   // The panel host (push/drawer + suspension) and the P9 entry roster — the
   // empty state has no session, so no tool pane can occupy the right column.

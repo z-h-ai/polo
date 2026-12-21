@@ -423,24 +423,17 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
 
   // POO-438: prewarm ONE managed-desktop assistant subprocess for this
   // server's own sessions. Deliberately NO scope fences — the warm child is
-  // not business data, it binds no session, and adoption is fingerprint-gated
-  // per send; a stale caller must not be able to break it, and it must not
-  // break the caller either. The workspace is the CALLER's Main-owned binding
-  // (resolveCallerWorkspaceId — Main-side trusted state, never a
-  // renderer-supplied value): the warm child's cwd / POLO_AI_WORKSPACE_PATH
-  // must be the directory the future session spawns in, or its sessions
-  // could never adopt the child.
-  // POO-438 acceptance fix: the ADDITIVE payload `futureSessionCwd` carries
-  // the directory the future session will spawn in. The SessionManager only
-  // ever narrows it INTO the caller's Main-owned workspace (absolute,
-  // existing, inside-or-equal the workspace root) and degrades to the
-  // workspace root otherwise — an old renderer (no payload) behaves exactly
-  // as before, and an unknown payload on an old server is an ignored extra
-  // invoke argument. Best-effort: any failure is swallowed (logged) and the
-  // next send spawns cold.
-  server.handle(RPC_CHANNELS.sessions.PREWARM_AGENT, async (ctx, futureSessionCwd?: string) => {
+  // not business data (no payload in, no data out), it binds no session, and
+  // adoption is fingerprint-gated per send; a stale caller must not be able
+  // to break it, and it must not break the caller either. The workspace is
+  // the CALLER's Main-owned binding (resolveCallerWorkspaceId — Main-side
+  // trusted state, never a renderer-supplied value): the warm child's cwd /
+  // POLO_AI_WORKSPACE_PATH must be the project directory this page belongs
+  // to, or its sessions could never adopt the child. Best-effort: any
+  // failure is swallowed (logged) and the next send spawns cold.
+  server.handle(RPC_CHANNELS.sessions.PREWARM_AGENT, async (ctx) => {
     try {
-      sessionManager.prewarmManagedDesktopAssistant(resolveCallerWorkspaceId(ctx), futureSessionCwd)
+      sessionManager.prewarmManagedDesktopAssistant(resolveCallerWorkspaceId(ctx))
     } catch (error) {
       log.warn(`assistant subprocess prewarm failed (continuing): ${error instanceof Error ? error.message : error}`)
     }
