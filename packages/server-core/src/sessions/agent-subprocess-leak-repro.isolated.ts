@@ -301,7 +301,7 @@ beforeEach(() => {
   // Mirror ChatPage: the harness's primary session is the one the user has
   // open — interactive sends imply an active viewing binding (without it the
   // turn-end ownership boundary would hand the runtime back after every turn).
-  sm.setActiveViewingSession(managed.id, workspace.id)
+  sm.setActiveViewingSession(managed.id, workspace.id, 'test-token-main')
   jest.spyOn(sm, 'persistSession').mockImplementation(() => {})
   jest.spyOn(sm, 'assistantBillingFor').mockImplementation(() => undefined)
 })
@@ -467,53 +467,45 @@ test('rapid-fire variant: second message sent while turn 1 is still processing (
 // runtime is now handed back at its turn end ('viewing-left-after-turn') —
 // the per-message subprocess leak shape is bounded. The VIEWED session (A)
 // still reuses its runtime across messages, unchanged.
-test('diagnostic: abandoned fresh-session runtimes are handed back at turn end; the viewed session still reuses', async () => {
+// [fix-agent-subprocess-leak] NEVER-VIEWED sessions (P0-1, plan A): a session
+// whose chat view was never registered carries no viewing-leave marker, so
+// its runtime is NEVER turn-end-disposed — consecutive sends on the same
+// session reuse the subprocess (REC-04), and abandoned fresh sessions (the
+// per-message driver pattern) keep their runtime warm across turns. This is
+// exactly what keeps Edit Popover / automation / Goal continuations /
+// background tasks / no-focus driving on their pre-fix behavior.
+test('never-viewed variant: no viewing registration — consecutive sends reuse one subprocess, abandoned sessions stay warm', async () => {
   t0 = Date.now()
 
-  const first = managed
-  await sm.sendMessage(first.id, 'session A message one')
-  await waitForTurnSettled()
+  const first = createSessionRecord(`nv-a-${sessionCounter}`)
+  // NOTE: no viewing registration for this session at all.
+  await sm.sendMessage(first.id, 'never-viewed message one')
+  await waitForSessionSettled(first)
   expect(spawnRecords.length).toBe(1)
   const childA = fakeChildren[0]!
-  // A is the actively-viewed session → its runtime survives the turn end.
+  // The turn ended without any viewing registration → no leave marker →
+  // the runtime survives the turn end.
   expect(childA.exited).toBe(false)
 
-  // Message B goes to a NEW managed session that nobody ever views; A stays
-  // open (not deleted). B's turn end hands B's runtime back immediately.
-  const second = createManagedSession({ id: `leak-session-b-${sessionCounter}`, name: 'Leak B', model: 'local-model', llmConnection: localLlm, messages: [] }, workspace, { messagesLoaded: true })
-  Object.assign(second, { accountId: 'account-leak', productSpaceId: 'enterprise', llmConnection: localLlm, model: 'local-model', messagesLoaded: true, messages: [{ id: 'user-b1', role: 'user', content: 'hello', timestamp: 1 }] })
-  sm.sessions.set(second.id, second)
-  await sm.sendMessage(second.id, 'session B message one')
+  // Second message on the SAME never-viewed session → reuse, no new spawn.
+  await sm.sendMessage(first.id, 'never-viewed message two')
+  await waitForSessionSettled(first)
+  expect(spawnRecords.length).toBe(1)
+  expect(childA.exited).toBe(false)
+
+  // A different abandoned never-viewed session keeps its runtime too.
+  const second = createSessionRecord(`nv-b-${sessionCounter}`)
+  await sm.sendMessage(second.id, 'never-viewed session B message')
   await waitForSessionSettled(second)
-  // B's turn-end hand-back is fire-and-forget — wait for the kill to land.
-  const childBKilled = await waitForChildKilled(fakeChildren[1]!.pid, 10_000)
-
-  printTimeline('fresh-session-per-message variant, after message B')
-  const alive = fakeChildren.filter(c => !c.exited)
   const childB = fakeChildren[1]!
-  console.log(`summary: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive.length} sessionAChildStillAlive=${!childA.exited} childBKilled=${childB.exited} llmRequests=${llmRequests}`)
+  expect(childB.exited).toBe(false)
 
-  // B was abandoned (never viewed) → handed back at its turn end; A (viewed)
-  // keeps its runtime — the leak shape is now bounded to zero extra children.
-  expect(childBKilled).toBe(true)
-  expect(childB.exited).toBe(true)
-  expect(alive.length).toBe(1)
-
-  // Same-session reuse on the VIEWED session A is unchanged (its agent still
-  // holds child A):
-  await sm.sendMessage(first.id, 'session A message two')
-  await waitForTurnSettled()
-  console.log(`after session A second message: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} llmRequests=${llmRequests}`)
-  if (spawnRecords.length === 2) {
-    console.log('=== 结论：被查看会话 A 的第二条消息仍复用 child A；被遗弃会话 B 的运行时已在回合结束时交还 —— 驱动模式的每消息泄漏形状被封住 ===')
-  } else {
-    console.log('=== 意外：被查看会话 A 的第二条消息触发了新 spawn，请复查 ===')
-    console.log(spawnRecords[spawnRecords.length - 1]!.stack)
-  }
-
-  // Reuse on the viewed session: still exactly two spawns total.
+  printTimeline('never-viewed variant')
+  const alive = aliveChildCount()
+  console.log(`summary never-viewed: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive}`)
   expect(spawnRecords.length).toBe(2)
-  expect(aliveChildCount()).toBe(1)
+  expect(killRecords.length).toBe(0)
+  expect(alive).toBe(2)
 }, 120_000)
 
 // [leak fix] Ownership boundary 1 ('viewing-left'): the user moves from A's
@@ -522,20 +514,23 @@ test('diagnostic: abandoned fresh-session runtimes are handed back at turn end; 
 test('[leak fix] leaving a session for another one disposes the left session subprocess', async () => {
   t0 = Date.now()
 
-  // Mirror the renderer order: ChatPage mounts A → setActiveViewing(A) → the
-  // user sends. (Viewing must exist BEFORE the send, or the turn-end boundary
-  // would hand the runtime back the moment the turn settles.)
+  // Mirror the renderer order: the shell registers A with a fresh token →
+  // the user sends. (Viewing must exist BEFORE the send — though under the
+  // marker model an unviewed turn is no longer disposed at turn end.)
   const sessionA = createSessionRecord(`view-a-${sessionCounter}`)
-  sm.setActiveViewingSession(sessionA.id, workspace.id)
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-view-a')
   await sm.sendMessage(sessionA.id, 'A message one')
   await waitForSessionSettled(sessionA)
   const childA = fakeChildren[0]!
   expect(aliveChildCount()).toBe(1)
 
-  // User opens B's chat view → setActiveViewing(B): the A→B hand-off. B has
-  // not been sent anything yet — exactly the "open a chat from the list" step.
+  // User opens B's chat view → the shell rotates the token: registers B with
+  // a fresh token AND clears A's own token (the two emissions of one view
+  // change). B has not been sent anything yet — exactly the "open a chat from
+  // the list" step. A loses its LAST registration on the clear → handed back.
   const sessionB = createSessionRecord(`view-b-${sessionCounter}`)
-  sm.setActiveViewingSession(sessionB.id, workspace.id)
+  sm.setActiveViewingSession(sessionB.id, workspace.id, 'test-token-view-b') // fresh token per view change
+  sm.clearActiveViewingSession('test-token-view-a', sessionA.id, workspace.id)
   const childAKilled = await waitForChildKilled(childA.pid, 10_000)
 
   // B's own turn runs while B is the viewed session → its runtime survives.
@@ -561,8 +556,8 @@ test('[leak fix] navigating home mid-turn disposes the runtime once the turn set
 
   llmDelayMs = 500
   const managedSessionA = createSessionRecord(`midturn-a-${sessionCounter}`)
-  // Mirror the renderer order: A's view is open when the user sends.
-  sm.setActiveViewingSession(managedSessionA.id, workspace.id)
+  // Mirror the renderer order: A's view is open (token-registered) when the user sends.
+  sm.setActiveViewingSession(managedSessionA.id, workspace.id, 'test-token-midturn')
 
   // Fire the turn WITHOUT awaiting; wait until the subprocess really exists.
   const sendPromise = sm.sendMessage(managedSessionA.id, 'slow mid-turn message')
@@ -573,14 +568,26 @@ test('[leak fix] navigating home mid-turn disposes the runtime once the turn set
   expect(spawnRecords.length).toBe(1)
   const childA = fakeChildren[0]!
 
-  // User navigates home mid-turn — the shell view-state boundary emits the
-  // session-scoped clearActiveViewing. The viewing-left boundary runs while
-  // the turn is live and must be skipped by the guards.
-  sm.clearActiveViewingSession(managedSessionA.id, workspace.id)
+  // User navigates home mid-turn — the shell emits the token-scoped
+  // clearActiveViewing. The leave boundary runs while the turn is live and
+  // must be skipped by the guards (marker stays set for the turn-end round).
+  sm.clearActiveViewingSession('test-token-midturn', managedSessionA.id, workspace.id)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const stillProcessing = managedSessionA.isProcessing || managedSessionA.agent?.isProcessing?.() === true
+  console.log(`mid-turn checkpoint: stillProcessing=${stillProcessing} killsForPid=${killRecords.filter(k => k.pid === childA.pid).length}`)
+  expect(stillProcessing).toBe(true)
   expect(killRecords.some(k => k.pid === childA.pid)).toBe(false)
 
   await sendPromise
   await waitForSessionSettled(managedSessionA)
+  // P1-2: the turn must have completed NORMALLY before the hand-back assertion
+  // — the delayed reply arrived as a real assistant message, no error turn.
+  const assistantMessages = managedSessionA.messages.filter((m: { role: string }) => m.role === 'assistant')
+  const errorMessages = managedSessionA.messages.filter((m: { role: string }) => m.role === 'error')
+  console.log(`mid-turn completion: assistantMessages=${assistantMessages.length} errorMessages=${errorMessages.length} lastTurnFailure=${JSON.stringify(managedSessionA.lastTurnFailure ?? null)}`)
+  expect(assistantMessages.length).toBeGreaterThanOrEqual(1)
+  expect(errorMessages.length).toBe(0)
+  expect(managedSessionA.lastTurnFailure).toBeUndefined()
   const childAKilled = await waitForChildKilled(childA.pid, 10_000)
   printTimeline('mid-turn leave variant')
   const alive = aliveChildCount()
@@ -596,22 +603,23 @@ test('[leak fix] returning to a handed-back session cold-starts one fresh runtim
   t0 = Date.now()
 
   const sessionA = createSessionRecord(`back-a-${sessionCounter}`)
-  sm.setActiveViewingSession(sessionA.id, workspace.id)
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-back-1')
   await sm.sendMessage(sessionA.id, 'A first message')
   await waitForSessionSettled(sessionA)
   const childA = fakeChildren[0]!
   expect(childA.exited).toBe(false)
 
-  // User navigates home → the shell emits the session-scoped clearActiveViewing
+  // User navigates home → the shell emits the token-scoped clearActiveViewing
   // and the runtime is handed back at the leave boundary.
-  sm.clearActiveViewingSession(sessionA.id, workspace.id)
+  sm.clearActiveViewingSession('test-token-back-1', sessionA.id, workspace.id)
   const childAKilled = await waitForChildKilled(childA.pid, 10_000)
   expect(childAKilled).toBe(true)
   expect(aliveChildCount()).toBe(0)
 
-  // User returns to A and sends a second message — a cold start is allowed
-  // (the runtime was handed back), exactly one new spawn, old child stays dead.
-  sm.setActiveViewingSession(sessionA.id, workspace.id)
+  // User returns to A (fresh token — clears the leave marker) and sends a
+  // second message: a cold start is allowed (the runtime was handed back),
+  // exactly one new spawn, old child stays dead.
+  sm.setActiveViewingSession(sessionA.id, workspace.id, 'test-token-back-2')
   await sm.sendMessage(sessionA.id, 'A second message after coming back')
   await waitForSessionSettled(sessionA)
 
@@ -625,36 +633,41 @@ test('[leak fix] returning to a handed-back session cold-starts one fresh runtim
   expect(killRecords.some(k => k.pid === childA.pid)).toBe(true)
 }, 60_000)
 
-// [leak fix] clearActiveViewing is a session-scoped CAS against the workspace
-// viewing binding: whichever order the shell events land in — set(Y) BEFORE
-// clear(X), or clear(X) BEFORE set(Y) — the outcome is identical (X handed
-// back, Y untouched). An out-of-order clear can never dispose the successor's
-// runtime. This is what makes the shell view-state effect and ChatPage's
-// setActiveViewing safe to interleave on a session switch.
-test('[leak fix] clearActiveViewing is order-idempotent against the viewing binding', async () => {
+// [leak fix] clearActiveViewing is a token-scoped CAS: whichever order the
+// shell events land in — set(Y) BEFORE clear(token,X), or clear(token,C)
+// BEFORE set(D) — the outcome is identical (the left session handed back, the
+// successor untouched). A clear whose token no longer matches is a pure no-op,
+// so an out-of-order event can never dispose the successor's runtime.
+test('[leak fix] clearActiveViewing is order-idempotent against the viewing token bindings', async () => {
   t0 = Date.now()
 
-  // ---- order 1: set(Y) lands first, clear(X) arrives afterwards ----
+  // ---- order 1: set(Y) lands first, clear(token,X) arrives afterwards ----
   const sessionX = createSessionRecord(`cas-x-${sessionCounter}`)
-  sm.setActiveViewingSession(sessionX.id, workspace.id)
+  sm.setActiveViewingSession(sessionX.id, workspace.id, 'test-token-cas-x')
   await sm.sendMessage(sessionX.id, 'X message one')
   await waitForSessionSettled(sessionX)
   const childX = fakeChildren[0]!
   expect(childX.exited).toBe(false)
 
   const sessionY = createSessionRecord(`cas-y-${sessionCounter}`)
-  sm.setActiveViewingSession(sessionY.id, workspace.id) // A→B hand-off: X disposed via the previous-id path
+  // The shell registers Y with a FRESH token. X still holds its own token, so
+  // X is NOT handed back yet — only the clear of X's own token does that.
+  sm.setActiveViewingSession(sessionY.id, workspace.id, 'test-token-cas-y')
+  expect(childX.exited).toBe(false)
   await sm.sendMessage(sessionY.id, 'Y message one')
   await waitForSessionSettled(sessionY)
   const childY = fakeChildren[1]!
+
+  // X's own token clears → X loses its LAST registration → handed back.
+  sm.clearActiveViewingSession('test-token-cas-x', sessionX.id, workspace.id)
   await waitForChildKilled(childX.pid, 10_000)
   expect(childX.exited).toBe(true)
   expect(childY.exited).toBe(false)
 
-  // Out-of-order clear for X — X no longer holds the binding, pure no-op.
-  const killsBeforeOutOfOrderClear = killRecords.length
-  sm.clearActiveViewingSession(sessionX.id, workspace.id)
-  expect(killRecords.length).toBe(killsBeforeOutOfOrderClear)
+  // Re-clearing X's already-removed token — pure no-op.
+  const killsBeforeNoopReclear = killRecords.length
+  sm.clearActiveViewingSession('test-token-cas-x', sessionX.id, workspace.id)
+  expect(killRecords.length).toBe(killsBeforeNoopReclear)
   expect(aliveChildCount()).toBe(1)
 
   // Y untouched and still reusing its runtime.
@@ -662,20 +675,20 @@ test('[leak fix] clearActiveViewing is order-idempotent against the viewing bind
   await waitForSessionSettled(sessionY)
   expect(spawnRecords.length).toBe(2)
 
-  // ---- order 2: clear(C) lands first, set(D) afterwards ----
+  // ---- order 2: clear(token,C) lands first, set(D) afterwards ----
   const sessionC = createSessionRecord(`cas-c-${sessionCounter}`)
-  sm.setActiveViewingSession(sessionC.id, workspace.id)
+  sm.setActiveViewingSession(sessionC.id, workspace.id, 'test-token-cas-c')
   await sm.sendMessage(sessionC.id, 'C message one')
   await waitForSessionSettled(sessionC)
   const childC = fakeChildren[2]!
   expect(childC.exited).toBe(false)
 
   const sessionD = createSessionRecord(`cas-d-${sessionCounter}`)
-  sm.clearActiveViewingSession(sessionC.id, workspace.id) // C still holds the binding → disposed
+  sm.clearActiveViewingSession('test-token-cas-c', sessionC.id, workspace.id) // C's token still bound → disposed
   await waitForChildKilled(childC.pid, 10_000)
   expect(childC.exited).toBe(true)
 
-  sm.setActiveViewingSession(sessionD.id, workspace.id) // successor arrives after the clear
+  sm.setActiveViewingSession(sessionD.id, workspace.id, 'test-token-cas-d') // successor arrives after the clear
   await sm.sendMessage(sessionD.id, 'D message one')
   await waitForSessionSettled(sessionD)
   const childD = fakeChildren[3]!
@@ -686,9 +699,11 @@ test('[leak fix] clearActiveViewing is order-idempotent against the viewing bind
   printTimeline('CAS ordering variant')
   const alive = aliveChildCount()
   console.log(`summary cas-ordering: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childDAlive=${!childD.exited}`)
+  // Y and D both remain registered and warm (their tokens were never cleared);
+  // X and C were handed back by their own token clears.
   expect(spawnRecords.length).toBe(4)
-  expect(killRecords.length).toBe(3)
-  expect(alive).toBe(1)
+  expect(killRecords.length).toBe(2)
+  expect(alive).toBe(2)
   expect(childD.exited).toBe(false)
 }, 60_000)
 

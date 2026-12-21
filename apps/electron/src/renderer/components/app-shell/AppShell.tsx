@@ -650,6 +650,7 @@ function AppShellContent({
     onUnarchiveSession,
     onMarkSessionRead,
     onMarkSessionUnread,
+    onSetActiveViewingSession,
     onClearActiveViewingSession,
     onSessionStatusChange,
     onRenameSession,
@@ -989,21 +990,29 @@ function AppShellContent({
     return null
   }, [navState])
 
-  // [leak fix] Shell view-state ownership boundary — the REAL "left the chat
-  // view" edge. ChatPage can stay mounted (0x0 hidden) after navigating home,
-  // so its unmount cleanup never fires; this effect watches the authoritative
-  // shell state instead: whenever the viewed chat moves off session X (home,
-  // another session, another navigator), emit clearActiveViewing(X). The
-  // main process CASes the clear against the session currently holding the
-  // workspace binding, so ordering vs ChatPage's setActiveViewing(Y) (child
-  // effects fire before this parent effect) is idempotent — Y is never hurt.
-  const lastViewedSessionRef = React.useRef<string | null>(null)
+  // [leak fix] SHELL-OWNED viewing registration — the single emission path
+  // (token model). ChatPage's own set/unmount emissions were removed: ChatPage
+  // can stay mounted (0x0 hidden) after "home" (unmount never fires) and its
+  // set effect was focus-gated (a blurred window pinned the old session).
+  // This effect watches the authoritative shell view state instead: each view
+  // change rotates the token — set(S_new, freshToken); when the view moves off
+  // S_old, clear(token, S_old). The main process CASes each clear against the
+  // token's own binding, so ordering against set(Y) is idempotent: whichever
+  // lands first, X is handed back and Y is never hurt. No focus gate:
+  // viewing = "which view is displayed", independent of window focus.
+  const activeViewingRegistrationRef = React.useRef<{ token: string; sessionId: string } | null>(null)
   React.useEffect(() => {
     const currentSessionId = isSessionsNavigation(navState) ? navState.details?.sessionId ?? null : null
-    const previousViewedSessionId = lastViewedSessionRef.current
-    lastViewedSessionRef.current = currentSessionId
-    if (previousViewedSessionId !== null && previousViewedSessionId !== currentSessionId) {
-      onClearActiveViewingSession(previousViewedSessionId)
+    const registered = activeViewingRegistrationRef.current
+    if (registered?.sessionId === currentSessionId) return // same view (e.g. filter tweak) — keep the token
+    if (registered) {
+      onClearActiveViewingSession(registered.sessionId, registered.token)
+      activeViewingRegistrationRef.current = null
+    }
+    if (currentSessionId) {
+      const token = crypto.randomUUID()
+      onSetActiveViewingSession(currentSessionId, token)
+      activeViewingRegistrationRef.current = { token, sessionId: currentSessionId }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navState])

@@ -2762,22 +2762,20 @@ export default function App() {
    * Called when user navigates to a session. Main process uses this to determine
    * whether to mark new assistant messages as unread.
    */
-  const handleSetActiveViewingSession = useCallback((sessionId: string) => {
+  // [leak fix] shell-owned viewing registration (token model). The shell is
+  // the ONLY emitter: AppShell registers the displayed chat view with a fresh
+  // token per view change and clears the previous token when the view moves
+  // off a session. The main process CASes each clear against the token's own
+  // binding, so out-of-order events can never hurt the successor session.
+  const handleSetActiveViewingSession = useCallback((sessionId: string, token: string) => {
     // Optimistic UI update: clear hasUnread immediately
     updateSessionById(sessionId, { hasUnread: false })
     // Tell main process user is viewing this session
-    window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', workspaceId: windowWorkspaceId ?? '' })
+    window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', token, workspaceId: windowWorkspaceId ?? '' }).catch(() => {})
   }, [updateSessionById, windowWorkspaceId])
 
-  // [leak fix] the chat view left. Emitted from two places: the shell
-  // view-state effect (AppShell watches navState.details leaving a session —
-  // the REAL boundary, since ChatPage can stay mounted at 0x0 after "home")
-  // and ChatPage's unmount cleanup as a fallback. The payload carries the
-  // leaving sessionId; the main process CASes the clear against the session
-  // currently holding the workspace binding, so out-of-order events (after a
-  // setActiveViewing(Y)) can never dispose Y's runtime.
-  const handleClearActiveViewingSession = useCallback((sessionId: string) => {
-    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', sessionId, workspaceId: windowWorkspaceId ?? '' })
+  const handleClearActiveViewingSession = useCallback((sessionId: string, token: string) => {
+    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', sessionId, token, workspaceId: windowWorkspaceId ?? '' }).catch(() => {})
   }, [windowWorkspaceId])
 
   const handleMarkSessionRead = useCallback((sessionId: string) => {

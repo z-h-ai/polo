@@ -1058,6 +1058,17 @@ interface ManagedSession {
    */
   sessionMigrating?: boolean
   agent: AgentInstance | null  // Lazy-loaded - null until first message
+  /**
+   * [fix-agent-subprocess-leak] Runtime-only: set when the session's LAST
+   * viewing registration moved off it (a viewing-leave boundary). The
+   * turn-end boundary hands the runtime back ONLY for marked sessions —
+   * sessions never viewed at all (Edit Popover, automation, Goal
+   * continuations, background tasks, no-focus drivers) are never
+   * turn-end-disposed, so cross-turn runtime reuse is preserved everywhere.
+   * Cleared when the user re-registers a viewing token for the session, or
+   * when the hand-back actually runs.
+   */
+  agentOrphanedByViewingLeave?: boolean
   messages: Message[]
   isProcessing: boolean
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
@@ -1491,12 +1502,15 @@ const PI_SDK_MESSAGE_ID_CACHE_LIMIT = 256
 // abandoned) session leaked one subprocess per message. The ownership model is
 // 「哪里启动的哪里负责关掉」— the runtime is handed back at the moment its owner
 // leaves:
-//   1. VIEWING-LEFT: leaving a session's chat view (switching to another
-//      session, or navigating home) disposes that session's runtime — unless
-//      it still has pending work (see isAgentRuntimeReclaimBlocked).
-//   2. TURN-END: a turn that finishes on a session nobody is viewing anymore
-//      disposes immediately ('viewing-left-after-turn') — the callback that
-//      covers "switched away while the turn was still running".
+//   1. VIEWING-LEFT: the shell owns viewing registration as TOKENS (one per
+//      chat view). When a session's LAST token moves off it, the session is
+//      marked viewing-leave-orphaned and its runtime is disposed — unless it
+//      still has pending work (see isAgentRuntimeReclaimBlocked).
+//   2. TURN-END (marker-gated, P0-1): a turn that finishes on a MARKED
+//      session (viewed-then-left) disposes immediately
+//      ('viewing-left-after-turn'). Sessions never viewed at all carry no
+//      marker — Edit Popover, automation, Goal continuations, background
+//      tasks and no-focus drivers keep cross-turn runtime reuse.
 //   3. AUTH-RETRY: the auth-expiry teardown goes through the bounded disposal
 //      instead of a bare `managed.agent = null` orphan.
 //   4. QUIT: cleanup() disposes everything still live, bounded (~3s).
@@ -2992,7 +3006,13 @@ export class SessionManager implements ISessionManager {
    * Map of workspaceId -> sessionId. Used to determine if a session should be
    * marked as unread when assistant completes - if user is viewing it, don't mark unread.
    */
-  private activeViewingSession: Map<string, string> = new Map()
+  /**
+   * [fix-agent-subprocess-leak] Viewing registrations as a TOKEN set — one
+   * token per registered chat view (each shell/window registers its own), so
+   * multi-window viewing is naturally supported. The value records which
+   * session+workspace the token currently shows.
+   */
+  private activeViewingTokens: Map<string, { sessionId: string; workspaceId: string }> = new Map()
   /** Coordinates startup initialization waiters from IPC handlers. */
   private initGate = new InitGate()
   // O(1) index: taskId → sessionId for background task output lookup (avoids O(n) session scan)
@@ -7502,21 +7522,25 @@ export class SessionManager implements ISessionManager {
   // ==========================================================================
   // [fix-agent-subprocess-leak] Agent runtime ownership hand-back.
   //
-  // The viewing boundary: when the user leaves a session's chat view, its
-  // runtime is handed back (disposed) — either immediately at the boundary
-  // ('viewing-left'), or right when the turn that was still running settles
-  // ('viewing-left-after-turn'). No timers: the boundaries are the two events
-  // that end ownership of the runtime. Disposals run under the same per-
-  // session lifecycle lock as tryRefreshAgentRuntime and re-validate the
-  // guards inside the lock.
+  // The viewing-leave boundary: when a session's LAST viewing token moves off
+  // it (shell-owned token registration — see activeViewingTokens), the session
+  // is marked `agentOrphanedByViewingLeave` and its runtime is handed back
+  // (disposed) — either immediately at the boundary ('viewing-left'), or right
+  // when the turn that was still running settles ('viewing-left-after-turn',
+  // marker-gated). No timers: the boundaries are the two events that end
+  // ownership of the runtime. Sessions never viewed at all never carry the
+  // marker, so driven/embedded flows keep cross-turn runtime reuse. Disposals
+  // run under the same per-session lifecycle lock as tryRefreshAgentRuntime
+  // and re-validate the guards inside the lock.
   // ==========================================================================
 
   /**
    * Guard predicate: true when the managed session still has pending work or
    * pending machinery — its runtime must not be handed back at a boundary.
    * Deliberately over-inclusive ("宁多勿漏"): a missed guard would kill a live
-   * turn's subprocess, while an extra guard only leaves the runtime for a
-   * later boundary (next leave / quit cleanup).
+   * turn's subprocess, while an extra guard only defers the hand-back — the
+   * viewing-leave marker survives until the disposal actually runs, so the
+   * next boundary (turn end / next leave / quit cleanup) converges.
    */
   private isAgentRuntimeReclaimBlocked(
     managed: ManagedSession,
@@ -7541,22 +7565,20 @@ export class SessionManager implements ISessionManager {
       || managed.autoRetryTimer !== undefined
       || managed.autoRetryPending !== undefined
       || managed.disposalIncomplete !== undefined
+      || managed.pendingAuthRequestId !== undefined
+      || managed.pendingAuthRequest !== undefined
+      || managed.goalPlanReviewPending === true
       || managed.sessionMigrating === true
       || managed.isAsyncOperationOngoing === true
   }
 
-  /** True when NO workspace's chat view currently shows this session. */
-  private isSessionViewingLeft(managed: ManagedSession): boolean {
-    for (const viewedSessionId of this.activeViewingSession.values()) {
-      if (viewedSessionId === managed.id) return false
-    }
-    return true
-  }
-
   /**
    * Fire-and-forget hand-back: dispose the session's runtime if it is safe
-   * (no pending work). Callers are the ownership boundaries — leaving the
-   * session's view, or its turn settling after the user already left.
+   * (no pending work). Callers are the viewing-leave ownership boundaries —
+   * the session's last viewing token moved off it, or its turn settled after
+   * such a leave (marker-gated). STRICT disposal (P1-1): a failed teardown
+   * leaves `disposalIncomplete` + the manager-owned quarantine, which the
+   * next boundary / next construction settles via settlePendingRuntimeDisposal.
    *
    * `ignoreAgentProcessingFlag` (turn-end boundary only): onProcessingStopped
    * IS the authoritative turn-stop decision; the backend's own processing flag
@@ -7574,8 +7596,11 @@ export class SessionManager implements ISessionManager {
       // Re-validate inside the lifecycle lock: a turn may have claimed the
       // session between the boundary and this lock acquisition.
       if (!managed.agent || this.isAgentRuntimeReclaimBlocked(managed, opts)) return
+      // The hand-back is actually happening — the leave marker is consumed
+      // (a guard-blocked round keeps the marker for the next boundary).
+      managed.agentOrphanedByViewingLeave = false
       sessionLog.info(`[agent-lifecycle] Handing back agent runtime for session ${managed.id} (${reason})`)
-      await this.disposeManagedAgentRuntime(managed, reason, { bestEffort: true })
+      await this.disposeManagedAgentRuntime(managed, reason)
     }).catch(error => {
       sessionLog.warn(`[agent-lifecycle] Runtime hand-back failed for session ${managed.id} (${reason}):`, error)
     })
@@ -9911,61 +9936,76 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Set which session the user is actively viewing.
-   * Called when user navigates to a session (or, with null, when they leave
-   * the chat view for the home/list). Tracks unread state AND — [leak fix] —
-   * is the ownership boundary that hands back the PREVIOUS session's agent
-   * runtime: leaving X's view means X's PiAgent subprocess is no longer
-   * owned by a visible chat and is disposed here (unless it still has
-   * pending work; the turn-end boundary then catches it when it settles).
+   * Register a viewing token for `sessionId`. The SHELL owns registration
+   * (one token per chat view, rotated on every view change) — this is the
+   * only emission path; focus never registers or unregisters (viewing =
+   * "which view is displayed", independent of window focus). Tracks unread
+   * state AND — [leak fix] — is a viewing-leave boundary: a same-token
+   * rebinding to a different session moves off the previous session, which
+   * (once it has no tokens left anywhere) is marked viewing-leave-orphaned
+   * and handed back immediately if safe.
    */
-  setActiveViewingSession(sessionId: string | null, workspaceId: string): void {
-    const previousSessionId = this.activeViewingSession.get(workspaceId)
-    if (sessionId) {
-      this.activeViewingSession.set(workspaceId, sessionId)
-      // When user starts viewing a session that's not processing, clear unread
-      const managed = this.sessions.get(sessionId)
-      if (managed && !managed.isProcessing && managed.hasUnread) {
-        this.markSessionRead(sessionId)
-      }
-    } else {
-      this.activeViewingSession.delete(workspaceId)
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string): void {
+    const previous = this.activeViewingTokens.get(token)
+    this.activeViewingTokens.set(token, { sessionId, workspaceId })
+    if (previous && previous.sessionId !== sessionId) {
+      this.handleSessionLostLastViewingToken(previous.sessionId)
     }
-    // [leak fix] viewing actually moved off X (a same-id re-emission from a
-    // refocus is NOT a leave): hand X's runtime back at this boundary.
-    const leftSessionId = previousSessionId !== undefined && previousSessionId !== sessionId
-      ? previousSessionId
-      : undefined
-    if (leftSessionId !== undefined) {
-      this.disposeAgentRuntimeAtViewingBoundary(this.sessions.get(leftSessionId), 'viewing-left')
+    const managed = this.sessions.get(sessionId)
+    // The user is (back) on this session — any pending viewing-leave marker
+    // from an earlier leave is void.
+    if (managed) managed.agentOrphanedByViewingLeave = false
+    // When user starts viewing a session that's not processing, clear unread
+    if (managed && !managed.isProcessing && managed.hasUnread) {
+      this.markSessionRead(sessionId)
     }
   }
 
   /**
-   * [leak fix] Session-SCOPED CAS clear of the viewing binding: only the
-   * session that is CURRENTLY the workspace's active view may clear it —
-   * otherwise this is a no-op. Drives the shell view-state boundary
-   * (navState.details leaving a session) and ChatPage's unmount fallback.
-   * Out-of-order events can never hurt the successor: if set(Y) landed before
-   * clear(X), X is no longer the binding and Y's runtime is untouched.
+   * [leak fix] A viewing registration moved off `sessionId` (token rebind or
+   * scoped CAS clear). Only when the session lost its LAST token — no window
+   * or panel anywhere still shows it — is it "orphaned by a viewing leave":
+   * mark it so the turn-end boundary hands the runtime back once any running
+   * turn settles, and dispose immediately when it is safe. Sessions never
+   * viewed at all never carry the marker — Edit Popover, automation, Goal
+   * continuations, background tasks and no-focus drivers keep cross-turn
+   * runtime reuse untouched.
    */
-  clearActiveViewingSession(scopedSessionId: string, workspaceId: string): void {
-    if (this.activeViewingSession.get(workspaceId) !== scopedSessionId) return
-    this.activeViewingSession.delete(workspaceId)
-    this.disposeAgentRuntimeAtViewingBoundary(this.sessions.get(scopedSessionId), 'viewing-left')
+  private handleSessionLostLastViewingToken(sessionId: string): void {
+    for (const bound of this.activeViewingTokens.values()) {
+      if (bound.sessionId === sessionId) return // still viewed somewhere
+    }
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    managed.agentOrphanedByViewingLeave = true
+    this.disposeAgentRuntimeAtViewingBoundary(managed, 'viewing-left')
   }
 
   /**
-   * Clear the whole workspace's viewing binding. Called when all windows
+   * [leak fix] Session-SCOPED token CAS clear of a viewing registration: the
+   * removal happens only when `token` is currently bound to `sessionId` in
+   * `workspaceId` — otherwise a no-op. Out-of-order shell events can never
+   * hurt the successor: if set(Y) landed before clear(X), X's own token CAS
+   * still resolves independently and Y is never touched.
+   */
+  clearActiveViewingSession(token: string, scopedSessionId: string, workspaceId: string): void {
+    const bound = this.activeViewingTokens.get(token)
+    if (!bound || bound.sessionId !== scopedSessionId || bound.workspaceId !== workspaceId) return
+    this.activeViewingTokens.delete(token)
+    this.handleSessionLostLastViewingToken(scopedSessionId)
+  }
+
+  /**
+   * Clear all viewing tokens bound to a workspace. Called when all windows
    * leave a workspace (workspace switch) to ensure read/unread state is
-   * correct — and, [leak fix], the previously viewed session's runtime is
+   * correct — and, [leak fix], each session that loses its last token is
    * handed back at this "moved off to empty" boundary too.
    */
   clearWorkspaceActiveViewing(workspaceId: string): void {
-    const previousSessionId = this.activeViewingSession.get(workspaceId)
-    this.activeViewingSession.delete(workspaceId)
-    if (previousSessionId !== undefined) {
-      this.disposeAgentRuntimeAtViewingBoundary(this.sessions.get(previousSessionId), 'viewing-left')
+    for (const [token, bound] of [...this.activeViewingTokens]) {
+      if (bound.workspaceId !== workspaceId) continue
+      this.activeViewingTokens.delete(token)
+      this.handleSessionLostLastViewingToken(bound.sessionId)
     }
   }
 
@@ -9973,7 +10013,10 @@ export class SessionManager implements ISessionManager {
    * Check if a session is currently being viewed by the user
    */
   private isSessionBeingViewed(sessionId: string, workspaceId: string): boolean {
-    return this.activeViewingSession.get(workspaceId) === sessionId
+    for (const bound of this.activeViewingTokens.values()) {
+      if (bound.sessionId === sessionId && bound.workspaceId === workspaceId) return true
+    }
+    return false
   }
 
   /**
@@ -13074,15 +13117,17 @@ export class SessionManager implements ISessionManager {
         // 2. Destroy the agent — the new agent's postInit() will refresh auth.
         // [fix-agent-subprocess-leak] the previous bare `managed.agent = null`
         // orphaned the live PiAgent subprocess (never killed — a subprocess
-        // leaked on every auth-expired message). Route through the same bounded
-        // disposal every other caller uses, under the per-session lifecycle
-        // lock so it cannot race a concurrent runtime refresh/hand-back.
-        // Best-effort: a failed disposal never blocks the retry (this whole
-        // block already runs inside the setImmediate try/catch below).
+        // leaked on every auth-expired message). Route through the same STRICT
+        // bounded disposal every other caller uses (P1-1: no bestEffort — a
+        // failed teardown leaves disposalIncomplete + quarantine, which the
+        // retry's getOrCreateAgent settles before constructing the successor),
+        // under the per-session lifecycle lock so it cannot race a concurrent
+        // runtime refresh/hand-back. Failure never blocks the retry (this
+        // whole block already runs inside the setImmediate try/catch below).
         sessionLog.info(`[auth-retry] Destroying agent for session ${sessionId}`)
         try {
           await this.withAgentRuntimeLifecycleLock(managed, () =>
-            this.disposeManagedAgentRuntime(managed, 'auth-retry', { bestEffort: true }))
+            this.disposeManagedAgentRuntime(managed, 'auth-retry'))
         } catch (disposeError) {
           sessionLog.warn(`[auth-retry] Agent runtime disposal for session ${sessionId} failed; continuing retry:`, disposeError)
         }
@@ -13204,12 +13249,15 @@ export class SessionManager implements ISessionManager {
     // naturally, and blocking epochs have no live calls (those were aborted at
     // the transition itself).
     this.clearBrowserControlAtTurnEnd(managed)
-    // [leak fix] turn-end ownership boundary ('viewing-left-after-turn'): if
-    // the user left this session's view while the turn was still running, the
-    // viewing-left boundary skipped the disposal (guards) — hand the runtime
-    // back now that the turn has settled. A queued-message replay keeps the
-    // runtime via the messageQueue guard until ITS turn ends here too.
-    if (this.isSessionViewingLeft(managed)) {
+    // [leak fix] turn-end ownership boundary ('viewing-left-after-turn'),
+    // GATED on the explicit viewing-leave marker (P0-1, plan A): ONLY a
+    // session that was actually viewed and then left gets handed back here.
+    // Sessions never viewed at all (Edit Popover, automation, Goal
+    // continuations, background tasks, no-focus drivers) are never
+    // turn-end-disposed — cross-turn runtime reuse is preserved everywhere.
+    // A guard-blocked round (e.g. queued-message replay) keeps the marker so
+    // the hand-back retries after the replayed turn ends here too.
+    if (managed.agentOrphanedByViewingLeave) {
       this.disposeAgentRuntimeAtViewingBoundary(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
     }
     const turnStartFinalMessageId = managed.turnStartFinalMessageId

@@ -497,6 +497,7 @@ function AppShellHost({ children, createProjectOpen, onSetCreateProjectOpen }: {
       onMarkSessionRead: noop,
       onMarkSessionUnread: noop,
       onSetActiveViewingSession: noop,
+      onClearActiveViewingSession: noop,
       onSessionStatusChange: noop,
       onDeleteSession: noopAsyncTrue,
       onRespondToPermission: noop,

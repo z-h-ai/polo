@@ -194,10 +194,14 @@ export interface AppShellContextType {
   onUnarchiveSession: (sessionId: string) => void
   onMarkSessionRead: (sessionId: string) => void
   onMarkSessionUnread: (sessionId: string) => void
-  /** Track which session user is viewing (for unread state machine) */
-  onSetActiveViewingSession: (sessionId: string) => void
-  /** Chat view left (ChatPage unmounted) — drops active-viewing + hands the runtime back */
-  onClearActiveViewingSession: (sessionId: string) => void
+  /**
+   * Shell-owned viewing registration (token model): the shell registers the
+   * chat view it displays with a fresh token per view change. Focus is not a
+   * gate — viewing is "which view is displayed", independent of focus.
+   */
+  onSetActiveViewingSession: (sessionId: string, token: string) => void
+  /** Viewing left: scoped token CAS clear + hands the runtime back. */
+  onClearActiveViewingSession: (sessionId: string, token: string) => void
   onSessionStatusChange: (sessionId: string, state: SessionStatus) => void
   onDeleteSession: (sessionId: string, skipConfirmation?: boolean) => Promise<boolean>
 
