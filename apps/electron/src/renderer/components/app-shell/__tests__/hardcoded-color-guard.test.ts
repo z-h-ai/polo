@@ -182,16 +182,9 @@ const PERMANENT_EXCLUSIONS = [
  */
 const EXEMPTED_FILES: string[] = [
   // --- （U1 已落地清空） ---
-  // --- U2 圈子与企业 ---
+  // --- （U2 已落地清空） ---
   // MessagingPlatformIcon 的品牌色是 hex 字面量（#229ED9 等），不属调色板类，
   // 不在本表；U2 改该文件时按 D3 加行内豁免标记（品牌色永久豁免）。
-  'components/messaging/LarkConnectDialog.tsx',
-  'components/messaging/TelegramConnectDialog.tsx',
-  'components/messaging/WhatsAppConnectDialog.tsx',
-  'components/messaging/access/AccessModeBanner.tsx',
-  'components/messaging/access/BindingAllowListPopover.tsx',
-  'components/messaging/access/OwnersListEditor.tsx',
-  'components/workspace/AddWorkspaceStep_ConnectRemote.tsx',
   // --- U3 启动登录与空间 ---
   'components/onboarding/GitBashWarning.tsx',
   'components/ResetConfirmationDialog.tsx',

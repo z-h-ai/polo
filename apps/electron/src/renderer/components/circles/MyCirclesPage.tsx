@@ -323,7 +323,7 @@ export function MyCirclesPage() {
             type="button"
             data-testid="my-circles-back"
             onClick={handleBack}
-            className="inline-flex min-h-[30px] w-fit shrink-0 items-center gap-[5px] rounded-[6px] border-0 bg-transparent px-[8px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground"
+            className="inline-flex min-h-[30px] w-fit shrink-0 items-center gap-[5px] rounded-md border-0 bg-transparent px-[8px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground"
           >
             {t('poo70.c3.page.back')}
           </button>
@@ -348,7 +348,7 @@ export function MyCirclesPage() {
 
         {phase === 'denied' && (
           <div
-            className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+            className="mt-[24px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
             data-testid="my-circles-restricted-banner"
           >
             {t('poo70.c3.state.denied')}
@@ -357,7 +357,7 @@ export function MyCirclesPage() {
 
         {phase === 'idle' && (
           <div
-            className="mt-[24px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
+            className="mt-[24px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
             data-testid="my-circles-idle-banner"
           >
             {t('poo70.c3.state.idle')}
@@ -366,7 +366,7 @@ export function MyCirclesPage() {
 
         {phase === 'loading' && (
           <div
-            className="mt-[24px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-4 text-sm text-muted-foreground"
+            className="mt-[24px] rounded-xl border border-border bg-surface client-material-card px-4 py-4 text-sm text-muted-foreground"
             data-testid="my-circles-loading"
           >
             {t('poo70.c3.state.loading')}
@@ -375,7 +375,7 @@ export function MyCirclesPage() {
 
         {phase === 'empty' && (
           <div
-            className="mt-[24px] grid justify-items-center gap-[10px] rounded-[16px] border border-border bg-surface client-material-card px-[20px] py-[28px] text-center"
+            className="mt-[24px] grid justify-items-center gap-[10px] rounded-2xl border border-border bg-surface client-material-card px-[20px] py-[28px] text-center"
             data-testid="my-circles-empty"
           >
             <h2 className="m-0 text-[18px] font-bold text-foreground">{t('poo70.c3.state.emptyTitle')}</h2>
@@ -389,7 +389,7 @@ export function MyCirclesPage() {
 
         {phase === 'error' && !rowsAvailable && (
           <div
-            className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-4 text-sm text-destructive"
+            className="mt-[24px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-4 text-sm text-destructive"
             data-testid="my-circles-error"
           >
             <p className="m-0">{t('poo70.c3.state.errorTitle')}</p>
@@ -397,7 +397,7 @@ export function MyCirclesPage() {
               type="button"
               data-testid="my-circles-retry"
               onClick={handleRetry}
-              className="mt-[10px] inline-flex min-h-[30px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="mt-[10px] inline-flex min-h-[30px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             >
               {t('poo70.c3.action.retry')}
             </button>
@@ -406,7 +406,7 @@ export function MyCirclesPage() {
 
         {phase === 'offline' && !rowsAvailable && (
           <div
-            className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-4 text-sm text-info-text"
+            className="mt-[24px] rounded-xl border border-info/20 bg-info/8 px-4 py-4 text-sm text-info-text"
             data-testid="my-circles-offline"
           >
             <p className="m-0">{t('poo70.c3.state.offlineTitle')}</p>
@@ -414,7 +414,7 @@ export function MyCirclesPage() {
               type="button"
               data-testid="my-circles-retry"
               onClick={handleRetry}
-              className="mt-[10px] inline-flex min-h-[30px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="mt-[10px] inline-flex min-h-[30px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             >
               {t('poo70.c3.action.retry')}
             </button>
@@ -423,7 +423,7 @@ export function MyCirclesPage() {
 
         {phase === 'partial' && (
           <div
-            className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+            className="mt-[24px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
             data-testid="my-circles-partial-banner"
           >
             <span>{t('poo70.c3.state.partial')}</span>
@@ -432,7 +432,7 @@ export function MyCirclesPage() {
               data-testid="my-circles-partial-retry"
               onClick={handleRetry}
               disabled={resource.state.refreshing}
-              className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+              className="ml-[12px] inline-flex min-h-[28px] items-center rounded-lg border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
             >
               {t('poo70.c3.action.retry')}
             </button>
@@ -444,7 +444,7 @@ export function MyCirclesPage() {
         banner explains and carries the explicit retry. */}
         {rowsAvailable && hasReceiptErrors && phase !== 'partial' && (
           <div
-            className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+            className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
             data-testid="my-circles-stale-banner"
           >
             <span>{t('poo70.c3.state.stale')}</span>
@@ -452,7 +452,7 @@ export function MyCirclesPage() {
               type="button"
               data-testid="my-circles-stale-retry"
               onClick={handleRetry}
-              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             >
               {t('poo70.c3.action.retry')}
             </button>
@@ -473,7 +473,7 @@ export function MyCirclesPage() {
                 onChange={event => setQuery(event.target.value)}
                 placeholder={t('poo70.c3.search.placeholder')}
                 data-testid="my-circles-search"
-                className="min-h-[38px] w-full appearance-none rounded-[8px] border border-border bg-surface client-material-card px-[12px] py-[9px] text-[15px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
+                className="min-h-[38px] w-full appearance-none rounded-lg border border-border bg-surface client-material-card px-[12px] py-[9px] text-[15px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
               />
             </label>
             <label className="grid gap-[6px] text-[14px] text-muted-foreground">
@@ -501,7 +501,7 @@ export function MyCirclesPage() {
 
         {searchNoMatch && (
           <div
-            className="mt-[24px] grid justify-items-center gap-[10px] rounded-[16px] border border-border bg-surface client-material-card px-[20px] py-[28px] text-center"
+            className="mt-[24px] grid justify-items-center gap-[10px] rounded-2xl border border-border bg-surface client-material-card px-[20px] py-[28px] text-center"
             data-testid="my-circles-no-match"
           >
             <p className="m-0 text-[14px] text-foreground">{t('poo70.c3.state.noMatch')}</p>
@@ -513,7 +513,7 @@ export function MyCirclesPage() {
                 setQuery('')
                 setFilter('all')
               }}
-              className="inline-flex min-h-[30px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[30px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             >
               {t('poo70.c3.action.clearFilters')}
             </button>

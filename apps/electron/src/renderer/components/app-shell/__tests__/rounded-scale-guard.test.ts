@@ -182,19 +182,7 @@ const EXEMPT_MARKER = 'uio3-exempt'
  */
 const EXEMPTED_FILES: string[] = [
   // --- （U1 已落地清空） ---
-  // --- U2 圈子与企业 ---
-  'components/circles/CircleDetailPage.tsx',
-  'components/circles/CircleContentPanel.tsx',
-  'components/circles/LeaveCircleDialog.tsx',
-  'components/circles/CircleSupportPanel.tsx',
-  'components/circles/CircleSkillSummary.tsx',
-  'components/circles/CircleReturnPanel.tsx',
-  'components/circles/CircleUpdatesPanel.tsx',
-  'components/circles/MyCirclesPage.tsx',
-  'components/circles/MemberCircleRow.tsx',
-  'components/circles/CircleSubscriptionPanel.tsx',
-  'components/messaging/MessagingPlatformIcon.tsx',
-  'components/workspace/primitives.tsx',
+  // --- （U2 已落地清空） ---
   // --- U3 启动登录与空间 ---
   'components/onboarding/AdminLoginStep.tsx',
   'components/onboarding/ProviderSelectStep.tsx',

@@ -538,3 +538,24 @@ build.py --check，U0 记录适用）。
 与待审核徽标换 text-info-text 后暗部亮度与改前 dark:text-amber-400 相当（逐像素
 ΔB≈+6，清晰可读）；已保存态 text-success-text 在深浅两态均清晰。默认主题 --info
 本身即琥珀（hue 70），故浅色外观与改前一致属预期（联动换主题才是差异点）。
+
+## U2 · 圈子与企业（2026-12-21）
+
+**改动**：circles 10 文件圆角 98 处收刻度（13px×48→xl、14/16/20px→2xl、8px→lg、
+10/12→xl、6→md，与 Plan 锚点计数一致）；双线 2 行去 `border border-border` 留细线
+（MemberCircleRow:93 shadow-xs、CircleReturnPanel:164 shadow-middle）；messaging 语义
+色 8 处（三连接对话框已连接态 emerald→success、AccessModeBanner amber→info、
+BindingAllowListPopover 选中勾、OwnersListEditor 成员徽标）；workspace 8 色收口
+（ConnectRemote 连接成功×2→success-text、旧服务警示 yellow→info 家族）；primitives
+`shadow-strong` 改 `border border-border bg-surface`（D2-3）；MessagingPlatformIcon
+2 处 `rounded-[3px]`→sm + 品牌色 3 行加 `// uio3-exempt` 行内标记（D3）。
+
+**守卫**：两表删 U2 组行（圆角 12、颜色 7）；守卫 17 pass。
+
+**定向测试**：circles 8 文件 157、messaging 1 文件 6、workspace 1 文件 3——全 0 fail。
+typecheck:all / lint / i18n 三项过；再生链七步全绿。
+
+**闸门图**：after-u2-b3/ 16 张（8 场景浅深）逐张目检通过：我的圈子与详情三分区
+平涂白面细边、无双线无真阴影；设置·消息页平台图标品牌色不变（Telegram 蓝/
+WhatsApp 绿/Lark 青）；配对码与 WhatsApp 二维码对话框正常；「Not connected」英文
+回退为已冻结的 DEV-24（U7 补文案）。

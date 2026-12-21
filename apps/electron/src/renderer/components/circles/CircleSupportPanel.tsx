@@ -237,7 +237,7 @@ export function CircleSupportPanel({
 
   return (
     <section
-      className="mt-[24px] rounded-[13px] border border-border bg-surface client-material-card px-[18px] py-[20px]"
+      className="mt-[24px] rounded-xl border border-border bg-surface client-material-card px-[18px] py-[20px]"
       data-testid="circle-support-panel"
       data-target-kind={target.kind}
       data-circle-id={target.circleId ?? undefined}
@@ -276,7 +276,7 @@ export function CircleSupportPanel({
 
             {permissionBlocked && (
               <span
-                className="block rounded-[10px] border border-destructive/25 bg-destructive/8 px-3 py-2 text-xs text-destructive"
+                className="block rounded-xl border border-destructive/25 bg-destructive/8 px-3 py-2 text-xs text-destructive"
                 data-testid="circle-support-forbidden"
                 role="alert"
               >
@@ -287,7 +287,7 @@ export function CircleSupportPanel({
 
             {support?.availability === 'upstream_pending' && (
               <span
-                className="block rounded-[10px] border border-info/20 bg-info/8 px-3 py-2 text-xs text-info-text"
+                className="block rounded-xl border border-info/20 bg-info/8 px-3 py-2 text-xs text-info-text"
                 data-testid="circle-support-pending-upstream"
                 role="status"
               >
@@ -327,7 +327,7 @@ export function CircleSupportPanel({
                     key={imageReceiptVersionRef.current}
                     src={support.qrDataUri}
                     alt={t('poo70.s1.qrAlt')}
-                    className="my-[12px] block h-auto max-w-full rounded-[10px] border border-border"
+                    className="my-[12px] block h-auto max-w-full rounded-xl border border-border"
                     width={192}
                     onError={() => {
                       if (currentSupportRef.current === support) setFailedImageReceipt(support)
@@ -355,7 +355,7 @@ export function CircleSupportPanel({
           value={copyText}
           aria-label={t('poo70.s1.copyLabel')}
           data-testid="circle-support-info-text"
-          className="min-h-[64px] w-full resize-y rounded-[10px] border border-border bg-background px-[12px] py-[8px] text-[14px] leading-[1.6] text-foreground outline-none focus-visible:border-accent"
+          className="min-h-[64px] w-full resize-y rounded-xl border border-border bg-background px-[12px] py-[8px] text-[14px] leading-[1.6] text-foreground outline-none focus-visible:border-accent"
         />
       </label>
       <p
@@ -371,7 +371,7 @@ export function CircleSupportPanel({
         <button
           type="button"
           data-testid="circle-support-copy"
-          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
           onClick={handleCopy}
         >
           {t('poo70.s1.copy')}
@@ -380,7 +380,7 @@ export function CircleSupportPanel({
           <button
             type="button"
             data-testid="circle-support-reload"
-            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             onClick={() => void refreshSupport()}
           >
             {t('poo70.s1.reload')}
@@ -390,7 +390,7 @@ export function CircleSupportPanel({
           <button
             type="button"
             data-testid="circle-support-recheck"
-            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             onClick={onRecheck}
           >
             {t('poo70.s1.recheck')}
@@ -399,7 +399,7 @@ export function CircleSupportPanel({
         <button
           type="button"
           data-testid="circle-support-back"
-          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
           onClick={onBack}
         >
           {backLabel}

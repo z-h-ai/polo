@@ -97,11 +97,11 @@ export function CircleSkillSummary({ skills }: CircleSkillSummaryProps) {
           data-artifact-id={skill.artifactId}
           data-artifact-status={skill.artifactStatus}
           data-stable-version-id={skill.stableVersionId ?? ''}
-          className="flex items-start gap-[14px] rounded-[14px] border border-foreground/10 bg-surface client-material-card px-[16px] py-[14px]"
+          className="flex items-start gap-[14px] rounded-2xl border border-foreground/10 bg-surface client-material-card px-[16px] py-[14px]"
         >
           <span
             aria-hidden="true"
-            className="mt-[2px] grid size-[38px] flex-none place-items-center rounded-[12px] bg-[color-mix(in_srgb,var(--success)_11%,transparent)] text-[15px] font-semibold text-success"
+            className="mt-[2px] grid size-[38px] flex-none place-items-center rounded-xl bg-[color-mix(in_srgb,var(--success)_11%,transparent)] text-[15px] font-semibold text-success"
           >
             {(skill.name ?? '').slice(0, 1)}
           </span>
