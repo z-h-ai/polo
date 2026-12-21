@@ -9,6 +9,7 @@ function createTestHarness(overrides?: { workspaceId?: string | null }) {
   const handlers = new Map<string, HandlerFn>()
   const invokeClientCalls: Array<{ clientId: string; channel: string; args: any[] }> = []
   const pushCalls: Array<{ channel: string; target: any; args: any[] }> = []
+  const logInfos: unknown[][] = []
 
   const server: RpcServer = {
     handle(channel, handler) {
@@ -35,7 +36,7 @@ function createTestHarness(overrides?: { workspaceId?: string | null }) {
       appVersion: '0.0.0-test',
       isDebugMode: true,
       logger: {
-        info: () => {},
+        info: (...args: unknown[]) => { logInfos.push(args) },
         warn: () => {},
         error: () => {},
         debug: () => {},
@@ -61,7 +62,7 @@ function createTestHarness(overrides?: { workspaceId?: string | null }) {
     signal: new AbortController().signal,
   }
 
-  return { openUrl, ctx, invokeClientCalls, pushCalls }
+  return { openUrl, ctx, invokeClientCalls, pushCalls, logInfos }
 }
 
 function pushedNavigation(pushCall: { channel: string; args: any[] }): Record<string, unknown> {
@@ -104,6 +105,24 @@ describe('registerSystemCoreHandlers OPEN_URL', () => {
       actionParams: { id: 'session-9', mode: 'ask' },
       origin: 'external',
     })
+  })
+
+  it('logs ONE redacted clamp line — modes and action only, never URL params', async () => {
+    const { openUrl, ctx, logInfos } = createTestHarness()
+
+    await openUrl(ctx, 'poloai://action/set-mode/session-9?input=secret-prompt&mode=allow-all')
+
+    const clampedLines = logInfos
+      .flat()
+      .filter(entry => typeof entry === 'string' && entry.includes('clamped protocol-source mode'))
+    expect(clampedLines).toEqual([
+      'clamped protocol-source mode allow-all→ask via OPEN_URL (action=set-mode)',
+    ])
+    // Privacy: the redacted line must not carry the URL or any query param.
+    const serialized = JSON.stringify(clampedLines)
+    expect(serialized).not.toContain('session-9')
+    expect(serialized).not.toContain('secret-prompt')
+    expect(serialized).not.toContain('poloai://')
   })
 
   it('clamps the canonical execute name and workspace-prefixed new-session links', async () => {

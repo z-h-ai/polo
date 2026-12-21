@@ -384,14 +384,17 @@ export function parseDeepLink(url: string): DeepLinkTarget | null {
  * itself is NOT touched: the app's own EditPopover dispatches first-party
  * `mode=allow-all` URLs through the same parser (the renderer passes
  * `{ origin: 'internal' }` to `openUrl` and the OPEN_URL handler forwards it),
- * so the clamp lives at the handleDeepLink boundary only.
+ * so the clamp lives at the protocol-source ENTRY boundaries only — and both
+ * entries (this handleDeepLink boundary AND the LIVE server-core OPEN_URL
+ * handler) share the ONE implementation in
+ * @polo-ai/shared/protocol/deep-link-clamp so they can never drift.
  *
- * The rewrite itself lives in @polo-ai/shared/protocol/deep-link-clamp — THE
- * one implementation, shared with the LIVE server-core OPEN_URL handler so
- * the two entry paths can never drift (POO-433 hotfix: the electron-local
- * copy was dead code while the server-core handler routed poloai:// URLs
- * straight to deeplink:navigate, unclamped). This wrapper only adds the
- * main-process log line.
+ * (POO-433 hotfix: an earlier revision of this comment said the clamp lived
+ * "at the handleDeepLink boundary only" — that was written while the
+ * electron-local handler looked like the only OPEN_URL path; in the shipped
+ * registration topology the server-core handler is the live one.)
+ *
+ * This wrapper only adds the main-process log line.
  */
 export function clampProtocolPermissionMode(url: string): string {
   const clamped = clampDeepLinkPermissionMode(url)

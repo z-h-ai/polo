@@ -142,6 +142,25 @@ function assertLocalWorkspace(ctx: { workspaceId: string | null }, action: strin
   }
 }
 
+/**
+ * POO-433 (BUG-002, hotfix): ONE redacted line per OPEN_URL clamp — the action
+ * name and the mode values before/after ONLY. Never the URL itself: its query
+ * params carry user input (input text, badges, callbackIds), so the existing
+ * "Received request" line is the only place a full URL ever appears.
+ */
+function describeClampedModesForLog(url: string, effectiveUrl: string): string {
+  try {
+    const before = new URL(url)
+    const after = new URL(effectiveUrl)
+    const pathParts = after.pathname.split('/').filter(Boolean)
+    const action = after.hostname === 'workspace' ? pathParts[2] : pathParts[0]
+    const modes = (u: URL) => u.searchParams.getAll('mode').join(',') || '(none)'
+    return `clamped protocol-source mode ${modes(before)}→${modes(after)} via OPEN_URL (action=${action ?? 'unknown'})`
+  } catch {
+    return 'clamped protocol-source mode via OPEN_URL'
+  }
+}
+
 export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps): void {
   const windowManager = deps.windowManager
 
@@ -297,6 +316,10 @@ export function registerSystemCoreHandlers(server: RpcServer, deps: HandlerDeps)
         // renderer, exactly like handleDeepLink does.
         const originInternal = options?.origin === 'internal'
         const effectiveUrl = originInternal ? url : clampDeepLinkPermissionMode(url)
+        if (!originInternal && effectiveUrl !== url) {
+          // Redacted: action + before/after modes only (see helper doc).
+          deps.platform.logger.info('[OPEN_URL]', describeClampedModesForLog(url, effectiveUrl))
+        }
         const deepLink = parseInternalPoloAiDeepLink(new URL(effectiveUrl))
 
         if (deepLink?.handledNoop) {
