@@ -1,35 +1,99 @@
 // POO-437 — the per-turn timing tracker: exactly one record per turn on every
-// exit (complete / aborted / error), identity dedupe, the switch gate, the
-// reused-agent phase rules, the billing-protocol observation and the
+// exit (complete / aborted / error), identity dedupe (robust to a same-id
+// session rebuild), the switch gate, the reused-agent phase rules, the
+// contract-bounded counts, the nullable not-reached phases and the
 // numbers-and-enums-only wire shape. No SessionManager harness and no admin
 // transport: the tracker feeds the REAL shared `recordTurnTiming` with
-// injected sink ports, and the admission records it observes are written
-// through the real diag log.
+// injected sink ports. The billing protocol attribution is negotiated through
+// a REAL AssistantBillingCoordinator with a fake transport (the same path
+// production runs), so the tracker reads what the billing module actually
+// recorded.
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 import {
+  AdminError,
   getAdminClientIdentity,
   setAdminClientIdentity,
 } from '@polo-ai/shared/admin'
+import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import {
   disableDiagLog,
   enableDiagLog,
   onDiagEvent,
-  writeDiagEvent,
   type DiagLogRecord,
 } from '@polo-ai/shared/diagnostics'
-import { flushTimingQueue, initTimingSink, resetTimingSinkForTests } from '@polo-ai/shared/diagnostics/error-event-sink'
-import { resetTurnTimingForTests, startTurnTiming, TurnTimingTracker } from '../turn-timing'
+import { flushTimingQueue, initTimingSink, resetTimingSinkForTests } from '@polo-ai/shared/diagnostics/timing-sink'
+import { AssistantBillingCoordinator, readAssistantBillingProtocol, resetAssistantBillingProtocolForTests, type AssistantBillingTransport } from '../../runtime/assistant-billing'
+import { resetTurnTimingForTests, startSdkTurnTiming, startTurnTiming, TurnTimingTracker } from '../turn-timing'
 
 let tempDir: string
+const billingDirs: string[] = []
 let unsubscribeDiag: (() => void) | undefined
 let writtenDiagRecords: DiagLogRecord[]
 let submitted: Array<Array<Record<string, unknown>>>
 let isReportingEnabled = () => true
 let nowMs: number
+
+/** The journal scope the billing side negotiates for in these tests. */
+const SCOPE: AssistantBillingJournalScope = {
+  subjectKind: 'polo_assistant',
+  accountId: randomUUID(),
+  productSpaceId: randomUUID(),
+  adminOrigin: 'https://admin.example.invalid',
+}
+const A_DIFFERENT_SCOPE: AssistantBillingJournalScope = { ...SCOPE, accountId: randomUUID() }
+const BILLING_FACTS = { model: 'deepseek-chat', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.example/v1', credentialFingerprint: 'b'.repeat(64) }
+
+/**
+ * Run ONE real admission negotiation for SCOPE through the real coordinator
+ * (fake transport, tmp journals) so the billing module records the protocol
+ * the way production does. `routeGone` simulates the v2 prepare route
+ * answering 404 — the attempt falls back to the legacy two-step.
+ */
+async function negotiateAdmission(preparation: boolean, routeGone = false): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'turn-timing-billing-'))
+  billingDirs.push(dir)
+  const correlation = { request: { requestId: '', state: 'admitted' as const, providerCorrelation: { header: 'X-Polo-Request-Id' as const, nonce: 'a'.repeat(32) } }, idempotent: false as const }
+  const transport: AssistantBillingTransport = {
+    async capabilities() { return { preparation, recovery: false, settlement: false } },
+    async prepare(_s, runId, input) {
+      if (routeGone) throw new AdminError('route does not exist', 'NOT_FOUND', { status: 404 })
+      return { ...correlation, request: { ...correlation.request, requestId: input.requestId }, runId }
+    },
+    async start() {},
+    async admit(_s, _runId, input) { return { ...correlation, request: { ...correlation.request, requestId: input.requestId } } },
+    async report() { return { settlement: 'confirmed' as const } },
+    async finish() {},
+  }
+  const coordinator = new AssistantBillingCoordinator(
+    new BillingOutbox<AssistantBillingJournalScope>(dir),
+    () => transport,
+    Date.now, Math.random,
+    new BillingOutbox<AssistantBillingJournalScope>(join(dir, 'admitted')),
+  )
+  await coordinator.hooks(SCOPE, () => true).beforeSend(BILLING_FACTS)
+}
+
+/**
+ * Run the body under a deterministic monotonic clock: each `performance.now()`
+ * call advances 100 ms. The tick NEVER resets between windows (a rebuilt
+ * session's later turn must get a LATER identity tick), and the real clock is
+ * restored afterwards — only the tracker and the identity tick see the fake.
+ */
+let fakeClockTick = 1_000
+function withFakeClock(run: () => void): void {
+  const real = performance.now.bind(performance)
+  ;(performance as unknown as { now: () => number }).now = () => (fakeClockTick += 100)
+  try {
+    run()
+  } finally {
+    ;(performance as unknown as { now: () => number }).now = real
+  }
+}
 
 /** Flush the sink's queue, then return the ONE submitted record. */
 async function validSubmitted(): Promise<Record<string, unknown>> {
@@ -66,8 +130,10 @@ afterEach(() => {
   setAdminClientIdentity(null)
   resetTurnTimingForTests()
   resetTimingSinkForTests()
+  resetAssistantBillingProtocolForTests()
   disableDiagLog()
   rmSync(tempDir, { recursive: true, force: true })
+  billingDirs.splice(0).forEach(dir => rmSync(dir, { recursive: true, force: true }))
 })
 
 test('startTurnTiming returns no tracker without a declared client identity', async () => {
@@ -77,7 +143,8 @@ test('startTurnTiming returns no tracker without a declared client identity', as
 })
 
 test('the complete exit emits exactly one record with the end_turn stop reason', async () => {
-  const tracker = startTurnTiming('sess-complete', 7, { adminManagedConnection: true, modelId: 'deepseek-chat' })!
+  // A plain turn (no admin-managed admission chain): billing reads `none`.
+  const tracker = startTurnTiming('sess-complete', 7, { modelId: 'deepseek-chat' })!
   tracker.markAgentReady()
   tracker.markChatStarting()
   tracker.markFirstText()
@@ -87,11 +154,11 @@ test('the complete exit emits exactly one record with the end_turn stop reason',
   const record = await validSubmitted()
   expect(record.sessionKind).toBe('desktop')
   expect(record.stopReason).toBe('end_turn')
-  expect(record.billing).toBe('v2')
+  expect(record.billing).toBe('none')
   expect(record.modelFamily).toBe('deepseek')
   expect(record.v).toBe(1)
   expect(record.appVersion).toBe('0.83.0')
-  expect(record.platform).toBe('darwin/arm64')
+  expect(record.platform).toBe('darwin-arm64')
   // Durations are non-negative integers.
   for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs', 'totalMs']) {
     expect(Number.isInteger(record[field])).toBe(true)
@@ -117,18 +184,33 @@ test('the aborted and error exits map onto their stop reasons', async () => {
   expect(record.httpErrors).toBe(1)
 })
 
-test('a turn that completes and then errors emits only ONE record (tracker + shared identity dedupe)', async () => {
-  const tracker = startTurnTiming('sess-double', 3)!
-  tracker.recordExit('complete')
+test('a turn that completes and then errors emits only ONE record (tracker flag + shared identity dedupe)', async () => {
+  withFakeClock(() => {
+    const tracker = startTurnTiming('sess-double', 3)!
+    tracker.recordExit('complete')
+    // The SAME tracker exiting again: nothing.
+    tracker.recordExit('error')
+  })
+  await flushTimingQueue()
+  expect(submitted).toHaveLength(1)
+  expect(writtenDiagRecords).toHaveLength(1)
+})
+
+test('a session rebuilt under the same id (generation restarts at 0) still emits for its new turns', async () => {
+  // Session instance A: generation 1 emits.
+  withFakeClock(() => {
+    startTurnTiming('sess-rebuilt', 1)!.recordExit('complete')
+  })
   await flushTimingQueue()
   expect(submitted).toHaveLength(1)
 
-  // Same tracker again, a second tracker for the same turn, any exit: no
-  // second record anywhere.
-  tracker.recordExit('error')
-  const second = startTurnTiming('sess-double', 3)!
-  second.recordExit('error')
-  second.recordExit('complete')
+  // Session instance B — SAME id, generation restarted at 0/1 (the old
+  // identity `sessionId:generation` would be silently deduped away here).
+  submitted = []
+  writtenDiagRecords = []
+  withFakeClock(() => {
+    startTurnTiming('sess-rebuilt', 1)!.recordExit('complete')
+  })
   await flushTimingQueue()
   expect(submitted).toHaveLength(1)
   expect(writtenDiagRecords).toHaveLength(1)
@@ -152,72 +234,171 @@ test('with the switch off nothing is recorded and nothing is sent, and the turn 
   expect(submitted).toHaveLength(0)
 })
 
-test('a reused agent reports newSession=false with a 0 agent-ready phase; a new agent reports the phase', async () => {
-  const reused = startTurnTiming('sess-reuse', 1)!
-  reused.markAgentReady()
-  reused.markChatStarting()
-  reused.markFirstText()
-  reused.recordExit('complete')
+test('a reused agent reports newSession=false with a definitionally-0 agent-ready phase, even when the mark fired', async () => {
+  withFakeClock(() => {
+    const reused = startTurnTiming('sess-reuse', 1)!
+    // Even with the ready boundary marked (the send path marks it on every
+    // turn), a REUSED agent's ready phase is 0 by the contract — not the
+    // measured gap.
+    reused.markAgentReady()
+    reused.markChatStarting()
+    reused.markFirstText()
+    reused.recordExit('complete')
+  })
   const reusedRecord = await validSubmitted()
   expect(reusedRecord.newSession).toBe(false)
   expect(reusedRecord.sendToAgentReadyMs).toBe(0)
 
   submitted = []
-  const fresh = startTurnTiming('sess-fresh', 1, { newSession: true })!
-  fresh.markAgentReady()
-  fresh.markChatStarting()
-  fresh.markFirstText()
-  fresh.recordExit('complete')
+  writtenDiagRecords = []
+  withFakeClock(() => {
+    const fresh = startTurnTiming('sess-fresh', 1, { newSession: true })!
+    fresh.markAgentReady()
+    fresh.markChatStarting()
+    fresh.markFirstText()
+    fresh.recordExit('complete')
+  })
   const freshRecord = await validSubmitted()
   expect(freshRecord.newSession).toBe(true)
-  // A sub-millisecond turn rounds its phase to 0 — the contract here is the
-  // flag, not the clock; the phase is only definitionally 0 for reused agents.
-  expect(freshRecord.sendToAgentReadyMs).toBeGreaterThanOrEqual(0)
-  expect(freshRecord.agentReadyToChatStartingMs).toBeGreaterThanOrEqual(0)
+  // Under the fake clock every boundary is exactly 100 ms apart.
+  expect(freshRecord.sendToAgentReadyMs).toBe(100)
+  expect(freshRecord.agentReadyToChatStartingMs).toBe(100)
 })
 
-test('billing: no admin-managed connection reads `none`; observed settle reads `v2`; observed legacy admission reads `legacy`; nothing observed defaults to `v2`', async () => {
-  const none = startTurnTiming('sess-none', 1)!
+test('un-reached phases are null, never the exit moment; totalMs is always a number', async () => {
+  // A new-session turn that ended BEFORE the assistant was ready.
+  withFakeClock(() => {
+    const cold = startTurnTiming('sess-cold', 1, { newSession: true })!
+    cold.recordExit('aborted')
+  })
+  const coldRecord = await validSubmitted()
+  expect(coldRecord.sendToAgentReadyMs).toBeNull()
+  expect(coldRecord.agentReadyToChatStartingMs).toBeNull()
+  expect(coldRecord.chatStartingToFirstActivityMs).toBeNull()
+  expect(coldRecord.chatStartingToFirstTextMs).toBeNull()
+  expect(typeof coldRecord.totalMs).toBe('number')
+  expect(coldRecord.totalMs as number).toBeGreaterThanOrEqual(100)
+
+  // Chat started but no text/activity arrived before the error.
+  submitted = []
+  withFakeClock(() => {
+    const noText = startTurnTiming('sess-notext', 1)!
+    noText.markAgentReady()
+    noText.markChatStarting()
+    noText.recordExit('error')
+  })
+  const noTextRecord = await validSubmitted()
+  expect(noTextRecord.sendToAgentReadyMs).not.toBeNull()
+  expect(noTextRecord.agentReadyToChatStartingMs).not.toBeNull()
+  expect(noTextRecord.chatStartingToFirstActivityMs).toBeNull()
+  expect(noTextRecord.chatStartingToFirstTextMs).toBeNull()
+  expect(typeof noTextRecord.totalMs).toBe('number')
+
+  // A pre-agent failure (chat never started): the chat-start phases are null.
+  submitted = []
+  withFakeClock(() => {
+    startTurnTiming('sess-nostart', 1)!.recordExit('error')
+  })
+  const noStartRecord = await validSubmitted()
+  expect(noStartRecord.agentReadyToChatStartingMs).toBeNull()
+  expect(noStartRecord.chatStartingToFirstActivityMs).toBeNull()
+  expect(noStartRecord.chatStartingToFirstTextMs).toBeNull()
+})
+
+test('an earlier first activity keeps its own, earlier phase (first activity is not the first text)', async () => {
+  withFakeClock(() => {
+    const tracker = startTurnTiming('sess-activity', 1)!
+    tracker.markChatStarting()
+    tracker.markFirstActivity()
+    tracker.markFirstText()
+    tracker.recordExit('complete')
+  })
+  const record = await validSubmitted()
+  // Every mark is a distinct fake-clock tick: the activity phase (one gap)
+  // must be strictly shorter than the text phase (two gaps) — a tracker that
+  // folded the first activity into the first text would report them equal.
+  expect(record.chatStartingToFirstActivityMs).toBe(100)
+  expect(record.chatStartingToFirstTextMs).toBe(200)
+})
+
+test('steps and httpErrors count from the events and clamp at the contract maxima', async () => {
+  const tracker = startTurnTiming('sess-counts', 1)!
+  tracker.noteStep()
+  tracker.noteStep()
+  tracker.recordExit('complete')
+  let record = await validSubmitted()
+  expect(record.steps).toBe(2)
+
+  submitted = []
+  const flood = startTurnTiming('sess-flood', 1)!
+  for (let index = 0; index < 2_000; index += 1) flood.noteStep()
+  for (let index = 0; index < 60; index += 1) flood.noteHttpError()
+  flood.recordExit('error')
+  record = await validSubmitted()
+  expect(record.steps).toBe(1_000)
+  expect(record.httpErrors).toBe(50)
+})
+
+test('billing: no admin-managed connection reads `none`, even with a negotiated scope around', async () => {
+  await negotiateAdmission(true)
+  expect(readAssistantBillingProtocol(SCOPE)).toBe('v2')
+  const none = startTurnTiming('sess-none', 1, { billingScope: SCOPE })!
   none.recordExit('complete')
   expect((await validSubmitted()).billing).toBe('none')
+})
 
-  submitted = []
-  const v2 = startTurnTiming('sess-v2', 1, { adminManagedConnection: true })!
-  writeDiagEvent({ event: 'credential_proxy_admission', ok: true, durationMs: 5, stageAt: nowMs, endedAt: nowMs, settledAt: nowMs })
-  v2.recordExit('complete')
-  expect((await validSubmitted()).billing).toBe('v2')
-
-  submitted = []
-  const legacy = startTurnTiming('sess-legacy', 1, { adminManagedConnection: true })!
-  writeDiagEvent({ event: 'credential_proxy_admission', ok: true, durationMs: 5 })
-  legacy.recordExit('complete')
-  expect((await validSubmitted()).billing).toBe('legacy')
-
-  submitted = []
-  const unobserved = startTurnTiming('sess-unobserved', 1, { adminManagedConnection: true })!
-  unobserved.recordExit('complete')
-  expect((await validSubmitted()).billing).toBe('v2')
-
-  submitted = []
-  const failed = startTurnTiming('sess-failed-admission', 1, { adminManagedConnection: true })!
-  // A failed admission (ok:false) says nothing about the protocol.
-  writeDiagEvent({ event: 'credential_proxy_admission', ok: false, durationMs: 5, errorCode: 'INSUFFICIENT_CREDIT' })
-  failed.recordExit('error')
+test('billing: the scope the billing module negotiated v2 reads `v2`', async () => {
+  await negotiateAdmission(true)
+  expect(readAssistantBillingProtocol(SCOPE)).toBe('v2')
+  const tracker = startTurnTiming('sess-v2', 1, { adminManagedConnection: true, billingScope: SCOPE })!
+  tracker.recordExit('complete')
   expect((await validSubmitted()).billing).toBe('v2')
 })
 
-test('the observation listener stops at the exit — later admission records cannot change a record already emitted', async () => {
-  const tracker = startTurnTiming('sess-late', 1, { adminManagedConnection: true })!
+test('billing: the scope the billing module negotiated legacy reads `legacy`', async () => {
+  await negotiateAdmission(false)
+  expect(readAssistantBillingProtocol(SCOPE)).toBe('legacy')
+  const tracker = startTurnTiming('sess-legacy', 1, { adminManagedConnection: true, billingScope: SCOPE })!
   tracker.recordExit('complete')
-  expect((await validSubmitted()).billing).toBe('v2')
-
-  // A NEW turn in the same process sees the record written after the
-  // previous turn's exit only if its own tracker is alive — this one is not.
-  submitted = []
-  const next = startTurnTiming('sess-late', 2, { adminManagedConnection: true })!
-  writeDiagEvent({ event: 'credential_proxy_admission', ok: true, durationMs: 1 })
-  next.recordExit('complete')
   expect((await validSubmitted()).billing).toBe('legacy')
+})
+
+test('billing: a v2 prepare route answering 404 records the legacy protocol the attempt really used', async () => {
+  // The capability probe advertised v2, but the prepare route was gone: the
+  // SAME attempt ran the legacy two-step, and that is what gets recorded —
+  // the tracker must never label the turn `v2`.
+  await negotiateAdmission(true, true)
+  expect(readAssistantBillingProtocol(SCOPE)).toBe('legacy')
+  const tracker = startTurnTiming('sess-fallback', 1, { adminManagedConnection: true, billingScope: SCOPE })!
+  tracker.recordExit('complete')
+  expect((await validSubmitted()).billing).toBe('legacy')
+})
+
+test('billing: an admin-managed turn whose scope never negotiated produces NO record (never a guessed v2)', async () => {
+  expect(readAssistantBillingProtocol(SCOPE)).toBeNull()
+  const tracker = startTurnTiming('sess-unobserved', 1, { adminManagedConnection: true, billingScope: SCOPE })!
+  tracker.recordExit('complete')
+  await flushTimingQueue()
+  expect(submitted).toHaveLength(0)
+  expect(writtenDiagRecords).toHaveLength(0)
+})
+
+test('billing: an admin-managed turn without a scope produces NO record', async () => {
+  await negotiateAdmission(true)
+  const tracker = startTurnTiming('sess-noscope', 1, { adminManagedConnection: true })!
+  tracker.recordExit('complete')
+  await flushTimingQueue()
+  expect(submitted).toHaveLength(0)
+  expect(writtenDiagRecords).toHaveLength(0)
+})
+
+test('billing: a negotiation for a DIFFERENT scope does not leak into this turn', async () => {
+  await negotiateAdmission(true)
+  expect(readAssistantBillingProtocol(A_DIFFERENT_SCOPE)).toBeNull()
+  const tracker = startTurnTiming('sess-otherscope', 1, { adminManagedConnection: true, billingScope: A_DIFFERENT_SCOPE })!
+  tracker.recordExit('complete')
+  await flushTimingQueue()
+  expect(submitted).toHaveLength(0)
 })
 
 test('modelFamily is the coarse enum only: deepseek, glm, unknown', async () => {
@@ -241,7 +422,7 @@ test('modelFamily is the coarse enum only: deepseek, glm, unknown', async () => 
   expect((await validSubmitted()).modelFamily).toBe('unknown')
 })
 
-test('the wire record carries numbers and enums only — no field can smuggle content', async () => {
+test('the wire record carries numbers, nulls and enums only — no field can smuggle content', async () => {
   const tracker = new TurnTimingTracker('sess-shape:1', { sessionKind: 'sdk', modelId: 'GLM-4.7' })
   tracker.markChatStarting()
   tracker.markFirstText()
@@ -259,10 +440,10 @@ test('the wire record carries numbers and enums only — no field can smuggle co
       expect(typeof value).toBe('boolean')
     } else if (['appVersion', 'platform', 'sessionKind', 'billing', 'modelFamily', 'stopReason'].includes(key)) {
       expect(typeof value).toBe('string')
-      expect((value as string).length).toBeLessThanOrEqual(32)
+      expect((value as string).length).toBeLessThanOrEqual(64)
     } else {
-      expect(typeof value).toBe('number')
-      expect(Number.isInteger(value)).toBe(true)
+      expect(['number', 'object']).toContain(typeof value)
+      if (typeof value === 'number') expect(Number.isInteger(value)).toBe(true)
     }
   }
   expect(record.sessionKind).toBe('sdk')
@@ -270,12 +451,18 @@ test('the wire record carries numbers and enums only — no field can smuggle co
   expect(record.retries).toBe(0)
 })
 
-test('an un-reached chat start contributes zeros for the chat-start phases but a real total', async () => {
-  const tracker = startTurnTiming('sess-nostart', 1)!
-  // A turn that errored before chat start (e.g. a pre-agent failure).
-  tracker.recordExit('error')
+test('an SDK turn records sessionKind sdk, billing none, newSession false with a 0 agent-ready phase', async () => {
+  withFakeClock(() => {
+    const tracker = startSdkTurnTiming('sess-sdk', 'turn-1', { modelId: 'deepseek-chat' })!
+    tracker.markAgentReady()
+    tracker.markChatStarting()
+    tracker.markFirstText()
+    tracker.recordExit('complete')
+  })
   const record = await validSubmitted()
-  expect(record.chatStartingToFirstActivityMs).toBe(0)
-  expect(record.chatStartingToFirstTextMs).toBe(0)
-  expect(record.totalMs).toBeGreaterThanOrEqual(0)
+  expect(record.sessionKind).toBe('sdk')
+  expect(record.billing).toBe('none')
+  expect(record.newSession).toBe(false)
+  expect(record.sendToAgentReadyMs).toBe(0)
+  expect(record.modelFamily).toBe('deepseek')
 })

@@ -5,23 +5,32 @@
  * (agent ready, chat starting, first activity, first text) and calls
  * `recordExit` exactly once at the turn's terminal exit (complete / aborted /
  * error). The tracker computes the duration record, dedupes on the turn
- * identity (`sessionId:generation` — a turn that completes and then errors
- * emits one record, never two) and hands it to
- * `recordTurnTiming` (packages/shared/src/diagnostics/error-event-sink.ts),
- * which gates on the "错误报告" switch, writes the local `turn_timing`
- * diagnostic record and queues the upload. Without a declared client identity
+ * identity (`sessionId:generation:turnStartTick` — the tick keeps the
+ * identity stable across a same-id session rebuild, whose managed record
+ * restarts generations at 0) and hands it to `recordTurnTiming`
+ * (packages/shared/src/diagnostics/timing-sink.ts), which gates on the
+ * "错误报告" switch, writes the local `turn_timing` diagnostic record and
+ * queues the upload. Without a declared client identity
  * (`getAdminClientIdentity()` — the desktop main process injects it) the
  * tracker is not even created: non-desktop runtimes record nothing.
  *
- * `billing` detection: the protocol negotiation (one-step v2 vs the legacy
- * two-step) happens inside the billing module and is not observable from
- * outside it. This tracker reads what that module already publishes — the
- * `credential_proxy_admission` diagnostic records — READ-ONLY, via
- * `onDiagEvent`: a record stamped with `settledAt` proves the v2 settle path
- * ran; an `ok:true` record without it proves the legacy two-step. (Known
- * blind spot, accepted by the card: heavy `ok:true` coalescing can hide a
- * legacy record, and an admin-managed turn with no observed admission at all
- * is reported as `v2` — this build's transport is the v2 one.)
+ * `billing` attribution: the admission protocol is whatever the billing
+ * module itself recorded for this turn's journal scope when its `beforeSend`
+ * negotiated (POO-409's combined prepare, or the legacy two-step — including
+ * the "v2 route answered 404/405, run the legacy admission" fallback). The
+ * tracker reads that value read-only via `readAssistantBillingProtocol`; an
+ * admin-managed turn whose scope never negotiated in this process produces
+ * NO record at all — never a guessed `v2`. A turn whose connection does not
+ * ride the admin admission chain (a desktop-managed CLI proxy owns its own
+ * billing) reads `none`. App-SDK sessions do not ride the assistant
+ * admission chain at all (their per-step app-request bridge is a different
+ * mechanism), so their records carry `none` and the assistant `v2`/`legacy`
+ * dimension does not apply to them.
+ *
+ * Phase durations the turn never reached are `null` (the contract's "not
+ * reached" — the backend aggregates only non-null values); the exit moment
+ * is never substituted for a phase that did not happen. `totalMs` is always
+ * a number.
  *
  * All timestamps come from `performance.now()` (monotonic, one process), all
  * durations are non-negative integer milliseconds.
@@ -29,8 +38,9 @@
 import {
   getAdminClientIdentity,
 } from '@polo-ai/shared/admin'
+import type { AssistantBillingJournalScope } from '../runtime/assistant-billing'
+import { readAssistantBillingProtocol } from '../runtime/assistant-billing'
 import {
-  onDiagEvent,
   recordTurnTiming,
   TURN_TIMING_VERSION,
   type TurnTimingBilling,
@@ -44,10 +54,10 @@ import {
 export type TurnTimingExitKind = 'complete' | 'aborted' | 'error'
 
 /**
- * Bounded dedupe registry: `${sessionId}:${generation}` of every turn that
- * already emitted a record. One tracker per turn makes this a formality, but
- * the registry — not the tracker flag — is the contract: a turn identity can
- * never produce two records no matter how many times its exits are hit.
+ * Bounded dedupe registry: the identity of every turn that already emitted a
+ * record. One tracker per turn makes this a formality, but the registry —
+ * not the tracker flag — is the contract: a turn identity can never produce
+ * two records no matter how many times its exits are hit.
  */
 const MAX_TRACKED_TURNS = 1024
 const emittedTurns = new Set<string>()
@@ -70,7 +80,7 @@ function modelFamilyOf(modelId: string | undefined): TurnTimingModelFamily {
   return 'unknown'
 }
 
-function nonNegativeMs(duration: number): number {
+function nonNegativeMs(duration: number): number | null {
   return duration > 0 ? Math.round(duration) : 0
 }
 
@@ -80,6 +90,13 @@ export interface TurnTimingTrackerOptions {
   newSession?: boolean
   /** Whether the turn's connection rides the admin-managed admission chain. */
   adminManagedConnection?: boolean
+  /**
+   * The billing journal scope this turn's admission rides — the key the
+   * billing module recorded its negotiated protocol under. Required to
+   * attribute `v2`/`legacy`; an admin-managed turn without it (or whose
+   * scope never negotiated) emits no record.
+   */
+  billingScope?: AssistantBillingJournalScope
   /** The turn's model id; only its family is ever recorded. */
   modelId?: string
 }
@@ -90,16 +107,14 @@ export class TurnTimingTracker {
   private readonly platform: string
   private readonly sessionKind: TurnTimingSessionKind
   private readonly startedAt = performance.now()
-  private readonly unsubscribeDiag: () => void
   private agentReadyAt: number | null = null
   private chatStartingAt: number | null = null
   private firstActivityAt: number | null = null
   private firstTextAt: number | null = null
   private newSession: boolean
   private adminManagedConnection: boolean
+  private billingScope: AssistantBillingJournalScope | undefined
   private modelId: string | undefined
-  private sawV2Settle = false
-  private sawLegacyAdmission = false
   private steps = 0
   private httpErrors = 0
   private exited = false
@@ -109,18 +124,14 @@ export class TurnTimingTracker {
     if (!clientIdentity) throw new Error('TurnTimingTracker requires a declared admin client identity')
     this.identity = identity
     this.appVersion = clientIdentity.version
-    this.platform = `${clientIdentity.os}/${clientIdentity.arch}`
+    // `<os>-<arch>` — the contract's `platformFormat` (the backend's parser
+    // refuses the legacy slash shape).
+    this.platform = `${clientIdentity.os}-${clientIdentity.arch}`
     this.sessionKind = options.sessionKind ?? 'desktop'
     this.newSession = options.newSession ?? false
     this.adminManagedConnection = options.adminManagedConnection ?? false
+    this.billingScope = options.billingScope
     this.modelId = options.modelId
-    // Read-only observation of the billing chain's own admission records
-    // (see the module comment for the protocol split and its blind spot).
-    this.unsubscribeDiag = onDiagEvent(record => {
-      if (record.event !== 'credential_proxy_admission' || record.ok !== true) return
-      if (record.settledAt !== undefined) this.sawV2Settle = true
-      else this.sawLegacyAdmission = true
-    })
   }
 
   /** The send reached a ready agent runtime (a new one was spawned). */
@@ -160,6 +171,15 @@ export class TurnTimingTracker {
     this.adminManagedConnection = adminManaged
   }
 
+  /**
+   * The billing journal scope this turn's admission rides. Noted when the
+   * send path resolves the turn's backend context (the same resolution
+   * `assistantBillingFor` uses), before the exit reads the protocol.
+   */
+  noteBillingScope(scope: AssistantBillingJournalScope | undefined): void {
+    this.billingScope = scope
+  }
+
   /** The turn's model id; only its family is ever recorded. */
   noteModel(modelId: string | undefined): void {
     this.modelId = modelId
@@ -184,7 +204,6 @@ export class TurnTimingTracker {
   recordExit(kind: TurnTimingExitKind, options: { steps?: number; stopReason?: TurnTimingStopReason } = {}): void {
     if (this.exited) return
     this.exited = true
-    this.unsubscribeDiag()
     if (emittedTurns.has(this.identity)) return
     emittedTurns.add(this.identity)
     if (emittedTurns.size > MAX_TRACKED_TURNS) {
@@ -192,32 +211,40 @@ export class TurnTimingTracker {
       if (oldest !== undefined) emittedTurns.delete(oldest)
     }
 
+    // Billing attribution. An admin-managed turn must know the protocol its
+    // admission actually negotiated; when this process never negotiated one
+    // for the scope, the record is not produced at all — a guessed protocol
+    // would poison the v2/legacy comparison the dimension exists for.
+    let billing: TurnTimingBilling = 'none'
+    if (this.adminManagedConnection) {
+      const protocol = this.billingScope ? readAssistantBillingProtocol(this.billingScope) : null
+      if (protocol === null) return
+      billing = protocol
+    }
+
     const exitAt = performance.now()
-    // Phase durations. An un-reached boundary contributes the exit time as an
-    // upper bound (the `stopReason` lets aggregates segment error/abort turns
-    // out); a reused agent contributes 0 for the agent-ready phase by
-    // definition ("没有新建助手时为 0").
-    const sendToAgentReadyMs = this.newSession
-      ? nonNegativeMs((this.agentReadyAt ?? exitAt) - this.startedAt)
-      : 0
+    // Phase durations. A phase the turn never reached stays `null` (the
+    // contract's "not reached" — the backend aggregates only non-null
+    // values); the exit moment is never substituted for it. A reused agent
+    // contributes 0 for the agent-ready phase by definition
+    // ("没有新建助手时为 0"); a new agent whose ready boundary was never
+    // marked contributes null (the turn ended before the assistant was
+    // ready).
+    const sendToAgentReadyMs = !this.newSession
+      ? 0
+      : this.agentReadyAt !== null
+        ? nonNegativeMs(this.agentReadyAt - this.startedAt)
+        : null
     const agentReadyToChatStartingMs = this.agentReadyAt !== null && this.chatStartingAt !== null
       ? nonNegativeMs(this.chatStartingAt - this.agentReadyAt)
-      : 0
-    const chatStartingToFirstActivityMs = this.chatStartingAt !== null
-      ? nonNegativeMs((this.firstActivityAt ?? exitAt) - this.chatStartingAt)
-      : 0
-    const chatStartingToFirstTextMs = this.chatStartingAt !== null
-      ? nonNegativeMs((this.firstTextAt ?? exitAt) - this.chatStartingAt)
-      : 0
+      : null
+    const chatStartingToFirstActivityMs = this.chatStartingAt !== null && this.firstActivityAt !== null
+      ? nonNegativeMs(this.firstActivityAt - this.chatStartingAt)
+      : null
+    const chatStartingToFirstTextMs = this.chatStartingAt !== null && this.firstTextAt !== null
+      ? nonNegativeMs(this.firstTextAt - this.chatStartingAt)
+      : null
     const totalMs = nonNegativeMs(exitAt - this.startedAt)
-
-    const billing: TurnTimingBilling = !this.adminManagedConnection
-      ? 'none'
-      : this.sawV2Settle
-        ? 'v2'
-        : this.sawLegacyAdmission && !this.sawV2Settle
-          ? 'legacy'
-          : 'v2'
 
     const record: TurnTimingRecord = {
       v: TURN_TIMING_VERSION,
@@ -233,12 +260,14 @@ export class TurnTimingTracker {
       chatStartingToFirstActivityMs,
       chatStartingToFirstTextMs,
       totalMs,
-      steps: Math.max(0, Math.min(options.steps ?? this.steps, 1_000_000)),
+      // Bounded at the contract's maxima, so one pathological turn can never
+      // push the record past the validator (which would drop it whole).
+      steps: Math.max(0, Math.min(options.steps ?? this.steps, 1_000)),
       // pi's automatic retries are not observable client-side yet (the
       // auto_retry events do not cross the event adapter); the field exists
       // for the wire contract and stays 0 until an event carries them.
       retries: 0,
-      httpErrors: Math.max(0, Math.min(this.httpErrors, 1_000_000)),
+      httpErrors: Math.max(0, Math.min(this.httpErrors, 50)),
     }
     recordTurnTiming(record)
   }
@@ -247,12 +276,14 @@ export class TurnTimingTracker {
 /**
  * Start tracking one send-path turn. Returns `undefined` when the process has
  * no declared client identity (non-desktop runtimes): nothing is recorded.
- * The identity is `${sessionId}:${generation}` — one record per turn, per the
- * shared dedupe registry.
+ * The identity carries the turn's start tick
+ * (`sessionId:generation:tick`) so a session rebuilt under the same id —
+ * whose managed record restarts generations at 0 — is a NEW identity, never
+ * silently deduped against the previous instance's turns.
  */
 export function startTurnTiming(sessionId: string, generation: number, options: TurnTimingTrackerOptions = {}): TurnTimingTracker | undefined {
   if (!getAdminClientIdentity()) return undefined
-  return new TurnTimingTracker(`${sessionId}:${generation}`, options)
+  return new TurnTimingTracker(`${sessionId}:${generation}:${Math.round(performance.now())}`, options)
 }
 
 /**
@@ -260,9 +291,12 @@ export function startTurnTiming(sessionId: string, generation: number, options: 
  * identity discipline, with the turn id as the generation: one record per
  * `sessionId:turnId`, whatever the exit count. An SDK turn has no agent
  * creation inside `prompt` (the worker spawns at session create), so
- * `newSession` stays false and the agent-ready phase is 0 by definition.
+ * `newSession` stays false and the agent-ready phase is 0 by definition. An
+ * SDK turn does not ride the assistant admission chain (its per-step
+ * app-request bridge is a different mechanism), so `adminManagedConnection`
+ * is not even accepted here and its records carry `billing: 'none'`.
  */
-export function startSdkTurnTiming(sessionId: string, turnId: string, options: Omit<TurnTimingTrackerOptions, 'sessionKind' | 'newSession'> = {}): TurnTimingTracker | undefined {
+export function startSdkTurnTiming(sessionId: string, turnId: string, options: Omit<TurnTimingTrackerOptions, 'sessionKind' | 'newSession' | 'adminManagedConnection' | 'billingScope'> = {}): TurnTimingTracker | undefined {
   if (!getAdminClientIdentity()) return undefined
   return new TurnTimingTracker(`${sessionId}:${turnId}`, { ...options, sessionKind: 'sdk', newSession: false })
 }

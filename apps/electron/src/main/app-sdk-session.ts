@@ -233,16 +233,17 @@ function summarizeToolContent(content: string): string {
 
 /**
  * POO-437: the timing facts each sandboxed session's backend factory resolves
- * at spawn — the model id (only its family is ever recorded) and whether the
- * session's model traffic rides the managed admission chain. The prompt path
+ * at spawn — the model id (only its family is ever recorded). The prompt path
  * reads them to stamp the `sdk` turn-timing records; entries are removed when
  * the session or its worker goes away, and the cap bounds a leaked session's
- * footprint.
+ * footprint. (The session's admission fact is NOT recorded here: an SDK turn
+ * does not ride the assistant admission chain, so its records carry
+ * `billing: 'none'` and the assistant protocol dimension does not apply.)
  */
-const sdkSessionTimingFacts = new Map<string, { modelId: string; billingAdmission: boolean }>()
+const sdkSessionTimingFacts = new Map<string, { modelId: string }>()
 const SDK_SESSION_TIMING_FACTS_CAP = 256
 
-function rememberSdkSessionTimingFacts(sessionId: string, facts: { modelId: string; billingAdmission: boolean }): void {
+function rememberSdkSessionTimingFacts(sessionId: string, facts: { modelId: string }): void {
   if (sdkSessionTimingFacts.size >= SDK_SESSION_TIMING_FACTS_CAP && !sdkSessionTimingFacts.has(sessionId)) {
     const oldest = sdkSessionTimingFacts.keys().next().value
     if (oldest !== undefined) sdkSessionTimingFacts.delete(oldest)
@@ -517,12 +518,16 @@ export class AppSdkSessionManager {
     session.activeTurn = turnState
 
     // POO-437: one timing record per SDK turn, emitted once in the `finally`
-    // below with the exit kind each branch resolves to. The billing/model
-    // facts come from the backend factory's spawn-time resolution; a session
-    // without recorded facts (a custom test backend) reads as no admission.
+    // below with the exit kind each branch resolves to. The model fact comes
+    // from the backend factory's spawn-time resolution; a session without
+    // recorded facts (a custom test backend) records no model family. An SDK
+    // turn does not ride the assistant admission chain (its per-step
+    // app-request bridge is a different mechanism), so the record carries
+    // `billing: 'none'` — the tracker no longer accepts an admission flag
+    // here, and the assistant v2/legacy dimension does not apply to sdk
+    // records.
     const timingFacts = sdkSessionTimingFacts.get(sessionId)
     const turnTiming = startSdkTurnTiming(sessionId, turnId, {
-      adminManagedConnection: timingFacts?.billingAdmission ?? false,
       modelId: timingFacts?.modelId,
     })
     let turnTimingExit: TurnTimingExitKind = 'error'
@@ -1208,7 +1213,7 @@ export function createPiSandboxBackendFactory(
 
     const billing = options.coordinator.createSessionBillingBridge(args.runtime)
     // POO-437: hand the timing facts to the prompt path (see the map above).
-    rememberSdkSessionTimingFacts(args.sessionId, { modelId: selectedModel, billingAdmission: billing.hasAdmission })
+    rememberSdkSessionTimingFacts(args.sessionId, { modelId: selectedModel })
     const transportBaseUrl = canonicalHref.replace(/\/+$/, '')
     const customApi = conn.providerType === 'anthropic' ? 'anthropic-messages' : 'openai-completions'
     const initialConnectionFingerprint = sessionConnectionFingerprint(conn)
