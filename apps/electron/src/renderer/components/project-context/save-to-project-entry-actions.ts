@@ -1,6 +1,6 @@
 import type { SaveToProjectEntryActions } from '@polo-ai/ui'
 import { resolveChatOpenFilePath } from '@/lib/chat-open-file-path'
-import { subscribeUploadStatus, getUploadStatusVersion, type UseProjectFileUploadResult } from './useProjectFileUpload'
+import { subscribeUploadStatus, getUploadStatusVersion, openProjectAssetInSidebar, type UseProjectFileUploadResult } from './useProjectFileUpload'
 
 /**
  * POO-367 unit 2/3 (review round P1-2 + P2-4) — the ADAPTER that turns the
@@ -28,7 +28,8 @@ export interface CreateSaveToProjectEntryActionsInput {
   beginTextSave: UseProjectFileUploadResult['beginTextSave']
   /** The controller's stable statusOf callback. */
   statusOf: UseProjectFileUploadResult['statusOf']
-  /** Q6-B「去文件页查看」/ green-state click navigation. */
+  /** POO-455: the FALLBACK green-state navigation (files view + row
+   * highlight) for when the conversation's right-pane opener cannot serve. */
   onViewAsset: (assetId: string) => void
   /** The host's session-baseline path resolver (PFU-05). */
   resolvePath: (path: string) => string
@@ -71,6 +72,14 @@ export function createSaveToProjectEntryActions(input: CreateSaveToProjectEntryA
     statusOf: (originKey: string) => input.statusOf(originKey),
     subscribeStatus: subscribeUploadStatus,
     getStatusVersion: getUploadStatusVersion,
-    onViewAsset: (assetId: string) => input.onViewAsset(assetId),
+    // POO-455 (Q3-B): a green-state click opens the asset in the
+    // conversation's RIGHT PANE (the controller-registered browserArea.
+    // openFile channel — the library row's route, no view jump). The host's
+    // files-view navigation stays the fallback when no project-scoped
+    // opener is live (no scope / browser area).
+    onViewAsset: (assetId: string) => {
+      if (openProjectAssetInSidebar(assetId)) return
+      input.onViewAsset(assetId)
+    },
   }
 }

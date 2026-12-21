@@ -10,7 +10,8 @@ import { fileCopyInterpolation } from './project-failure-copy'
 import { type PcScope } from './useProjectAssets'
 
 /**
- * POO-367 unit 1/3 — the upload controller behind「保存到项目文件」.
+ * POO-367 unit 1/3 — the upload controller behind「保存到项目文件」
+ * (POO-455: 一键直存 — direct save, no naming dialog).
  *
  * ONE place that knows the whole flow, so the entry points (turn footer,
  * markdown-preview card header, link context menu, right-pane tab menu —
@@ -24,14 +25,21 @@ import { type PcScope } from './useProjectAssets'
  *      picks: 「更新为新版本」→ `mode:'replace'` with the assetId +
  *      expectedRevision the caller saw (CAS, protocol :157-175);
  *      「保留两份」→ an auto `-2` suffix (`-3`, `-4`, … on repeated clashes)
- *      followed by a create; 取消 → nothing;
- *   4. success → sonner toast with 「去文件页查看」 (the conversation view
- *      itself never jumps — POO-327 posture); failure → toast with a retry
- *      action and the status record removed, so no half state survives.
+ *      followed by a create; 取消 → nothing. POO-455: this same-name gate is
+ *      the ONLY dialog a save can raise;
+ *   4. success → sonner toast whose「查看」action opens the asset in the
+ *      conversation's RIGHT PANE (the library row's browserArea.openFile
+ *      channel — the conversation view itself never jumps, POO-327 posture;
+ *      the files view stays the fallback when no scope/browser area is
+ *      live); failure → toast with a retry action and the status record
+ *      removed, so no half state survives.
  *
  * Text artifacts have no file on disk: they are written through the existing
  * sanctioned attachment store (`storeAttachment` — the same channel the
  * removed POO-196 S-01 dialog used) because the upload RPC takes a PATH.
+ * `beginTextSave` saves DIRECTLY under the derived name (reply heading /
+ * first line) — the Q4-A naming dialog no longer opens (POO-455 Q3-B; the
+ * dialog machinery stays mounted for the SaveToProjectDialogs host).
  * Metadata is always `source:{kind:'session'}` (Q4 备注: no source note —
  * the files page shows no provenance UI).
  *
@@ -383,6 +391,37 @@ export function getSaveToProjectBridge(): SaveToProjectBridge | null {
 }
 
 /* ------------------------------------------------------------------ */
+/* Right-pane opener slot (POO-455 Q3-B — the folded design-leaf bridge) */
+/* ------------------------------------------------------------------ */
+
+/**
+ * POO-455 (Q3-B): 「存完再点一下」opens the saved file in the CONVERSATION's
+ * right pane — the same `browserArea.openFile` channel the library page's
+ * row click rides (ProjectFileLibrary handlePreview). The hook knows the
+ * session id + project scope; surfaces outside the hook (the entry-actions
+ * adapter's green-state navigation) reach it through this plain module slot
+ * (apps/electron-internal — packages/ui never touches electronAPI). The hook
+ * publishes the opener on mount and clears it on unmount; no live opener or
+ * scope → `openProjectAssetInSidebar` returns false and the caller falls
+ * back to the files-view navigation.
+ */
+type SaveToProjectSidebarOpener = (assetId: string) => boolean
+
+const saveToProjectSidebarOpenerRef: { current: SaveToProjectSidebarOpener | null } = { current: null }
+
+/** Publishes (or clears) the live right-pane opener. */
+export function setSaveToProjectSidebarOpener(opener: SaveToProjectSidebarOpener | null): void {
+  saveToProjectSidebarOpenerRef.current = opener
+}
+
+/** Opens a library asset in the conversation's right pane. Returns false
+ * when no project-scoped opener is live (the caller then falls back to the
+ * host's files-view navigation). */
+export function openProjectAssetInSidebar(assetId: string): boolean {
+  return saveToProjectSidebarOpenerRef.current?.(assetId) ?? false
+}
+
+/* ------------------------------------------------------------------ */
 /* The controller hook                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -423,7 +462,9 @@ export interface UseProjectFileUploadOptions {
   scope: PcScope | null
   /** Text saves write their temp file through this session's attachment store. */
   sessionId: string
-  /** 「去文件页查看」navigation: opens the files view highlighting the asset. */
+  /** POO-455: the FALLBACK navigation for「查看」/ green-state clicks when
+   * the right-pane opener cannot serve (no scope/browser area): opens the
+   * files view highlighting the asset. */
   onViewAsset?: (assetId: string) => void
   /**
    * POO-358 × POO-367 merge integration: the host's write-refusal classifier
@@ -440,14 +481,18 @@ export interface UseProjectFileUploadOptions {
 }
 
 export interface UseProjectFileUploadResult {
-  /** Dialog states for the SaveToProjectDialogs host. */
+  /** Dialog states for the SaveToProjectDialogs host. POO-455: the naming
+   * dialog stays DORMANT — beginTextSave saves directly and never opens it
+   * (the machinery remains for the host's dialog contract). */
   naming: NamingDialogState | null
   conflict: ConflictDialogState | null
   /** One-click direct upload of a local file (Q1/Q2/Q3 entries). */
   uploadFile(input: { filePath: string; originKey?: string }): Promise<UploadOutcome>
-  /** Opens the Q4-A naming dialog for a text artifact. */
+  /** POO-455 (Q3-B): saves a text artifact DIRECTLY under its derived name
+   * (heading / first line → the localized fallback) — no naming dialog. */
   beginTextSave(input: { textContent: string; suggestedName?: string; originKey?: string }): void
-  /** Q4-A submit (Enter / 保存): sanitizes, then runs the flow. */
+  /** Q4-A submit (Enter / 保存): sanitizes, then runs the flow. Dormant —
+   * the naming dialog no longer opens (POO-455). */
   confirmTextName(rawName: string): void
   /** Q4-A cancel / Esc. */
   cancelTextSave(): void
@@ -492,6 +537,40 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
     chainRef.current = run.then(() => undefined, () => undefined)
     return run
   }, [])
+
+  // POO-455 (Q3-B): the right-pane opener — the library row's
+  // `browserArea.openFile` channel with THIS session + scope (null version =
+  // latest). Registered into the module slot on mount so the entry-actions
+  // adapter's green-state navigation opens the conversation's right pane,
+  // and the success toast's「查看」rides the same opener directly. Without a
+  // live scope or browser area it returns false and the callers fall back to
+  // the files-view navigation.
+  const openAssetInSidebar = React.useCallback((assetId: string): boolean => {
+    const currentScope = scopeRef.current
+    if (!currentScope) return false
+    const browserArea = window.electronAPI?.browserArea
+    if (!browserArea?.openFile) return false
+    void browserArea.openFile({
+      sessionId: sessionIdRef.current,
+      ref: {
+        type: 'project-file',
+        id: assetId,
+        version: null,
+        productSpaceId: currentScope.productSpaceId,
+        projectId: currentScope.projectId,
+      },
+    }).catch((error: unknown) => {
+      console.error('[saveToProject] failed to open the project file in the right pane:', error)
+    })
+    return true
+  }, [])
+
+  React.useEffect(() => {
+    setSaveToProjectSidebarOpener(openAssetInSidebar)
+    return () => {
+      setSaveToProjectSidebarOpener(null)
+    }
+  }, [openAssetInSidebar])
 
   // The conflict gate: the flow awaits the user's Q5-A choice through this
   // promise; resolveConflict() completes it from the host.
@@ -638,19 +717,21 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
       const mode: 'create' | 'replace' = replaceTarget ? 'replace' : 'create'
       completeUploadStatus(projectId, originKey, uploaded.asset.id, mode)
 
-      // 4. Q6-B: the toast is the confirmation; the conversation view never
-      // jumps (POO-327 posture). 「去文件页查看」 rides the caller's
-      // open-files-view-and-highlight navigation.
+      // 4. Q6-B / POO-455: the toast is the confirmation; the conversation
+      // view never jumps (POO-327 posture). The「查看」action opens THIS
+      // asset in the conversation's RIGHT PANE (the library row's
+      // browserArea.openFile channel); the files-view navigation stays the
+      // fallback when no project scope / browser area is live.
       const currentT = tRef.current
       toast.success(mode === 'replace'
         ? currentT('projectContext.saveToProject.toast.updated', { name: uploaded.asset.name })
         : currentT('projectContext.saveToProject.toast.saved', { name: uploaded.asset.name }), {
-        action: onViewAssetRef.current
-          ? {
-              label: currentT('projectContext.saveToProject.toast.viewFiles'),
-              onClick: () => onViewAssetRef.current?.(uploaded.asset.id),
-            }
-          : undefined,
+        action: {
+          label: currentT('projectContext.saveToProject.toast.viewFiles'),
+          onClick: () => {
+            if (!openAssetInSidebar(uploaded.asset.id)) onViewAssetRef.current?.(uploaded.asset.id)
+          },
+        },
       })
       return { status: 'uploaded', asset: uploaded.asset, mode }
     } catch (error) {
@@ -696,7 +777,7 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
       setConflict(null)
       setNaming(null)
     }
-  }, [prepareRequestFile, enqueue])
+  }, [prepareRequestFile, enqueue, openAssetInSidebar])
 
   const uploadFile = React.useCallback((input: { filePath: string; originKey?: string }): Promise<UploadOutcome> => {
     const name = basenameOfPath(input.filePath)
@@ -718,13 +799,28 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
     const currentT = tRef.current
     const stem = sanitizeFileName(input.suggestedName ?? suggestedNameFromText(input.textContent))
       || currentT('projectContext.saveToProject.unnamedFile')
-    setNaming({
+    // POO-455 (Q3-B): a text-only reply saves DIRECTLY under its derived
+    // name (document heading, else the reply's first line; the localized
+    // fallback when nothing derives) — the Q4-A naming dialog no longer
+    // opens. The Q5-A same-name conflict dialog still applies (the flow's
+    // own gate), and 取消 leaves nothing behind. The synchronous claim keeps
+    // the double-click fence the naming submit had.
+    const name = withMarkdownExtension(stem)
+    const request: SaveToProjectRequest = {
+      kind: 'text',
       textContent: input.textContent,
-      defaultName: withMarkdownExtension(stem),
-      originKey: input.originKey ?? null,
-      submitting: false,
+      originKey: input.originKey ?? undefined,
+    }
+    const projectId = scopeRef.current?.projectId ?? null
+    const claimKey = projectId !== null
+      ? `${projectId}::${input.originKey ?? defaultOriginKey(request, name)}`
+      : null
+    if (claimKey !== null && inFlightKeysRef.current.has(claimKey)) return
+    if (claimKey !== null) inFlightKeysRef.current.add(claimKey)
+    void enqueue(() => runFlow(request, name)).finally(() => {
+      if (claimKey !== null) inFlightKeysRef.current.delete(claimKey)
     })
-  }, [])
+  }, [enqueue, runFlow])
 
   const confirmTextName = React.useCallback((rawName: string): void => {
     const current = namingRef.current
