@@ -194,6 +194,12 @@ export function useAiResultSurface(input: UseAiResultSurfaceInput): AiResultSurf
     if (newestEvent.type !== 'file_edit_result') return
     const event = newestEvent
     if (event.path !== realPath) return
+    // P2: 消费即清 — the surface owns the card state now; the queue must not
+    // replay it on a later remount (重新打开页签不弹旧结果卡). Events that
+    // arrive while no host is mounted still queue for the next mount. The
+    // appliedAfterWait notice reads the event in the same commit (child
+    // effects run before this parent hook), so the flash never misses.
+    fileEditorRegistry.clearQueuedEvents(realPath)
     if (event.status === 'applied' || event.status === 'partial') {
       const records = event.changes ?? []
       if (records.length === 0) return

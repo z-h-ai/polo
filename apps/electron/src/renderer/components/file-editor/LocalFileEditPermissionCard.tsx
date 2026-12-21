@@ -85,7 +85,13 @@ export function useFileWriteGrant(
     }
     setBusy(true)
     try {
-      const response = await api.fileEdit({ op: 'writeGrant', action: 'check', path: target })
+      // P1-11: the check rides the session too — a session-scoped grant
+      // recorded for THIS conversation must read as granted here.
+      const sessionId = sessionIdRef.current
+      const response = await api.fileEdit({
+        op: 'writeGrant', action: 'check', path: target,
+        ...(sessionId ? { sessionId } : {}),
+      })
       if (pathRef.current !== target) return
       if (response.op === 'writeGrant' && 'required' in response.result) {
         const verdict = response.result.required && !response.result.granted ? 'needed' : 'not-needed'

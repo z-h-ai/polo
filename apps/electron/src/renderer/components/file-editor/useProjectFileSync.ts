@@ -387,6 +387,29 @@ export function actionSeqOf(realPath: string): number {
   return entries.get(realPath)?.actionSeq ?? 0
 }
 
+/**
+ * P1-9: whether the local copy carries bytes the SERVER has not confirmed —
+ * a self-save inside the 30s debounce window, a publish that keeps failing,
+ * or a write this renderer never published (e.g. after a restart the journal
+ * is still pending). The tab recheck adds this to its dirty guard:
+ * re-fetching a newer version must not overwrite locally-written-but-
+ * unpublished content (it raises the three-option instead — the decision is
+ * the user's, never a silent discard).
+ */
+export function hasUnpublishedLocalWrite(realPath: string): boolean {
+  const entry = entries.get(realPath)
+  if (!entry?.project) return false
+  if (entry.conflict || entry.incoming) return true // a decision owns the file
+  if (entry.phase === 'failed') return true
+  const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
+  if (writtenRev === null) return false
+  if (entry.lastPublishedRev !== null && writtenRev !== entry.lastPublishedRev) return true
+  // No publish knowledge yet (never published from here): compare against the
+  // server checksum the recheck learned — a mismatch means local-only bytes.
+  if (entry.lastPublishedRev === null && entry.knownServerChecksum && writtenRev !== entry.knownServerChecksum) return true
+  return false
+}
+
 /* ------------------------------------------------------------------ */
 /* Publish engine                                                      */
 /* ------------------------------------------------------------------ */
@@ -479,6 +502,9 @@ export async function publishEntry(
         lastPublishedRev: diskRev,
         knownVersion: outcome.version > 0 ? outcome.version : entry.knownVersion,
         ...(outcome.revision !== undefined ? { knownRevision: outcome.revision } : {}),
+        // P1-9: the server's latest bytes ARE these bytes now — keeps the
+        // unpublished-content probe exact until the next recheck refreshes it.
+        knownServerChecksum: diskRev,
         actionSeq: entry.actionSeq + 1,
       })
       return 'published'
@@ -699,6 +725,7 @@ export async function resolveConflictKeepMineAndMerge(
       const mergedContent = merged.status === 'merged' ? merged.content : mine
       // ③ Write the merged content back (CAS against theirs' bytes) — the
       // registry baseline adopts it so the editor face re-seeds cleanly.
+      const sessionId = fileEditorRegistry.getSessionId(realPath) ?? undefined
       const write = await syncBridge().fileWriteText({
         path: realPath,
         content: mergedContent,
@@ -707,6 +734,7 @@ export async function resolveConflictKeepMineAndMerge(
         bom: read.result.bom,
         reason: 'merge',
         origin: { kind: 'user' },
+        ...(sessionId ? { sessionId } : {}),
       })
       if (write.status !== 'written') {
         patchEntry(realPath, { phase: 'failed', lastError: 'write-failed' })
@@ -732,16 +760,33 @@ export async function resolveConflictKeepMineAndMerge(
       return published === 'published' ? { status: 'published' } : { status: 'failed', reason: 'publish-failed' }
     }
 
-    // Office: replay the recorded ops on the fetched latest.
+    // Office: replay the recorded ops on the fetched latest. P2: the replay
+    // RESULT is checked — anything short of applied/partial (the engine
+    // refused, the anchors no longer match, io error) must NOT publish, or
+    // 「保留我的并合并」 silently degrades to 「用新版本」. The conflict card
+    // stays up with the failure line so the user can pick another option.
     const edits = rebuildOpsFromChangeSets(realPath)
     if (edits.length > 0) {
-      await syncBridge().fileEdit({
-        op: 'applyEdits',
-        path: realPath,
-        edits,
-        reason: 'merge',
-        origin: { kind: 'user' },
-      })
+      let replay: 'ok' | 'failed' = 'failed'
+      try {
+        const response = await syncBridge().fileEdit({
+          op: 'applyEdits',
+          path: realPath,
+          edits,
+          reason: 'merge',
+          origin: { kind: 'user' },
+        })
+        if (response.op === 'applyEdits') {
+          const status = (response.result as { status?: string }).status
+          replay = status === 'applied' || status === 'partial' ? 'ok' : 'failed'
+        }
+      } catch {
+        replay = 'failed'
+      }
+      if (replay === 'failed') {
+        patchEntry(realPath, { phase: 'failed', lastError: 'replay-failed' })
+        return { status: 'failed', reason: 'publish-failed' }
+      }
     }
     const rev = await currentDiskRev(realPath)
     patchEntry(realPath, {
@@ -857,7 +902,9 @@ export async function openConflictDiff(
 }
 
 /** 两份都留 (assistant-version variant) — fork MY content beside the file,
- * then the caller fetches theirs (the tab's fetchLatest). */
+ * then the caller fetches theirs (the tab's fetchLatest). P2: the fork name
+ * is numbered 「（我的版本 2）」… when it already exists — never a silent
+ * overwrite of a previous copy. */
 export async function keepBothVersions(realPath: string): Promise<{ forkPath: string | null; status: 'ok' | 'failed' }> {
   const entry = entries.get(realPath)
   if (!entry) return { forkPath: null, status: 'failed' }
@@ -869,8 +916,24 @@ export async function keepBothVersions(realPath: string): Promise<{ forkPath: st
   const dot = slash.lastIndexOf('.')
   const stem = dot > slash.lastIndexOf('/') ? slash.slice(0, dot) : slash
   const ext = dot > slash.lastIndexOf('/') ? slash.slice(dot) : ''
-  const forkPath = `${stem}（我的版本）${ext}`
+  // The renderer cannot stat — the pipeline's describe answers existence for
+  // each candidate (the same dedup discipline as the trusted forkPathFor).
+  let forkPath: string | null = null
+  for (let n = 1; n < 50; n++) {
+    const candidate = n === 1 ? `${stem}（我的版本）${ext}` : `${stem}（我的版本 ${n}）${ext}`
+    try {
+      const described = await syncBridge().fileEdit({ op: 'describe', path: candidate })
+      if (described.op === 'describe' && described.result.kind === 'missing') {
+        forkPath = candidate
+        break
+      }
+    } catch {
+      return { forkPath: null, status: 'failed' }
+    }
+  }
+  if (!forkPath) return { forkPath: null, status: 'failed' }
   const meta = fileEditorRegistry.getWriteMeta(realPath)
+  const sessionId = fileEditorRegistry.getSessionId(realPath) ?? undefined
   try {
     const write = await syncBridge().fileWriteText({
       path: forkPath,
@@ -879,6 +942,7 @@ export async function keepBothVersions(realPath: string): Promise<{ forkPath: st
       bom: meta.bom,
       reason: 'merge',
       origin: { kind: 'user' },
+      ...(sessionId ? { sessionId } : {}),
     })
     if (write.status !== 'written') return { forkPath: null, status: 'failed' }
     return { forkPath, status: 'ok' }
@@ -962,8 +1026,11 @@ export function useProjectFileSync(input: {
     prevWrittenRevRef.current = writtenRev
     if (previousRevision === null) return
     if (contentRevision > previousRevision) {
-      const reason = fileEditorRegistry.getLastUploadReason(realPath) ?? 'ai-edit'
-      publishNow(realPath, reason)
+      // P1-9: a reason-less bump means the bytes came from OUTSIDE our write
+      // path (the auto-rebind fetched the server's own version) — nothing to
+      // publish, the recheck flow re-aligns the version chip itself.
+      const reason = fileEditorRegistry.getLastUploadReason(realPath)
+      if (reason) publishNow(realPath, reason)
       return
     }
     // No bump — a self-save settle (the written rev moved) schedules the

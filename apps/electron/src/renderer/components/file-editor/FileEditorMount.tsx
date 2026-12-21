@@ -33,6 +33,7 @@ import { MiniInputCard, computeMiniInputPosition } from './MiniInputCard'
 import { PendingCard } from './PendingCard'
 import { AiResultLayer } from './AiResultLayer'
 import { ProjectFileSyncCards } from './ProjectFileSyncCards'
+import { FileWriteGrantCards } from './FileWriteGrantCards'
 import { countActiveChangeRecords } from './ai-change-model'
 import * as fileEditorRegistry from './fileEditorRegistry'
 import type { FileEditorMountOptions, UseFileEditorHooks } from './useFileEditor'
@@ -141,16 +142,26 @@ function FileEditorCards({ containerRef }: { containerRef: RefObject<HTMLElement
     || (editor.snapshot?.noResultNotice ?? null) !== null
   const showInput = editor.currentSelection !== null && editor.policy.pointAndSay && pending === null && !surfaceUp
   const showPending = pending !== null && anchor !== null && !surfaceUp
+  // P3: the typed instruction survives the pending-card round-trip — a
+  // FAILED send clears the pending card and remounts this input with the
+  // draft (保留输入); a successful send or an explicit close drops it.
+  const draftRef = useRef('')
+  const handleDraftChange = useCallback((draft: string) => {
+    draftRef.current = draft
+  }, [])
 
   const handleSend = useCallback((userText: string) => {
     void editor.sendInstruction({ userText, selection: editor.currentSelection })
+      .then(() => { draftRef.current = '' })
       .catch((error) => {
         console.error('file-editor: send failed:', error)
-        // Leave the card open — the user can retry or hand off to the composer.
+        // The pending card is cleared by the send entry; the mini input
+        // remounts with the kept draft — the user can retry or hand off.
       })
   }, [editor])
 
   const handleClose = useCallback(() => {
+    draftRef.current = ''
     editor.clearSelection()
   }, [editor])
 
@@ -221,6 +232,8 @@ function FileEditorCards({ containerRef }: { containerRef: RefObject<HTMLElement
               anchor={anchor}
               onSend={handleSend}
               onClose={handleClose}
+              initialValue={draftRef.current}
+              onDraftChange={handleDraftChange}
             />
           ))}
     </AnchoredLayer>
@@ -296,6 +309,7 @@ export function FileEditorMount({ options, sessionId, workspaceId, children }: F
         <FileEditorCards containerRef={areaRef} />
         <AiResultLayer containerRef={areaRef} />
         <ProjectFileSyncCards containerRef={areaRef} />
+        <FileWriteGrantCards containerRef={areaRef} />
         <CmdZCapture containerRef={areaRef} />
         <AppliedAfterWaitNotice sessionId={sessionId} workspaceId={workspaceId} />
       </div>

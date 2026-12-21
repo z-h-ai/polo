@@ -107,6 +107,12 @@ export interface FileEditorRegistrySnapshot {
   hasUnwrittenChanges: boolean
   /** rev (sha256) of the content currently on disk per the last known write. */
   lastWrittenRev: string | null
+  /**
+   * P1-8: the CONTENT of the last successful write (the clean baseline) —
+   * the editor faces watch it so a baseline refreshed OUTSIDE the reactive
+   * contentRevision path (the remount resync) re-seeds them too.
+   */
+  lastWrittenContent: string | null
   changeSets: readonly FileEditChangeSet[]
   /** Change sets not yet seen by the UI (quiet header badge). */
   quietBadgeCount: number
@@ -154,6 +160,8 @@ interface FileEditorEntry {
   contentRevision: number
   /** U13: the upload reason of the latest contentRevision bump. */
   lastUploadReason: FileEditorUploadReason | null
+  /** P1-11: the conversation this file's writes answer for (mount-provided). */
+  sessionId: string | null
   queuedEvents: FileEditorQueuedEvent[]
   grantRequests: FileEditorGrantRequest[]
   conflict: { currentRev: string; reportedAt: number } | null
@@ -205,6 +213,7 @@ function newEntry(realPath: string): FileEditorEntry {
     quietBadgeCount: 0,
     contentRevision: 0,
     lastUploadReason: null,
+    sessionId: null,
     queuedEvents: [],
     grantRequests: [],
     conflict: null,
@@ -252,6 +261,7 @@ function buildSnapshot(entry: FileEditorEntry): FileEditorRegistrySnapshot {
     savingStartedAt: entry.savingStartedAt,
     hasUnwrittenChanges: hasUnwrittenChanges(entry.lastWrittenContent, entry.pendingContent),
     lastWrittenRev: entry.lastWrittenRev,
+    lastWrittenContent: entry.lastWrittenContent,
     changeSets: entry.changeSets,
     quietBadgeCount: entry.quietBadgeCount,
     contentRevision: entry.contentRevision,
@@ -299,10 +309,16 @@ export function hasUnwrittenChanges(
 /* Public registry API                                                 */
 /* ------------------------------------------------------------------ */
 
-/** Mark a live editor mount (Host effect). Creates the entry if needed. */
-export function register(realPath: string): void {
+/**
+ * Mark a live editor mount (Host effect). Creates the entry if needed.
+ * P1-11: `sessionId` binds the file's writes to the conversation (the
+ * module-level engines — autosave/merge — read it back through
+ * `getSessionId` for the session-grant lookup the trusted side answers).
+ */
+export function register(realPath: string, options: { sessionId?: string } = {}): void {
   const entry = ensureEntry(realPath)
   entry.hosted = true
+  if (options.sessionId !== undefined) entry.sessionId = options.sessionId
   emit(realPath)
 }
 
@@ -376,6 +392,11 @@ export function getWriteMeta(realPath: string): {
 } {
   const entry = ensureEntry(realPath)
   return { eol: entry.eol, bom: entry.bom, baseRev: entry.lastWrittenRev ?? entry.initialRev }
+}
+
+/** P1-11: the conversation id this file's writes answer for (null = unbound). */
+export function getSessionId(realPath: string): string | null {
+  return entries.get(realPath)?.sessionId ?? null
 }
 
 export function markLoaded(realPath: string, info: {
@@ -532,6 +553,11 @@ export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type
   const queued = [...entry.queuedEvents, event].slice(-MAX_QUEUED_EVENTS_PER_PATH)
   const changeSet = deriveChangeSet(event)
   const changedContent = changeSet !== null
+  // P1-8: adopt the event's rev ONLY while the editor holds no unwritten
+  // changes — with unsaved content the rev must stay STALE so the next
+  // self-save fails its CAS check and lands in the three-option conflict
+  // (UEE-20), never silently overwriting the assistant's applied bytes.
+  const clean = !hasUnwrittenChanges(entry.lastWrittenContent, entry.pendingContent)
   const patch: Partial<FileEditorEntry> = {
     queuedEvents: queued,
     // ANY settled event answers the round — the no-result timer stops. A
@@ -545,7 +571,7 @@ export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type
           lastUploadReason: 'ai-edit' as const,
         }
       : {}),
-    ...(changedContent && typeof event.rev === 'string'
+    ...(changedContent && typeof event.rev === 'string' && clean
       ? { lastWrittenRev: event.rev, initialRev: event.rev }
       : {}),
   }
@@ -600,6 +626,28 @@ export function clearConflict(realPath: string): void {
   const entry = entries.get(realPath)
   if (!entry || !entry.conflict) return
   patchEntry(realPath, { conflict: null })
+}
+
+/**
+ * P2: CONSUME the event queue — the result surface owns its cards after the
+ * intake pass, so a remount must not replay them (重新打开页签不弹旧结果卡).
+ * Events arriving while no host is mounted still queue for the next mount.
+ */
+export function clearQueuedEvents(realPath: string): void {
+  const entry = entries.get(realPath)
+  if (!entry || entry.queuedEvents.length === 0) return
+  patchEntry(realPath, { queuedEvents: [] })
+}
+
+/** P3: a FAILED send closes the 「正在改…」 card (and its no-result timer) —
+ * the mini input stays open with the typed text. */
+export function clearPendingInstruction(realPath: string): void {
+  const entry = entries.get(realPath)
+  if (!entry) return
+  clock.clearTimeout(entry.timers.noResult)
+  entry.timers.noResult = null
+  if (!entry.pendingInstruction && !entry.noResultNotice) return
+  patchEntry(realPath, { pendingInstruction: null, noResultNotice: null })
 }
 
 /** External-location grant needed — recorded for the U12 authorization card. */
@@ -706,7 +754,10 @@ export function bumpContentRevision(realPath: string, uploadReason?: FileEditorU
   if (!entry) return
   patchEntry(realPath, {
     contentRevision: entry.contentRevision + 1,
-    ...(uploadReason !== undefined ? { lastUploadReason: uploadReason } : {}),
+    // A reason-less bump (P1-9's auto-rebind: the bytes CAME from the
+    // server) clears a stale reason so the sync engine does not publish an
+    // outside-our-write-path change under a wrong label.
+    lastUploadReason: uploadReason !== undefined ? uploadReason : null,
   })
 }
 

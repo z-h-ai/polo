@@ -83,9 +83,12 @@ function installElectronApi() {
     value: {
       fileEdit: async (request: { op: string; path?: string; expectedRevision?: number; edits?: unknown[]; reason?: string }) => {
         if (request.op === 'describe') {
+          // Only the bound file exists — the 两份都留 fork candidates answer
+          // missing (P2 numbering probes existence through describe).
+          const exists = request.path === PATH
           return {
             op: 'describe',
-            result: { realPath: PATH, kind: 'text', sizeBytes: 100, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: REV1 },
+            result: { realPath: request.path, kind: exists ? 'text' : 'missing', sizeBytes: exists ? 100 : 0, mtimeMs: 0, textEditable: exists, writeScope: 'own', rev: exists ? REV1 : null },
           }
         }
         if (request.op === 'readText') {

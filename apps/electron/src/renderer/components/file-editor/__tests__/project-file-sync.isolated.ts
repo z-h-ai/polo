@@ -101,6 +101,27 @@ let publishRevision: number
 let syncPendingOutcome: 'published' | 'conflict' | 'retry' | 'hold'
 let heldPublish: { promise: Promise<FileEditResponse>; resolve: (value: FileEditResponse) => void } | null = null
 let fetchedTheirs: { content: string; rev: string } | null = null
+let applyEditsOutcome: 'applied' | 'failed' = 'applied'
+
+/** The shared bridge with a set of ALREADY-EXISTING fork paths — describe
+ * answers them as existing so the 两份都留 numbering has to skip them. */
+function installBridgeWithExistingForks(existing: Set<string>): ProjectFileSyncBridge {
+  const base = installBridge()
+  return {
+    ...base,
+    fileEdit: async (request: FileEditRequest): Promise<FileEditResponse> => {
+      if (request.op === 'describe') {
+        calls.describe += 1
+        const exists = request.path === PATH || existing.has(request.path)
+        return {
+          op: 'describe',
+          result: { realPath: request.path, kind: exists ? 'text' : 'missing', sizeBytes: exists ? diskContent.length : 0, mtimeMs: 0, textEditable: exists, writeScope: 'own', rev: exists ? diskRev : null },
+        }
+      }
+      return base.fileEdit(request)
+    },
+  }
+}
 
 function installBridge() {
   calls = { syncPending: [], pcGetAsset: 0, pcFetch: 0, writeText: [], readText: 0, applyEdits: [], describe: 0 }
@@ -115,9 +136,12 @@ function installBridge() {
     fileEdit: async (request: FileEditRequest): Promise<FileEditResponse> => {
       if (request.op === 'describe') {
         calls.describe += 1
+        // Only the real file exists — fork candidates（我的版本）answer
+        // missing (P2: the numbered 两份都留 probes existence this way).
+        const exists = request.path === PATH
         return {
           op: 'describe',
-          result: { realPath: PATH, kind: 'text', sizeBytes: diskContent.length, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: diskRev },
+          result: { realPath: request.path, kind: exists ? 'text' : 'missing', sizeBytes: exists ? diskContent.length : 0, mtimeMs: 0, textEditable: exists, writeScope: 'own', rev: exists ? diskRev : null },
         }
       }
       if (request.op === 'readText') {
@@ -158,6 +182,9 @@ function installBridge() {
       }
       if (request.op === 'applyEdits') {
         calls.applyEdits.push({ reason: request.reason, edits: request.edits })
+        if (applyEditsOutcome === 'failed') {
+          return { op: 'applyEdits', result: { status: 'failed', reason: 'engine-error' } }
+        }
         return { op: 'applyEdits', result: { status: 'applied', rev: REV3, changes: [], notDone: [] } }
       }
       throw new Error(`unexpected fileEdit op ${request.op}`)
@@ -185,6 +212,7 @@ function installBridge() {
     },
   }
   setProjectFileSyncBridgeForTests(bridge)
+  return bridge
 }
 
 function setupRegistry(): void {
@@ -439,6 +467,63 @@ describe('POO-450 U13: CAS 冲突三选一', () => {
     expect(result.forkPath).toBe('/tmp/project/notes（我的版本）.md')
     expect(calls.writeText.length).toBe(1)
     expect(calls.writeText[0]?.path).toBe('/tmp/project/notes（我的版本）.md')
+  })
+
+  it('两份都留 numbers the fork when the name exists (never a silent overwrite)', async () => {
+    // P2: a previous （我的版本） copy exists — the second resolution probes
+    // describe candidates and writes （我的版本 2） instead of overwriting.
+    const existingFork = '/tmp/project/notes（我的版本）.md'
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    registry.setPendingContent(PATH, '我的第二份\n')
+    const writtenPaths = new Set([existingFork])
+    const bridge = installBridgeWithExistingForks(writtenPaths)
+    setProjectFileSyncBridgeForTests(bridge)
+    const result = await keepBothVersions(PATH)
+    expect(result.status).toBe('ok')
+    expect(result.forkPath).toBe('/tmp/project/notes（我的版本 2）.md')
+    expect(calls.writeText[0]?.path).toBe('/tmp/project/notes（我的版本 2）.md')
+    expect(calls.writeText[0]?.content).toBe('我的第二份\n')
+    // The pre-existing copy's bytes were never touched.
+    expect(calls.writeText.some((call) => call.path === existingFork)).toBe(false)
+  })
+
+  it('office 合并 replay refused → 不发布, the conflict card stays up (never silently 用新版本)', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    registry.queueFileEditResult({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-11',
+      path: PATH,
+      status: 'applied',
+      rev: REV2,
+      changes: [{
+        id: 'tool-11:1',
+        anchor: { kind: 'pptx', slideIndex: 0, shapeId: 'sh1' },
+        before: '2026',
+        after: '2027',
+        op: 'replace-text',
+        locate: { slideIndex: 0, shapeName: '标题' },
+      }],
+    })
+    syncPendingOutcome = 'conflict'
+    publishNow(PATH, 'ai-edit')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+
+    // The replay round fails (the engine answers failed — anchors gone).
+    fetchedTheirs = { content: 'binary-bytes', rev: REV3 }
+    applyEditsOutcome = 'failed'
+    const result = await resolveConflictKeepMineAndMerge(PATH, 'pptx')
+    expect(result.status).toBe('failed')
+    // NOT published after the replay failure — the ONLY syncPending is the
+    // initial conflict attempt (no silent 用新版本 publish).
+    expect(calls.syncPending.length).toBe(1)
+    // The conflict decision stays up so the user can pick another option.
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    expect(getSnapshot(PATH)?.lastError).toBe('replay-failed')
   })
 })
 

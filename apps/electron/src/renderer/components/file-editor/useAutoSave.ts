@@ -111,6 +111,7 @@ export function flushEditorSave(realPath: string): Promise<void> {
 
 function buildWriteInput(realPath: string, content: string): FileWriteTextInput {
   const meta = fileEditorRegistry.getWriteMeta(realPath)
+  const sessionId = fileEditorRegistry.getSessionId(realPath)
   return {
     path: realPath,
     content,
@@ -119,6 +120,9 @@ function buildWriteInput(realPath: string, content: string): FileWriteTextInput 
     bom: meta.bom,
     reason: 'self-save',
     origin: { kind: 'user' },
+    // P1-11: the handler ctx carries no session — the session-level location
+    // grant lookup (「这次对话都允许」) keys off the request's sessionId.
+    ...(sessionId ? { sessionId } : {}),
   }
 }
 

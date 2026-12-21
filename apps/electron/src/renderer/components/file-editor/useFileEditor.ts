@@ -170,7 +170,7 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
   // Register + bridge + initial load. realPath is the only dependency that
   // re-runs this: the rest of the options are stable per mount point.
   useEffect(() => {
-    fileEditorRegistry.register(realPath)
+    fileEditorRegistry.register(realPath, { ...(options.sessionId ? { sessionId: options.sessionId } : {}) })
     const releaseBridge = ensureFileEditorEventBridge()
     let cancelled = false
 
@@ -179,12 +179,62 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
         const restored = fileEditorRegistry.tryRestore(realPath)
         if (restored) {
           // 页签卸载不丢状态 — the registry already holds a baseline; restore
-          // it verbatim instead of re-reading (unsaved content survives).
+          // it instead of re-reading blindly. P1-8: the file may have changed
+          // while the tab was closed (a deferred assistant edit landed), so a
+          // CLEAN file compares the registry rev against the disk (one
+          // describe): a mismatch re-reads the disk and resyncs. With
+          // unwritten changes the stale rev is KEPT — the next self-save
+          // fails its CAS check and lands in the three-option conflict
+          // (UEE-20), never silently overwriting the newer bytes.
+          const hasUnwritten = fileEditorRegistry.hasUnwrittenChanges(
+            restored.content,
+            fileEditorRegistry.getPendingContent(realPath),
+          )
+          if (hasUnwritten) {
+            fileEditorRegistry.markLoaded(realPath, {
+              content: restored.content,
+              rev: restored.rev,
+              eol: restored.eol,
+              bom: restored.bom,
+              describe: fileEditorRegistry.getSnapshot(realPath)?.describe ?? null,
+            })
+            return
+          }
+          let diskRev: string | null = null
+          try {
+            const describeResponse = await loadBridge().fileEdit({ op: 'describe', path: realPath })
+            if (cancelled) return
+            if (describeResponse.op === 'describe') {
+              diskRev = describeResponse.result.rev
+            }
+          } catch {
+            // A failed describe keeps the restored baseline verbatim.
+          }
+          if (cancelled) return
+          if (diskRev && diskRev !== restored.rev) {
+            try {
+              const read = await loadBridge().fileEdit({ op: 'readText', path: realPath })
+              if (cancelled) return
+              if (read.op === 'readText' && read.result.status === 'ok') {
+                fileEditorRegistry.resyncWrittenBaseline(realPath, {
+                  content: read.result.content,
+                  rev: read.result.rev,
+                  eol: read.result.eol,
+                  bom: read.result.bom,
+                })
+              }
+            } catch {
+              // A failed re-read keeps the restored baseline verbatim.
+            }
+          }
+          if (cancelled) return
+          const baseline = fileEditorRegistry.getWrittenBaseline(realPath)
+          const meta = fileEditorRegistry.getWriteMeta(realPath)
           fileEditorRegistry.markLoaded(realPath, {
-            content: restored.content,
-            rev: restored.rev,
-            eol: restored.eol,
-            bom: restored.bom,
+            content: baseline?.content ?? restored.content,
+            rev: baseline?.rev ?? restored.rev,
+            eol: meta.eol,
+            bom: meta.bom,
             describe: fileEditorRegistry.getSnapshot(realPath)?.describe ?? null,
           })
           return
@@ -227,6 +277,9 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
       releaseBridge()
       fileEditorRegistry.unregister(realPath)
     }
+    // options.sessionId is stable per mount point (the mount-point contract);
+    // the load effect re-runs on the realPath only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [realPath])
 
   const snapshot = useRegistrySnapshot(realPath)

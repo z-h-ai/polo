@@ -522,3 +522,82 @@ describe('POO-450 U13: the version recheck gains includeEditLease + the dirty gu
     resetU13State()
   })
 })
+
+describe('POO-450 review P1-9: the rebind re-reads the editor face; unpublished local writes block the overwrite', () => {
+  it('auto-rebind bumps the registry contentRevision so the editor face re-reads (UEE-18)', async () => {
+    resetU13State()
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'old-copy\n', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    expect(registry.getSnapshot(BOUND_PATH)?.contentRevision).toBe(0)
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: null }, revision: 61, trashedAt: null } }]
+    fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    expect(fetchCalls).toHaveLength(1)
+    // The fresh copy replaced the bytes — the editor face must re-read them
+    // instead of editing the stale face into the next conflict.
+    expect(registry.getSnapshot(BOUND_PATH)?.contentRevision).toBe(1)
+    resetU13State()
+  })
+
+  it('a written-but-unpublished save (30s debounce window) raises the three-option, never an overwrite', async () => {
+    resetU13State()
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    // The published baseline: disk bytes a…a are ON the server (v6).
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    projectFileSync.setProjectFileSyncBridgeForTests({
+      fileEdit: async (request: { op: string }) => {
+        if (request.op === 'describe') return { op: 'describe', result: { realPath: BOUND_PATH, kind: 'text', sizeBytes: 4, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: 'a'.repeat(64) } }
+        if (request.op === 'syncPending') return { op: 'syncPending', result: { attempted: 1, remaining: 0, result: { status: 'published', assetId: 'asset-1', version: 6, name: '报表.md', revision: 51 } } }
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      pcGetAsset: async () => ({ asset: { revision: 50, current: { version: 6, checksumSha256: null } } }),
+      pcFetchProjectFile: async () => ({ path: BOUND_PATH, version: 6, name: '报表.md', reused: true }),
+      fileWriteText: async () => ({ status: 'written', rev: 'b'.repeat(64), sizeBytes: 4, historyId: null }),
+    })
+    await act(async () => {
+      projectFileSync.publishNow(BOUND_PATH, 'self-save')
+    })
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.phase).toBe('idle')
+    // A LATER self-save landed on disk inside the debounce window — the
+    // registry's written rev moved past the published one.
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'newer-local\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
+    // The recheck sees a NEWER server version while those bytes are unpublished.
+    assetQueue = [{ asset: { current: { version: 7, checksumSha256: null }, revision: 70, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    // No download — re-fetching would silently discard the local save.
+    expect(fetchCalls).toHaveLength(0)
+    expect(openFileCalls).toHaveLength(0)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(7)
+    resetU13State()
+  })
+
+  it('a FAILING publish (phase failed) blocks the auto-rebind the same way', async () => {
+    resetU13State()
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    projectFileSync.setProjectFileSyncBridgeForTests({
+      fileEdit: async (request: { op: string }) => {
+        if (request.op === 'describe') return { op: 'describe', result: { realPath: BOUND_PATH, kind: 'text', sizeBytes: 4, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: 'a'.repeat(64) } }
+        if (request.op === 'syncPending') return { op: 'syncPending', result: { attempted: 1, remaining: 1 } } // retry — the journal keeps it
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      pcGetAsset: async () => ({ asset: { revision: 50, current: { version: 6, checksumSha256: null } } }),
+      pcFetchProjectFile: async () => ({ path: BOUND_PATH, version: 6, name: '报表.md', reused: true }),
+      fileWriteText: async () => ({ status: 'written', rev: 'b'.repeat(64), sizeBytes: 4, historyId: null }),
+    })
+    await act(async () => {
+      projectFileSync.publishNow(BOUND_PATH, 'self-save')
+    })
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.phase).toBe('failed')
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'local-unpublished\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
+    assetQueue = [{ asset: { current: { version: 7, checksumSha256: null }, revision: 70, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    expect(fetchCalls).toHaveLength(0)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(7)
+    resetU13State()
+  })
+})

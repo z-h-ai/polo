@@ -52,7 +52,7 @@ const { __resetMarkdownDowngradesForTests, __disposeMarkdownGuardForTests } = aw
 
 const React = await import('react')
 const { createElement } = React
-const { render, cleanup, act, fireEvent } = await import('@testing-library/react')
+const { render, cleanup, act, fireEvent, waitFor } = await import('@testing-library/react')
 
 const PATH = '/tmp/session/notes.md'
 const REV1 = '1'.repeat(64)
@@ -357,6 +357,34 @@ describe('POO-450 U10 markdown face: undo, Esc, modes', () => {
     expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
   })
 
+  it('P2: pasting a non-storable construct inserts at the CARET, not the file end', async () => {
+    const h = await mountMarkdownFileEditor()
+    const rawTable = '<table><tr><td>cell A</td><td>cell B</td></tr></table>'
+    // Caret at the START of paragraph 2 (「Some **bold** text.」) — a real
+    // ProseMirror selection, mapped through the serialized source.
+    await act(async () => { h.handle.current?.selectRange(9, 9) })
+    await act(async () => {
+      fireEvent.paste(h.prose()!, {
+        clipboardData: { files: [], getData: () => rawTable },
+      })
+      await settleMicrotasks()
+    })
+    const area = h.textarea()
+    expect(area).not.toBeNull()
+    // The paste landed AT the caret (inside paragraph 2 — the mapped source
+    // offset), NOT appended after the last paragraph (the old behavior).
+    const value = area?.value ?? ''
+    expect(value.startsWith('# Notes\n\nS')).toBe(true)
+    expect(value.endsWith('ome **bold** text.')).toBe(true)
+    expect(value.endsWith(rawTable)).toBe(false)
+    expect(value).toContain(rawTable)
+    expect(value.length).toBe(CANONICAL.length + rawTable.length)
+    // The file keeps the verbatim insertion.
+    h.clock.advance(1000)
+    expect(h.calls[0]?.input.content).toBe(value)
+    await act(async () => { await settleWritten(h.calls[0]!) })
+  })
+
   it('a guard-failing FILE opens in source mode with the notice, and the downgrade is remembered', async () => {
     const tableFile = '| a | b |\n| --- | --- |\n| 1 | 2 |\n'
     const h = await mountMarkdownFileEditor({ fileContent: tableFile })
@@ -503,5 +531,54 @@ describe('POO-450 U10 markdown face: failure recovery, formats, selection, size'
     expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
     h.clock.advance(5000)
     expect(h.calls.length).toBe(0)
+  })
+})
+
+describe('POO-450 review P1-8: the face re-seeds from the remount resync', () => {
+  it('a face mounted on a stale registry baseline re-seeds from the resynced disk content', async () => {
+    // The registry holds the PRE-close state (页签卸载不丢状态); the disk
+    // moved while the tab was closed (an applied assistant edit).
+    registry.register(PATH)
+    registry.markLoaded(PATH, { content: '# stale\n', rev: REV1, eol: 'lf', bom: false, describe: null })
+    const answer = { content: '# fresh from assistant\n', rev: 'f'.repeat(64) }
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: {
+      fileEdit: async (request: { op: string }): Promise<unknown> => {
+        if (request.op === 'describe') {
+          return { op: 'describe', result: { realPath: PATH, kind: 'text', sizeBytes: Buffer.byteLength(answer.content), mtimeMs: 0, textEditable: true, writeScope: 'own', rev: answer.rev } }
+        }
+        if (request.op === 'readText') {
+          return { op: 'readText', result: { status: 'ok', realPath: PATH, content: answer.content, rev: answer.rev, sizeBytes: Buffer.byteLength(answer.content), mtimeMs: 0, eol: 'lf', bom: false } }
+        }
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      onSessionEvent: (_cb: unknown) => () => {},
+    } })
+
+    const { FileEditorHost } = await import('../FileEditorHost')
+    const { MarkdownFileEditor } = await import('../MarkdownFileEditor')
+    const view = render(
+      createElement(
+        FileEditorHost,
+        { options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' as const } },
+        createElement(MarkdownFileEditor, null),
+      ),
+    )
+    await act(async () => { await settleMicrotasks() })
+    await act(async () => { await settleMicrotasks() })
+
+    // The useFileEditor remount resync compared the revs, re-read the disk
+    // and refreshed the baseline — the face re-seeds from it (the WYSIWYG
+    // prose shows the NEW heading, not the stale one). The re-seed rebases
+    // the baseline onto the guard's canonical form (trailing newline drops).
+    expect(registry.getWrittenBaseline(PATH)?.content).toBe(answer.content.replace(/\n$/, ''))
+    expect(registry.getWrittenBaseline(PATH)?.rev).toBe(answer.rev)
+    await act(async () => { await settleMicrotasks() })
+    console.error('DEBUG face:', view.container.querySelector('[data-testid="markdown-file-editor"]')?.getAttribute('data-face'), 'prose:', view.container.querySelector('.tiptap-prose')?.textContent, 'snapshot unwritten:', registry.getSnapshot(PATH)?.hasUnwrittenChanges, 'rev:', registry.getSnapshot(PATH)?.lastWrittenRev?.slice(0, 4))
+    await waitFor(() => {
+      expect(view.container.querySelector('.tiptap-prose')?.textContent).toContain('fresh from assistant')
+    })
+    // An untouched re-seeded face never writes back.
+    expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
+    view.unmount()
   })
 })

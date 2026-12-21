@@ -56,6 +56,56 @@ export interface MarkdownFileEditorProps {
   onEditorHandle?: (handle: TiptapMarkdownEditorHandle | null) => void
 }
 
+/**
+ * P2: map the WYSIWYG caret ({line: 1-based top-level BLOCK index, col:
+ * 1-based offset in the block — lineColFromSelection, NOT source lines}) onto
+ * the serialized source: the serializer emits contiguous chunks per block
+ * (paragraph/heading = one line, fenced code and tight lists stay whole
+ * chunks), blank lines between them. Block N maps to chunk N's start +
+ * (col-1); anything the chunking cannot represent falls back to that chunk's
+ * end — the paste is placed at the mapped position, never blindly appended.
+ */
+export function caretSourceOffset(serialized: string, caret: { line: number; col: number }): number {
+  if (serialized.length === 0) return 0
+  const chunks: Array<{ start: number; end: number }> = []
+  let fence: { char: string; length: number } | null = null
+  let chunkStart = -1
+  let cursor = 0
+  for (const line of serialized.split('\n')) {
+    const lineStart = cursor
+    const lineEnd = lineStart + line.length
+    cursor = lineEnd + 1
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/)
+    if (fence) {
+      const marker = fenceMatch?.[1]
+      if (marker && marker.charAt(0) === fence.char && marker.length >= fence.length) {
+        // Fence closes: the whole fenced block is ONE chunk.
+        if (chunkStart >= 0) chunks.push({ start: chunkStart, end: lineEnd })
+        chunkStart = -1
+        fence = null
+      }
+      continue // fence interior (incl. blank lines) stays in its chunk
+    }
+    if (fenceMatch && fenceMatch[1]) {
+      if (chunkStart >= 0) chunks.push({ start: chunkStart, end: lineStart })
+      fence = { char: fenceMatch[1].charAt(0), length: fenceMatch[1].length }
+      chunkStart = lineStart // the fence block starts at its opening line
+      continue
+    }
+    if (line.trim().length === 0) {
+      if (chunkStart >= 0) chunks.push({ start: chunkStart, end: lineStart })
+      chunkStart = -1
+      continue
+    }
+    if (chunkStart < 0) chunkStart = lineStart
+  }
+  if (chunkStart >= 0) chunks.push({ start: chunkStart, end: serialized.length })
+  if (chunks.length === 0) return serialized.length
+  const chunk = chunks[Math.min(Math.max(caret.line, 1), chunks.length) - 1]!
+  const relative = Math.min(Math.max(caret.col - 1, 0), Math.max(0, chunk.end - chunk.start))
+  return Math.min(chunk.start + relative, serialized.length)
+}
+
 export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) {
   const { t } = useTranslation()
   const editor = useFileEditorContext()
@@ -75,6 +125,7 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
   const [sourceDraft, setSourceDraft] = useState('')
   const [notice, setNotice] = useState<GuardNotice>(null)
   const handleRef = useRef<TiptapMarkdownEditorHandle | null>(null)
+  const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const getHandle = useCallback(() => handleRef.current, [])
   const onEditorHandleRef = useRef(onEditorHandle)
   onEditorHandleRef.current = onEditorHandle
@@ -116,12 +167,21 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
 
   /* ── Initial seed: the guard runs BEFORE the first write ────────────── */
   const seededRef = useRef(false)
+  // P1-8: the RAW content this face seeded from — the baseline-watch compares
+  // against it so a canonicalization difference (raw vs ser(parse)) does not
+  // read as an external change.
+  const seededFromRef = useRef<string | null>(null)
+  // P1-8: whether the USER typed/pasted since the last seed — only the
+  // face's own mount echo (never user-typed) may be dropped by the watch.
+  const userEditedSinceSeedRef = useRef(false)
   const loaded = (editor.snapshot as FileEditorRegistrySnapshot | null)?.loaded ?? false
   useEffect(() => {
     if (!loaded || seededRef.current) return
     const raw = getContent()
     if (raw === null) return
     seededRef.current = true
+    seededFromRef.current = raw
+    userEditedSinceSeedRef.current = false
     if (sourceOnly) {
       enterSource(raw, 'downgraded')
       return
@@ -164,6 +224,8 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
           eol: result.eol ?? 'lf',
           bom: result.bom ?? false,
         })
+        seededFromRef.current = result.content
+        userEditedSinceSeedRef.current = false
         if (phaseRef.current === 'wysiwyg') {
           seedWysiwygFrom(result.content, 'resync')
         } else {
@@ -177,11 +239,46 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
     return () => { cancelled = true }
   }, [contentRevision, realPath, seedWysiwygFrom, enterSource])
 
+  /* ── P1-8: a baseline refreshed OUTSIDE the contentRevision path re-seeds ──
+   * The remount resync (useFileEditor's describe/re-read after tryRestore)
+   * swaps the clean baseline without a contentRevision bump — the face may
+   * have seeded the STALE baseline in the same commit. When the clean
+   * baseline content moves underneath a clean face, re-seed from it. */
+  const baselineContent: string | null = (editor.snapshot as FileEditorRegistrySnapshot | null)?.lastWrittenContent ?? null
+  const snapshotUnwritten = (editor.snapshot as FileEditorRegistrySnapshot | null)?.hasUnwrittenChanges ?? false
+  useEffect(() => {
+    if (!loaded || baselineContent === null) return
+    // Equal to what the face already shows (canonical form) or to what it
+    // seeded from (raw form) — either way this is not an external change.
+    if (baselineContent === lastGoodRef.current || baselineContent === seededFromRef.current) return
+    // A REAL unwritten edit blocks the re-seed (the stale rev → conflict
+    // three-option, UEE-20). The face's own late Tiptap echo of the
+    // pre-resync seed is not a user edit — the resynced baseline wins.
+    if (snapshotUnwritten && userEditedSinceSeedRef.current) return
+    // Drop the echo and reset the autosave machine to the new baseline
+    // (idempotent: the registry already holds the fresh rev).
+    fileEditorRegistry.resyncWrittenBaseline(realPath, {
+      content: baselineContent,
+      rev: fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null,
+      eol: fileEditorRegistry.getWriteMeta(realPath).eol,
+      bom: fileEditorRegistry.getWriteMeta(realPath).bom,
+    })
+    seededFromRef.current = baselineContent
+    userEditedSinceSeedRef.current = false
+    if (phaseRef.current === 'wysiwyg') {
+      seedWysiwygFrom(baselineContent, 'resync')
+    } else if (phaseRef.current === 'source') {
+      enterSource(baselineContent, null)
+    }
+  }, [loaded, baselineContent, snapshotUnwritten, realPath, seedWysiwygFrom, enterSource])
+
   /* ── WYSIWYG updates: stability gate before the content reaches autosave ── */
   const handleUpdate = useCallback((markdown: string) => {
     // Saving-time stability check (保存前只做稳定性校验): a value already
     // adopted as last-good was checked when it became last-good.
     if (markdown !== lastGoodRef.current) {
+      // P1-8: a real user edit — the baseline-watch must never drop it.
+      userEditedSinceSeedRef.current = true
       let stable = false
       try {
         stable = markdownRoundTrip(markdown) === markdown
@@ -203,7 +300,7 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
     setContent(markdown)
   }, [setContent, realPath, enterSource])
 
-  /* ── Paste guard: 存不回去的写法 → 切源码并原样插入 ─────────────────── */
+  /* ── Paste guard: 存不回去的写法 → 切源码并在光标处原样插入 ───────────── */
   const handlePasteCapture = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
     if (phaseRef.current !== 'wysiwyg') return
     const clipboard = event.clipboardData
@@ -212,16 +309,31 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
     if (!text) return
     if (scanMarkdownConstructs(text).length === 0) return
     // The editor must never canonicalize a construct it cannot store:
-    // intercept, downgrade, insert verbatim in the source face.
+    // intercept, downgrade, insert verbatim in the source face. P2: at the
+    // CARET, not the file end — the WYSIWYG face cannot map its caret onto
+    // source coordinates reliably (lineCol() is a top-level block index), so
+    // the face switches to SOURCE and inserts at the best-effort mapped
+    // position, caret placed after the pasted text.
     event.preventDefault()
     event.stopPropagation()
     markMarkdownDowngraded(realPath)
+    userEditedSinceSeedRef.current = true
     const current = getContent() ?? ''
-    const joined = current.length > 0
-      ? `${current}${current.endsWith('\n') ? '\n' : '\n\n'}${text}`
-      : text
+    const handle = handleRef.current
+    const caret = handle?.lineCol() ?? { line: 1, col: 1 }
+    const offset = caretSourceOffset(current, caret)
+    const joined = current.length === 0
+      ? text
+      : `${current.slice(0, offset)}${text}${current.slice(offset)}`
     enterSource(joined, 'paste')
     setContent(joined)
+    const caretAfter = offset + text.length
+    requestAnimationFrame(() => {
+      const area = sourceTextareaRef.current
+      if (!area) return
+      area.focus()
+      area.setSelectionRange(caretAfter, caretAfter)
+    })
   }, [getContent, setContent, realPath, enterSource])
 
   /* ── Mode toggle ────────────────────────────────────────────────────── */
@@ -272,6 +384,7 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
   }, [selectionAllowed, setSelection, clearSelection, editor.realPath, editor.fileName])
 
   const onSourceChange = useCallback((event: React.ChangeEvent<HTMLTextAreaElement>) => {
+    userEditedSinceSeedRef.current = true
     setSourceDraft(event.target.value)
     setContent(event.target.value)
   }, [setContent])
@@ -392,6 +505,7 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
         />
       ) : (
         <textarea
+          ref={sourceTextareaRef}
           data-testid="markdown-source-editor"
           value={sourceDraft}
           onChange={onSourceChange}

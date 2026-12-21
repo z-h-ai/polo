@@ -257,3 +257,55 @@ describe('POO-450 U7 registry: subscriptions', () => {
     expect(notifications).toBe(1)
   })
 })
+
+describe('POO-450 review B: stale-overwrite guard + queue consumption + session binding', () => {
+  it('P1-8: an applied event adopts the event rev ONLY while the editor is clean', () => {
+    registry.markLoaded(PATH, { content: 'v1', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+
+    // Clean → the applied rev is adopted (the undo batch validates against
+    // the post-edit bytes).
+    registry.queueFileEditResult(appliedEvent())
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe('a'.repeat(64))
+
+    // Dirty (unsaved edits) → the rev stays STALE so the next self-save
+    // fails its CAS check and lands in the three-option conflict.
+    registry.__resetForTests()
+    registry.markLoaded(PATH, { content: 'v1', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    registry.setPendingContent(PATH, 'my draft')
+    registry.queueFileEditResult(appliedEvent())
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe('a'.repeat(64))
+    expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(true)
+    // The content bump and the change set still landed (quiet badge, face re-read).
+    expect(registry.getSnapshot(PATH)?.contentRevision).toBe(1)
+    expect(registry.getSnapshot(PATH)?.quietBadgeCount).toBe(1)
+  })
+
+  it('P2: consumed events clear — a remount does not replay old result cards', () => {
+    registry.queueOpenFileRequest({ type: 'open_file_in_sidebar', sessionId: 's1', path: PATH })
+    registry.queueFileEditResult(appliedEvent())
+    expect(registry.getSnapshot(PATH)?.queuedEvents.length).toBe(2)
+    registry.clearQueuedEvents(PATH)
+    expect(registry.getSnapshot(PATH)?.queuedEvents).toEqual([])
+    // Clearing an empty queue is a no-op that still does not throw.
+    registry.clearQueuedEvents(PATH)
+    expect(registry.getSnapshot(PATH)?.queuedEvents).toEqual([])
+  })
+
+  it('P1-11: register binds the sessionId the module-level engines read back', () => {
+    registry.register(PATH, { sessionId: 'sess-9' })
+    expect(registry.getSessionId(PATH)).toBe('sess-9')
+    // Unmount/remount keeps the binding; a register without one leaves it.
+    registry.unregister(PATH)
+    registry.register(PATH)
+    expect(registry.getSessionId(PATH)).toBe('sess-9')
+  })
+
+  it('P3: a failed send clears the pending instruction AND its no-result timer', () => {
+    registry.setPendingInstruction(PATH, { point: '改这里', sentAt: 1 })
+    expect(registry.getSnapshot(PATH)?.pendingInstruction).not.toBeNull()
+    registry.clearPendingInstruction(PATH)
+    expect(registry.getSnapshot(PATH)?.pendingInstruction).toBeNull()
+    expect(registry.getSnapshot(PATH)?.noResultNotice).toBeNull()
+    expect(registry.__getTimersForTests(PATH).noResult).toBeNull()
+  })
+})

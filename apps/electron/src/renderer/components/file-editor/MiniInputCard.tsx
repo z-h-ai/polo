@@ -99,15 +99,22 @@ export interface MiniInputCardProps {
   onSend: (userText: string) => void
   onClose: () => void
   className?: string
+  /** P3: the draft carried over a pending-card round-trip (a FAILED send
+   * remounts this card — the typed text survives, 保留输入). */
+  initialValue?: string
+  /** P3: draft echo — the host keeps the latest text across remounts. */
+  onDraftChange?: (draft: string) => void
 }
 
-export function MiniInputCard({ containerRef, areaRect, anchor, onSend, onClose, className }: MiniInputCardProps) {
+export function MiniInputCard({ containerRef, areaRect, anchor, onSend, onClose, className, initialValue, onDraftChange }: MiniInputCardProps) {
   const { t } = useTranslation()
   const cardRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const [value, setValue] = useState('')
+  const [value, setValue] = useState(() => initialValue ?? '')
   const [position, setPosition] = useState<MiniInputCardPosition | null>(null)
   const [sendKey, setSendKey] = useState<'enter' | 'cmd-enter'>('enter')
+  const onDraftChangeRef = useRef(onDraftChange)
+  onDraftChangeRef.current = onDraftChange
   // IME composition guard: 合成中不发.
   const composingRef = useRef(false)
   // The latest send callback without re-binding the key handler per render.
@@ -217,7 +224,9 @@ export function MiniInputCard({ containerRef, areaRect, anchor, onSend, onClose,
           value={value}
           onChange={(event) => {
             setValue(event.target.value)
-            // The handoff carries what was already typed (内容不丢).
+            // The handoff carries what was already typed (内容不丢) and the
+            // host keeps the draft for a failed-send remount (P3).
+            onDraftChangeRef.current?.(event.target.value)
             updateFileSelectionHandoffText(event.target.value)
           }}
           onKeyDown={handleKeyDown}

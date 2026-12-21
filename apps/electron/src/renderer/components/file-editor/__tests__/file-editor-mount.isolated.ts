@@ -37,6 +37,8 @@ mock.module('react-i18next', () => ({
 }))
 
 import * as registry from '../fileEditorRegistry'
+import { setFileEditorClockForTests } from '../fileEditorRegistry'
+import { ManualClock } from './manual-clock'
 import { setFileEditorBridgeForTests } from '../useAutoSave'
 import { __resetFileSelectionHandoffForTests, consumeFileSelectionHandoff, offerFileSelectionHandoff, updateFileSelectionHandoffText } from '../pending-handoff'
 
@@ -142,6 +144,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   registry.__resetForTests()
+  setFileEditorClockForTests(null)
   setFileEditorBridgeForTests(null)
   __resetFileSelectionHandoffForTests()
   shellOverride = undefined
@@ -296,5 +299,120 @@ describe('the mini input handoff (POO-450 U8 决定: 点击主输入框带入引
     updateFileSelectionHandoffText('再写两个字')
     const handoff = consumeFileSelectionHandoff()
     expect(handoff!.userText).toBe('再写两个字')
+  })
+})
+
+describe('FileEditorMount review P1-10/P1-11/P3: the local card layer', () => {
+  /** The full local-file electronAPI: load + CAS write + writeGrant. */
+  function installLocalFileApi(options: { diskRev?: string } = {}) {
+    const state = { grantRecorded: false, diskRev: options.diskRev ?? REV1 }
+    const grantCalls: Array<Record<string, unknown>> = []
+    const writeCalls: Array<Record<string, unknown>> = []
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: {
+      fileEdit: async (request: { op: string; action?: string; level?: string; path?: string; sessionId?: string }): Promise<unknown> => {
+        if (request.op === 'describe') {
+          return { op: 'describe', result: { realPath: PATH, kind: 'text', sizeBytes: 100, mtimeMs: 0, textEditable: true, writeScope: 'external', rev: state.diskRev } }
+        }
+        if (request.op === 'readText') {
+          return { op: 'readText', result: { status: 'ok', realPath: PATH, content: '# disk version\n', rev: state.diskRev, sizeBytes: 16, mtimeMs: 0, eol: 'lf', bom: false } }
+        }
+        if (request.op === 'writeGrant') {
+          grantCalls.push({ ...request })
+          if (request.action === 'check') {
+            return { op: 'writeGrant', result: { required: true, granted: state.grantRecorded, writeScope: 'external' } }
+          }
+          state.grantRecorded = true
+          return { op: 'writeGrant', result: { status: 'granted' } }
+        }
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      fileWriteText: async (input: Record<string, unknown>): Promise<unknown> => {
+        writeCalls.push({ ...input })
+        if (!state.grantRecorded) return { status: 'grant-required' }
+        state.diskRev = '2'.repeat(64)
+        return { status: 'written', rev: state.diskRev, sizeBytes: 8, historyId: null }
+      },
+      onSessionEvent: (_cb: unknown) => () => {},
+    } })
+    return { grantCalls, writeCalls, state }
+  }
+
+  it('UEE-31: a ~/Downloads-shaped write grant-required → the card mounts → 这次对话都允许 → the save retries and the card is gone', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    const { grantCalls, writeCalls } = installLocalFileApi()
+    const { container } = await renderMount({
+      options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' },
+      sessionId: 'sess-1',
+    })
+    await settle()
+    // A direct edit fails its write with grant-required (external location).
+    await act(async () => { captured?.setContent('external edit\n') })
+    clock.advance(1000)
+    await settle()
+    expect(registry.getSnapshot(PATH)?.failure?.kind).toBe('grant-required')
+    // The card layer mounts the authorization card (never a body portal).
+    const card = container.querySelector('[data-testid="file-edit-permission-card"]')
+    expect(card).not.toBeNull()
+    expect(container.querySelector('[data-testid="file-edit-permission-path"]')?.textContent).toContain(PATH)
+    // 「这次对话都允许」 carries the session (P1-11) — the check/grant calls do too.
+    await act(async () => {
+      fireEvent.click(container.querySelector('[data-testid="file-edit-permission-session"]')!)
+    })
+    await settle()
+    expect(grantCalls.some((call) => call.action === 'grant' && call.level === 'session' && call.sessionId === 'sess-1')).toBe(true)
+    // The retried save succeeds with the session attached (P1-11) and the card is gone.
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+    expect(writeCalls.some((call) => call.sessionId === 'sess-1')).toBe(true)
+    expect(container.querySelector('[data-testid="file-edit-permission-card"]')).toBeNull()
+  })
+
+  it('a local write conflict (mechanism 4) mounts the assistant-version three-option; 用助手的版本 adopts the disk bytes', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    installLocalFileApi({ diskRev: 'f'.repeat(64) })
+    const { container } = await renderMount({ options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' } })
+    await settle()
+    // The write pipeline answered conflict (the disk moved under our bytes).
+    await act(async () => {
+      registry.register(PATH)
+      registry.markLoaded(PATH, { content: 'mine\n', rev: REV1, eol: 'lf', bom: false, describe: null })
+      registry.reportConflict(PATH, 'f'.repeat(64))
+    })
+    const card = container.querySelector('[data-testid="file-editor-local-conflict-card"]')
+    expect(card).not.toBeNull()
+    expect(card!.querySelector('[data-file-editor-three-option-card="variant:assistant-version"]')).not.toBeNull()
+    // 用助手的版本 — the disk bytes become the clean baseline (mine dropped).
+    await act(async () => {
+      fireEvent.click(card!.querySelector('[data-file-editor-three-option-secondary=""]')!)
+    })
+    await settle()
+    expect(registry.getSnapshot(PATH)?.conflict).toBeNull()
+    expect(registry.getWrittenBaseline(PATH)?.content).toBe('# disk version\n')
+    expect(registry.getWrittenBaseline(PATH)?.rev).toBe('f'.repeat(64))
+    expect(container.querySelector('[data-testid="file-editor-local-conflict-card"]')).toBeNull()
+  })
+
+  it('P3: a FAILED send clears the pending card and keeps the typed text (保留输入)', async () => {
+    const calls: ApiCalls = { describe: [], readText: [] }
+    installElectronApi(calls)
+    shellOverride = {
+      onSendMessage: async () => { throw new Error('transport refused') },
+    }
+    const { container } = await renderMount({ options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' }, sessionId: 'sess-3' })
+    await settle()
+    await act(async () => { captured?.setSelection(wholeFileSelection('text')) })
+    await settle()
+    const input = () => container.querySelector('[data-testid="file-editor-mini-input"] textarea') as HTMLTextAreaElement | null
+    expect(input()).not.toBeNull()
+    await act(async () => { fireEvent.change(input()!, { target: { value: '帮我改这里' } }) })
+    await act(async () => { fireEvent.click(container.querySelector('[data-testid="file-editor-mini-input-send"]')!) })
+    await settle()
+    // The send failed: the 「正在改…」 card is cleared (no wrong
+    // 「助手没有改文件」) and the mini input remounts WITH the draft.
+    expect(registry.getSnapshot(PATH)?.pendingInstruction).toBeNull()
+    expect(registry.getSnapshot(PATH)?.noResultNotice).toBeNull()
+    expect(input()).not.toBeNull()
+    expect(input()!.value).toBe('帮我改这里')
   })
 })

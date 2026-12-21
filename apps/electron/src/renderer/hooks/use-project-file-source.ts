@@ -275,6 +275,13 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     setRecheckFailureReason(null)
     setFailureReason(null)
     setPhase('ready')
+    // P1-9 (UEE-18): the fresh copy REPLACED the bytes under any mounted
+    // editor face — bump the registry revision (no upload reason: these
+    // bytes came FROM the server) so the editor re-reads the disk and
+    // re-seeds; markdown/text now follow the new version instead of editing
+    // a stale face into the next conflict. Keyed by the COPY path (a first
+    // bind has no registry entry yet — the bump is a no-op there).
+    fileEditorRegistry.bumpContentRevision(result.path)
     // A fresh bind needs no immediate recheck — stamp the dedup window.
     stampRecheck(currentTab.id, Date.now())
   }, [refVersion])
@@ -388,17 +395,25 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
         })
       }
       if (serverVersion === boundVersionRef.current) return
-      // A newer version exists — the dirty guard decides (U13): unwritten
-      // edits raise the three-option, a clean file auto-rebinds.
+      // A newer version exists — the dirty guard decides (U13 + P1-9):
+      // unwritten edits raise the three-option, and so does content that is
+      // written to disk but NOT yet published (the 30s debounce window, a
+      // failing publish, a pending journal entry) — a re-fetch would
+      // silently overwrite those bytes. Only a truly clean copy auto-rebinds.
       const dirty = fileEditorRegistry.hasUnwrittenChanges(
         fileEditorRegistry.getWrittenBaseline(boundPath)?.content ?? null,
         fileEditorRegistry.getPendingContent(boundPath),
-      )
+      ) || projectFileSync.hasUnpublishedLocalWrite(boundPath)
       if (dirty) {
-        projectFileSync.noteIncomingVersion(boundPath, {
-          version: serverVersion,
-          ...(revision !== null ? { revision } : {}),
-        })
+        // A pending publish conflict/incoming decision owns the file — do
+        // not stack a second card on it.
+        const syncSnapshot = projectFileSync.getSnapshot(boundPath)
+        if (!syncSnapshot?.conflict && !syncSnapshot?.incoming) {
+          projectFileSync.noteIncomingVersion(boundPath, {
+            version: serverVersion,
+            ...(revision !== null ? { revision } : {}),
+          })
+        }
         return
       }
       await runFetchRef.current({ cancelCloses: false, armedBy: 'recheck' })

@@ -30,7 +30,11 @@ export interface FileEditInstructionRequest {
 
 /**
  * Send a point-and-say instruction. Throws when no session is bound (the
- * project-file overlay flow binds one first — U8's wiring).
+ * project-file overlay flow binds one first — U8's wiring). P3: a FAILED
+ * send (transport refused, bridge threw) closes the 「正在改…」 card and its
+ * no-result timer — the mini input stays open with the typed text (保留输入),
+ * never lingering as a pending card that the 5s timeout would answer with a
+ * wrong 「助手没有改文件」.
  */
 export async function sendFileEditInstruction(
   request: FileEditInstructionRequest,
@@ -50,6 +54,11 @@ export async function sendFileEditInstruction(
     // U9: routes fork notifications (rule 3) back to the asked-on file.
     ...(request.sessionId ? { sessionId: request.sessionId } : {}),
   })
-  await send({ sessionId: request.sessionId, message: request.userText, fileEditSend: params })
+  try {
+    await send({ sessionId: request.sessionId, message: request.userText, fileEditSend: params })
+  } catch (error) {
+    fileEditorRegistry.clearPendingInstruction(request.target.path)
+    throw error
+  }
   return params
 }

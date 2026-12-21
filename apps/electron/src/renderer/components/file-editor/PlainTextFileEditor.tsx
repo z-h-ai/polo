@@ -96,6 +96,18 @@ export function PlainTextFileEditor({ onClose, filePath, badgeTitle }: PlainText
     return () => { cancelled = true }
   }, [contentRevision, realPath])
 
+  /* ── P1-8: a baseline refreshed OUTSIDE the contentRevision path re-seeds ──
+   * The remount resync (useFileEditor's describe/re-read after tryRestore)
+   * swaps the clean baseline without a contentRevision bump — the face may
+   * have seeded the STALE baseline in the same commit. When the clean
+   * baseline content moves underneath a clean face, adopt it. */
+  const baselineContent = editor.snapshot?.lastWrittenContent ?? null
+  const snapshotUnwritten = editor.snapshot?.hasUnwrittenChanges ?? false
+  useEffect(() => {
+    if (!loaded || baselineContent === null || snapshotUnwritten) return
+    setValue((current) => (current === baselineContent ? current : baselineContent))
+  }, [loaded, baselineContent, snapshotUnwritten])
+
   const handleChange = useCallback((event: React.ChangeEvent<HTMLTextAreaElement>) => {
     setValue(event.target.value)
     setContent(event.target.value)

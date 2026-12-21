@@ -46,6 +46,11 @@ interface ApiCalls {
 }
 
 function installElectronApi(calls: ApiCalls, options: { describeResult?: Partial<Extract<FileEditResponse, { op: 'describe' }>['result']> } = {}) {
+  // The mock's disk state: a settled write really produced these bytes —
+  // describe/readText answer the POST-write rev (the P1-8 remount compare
+  // reads the REAL disk, so a write-then-describe mismatch would be a lie).
+  let diskRev = REV1
+  let diskContent = CONTENT
   const electronApi = {
     fileEdit: async (request: FileEditRequest): Promise<FileEditResponse> => {
       if (request.op === 'describe') {
@@ -59,7 +64,7 @@ function installElectronApi(calls: ApiCalls, options: { describeResult?: Partial
             mtimeMs: 0,
             textEditable: true,
             writeScope: 'own' as const,
-            rev: REV1,
+            rev: diskRev,
             ...(options.describeResult ?? {}),
           },
         }
@@ -71,9 +76,9 @@ function installElectronApi(calls: ApiCalls, options: { describeResult?: Partial
           result: {
             status: 'ok' as const,
             realPath: PATH,
-            content: CONTENT,
-            rev: REV1,
-            sizeBytes: CONTENT.length,
+            content: diskContent,
+            rev: diskRev,
+            sizeBytes: diskContent.length,
             mtimeMs: 0,
             eol: 'lf' as const,
             bom: false,
@@ -84,11 +89,25 @@ function installElectronApi(calls: ApiCalls, options: { describeResult?: Partial
     },
     fileWriteText: async (input: FileWriteTextInput): Promise<FileWriteTextResult> => {
       calls.writeText.push(input)
-      return { status: 'written', rev: '2'.repeat(64), sizeBytes: input.content.length, historyId: null }
+      // The pipeline's CAS: a write against anything but the CURRENT disk
+      // bytes conflicts (the P1-8 stale-rev self-save lands there).
+      if (input.baseRev && input.baseRev !== diskRev) {
+        return { status: 'conflict', currentRev: diskRev }
+      }
+      diskRev = '2'.repeat(64)
+      diskContent = input.content
+      return { status: 'written', rev: diskRev, sizeBytes: input.content.length, historyId: null }
     },
     onSessionEvent: (_callback: (event: unknown) => void) => () => {},
   }
   Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronApi })
+  return {
+    // The file moved OUTSIDE the editor while the tab was closed (P1-8).
+    setDisk(content: string, rev: string) {
+      diskContent = content
+      diskRev = rev
+    },
+  }
 }
 
 let captured: FileEditorController | null = null
@@ -178,10 +197,12 @@ describe('POO-450 U7 useFileEditor: unmount/remount state survival', () => {
     first.cleanup()
     await first.flush()
 
-    // 回首页再回来 — no describe/readText again; the baseline is restored.
+    // 回首页再回来 — the baseline is restored without a re-read; P1-8
+    // (review): ONE describe now runs to compare the registry rev against
+    // the disk (a clean file with a matching rev keeps its baseline).
     const second = await renderHost(PATH)
     await second.flush()
-    expect(calls.describe.length).toBe(1)
+    expect(calls.describe.length).toBe(2)
     expect(calls.readText.length).toBe(1)
     expect(captured?.status).toBe('ready')
     expect(captured?.getContent()).toBe(CONTENT)
@@ -246,10 +267,13 @@ describe('POO-450 U7 useFileEditor: autosave wiring', () => {
     expect(calls.writeText[0]?.content).toBe('edited-while-open')
     expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
 
-    // Remount restores the saved state.
+    // Remount restores the saved state. P1-8 (review): the restore now runs
+    // ONE describe to compare the registry rev against the disk — a clean
+    // file whose rev matches keeps its baseline verbatim (no re-read).
     const second = await renderHost(PATH)
     await second.flush()
-    expect(calls.describe.length).toBe(1)
+    expect(calls.describe.length).toBe(2)
+    expect(calls.readText.length).toBe(1) // unchanged: the rev matched, no re-read
     expect(captured?.getContent()).toBe('edited-while-open')
     second.cleanup()
     await second.flush()
@@ -267,5 +291,69 @@ describe('POO-450 U7 useFileEditor: capability inputs from describe', () => {
     expect(captured?.policy.pointAndSay).toBe(false)
     cleanup()
     await flush()
+  })
+})
+
+describe('POO-450 review P1-8: the remount resync (页签关闭期间文件被改)', () => {
+  it('a file changed while the tab was closed: the clean remount re-reads and resyncs (no stale seed)', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    const calls: ApiCalls = { describe: [], readText: [], writeText: [] }
+    const disk = installElectronApi(calls)
+    const first = await renderHost(PATH)
+    await first.flush()
+    expect(captured?.getContent()).toBe(CONTENT)
+    first.cleanup()
+    await first.flush()
+
+    // An assistant edit landed while the tab was closed (deferred apply).
+    disk.setDisk('# assistant version\n', 'f'.repeat(64))
+    const second = await renderHost(PATH)
+    await second.flush()
+    // The remount compared the revs (one describe), re-read the disk and
+    // adopted the new bytes as the clean baseline.
+    expect(calls.describe.length).toBe(2)
+    expect(calls.readText.length).toBe(2)
+    expect(captured?.getContent()).toBe('# assistant version\n')
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe('f'.repeat(64))
+    expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
+    // The next self-save validates against the NEW bytes (no silent overwrite).
+    expect(registry.getWriteMeta(PATH).baseRev).toBe('f'.repeat(64))
+    second.cleanup()
+    await second.flush()
+  })
+
+  it('unsaved content + a disk change: the rev stays stale and the self-save lands in the conflict (UEE-20)', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    const calls: ApiCalls = { describe: [], readText: [], writeText: [] }
+    const disk = installElectronApi(calls)
+    const first = await renderHost(PATH)
+    await first.flush()
+    await act(async () => { captured?.setContent('my unsaved edits') })
+    first.cleanup()
+    await first.flush()
+
+    // The disk moved while our edits are unwritten.
+    disk.setDisk('# assistant version\n', 'f'.repeat(64))
+    const second = await renderHost(PATH)
+    await second.flush()
+    // The stale rev is KEPT (no resync, no re-read) so the next self-save
+    // fails its CAS check instead of overwriting the assistant's bytes.
+    expect(calls.readText.length).toBe(1)
+    expect(registry.getWriteMeta(PATH).baseRev).toBe(REV1)
+    expect(captured?.getContent()).toBe('my unsaved edits')
+
+    // The 1s debounce fires the write against the stale rev → conflict.
+    clock.advance(1000)
+    await first.flush()
+    expect(calls.writeText.length).toBe(1)
+    expect(calls.writeText[0]?.baseRev).toBe(REV1)
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('failed')
+    expect(registry.getSnapshot(PATH)?.conflict?.currentRev).toBe('f'.repeat(64))
+    // The assistant's bytes are still on disk.
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(REV1)
+    second.cleanup()
+    await second.flush()
   })
 })
