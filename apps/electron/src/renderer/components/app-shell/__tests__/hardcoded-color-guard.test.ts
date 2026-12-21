@@ -185,10 +185,7 @@ const EXEMPTED_FILES: string[] = [
   // --- （U2 已落地清空） ---
   // MessagingPlatformIcon 的品牌色是 hex 字面量（#229ED9 等），不属调色板类，
   // 不在本表；U2 改该文件时按 D3 加行内豁免标记（品牌色永久豁免）。
-  // --- U3 启动登录与空间 ---
-  'components/onboarding/GitBashWarning.tsx',
-  'components/ResetConfirmationDialog.tsx',
-  'utils/session.ts',
+  // --- （U3 已落地清空） ---
   // --- U4 设置收尾 ---
   'pages/settings/ServerSettingsPage.tsx',
   // --- U6 全产品收口（b1/b2 域残留） ---

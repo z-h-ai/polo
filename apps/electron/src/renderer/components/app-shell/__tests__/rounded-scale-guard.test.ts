@@ -183,24 +183,7 @@ const EXEMPT_MARKER = 'uio3-exempt'
 const EXEMPTED_FILES: string[] = [
   // --- （U1 已落地清空） ---
   // --- （U2 已落地清空） ---
-  // --- U3 启动登录与空间 ---
-  'components/onboarding/AdminLoginStep.tsx',
-  'components/onboarding/ProviderSelectStep.tsx',
-  'components/onboarding/APISetupStep.tsx',
-  'components/onboarding/OnboardingWizard.tsx',
-  'components/onboarding/BrowserLoginStep.tsx',
-  'components/onboarding/AdminKickedStep.tsx',
-  'components/apisetup/ApiKeyInput.tsx',
-  'components/product-space/ProductSpaceErrorScreen.tsx',
-  'components/product-space/ProductSpaceContractGate.tsx',
-  'components/product-space/CreateProjectDialog.tsx',
-  'components/product-space/ProductSpaceSwitchDialog.tsx',
-  'components/product-space/ProductSpaceSwitcher.tsx',
-  'components/product-space/ProductSpacePreparationScreen.tsx',
-  'components/product-space/HomeSpaceContext.tsx',
-  'components/product-space/ProductSpaceSelectScreen.tsx',
-  'App.tsx',
-  'utils/session.ts',
+  // --- （U3 已落地清空） ---
   // --- U4 设置收尾 ---
   'pages/settings/SettingsNavigator.tsx',
   // --- U5 首页遗留（b1 欠账；应用图标 tile 两处改后带行内豁免标记） ---

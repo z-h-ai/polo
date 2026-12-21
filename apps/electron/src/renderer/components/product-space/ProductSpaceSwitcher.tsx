@@ -68,7 +68,7 @@ export function ProductSpaceSwitcher({ createEnterpriseAction }: ProductSpaceSwi
             >
               <span
                 className={cn(
-                  'flex size-[26px] shrink-0 items-center justify-center rounded-[6px] text-[14px] font-semibold text-accent',
+                  'flex size-[26px] shrink-0 items-center justify-center rounded-md text-[14px] font-semibold text-accent',
                   'bg-[var(--accent-soft)]',
                 )}
               >

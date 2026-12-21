@@ -80,7 +80,7 @@ export function HomeSpaceContext({
     <section
       aria-label={t('homeSpace.context.ariaLabel')}
       data-testid="home-space-context"
-      className="mb-[16px] rounded-[17px] border border-foreground/10 px-[16px] py-[8px]"
+      className="mb-[16px] rounded-2xl border border-foreground/10 px-[16px] py-[8px]"
     >
       {/* Fail-closed render predicate: the circles branch requires BOTH the
           persisted view state AND the live guard (personal + non-empty

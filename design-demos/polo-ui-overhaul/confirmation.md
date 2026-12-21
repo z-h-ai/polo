@@ -559,3 +559,25 @@ typecheck:all / lint / i18n 三项过；再生链七步全绿。
 平涂白面细边、无双线无真阴影；设置·消息页平台图标品牌色不变（Telegram 蓝/
 WhatsApp 绿/Lark 青）；配对码与 WhatsApp 二维码对话框正常；「Not connected」英文
 回退为已冻结的 DEV-24（U7 补文案）。
+
+## U3 · 启动登录与空间（2026-12-21）
+
+**改动**：页面级 `shadow-modal-small` ×7 删除（OnboardingWizard:139、AdminLoginStep:223、
+AdminKickedStep:14、ContractGate:39、ErrorScreen:16、PreparationScreen:44、
+SelectScreen:116——卡片均已有 border border-border）；AdminKickedStep 毛玻璃卡改
+`rounded-2xl border border-border bg-surface p-7 text-center`（blur/border-white/20/
+bg-background/72 删）；ApiKeyInput:734 真浮层 shadow-modal-small 保留（红线）；
+onboarding 21 + product-space 16 + apisetup 3 + App.tsx 1 + utils/session.ts 1 圆角收
+刻度（含 24/18/17/14→2xl、3→sm、2→xs）；ResetConfirmationDialog amber→info 家族 2 处；
+GitBashWarning text-red-500→text-destructive；utils/session.ts 搜索高亮黄 rounding 收
+xs 并加 `// uio3-exempt` 行内标记（b2 D4 遗留）。
+
+**守卫**：两表删 U3 组行（圆角 17、颜色 3）；守卫 17 pass。
+
+**定向测试**：onboarding 4 文件 23、product-space 5 文件 53、apisetup 1 文件 13、
+utils 2 文件 55、transport banner 7——全 0 fail。typecheck:all / lint / i18n 三项过；
+再生链七步全绿。
+
+**闸门图**：after-u3-b3/ 12 张（6 场景浅深）逐张目检通过：登录四态卡白面细边无投影；
+空间选择卡投影消失（改前后对比 before-b3/before-product-space-select-*.png 底部
+投影差可见）；输入框弹出层保留轻投影（ApiKeyInput 真浮层不动）。

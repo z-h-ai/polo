@@ -123,7 +123,7 @@ export function ProductSpaceSwitchDialog() {
                 style={{ width: `${percent}%` }}
               />
             </div>
-            <div className="flex max-h-[224px] flex-col overflow-y-auto rounded-[8px] border border-border" data-testid="product-space-switch-executions">
+            <div className="flex max-h-[224px] flex-col overflow-y-auto rounded-lg border border-border" data-testid="product-space-switch-executions">
               {executions.map(execution => {
                 const status = pending.statuses[execution.executionId] ?? execution.status
                 const detailKey = status === 'failed'
