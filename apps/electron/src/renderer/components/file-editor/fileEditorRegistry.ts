@@ -398,6 +398,51 @@ export function markLoadedWithoutContent(realPath: string, describe: FileEditorD
   })
 }
 
+/**
+ * POO-450 (U10): normalize the clean baseline WITHOUT touching disk — the
+ * WYSIWYG face seeds the editor with `ser(parse(src))` (the guard's
+ * canonical form), and the dirty comparison is against THIS string, so an
+ * opened-but-unedited file never writes back. Only valid while no edit has
+ * been reported (pendingContent stays null).
+ */
+export function rebaseWrittenBaseline(realPath: string, content: string): void {
+  const entry = entries.get(realPath)
+  if (!entry || entry.pendingContent !== null) return
+  if (entry.lastWrittenContent === content) return
+  patchEntry(realPath, { lastWrittenContent: content })
+}
+
+/**
+ * POO-450 (U10): adopt disk truth after it changed OUTSIDE this editor's
+ * write path (an applied assistant edit, an undo or a history restore bumped
+ * `contentRevision`). Callers gate on 「no unwritten changes」; this drops
+ * any settled pending echo, resets the autosave machine to clean and moves
+ * the rev forward so the next write validates against the new bytes.
+ */
+export function resyncWrittenBaseline(realPath: string, info: {
+  content: string
+  rev: string | null
+  eol: 'lf' | 'crlf'
+  bom: boolean
+}): void {
+  const entry = entries.get(realPath)
+  if (!entry) return
+  patchEntry(realPath, {
+    loaded: true,
+    loadError: null,
+    lastWrittenContent: info.content,
+    lastWrittenRev: info.rev,
+    initialRev: info.rev,
+    eol: info.eol,
+    bom: info.bom,
+    pendingContent: null,
+    savePhase: 'clean',
+    failure: null,
+    retryAttempt: 0,
+    savedFlashVisible: false,
+  })
+}
+
 export function markLoadFailed(realPath: string, message: string): void {
   patchEntry(realPath, { loaded: true, loadError: message })
 }

@@ -20,6 +20,9 @@ import { MarkdownOutlinePanel } from '@/components/browser/MarkdownOutlinePanel'
 import { activeHeadingIndex, collectHeadings, type MarkdownHeading } from '@/components/browser/markdown-outline'
 import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
 import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
+import { resolveDirectEditFace } from '@/components/file-editor/direct-edit-face'
+import { MarkdownFileEditor } from '@/components/file-editor/MarkdownFileEditor'
+import { PlainTextFileEditor } from '@/components/file-editor/PlainTextFileEditor'
 
 export interface FilePreviewPaneProps {
   state: FilePreviewState
@@ -104,6 +107,10 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
   // keeps this mechanism and moves it into the editable surface.
   const editor = useOptionalFileEditorContext()
   const changeHighlight = editor?.changeHighlight ?? null
+  // ── POO-450 (U10): the direct-edit face dispatch (resolveFileEditorPolicy
+  // verdict + this pane's content type). `none` renders the read-only faces
+  // below exactly as before (UEE-33).
+  const directFace = resolveDirectEditFace(editor, state.type)
   useEffect(() => {
     if (!isMarkdown) return
     const container = markdownScrollRef.current
@@ -156,6 +163,17 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     )
   }
   const code = state.type === 'code' || state.type === 'text'
+  // POO-450 (U10): a direct-editable text family file swaps the read-only
+  // overlay for the editing face (same autosave pipeline, U7 engine).
+  if (directFace === 'plain-text' && text !== null && !state.error) {
+    return (
+      <PlainTextFileEditor
+        onClose={onClose}
+        filePath={state.filePath}
+        {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
+      />
+    )
+  }
   if (text !== null && !state.error && code) return <CodePreviewOverlay {...common} content={text} language={state.type === 'code' ? state.language : 'plaintext'} mode="read" />
   if (text !== null && !state.error && state.type === 'json') {
     try {
@@ -207,7 +225,17 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
             onSelect={selectHeading}
           />
         )}
-        <div ref={markdownScrollRef} className="flex-1 overflow-auto p-4"><Markdown mode="minimal">{text}</Markdown></div>
+        {directFace === 'markdown' ? (
+          // POO-450 (U10): the editing face — the pane chrome (header /
+          // outline / quiet marker / change highlight) stays; only the body
+          // swaps. The ref'd container keeps carrying the headings + highlight
+          // lookups for both effects above.
+          <div ref={markdownScrollRef} className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-2">
+            <MarkdownFileEditor />
+          </div>
+        ) : (
+          <div ref={markdownScrollRef} className="flex-1 overflow-auto p-4"><Markdown mode="minimal">{text}</Markdown></div>
+        )}
       </div>}
   </div>
 }

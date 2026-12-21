@@ -1,0 +1,507 @@
+/**
+ * POO-450 (U10) — markdown-file-editor.isolated: the WYSIWYG face against a
+ * manual clock and a stubbed write bridge, on the REAL Tiptap editor:
+ *
+ * - open + leave alone never writes (基线 = ser(parse(src))，未编辑不写回);
+ * - an edit saves once after the 1s stop-typing debounce and flashes
+ *   「已保存」; continuous input merges into ONE write;
+ * - ⌘Z stays inside the editor (editor-local undo; the U9 file capture
+ *   steps aside for contentEditable); Esc blurs focus (不关宿主);
+ * - the one-click source toggle round-trips both ways;
+ * - pasting a non-storable construct (HTML table) downgrades to source and
+ *   inserts verbatim — the file never receives WYSIWYG-clobbered bytes;
+ * - io-error → 「未保存」 → recovery auto-retries (UEE-25);
+ * - bold / heading level apply and autosave (裁决 1);
+ * - >512KB mounts source-only with a notice and no toggle;
+ * - a captured selection lands in the U8 context ({kind:'text'} anchor);
+ * - a guard-failing file downgrades and the downgrade is remembered.
+ *
+ * Run per-file:
+ * `bun test ./apps/electron/src/renderer/components/file-editor/__tests__/markdown-file-editor.isolated.ts`
+ */
+
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+const stubT = (key: string) => key
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: { children?: unknown }) => children ?? null,
+}))
+
+// Registered BEFORE any tiptap-reaching module loads: @tiptap/react freezes
+// `isSSR` at module-eval time, so happy-dom must own `window` first.
+import * as registry from '../fileEditorRegistry'
+import { setFileEditorClockForTests } from '../fileEditorRegistry'
+import { setFileEditorBridgeForTests, __resetAutoSaveForTests } from '../useAutoSave'
+import { ManualClock, deferred } from './manual-clock'
+import type { FileWriteTextInput, FileWriteTextResult } from '@polo-ai/shared/protocol'
+
+const { __resetMarkdownDowngradesForTests, __disposeMarkdownGuardForTests } = await import('../markdown-editability')
+
+const React = await import('react')
+const { createElement } = React
+const { render, cleanup, act, fireEvent } = await import('@testing-library/react')
+
+const PATH = '/tmp/session/notes.md'
+const REV1 = '1'.repeat(64)
+const REV2 = '2'.repeat(64)
+/** The file on disk — a form the guard canonicalizes (trailing newline). */
+const FILE_SOURCE = '# Notes\n\nSome **bold** text.\n'
+const CANONICAL = '# Notes\n\nSome **bold** text.'
+
+interface WriteCall {
+  input: FileWriteTextInput
+  resolve: (result: FileWriteTextResult) => void
+  reject: (error: unknown) => void
+}
+
+interface ReadAnswer {
+  content: string
+  rev: string
+  sizeBytes?: number
+}
+
+const settleMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+async function settleWritten(call: WriteCall, rev = REV2): Promise<void> {
+  call.resolve({ status: 'written', rev, sizeBytes: 10, historyId: null })
+  await settleMicrotasks()
+}
+
+interface MountHarness {
+  clock: ManualClock
+  calls: WriteCall[]
+  view: Awaited<ReturnType<typeof render>>
+  context: { current: Record<string, unknown> | null }
+  handle: { current: { getMarkdown(): string; setMarkdown(text: string): void; undo(): boolean; canUndo(): boolean; toggleBold(): boolean; setHeadingLevel(level: 1 | 2 | 3 | 0): boolean; isBoldActive(): boolean; focus(): void; blur(): void; selectRange(from: number, to?: number): void } | null }
+  face(): HTMLElement | null
+  prose(): HTMLElement | null
+  textarea(): HTMLTextAreaElement | null
+}
+
+async function mountMarkdownFileEditor(options: {
+  fileContent?: string
+  sizeBytes?: number
+} = {}): Promise<MountHarness> {
+  const clock = new ManualClock()
+  setFileEditorClockForTests(clock)
+  const calls: WriteCall[] = []
+  setFileEditorBridgeForTests({
+    fileWriteText(input: FileWriteTextInput): Promise<FileWriteTextResult> {
+      const { promise, resolve, reject } = deferred<FileWriteTextResult>()
+      calls.push({ input, resolve, reject })
+      return promise
+    },
+  })
+  const fileContent = options.fileContent ?? FILE_SOURCE
+  const sizeBytes = options.sizeBytes ?? Buffer.byteLength(fileContent)
+  let answer = { content: fileContent, rev: REV1, sizeBytes }
+
+  const electronApi = {
+    fileEdit: async (request: { op: string }): Promise<unknown> => {
+      if (request.op === 'describe') {
+        return {
+          op: 'describe',
+          result: {
+            realPath: PATH,
+            kind: 'text',
+            sizeBytes: answer.sizeBytes ?? Buffer.byteLength(answer.content),
+            mtimeMs: 0,
+            textEditable: true,
+            writeScope: 'own',
+            rev: answer.rev,
+          },
+        }
+      }
+      if (request.op === 'readText') {
+        return {
+          op: 'readText',
+          result: {
+            status: 'ok',
+            realPath: PATH,
+            content: answer.content,
+            rev: answer.rev,
+            sizeBytes: Buffer.byteLength(answer.content),
+            mtimeMs: 0,
+            eol: 'lf',
+            bom: false,
+          },
+        }
+      }
+      throw new Error(`unexpected op ${request.op}`)
+    },
+    onSessionEvent: (_cb: unknown) => () => {},
+  }
+  Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronApi })
+
+  const { FileEditorHost } = await import('../FileEditorHost')
+  const { MarkdownFileEditor } = await import('../MarkdownFileEditor')
+  const { useOptionalFileEditorContext } = await import('../FileEditorContext')
+
+  const context: { current: Record<string, unknown> | null } = { current: null }
+  const handle: MountHarness['handle'] = { current: null }
+  const Probe = createElement(() => {
+    context.current = useOptionalFileEditorContext() as unknown as Record<string, unknown> | null
+    return null
+  })
+  const Face = createElement(MarkdownFileEditor, {
+    onEditorHandle: (instance: unknown) => {
+      handle.current = instance as MountHarness['handle']['current']
+    },
+  })
+
+  const view = render(
+    createElement(
+      FileEditorHost,
+      { options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' as const } },
+      Probe,
+      Face,
+    ),
+  )
+  // The host's describe→readText chain + the face's guard→seed (sync).
+  await act(async () => { await settleMicrotasks() })
+  await act(async () => { await settleMicrotasks() })
+
+  return {
+    clock,
+    calls,
+    view,
+    context,
+    handle,
+    face: () => view.container.querySelector('[data-testid="markdown-file-editor"]'),
+    prose: () => view.container.querySelector('.tiptap-prose'),
+    textarea: () => view.container.querySelector('[data-testid="markdown-source-editor"]'),
+  }
+}
+
+beforeEach(() => {
+  __resetAutoSaveForTests()
+  __resetMarkdownDowngradesForTests()
+})
+
+afterEach(() => {
+  cleanup()
+  __resetAutoSaveForTests()
+  __resetMarkdownDowngradesForTests()
+  __disposeMarkdownGuardForTests()
+  setFileEditorClockForTests(null)
+  setFileEditorBridgeForTests(null)
+})
+
+describe('POO-450 U10 markdown face: open, save, merge', () => {
+  it('opens WYSIWYG, canonicalizes the baseline, and never writes an untouched file', async () => {
+    const h = await mountMarkdownFileEditor()
+    expect(h.face()).not.toBeNull()
+    expect(h.textarea()).toBeNull()
+
+    // 基线 = 载入时的 ser(parse(src)) — the trailing newline was the
+    // canonicalization; nothing else moved.
+    expect((h.context.current?.getContent as (() => string | null) | undefined)?.()).toBe(CANONICAL)
+    expect(registry.getWrittenBaseline(PATH)?.content).toBe(CANONICAL)
+
+    h.clock.advance(10_000)
+    await settleMicrotasks()
+    expect(h.calls.length).toBe(0)
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+  })
+
+  it('writes once after the 1s stop-typing debounce and flashes 「已保存」 for 3s', async () => {
+    const h = await mountMarkdownFileEditor()
+    const edited = '# Notes\n\nSome **bold** text. And more.\n'
+
+    await act(async () => {
+      h.handle.current?.setMarkdown(edited)
+    })
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('dirty')
+    expect(h.calls.length).toBe(0)
+
+    await act(async () => { h.clock.advance(999); await settleMicrotasks() })
+    expect(h.calls.length).toBe(0)
+    await act(async () => { h.clock.advance(1); await settleMicrotasks() })
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]?.input.content).toBe(edited.slice(0, -1)) // serialized markdown has no trailing newline
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('saving')
+
+    await act(async () => { await settleWritten(h.calls[0]!) })
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+    expect(registry.getSnapshot(PATH)?.savedFlashVisible).toBe(true)
+    const chip = h.view.container.querySelector('[data-testid="file-editor-save-status"]')
+    expect(chip?.getAttribute('data-save-state')).toBe('saved')
+
+    await act(async () => { h.clock.advance(3000); await settleMicrotasks() })
+    expect(registry.getSnapshot(PATH)?.savedFlashVisible).toBe(false)
+    expect(h.view.container.querySelector('[data-testid="file-editor-save-status"]')).toBeNull()
+  })
+
+  it('merges continuous input into ONE write', async () => {
+    const h = await mountMarkdownFileEditor()
+
+    await act(async () => { h.handle.current?.setMarkdown('# Notes\n\nedit one\n') })
+    h.clock.advance(600)
+    await act(async () => { h.handle.current?.setMarkdown('# Notes\n\nedit one and two\n') })
+    h.clock.advance(600)
+    expect(h.calls.length).toBe(0)
+    h.clock.advance(400)
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]?.input.content).toBe('# Notes\n\nedit one and two')
+    await act(async () => { await settleWritten(h.calls[0]!) })
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+  })
+})
+
+describe('POO-450 U10 markdown face: undo, Esc, modes', () => {
+  it('⌘Z stays INSIDE the editor — one transaction reverts, no file write', async () => {
+    const h = await mountMarkdownFileEditor()
+    const prose = h.prose()!
+    await act(async () => {
+      h.handle.current?.setMarkdown('# Notes\n\nSome **bold** text. Appended.\n')
+    })
+    expect(h.handle.current?.canUndo()).toBe(true)
+    expect(h.calls.length).toBe(0)
+
+    const event = new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true, cancelable: true })
+    await act(async () => {
+      prose.dispatchEvent(event)
+      await settleMicrotasks()
+    })
+    // The editor's own undo rolled the document back to the seed content.
+    expect(h.handle.current?.getMarkdown()).toBe(CANONICAL)
+    expect(h.calls.length).toBe(0)
+    h.clock.advance(5000)
+    expect(h.calls.length).toBe(0)
+  })
+
+  it('Esc blurs the editor focus and does NOT close the host', async () => {
+    const h = await mountMarkdownFileEditor()
+    const face = h.face()!
+    await act(async () => { h.handle.current?.focus() })
+    expect(document.activeElement).not.toBe(document.body)
+
+    await act(async () => {
+      fireEvent.keyDown(h.prose()!, { key: 'Escape' })
+    })
+    const active = document.activeElement
+    expect(active === document.body || !face.contains(active)).toBe(true)
+    // The host is still mounted — the face and the probe both live.
+    expect(h.context.current).not.toBeNull()
+    expect(h.face()).not.toBeNull()
+  })
+
+  it('one-click source toggle round-trips both ways (内容双向一致)', async () => {
+    const h = await mountMarkdownFileEditor()
+
+    // WYSIWYG → source: the textarea shows the editor truth.
+    await act(async () => {
+      fireEvent.click(h.view.container.querySelector('[data-testid="markdown-mode-source"]')!)
+    })
+    const area = h.textarea()
+    expect(area?.value).toBe(CANONICAL)
+
+    // Source edit → autosave content is the literal source text.
+    await act(async () => {
+      fireEvent.change(area!, { target: { value: '# Notes\n\nEdited in source.\n' } })
+    })
+    h.clock.advance(1000)
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]?.input.content).toBe('# Notes\n\nEdited in source.\n')
+    await act(async () => { await settleWritten(h.calls[0]!) })
+
+    // Source → WYSIWYG: the editor parses the (stable) source back — same words.
+    await act(async () => {
+      fireEvent.click(h.view.container.querySelector('[data-testid="markdown-mode-wysiwyg"]')!)
+    })
+    expect(h.textarea()).toBeNull()
+    expect(h.handle.current?.getMarkdown()).toContain('Edited in source.')
+    expect(h.prose()?.textContent).toContain('Edited in source.')
+  })
+
+  it('pasting an HTML table downgrades to source and inserts verbatim (文件不被改坏)', async () => {
+    const h = await mountMarkdownFileEditor()
+    const rawTable = '<table><tr><td>cell A</td><td>cell B</td></tr></table>'
+
+    await act(async () => {
+      fireEvent.paste(h.prose()!, {
+        clipboardData: {
+          files: [],
+          getData: () => rawTable,
+        },
+      })
+      await settleMicrotasks()
+    })
+
+    // The face switched to source with the RAW text inserted as-is.
+    const area = h.textarea()
+    expect(area).not.toBeNull()
+    expect(area?.value).toContain(rawTable)
+    // No escaping/round-trip damage: the WYSIWYG canonical form never passed
+    // through setContent.
+    expect(area?.value).not.toContain('&lt;')
+
+    // Autosave persists the verbatim source — the file keeps the paste.
+    h.clock.advance(1000)
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]?.input.content).toContain(rawTable)
+    await act(async () => { await settleWritten(h.calls[0]!) })
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+  })
+
+  it('a guard-failing FILE opens in source mode with the notice, and the downgrade is remembered', async () => {
+    const tableFile = '| a | b |\n| --- | --- |\n| 1 | 2 |\n'
+    const h = await mountMarkdownFileEditor({ fileContent: tableFile })
+    expect(h.textarea()).not.toBeNull()
+    expect(h.textarea()?.value).toBe(tableFile)
+    expect(h.view.container.querySelector('[data-testid="markdown-guard-notice"]')?.textContent).toBe(
+      'fileEditor.md.guardDowngraded',
+    )
+    expect(h.view.container.querySelector('[data-testid="format-strip"]')).toBeNull()
+    await h.view.unmount()
+
+    // Second mount — 该文件记住降级: straight into source, no re-guard flash.
+    const h2 = await mountMarkdownFileEditor({ fileContent: tableFile })
+    expect(h2.textarea()).not.toBeNull()
+    expect(h2.view.container.querySelector('[data-testid="markdown-guard-notice"]')).toBeNull()
+    h2.clock.advance(5000)
+    expect(h2.calls.length).toBe(0)
+  })
+})
+
+describe('POO-450 U10 markdown face: failure recovery, formats, selection, size', () => {
+  it('io-error → 「未保存」, recovery auto-retries and lands 「已保存」 (UEE-25)', async () => {
+    const h = await mountMarkdownFileEditor()
+    await act(async () => { h.handle.current?.setMarkdown('# Notes\n\nretry me\n') })
+    h.clock.advance(1000)
+    expect(h.calls.length).toBe(1)
+
+    await act(async () => { h.calls[0]!.reject(new Error('EACCES')) })
+    await settleMicrotasks()
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('failed')
+    expect(registry.getSnapshot(PATH)?.failure?.kind).toBe('io-error')
+    expect(h.view.container.querySelector('[data-testid="file-editor-save-status"]')?.getAttribute('data-save-state')).toBe('unsaved')
+    // Content kept in the editor.
+    expect(h.handle.current?.getMarkdown()).toContain('retry me')
+
+    // Backoff 1s → the retry write carries the same content.
+    h.clock.advance(1000)
+    expect(h.calls.length).toBe(2)
+    expect(h.calls[1]?.input.content).toBe('# Notes\n\nretry me')
+    await act(async () => { await settleWritten(h.calls[1]!) })
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+    expect(h.view.container.querySelector('[data-testid="file-editor-save-status"]')?.getAttribute('data-save-state')).toBe('saved')
+  })
+
+  it('bold and heading level apply as real editor transactions and autosave (裁决 1)', async () => {
+    const h = await mountMarkdownFileEditor()
+    // Seed doc: h1 'Notes' (positions 0..6) + paragraph (opens at 7, text
+    // from 8) 'Some **bold** text.' — the PLAIN word "text" sits at [18, 22).
+    await act(async () => { h.handle.current?.selectRange(18, 22) })
+    await act(async () => { expect(h.handle.current?.toggleBold()).toBe(true) })
+    const bolded = h.handle.current?.getMarkdown() ?? ''
+    expect(bolded).toMatch(/\*\*text\*\*/)
+
+    // Heading level on the same block.
+    await act(async () => { expect(h.handle.current?.setHeadingLevel(2)).toBe(true) })
+    expect(h.handle.current?.getMarkdown()).toMatch(/^## /m)
+
+    await act(async () => { h.clock.advance(1000); await settleMicrotasks() })
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]?.input.content).toMatch(/^## /m)
+    expect(h.calls[0]?.input.content).toMatch(/\*\*text\*\*/)
+  })
+
+  it('captures a selection into the U8 context as {kind:text, line, col}', async () => {
+    const h = await mountMarkdownFileEditor()
+    await act(async () => { h.handle.current?.selectRange(18, 22) }) // "text"
+    const selection = h.context.current?.currentSelection as {
+      anchor: { kind: string; line: number; col: number }
+      text: string
+      format: string
+      realPath: string
+      locate: { line?: number }
+    } | null
+    expect(selection).not.toBeNull()
+    expect(selection?.anchor.kind).toBe('text')
+    expect(selection?.anchor.line).toBe(2)
+    expect(selection?.anchor.col).toBe(11)
+    expect(selection?.text).toBe('text')
+    expect(selection?.format).toBe('markdown')
+    expect(selection?.realPath).toBe(PATH)
+    expect(selection?.locate.line).toBe(2)
+
+    // Collapse → the selection clears.
+    await act(async () => { h.handle.current?.selectRange(18, 18) })
+    expect(h.context.current?.currentSelection).toBeNull()
+  })
+
+  it('>512KB mounts source-only with a notice and no toggle (能力矩阵)', async () => {
+    const big = `# Big\n\n${'x'.repeat(513 * 1024)}\n`
+    const h = await mountMarkdownFileEditor({ fileContent: big })
+    expect(h.textarea()).not.toBeNull()
+    expect(h.view.container.querySelector('[data-testid="markdown-guard-notice"]')?.textContent).toBe(
+      'fileEditor.md.sourceOnlySize',
+    )
+    expect(h.view.container.querySelector('[data-testid="markdown-mode-source"]')).toBeNull()
+    expect(h.view.container.querySelector('[data-testid="markdown-mode-wysiwyg"]')).toBeNull()
+    expect(h.view.container.querySelector('[data-testid="format-strip"]')).toBeNull()
+
+    // Source edits still autosave on the same pipeline.
+    await act(async () => {
+      fireEvent.change(h.textarea()!, { target: { value: `${big}extra` } })
+    })
+    h.clock.advance(1000)
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]?.input.content.endsWith('extra')).toBe(true)
+  })
+
+  it('a stable source file keeps autosaving after the toggle dance', async () => {
+    const h = await mountMarkdownFileEditor()
+    await act(async () => {
+      fireEvent.click(h.view.container.querySelector('[data-testid="markdown-mode-source"]')!)
+    })
+    await act(async () => {
+      fireEvent.click(h.view.container.querySelector('[data-testid="markdown-mode-wysiwyg"]')!)
+    })
+    h.clock.advance(5000)
+    // Toggling alone (no edit) never writes.
+    expect(h.calls.length).toBe(0)
+  })
+
+  it('an external disk change (contentRevision) re-seeds the WYSIWYG face', async () => {
+    const h = await mountMarkdownFileEditor()
+    expect(h.prose()?.textContent).toContain('bold')
+
+    // An assistant edit landed on disk (U6/U9 path): new content + rev bump.
+    ;(window as unknown as { electronAPI: { fileEdit: (request: { op: string }) => Promise<unknown> } }).electronAPI.fileEdit = async (request) => {
+      if (request.op === 'readText') {
+        return {
+          op: 'readText',
+          result: { status: 'ok', realPath: PATH, content: '# Notes\n\nAssistant rewrote this.\n', rev: REV2, sizeBytes: 30, mtimeMs: 0, eol: 'lf', bom: false },
+        }
+      }
+      throw new Error(`unexpected op ${request.op}`)
+    }
+    await act(async () => {
+      registry.bumpContentRevision(PATH)
+      await settleMicrotasks()
+    })
+    await act(async () => { await settleMicrotasks() })
+    expect(h.prose()?.textContent).toContain('Assistant rewrote this.')
+    // The re-seeded face canonicalizes the new baseline too (ser∘parse) — an
+    // untouched re-synced file still never writes back.
+    expect(registry.getWrittenBaseline(PATH)?.content).toBe('# Notes\n\nAssistant rewrote this.')
+    expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
+    h.clock.advance(5000)
+    expect(h.calls.length).toBe(0)
+  })
+})
