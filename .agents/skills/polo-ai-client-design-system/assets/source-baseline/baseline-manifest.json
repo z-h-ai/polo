@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "cf9ef18e88f60cc66235239ecd1c569211b430ed7d948f909cc5a54968d9f2ed",
+  "input_fingerprint": "7567c49d91f62311c74ce273fb498444668460160ac7f00c6fbadac64bfba727",
   "inputs": {
     "lockfiles": {
       "bun.lock": "05bfbd95064552e05a9245347cf88410306b003972112f5a20367fc1952d2da7",
@@ -876,7 +876,7 @@
       "apps/electron/src/renderer/components/tab-browser/GenUiCanvasBridge.tsx": "379e39b7681b4744182e1cf0d7d10d3a754ae6d16b0988f2b071b77e97ade65c",
       "apps/electron/src/renderer/components/tab-browser/GenUiCardRegistryBridge.tsx": "d0dcbba437efe8a45df0cd9e2825621ef9fe6d92047992ef3062372b19b39e56",
       "apps/electron/src/renderer/components/tab-browser/HomeAppErrorToastDescription.tsx": "c8ba6dda04e446fd733781cb0c7fb2b1290348c5eace3b52286304518afbca2b",
-      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx": "ae4c44d3b6539ef4c8348224025b878c34dbe69530054f5975d26a4e985f8d97",
+      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx": "901738cdd5a9afe14db806334594eae3c112ef8356cfc5d8c2fdc81e5ff8c8bc",
       "apps/electron/src/renderer/components/tab-browser/ManageHomeAppsDialog.tsx": "7d3cfa9a9559f228aae86ef59521feccb6f7daaf24ce36d6edd5c0e2311052b7",
       "apps/electron/src/renderer/components/tab-browser/MemberAppCard.tsx": "5f753783516a8e7a2a02a0d2a167c897902145b19e0477c4ad0314c87a0398eb",
       "apps/electron/src/renderer/components/tab-browser/OrganizationAppCard.tsx": "729c10b16626b7898623699a607e3aaa4281921fa6bb107c5196ab24a043dfa6",
@@ -893,7 +893,7 @@
       "apps/electron/src/renderer/components/tab-browser/__tests__/GenUiCanvasBridge.card-reconcile.interaction.isolated.ts": "fb52ef70c3365eb5617c6b5b4439c45194cf1dafdad70a22adad975cbe6b341c",
       "apps/electron/src/renderer/components/tab-browser/__tests__/GenUiCanvasBridge.isolated.ts": "93833de17d7696bc5c093220f42995b536b94065efa5db5e190412197a1e50a0",
       "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.apps-strip.interaction.isolated.ts": "be33f9b015a96659b1f2f2ec8d161a19115ad8f64ad1a70aabb71d23fc5e9477",
-      "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.c11-layout.interaction.isolated.ts": "453b4dbb12bc81e3adcf4733fe88e2dc5f9ec91eb590d706f33bb3b547d4ceb6",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.c11-layout.interaction.isolated.ts": "b078920feb1bb92eed6e3079cb92f4b16b5cacdf5db8e8c658961aa0c2fd62a7",
       "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.card-menu.interaction.isolated.ts": "d03ee3bc05ca5a59ddf5e1a0e366f42b55ce1a36bfc632c1d8f0f7923a82948a",
       "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.complete-directory.test.ts": "0747723202ab7a099c9c1d619c6e7a9768f9055071c4effa14fc32205e9a5d58",
       "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.continue-card.interaction.isolated.ts": "4efe3e40e97e4bced213c7464f0eeb6c236657e592f06b49714d3950051c787d",
@@ -1948,10 +1948,10 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "b239e6ce285ee7e8bd06342b80ef71d101ac43dd",
+    "head": "8c9797bca1003741634d2aff980f22ae7fc909b2",
     "head_dirty": [
-      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts",
-      "packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts"
+      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.c11-layout.interaction.isolated.ts"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
