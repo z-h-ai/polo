@@ -600,3 +600,27 @@ SettingsNavigator.assistant-shortcut）。typecheck:all / lint / i18n 三项过�
 警示条是条件态（开关后才出现），补交互探针图
 u4-settings-server-warnings-{light,dark}.png：真实点击「启用服务器模式」后两条
 警示条（needsRestart + 未启用 TLS）以 info 家族样式渲染，深浅可读。
+
+## U5 · 首页遗留（2026-12-21）
+
+**改动**：b1 欠账 50 处任意值圆角收刻度——HomePage 40（横幅 13px×4→xl）+
+MemberAppCard 5 + HomeAppErrorToastDescription 1；42px 应用图标 tile `rounded-[13px]`
+保留并加 `// uio3-exempt: Q14-A` 行内标记（HomePage 3 处 + MemberAppCard 1 处，
+见下方偏离记录）；lib/project-visuals.ts 兜底色板加豁免注释（D3 永久豁免，lib 不在
+守卫扫描内）。
+
+**偏离 Plan 记录**：Plan/审查修正写「豁免仅应用图标 tile 2 处」（HomePage:538、
+MemberAppCard:111）；HEAD 实际同款 42px `rounded-[13px]` tile 活代码共 4 处
+（HomePage 另有 :3148 设备本地卡、:3208 我的应用字母 tile）。Q14-A「角是图标形状
+组成部分」对四处同等成立，改 15px 会 visibly 改图标形状——按派发规则 6 就地修正：
+四处全部带标记保留，「豁免 2 处」为侦察计数漏，请在验收时按 4 处核对。
+
+**守卫**：圆角表删 U5 组行（3）；守卫 17 pass（标记识别放行 4 处 tile）。
+
+**定向测试**：tab-browser HomePage 11 文件 191、MemberAppCard 26、
+project-visuals.isolated 5（预期不红清单项）——全 0 fail。typecheck:all / lint /
+i18n 三项过；再生链七步全绿。
+
+**闸门图**：after-u5-b3/ 6 张（home-page、workspace-home、workspace-circle-detail
+浅深）目检通过：首页与工作台整页正常，guide/项目卡圆角在刻度上，创建项目按钮
+规格不回退。

@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "a8c4599db3fa1a135b0ac44a67964a54806622efb0fca5cde07edc6776016afb"
+    "entries/baseline.html": "a6e8f2cf1ba49bdeb6bea60b21a9913e5c3fc072ad00e91aac87bb455c26401f"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "011f8ec33524bda5ad88ea6a2098ce01d1319f1682ad1e50fa5c8c8d6a9e9b8c",
+  "input_fingerprint": "79e63e13ee6cc1683ad57c8ee48bda85bc95e320972f70f7728fe5910227b4fd",
   "inputs": {
     "lockfiles": {
       "bun.lock": "4e0b7c8677c8b10a72d81a42fe0aac1917c51a5136c19023e7b73b199177b1b4",
@@ -508,7 +508,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts": "03e25095e8cc28713e68b5494af471281b64e32a37253fd9540a0aa09387c98d",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts": "f4462986c30fc6fa70b2c9f306c45e174e001e95a3579b808771c244d0b377b0",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout.test.ts": "0f98fa957db195775744f9352a91ebedc57f73c90876d02e6c462c45906166e5",
-      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "35c014524bf9e87a710ed8de272c0f1de18ddb40f31d6ff3ecab8ab736506c71",
+      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "f11d58d99a169c7d50f9b9ed7878943ddd2874bf1e2584f241ca6f96ec7fea8a",
       "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts": "23cf0d7fa9b75a7046832c2fd0fe5462c06dfe684559087db51967941ecc5374",
       "apps/electron/src/renderer/components/app-shell/__tests__/transport-connection-banner.test.ts": "4223e51c3d4ea40a864aadb14d5d4c217d9e42be77668c2f401c8d1cd2a58793",
       "apps/electron/src/renderer/components/app-shell/__tests__/unread-scope.test.ts": "61d05eb754a352f883784c705443f418a48a10953eb9f59f83c961c3497ce551",
@@ -877,10 +877,10 @@
       "apps/electron/src/renderer/components/tab-browser/GenUiAppPublishBridge.tsx": "701261db4e74dad2374ca6a2c8447caccc0cf1e661aa2c4f9107b37dbc4c345b",
       "apps/electron/src/renderer/components/tab-browser/GenUiCanvasBridge.tsx": "379e39b7681b4744182e1cf0d7d10d3a754ae6d16b0988f2b071b77e97ade65c",
       "apps/electron/src/renderer/components/tab-browser/GenUiCardRegistryBridge.tsx": "d0dcbba437efe8a45df0cd9e2825621ef9fe6d92047992ef3062372b19b39e56",
-      "apps/electron/src/renderer/components/tab-browser/HomeAppErrorToastDescription.tsx": "c8ba6dda04e446fd733781cb0c7fb2b1290348c5eace3b52286304518afbca2b",
-      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx": "901738cdd5a9afe14db806334594eae3c112ef8356cfc5d8c2fdc81e5ff8c8bc",
+      "apps/electron/src/renderer/components/tab-browser/HomeAppErrorToastDescription.tsx": "06b329db4f104850d8f860af70f0231d45b86d77fcc155905bf97b74bacdf190",
+      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx": "5c898447f8bd6a0023f5cdc51332c9848d38ef204ddc07f8a1836300546a0e02",
       "apps/electron/src/renderer/components/tab-browser/ManageHomeAppsDialog.tsx": "7d3cfa9a9559f228aae86ef59521feccb6f7daaf24ce36d6edd5c0e2311052b7",
-      "apps/electron/src/renderer/components/tab-browser/MemberAppCard.tsx": "5f753783516a8e7a2a02a0d2a167c897902145b19e0477c4ad0314c87a0398eb",
+      "apps/electron/src/renderer/components/tab-browser/MemberAppCard.tsx": "5dad57b560fd7f3cb9016faf9fac3d269a31f176a55530ab23c18e77079d25e4",
       "apps/electron/src/renderer/components/tab-browser/OrganizationAppCard.tsx": "729c10b16626b7898623699a607e3aaa4281921fa6bb107c5196ab24a043dfa6",
       "apps/electron/src/renderer/components/tab-browser/PaymentCenterView.tsx": "85753d8085b6ace756f04d0866abdd162865bc42e3b409cd97aff3ba0e1ee88c",
       "apps/electron/src/renderer/components/tab-browser/ProductSpaceAppLaunchBridge.tsx": "3492422c7863067cbfb2cd5c807a3b1a37933972cf1ef9954d9dfaeb9eb704ce",
@@ -1221,7 +1221,7 @@
       "apps/electron/src/renderer/lib/project-directory.ts": "22b1989168f2cd6ae076f0a6f2af724120b89aaf726cbefe3ec5cb5eaac172dd",
       "apps/electron/src/renderer/lib/project-last-session.ts": "faf5c476eea872e7852c397f6117b3e50f4832b259aa32e84ea706af6837ce11",
       "apps/electron/src/renderer/lib/project-prompts.ts": "eb1ff8bd3c0494649524a1d40335cbf2b867dcd41b3fa05d82be67740939650e",
-      "apps/electron/src/renderer/lib/project-visuals.ts": "34a45b7bd583b15cd9dbad739bdba6b13472fc4f42534e23d96daae49a4685e1",
+      "apps/electron/src/renderer/lib/project-visuals.ts": "057a3b1e4fa378b989b63f69c5ca2ef7cb5b3ba71d7814483f597bdcf0a459c5",
       "apps/electron/src/renderer/lib/quota-error.ts": "baa5d3e469f121a5ce470f42fe6a5efbe93f1873e95fb7af081b7eb4bf10e40c",
       "apps/electron/src/renderer/lib/quota-reset-time.ts": "71101d9cf4e8ba872dafd31df9c2ec0ac86fcf01ece023e2476a9fd2eff73015",
       "apps/electron/src/renderer/lib/relative-time.ts": "fb01618ac9ae7b8779f5277646efdf16f241497b684a46ebebbef4712bcf011a",
@@ -1991,12 +1991,13 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "0637aaa199eae8bdc9f87b6099637612d3dc7440",
+    "head": "429afcbb6b9f5eceedabcca23fc9e802fc95684d",
     "head_dirty": [
-      "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts",
       "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts",
-      "apps/electron/src/renderer/pages/settings/ServerSettingsPage.tsx",
-      "apps/electron/src/renderer/pages/settings/SettingsNavigator.tsx"
+      "apps/electron/src/renderer/components/tab-browser/HomeAppErrorToastDescription.tsx",
+      "apps/electron/src/renderer/components/tab-browser/HomePage.tsx",
+      "apps/electron/src/renderer/components/tab-browser/MemberAppCard.tsx",
+      "apps/electron/src/renderer/lib/project-visuals.ts"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

@@ -105,10 +105,10 @@ export function MemberAppCard({
       inside a plain block wrapper, and h-full would stretch the card past
       them onto the next row. Truncation/clamp stay on both variants. */
       className={openDisabled
-        ? `flex${variant === 'home' ? ' h-full' : ''} min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface p-[18px] shadow-xs opacity-70 min-[1081px]:p-[20px]`
-        : `flex${variant === 'home' ? ' h-full' : ''} min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-[20px] border border-border bg-surface p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]`}
+        ? `flex${variant === 'home' ? ' h-full' : ''} min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-2xl border border-border bg-surface p-[18px] shadow-xs opacity-70 min-[1081px]:p-[20px]`
+        : `flex${variant === 'home' ? ' h-full' : ''} min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-2xl border border-border bg-surface p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]`}
     >
-      <span className="mb-[24px] min-[1081px]:mb-[26px] grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent">
+      <span className="mb-[24px] min-[1081px]:mb-[26px] grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
         {app.iconUrl
           ? <img src={app.iconUrl} alt="" className="size-full object-cover" />
           : <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>}
@@ -128,7 +128,7 @@ export function MemberAppCard({
         }
       >
         {running && (
-          <span className="inline-flex min-h-[20px] items-center gap-[5px] whitespace-nowrap rounded-[4px] bg-info/10 px-[7px] text-[14px] font-medium text-info">
+          <span className="inline-flex min-h-[20px] items-center gap-[5px] whitespace-nowrap rounded-sm bg-info/10 px-[7px] text-[14px] font-medium text-info">
             <span className="size-[5px] rounded-full bg-info" aria-hidden="true" />
             {t('homeApps.status.running')}
           </span>
@@ -142,8 +142,8 @@ export function MemberAppCard({
           disabled={busy || openDisabled}
           className={
             openDisabled
-              ? 'inline-flex min-h-[30px] cursor-not-allowed items-center justify-center whitespace-nowrap rounded-[6px] border-0 bg-transparent px-[9px] text-[14px] font-medium text-foreground-60 opacity-60'
-              : 'inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[6px] border-0 bg-transparent px-[9px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground'
+              ? 'inline-flex min-h-[30px] cursor-not-allowed items-center justify-center whitespace-nowrap rounded-md border-0 bg-transparent px-[9px] text-[14px] font-medium text-foreground-60 opacity-60'
+              : 'inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-md border-0 bg-transparent px-[9px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground'
           }
           onClick={(event) => {
             event.stopPropagation()
