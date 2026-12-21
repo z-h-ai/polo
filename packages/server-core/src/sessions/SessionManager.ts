@@ -12519,16 +12519,22 @@ export class SessionManager implements ISessionManager {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
         // POO-437: the first-activity/first-text marks, the step count (one
         // `pi_turn_anchor` per assistant step), the surfaced model/HTTP
-        // failures and the stop-reason derivation. No thinking-activity
-        // event exists in this tree yet, so the first text delta is also the
-        // earliest activity — the "thinking progress" card (POO-436) will
-        // supply the earlier mark through `markFirstActivity`.
+        // failures and the stop-reason derivation. The FIRST
+        // `thinking_activity:start` of the turn (POO-436's content-free
+        // thinking-progress event, observed here in the main process before
+        // processEvent forwards it to the renderer) is the earliest activity:
+        // it marks first-activity through `markFirstActivity`, whose `??=`
+        // keeps exactly-once semantics per turn (later stretches cannot move
+        // the boundary). A turn with no thinking gets the mark folded into
+        // the first text by `markFirstText` itself.
         if (event.type === 'text_delta') {
           if (!firstTextMarked) {
             firstTextMarked = true
             sendSpan.mark('chat.first_text')
           }
           turnTiming?.markFirstText()
+        } else if (event.type === 'thinking_activity') {
+          if (event.phase === 'start') turnTiming?.markFirstActivity()
         } else if (event.type === 'pi_turn_anchor') {
           turnTiming?.noteStep()
         } else if (event.type === 'error' || event.type === 'typed_error') {

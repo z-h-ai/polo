@@ -151,18 +151,27 @@ export class TurnTimingTracker {
   }
 
   /**
-   * The first user-visible text of the turn. This is ALSO the first-activity
-   * mark for now: no thinking-activity event exists in this tree yet, so the
-   * first text delta is the earliest observable activity — the "thinking
-   * progress" card (POO-436) will supply the earlier mark through
-   * `markFirstActivity` once its event lands.
+   * The first user-visible text of the turn. For a turn with NO earlier
+   * activity (no thinking segment — e.g. the thinking level is off, or the
+   * backend never opened one), this is also the first-activity mark: the two
+   * timestamps share one instant, so the record's activity and text phases
+   * read equal. A turn WITH thinking was already marked earlier through
+   * `markFirstActivity` (the SessionManager send loop wires the first
+   * `thinking_activity:start` there), whose `??=` this fold can never move.
    */
   markFirstText(): void {
     this.firstTextAt ??= performance.now()
     this.firstActivityAt ??= this.firstTextAt
   }
 
-  /** An earlier-than-text activity mark (thinking progress). Reserved for POO-436. */
+  /**
+   * An earlier-than-text activity mark — the first thinking-segment start of
+   * the turn (the SessionManager send loop calls it on POO-436's content-free
+   * `thinking_activity:start`; the app-SDK backend surface carries no such
+   * event, so its turns stay on the first-text fold). `??=` gives exactly-once
+   * semantics per turn: later stretches and the `markFirstText` fold cannot
+   * move an already-taken boundary.
+   */
   markFirstActivity(): void {
     this.firstActivityAt ??= performance.now()
   }
@@ -273,9 +282,12 @@ export class TurnTimingTracker {
       // Bounded at the contract's maxima, so one pathological turn can never
       // push the record past the validator (which would drop it whole).
       steps: Math.max(0, Math.min(options.steps ?? this.steps, 1_000)),
-      // pi's automatic retries are not observable client-side yet (the
-      // auto_retry events do not cross the event adapter); the field exists
-      // for the wire contract and stays 0 until an event carries them.
+      // No retry event can surface: POO-439 pins the conversation-layer
+      // retry OFF for every Polo session (pi-agent-server/retry-policy.ts),
+      // so pi's auto_retry events never fire here, and the model-call
+      // layer's retries (pinned ≤2) run inside the provider SDK before the
+      // first event, carrying nothing observable. The field exists for the
+      // wire contract and stays 0.
       retries: 0,
       httpErrors: Math.max(0, Math.min(this.httpErrors, 50)),
     }

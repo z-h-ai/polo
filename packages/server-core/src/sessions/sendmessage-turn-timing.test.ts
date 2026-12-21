@@ -92,7 +92,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
     chat: (message: string) => AsyncGenerator<unknown>
   } & Record<string, unknown>
 
-  function makeFakeAgent(opts: { yields?: Array<Record<string, unknown>>; throwInChat?: Error; beforeComplete?: () => void } = {}): FakeAgent {
+  function makeFakeAgent(opts: { yields?: Array<Record<string, unknown>>; throwInChat?: Error; beforeComplete?: () => void; delayAfterThinkingStartMs?: number } = {}): FakeAgent {
     const agent: FakeAgent = {
       allowRequestUserInput: false,
       allowRenderUi: false,
@@ -120,6 +120,12 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
         for (const event of opts.yields ?? []) {
           if (event.type === 'complete' && opts.beforeComplete) opts.beforeComplete()
           yield event
+          // A real gap between the thinking-segment start and the first
+          // text delta, so the two performance stamps cannot round onto the
+          // same millisecond (the strict-less assertion would be flaky).
+          if (event.type === 'thinking_activity' && event.phase === 'start' && opts.delayAfterThinkingStartMs) {
+            await new Promise(resolve => setTimeout(resolve, opts.delayAfterThinkingStartMs))
+          }
         }
       },
     }
@@ -183,6 +189,57 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
     expect(record.v).toBe(1)
     expect(record.platform).toBe('darwin-arm64')
     expect(agent.chatCalls).toBe(1)
+  }, 20_000)
+
+  it('a thinking segment starting before the first text separates first-activity from first-text (integration review item 1)', async () => {
+    const sessionId = 'timing-thinking-first'
+    const managed = buildSession(sessionId)
+    const agent = makeFakeAgent({
+      yields: [
+        { type: 'thinking_activity', phase: 'start', turnId: 't1' },
+        { type: 'thinking_activity', phase: 'end', turnId: 't1' },
+        { type: 'text_delta', text: 'answer' },
+        // A second stretch starting AFTER the first text: its mark must not
+        // move the boundary (exactly-once per turn, like the other marks).
+        { type: 'thinking_activity', phase: 'start', turnId: 't1' },
+        { type: 'text_complete', text: 'answer', isIntermediate: false, turnId: 't1' },
+        { type: 'complete' },
+      ],
+      delayAfterThinkingStartMs: 25,
+    })
+    ;(managed as unknown as { agent?: unknown }).agent = agent
+    installAgentFactory(managed)
+
+    await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    const record = await singleSubmittedRecord()
+
+    expect(record.chatStartingToFirstActivityMs).not.toBeNull()
+    expect(record.chatStartingToFirstTextMs).not.toBeNull()
+    // The first thinking start is the earlier boundary; the second stretch's
+    // start (after the text) must not have overwritten it.
+    expect(record.chatStartingToFirstActivityMs as number).toBeLessThan(record.chatStartingToFirstTextMs as number)
+  }, 20_000)
+
+  it('a turn with no thinking keeps first-activity equal to first-text', async () => {
+    const sessionId = 'timing-no-thinking'
+    const managed = buildSession(sessionId)
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({
+      yields: [
+        { type: 'text_delta', text: 'plain answer' },
+        { type: 'text_complete', text: 'plain answer', isIntermediate: false, turnId: 't1' },
+        { type: 'complete' },
+      ],
+    })
+    installAgentFactory(managed)
+
+    await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    const record = await singleSubmittedRecord()
+
+    // With no earlier activity the tracker folds the first-activity mark into
+    // the first text: one timestamp, two equal phases.
+    expect(record.chatStartingToFirstActivityMs).not.toBeNull()
+    expect(record.chatStartingToFirstTextMs).not.toBeNull()
+    expect(record.chatStartingToFirstActivityMs).toBe(record.chatStartingToFirstTextMs)
   }, 20_000)
 
   it('a turn that ended on a tool boundary reports tool_use, not end_turn', async () => {

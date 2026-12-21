@@ -648,9 +648,13 @@ export class AppSdkSessionManager {
             if (event.type === 'text') {
               if (event.delta) accumulatedText += event.text
               else accumulatedText = event.text
-              // POO-437: the first user-visible text is also the first
-              // activity — no thinking-progress event crosses this backend
-              // yet (POO-436 will supply the earlier mark).
+              // POO-437: this backend's event surface (step / tool_call /
+              // tool_result / text / compaction / error) carries no
+              // thinking-activity event — POO-436's `thinking_activity:start`
+              // exists only on the desktop Pi send path, where it supplies the
+              // earlier first-activity mark. Here the first user-visible text
+              // stays the earliest observable activity, so SDK turns keep
+              // first-activity == first-text via the tracker's own fold.
               turnTiming?.markFirstText()
               emit(event)
               return

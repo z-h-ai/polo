@@ -336,6 +336,24 @@ test('an earlier first activity keeps its own, earlier phase (first activity is 
   expect(record.chatStartingToFirstTextMs).toBe(200)
 })
 
+test('repeated activity marks keep the FIRST boundary (later thinking stretches cannot move it)', async () => {
+  // The send path calls `markFirstActivity` on every `thinking_activity:start`
+  // (multi-stretch thinking yields several); the `??=` must keep the first
+  // stamp, and the first-text fold must not overwrite it either.
+  withFakeClock(() => {
+    const tracker = startTurnTiming('sess-activity-once', 1)!
+    tracker.markChatStarting()
+    tracker.markFirstActivity()
+    tracker.markFirstActivity()
+    tracker.markFirstText()
+    tracker.markFirstActivity()
+    tracker.recordExit('complete')
+  })
+  const record = await validSubmitted()
+  expect(record.chatStartingToFirstActivityMs).toBe(100)
+  expect(record.chatStartingToFirstTextMs).toBe(200)
+})
+
 test('steps and httpErrors count from the events and clamp at the contract maxima', async () => {
   const tracker = startTurnTiming('sess-counts', 1)!
   tracker.noteStep()
