@@ -295,6 +295,27 @@ describe('applyThinkingPolicyChange across a restart', () => {
     expect(managed.thinkingLevelOrigin).toBe('policy')
   })
 
+  it('a fresh agent build drops an override the CURRENT policy disallows (policy changed while the app was down, review F4)', () => {
+    // Hydration runs under the OLD policy, so the override restores as
+    // caller-owned; the narrowed policy only reaches the session through the
+    // FIRST agent build — which must re-resolve instead of keeping the
+    // stale stored level.
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'max', callerOverride: 'allowed', callerAllowedLevels: ['high', 'xhigh'] })
+    const managed = seedHydratedSession('restart-agent-build-stale-override', {
+      thinkingLevel: 'high',
+      thinkingLevelOverride: 'high',
+      thinkingLevelOrigin: 'caller',
+    })
+
+    setAdminThinkingPolicy({ version: 1, defaultLevel: 'max', callerAllowedLevels: ['low'] })
+    const next = (sm as unknown as { resolveSessionThinkingLevelForAgent: (m: unknown, modelId: string) => string })
+      .resolveSessionThinkingLevelForAgent(managed, 'deepseek-flash')
+
+    expect(next).toBe('max')
+    expect(managed.thinkingLevelOverride).toBeUndefined()
+    expect(managed.thinkingLevelOrigin).toBe('policy')
+  })
+
   it('an override the new policy still allows keeps its caller-owned level (review R10 guard)', () => {
     setAdminThinkingPolicy({ version: 1, defaultLevel: 'low', callerOverride: 'allowed', callerAllowedLevels: ['high'] })
     const managed = seedHydratedSession('restart-allowed-override', {
