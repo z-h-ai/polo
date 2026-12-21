@@ -1,0 +1,235 @@
+/**
+ * POO-450 (U7): the editor-facing orchestration hook behind FileEditorHost.
+ *
+ * Mount lifecycle:
+ * 1. register the realPath in the file editor registry (state survives
+ *    unmount — a remount restores instead of re-reading);
+ * 2. hold a reference on the session-event bridge while mounted;
+ * 3. load the baseline — when a write is already in flight the initial read
+ *    WAITS for it (挂载时在途写等待：读排队在锁后) — and records content,
+ *    rev, EOL/BOM and the describe verdict in the registry;
+ * 4. resolve the capability policy (mechanism 1) from format × describe ×
+ *    mount-provided project/lease inputs.
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { FileEditRequest, FileEditResponse } from '@polo-ai/shared/protocol'
+import { resolveFileEditorPolicy } from './editability'
+import type { FileEditorPolicy, FileEditorPolicyInput } from './editability'
+import { notifyEditorContentChanged, flushEditorSave } from './useAutoSave'
+import * as fileEditorRegistry from './fileEditorRegistry'
+import type { FileEditorDescribeInfo, FileEditorRegistrySnapshot } from './fileEditorRegistry'
+import { ensureFileEditorEventBridge } from './session-events'
+import { sendFileEditInstruction } from './send-instruction'
+import type { FileEditorSendBridge } from './send-instruction'
+import type { FileEditInstructionTarget } from './build-instruction'
+import type { FileEditorFormat, FileSelection } from './file-selection'
+
+/** What a mount point (U8) provides to FileEditorHost. */
+export interface FileEditorMountOptions {
+  realPath: string
+  fileName: string
+  format: FileEditorFormat
+  project?: { productSpaceId: string; projectId: string; assetId: string }
+  sessionId?: string
+  workspaceId?: string
+  /**
+   * Capability-matrix inputs a mount knows better than the describe call —
+   * U8/U12 wire them; the lease stays a local type until U3 lands.
+   */
+  projectPolicy?: {
+    fileEditPolicy?: 'everyone' | 'managers'
+    myRole?: 'owner' | 'manager' | 'member'
+    assetStatus?: string
+    trashedAt?: string | null
+  }
+  /** Session is in plan (safe) mode — sends go out, the assistant writes nothing. */
+  planMode?: boolean
+  /** The office viewer fell back to the extracted-text version. */
+  officeRenderFallback?: boolean
+}
+
+export interface FileEditorController {
+  options: FileEditorMountOptions
+  /** Capability matrix verdict (mechanism 1). */
+  policy: FileEditorPolicy
+  /** Registry snapshot — autosave state, change sets, conflict, queues. */
+  snapshot: FileEditorRegistrySnapshot | null
+  /** 'loading' until the baseline (read or restore) is available. */
+  status: 'loading' | 'ready'
+  /** Current serialized editor content (registry truth, not React state). */
+  getContent(): string | null
+  /** Feed new serialized content — dirties the file and drives autosave. */
+  setContent(content: string): void
+  /** Write immediately (bypasses the 1s debounce). */
+  flushSave(): Promise<void>
+  /** Point-and-say send (throws without a sessionId — U8 binds one first). */
+  sendInstruction(input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }): Promise<void>
+}
+
+interface FileEditorLoadBridge {
+  fileEdit(request: FileEditRequest): Promise<FileEditResponse>
+}
+
+function loadBridge(): FileEditorLoadBridge {
+  const electronAPI = (window as unknown as { electronAPI?: unknown }).electronAPI
+  if (!electronAPI || typeof (electronAPI as FileEditorLoadBridge).fileEdit !== 'function') {
+    throw new Error('file-editor: electronAPI.fileEdit is unavailable')
+  }
+  return electronAPI as FileEditorLoadBridge
+}
+
+function describeToInfo(result: Extract<FileEditResponse, { op: 'describe' }>['result']): FileEditorDescribeInfo {
+  return {
+    kind: result.kind,
+    textEditable: result.textEditable,
+    ...(result.notEditableReason ? { notEditableReason: result.notEditableReason } : {}),
+    writeScope: result.writeScope,
+    sizeBytes: result.sizeBytes,
+    rev: result.rev,
+  }
+}
+
+export interface UseFileEditorHooks {
+  /** Send bridge from the mount point (U8 wires the shell context). */
+  onSendInstruction?: FileEditorSendBridge
+}
+
+export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEditorHooks = {}): FileEditorController {
+  const { realPath, fileName, format, project, projectPolicy, planMode, officeRenderFallback } = options
+  const onSendInstructionRef = useRef(hooks.onSendInstruction)
+  onSendInstructionRef.current = hooks.onSendInstruction
+
+  // Register + bridge + initial load. realPath is the only dependency that
+  // re-runs this: the rest of the options are stable per mount point.
+  useEffect(() => {
+    fileEditorRegistry.register(realPath)
+    const releaseBridge = ensureFileEditorEventBridge()
+    let cancelled = false
+
+    const run = async () => {
+      try {
+        const restored = fileEditorRegistry.tryRestore(realPath)
+        if (restored) {
+          // 页签卸载不丢状态 — the registry already holds a baseline; restore
+          // it verbatim instead of re-reading (unsaved content survives).
+          fileEditorRegistry.markLoaded(realPath, {
+            content: restored.content,
+            rev: restored.rev,
+            eol: restored.eol,
+            bom: restored.bom,
+            describe: fileEditorRegistry.getSnapshot(realPath)?.describe ?? null,
+          })
+          return
+        }
+        // 挂载时在途写等待 — the read must queue behind the per-file write
+        // lock, so a pending write settles first.
+        await fileEditorRegistry.whenIdle(realPath)
+        if (cancelled) return
+        const describeResponse = await loadBridge().fileEdit({ op: 'describe', path: realPath })
+        if (cancelled) return
+        if (describeResponse.op !== 'describe') return
+        const describe = describeResponse.result
+        if (describe.kind === 'text' && describe.textEditable) {
+          const read = await loadBridge().fileEdit({ op: 'readText', path: realPath })
+          if (cancelled) return
+          if (read.op !== 'readText') return
+          if (read.result.status === 'ok') {
+            fileEditorRegistry.markLoaded(realPath, {
+              content: read.result.content,
+              rev: read.result.rev,
+              eol: read.result.eol,
+              bom: read.result.bom,
+              describe: { ...describeToInfo(describe), rev: read.result.rev },
+            })
+          } else {
+            fileEditorRegistry.markLoadFailed(realPath, read.result.reason)
+          }
+        } else {
+          fileEditorRegistry.markLoadedWithoutContent(realPath, describeToInfo(describe))
+        }
+      } catch (error) {
+        if (cancelled) return
+        fileEditorRegistry.markLoadFailed(realPath, error instanceof Error ? error.message : String(error))
+      }
+    }
+    void run()
+
+    return () => {
+      cancelled = true
+      releaseBridge()
+      fileEditorRegistry.unregister(realPath)
+    }
+  }, [realPath])
+
+  const snapshot = useRegistrySnapshot(realPath)
+
+  const policy = useMemo(
+    () => resolveFileEditorPolicy(buildPolicyInput(
+      { realPath, format, project, projectPolicy, planMode, officeRenderFallback },
+      snapshot?.describe ?? null,
+    )),
+    [realPath, format, project, projectPolicy, planMode, officeRenderFallback, snapshot?.describe],
+  )
+
+  const getContent = useCallback(() => {
+    const pending = fileEditorRegistry.getPendingContent(realPath)
+    if (pending !== null) return pending
+    return fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null
+  }, [realPath])
+
+  const setContent = useCallback((content: string) => {
+    notifyEditorContentChanged(realPath, content)
+  }, [realPath])
+
+  const flushSave = useCallback(() => flushEditorSave(realPath), [realPath])
+
+  const sendInstruction = useCallback(async (input: { userText: string; selection?: FileSelection | null; forkOnWrite?: boolean }) => {
+    const send = onSendInstructionRef.current
+    if (!send) throw new Error('file-editor: no send bridge wired on this FileEditorHost')
+    const target: FileEditInstructionTarget = {
+      path: options.realPath,
+      fileName: options.fileName,
+      ...(options.project ? { project: options.project } : {}),
+    }
+    await sendFileEditInstruction({
+      sessionId: options.sessionId ?? '',
+      target,
+      selection: input.selection ?? null,
+      userText: input.userText,
+      forkOnWrite: input.forkOnWrite,
+    }, send)
+  }, [options.realPath, options.fileName, options.project, options.sessionId])
+
+  const status: FileEditorController['status'] = snapshot?.loaded ? 'ready' : 'loading'
+  return { options, policy, snapshot, status, getContent, setContent, flushSave, sendInstruction }
+}
+
+function useRegistrySnapshot(realPath: string): FileEditorRegistrySnapshot | null {
+  const [snapshot, setSnapshot] = useState(() => fileEditorRegistry.getSnapshot(realPath))
+  useEffect(() => {
+    setSnapshot(fileEditorRegistry.getSnapshot(realPath))
+    return fileEditorRegistry.subscribe(realPath, () => {
+      setSnapshot(fileEditorRegistry.getSnapshot(realPath))
+    })
+  }, [realPath])
+  return snapshot
+}
+
+function buildPolicyInput(
+  options: Pick<FileEditorMountOptions, 'realPath' | 'format' | 'project' | 'projectPolicy' | 'planMode' | 'officeRenderFallback'>,
+  describe: FileEditorDescribeInfo | null,
+): FileEditorPolicyInput {
+  return {
+    format: options.format,
+    sizeBytes: describe?.sizeBytes,
+    notUtf8: describe?.notEditableReason === 'not-utf8',
+    officeRenderFallback: options.officeRenderFallback,
+    // Policy fields ride the project input; the identity (productSpaceId /
+    // projectId / assetId) is only consumed by the send bridge.
+    ...(options.project ? { project: options.projectPolicy ?? {} } : {}),
+    planMode: options.planMode,
+    lease: null,
+    ...(describe ? { writeScope: describe.writeScope } : {}),
+  }
+}

@@ -26,6 +26,7 @@ import type {
 } from '../agent/index'
 import type { GoalProjection } from './goal'
 import type { ProjectAssetReference } from './project-context'
+import type { FileEditAnchor } from './file-edit'
 // POO-331 S3: the appDecision payload shape is canonicalized in the
 // dependency-free session-tools-core (this import direction is the ONLY
 // allowed one — session-tools-core never imports @polo-ai/shared).
@@ -484,6 +485,29 @@ export interface ChatTransferControlResult {
   status: 'started' | 'not_found' | 'not_running'
 }
 
+/**
+ * POO-450 (interface C): one file-selection reference snapshot — the
+ * renderer-local `FileSelection` reduced to its wire shape (≤500 chars of
+ * text). Persisted verbatim on the user message as a point-in-time snapshot;
+ * later file changes never rewrite it.
+ */
+export interface FileSelectionReference {
+  id: string
+  fileName: string
+  filePath: string
+  format: 'pptx' | 'docx' | 'xlsx' | 'pdf' | 'markdown' | 'text'
+  anchor: FileEditAnchor
+  text: string
+  locate: {
+    page?: number
+    sheet?: string
+    range?: string
+    shapeName?: string
+    line?: number
+    paragraph?: number
+  }
+}
+
 export interface SendMessageOptions {
   skillSlugs?: string[]
   badges?: ContentBadge[]
@@ -525,6 +549,25 @@ export interface SendMessageOptions {
    * current Goal first; a running Goal is never replaced by a new task).
    */
   goalIntent?: { action: 'start' }
+  /**
+   * POO-450 (U7): the point-and-say file-edit target for this turn. The
+   * reminder block (`<file_edit_target>`) is assembled by SessionManager
+   * (U6) and never persisted; the option itself rides the send chain only.
+   */
+  fileEdit?: {
+    target: {
+      path: string
+      fileName: string
+      project?: { productSpaceId: string; projectId: string; assetId: string }
+    }
+    forkOnWrite?: boolean
+  }
+  /**
+   * POO-450 (U7): file-selection reference snapshots carried by this send.
+   * Persisted on the user message as a point-in-time snapshot (U6 stamps the
+   * field on the message record); later file changes never rewrite it.
+   */
+  fileSelectionReferences?: FileSelectionReference[]
 }
 
 // ---------------------------------------------------------------------------
