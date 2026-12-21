@@ -5,12 +5,40 @@
  * guidance; anything unknown must degrade to the generic retry-later copy —
  * never leak the raw error message into toast text.
  */
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { classifyUpdateFailure, resolveManualCheckOutcome } from '../useUpdateChecker'
 import type { UpdateInfo } from '../../../shared/types'
 
 setupI18n()
+
+// POO-391 U-last: the「every locale」segments below read the locale JSON files
+// directly instead of going through an i18next instance — in whole-package
+// merged runs other test files mock i18next wholesale and `getFixedT` becomes
+// undefined, so the instance-based assertions went red. Flat-key lookup plus a
+// tiny i18next-style `{{var}}` interpolation is all these assertions need.
+const LOCALES_DIR = join(import.meta.dir, '..', '..', '..', '..', '..', '..', 'packages', 'shared', 'src', 'i18n', 'locales')
+
+const localeCache = new Map<string, Record<string, string>>()
+
+function localeMessages(language: string): Record<string, string> {
+  let messages = localeCache.get(language)
+  if (!messages) {
+    messages = JSON.parse(readFileSync(join(LOCALES_DIR, `${language}.json`), 'utf8')) as Record<string, string>
+    localeCache.set(language, messages)
+  }
+  return messages
+}
+
+/** Resolve a flat key against the locale file, applying `{{name}}` interpolation. */
+function fixedT(language: string, key: string, vars?: Record<string, string>): string {
+  const value = localeMessages(language)[key]
+  if (value === undefined) return key
+  if (!vars) return value
+  return value.replace(/\{\{(\w+)\}\}/g, (raw, name: string) => vars[name] ?? raw)
+}
 
 function makeInfo(overrides: Partial<UpdateInfo>): UpdateInfo {
   return {
@@ -70,7 +98,6 @@ describe('classifyUpdateFailure — unknown errors degrade to generic retry copy
 describe('classifyUpdateFailure — copy keys resolve in every locale', () => {
   for (const language of ['en', 'zh-Hans', 'de', 'es', 'hu', 'ja', 'pl']) {
     it(`${language}: toast copy exists and never leaks a key`, () => {
-      const t = i18n.getFixedT(language)
       for (const key of [
         'toast.failedToCheckUpdates',
         'toast.failedToInstallUpdate',
@@ -78,7 +105,7 @@ describe('classifyUpdateFailure — copy keys resolve in every locale', () => {
         'toast.updateCheckFailedDesc',
         'toast.updateInstallFailedDesc',
       ]) {
-        const value = t(key)
+        const value = fixedT(language, key)
         expect(value).not.toBe(key)
         expect(value.length).toBeGreaterThan(5)
       }
@@ -125,14 +152,13 @@ describe('resolveManualCheckOutcome (POO-391 U6) — failure is decided before a
 describe('POO-391 U6 copy keys — resolve in every locale', () => {
   for (const language of ['en', 'zh-Hans', 'de', 'es', 'hu', 'ja', 'pl']) {
     it(`${language}: up-to-date / check-failed / download-failed / corner notice exist and never leak a key`, () => {
-      const t = i18n.getFixedT(language)
       for (const key of [
         'toast.checkUpdatesUpToDate',
         'toast.checkUpdatesFailed',
         'toast.updateDownloadFailed',
         'settings.about.updateAvailableNotice',
       ]) {
-        const value = t(key)
+        const value = fixedT(language, key)
         expect(value).not.toBe(key)
         expect(value.length).toBeGreaterThan(5)
       }
@@ -140,8 +166,9 @@ describe('POO-391 U6 copy keys — resolve in every locale', () => {
   }
 
   it('the corner notice names the page and interpolates the version in zh-Hans', () => {
-    const value = i18n.getFixedT('zh-Hans')('settings.about.updateAvailableNotice', { version: '9.9.9' })
+    const value = fixedT('zh-Hans', 'settings.about.updateAvailableNotice', { version: '9.9.9' })
     expect(value).toContain('9.9.9')
     expect(value).toContain('关于与帮助')
+    expect(value).not.toContain('{{')
   })
 })

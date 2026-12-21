@@ -1,5 +1,11 @@
 import type { LocalAppAdmissionFailure } from '@polo-ai/shared/protocol'
 import type { BrowserEmbedBounds, BrowserElementPickerEvent, BrowserDownloadUiEvent, CanvasPaneApp, CanvasPanePopoutState } from '@polo-ai/shared/protocol'
+// POO-391 U-last: the push-listener signatures below derive their payload
+// types from BroadcastEventMap (single source of truth) instead of restating
+// them. Type-only import of the channel constant — `typeof` in type positions
+// keeps this off every runtime path (POO-422 rule 02).
+import type { BroadcastEventMap } from '@polo-ai/shared/protocol'
+import type { RPC_CHANNELS } from '@polo-ai/shared/protocol/channels'
 import type { WebElementReference } from '@polo-ai/core/types'
 // =============================================================================
 // Protocol re-exports (channels, DTOs, events, wire types)
@@ -1872,8 +1878,8 @@ export interface ElectronAPI {
   setSpellCheck(enabled: boolean): Promise<void>
   /** POO-391 U3: main → renderer push after every input-settings write
    * (payload: the freshest triple, same shape as the renderer's
-   * `inputSettingsAtom`). */
-  onInputSettingsChange(callback: (settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }) => void): () => void
+   * `inputSettingsAtom`; derived from BroadcastEventMap, POO-391 U-last). */
+  onInputSettingsChange(callback: (...args: BroadcastEventMap[typeof RPC_CHANNELS.input.CHANGED]) => void): () => void
 
   // Power settings
   getKeepAwakeWhileRunning(): Promise<boolean>
@@ -1957,8 +1963,9 @@ export interface ElectronAPI {
   getUiZoomLevel(): Promise<number | null>
   /** Validates + clamps, applies to every main window, persists and broadcasts. Resolves with the applied level. */
   setUiZoomLevel(level: number): Promise<number>
-  /** Main → renderer push after every zoom change (payload: the new level). */
-  onUiZoomChange(callback: (level: number) => void): () => void
+  /** Main → renderer push after every zoom change (payload: the new level;
+   * derived from BroadcastEventMap, POO-391 U-last). */
+  onUiZoomChange(callback: (...args: BroadcastEventMap[typeof RPC_CHANNELS.uiZoom.CHANGED]) => void): () => void
   menuUndo(): Promise<void>
   menuRedo(): Promise<void>
   menuCut(): Promise<void>

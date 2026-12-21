@@ -61,10 +61,31 @@ const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 // imports are folded into the single chunk first (inlineDynamicImports), so
 // nothing is fetched at runtime; inline code escapes "</script" so the
 // document cannot be truncated by a string literal in the bundle.
+//
+// POO-391: the four new React.lazy settings pages are dynamic imports, and
+// under inlineDynamicImports Vite still emits its preload helper call as
+// `__vitePreload(fn, __VITE_PRELOAD__, import.meta.url)` — where
+// `__VITE_PRELOAD__` is a per-site placeholder the dependency scanner only
+// replaces when there ARE separate chunks to preload. In a single chunk it
+// stays an unresolved identifier and the first lazy import dies with
+// `ReferenceError: __VITE_PRELOAD__ is not defined`. The helper consumes the
+// value as a dependency list (`if (t && t.length > 0) t.map(…)`), and every
+// module it could preload is already in this chunk, so the correct no-op is
+// an empty ARRAY — not a function (arity 1 would pass the `.length` guard
+// and then explode on `.map`). Declare it once when the chunk still
+// references the placeholder without defining it.
 function singleFileInline() {
   return {
     name: 'polo-baseline-single-file',
     apply: 'build',
+    renderChunk: {
+      order: 'post',
+      handler(code) {
+        if (!code.includes('__VITE_PRELOAD__')) return null
+        if (/(?:const|var|let|function)\s+__VITE_PRELOAD__/.test(code)) return null
+        return `const __VITE_PRELOAD__ = [];\n${code}`
+      },
+    },
     config(config) {
       config.build = config.build ?? {}
       config.build.rollupOptions = {

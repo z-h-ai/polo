@@ -131,7 +131,7 @@ const NAV_03: Scenario = {
 
 const NAV_04: Scenario = {
   id: 'NAV-04',
-  title: '深链 poloai://settings/appearance → 外观分类；未知子页→应用',
+  title: '深链 poloai://settings/appearance → 外观分类；未知子页→个人信息',
   unit: 'POO-392 U2',
   covers: 'NAV-04',
   status: 'implemented',
@@ -144,9 +144,9 @@ const NAV_04: Scenario = {
     ctx.check('深链不激活助手页签（已提交空间）', (await activeTabId(ctx)) === SETTINGS_TAB_ID, null)
 
     ctx.emit('stub:onDeepLinkNavigate', { view: 'settings/not-a-real-subpage' })
-    await ctx.until(async () => (await settingsProbe(ctx)).subpage === 'app')
+    await ctx.until(async () => (await settingsProbe(ctx)).subpage === 'profile')
     probe = await settingsProbe(ctx)
-    ctx.check('未知子页→应用（fail-closed 默认分类）', probe.active && probe.subpage === 'app', probe)
+    ctx.check('未知子页→个人信息（fail-closed 默认分类）', probe.active && probe.subpage === 'profile', probe)
     await ctx.capture('NAV-04-deeplink-unknown-default')
     await closeTab(ctx, SETTINGS_TAB_ID)
   },
@@ -230,8 +230,8 @@ const NAV_08: Scenario = {
     ctx.check('无跨域交接行（assistant-shortcut 在已提交空间不渲染）', assistantRows === 0, { count: assistantRows })
     const assistantScopeRows = await ctx.js<number>(`['input','tools','workspace','permissions','labels','messaging','preferences'].map(id => document.querySelector('[data-testid="settings-item-' + id + '"]')).filter(Boolean).length`)
     ctx.check('无助手域分类行', assistantScopeRows === 0, { count: assistantScopeRows })
-    const poloRows = await ctx.js<Array<string>>(`['app','appearance','shortcuts','diagnostics'].map(id => document.querySelector('[data-testid="settings-item-' + id + '"]')?.getAttribute('data-testid') ?? null).filter(Boolean)`)
-    ctx.check('Polo 域分类行在列（应用/外观/快捷键/诊断）', ['app', 'appearance', 'shortcuts', 'diagnostics'].every(id => poloRows.includes(`settings-item-${id}`)), poloRows)
+    const poloRows = await ctx.js<Array<string>>(`['profile','app','appearance','shortcuts','about'].map(id => document.querySelector('[data-testid="settings-item-' + id + '"]')?.getAttribute('data-testid') ?? null).filter(Boolean)`)
+    ctx.check('Polo 域分类行在列（个人信息/通用/外观/快捷键/关于与帮助）', ['profile', 'app', 'appearance', 'shortcuts', 'about'].every(id => poloRows.includes(`settings-item-${id}`)), poloRows)
     // 现状行为：助手域分类点击在已提交空间是防御性 no-op（设置页签保持，
     // 分类不变）——用「应用」行验证一次正常选择路径仍在。
     ctx.check('点「外观」正常换分类', await clickSettingsRow(ctx, 'appearance'), null)
