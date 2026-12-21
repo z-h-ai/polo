@@ -735,6 +735,13 @@ export interface ElectronAPI {
   getSessionMessages(sessionId: string): Promise<Session | null>
   createSession(workspaceId: string, options?: CreateSessionOptions): Promise<Session>
   /**
+   * POO-438: ask the server to pre-spawn ONE managed-desktop assistant
+   * subprocess so the first send of a new conversation can adopt it.
+   * Fire-and-forget: no payload, no result data, every failure swallowed
+   * server-side (the caller still `.catch`es for robustness).
+   */
+  prewarmAgent(): Promise<void>
+  /**
    * Dedicated, trusted creation path for the Edit Popover session. The server
    * stamps the 'edit-popover' origin + owner identity here — the generic
    * createSession can never grant that origin.

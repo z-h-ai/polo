@@ -404,6 +404,34 @@ export const toolMetadataStore = {
 };
 
 // ============================================================================
+// WARM-ADOPT SESSION-DIR BRIDGE (POO-438)
+// ============================================================================
+
+/**
+ * Global key under which the interceptor bundle exposes the session-dir
+ * redirect to the rest of the subprocess. The `--require`d interceptor bundle
+ * and the pi-server entry are SEPARATE esbuild worlds — the server cannot
+ * import this module's instance (doing so would also repeat the module-level
+ * log creation) — so the only in-band channel between them is this global.
+ */
+export const POLO_WARM_ADOPT_BRIDGE_GLOBAL = '__poloInterceptorSetSessionDir';
+
+/**
+ * Install the global redirect hook: after this, a warm-adopted subprocess's
+ * init handshake (session-server handleInit) can re-point THIS module
+ * instance's `_sessionDir` (api-error + tool-metadata paths) at the real
+ * session directory. Called by the interceptor bundle at load; tests may call
+ * it directly. Idempotent.
+ */
+export function installWarmAdoptBridge(): void {
+  const host = globalThis as unknown as Record<string, unknown>;
+  if (typeof host[POLO_WARM_ADOPT_BRIDGE_GLOBAL] === 'function') return;
+  host[POLO_WARM_ADOPT_BRIDGE_GLOBAL] = (dir: string) => {
+    toolMetadataStore.setSessionDir(dir);
+  };
+}
+
+// ============================================================================
 // METADATA SCHEMA DEFINITIONS
 // ============================================================================
 

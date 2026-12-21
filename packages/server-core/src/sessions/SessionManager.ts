@@ -106,6 +106,15 @@ import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink,
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
+// POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
+// PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
+import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
+import {
+  hasWarmPiSubprocess,
+  prewarmPiSubprocess,
+  WARM_PI_PROFILE_MANAGED_DESKTOP,
+  type WarmPiSpawnSpec,
+} from '@polo-ai/shared/agent/pi-warm-process'
 import { fingerprintOwnerToken, getSessionScopedToolCallbacks, getSessionScopedToolCallbackGuard, getSessionScopedToolCallbackLease, unregisterSessionScopedToolCallbacksIf, unregisterSessionScopedToolCallbacksIfOwner, unregisterSessionScopedToolGuardIf, type SessionScopedToolCallbackLease, type SessionScopedToolCallbackGuard } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
 import { HostActionConfirmationGate } from '@polo-ai/shared/agent/assistant-host-tools'
 import {
@@ -115,6 +124,7 @@ import {
   createBackendFromResolvedContext,
   cleanupSourceRuntimeArtifacts,
   providerTypeToAgentProvider,
+  resolveBackendRuntimePaths,
   type AgentBackend,
   type BackendHostRuntimeContext,
   type PostInitResult,
@@ -7663,6 +7673,140 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-438: pre-spawn ONE managed-desktop assistant subprocess so the first
+   * send of a new conversation can adopt it instead of paying the cold
+   * process start. Best-effort by contract: no session exists yet, so the
+   * spec is built by the SAME construction code a real session's spawn uses
+   * (buildPiSubprocessEnvironment + the shared env-override helper) for a
+   * placeholder session in the caller's workspace; only session-specific
+   * entries differ, and those are fingerprint-excluded. Anything that differs
+   * at send time — another project, another connection, a custom endpoint,
+   * Bedrock AWS env, an unauthorized spawn shape — simply fails the fingerprint
+   * match and takes the normal spawn path. An existing warm child for the
+   * SAME spec is kept (no kill/respawn churn on repeated mounts); the pool's
+   * TTL and app-quit dispose own its lifetime.
+   */
+  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null): void {
+    const spec = this.buildManagedDesktopWarmSpawnSpec(callerWorkspaceId)
+    if (!spec) return
+    // Keep the current warm child when it already matches — repeated mounts
+    // of the new-conversation page must not recycle a healthy subprocess.
+    if (hasWarmPiSubprocess(spec)) return
+    const child = prewarmPiSubprocess(spec)
+    // Log by return value: a failed (or refused) spawn is not "Prewarmed".
+    if (!child) {
+      sessionLog.warn('Managed-desktop assistant subprocess prewarm failed; next send spawns cold')
+      return
+    }
+    sessionLog.info('Prewarmed managed-desktop assistant subprocess')
+  }
+
+  /**
+   * POO-438: the per-session env overrides EVERY managed desktop Pi session
+   * carries (constructAgentUnlocked) — and the ONE source the POO-438 warm
+   * spec builder uses for its placeholder session, so the warm env and a
+   * real session env can never drift again (the review HIGH: the first warm
+   * implementation hand-wrote the shape and missed
+   * POLO_AI_WORKSPACE_PATH / ANTHROPIC_DEFAULT_HAIKU_MODEL, which every real
+   * session carries, so no warm child was ever adoptable).
+   * `POLO_AI_SESSION_DIR` is the only session-ID-derived entry; the pool's
+   * fingerprint excludes exactly that key and the init handshake re-binds the
+   * adopted child.
+   */
+  private buildManagedSessionEnvOverrides(args: {
+    workspaceRootPath: string
+    sessionDir?: string
+    miniModel?: string
+  }): Record<string, string> {
+    return {
+      POLO_AI_WORKSPACE_PATH: args.workspaceRootPath,
+      ...(args.sessionDir ? { POLO_AI_SESSION_DIR: args.sessionDir } : {}),
+      // Pass mini model to SDK subprocess so built-in tools like WebFetch
+      // use the correct model for summarization (instead of hardcoded Haiku)
+      ...(args.miniModel ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: args.miniModel } : {}),
+    }
+  }
+
+  /**
+   * POO-438: the spawn spec a managed-desktop Pi session in `workspaceRoot`
+   * would produce, minus the session-specific entries. Built with the REAL
+   * env constructor (buildPiSubprocessEnvironment) and the shared
+   * env-override helper — never a hand-written warm-only shape. Session dir
+   * is deliberately absent (fingerprint-excluded on both sides; the init
+   * handshake re-binds the adopted child), and AWS env is empty (Bedrock
+   * sessions are excluded below AND would mismatch through
+   * AWS_BEDROCK_FORCE_HTTP1 anyway).
+   */
+  private buildManagedDesktopWarmSpawnSpec(callerWorkspaceId?: string | null): WarmPiSpawnSpec | null {
+    if (!_platform) return null
+    try {
+      // The workspace the new-conversation page belongs to — resolved from
+      // the caller's Main-owned Workspace binding (never a renderer-supplied
+      // payload). Unresolvable → no prewarm; the send spawns cold.
+      const workspace = callerWorkspaceId
+        ? this.getRuntimeWorkspaces().find(candidate => candidate.id === callerWorkspaceId)
+        : undefined
+      if (!workspace) return null
+      // The connection a NEW session in this workspace resolves to: session
+      // connection (none yet) → workspace default → global default — the
+      // same resolution order resolveBackendContext applies at send time.
+      const workspaceConfig = loadWorkspaceConfig(workspace.rootPath)
+      const context = resolveBackendContext({ workspaceDefaultConnectionSlug: workspaceConfig?.defaults?.defaultLlmConnection })
+      const connection = context.connection
+      // Managed-desktop shape only (Plan decision): admin-managed connection,
+      // Pi backend, no custom endpoint, no Bedrock (AWS env). Every excluded
+      // shape would also fail the fingerprint at claim time — this only
+      // avoids wasting the slot on a child nothing can adopt.
+      if (!connection || connection.managedBy !== 'admin') return null
+      if (context.provider !== 'pi') return null
+      if (connection.customEndpoint) return null
+      if (connection.piAuthProvider === 'amazon-bedrock') return null
+      const miniModel = getMiniModel(connection) ?? connection.defaultModel
+      const resolvedPaths = resolveBackendRuntimePaths(buildBackendHostRuntimeContext())
+      const piServerPath = resolvedPaths.piServerPath
+      if (!piServerPath) return null
+      // The resolver guarantees nodeRuntimePath (host override → bundled bun
+      // → current executable) — no caller-side fallback.
+      const nodePath = resolvedPaths.nodeRuntimePath
+      // Same arg shape as PiAgent.spawnSubprocess: the entry path, with the
+      // network interceptor preloaded when the runtime carries a bundle.
+      const args = [piServerPath]
+      if (resolvedPaths.interceptorBundlePath) {
+        args.unshift('--require', resolvedPaths.interceptorBundlePath)
+      }
+      const debug = process.argv.includes('--debug') || process.env.POLO_AI_DEBUG === '1'
+      const env = buildPiSubprocessEnvironment({
+        invocationScoped: false,
+        // SAME per-session overrides a real session carries (project path +
+        // mini model), built by the shared helper. Managed desktop strips
+        // inherited ANTHROPIC_*/OPENAI_* so the subprocess routes exclusively
+        // through the invocation credential proxy — identical to the send-time
+        // shape (an admin-managed connection spawns with managedBilling).
+        envOverrides: this.buildManagedSessionEnvOverrides({
+          workspaceRootPath: workspace.rootPath,
+          miniModel,
+        }),
+        awsEnv: {},
+        debug,
+        stripCredentialEnv: true,
+      })
+      return {
+        nodePath,
+        args,
+        // Bun auto-loads .env*/bunfig.toml from the STARTUP cwd — the warm
+        // child must start where a cold spawn of this project would (and the
+        // fingerprint compares it with the session's spawn cwd).
+        cwd: workspace.rootPath,
+        env,
+        profile: WARM_PI_PROFILE_MANAGED_DESKTOP,
+      }
+    } catch {
+      // Unresolvable runtime paths — no prewarm; sends take the cold path.
+      return null
+    }
+  }
+
+  /**
    * Get or create agent for a session (lazy loading)
    * Creates the appropriate backend agent based on LLM connection.
    *
@@ -7809,15 +7953,16 @@ export class SessionManager implements ISessionManager {
         await managed.mcpPool.sync(mcpServers) // Ensure pool has tools before SDK connects
       }
 
-      // Per-session env overrides
+      // Per-session env overrides — built by the ONE shared helper the POO-438
+      // warm spawn spec also uses (single source of truth; the first warm
+      // implementation hand-wrote this shape, missed two keys, and no warm
+      // child was ever adoptable).
       const miniModel = connection ? (getMiniModel(connection) ?? connection.defaultModel) : undefined
-      const envOverrides: Record<string, string> = {
-        POLO_AI_WORKSPACE_PATH: managed.workspace.rootPath,
-        POLO_AI_SESSION_DIR: sessionDirForMetadata,
-        // Pass mini model to SDK subprocess so built-in tools like WebFetch
-        // use the correct model for summarization (instead of hardcoded Haiku)
-        ...(miniModel ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: miniModel } : {}),
-      }
+      const envOverrides = this.buildManagedSessionEnvOverrides({
+        workspaceRootPath: managed.workspace.rootPath,
+        sessionDir: sessionDirForMetadata,
+        miniModel,
+      })
       managed.envOverrides = envOverrides
 
       // ============================================================
@@ -7982,6 +8127,14 @@ export class SessionManager implements ISessionManager {
           this.cliAuthority!.assertConnection(backendContext.connection)
         }) : undefined,
         managedBilling: this.assistantBillingFor(managed, backendContext.connection),
+        // POO-438: THIS is the interactive managed-desktop spawn — the only
+        // construction site authorized to adopt the prewarmed assistant
+        // subprocess. The temporary title agents (refreshTitle/generateTitle),
+        // the remote-transfer summary automation and app-SDK sessions never
+        // pass this flag, and PiAgent never infers it from managedBilling.
+        // CLI one-shot (cliAuthority) never adopts either: its subprocesses
+        // run in another process from this pool.
+        mayAdoptWarmPiSubprocess: !this.cliAuthority,
         canonicalSkills: {
           allowLocalSkills: this.guardManagedCallback(managed, 'backend.canonicalSkills.allowLocalSkills', async () => {
             if (this.isOwnedCliSession(managed)) return !this.cliAuthority?.desktopManaged

@@ -183,6 +183,10 @@ const EVENT_FIELDS = {
   // retried: this is the client-side visibility of a client/admin contract
   // drift (the whole batch silently vanishing from the aggregates).
   timing_upload_rejected: ['accepted', 'rejected'],
+  // POO-438: whether a managed-desktop send's agent started on the prewarmed
+  // assistant subprocess (`adopted: true`) or fell back to a fresh spawn
+  // (`adopted: false`). Boolean only — no paths, no fingerprints.
+  agent_warm_adopted: ['adopted'],
 } as const;
 
 /**
