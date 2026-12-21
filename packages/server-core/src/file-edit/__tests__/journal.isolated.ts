@@ -58,6 +58,20 @@ bunDescribe('pending-upload journal (POO-450 U5)', () => {
     expect(listPendingUploads().some((e) => e.id === entry.id)).toBe(false)
   })
 
+  it('review P1-7: the workspaceId persists on the entry (and survives the upsert)', () => {
+    resetPendingUploadsForTests()
+    const entry = enqueuePendingUpload({ ...base, workspaceId: 'ws-7' })
+    expect(entry.workspaceId).toBe('ws-7')
+    // The upsert keeps the workspace when the newer write carries none.
+    const newer = enqueuePendingUpload({ ...base, checksumSha256: 'c'.repeat(64) })
+    expect(newer.id).toBe(entry.id)
+    expect(newer.workspaceId).toBe('ws-7')
+    // And an explicit new workspace wins.
+    const newest = enqueuePendingUpload({ ...base, workspaceId: 'ws-8' })
+    expect(listPendingUploads()[0].workspaceId).toBe('ws-8')
+    void newest
+  })
+
   it('a corrupt journal reads as empty and accepts new entries', () => {
     resetPendingUploadsForTests()
     enqueuePendingUpload(base)

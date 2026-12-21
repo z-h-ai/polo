@@ -174,4 +174,91 @@ bunDescribe('write pipeline (POO-450 U2)', () => {
     const after = listHistoryFor(FILE)
     expect(after.entries.length).toBe(before.entries.length)
   })
+
+  it('review P1-2: two SAME-baseRev concurrent writes resolve to exactly one written + one conflict', async () => {
+    const rev = await seed('racy\n')
+    // Both writers carry the SAME stale rev; the rev check runs INSIDE the
+    // per-file lock now, so the second writer must re-read and conflict —
+    // the old lock-external check answered `written` twice and the disk
+    // ended up as "last writer wins" with the first edit silently lost.
+    const [first, second] = await Promise.all([
+      writeTextFile({ path: FILE, content: 'one\n', baseRev: rev, reason: 'ai-edit' }, ctx),
+      writeTextFile({ path: FILE, content: 'two\n', baseRev: rev, reason: 'ai-edit' }, ctx),
+    ])
+    const statuses = [first.status, second.status].sort()
+    expect(statuses).toEqual(['conflict', 'written'])
+    // The disk holds EXACTLY ONE of the two edits — never a silent merge.
+    const text = readFileSync(FILE, 'utf-8')
+    expect(text === 'one\n' || text === 'two\n').toBe(true)
+  })
+
+  it('review P1-2: a read issued while a write races answers one side, never torn bytes', async () => {
+    await seed('stable\n')
+    const results = await Promise.all([
+      writeTextFile({ path: FILE, content: 'next\n', reason: 'self-save' }, ctx),
+      readTextFile(FILE, ctx),
+    ])
+    const write = results[0]
+    const read = results[1]
+    expect(write.status).toBe('written')
+    expect(read.status).toBe('ok')
+    if (read.status !== 'ok') return
+    // The read rides the same lock: its rev matches either the old or the
+    // new bytes — a consistent snapshot, never interleaved output.
+    expect(read.content === 'stable\n' || read.content === 'next\n').toBe(true)
+    if (read.content === 'next\n') expect(read.rev).toBe((write as { rev: string }).rev)
+  })
+
+  it('review P3: the write preserves the file mode (a 755 script keeps its bit)', async () => {
+    const script = join(WORK, 'run.sh')
+    mkdirSync(WORK, { recursive: true })
+    writeFileSync(script, '#!/bin/sh\necho hi\n')
+    chmodSync(script, 0o755)
+    const result = await writeTextFile({ path: script, content: '#!/bin/sh\necho bye\n', reason: 'self-save' }, ctx)
+    expect(result.status).toBe('written')
+    expect(readFileSync(script, 'utf-8')).toBe('#!/bin/sh\necho bye\n')
+    const { statSync: statOf } = await import('fs')
+    expect(statOf(script).mode & 0o777).toBe(0o755)
+  })
+
+  it('review P3: the FIRST history snapshot is marked initial, later ones carry the write reason', async () => {
+    const file = join(WORK, 'initials.md')
+    mkdirSync(WORK, { recursive: true })
+    writeFileSync(file, 'first\n', 'utf-8')
+    await writeTextFile({ path: file, content: 'second\n', reason: 'ai-edit', origin: { kind: 'assistant', toolUseId: 't9' } }, ctx)
+    await writeTextFile({ path: file, content: 'third\n', reason: 'self-save' }, ctx)
+    const history = listHistoryFor(file)
+    expect(history.entries.length).toBe(3)
+    expect(history.entries[0].initial).toBe(true)
+    expect(history.entries[0].reason).toBe('ai-edit') // the reason is preserved alongside the marker
+    expect(history.entries[1].initial).toBeUndefined()
+    expect(history.entries[2].initial).toBeUndefined()
+  })
+
+  it('review P1-11: a session grant recorded WITHOUT a sessionId keys on workspace+path', async () => {
+    resetWriteGrantsForTests()
+    const grants = await import('../grants')
+    const external = '/some/downloads/p1-11.md'
+    // The IPC path grants with no sessionId (the handler ctx has none) but
+    // always with the workspace.
+    grants.grantWrite({ realPath: external, level: 'session', workspaceId: 'w1' })
+    // A handler-shaped check (sessionId absent, workspace present) finds it.
+    expect(grants.checkWriteGrant({ realPath: external, writeScope: 'external', origin: { kind: 'user' }, workspaceId: 'w1' }).granted).toBe(true)
+    // Another workspace does not inherit it.
+    expect(grants.checkWriteGrant({ realPath: external, writeScope: 'external', origin: { kind: 'user' }, workspaceId: 'w2' }).granted).toBe(false)
+    // A sessionId-keyed grant still answers per-session and not workspace-wide.
+    grants.grantWrite({ realPath: external, level: 'session', sessionId: 's77' })
+    expect(grants.checkWriteGrant({ realPath: external, writeScope: 'external', origin: { kind: 'user' }, sessionId: 's77' }).granted).toBe(true)
+    // No workspace AND no sessionId in the query → the workspace-keyed grant
+    // is out of reach (ask again).
+    expect(grants.checkWriteGrant({ realPath: external, writeScope: 'external', origin: { kind: 'user' } }).granted).toBe(false)
+    resetWriteGrantsForTests()
+    expect(grants.checkWriteGrant({ realPath: external, writeScope: 'external', origin: { kind: 'user' }, workspaceId: 'w1' }).granted).toBe(false)
+    // And a write carrying its own sessionId consults the session store.
+    await seed('grant me\n')
+    grants.grantWrite({ realPath: FILE, level: 'session', sessionId: 's1' })
+    const viaApi = await checkWriteGrantFor(FILE, { ...ctx, sessionId: undefined }, 's1')
+    expect(viaApi.required).toBe(false) // own scope never requires
+    resetWriteGrantsForTests()
+  })
 })

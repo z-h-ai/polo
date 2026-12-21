@@ -46,6 +46,13 @@ export interface DeferredFileEditEntry {
   note?: string
   needsReply?: boolean
   forkOnWrite?: boolean
+  /**
+   * POO-450 review P1-6: the fork path the retry CLONED (set once, reused
+   * by later ticks so repeated retries never stack extra copies). A
+   * forkOnWrite entry is queued with the ORIGINAL path — the clone happens
+   * at retry time, never an in-place edit of the original.
+   */
+  forkedPath?: string
   /** Correlation id carried onto the eventual result event. */
   toolUseId: string
   /** Who held the file when we deferred (best effort — may be absent). */
@@ -169,32 +176,52 @@ export async function pollDeferredFileEdits(
 /* ------------------------------------------------------------------ */
 
 let timer: ReturnType<typeof setInterval> | null = null
+let timerRunner: DeferredFileEditRunner | null = null
+
+function clearTimer(): void {
+  if (timer !== null) {
+    clearInterval(timer)
+    timer = null
+    timerRunner = null
+  }
+}
 
 /**
- * Start the module-level 60s retry loop. Idempotent: the running loop is
- * returned as-is. The interval is unref'd so it never keeps the process
- * alive by itself (the SessionManager owns process lifetime).
+ * Start the module-level 60s retry loop. Idempotent for the SAME runner;
+ * a DIFFERENT runner (a fresh SessionManager after the old one was torn
+ * down — review P3) REPLACES the loop, so the stale closure can no longer
+ * hold — or answer on — a dead manager. The interval is unref'd so it never
+ * keeps the process alive by itself. The returned stopper truly clears the
+ * interval and lets a later `start` run again.
  */
 export function startDeferredFileEditQueue(runner: DeferredFileEditRunner): () => void {
-  if (timer === null) {
-    timer = setInterval(() => {
-      void pollDeferredFileEdits(runner).catch(() => {
-        /* the tick already funnels errors through the runner */
-      })
-    }, DEFERRED_FILE_EDIT_LIMITS.retryIntervalMs)
-    timer.unref?.()
+  if (timer !== null) {
+    if (timerRunner === runner) return stopCurrentLoop
+    clearTimer()
   }
+  timerRunner = runner
+  timer = setInterval(() => {
+    void pollDeferredFileEdits(runner).catch(() => {
+      /* the tick already funnels errors through the runner */
+    })
+  }, DEFERRED_FILE_EDIT_LIMITS.retryIntervalMs)
+  timer.unref?.()
+
   let stopped = false
-  return () => {
+  function stopCurrentLoop(): void {
     if (stopped) return
     stopped = true
+    clearTimer()
   }
+  return stopCurrentLoop
+}
+
+/** POO-450 review P3: stop the module-level loop (manager teardown seam). */
+export function stopDeferredFileEditQueue(): void {
+  clearTimer()
 }
 
 /** Test seam: stop the module-level loop. */
 export function stopDeferredFileEditQueueForTests(): void {
-  if (timer !== null) {
-    clearInterval(timer)
-    timer = null
-  }
+  clearTimer()
 }

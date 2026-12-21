@@ -20,35 +20,47 @@ import { describe, expect, it, beforeEach, mock } from 'bun:test'
 import type { HandlerDeps } from '../../handler-deps'
 import type { FileEditRequest, FileEditResponse } from '@polo-ai/shared/protocol'
 
-/* ── pcUploadFile stub (the module boundary project-sync rides) ───────── */
+/* ── pcUploadFile / pcGetAsset stubs (the module boundary project-sync rides) ── */
 interface UploadCall {
   assetId?: string
   expectedRevision?: number
   editedInPlace?: true
   mode?: string
   name?: string
+  ctxWorkspaceId?: string | null
 }
 let uploadCalls: UploadCall[] = []
 let uploadAnswer: unknown = { asset: { id: 'asset-1', name: 'plan.md', currentVersion: 7, revision: 41 } }
 let uploadError: Error | null = null
+let getAssetAnswer: unknown = { asset: { id: 'asset-1', revision: 40 } }
+let getAssetError: Error | null = null
 
-mock.module('../../../project-context/service', () => ({
-  pcUploadFile: async (_deps: unknown, _ctx: unknown, input: UploadCall) => {
-    uploadCalls.push({
-      assetId: input.assetId,
-      expectedRevision: input.expectedRevision,
-      editedInPlace: input.editedInPlace,
-      mode: input.mode,
-      name: input.name,
-    })
-    if (uploadError) throw uploadError
-    return uploadAnswer
-  },
-}))
+function serviceModuleMock() {
+  return {
+    pcUploadFile: async (deps: unknown, ctx: { workspaceId?: string | null }, input: UploadCall) => {
+      uploadCalls.push({
+        assetId: input.assetId,
+        expectedRevision: input.expectedRevision,
+        editedInPlace: input.editedInPlace,
+        mode: input.mode,
+        name: input.name,
+        ctxWorkspaceId: ctx?.workspaceId ?? null,
+      })
+      if (uploadError) throw uploadError
+      return uploadAnswer
+    },
+    pcGetAsset: async () => {
+      if (getAssetError) throw getAssetError
+      return getAssetAnswer
+    },
+  }
+}
+
+mock.module('../../../project-context/service', serviceModuleMock)
 
 const { registerFileEditHandlers } = await import('../file-edit')
 const { dispatchFileEdit } = await import('../../../file-edit/write-pipeline')
-const { publishProjectFileEdit, flushPendingUploadsBeforeQuit } = await import('../../../file-edit/project-sync')
+const { publishProjectFileEdit, flushPendingUploadsBeforeQuit, syncPendingUploads } = await import('../../../file-edit/project-sync')
 const { resetPendingUploadsForTests, listPendingUploads } = await import('../../../file-edit/journal')
 const { recordChangeSet, listChangeSetsFor, resetChangeSetStoreForTests, changeSetMirrorPathForTests } = await import('../../../file-edit/change-set-store')
 const { readJsonFileSync } = await import('@polo-ai/shared/utils')
@@ -96,6 +108,8 @@ beforeEach(() => {
   uploadCalls = []
   uploadError = null
   uploadAnswer = { asset: { id: 'asset-1', name: 'plan.md', currentVersion: 7, revision: 41 } }
+  getAssetError = null
+  getAssetAnswer = { asset: { id: 'asset-1', revision: 40 } }
 })
 
 describe('POO-450 U13: syncPending targeted publish', () => {
@@ -216,6 +230,7 @@ describe('POO-450 U13: before-quit bounded drain', () => {
     uploadError = null
     mock.module('../../../project-context/service', () => ({
       pcUploadFile: () => new Promise(() => { /* never settles */ }),
+      pcGetAsset: async () => getAssetAnswer,
     }))
     const startedAt = Date.now()
     const outcome = await flushPendingUploadsBeforeQuit({ deps, ctx }, 500)
@@ -225,12 +240,102 @@ describe('POO-450 U13: before-quit bounded drain', () => {
     // The journal survives — the next 启动补传 retries.
     expect(listPendingUploads().length).toBe(1)
     // Restore the answering stub for later tests.
-    mock.module('../../../project-context/service', () => ({
-      pcUploadFile: async () => {
-        if (uploadError) throw uploadError
-        return uploadAnswer
-      },
-    }))
+    mock.module('../../../project-context/service', serviceModuleMock)
+  })
+
+  it('review P1-7: the flush ctx resolves the WORKSPACE from the journal entry', async () => {
+    const { enqueuePendingUpload } = await import('../../../file-edit/journal')
+    enqueuePendingUpload({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      workspaceId: 'ws-42',
+      expectedRevision: 39,
+      name: 'plan.md',
+      mime: 'text/markdown',
+      sizeBytes: PLAN_CONTENT.length,
+      checksumSha256: PLAN_REV,
+      reason: 'self-save',
+    })
+    // A NULL-workspace ctx (the before-quit construction) must still reach
+    // the upload with the ENTRY's workspace.
+    await flushPendingUploadsBeforeQuit({ deps, ctx: { clientId: 'main-before-quit', workspaceId: null, webContentsId: null } }, 3_000)
+    expect(uploadCalls.length).toBe(1)
+    expect(uploadCalls[0]?.ctxWorkspaceId).toBe('ws-42')
+    expect(uploadCalls[0]?.expectedRevision).toBe(39)
+  })
+
+  it('review P1-7: a scope-gate refusal does NOT burn the entry attempts', async () => {
+    const { enqueuePendingUpload, listPendingUploads } = await import('../../../file-edit/journal')
+    enqueuePendingUpload({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      expectedRevision: 39,
+      name: 'plan.md',
+      mime: 'text/markdown',
+      sizeBytes: PLAN_CONTENT.length,
+      checksumSha256: PLAN_REV,
+      reason: 'self-save',
+    })
+    uploadError = pcError('workspace_context_mismatch', 'Workspace context mismatch')
+    await syncPendingUploads({ deps, ctx })
+    const after = listPendingUploads().find((e) => e.assetId === 'asset-1')!
+    expect(after.attempts).toBe(0)
+    // A transport failure DOES count (transient — the poison guard is for it).
+    uploadError = pcError('pc_network_unreachable', 'offline')
+    await syncPendingUploads({ deps, ctx })
+    expect(listPendingUploads().find((e) => e.assetId === 'asset-1')!.attempts).toBe(1)
+  })
+})
+
+describe('POO-450 review P1-6: publish never goes out without a CAS token', () => {
+  it('resolves the CURRENT revision via pcGetAsset when expectedRevision is omitted', async () => {
+    const result = await publishProjectFileEdit({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      reason: 'ai-edit',
+      // expectedRevision deliberately omitted
+    }, { deps, ctx })
+    expect(result.status).toBe('published')
+    expect(uploadCalls.length).toBe(1)
+    expect(uploadCalls[0]?.expectedRevision).toBe(40) // from pcGetAsset, NEVER 0/undefined
+    // the journal entry is gone after the success
+    const { listPendingUploads } = await import('../../../file-edit/journal')
+    expect(listPendingUploads().length).toBe(0)
+  })
+
+  it('answers retry/unavailable WITHOUT uploading when the revision cannot be resolved', async () => {
+    getAssetError = pcError('pc_network_unreachable', 'offline')
+    const result = await publishProjectFileEdit({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      reason: 'ai-edit',
+    }, { deps, ctx })
+    expect(result.status).toBe('retry')
+    expect(uploadCalls.length).toBe(0) // never a blind upload
+    // the journal keeps the entry for the next sync
+    const { listPendingUploads } = await import('../../../file-edit/journal')
+    expect(listPendingUploads().length).toBe(1)
+  })
+
+  it('answers retry when pcGetAsset answers a shape without a usable revision', async () => {
+    getAssetAnswer = { asset: { id: 'asset-1' } } // no revision key
+    const result = await publishProjectFileEdit({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      reason: 'ai-edit',
+    }, { deps, ctx })
+    expect(result.status).toBe('retry')
+    expect(uploadCalls.length).toBe(0)
   })
 })
 

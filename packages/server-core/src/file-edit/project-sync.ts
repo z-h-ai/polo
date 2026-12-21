@@ -15,7 +15,7 @@
 import { createHash } from 'crypto'
 import { readFileSync, statSync } from 'fs'
 import { basename } from 'path'
-import { pcUploadFile } from '../project-context/service'
+import { pcGetAsset, pcUploadFile } from '../project-context/service'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { RequestContext } from '../transport/types'
 import type { FileSyncPendingConflict } from '@polo-ai/shared/protocol'
@@ -60,6 +60,17 @@ function errorCodeOf(error: unknown): string | null {
   return typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : null
 }
 
+/**
+ * Review P1-7: deterministic CONTEXT/SCOPE gate refusals — the workspace
+ * binding or the trusted pc scope was not resolvable for THIS ctx. Retrying
+ * the same entry later (fixed ctx, next launch's 补传) can succeed, so these
+ * must NOT burn the entry's poison counter.
+ */
+const SCOPE_GATE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'workspace_context_mismatch',
+  'PRODUCT_SPACE_CONTEXT_REQUIRED',
+])
+
 export async function publishProjectFileEdit(
   input: PublishProjectFileEditInput,
   publish: PublishDeps,
@@ -77,22 +88,8 @@ export async function publishProjectFileEdit(
     return { status: 'missing' }
   }
 
-  const uploadInput = {
-    workspaceId: publish.ctx.workspaceId ?? '',
-    productSpaceId: input.productSpaceId,
-    projectId: input.projectId,
-    mode: 'replace' as const,
-    tags: [],
-    filePath: input.realPath,
-    name: basename(input.realPath),
-    sizeBytes,
-    checksumSha256,
-    mime: mimeFor(input.realPath),
-    assetId: input.assetId,
-    ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
-    editedInPlace: true as const,
-    source: { kind: 'session' as const },
-  }
+  const name = basename(input.realPath)
+  const mime = mimeFor(input.realPath)
 
   const journalEntry = enqueuePendingUpload({
     realPath: input.realPath,
@@ -100,12 +97,66 @@ export async function publishProjectFileEdit(
     projectId: input.projectId,
     assetId: input.assetId,
     ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
-    name: uploadInput.name,
-    mime: uploadInput.mime,
+    // Review P1-7: the entry carries the workspace so a journal-wide flush
+    // (before-quit, startup 补传) can build a ctx that RESOLVES the
+    // workspace — the old null-workspace ctx failed every entry forever.
+    ...(publish.ctx.workspaceId ? { workspaceId: publish.ctx.workspaceId } : {}),
+    name,
+    mime,
     sizeBytes,
     checksumSha256,
     reason: input.reason,
   })
+
+  // Review P1-6: a publish WITHOUT a CAS token is never sent blind —
+  // pcUploadFile rejects expectedRevision 0 outright, and the upload would
+  // clobber whoever published in between. Resolve the CURRENT revision
+  // first; when it cannot be resolved, fail to `retry` (the journal entry
+  // stays) instead of publishing without CAS.
+  let expectedRevision = input.expectedRevision
+  if (expectedRevision === undefined) {
+    try {
+      const assetResult = await pcGetAsset(publish.deps, publish.ctx, {
+        workspaceId: publish.ctx.workspaceId ?? '',
+        productSpaceId: input.productSpaceId,
+        projectId: input.projectId,
+        assetId: input.assetId,
+      })
+      const revision = (assetResult as { asset?: { revision?: unknown } } | null)?.asset?.revision
+      if (typeof revision === 'number' && Number.isInteger(revision) && revision >= 1) {
+        expectedRevision = revision
+      }
+    } catch (error) {
+      const code = errorCodeOf(error)
+      const detail = error instanceof Error ? error.message : String(error)
+      if (!code || !SCOPE_GATE_ERROR_CODES.has(code)) {
+        markPendingUploadAttempt(journalEntry.id, detail)
+      }
+      if (code === 'pc_network_unreachable') return { status: 'retry', reason: 'network', detail }
+      if (code === 'pc_forbidden' || code === 'pc_not_authorized') return { status: 'retry', reason: 'forbidden', detail }
+      return { status: 'retry', reason: 'unavailable', detail }
+    }
+    if (expectedRevision === undefined) {
+      return { status: 'retry', reason: 'unavailable', detail: 'asset revision unavailable — publish would be blind' }
+    }
+  }
+
+  const uploadInput = {
+    workspaceId: publish.ctx.workspaceId ?? '',
+    productSpaceId: input.productSpaceId,
+    projectId: input.projectId,
+    mode: 'replace' as const,
+    tags: [],
+    filePath: input.realPath,
+    name,
+    sizeBytes,
+    checksumSha256,
+    mime,
+    assetId: input.assetId,
+    expectedRevision,
+    editedInPlace: true as const,
+    source: { kind: 'session' as const },
+  }
 
   try {
     const result = await pcUploadFile(publish.deps, publish.ctx, uploadInput)
@@ -132,7 +183,11 @@ export async function publishProjectFileEdit(
       const currentRevision = typeof current?.currentRevision === 'number' ? current.currentRevision : undefined
       return { status: 'conflict', ...(currentRevision !== undefined ? { currentRevision } : {}) }
     }
-    markPendingUploadAttempt(journalEntry.id, detail)
+    // Review P1-7: scope/context gate refusals do not count toward the
+    // poison limit — the entry waits for a ctx that can resolve.
+    if (!code || !SCOPE_GATE_ERROR_CODES.has(code)) {
+      markPendingUploadAttempt(journalEntry.id, detail)
+    }
     if (code === 'pc_network_unreachable' || code === 'pc_file_unreadable') {
       return { status: 'retry', reason: code === 'pc_file_unreadable' ? 'io-error' : 'network', detail }
     }
@@ -159,6 +214,13 @@ export async function syncPendingUploads(
     if (attempted >= max) break
     if (entry.attempts >= 10) continue // poisoned entry: wait for the renderer's decision
     attempted += 1
+    // Review P1-7: the entry's OWN workspace drives the ctx — a journal-
+    // wide flush (null-workspace ctx from before-quit) must still answer a
+    // pcUploadFile that can resolve the workspace (the old ctx made every
+    // quit-flush attempt fail with workspace_context_mismatch).
+    const entryCtx: RequestContext = entry.workspaceId
+      ? { ...publish.ctx, workspaceId: entry.workspaceId }
+      : publish.ctx
     const result = await publishProjectFileEdit({
       realPath: entry.realPath,
       productSpaceId: entry.productSpaceId,
@@ -166,7 +228,7 @@ export async function syncPendingUploads(
       assetId: entry.assetId,
       ...(entry.expectedRevision !== undefined ? { expectedRevision: entry.expectedRevision } : {}),
       reason: entry.reason,
-    }, publish)
+    }, { deps: publish.deps, ctx: entryCtx })
     if (result.status === 'conflict') {
       // U13: realPath + the current revision ride back so the renderer can
       // route the conflict onto the file's three-option card.

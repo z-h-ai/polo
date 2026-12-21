@@ -30,8 +30,14 @@ export interface PendingUpload {
   productSpaceId: string
   projectId: string
   assetId: string
-  /** The revision the editor last saw; absent = publish without CAS. */
+  /** The revision the editor last saw; absent = publish resolves it (P1-6). */
   expectedRevision?: number
+  /**
+   * POO-450 review P1-7: the workspace the entry was queued under — the
+   * journal-wide flush builds the publish ctx from THIS so the upload can
+   * resolve its workspace (a null-workspace ctx refused every entry).
+   */
+  workspaceId?: string
   name: string
   mime: string
   sizeBytes: number
@@ -59,6 +65,7 @@ function isValidEntry(value: unknown): value is PendingUpload {
     typeof e.realPath === 'string' && e.realPath.length > 0 &&
     typeof e.productSpaceId === 'string' && typeof e.projectId === 'string' &&
     typeof e.assetId === 'string' && e.assetId.length > 0 &&
+    (e.workspaceId === undefined || typeof e.workspaceId === 'string') &&
     typeof e.name === 'string' && typeof e.mime === 'string' &&
     typeof e.sizeBytes === 'number' &&
     typeof e.checksumSha256 === 'string' && /^[0-9a-f]{64}$/.test(e.checksumSha256) &&

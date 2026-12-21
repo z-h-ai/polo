@@ -20,6 +20,13 @@ import type { FileEditOrigin } from '@polo-ai/shared/protocol'
 
 const onceGrants = new Set<string>()
 const sessionGrants = new Map<string, Set<string>>()
+/**
+ * POO-450 review P1-11: session-level grants recorded WITHOUT a sessionId
+ * (the IPC handler ctx carries none) fall back to a workspace+path keyed
+ * in-memory store, so 「本次会话允许」 granted through file:writeGrant still
+ * answers the next write/check from the same workspace.
+ */
+const workspaceSessionGrants = new Map<string, Set<string>>()
 
 export interface WriteGrantQuery {
   realPath: string
@@ -51,6 +58,8 @@ export function checkWriteGrant(query: WriteGrantQuery): { required: boolean; gr
   const p = query.realPath
   if (onceGrants.has(p)) return { required, granted: true }
   if (query.sessionId && sessionGrants.get(query.sessionId)?.has(p)) return { required, granted: true }
+  // Workspace-keyed fallback: a session grant recorded without a sessionId.
+  if (query.workspaceId && workspaceSessionGrants.get(query.workspaceId)?.has(p)) return { required, granted: true }
   try {
     if (rememberedGrantsStore.hasFile(persistentScope(query.workspaceId), p)) return { required, granted: true }
   } catch {
@@ -74,13 +83,27 @@ export function grantWrite(input: GrantWriteInput): { ok: true } {
     return { ok: true }
   }
   if (input.level === 'session') {
-    if (!input.sessionId) return { ok: true } // no session → treat as once-like memory
-    let set = sessionGrants.get(input.sessionId)
-    if (!set) {
-      set = new Set()
-      sessionGrants.set(input.sessionId, set)
+    if (input.sessionId) {
+      let set = sessionGrants.get(input.sessionId)
+      if (!set) {
+        set = new Set()
+        sessionGrants.set(input.sessionId, set)
+      }
+      set.add(p)
+      return { ok: true }
     }
-    set.add(p)
+    // Review P1-11: no sessionId → key by workspace+path instead of
+    // silently succeeding without recording anything.
+    if (input.workspaceId) {
+      let set = workspaceSessionGrants.get(input.workspaceId)
+      if (!set) {
+        set = new Set()
+        workspaceSessionGrants.set(input.workspaceId, set)
+      }
+      set.add(p)
+      return { ok: true }
+    }
+    onceGrants.add(p) // no session AND no workspace → once-like memory
     return { ok: true }
   }
   rememberedGrantsStore.add(persistentScope(input.workspaceId), {
@@ -104,4 +127,5 @@ export function dropSessionGrants(sessionId: string): void {
 export function resetWriteGrantsForTests(): void {
   onceGrants.clear()
   sessionGrants.clear()
+  workspaceSessionGrants.clear()
 }

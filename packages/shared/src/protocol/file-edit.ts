@@ -47,6 +47,10 @@ export const FileWriteTextInputSchema = z.object({
   bom: z.boolean().optional(),
   reason: FileEditReasonSchema,
   origin: FileEditOriginSchema.optional(),
+  /** POO-450 review P1-11: the session the write answers for — the handler
+   * ctx carries no sessionId, so the renderer passes it for the session
+   * grant lookup. Optional; absent keeps the workspace-keyed fallback. */
+  sessionId: z.string().min(1).max(128).optional(),
 }).strict()
 export type FileWriteTextInput = z.output<typeof FileWriteTextInputSchema>
 
@@ -160,6 +164,14 @@ export const FileEditChangeRecordSchema = z.object({
     paragraphLead: z.string().max(64).optional(),
     line: z.number().int().min(1).optional(),
   }).strict(),
+  /**
+   * POO-450 review P2 (撤销保真): the engine's ORIGINAL cell value with its
+   * JSON type preserved — `before` is the display string, so an inverse
+   * built from it alone would turn a number/boolean cell into text. The
+   * undo op carries this value verbatim; absent on pre-fix records (and on
+   * replace-text/set-style records).
+   */
+  valueBefore: z.union([z.string().max(32767), z.number(), z.boolean()]).optional(),
   /** A truncated record cannot be inverted — the UI disables its restore. */
   truncated: z.boolean().optional(),
 }).strict()
@@ -193,6 +205,13 @@ export const FileHistoryEntrySchema = z.object({
   sizeBytes: z.number().int().min(0),
   origin: FileEditOriginSchema.optional(),
   toolUseId: z.string().min(1).max(128).optional(),
+  /**
+   * POO-450 review P3: marks the file's FIRST snapshot (the initial state),
+   * whatever write created it. The renderer's per-reason label table is
+   * exhaustive over `reason`, so the marker rides as its own key — the
+   * 「初始」label adoption is the next round's renderer item.
+   */
+  initial: z.boolean().optional(),
 }).strict()
 export type FileHistoryEntry = z.output<typeof FileHistoryEntrySchema>
 
@@ -223,7 +242,13 @@ export const FileEditRequestSchema = z.discriminatedUnion('op', [
     }).strict(),
   ]),
   z.discriminatedUnion('action', [
-    z.object({ op: z.literal('writeGrant'), action: z.literal('check'), path: z.string().min(1).max(4096) }).strict(),
+    z.object({
+      op: z.literal('writeGrant'), action: z.literal('check'),
+      path: z.string().min(1).max(4096),
+      /** POO-450 review P1-11: check against THIS session's recorded grants
+       * (the handler ctx carries none). */
+      sessionId: z.string().min(1).max(128).optional(),
+    }).strict(),
     z.object({
       op: z.literal('writeGrant'), action: z.literal('grant'),
       path: z.string().min(1).max(4096),

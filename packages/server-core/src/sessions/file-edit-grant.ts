@@ -47,7 +47,7 @@ import { applyEditsTo } from '../file-edit/apply-edits'
 import { DEFERRED_FILE_EDIT_LIMITS, enqueueDeferredFileEdit, type DeferredFileEditEntry } from '../file-edit/deferred-queue'
 import { recordChangeSet } from '../file-edit/change-set-store'
 import { publishProjectFileEdit } from '../file-edit/project-sync'
-import type { WritePipelineContext } from '../file-edit/write-pipeline'
+import { checkWriteGrantFor, describeFile, type WritePipelineContext } from '../file-edit/write-pipeline'
 import type { RequestContext } from '../transport/types'
 import type { PermissionMode } from '@polo-ai/shared/agent/mode-types'
 
@@ -157,6 +157,18 @@ const FILE_EDIT_RULES_PLAN_MODE = [
 ]
 
 /**
+ * POO-450 review P3: card/context text must never close — or forge
+ * structure inside — the reminder frame. Same discipline as
+ * SessionManager's `sanitizeGenUiWidgetContext` / `sanitizeModelContextBlock`:
+ * the delimiter text itself is stripped; single-line fields additionally
+ * collapse line breaks. The length only shrinks.
+ */
+function sanitizeReminderText(text: string, collapseLines: boolean): string {
+  const stripped = text.replace(/file_edit_target/gi, '')
+  return collapseLines ? stripped.replace(/\r\n?|\n/g, ' ') : stripped
+}
+
+/**
  * The one-shot `<file_edit_target>` reminder block appended to the turn's
  * model input at the effectiveMessage assembly point. TRANSIENT — the user
  * message record NEVER carries this block (the persisted snapshot is the
@@ -166,8 +178,8 @@ const FILE_EDIT_RULES_PLAN_MODE = [
  */
 export function buildFileEditTargetReminder(input: FileEditTargetReminderInput): string {
   const lines: string[] = ['<file_edit_target>']
-  lines.push(`file: ${input.target.path}`)
-  lines.push(`name: ${input.target.fileName}`)
+  lines.push(`file: ${sanitizeReminderText(input.target.path, true)}`)
+  lines.push(`name: ${sanitizeReminderText(input.target.fileName, true)}`)
   if (input.target.project) {
     lines.push(`project: ${input.target.project.productSpaceId}/${input.target.project.projectId}/assets/${input.target.project.assetId}`)
   }
@@ -176,8 +188,8 @@ export function buildFileEditTargetReminder(input: FileEditTargetReminderInput):
   }
   const selection = input.fileSelectionReferences?.[0]
   if (selection) {
-    lines.push('selection_position: ' + JSON.stringify({ anchor: selection.anchor, locate: selection.locate }))
-    const text = selection.text.length > 0 ? selection.text : '(no text captured for this selection)'
+    lines.push('selection_position: ' + sanitizeReminderText(JSON.stringify({ anchor: selection.anchor, locate: selection.locate }), true))
+    const text = selection.text.length > 0 ? sanitizeReminderText(selection.text, false) : '(no text captured for this selection)'
     lines.push('selected_text:')
     for (const line of text.split('\n')) lines.push(`  ${line}`)
   } else {
@@ -200,20 +212,86 @@ export interface RunDeferredFileEditRetryInput {
   pipelineContext: WritePipelineContext
   requestContext: RequestContext
   entry: DeferredFileEditEntry
+  /** Review P1-6: re-acquire the project edit lease BEFORE the retry write
+   * (held-by-other keeps the entry queued). Absent = skip (degrade open). */
+  acquireEditLease?: AcquireEditLeaseHook
+  /** Review P1-6: THIS turn's managers-policy verdict, re-checked. */
+  projectFilesWritable?: boolean
+  logger?: { warn?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void }
 }
 
 /**
- * One courtesy-queue retry: re-run the applyEdits dispatch WITHOUT a
+ * One courtesy-queue retry. Review P1-6: the retry re-judges everything the
+ * live call judged — safe mode and the managers-policy verdict (a session
+ * that switched to plan mode or lost write policy must NOT land its queued
+ * edit), and the edit lease for project files (still held-by-other → keep
+ * waiting). Only then does it re-run the applyEdits dispatch WITHOUT a
  * baseRev (拉最新 revision 后重跑 — the read picks up the latest bytes and
- * the anchor validation re-decides), then record the change set and, for
- * project files, publish immediately. The caller (the queue) owns emission.
+ * the anchor validation re-decides), record the change set and publish.
+ * A forkOnWrite entry clones AT RETRY TIME (never edits the original);
+ * the queued entry never carries a path that would overwrite it.
  */
 export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryInput): Promise<FileEditAtOutcome> {
   const { entry } = input
+
+  // ② the per-turn policy verdicts, re-checked NOW (review P1-6).
+  if (input.pipelineContext.sessionPermissionMode === 'safe') {
+    return { status: 'blocked', reason: 'policy_forbidden', detail: 'the session switched to plan mode before the queued edit could land' }
+  }
+  if (input.projectFilesWritable === false) {
+    return { status: 'blocked', reason: 'policy_forbidden', detail: 'this project only allows managers to edit files' }
+  }
+
+  // ③ the edit lease, re-acquired for project files (review P1-6).
+  if (entry.project && input.acquireEditLease) {
+    try {
+      const lease = await input.acquireEditLease({
+        workspaceId: entry.workspaceId,
+        productSpaceId: entry.project.productSpaceId,
+        projectId: entry.project.projectId,
+        assetId: entry.project.assetId,
+      })
+      if (lease.status === 'held-by-other') {
+        // Still held — keep the entry queued for the next tick.
+        return {
+          status: 'deferred',
+          ...(lease.holderName !== undefined ? { heldBy: lease.holderName } : {}),
+          retryAt: Date.now() + DEFERRED_FILE_EDIT_LIMITS.retryIntervalMs,
+        }
+      }
+      // 'held' and 'proceed-anyway' both fall through to the write.
+    } catch (error) {
+      input.logger?.warn?.('[file-edit] deferred retry lease re-acquire failed; proceeding (UEE-34):', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  // ⑤ forkOnWrite at RETRY time (review P1-6): the queue entry pointed at
+  // the ORIGINAL file (deferred on a lease hit, before any clone) — the
+  // clone happens now, once, and the original stays untouched. A clone
+  // failure is a terminal `failed` — never an in-place edit.
+  let targetPath = entry.realPath
+  if (entry.forkOnWrite) {
+    if (entry.forkedPath && existsSync(entry.forkedPath)) {
+      targetPath = entry.forkedPath
+    } else {
+      try {
+        const st = statSync(entry.realPath)
+        if (!st.isFile()) return { status: 'failed', reason: 'fork-failed', detail: 'the named file is gone' }
+        const forked = forkPathFor(entry.realPath)
+        copyFileSync(entry.realPath, forked)
+        entry.forkedPath = forked
+        targetPath = forked
+      } catch (error) {
+        input.logger?.warn?.('[file-edit] deferred fork clone failed:', error instanceof Error ? error.message : String(error))
+        return { status: 'failed', reason: 'fork-failed', detail: error instanceof Error ? error.message : String(error) }
+      }
+    }
+  }
+
   const result = await applyEditsTo(
     {
       op: 'applyEdits',
-      path: entry.realPath,
+      path: targetPath,
       edits: entry.edits,
       reason: 'ai-edit',
       origin: { kind: 'assistant', toolUseId: entry.toolUseId },
@@ -224,7 +302,7 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
   if (result.status === 'applied' || result.status === 'partial' || result.status === 'nothing-to-do') {
     if (result.changes.length > 0) {
       recordChangeSet({
-        realPath: entry.realPath,
+        realPath: targetPath,
         toolUseId: entry.toolUseId,
         records: result.changes,
         note: entry.note,
@@ -233,7 +311,7 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
     }
     if (entry.project && result.changes.length > 0) {
       void publishProjectFileEdit({
-        realPath: entry.realPath,
+        realPath: targetPath,
         productSpaceId: entry.project.productSpaceId,
         projectId: entry.project.projectId,
         assetId: entry.project.assetId,
@@ -248,6 +326,7 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
       rev: result.rev,
       changes: result.changes,
       notDone: result.notDone,
+      ...(entry.forkedPath !== undefined ? { forkedPath: entry.forkedPath } : {}),
     }
   }
   if (result.status === 'conflict') {
@@ -317,6 +396,13 @@ export interface FileEditAtToolFacadeInput {
     forkedPath?: string
   }) => void
   emitOpenFileInSidebar: (event: { path: string; title?: string; toolUseId?: string }) => void
+  /**
+   * POO-450 review P0: resolves the session's project LOCAL COPY dir (own
+   * territory for the write scope). Without it a project-file edit answered
+   * `blocked`/`refused:out-of-scope` — the pipeline never knew the project
+   * copies were the session's own.
+   */
+  resolveProjectLocalDir?: () => Promise<string | null>
   /** Optional lease acquire (project files only; absent = skip). */
   acquireEditLease?: AcquireEditLeaseHook
   logger?: { warn?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void }
@@ -402,14 +488,23 @@ function leaseHolderName(lease: unknown): string | undefined {
 export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): FileEditAtFacade {
   const { deps, sessionId, workspaceId, resolveTurnContext, emitFileEditEvent, emitOpenFileInSidebar } = input
 
-  const pipelineContext = (): WritePipelineContext => {
+  const pipelineContext = async (): Promise<WritePipelineContext> => {
     const turn = resolveTurnContext()
+    let projectLocalDir: string | undefined
+    if (input.resolveProjectLocalDir) {
+      try {
+        projectLocalDir = (await input.resolveProjectLocalDir()) ?? undefined
+      } catch (error) {
+        input.logger?.warn?.('[file-edit] project local dir resolution failed:', error instanceof Error ? error.message : String(error))
+      }
+    }
     return {
       workspaceId,
       sessionDir: turn.sessionDir,
       workingDirectory: turn.workingDirectory,
       sessionPermissionMode: turn.permissionMode,
       sessionId,
+      ...(projectLocalDir !== undefined ? { projectLocalDir } : {}),
       logger: {
         warn: (...args: unknown[]) => deps.platform.logger.warn?.(...args),
         error: (...args: unknown[]) => deps.platform.logger.error?.(...args),
@@ -485,20 +580,39 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
       }
 
       // ⑤ forkOnWrite: clone the named file, edit the CLONE, original
-      // untouched. The pipeline write's own pre-change snapshot records the
-      // clone as the fork's initial history entry.
+      // untouched. Review P1-6: the scope/grant verdict is checked BEFORE
+      // the clone (a refused write must not leave an orphan copy beside the
+      // file), and a CLONE FAILURE is a terminal `failed` — the old
+      // edit-in-place fallback violated 「原文件不动」.
       let targetPath = realPath
       let forkedPath: string | undefined
       if (req.forkOnWrite ?? grant.forkOnWrite) {
+        const toolCtx = await pipelineContext()
+        const described = await describeFile(realPath, toolCtx)
+        if (described.writeScope === 'blocked') {
+          const outcome: FileEditAtOutcome = { status: 'failed', reason: 'refused:out-of-scope', detail: 'the file is not writable from this session' }
+          emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+          return outcome
+        }
+        if (described.writeScope === 'external') {
+          const grantState = await checkWriteGrantFor(realPath, toolCtx)
+          if (grantState.required && !grantState.granted) {
+            const outcome: FileEditAtOutcome = { status: 'blocked', reason: 'grant-required', detail: 'the file is outside the session territory and needs the user\'s location approval' }
+            emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'blocked', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+            return outcome
+          }
+        }
         try {
           const st = statSync(realPath)
-          if (st.isFile()) {
-            forkedPath = forkPathFor(realPath)
-            copyFileSync(realPath, forkedPath)
-            targetPath = forkedPath
-          }
+          if (!st.isFile()) throw new Error('the named file is not a regular file')
+          forkedPath = forkPathFor(realPath)
+          copyFileSync(realPath, forkedPath)
+          targetPath = forkedPath
         } catch (error) {
-          input.logger?.warn?.('[file-edit] fork clone failed; editing in place:', error instanceof Error ? error.message : String(error))
+          input.logger?.warn?.('[file-edit] fork clone failed:', error instanceof Error ? error.message : String(error))
+          const outcome: FileEditAtOutcome = { status: 'failed', reason: 'fork-failed', detail: error instanceof Error ? error.message : String(error) }
+          emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+          return outcome
         }
       }
 
@@ -511,7 +625,7 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
           reason: 'ai-edit',
           origin: { kind: 'assistant', toolUseId: req.toolUseId },
         },
-        pipelineContext(),
+        await pipelineContext(),
       )
 
       if (result.status === 'conflict') {

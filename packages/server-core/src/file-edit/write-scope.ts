@@ -15,7 +15,7 @@
 import { isAbsolute, normalize } from 'path'
 import { homedir, tmpdir } from 'os'
 import { CONFIG_DIR } from '@polo-ai/shared/config'
-import { classifySinglePath, type LocalAccessScopeContext } from '@polo-ai/shared/agent/core/local-access-scope'
+import { classifySinglePathStrict, type LocalAccessScopeContext } from '@polo-ai/shared/agent/core/local-access-scope'
 
 export type FileWriteScope = 'own' | 'external' | 'blocked'
 
@@ -64,9 +64,10 @@ export function resolveWriteScope(realPath: string, ctx: WriteScopeContext = {})
 
   let result
   try {
-    result = classifySinglePath(p, ctx)
+    // The STRICT entry: a classifier internal error THROWS here (the shared
+    // read-side entry fails open; the write side must not — review P1-1).
+    result = classifySinglePathStrict(p, ctx)
   } catch {
-    // The read-side classifier fails open on error; the WRITE side must not.
     return { scope: 'blocked', reason: 'classifier-error' }
   }
   if (result.action === 'allow') return { scope: 'own' }

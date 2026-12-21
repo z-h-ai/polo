@@ -78,7 +78,9 @@ function persistToDisk(realPath: string, sets: FileEditChangeSet[]): void {
       return
     }
     const payload: PersistedChangeSets = { version: 1, sets }
-    atomicWriteFileSync(file, JSON.stringify(payload))
+    // POO-450 review P3: the mirror carries document fragments — same 0600
+    // discipline as the journal and the history store.
+    atomicWriteFileSync(file, JSON.stringify(payload), 0o600)
   } catch {
     // The mirror is best-effort; the in-memory state stays authoritative.
   }

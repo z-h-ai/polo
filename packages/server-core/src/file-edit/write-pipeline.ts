@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'crypto'
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'fs'
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { randomBytes } from 'crypto'
 import { homedir, tmpdir } from 'os'
@@ -195,38 +195,82 @@ function statOrMissing(realPath: string): { kind: 'missing' } | { kind: 'found';
 /* describe / readText                                                 */
 /* ------------------------------------------------------------------ */
 
+/** The per-file lock dir for ONE real path (writes and reads share it). */
+function lockDirFor(realPath: string): string {
+  return join(WRITE_LOCK_ROOT, `${sha256Hex(realPath)}.lock`)
+}
+
+async function withFileLock<T>(realPath: string, run: () => T): Promise<T> {
+  mkdirSync(WRITE_LOCK_ROOT, { recursive: true, mode: 0o700 })
+  const { withCrossProcessFileLockSync } = await import('@polo-ai/shared/utils')
+  return withCrossProcessFileLockSync(lockDirFor(realPath), run)
+}
+
+/**
+ * True when the thrown error is the lock manager's wait-timeout (review
+ * P1-2: map it to a STRUCTURED io-error instead of a generic throw).
+ */
+function isLockWaitTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('Timed out waiting for file transaction lock')
+}
+
 export async function describeFile(path: string, ctx: WritePipelineContext): Promise<FileDescribeResult> {
   const resolved = await resolveForRead(path, ctx)
   if (!resolved.ok) {
     return { realPath: path, kind: 'missing', sizeBytes: 0, mtimeMs: 0, textEditable: false, notEditableReason: 'missing', writeScope: 'blocked', rev: null }
   }
   const { realPath, scope } = resolved.resolved
+  // Review P1-2: the stat/hash/read sequence runs under the SAME per-file
+  // lock as writes, so a describe never straddles a rename. The lock wait
+  // only synchronizes with concurrent writers; a timeout degrades to the
+  // unlocked read (the read answer stays byte-true, just unsynchronized).
+  try {
+    return await withFileLock(realPath, () => describeUnlocked(realPath, scope.scope))
+  } catch (error) {
+    ctx.logger?.warn?.('[file-edit] describe lock wait failed; reading unlocked:', realPath, String(error))
+    return describeUnlocked(realPath, scope.scope)
+  }
+}
+
+function describeUnlocked(realPath: string, scope: 'own' | 'external' | 'blocked'): FileDescribeResult {
   const st = statOrMissing(realPath)
   if (st.kind === 'missing') {
-    return { realPath, kind: 'missing', sizeBytes: 0, mtimeMs: 0, textEditable: false, notEditableReason: 'missing', writeScope: scope.scope, rev: null }
+    return { realPath, kind: 'missing', sizeBytes: 0, mtimeMs: 0, textEditable: false, notEditableReason: 'missing', writeScope: scope, rev: null }
   }
   if (!st.regular) {
-    return { realPath, kind: 'binary', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, writeScope: scope.scope, rev: null }
+    return { realPath, kind: 'binary', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, writeScope: scope, rev: null }
   }
   const rev = sha256File(realPath)
   if (st.sizeBytes > FILE_WRITE_LIMITS.textCapBytes) {
-    return { realPath, kind: 'text', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, notEditableReason: 'too-large', writeScope: scope.scope, rev }
+    return { realPath, kind: 'text', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, notEditableReason: 'too-large', writeScope: scope, rev }
   }
   const raw = readRaw(realPath)
   if (looksBinary(raw)) {
-    return { realPath, kind: 'binary', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, notEditableReason: 'binary', writeScope: scope.scope, rev }
+    return { realPath, kind: 'binary', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, notEditableReason: 'binary', writeScope: scope, rev }
   }
   const normalized = normalizeBytes(raw)
   if (normalized === 'not-utf8') {
-    return { realPath, kind: 'binary', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, notEditableReason: 'not-utf8', writeScope: scope.scope, rev }
+    return { realPath, kind: 'binary', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: false, notEditableReason: 'not-utf8', writeScope: scope, rev }
   }
-  return { realPath, kind: 'text', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: true, writeScope: scope.scope, rev }
+  return { realPath, kind: 'text', sizeBytes: st.sizeBytes, mtimeMs: st.mtimeMs, textEditable: true, writeScope: scope, rev }
 }
 
 export async function readTextFile(path: string, ctx: WritePipelineContext): Promise<FileReadTextResult> {
   const resolved = await resolveForRead(path, ctx)
   if (!resolved.ok) return { status: 'failed', reason: resolved.refused.reason }
   const { realPath } = resolved.resolved
+  // Review P1-2: reads ride the SAME per-file lock (read queues behind an
+  // in-flight write and answers the new bytes). A lock wait-timeout degrades
+  // to the unlocked read — the structured read result has no io-error shape.
+  try {
+    return await withFileLock(realPath, () => readUnlocked(realPath))
+  } catch (error) {
+    ctx.logger?.warn?.('[file-edit] read lock wait failed; reading unlocked:', realPath, String(error))
+    return readUnlocked(realPath)
+  }
+}
+
+function readUnlocked(realPath: string): FileReadTextResult {
   const st = statOrMissing(realPath)
   if (st.kind === 'missing') return { status: 'failed', reason: 'missing' }
   if (!st.regular) return { status: 'failed', reason: 'not-regular-file' }
@@ -263,6 +307,9 @@ export interface WriteTextInput {
   bom?: boolean
   reason: 'self-save' | 'ai-edit' | 'undo' | 'restore' | 'merge' | 'revert'
   origin?: { kind: 'user' | 'assistant'; toolUseId?: string }
+  /** POO-450 review P1-11: the session the renderer writes for (the handler
+   * ctx carries none; the session grant lookup keys on this). */
+  sessionId?: string
 }
 
 export async function writeTextFile(input: WriteTextInput, ctx: WritePipelineContext): Promise<FileWriteTextResult> {
@@ -284,37 +331,29 @@ export async function writeTextFile(input: WriteTextInput, ctx: WritePipelineCon
     writeScope: scope.scope,
     origin: input.origin,
     sessionPermissionMode: ctx.sessionPermissionMode,
-    sessionId: ctx.sessionId,
+    sessionId: input.sessionId ?? ctx.sessionId,
     workspaceId: ctx.workspaceId ?? undefined,
   }
   const grant = checkWriteGrant(grantQuery)
   if (grant.required && !grant.granted) return { status: 'grant-required' }
 
-  // Current bytes (or absent) + rev.
-  let currentRaw: Buffer | null = null
-  let currentRev: string
-  if (st.kind === 'found') {
-    currentRaw = readRaw(realPath)
-    currentRev = sha256Hex(currentRaw)
-    if (input.baseRev && input.baseRev !== currentRev) {
+  // Review P1-2: the CURRENT bytes + baseRev comparison happen INSIDE the
+  // per-file lock (the old code checked outside and raced two same-rev
+  // writers into two `written`s). The body below runs under the lock.
+  return lockedWrite(realPath, ctx, (currentRaw) => {
+    const currentRev = currentRaw === null ? '' : sha256Hex(currentRaw)
+    if (input.baseRev && (currentRaw === null || input.baseRev !== currentRev)) {
       return { status: 'conflict', currentRev }
     }
-  } else {
-    currentRev = ''
-    if (input.baseRev) {
-      return { status: 'conflict', currentRev: '' }
+    const stored = normalizeBytes(currentRaw ?? Buffer.alloc(0))
+    const eol = input.eol ?? (stored === 'not-utf8' ? 'lf' : stored.eol)
+    const bom = input.bom ?? (stored === 'not-utf8' ? false : stored.bom)
+    const newRaw = denormalize(input.content, eol, bom)
+    if (newRaw.byteLength > FILE_WRITE_LIMITS.textCapBytes) {
+      return { status: 'refused', reason: 'too-large' }
     }
-  }
-
-  const stored = normalizeBytes(currentRaw ?? Buffer.alloc(0))
-  const eol = input.eol ?? (stored === 'not-utf8' ? 'lf' : stored.eol)
-  const bom = input.bom ?? (stored === 'not-utf8' ? false : stored.bom)
-  const newRaw = denormalize(input.content, eol, bom)
-  if (newRaw.byteLength > FILE_WRITE_LIMITS.textCapBytes) {
-    return { status: 'refused', reason: 'too-large' }
-  }
-
-  return lockedHistoryWrite(realPath, currentRaw, currentRev, newRaw, input, ctx)
+    return historyWriteCore(realPath, currentRaw, newRaw, input, ctx)
+  })
 }
 
 /* ------------------------------------------------------------------ */
@@ -327,14 +366,15 @@ export interface WriteBinaryInput {
   baseRev?: string
   reason: WriteTextInput['reason']
   origin?: WriteTextInput['origin']
+  sessionId?: string
 }
 
 /**
  * Same pipeline as `writeTextFile` for NON-UTF-8 payloads: identical guards,
- * identical grant gate, identical per-file lock, rev (TOCTOU) re-check,
- * history hooks and atomic rename — only the content is bytes and the size
- * cap is the engine's 100MB instead of the text 10MiB. The target must
- * exist (an engine edit edits an existing file).
+ * identical grant gate, identical per-file lock with the rev (TOCTOU)
+ * re-check INSIDE it, history hooks and atomic rename — only the content is
+ * bytes and the size cap is the engine's 100MB instead of the text 10MiB.
+ * The target must exist (an engine edit edits an existing file).
  */
 export async function writeBinaryFile(input: WriteBinaryInput, ctx: WritePipelineContext): Promise<FileWriteTextResult> {
   const resolved = await resolveForRead(input.path, ctx)
@@ -357,85 +397,132 @@ export async function writeBinaryFile(input: WriteBinaryInput, ctx: WritePipelin
     writeScope: scope.scope,
     origin: input.origin,
     sessionPermissionMode: ctx.sessionPermissionMode,
-    sessionId: ctx.sessionId,
+    sessionId: input.sessionId ?? ctx.sessionId,
     workspaceId: ctx.workspaceId ?? undefined,
   })
   if (grant.required && !grant.granted) return { status: 'grant-required' }
 
-  const currentRaw = readRaw(realPath)
-  const currentRev = sha256Hex(currentRaw)
-  if (input.baseRev && input.baseRev !== currentRev) {
-    return { status: 'conflict', currentRev }
-  }
-
-  return lockedHistoryWrite(realPath, currentRaw, currentRev, input.content, input, ctx)
+  return lockedWrite(realPath, ctx, (currentRaw) => {
+    if (currentRaw === null) return { status: 'refused', reason: 'missing' }
+    const currentRev = sha256Hex(currentRaw)
+    if (input.baseRev && input.baseRev !== currentRev) {
+      return { status: 'conflict', currentRev }
+    }
+    return historyWriteCore(realPath, currentRaw, input.content, input, ctx)
+  })
 }
 
 /**
- * The locked write core shared by text and binary paths: history ①③, temp
- * file ②, rename ④, best-effort dir fsync ⑤ — unchanged from U2.
+ * The per-file lock wrapper shared by every write: re-reads the current
+ * bytes INSIDE the lock and hands them to `body`. A lock wait-timeout maps
+ * to the structured io-error shape (errno `LOCK_TIMEOUT`) — review P1-2's
+ * 「超时映射为结构化结果」, never a generic throw across the bridge.
  */
-async function lockedHistoryWrite(
+async function lockedWrite(
+  realPath: string,
+  ctx: WritePipelineContext,
+  body: (currentRaw: Buffer | null) => FileWriteTextResult,
+): Promise<FileWriteTextResult> {
+  mkdirSync(WRITE_LOCK_ROOT, { recursive: true, mode: 0o700 })
+  const lockDir = lockDirFor(realPath)
+  const run = (): FileWriteTextResult => {
+    let currentRaw: Buffer | null = null
+    try {
+      currentRaw = readRaw(realPath)
+    } catch {
+      currentRaw = null // missing (or raced away) — the body decides
+    }
+    return body(currentRaw)
+  }
+  const { withCrossProcessFileLockSync } = await import('@polo-ai/shared/utils')
+  try {
+    return await withCrossProcessFileLockSync(lockDir, run)
+  } catch (error) {
+    if (isLockWaitTimeout(error)) {
+      ctx.logger?.error?.('[file-edit] per-file lock wait timed out:', realPath)
+      return { status: 'io-error', operation: 'write', errno: 'LOCK_TIMEOUT' }
+    }
+    ctx.logger?.error?.('[file-edit] per-file lock failed:', realPath, String(error))
+    const errno = (error as NodeJS.ErrnoException).code ?? 'LOCK_ERROR'
+    return { status: 'io-error', operation: 'write', errno }
+  }
+}
+
+/**
+ * The write core shared by text and binary paths, INSIDE the file lock:
+ * history ①③, temp file ②, rename ④, best-effort dir fsync ⑤.
+ */
+function historyWriteCore(
   realPath: string,
   currentRaw: Buffer | null,
-  currentRev: string,
   newRaw: Buffer,
   input: Pick<WriteTextInput, 'reason' | 'origin'>,
   ctx: WritePipelineContext,
-): Promise<FileWriteTextResult> {
+): FileWriteTextResult {
   const newRev = sha256Hex(newRaw)
 
   // Nothing to do: same bytes on disk, no write, no history churn.
   if (currentRaw !== null && currentRaw.equals(newRaw)) {
     const history = listFileHistory(realPath)
     const newest = history.entries[history.entries.length - 1]
-    return { status: 'written', rev: currentRev, sizeBytes: currentRaw.byteLength, historyId: newest?.id ?? null }
+    return { status: 'written', rev: sha256Hex(currentRaw), sizeBytes: currentRaw.byteLength, historyId: newest?.id ?? null }
   }
 
-  // Per-file lock: serialize with concurrent reads/writes of the same file.
-  mkdirSync(WRITE_LOCK_ROOT, { recursive: true, mode: 0o700 })
-  const lockDir = join(WRITE_LOCK_ROOT, `${sha256Hex(realPath)}.lock`)
-  const run = (): FileWriteTextResult => {
-    // ① pre-change snapshot (dedupes when the newest blob already matches).
-    if (currentRaw !== null) {
-      recordFileHistory({ realPath, content: currentRaw, reason: input.reason, origin: input.origin, toolUseId: input.origin?.toolUseId })
-    }
-    // ② temp file + fsync (same directory so rename is atomic on POSIX).
-    const tmpPath = join(dirname(realPath), `.${basename(realPath)}.polo-tmp-${randomBytes(6).toString('hex')}`)
-    let fd: number | undefined
-    try {
-      fd = openSync(tmpPath, 'wx', 0o600)
-      writeSync(fd, newRaw)
-      fsyncSync(fd)
-      closeSync(fd)
-      fd = undefined
-      // ③ new-content history entry (before rename — a crash between ③ and
-      // ④ leaves the interrupted content recoverable from history).
-      const history = recordFileHistory({ realPath, content: newRaw, reason: input.reason, origin: input.origin, toolUseId: input.origin?.toolUseId })
-      // ④ rename over the target.
-      renameSync(tmpPath, realPath)
-      // ⑤ best-effort directory fsync.
-      try {
-        const dirFd = opendirSync(dirname(realPath))
-        dirFd.closeSync()
-      } catch {
-        /* best effort */
-      }
-      consumeOnceGrant(realPath)
-      return { status: 'written', rev: newRev, sizeBytes: newRaw.byteLength, historyId: history.id }
-    } catch (error) {
-      if (fd !== undefined) {
-        try { closeSync(fd) } catch { /* already closed */ }
-      }
-      try { unlinkSync(tmpPath) } catch { /* best effort */ }
-      const errno = (error as NodeJS.ErrnoException).code ?? null
-      ctx.logger?.error?.('[file-edit] write failed:', realPath, String(error))
-      return { status: 'io-error', operation: 'write', errno }
-    }
+  // ① pre-change snapshot (dedupes when the newest blob already matches).
+  // Review P3: the FIRST snapshot of a file is marked as the file's
+  // 「initial」 state (the entry's `initial` key — the renderer's per-reason
+  // label table is exhaustive over `reason`, so the marker rides its own
+  // key; the reason stays the write's own).
+  if (currentRaw !== null) {
+    const firstSnapshot = listFileHistory(realPath).entries.length === 0
+    recordFileHistory({ realPath, content: currentRaw, reason: input.reason, initial: firstSnapshot || undefined, origin: input.origin, toolUseId: input.origin?.toolUseId })
   }
-  const { withCrossProcessFileLockSync } = await import('@polo-ai/shared/utils')
-  return withCrossProcessFileLockSync(lockDir, run)
+  // ② temp file + fsync (same directory so rename is atomic on POSIX).
+  // Review P3: the target's existing mode is PRESERVED (a 644 script keeps
+  // its executable bit); 0o600 only when there is no mode to keep (the
+  // shared atomicWriteFileSync is the precedent).
+  let previousMode: number | undefined
+  try {
+    previousMode = statSync(realPath).mode & 0o777
+  } catch {
+    previousMode = undefined
+  }
+  const tmpPath = join(dirname(realPath), `.${basename(realPath)}.polo-tmp-${randomBytes(6).toString('hex')}`)
+  let fd: number | undefined
+  try {
+    fd = openSync(tmpPath, 'wx', previousMode ?? 0o600)
+    writeSync(fd, newRaw)
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    // ③ new-content history entry (before rename — a crash between ③ and
+    // ④ leaves the interrupted content recoverable from history).
+    const history = recordFileHistory({ realPath, content: newRaw, reason: input.reason, origin: input.origin, toolUseId: input.origin?.toolUseId })
+    // ④ rename over the target.
+    renameSync(tmpPath, realPath)
+    if (previousMode !== undefined) {
+      try { chmodSync(realPath, previousMode) } catch { /* best effort */ }
+    }
+    // ⑤ best-effort directory fsync.
+    try {
+      const dirFd = opendirSync(dirname(realPath))
+      dirFd.closeSync()
+    } catch {
+      /* best effort */
+    }
+    consumeOnceGrant(realPath)
+    return { status: 'written', rev: newRev, sizeBytes: newRaw.byteLength, historyId: history.id }
+  } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* already closed */ }
+    }
+    try { unlinkSync(tmpPath) } catch { /* best effort */ }
+    const errno = (error as NodeJS.ErrnoException).code ?? null
+    ctx.logger?.error?.('[file-edit] write failed:', realPath, String(error))
+    return { status: 'io-error', operation: 'write', errno }
+  }
 }
+
 
 /* ------------------------------------------------------------------ */
 /* history ops                                                         */
@@ -498,14 +585,14 @@ export function readHistoryEntry(path: string, id: string): FileHistoryReadResul
 /* grants                                                              */
 /* ------------------------------------------------------------------ */
 
-export async function checkWriteGrantFor(path: string, ctx: WritePipelineContext): Promise<FileWriteGrantCheckResult> {
+export async function checkWriteGrantFor(path: string, ctx: WritePipelineContext, sessionId?: string): Promise<FileWriteGrantCheckResult> {
   const resolved = await resolveForRead(path, ctx)
   if (!resolved.ok) return { required: false, granted: false, writeScope: 'blocked' }
   const grant = checkWriteGrant({
     realPath: resolved.resolved.realPath,
     writeScope: resolved.resolved.scope.scope,
     origin: { kind: 'user' },
-    sessionId: ctx.sessionId,
+    sessionId: sessionId ?? ctx.sessionId,
     workspaceId: ctx.workspaceId ?? undefined,
   })
   return { required: grant.required, granted: grant.granted, writeScope: resolved.resolved.scope.scope }
@@ -558,7 +645,7 @@ export async function dispatchFileEdit(request: FileEditRequest, ctx: WritePipel
     }
     case 'writeGrant': {
       if (request.action === 'check') {
-        return { op: 'writeGrant', result: await checkWriteGrantFor(request.path, ctx) }
+        return { op: 'writeGrant', result: await checkWriteGrantFor(request.path, ctx, request.sessionId) }
       }
       return { op: 'writeGrant', result: await grantWriteFor(request, ctx) }
     }

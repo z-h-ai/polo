@@ -13,6 +13,7 @@ import {
 } from '@polo-ai/shared/protocol'
 import { dispatchFileEdit, writeTextFile, type WritePipelineContext } from '../../file-edit/write-pipeline'
 import { publishProjectFileEdit, syncPendingUploads } from '../../file-edit/project-sync'
+import { findProjectLocalDirByLocalPath } from '../../project-context/local-files'
 import { getWorkspaceAllowedDirs } from '../utils'
 
 export const HANDLED_CHANNELS = [
@@ -26,7 +27,7 @@ export function registerFileEditHandlers(server: RpcServer, deps: HandlerDeps): 
     if (!parsed.success) {
       throw new Error('invalid file:writeText input')
     }
-    const pipelineCtx = await pipelineContext(ctx.workspaceId, deps)
+    const pipelineCtx = await pipelineContext(ctx.workspaceId, deps, parsed.data.path)
     return writeTextFile(parsed.data, pipelineCtx)
   })
 
@@ -40,7 +41,7 @@ export function registerFileEditHandlers(server: RpcServer, deps: HandlerDeps): 
     if (parsed.data.op === 'syncPending') {
       return dispatchSyncPending(parsed.data, deps, ctx)
     }
-    const pipelineCtx = await pipelineContext(ctx.workspaceId, deps)
+    const pipelineCtx = await pipelineContext(ctx.workspaceId, deps, 'path' in parsed.data ? parsed.data.path : undefined)
     return dispatchFileEdit(parsed.data, pipelineCtx)
   })
 }
@@ -87,17 +88,30 @@ async function dispatchSyncPending(
 
 /**
  * Territory + session inputs for the scope decision. The session dir and
- * permission mode arrive with U6/U7 wiring; today the workspace root is the
- * one own-territory input the transport already knows.
+ * permission mode arrive with the U6/U7 tool path; the IPC path knows only
+ * the workspace — so for a path-bearing request the PROJECT's local copy
+ * dir is reverse-looked-up from the registries (review P0: project local
+ * copies are own territory; without this every project-file write answered
+ * `blocked`/`refused:out-of-scope`).
  */
 async function pipelineContext(
   workspaceId: string | null | undefined,
   deps: HandlerDeps,
+  forPath?: string,
 ): Promise<WritePipelineContext> {
   const allowed = getWorkspaceAllowedDirs(workspaceId ?? undefined)
+  let projectLocalDir: string | undefined
+  if (forPath) {
+    try {
+      projectLocalDir = (await findProjectLocalDirByLocalPath(forPath)) ?? undefined
+    } catch (error) {
+      deps.platform.logger.warn?.('[file-edit] project local dir reverse lookup failed:', error instanceof Error ? error.message : String(error))
+    }
+  }
   return {
     workspaceId,
     workspaceDir: allowed[0],
+    ...(projectLocalDir !== undefined ? { projectLocalDir } : {}),
     logger: {
       warn: (...args: unknown[]) => deps.platform.logger.warn?.(...args),
       error: (...args: unknown[]) => deps.platform.logger.error?.(...args),

@@ -942,6 +942,53 @@ export async function findProjectFileByLocalPath(input: {
 }
 
 /**
+ * POO-450 review P0 (IPC write path): the project local dir a local path
+ * belongs to, decided by SCANNING the registries — the own-territory input
+ * for `file:writeText` / `file:edit` requests that carry no project
+ * identity (the handler ctx knows only the workspace). The directory
+ * containment caliber matches the placement flow: the target must resolve
+ * inside the registered project folder (realpath — a planted symlink
+ * cannot hide). `null` when no registry claims the path.
+ */
+export async function findProjectLocalDirByLocalPath(localPath: string): Promise<string | null> {
+  let target: string
+  try {
+    target = await realpath(localPath)
+  } catch {
+    target = path.resolve(localPath)
+  }
+  let entries: string[]
+  try {
+    entries = await readdir(registryDir())
+  } catch {
+    return null
+  }
+  const root = await projectFilesRoot()
+  for (const entry of entries) {
+    if (!entry.endsWith('.json') || entry.startsWith('.')) continue
+    // registryFilePathFor re-sanitizes, so the basename reads back the same
+    // file it was written from.
+    const registry = await readRegistry(entry.slice(0, -'.json'.length))
+    if (!registry.spaceFolder) continue
+    for (const project of Object.values(registry.projects)) {
+      if (!project.folder) continue
+      const projectFolder = path.join(root, registry.spaceFolder, project.folder)
+      let projectFolderReal: string
+      try {
+        projectFolderReal = await realpath(projectFolder)
+      } catch {
+        projectFolderReal = path.resolve(projectFolder)
+      }
+      const withSep = projectFolderReal.endsWith(path.sep) ? projectFolderReal : projectFolderReal + path.sep
+      if (target === projectFolderReal || target.startsWith(withSep)) {
+        return projectFolderReal
+      }
+    }
+  }
+  return null
+}
+
+/**
  * POO-385: the trusted project name for one (productSpaceId, projectId) —
  * the FIRST non-blank `projectContext.name` among the session manager's
  * sessions bound to that pair. '' when none carries one (the register flow

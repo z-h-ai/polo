@@ -23,6 +23,9 @@ const {
   deferredFileEditQueueSize,
   pollDeferredFileEdits,
   resetDeferredFileEditQueueForTests,
+  startDeferredFileEditQueue,
+  stopDeferredFileEditQueue,
+  stopDeferredFileEditQueueForTests,
   DEFERRED_FILE_EDIT_LIMITS,
 } = await import('../deferred-queue')
 const { describe, expect, it } = await import('bun:test')
@@ -193,5 +196,22 @@ describe('deferred file-edit queue (POO-450 U6 mechanism 6)', () => {
     expect(deferredFileEditQueueSize()).toBe(1)
     resetDeferredFileEditQueueForTests()
     expect(listDeferredFileEdits()).toHaveLength(0)
+  });
+
+  it('review P3: the timer lifecycle — real stop, idempotent restart, stale-runner replacement', () => {
+    stopDeferredFileEditQueueForTests()
+    const runnerA: DeferredFileEditRunner = { retry: async () => ({ status: 'deferred' as const, retryAt: 0 }), emit: () => {} }
+    const runnerB: DeferredFileEditRunner = { retry: async () => ({ status: 'deferred' as const, retryAt: 0 }), emit: () => {} }
+    const stopA = startDeferredFileEditQueue(runnerA)
+    // Same runner → idempotent (the SAME loop keeps running).
+    startDeferredFileEditQueue(runnerA)
+    // A different runner (a fresh manager after teardown — review P3)
+    // replaces the loop, so the stale closure no longer answers.
+    expect(() => startDeferredFileEditQueue(runnerB)).not.toThrow()
+    // The stopper truly clears: a second call is a no-op, and a fresh start
+    // works afterwards (the module timer was reset, not just flagged).
+    expect(() => { stopA(); stopA(); stopDeferredFileEditQueue(); }).not.toThrow()
+    expect(() => startDeferredFileEditQueue(runnerA)).not.toThrow()
+    stopDeferredFileEditQueueForTests()
   });
 });

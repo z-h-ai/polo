@@ -3607,10 +3607,49 @@ export class SessionManager implements ISessionManager {
   private deferredFileEditQueueStarted = false
 
   /**
+   * POO-450 (U6, mechanism 6) + review P1-6: the shared edit-lease acquire
+   * used by BOTH the live tool facade and the courtesy-queue retry —
+   * held-by-other → the caller waits; unavailable/forbidden DEGRADES to
+   * proceeding (UEE-34 — a lease we cannot see never blocks editing).
+   */
+  private async acquireProjectEditLeaseFor(
+    workspaceId: string,
+    project: { productSpaceId: string; projectId: string; assetId: string },
+  ): Promise<{ status: 'held' } | { status: 'held-by-other'; holderName?: string } | { status: 'proceed-anyway' }> {
+    const deps = this.projectContextFacadeDeps
+    if (!deps) return { status: 'proceed-anyway' }
+    try {
+      const result = await pcEditLease(deps, facadeFileEditRequestContext(workspaceId), {
+        workspaceId,
+        productSpaceId: project.productSpaceId,
+        projectId: project.projectId,
+        assetId: project.assetId,
+        op: 'acquire',
+      }) as { status?: string; lease?: unknown } | undefined
+      if (result?.status === 'held') return { status: 'held' }
+      if (result?.status === 'held-by-other') {
+        const lease = result.lease as { holderDisplayName?: unknown; holderDeviceName?: unknown } | null | undefined
+        const holderName = typeof lease?.holderDisplayName === 'string' && lease.holderDisplayName.length > 0
+          ? lease.holderDisplayName
+          : typeof lease?.holderDeviceName === 'string' && lease.holderDeviceName.length > 0
+            ? lease.holderDeviceName
+            : undefined
+        return { status: 'held-by-other', ...(holderName !== undefined ? { holderName } : {}) }
+      }
+      return { status: 'proceed-anyway' }
+    } catch {
+      return { status: 'proceed-anyway' }
+    }
+  }
+
+  /**
    * POO-450 (U6, mechanism 6): start the 60s retry loop for deferred
    * (courtesy) file edits — idempotent. The retry re-runs the U4/U2
    * dispatcher WITHOUT a baseRev (拉最新 revision 后重跑); the queue owns
    * the 2h patience and the appliedAfterWait / lease-timeout emissions.
+   * Review P1-6: the retry now ALSO re-acquires the lease (held-by-other
+   * keeps waiting), re-checks safe mode + the managers-policy verdict, and
+   * resolves the session's project local dir like the live path.
    */
   private ensureDeferredFileEditQueueStarted(): void {
     if (this.deferredFileEditQueueStarted) return
@@ -3624,6 +3663,12 @@ export class SessionManager implements ISessionManager {
           // the assistant's deferred answer).
           return { status: 'failed', reason: 'session-gone' }
         }
+        let projectLocalDir: string | undefined
+        try {
+          projectLocalDir = (await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)) ?? undefined
+        } catch {
+          projectLocalDir = undefined
+        }
         return await runDeferredFileEditRetry({
           deps: this.projectContextFacadeDeps!,
           pipelineContext: {
@@ -3632,9 +3677,17 @@ export class SessionManager implements ISessionManager {
             ...(managed.workingDirectory ? { workingDirectory: managed.workingDirectory } : {}),
             sessionPermissionMode: managed.permissionMode ?? 'allow-all',
             sessionId: managed.id,
+            ...(projectLocalDir !== undefined ? { projectLocalDir } : {}),
           },
           requestContext: facadeFileEditRequestContext(entry.workspaceId),
           entry,
+          acquireEditLease: ({ productSpaceId, projectId, assetId }) =>
+            this.acquireProjectEditLeaseFor(entry.workspaceId, { productSpaceId, projectId, assetId }),
+          projectFilesWritable: managed.turnProjectFilesWritable !== false,
+          logger: {
+            warn: (...args: unknown[]) => this.projectContextFacadeDeps!.platform.logger.warn?.(...args),
+            error: (...args: unknown[]) => this.projectContextFacadeDeps!.platform.logger.error?.(...args),
+          },
         })
       },
       emit: (entry, outcome) => {
@@ -3653,6 +3706,7 @@ export class SessionManager implements ISessionManager {
           ...(entry.note !== undefined ? { note: entry.note } : {}),
           ...(entry.needsReply !== undefined ? { needsReply: entry.needsReply } : {}),
           ...(outcome.appliedAfterWait ? { appliedAfterWait: true } : {}),
+          ...(('forkedPath' in outcome && outcome.forkedPath !== undefined) ? { forkedPath: outcome.forkedPath } : {}),
         }, entry.workspaceId)
       },
     })
@@ -8202,6 +8256,10 @@ export class SessionManager implements ISessionManager {
                   projectFilesWritable: managed.turnProjectFilesWritable !== false,
                   turnGeneration: managed.processingGeneration,
                 }),
+                // POO-450 review P0: the session's own project local copy
+                // dir is OWN TERRITORY for the write scope — without it the
+                // pipeline refused every project-file edit outright.
+                resolveProjectLocalDir: () => resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId),
                 emitFileEditEvent: (event) => {
                   if (this.sessions.get(managed.id) !== managed) return
                   this.sendEvent({
@@ -8223,30 +8281,8 @@ export class SessionManager implements ISessionManager {
                 // tool answers `deferred(heldBy)` and the courtesy queue
                 // takes over; unavailable/forbidden DEGRADES to proceeding
                 // (UEE-34 — a lease we cannot see never blocks editing).
-                acquireEditLease: async ({ productSpaceId, projectId, assetId }) => {
-                  try {
-                    const result = await pcEditLease(this.projectContextFacadeDeps!, facadeFileEditRequestContext(managed.workspace.id), {
-                      workspaceId: managed.workspace.id,
-                      productSpaceId,
-                      projectId,
-                      assetId,
-                      op: 'acquire',
-                    }) as { status?: string; lease?: unknown } | undefined
-                    if (result?.status === 'held') return { status: 'held' }
-                    if (result?.status === 'held-by-other') {
-                      const lease = result.lease as { holderDisplayName?: unknown; holderDeviceName?: unknown } | null | undefined
-                      const holderName = typeof lease?.holderDisplayName === 'string' && lease.holderDisplayName.length > 0
-                        ? lease.holderDisplayName
-                        : typeof lease?.holderDeviceName === 'string' && lease.holderDeviceName.length > 0
-                          ? lease.holderDeviceName
-                          : undefined
-                      return { status: 'held-by-other', ...(holderName !== undefined ? { holderName } : {}) }
-                    }
-                    return { status: 'proceed-anyway' }
-                  } catch {
-                    return { status: 'proceed-anyway' }
-                  }
-                },
+                acquireEditLease: ({ productSpaceId, projectId, assetId }) =>
+                  this.acquireProjectEditLeaseFor(managed.workspace.id, { productSpaceId, projectId, assetId }),
               })
             },
           }
