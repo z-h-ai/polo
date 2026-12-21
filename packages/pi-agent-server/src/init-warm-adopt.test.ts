@@ -99,6 +99,78 @@ async function initAndWaitForReady(spawnCwd: string, spawnSessionPath: string, p
   }
 }
 
+/**
+ * POO-438 (re-review must-fix 4): a failed chdir is FATAL for the child
+ * (session-server handleInit: process.exit(1)) — the child must exit
+ * non-zero and must never answer `ready` (which would strand a running
+ * subprocess on the wrong working directory). Returns the raw exit code;
+ * throws as soon as the child writes ANY stdout line (the mutant keeps
+ * running and answers ready).
+ */
+async function initAndWaitForFatalExit(spawnCwd: string, probeLog: string): Promise<number> {
+  const proc = Bun.spawn({
+    cmd: [process.execPath, WRAPPER_ENTRY],
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: { ...process.env, POLO_WARM_ADOPT_PROBE_LOG: probeLog },
+  })
+  // Line-oriented stdout reader: a surviving (mutant) child that answers
+  // `ready` must fail the race IMMEDIATELY, not at stream EOF. The child is
+  // killed in the finally below — never await its stderr here, it only
+  // closes when the child does.
+  const reader = proc.stdout.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const firstStdoutLine = async (): Promise<{ kind: 'stdout'; text: string }> => {
+    for (;;) {
+      const newlineIndex = buffer.indexOf('\n')
+      if (newlineIndex >= 0) {
+        const line = buffer.slice(0, newlineIndex).trim()
+        buffer = buffer.slice(newlineIndex + 1)
+        if (line) return { kind: 'stdout', text: line }
+        continue
+      }
+      const { value, done } = await reader.read()
+      if (done) return { kind: 'stdout', text: '' }
+      buffer += decoder.decode(value, { stream: true })
+    }
+  }
+
+  const exitOutcome = proc.exited.then(code => ({ kind: 'exit' as const, code }))
+
+  try {
+    proc.stdin.write(JSON.stringify({
+      type: 'init',
+      apiKey: '',
+      model: '',
+      cwd: spawnCwd,
+      sessionPath: '',
+      sessionId: 'warm-adopt-unit',
+      workspaceRootPath: spawnCwd,
+      workingDirectory: spawnCwd,
+    }) + '\n')
+    await proc.stdin.flush()
+
+    const outcome = await Promise.race([exitOutcome, firstStdoutLine()])
+    if (outcome.kind === 'stdout') {
+      if (outcome.text.trim()) {
+        // The child survived the failed chdir and answered on stdout — the
+        // pinned "fatal for this child" behaviour is gone (the mutant).
+        throw new Error(
+          `child kept running after the failed chdir and wrote stdout (${JSON.stringify(outcome.text)}) — never exited`,
+        )
+      }
+      // stdout closed with nothing written — the child is exiting; read its code.
+      return (await exitOutcome).code
+    }
+    return outcome.code
+  } finally {
+    proc.kill()
+    try { await proc.stdin.end() } catch { /* already closed */ }
+  }
+}
+
 describe('POO-438: init re-binds an adopted subprocess to the real session', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'polo-warm-adopt-'))
   const probeLog = join(scratch, 'probe.jsonl')
@@ -122,5 +194,25 @@ describe('POO-438: init re-binds an adopted subprocess to the real session', () 
     // session directory (the warm child had none — POLO_AI_SESSION_DIR is
     // deliberately absent from the prewarm env).
     expect(probe.sessionDirs).toEqual([adoptSessionPath])
+  })
+
+  // POO-438 (re-review must-fix 4): a failed chdir is a HANDSHAKE FAILURE —
+  // the child exits non-zero and never answers `ready`, so the parent's
+  // handshake rejects and kills this child instead of continuing on the
+  // wrong working directory.
+  it('init with a NON-EXISTENT cwd exits the child non-zero and never sends ready', async () => {
+    const fatalProbe = join(scratch, 'probe-chdir-fatal.jsonl')
+    const vanishedCwd = join(scratch, 'vanished-cwd')
+    // Deliberately NOT created — the init chdir must fail with ENOENT.
+    expect(existsSync(vanishedCwd)).toBe(false)
+
+    const exitCode = await initAndWaitForFatalExit(vanishedCwd, fatalProbe)
+    // Fatal: a non-zero exit (the child never survives the failed chdir).
+    expect(exitCode).not.toBe(0)
+    // And the session-dir bridge never ran either — no init side effects
+    // after the failure point (the probe stays empty apart from the chdir
+    // attempt itself, which the wrapper logs BEFORE the call throws).
+    const probe = readProbeLog(fatalProbe)
+    expect(probe.sessionDirs).toEqual([])
   })
 })
