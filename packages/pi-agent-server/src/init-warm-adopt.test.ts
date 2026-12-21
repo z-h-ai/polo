@@ -183,6 +183,11 @@ describe('POO-438: init re-binds an adopted subprocess to the real session', () 
     rmSync(scratch, { recursive: true, force: true })
   })
 
+  // Real Bun subprocess starts are environment-sensitive: bun's default 5s
+  // per-test budget is tighter than the harness's own internal 30s ready
+  // race, so the per-test override (45s) must leave that internal bound
+  // authoritative — a genuine wedge fails with its diagnostic, not a generic
+  // bun timeout.
   it('init switches the subprocess cwd AND redirects the interceptor session dir', async () => {
     await initAndWaitForReady(adoptCwd, adoptSessionPath, probeLog)
 
@@ -194,7 +199,7 @@ describe('POO-438: init re-binds an adopted subprocess to the real session', () 
     // session directory (the warm child had none — POLO_AI_SESSION_DIR is
     // deliberately absent from the prewarm env).
     expect(probe.sessionDirs).toEqual([adoptSessionPath])
-  })
+  }, 45_000)
 
   // POO-438 (re-review must-fix 4): a failed chdir is a HANDSHAKE FAILURE —
   // the child exits non-zero and never answers `ready`, so the parent's
@@ -214,5 +219,5 @@ describe('POO-438: init re-binds an adopted subprocess to the real session', () 
     // attempt itself, which the wrapper logs BEFORE the call throws).
     const probe = readProbeLog(fatalProbe)
     expect(probe.sessionDirs).toEqual([])
-  })
+  }, 45_000)
 })
