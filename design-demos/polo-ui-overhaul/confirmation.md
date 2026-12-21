@@ -381,3 +381,32 @@ project-context 30 文件 322 pass（ProjectFileLibrary.interaction 在批量
 连跑时出现一次失败，独立复跑与串行三连跑均 0 fail，判为并发环境抖动，
 建议验收泳道关注）；守卫 2（空表 2 断言）。文件/浏览器/来源/成员面板与
 右侧栏平涂细边的真机图（UIO2-04）留隔离实例验收。
+
+## U6 · 体验项（2026-12-21，D6 六处 + 七语言）
+
+按 U0 复核结论（本文件 U0 节）只修渲染层展示标签，排除规则严格执行：
+`**Follow-ups**`（ChatDisplay.follow-ups.ts 落盘标记）与 `Permission denied
+by user.`（pi-agent.ts 拒绝理由）未碰；`ChatDisplay.tsx:992` Branch of …
+（POO-179 落盘会话元数据，修正节列了它与自身规则冲突）**未改，待裁**。
+
+实际修 6 处：
+1. SendToWorkspaceDialog「Cancel」→ `t('common.cancel')`（复用既有键）；
+2. TransferButton「Send / Sending...」→ `sendToWorkspace.sendButton /
+   sendingButton`（新键；TransferButton 是独立组件，补 `useTranslation`——
+   首轮实现漏了它被 typecheck 抓住，修复后重跑全链绿）；
+3. ChatDisplay 压缩横线标签「Conversation Compacted」→
+   `chat.compactedLabel`（新键；落盘的 compaction_complete statusType 未动）；
+4. CodeBlock 代码块语言标签「plain text」→ `chat.codeBlockPlainText`（新键；
+   修正节曾误记「HEAD 未查到」）；
+5. SessionItem 平台徽章提示「Connected to …」→ `session.connectedTo`
+   （新键，pill.label 作 {{platform}} 插值；SessionItem 补 `useTranslation`）；
+6. SessionItem 搜索计数提示「Matches found (…)」→ `session.matchesFoundHint`
+   （新键，next/prev 快捷键插值）。
+
+**i18n**：6 个新键 × 7 语言（en/zh-Hans/ja/de/es/hu/pl）全部补齐；三项检查
+过（parity 4429 键 × 6 翻译语言、sorted、coverage）。中文界面下六处均显
+中文（UIO2-14 的静态面；真机截图留验收）。
+
+**再生与验证**：七步链 + typecheck:all + lint + i18n 三项（严格管道退出码）
+全 OK；定向测试：turn-details-localization 6、markdown 全目录 225、
+ChatDisplay follow-ups/jump-to-latest/source-url-routing 各 13 全绿。

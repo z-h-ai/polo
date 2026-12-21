@@ -3230,7 +3230,8 @@ function MessageBubble({
         <div className="flex items-center gap-3 my-12 px-3">
           <div className="flex-1 h-px bg-border" />
           <span className="text-sm text-muted-foreground/70 select-none">
-            Conversation Compacted
+            {/* POO-452 B2 (D6): 渲染层展示标签接 i18n（DEV-15）；落盘标记未动 */}
+            {t('chat.compactedLabel')}
           </span>
           <div className="flex-1 h-px bg-border" />
         </div>

@@ -240,7 +240,8 @@ export function SendToWorkspaceDialog({
             onClick={() => onOpenChange(false)}
             disabled={isTransferring}
           >
-            Cancel
+            {/* POO-452 B2 (D6): 写死英文标签接 i18n（BUG-035） */}
+            {t('common.cancel')}
           </Button>
           <TransferButton
             onClick={handleTransfer}
@@ -261,6 +262,7 @@ function TransferButton({ onClick, disabled, isTransferring, progress }: {
   isTransferring: boolean
   progress: number
 }) {
+  const { t } = useTranslation()
   const wrapperRef = useRef<HTMLDivElement>(null)
   const rectRef = useRef<SVGRectElement>(null)
   const [perim, setPerim] = useState(0)
@@ -274,7 +276,8 @@ function TransferButton({ onClick, disabled, isTransferring, progress }: {
   return (
     <div ref={wrapperRef} className="relative">
       <Button onClick={onClick} disabled={disabled}>
-        {isTransferring ? 'Sending...' : 'Send'}
+        {/* POO-452 B2 (D6): 写死英文标签接 i18n（BUG-035） */}
+        {isTransferring ? t('sendToWorkspace.sendingButton') : t('sendToWorkspace.sendButton')}
       </Button>
       {isTransferring && (
         <svg
