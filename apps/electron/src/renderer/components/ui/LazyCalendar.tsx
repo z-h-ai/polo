@@ -32,11 +32,11 @@ function CalendarPlaceholder({ className }: { className?: string }) {
       aria-hidden="true"
     >
       <div className="flex flex-col gap-2">
-        <div className="h-8 rounded-[5px] bg-muted/50 animate-pulse" />
+        <div className="h-8 rounded-md bg-muted/50 animate-pulse" />
         {[0, 1, 2, 3, 4].map((row) => (
           <div key={row} className="flex gap-1">
             {Array.from({ length: 7 }, (_, day) => (
-              <div key={day} className="h-8 flex-1 rounded-[5px] bg-muted/40 animate-pulse" />
+              <div key={day} className="h-8 flex-1 rounded-md bg-muted/40 animate-pulse" />
             ))}
           </div>
         ))}

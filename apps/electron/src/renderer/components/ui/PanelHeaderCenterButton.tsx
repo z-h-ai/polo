@@ -19,7 +19,7 @@ export const PanelHeaderCenterButton = forwardRef<HTMLButtonElement, PanelHeader
         aria-label={props['aria-label'] ?? tooltip}
         className={cn(
           "panel-header-btn inline-flex items-center justify-center",
-          "p-1.5 shrink-0 rounded-[6px] titlebar-no-drag",
+          "p-1.5 shrink-0 rounded-md titlebar-no-drag",
           "bg-transparent text-muted-foreground",
           "hover:bg-foreground/[0.045] hover:text-foreground hover:shadow-minimal",
           "data-[state=open]:bg-foreground/[0.045] data-[state=open]:text-foreground data-[state=open]:shadow-minimal",

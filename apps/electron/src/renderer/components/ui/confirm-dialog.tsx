@@ -125,7 +125,7 @@ export function ConfirmDialog({
         {errorText && (
           <div
             data-testid="confirm-dialog-error"
-            className="mt-2 flex items-start gap-1.5 rounded-[6px] bg-destructive/10 px-2 py-1.5 text-[14px] leading-4 text-destructive"
+            className="mt-2 flex items-start gap-1.5 rounded-md bg-destructive/10 px-2 py-1.5 text-[14px] leading-4 text-destructive"
           >
             <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 break-words">{errorText}</span>

@@ -314,3 +314,23 @@ GitHub API Linear、repo chip、发送键）浅深两态平涂细线正常（UIO
 **再生与验证**：七步链全 exit 0（快照 6c37d8f88，44 场景）；typecheck:all
 exit 0；定向测试：input 65、AttachmentPreview 4+3、ActiveOptionBadges 8、
 守卫 2（豁免表 76 断言）。lint/i18n 见提交前最后一轮全量。
+
+## U3 · 消息流与状态（2026-12-21）
+
+**改动**：ChatDisplay 6 处、AuthRequestCard 2 处、ChatPage:766 1 处、C/ui/**
+27 文件 62 处 `rounded-[Npx]` → 刻度类（共 71 处）；双线 2 处去描边类——
+ChatDisplay:2321「跳到最新」按钮去 `border border-border/60` 与
+`hover:border-border`（保留 shadow-tinted 细线）、:2389 出错气泡去
+`border border-destructive/20`（保留 destructive 色 shadow-tinted）。
+修正节计数勘误核实：ChatDisplay 圆角实为 6 处（非 7）。:2437/:3261 是纯
+border 无 shadow（唯一分隔线），保留不动。守卫豁免表删 U3 块（31 行，表剩
+U4/U5 组）。
+
+**出图**：本单元 Plan 未要求出图；AuthRequestCard 四态（UIO2-07）与出错/
+加载失败/信息气泡（UIO2-06）的真机验收留 acceptance（基线无授权卡场景，
+出错/信息气泡需真实会话状态）。
+
+**再生与验证**：七步链全 exit 0（快照 81d94ab17）；typecheck:all exit 0；
+lint exit 0；i18n 三项 OK；定向测试：ChatDisplay 七个测试文件 51 pass、
+ChatPage 两个 23 pass、client-workbench-style 4 pass、ChatInputZone
+sync-banner 4 pass、守卫 2（豁免表 46 断言）。
