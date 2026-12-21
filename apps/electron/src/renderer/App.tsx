@@ -2769,6 +2769,13 @@ export default function App() {
     window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', workspaceId: windowWorkspaceId ?? '' })
   }, [updateSessionById, windowWorkspaceId])
 
+  // [leak fix] the chat view left (ChatPage unmounted: back to the session
+  // list, panel closed). Nothing else tells the main process the user moved
+  // off this session, so its agent runtime would stay pinned as "viewing".
+  const handleClearActiveViewingSession = useCallback((sessionId: string) => {
+    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', workspaceId: windowWorkspaceId ?? '' })
+  }, [windowWorkspaceId])
+
   const handleMarkSessionRead = useCallback((sessionId: string) => {
     // Update hasUnread flag (primary source of truth for NEW badge)
     // Also update lastReadMessageId for backwards compatibility
@@ -4224,6 +4231,7 @@ export default function App() {
     onMarkSessionRead: handleMarkSessionRead,
     onMarkSessionUnread: handleMarkSessionUnread,
     onSetActiveViewingSession: handleSetActiveViewingSession,
+    onClearActiveViewingSession: handleClearActiveViewingSession,
     onSessionStatusChange: handleSessionStatusChange,
     onDeleteSession: handleDeleteSession,
     onRespondToPermission: handleRespondToPermission,
@@ -4295,6 +4303,7 @@ export default function App() {
     handleMarkSessionRead,
     handleMarkSessionUnread,
     handleSetActiveViewingSession,
+    handleClearActiveViewingSession,
     handleSessionStatusChange,
     handleDeleteSession,
     handleRespondToPermission,

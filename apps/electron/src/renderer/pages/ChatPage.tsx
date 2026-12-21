@@ -112,6 +112,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     onMarkSessionRead,
     onMarkSessionUnread,
     onSetActiveViewingSession,
+    onClearActiveViewingSession,
     getDraft,
     hydrateDraftAttachments,
     onInputChange,
@@ -269,6 +270,22 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.id, isWindowFocused, isFocusedPanel, onSetActiveViewingSession])
+
+  // [leak fix] Leaving the chat view (back to the session list, panel closed)
+  // unmounts ChatPage WITHOUT emitting setActiveViewing for a new session, so
+  // the main process would keep this session pinned as "viewing" forever.
+  // Emit the leave boundary exactly once per unmount (switching to another
+  // session emits setActiveViewing for the NEW id — this cleanup does not run
+  // for dep changes; the ref carries the id being left).
+  const leavingSessionIdRef = React.useRef<string | null>(null)
+  leavingSessionIdRef.current = session?.id ?? null
+  React.useEffect(() => {
+    return () => {
+      const leftSessionId = leavingSessionIdRef.current
+      if (leftSessionId) onClearActiveViewingSession(leftSessionId)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Get pending permission and credential for this session
   const pendingPermission = usePendingPermission(sessionId)

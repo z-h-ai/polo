@@ -196,6 +196,8 @@ export interface AppShellContextType {
   onMarkSessionUnread: (sessionId: string) => void
   /** Track which session user is viewing (for unread state machine) */
   onSetActiveViewingSession: (sessionId: string) => void
+  /** Chat view left (ChatPage unmounted) — drops active-viewing + hands the runtime back */
+  onClearActiveViewingSession: (sessionId: string) => void
   onSessionStatusChange: (sessionId: string, state: SessionStatus) => void
   onDeleteSession: (sessionId: string, skipConfirmation?: boolean) => Promise<boolean>
 

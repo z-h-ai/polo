@@ -43,6 +43,8 @@ const workspace = { id: 'ws_leak', slug: 'ws-leak', name: 'Leak', rootPath: work
 // Local OpenAI-completions SSE endpoint (127.0.0.1, random port).
 // ---------------------------------------------------------------------------
 let llmRequests = 0
+// Per-response delay (ms) — widened windows for mid-turn boundary tests.
+let llmDelayMs = 0
 const llmServer = Bun.serve({
   port: 0,
   hostname: '127.0.0.1',
@@ -50,17 +52,21 @@ const llmServer = Bun.serve({
     const url = new URL(req.url)
     if (req.method === 'POST' && url.pathname.endsWith('/chat/completions')) {
       llmRequests++
-      const chunk = (text: string) => 'data: ' + JSON.stringify({
-        id: 'chatcmpl-leak', object: 'chat.completion.chunk',
-        choices: [{ index: 0, delta: { content: text } }],
-      }) + '\n\n'
-      const body = [
-        chunk('Echo: '),
-        chunk('local llm reply'),
-        'data: ' + JSON.stringify({ id: 'chatcmpl-leak', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n',
-        'data: [DONE]\n\n',
-      ].join('')
-      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      const respond = async (): Promise<Response> => {
+        if (llmDelayMs > 0) await new Promise(resolve => setTimeout(resolve, llmDelayMs))
+        const chunk = (text: string) => 'data: ' + JSON.stringify({
+          id: 'chatcmpl-leak', object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { content: text } }],
+        }) + '\n\n'
+        const body = [
+          chunk('Echo: '),
+          chunk('local llm reply'),
+          'data: ' + JSON.stringify({ id: 'chatcmpl-leak', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n',
+          'data: [DONE]\n\n',
+        ].join('')
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return respond()
     }
     return new Response('not found', { status: 404 })
   },
@@ -177,6 +183,24 @@ const fakeSpawn = (nodePath: string, args: string[], _opts?: unknown) => {
     const emit = (event: Record<string, unknown>) => send({ type: 'event', canonicalTurnId, event })
     emit({ type: 'agent_start' })
     emit({ type: 'turn_start' })
+    // Auth-failure script: the message carries the AUTH-FAIL marker → the
+    // fake child surfaces the provider 401 the way a real pi-agent-server
+    // does: message_end with stopReason 'error' + errorMessage. The Pi event
+    // adapter classifies that text as typed_error code 'expired_oauth_token',
+    // which drives SessionManager's attemptAuthRetry path. The turn then ends.
+    if (String(msg.message ?? '').includes('AUTH-FAIL')) {
+      const errorSdkMessageId = `sdk-msg-auth-error-${pid}`
+      emit({
+        type: 'message_end',
+        sdkMessageId: errorSdkMessageId,
+        message: {
+          id: errorSdkMessageId, role: 'assistant', stopReason: 'error',
+          errorMessage: 'Provider API error: 401 Unauthorized — authentication token is expired',
+        },
+      })
+      emit({ type: 'agent_end', messages: [] })
+      return
+    }
     let text = ''
     try {
       const baseUrl = String(initConfig?.baseUrl ?? '').replace(/\/+$/, '')
@@ -262,6 +286,7 @@ beforeEach(() => {
   spawnRecords.length = 0
   killRecords.length = 0
   fakeChildren.length = 0
+  llmDelayMs = 0
   writeConfig()
   resolveConnection = async () => ({ connectionSlug: localLlm, model: 'local-model' })
   resetProductSpaceExecutionRegistryForTests()
@@ -273,10 +298,17 @@ beforeEach(() => {
   managed = createManagedSession({ id: sessionId, name: 'Leak', model: 'local-model', llmConnection: localLlm, messages: [] }, workspace, { messagesLoaded: true })
   Object.assign(managed, { accountId: 'account-leak', productSpaceId: 'enterprise', llmConnection: localLlm, model: 'local-model', messagesLoaded: true, messages: [{ id: 'user-1', role: 'user', content: 'hello', timestamp: 1 }] })
   sm.sessions.set(managed.id, managed)
+  // Mirror ChatPage: the harness's primary session is the one the user has
+  // open — interactive sends imply an active viewing binding (without it the
+  // turn-end ownership boundary would hand the runtime back after every turn).
+  sm.setActiveViewingSession(managed.id, workspace.id)
   jest.spyOn(sm, 'persistSession').mockImplementation(() => {})
   jest.spyOn(sm, 'assistantBillingFor').mockImplementation(() => undefined)
 })
-afterEach(() => { jest.restoreAllMocks(); resetProductSpaceExecutionRegistryForTests() })
+afterEach(() => {
+  jest.restoreAllMocks()
+  resetProductSpaceExecutionRegistryForTests()
+})
 
 const waitForTurnSettled = async (): Promise<void> => {
   const deadline = Date.now() + 60_000
@@ -286,6 +318,46 @@ const waitForTurnSettled = async (): Promise<void> => {
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   throw new Error('turn did not settle within 60s')
+}
+
+const waitForSessionSettled = async (target: { isProcessing: boolean; agent?: { isProcessing?: () => boolean } | null }): Promise<void> => {
+  const deadline = Date.now() + 60_000
+  while (Date.now() < deadline) {
+    const processing = target.isProcessing || target.agent?.isProcessing?.() === true
+    if (!processing) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error('turn did not settle within 60s')
+}
+
+const aliveChildCount = (): number => fakeChildren.filter(c => !c.exited).length
+
+const waitForChildKilled = async (pid: number, timeoutMs: number): Promise<boolean> => {
+  // Wait for the child to be genuinely EXITED (kill delivered and the exit
+  // event processed) — a kill record alone still races the exit tick.
+  const deadline = Date.now() + timeoutMs
+  const exited = () => fakeChildren.find(c => c.pid === pid)?.exited === true
+  while (Date.now() < deadline && !exited()) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  return exited()
+}
+
+const spawnSession = async (id: string, firstMessage: string): Promise<{ managedSession: any; spawnsBefore: number }> => {
+  const managedSession = createManagedSession({ id, name: `Leak ${id}`, model: 'local-model', llmConnection: localLlm, messages: [] }, workspace, { messagesLoaded: true })
+  Object.assign(managedSession, { accountId: 'account-leak', productSpaceId: 'enterprise', llmConnection: localLlm, model: 'local-model', messagesLoaded: true, messages: [{ id: `user-${id}`, role: 'user', content: 'hello', timestamp: 1 }] })
+  sm.sessions.set(managedSession.id, managedSession)
+  const spawnsBefore = spawnRecords.length
+  await sm.sendMessage(managedSession.id, firstMessage)
+  await waitForSessionSettled(managedSession)
+  return { managedSession, spawnsBefore }
+}
+
+const createSessionRecord = (id: string): any => {
+  const managedSession = createManagedSession({ id, name: `Leak ${id}`, model: 'local-model', llmConnection: localLlm, messages: [] }, workspace, { messagesLoaded: true })
+  Object.assign(managedSession, { accountId: 'account-leak', productSpaceId: 'enterprise', llmConnection: localLlm, model: 'local-model', messagesLoaded: true, messages: [{ id: `user-${id}`, role: 'user', content: 'hello', timestamp: 1 }] })
+  sm.sessions.set(managedSession.id, managedSession)
+  return managedSession
 }
 
 const stackHead = (stack: string): string =>
@@ -390,12 +462,12 @@ test('rapid-fire variant: second message sent while turn 1 is still processing (
 }, 120_000)
 
 // Diagnostic variant for the real-machine diag pattern ("22/22 rounds cold
-// start"): if the diag lands each message on a FRESH session while previous
-// sessions stay open, every message necessarily spawns a new subprocess and
-// the previous session's child is never killed — the observed per-message
-// "leak" shape. This documents the driving-pattern difference without
-// touching production code.
-test('diagnostic: each message on a fresh session while previous sessions stay open reproduces the per-message spawn shape', async () => {
+// start"), UPDATED for the ownership model: a message on a FRESH session that
+// nobody is viewing keeps spawning per message, but the abandoned session's
+// runtime is now handed back at its turn end ('viewing-left-after-turn') —
+// the per-message subprocess leak shape is bounded. The VIEWED session (A)
+// still reuses its runtime across messages, unchanged.
+test('diagnostic: abandoned fresh-session runtimes are handed back at turn end; the viewed session still reuses', async () => {
   t0 = Date.now()
 
   const first = managed
@@ -403,30 +475,181 @@ test('diagnostic: each message on a fresh session while previous sessions stay o
   await waitForTurnSettled()
   expect(spawnRecords.length).toBe(1)
   const childA = fakeChildren[0]!
+  // A is the actively-viewed session → its runtime survives the turn end.
+  expect(childA.exited).toBe(false)
 
-  // Message B goes to a NEW managed session; session A stays open (not
-  // deleted), so its agent — and its child — remain alive.
+  // Message B goes to a NEW managed session that nobody ever views; A stays
+  // open (not deleted). B's turn end hands B's runtime back immediately.
   const second = createManagedSession({ id: `leak-session-b-${sessionCounter}`, name: 'Leak B', model: 'local-model', llmConnection: localLlm, messages: [] }, workspace, { messagesLoaded: true })
   Object.assign(second, { accountId: 'account-leak', productSpaceId: 'enterprise', llmConnection: localLlm, model: 'local-model', messagesLoaded: true, messages: [{ id: 'user-b1', role: 'user', content: 'hello', timestamp: 1 }] })
   sm.sessions.set(second.id, second)
   await sm.sendMessage(second.id, 'session B message one')
-  await waitForTurnSettled()
+  await waitForSessionSettled(second)
+  // B's turn-end hand-back is fire-and-forget — wait for the kill to land.
+  const childBKilled = await waitForChildKilled(fakeChildren[1]!.pid, 10_000)
 
   printTimeline('fresh-session-per-message variant, after message B')
   const alive = fakeChildren.filter(c => !c.exited)
-  console.log(`summary: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive.length} sessionAChildStillAlive=${!childA.exited} llmRequests=${llmRequests}`)
+  const childB = fakeChildren[1]!
+  console.log(`summary: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive.length} sessionAChildStillAlive=${!childA.exited} childBKilled=${childB.exited} llmRequests=${llmRequests}`)
 
-  // Same-session reuse on session A (its agent still holds child A):
+  // B was abandoned (never viewed) → handed back at its turn end; A (viewed)
+  // keeps its runtime — the leak shape is now bounded to zero extra children.
+  expect(childBKilled).toBe(true)
+  expect(childB.exited).toBe(true)
+  expect(alive.length).toBe(1)
+
+  // Same-session reuse on the VIEWED session A is unchanged (its agent still
+  // holds child A):
   await sm.sendMessage(first.id, 'session A message two')
   await waitForTurnSettled()
   console.log(`after session A second message: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} llmRequests=${llmRequests}`)
   if (spawnRecords.length === 2) {
-    console.log('=== 结论：会话 A 第二条消息同样复用 child A —— 每消息一次 spawn 的形状只出现在「每条消息换新会话」的驱动模式下 ===')
+    console.log('=== 结论：被查看会话 A 的第二条消息仍复用 child A；被遗弃会话 B 的运行时已在回合结束时交还 —— 驱动模式的每消息泄漏形状被封住 ===')
   } else {
-    console.log('=== 意外：会话 A 第二条消息触发了新 spawn，请复查 ===')
+    console.log('=== 意外：被查看会话 A 的第二条消息触发了新 spawn，请复查 ===')
     console.log(spawnRecords[spawnRecords.length - 1]!.stack)
   }
 
-  // Both children alive, neither killed: the diag-observed shape.
-  expect(alive.length).toBe(2)
+  // Reuse on the viewed session: still exactly two spawns total.
+  expect(spawnRecords.length).toBe(2)
+  expect(aliveChildCount()).toBe(1)
 }, 120_000)
+
+// [leak fix] Ownership boundary 1 ('viewing-left'): the user moves from A's
+// chat view to B's. setActiveViewingSession observes the active-viewing change
+// and hands A's runtime back — A's subprocess is killed while B's stays live.
+test('[leak fix] leaving a session for another one disposes the left session subprocess', async () => {
+  t0 = Date.now()
+
+  // Mirror the renderer order: ChatPage mounts A → setActiveViewing(A) → the
+  // user sends. (Viewing must exist BEFORE the send, or the turn-end boundary
+  // would hand the runtime back the moment the turn settles.)
+  const sessionA = createSessionRecord(`view-a-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionA.id, workspace.id)
+  await sm.sendMessage(sessionA.id, 'A message one')
+  await waitForSessionSettled(sessionA)
+  const childA = fakeChildren[0]!
+  expect(aliveChildCount()).toBe(1)
+
+  // User opens B's chat view → setActiveViewing(B): the A→B hand-off. B has
+  // not been sent anything yet — exactly the "open a chat from the list" step.
+  const sessionB = createSessionRecord(`view-b-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionB.id, workspace.id)
+  const childAKilled = await waitForChildKilled(childA.pid, 10_000)
+
+  // B's own turn runs while B is the viewed session → its runtime survives.
+  await sm.sendMessage(sessionB.id, 'B message one')
+  await waitForSessionSettled(sessionB)
+  const childB = fakeChildren[1]!
+
+  printTimeline('viewing-left variant')
+  const alive = aliveChildCount()
+  console.log(`summary viewing-left: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childAKilled=${childAKilled}`)
+  expect(childAKilled).toBe(true)
+  expect(alive).toBe(1)
+  expect(childB.exited).toBe(false)
+}, 60_000)
+
+// [leak fix] Ownership boundary 1 (skipped) + 2 ('viewing-left-after-turn'):
+// the user navigates home while A's turn is still running. The viewing-left
+// boundary must NOT kill a live turn (guard), and the turn-end boundary hands
+// the runtime back right after the turn settles. The fake LLM endpoint is
+// delayed to widen the mid-turn window.
+test('[leak fix] navigating home mid-turn disposes the runtime once the turn settles', async () => {
+  t0 = Date.now()
+
+  llmDelayMs = 500
+  const managedSessionA = createSessionRecord(`midturn-a-${sessionCounter}`)
+  // Mirror the renderer order: A's view is open when the user sends.
+  sm.setActiveViewingSession(managedSessionA.id, workspace.id)
+
+  // Fire the turn WITHOUT awaiting; wait until the subprocess really exists.
+  const sendPromise = sm.sendMessage(managedSessionA.id, 'slow mid-turn message')
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline && spawnRecords.length < 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  expect(spawnRecords.length).toBe(1)
+  const childA = fakeChildren[0]!
+
+  // User navigates home mid-turn ('clearActiveViewing' → null). The
+  // viewing-left boundary runs while the turn is live and must be skipped by
+  // the guards.
+  sm.setActiveViewingSession(null, workspace.id)
+  expect(killRecords.some(k => k.pid === childA.pid)).toBe(false)
+
+  await sendPromise
+  await waitForSessionSettled(managedSessionA)
+  const childAKilled = await waitForChildKilled(childA.pid, 10_000)
+  printTimeline('mid-turn leave variant')
+  const alive = aliveChildCount()
+  console.log(`summary mid-turn leave: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childAKilled=${childAKilled}`)
+  expect(childAKilled).toBe(true)
+  expect(alive).toBe(0)
+}, 60_000)
+
+// [leak fix] Hand-back must not break reuse: coming BACK to a handed-back
+// session cold-starts exactly one fresh runtime, while the old child stays
+// dead (it was genuinely killed at the leave boundary, not orphaned).
+test('[leak fix] returning to a handed-back session cold-starts one fresh runtime, old child stays dead', async () => {
+  t0 = Date.now()
+
+  const sessionA = createSessionRecord(`back-a-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionA.id, workspace.id)
+  await sm.sendMessage(sessionA.id, 'A first message')
+  await waitForSessionSettled(sessionA)
+  const childA = fakeChildren[0]!
+  expect(childA.exited).toBe(false)
+
+  // User navigates home → the runtime is handed back at the leave boundary.
+  sm.setActiveViewingSession(null, workspace.id)
+  const childAKilled = await waitForChildKilled(childA.pid, 10_000)
+  expect(childAKilled).toBe(true)
+  expect(aliveChildCount()).toBe(0)
+
+  // User returns to A and sends a second message — a cold start is allowed
+  // (the runtime was handed back), exactly one new spawn, old child stays dead.
+  sm.setActiveViewingSession(sessionA.id, workspace.id)
+  await sm.sendMessage(sessionA.id, 'A second message after coming back')
+  await waitForSessionSettled(sessionA)
+
+  printTimeline('return cold-start variant')
+  const alive = aliveChildCount()
+  const newChild = fakeChildren[1]!
+  console.log(`summary return cold-start: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} newChildAlive=${!newChild.exited}`)
+  expect(spawnRecords.length).toBe(2)
+  expect(alive).toBe(1)
+  expect(newChild.exited).toBe(false)
+  expect(killRecords.some(k => k.pid === childA.pid)).toBe(true)
+}, 60_000)
+
+// [fix-agent-subprocess-leak] auth-retry leg: the old attemptAuthRetry path did
+// a bare `managed.agent = null` — the live pi-agent-server child was orphaned
+// (never killed) on every auth-expired message. The fix routes the teardown
+// through disposeManagedAgentRuntime, so the OLD child must be killed and the
+// retried message must land on a NEW subprocess (second spawn).
+test('[leak fix] auth-retry: an auth-expired turn kills the old subprocess instead of orphaning it', async () => {
+  t0 = Date.now()
+
+  await sm.sendMessage(managed.id, 'AUTH-FAIL message one')
+  // attemptAuthRetry disposes the old agent (kill of the first child) and
+  // resends the same message on a fresh runtime (second spawn). The retry hits
+  // the same auth error once more and lands as a terminal error —
+  // authRetryAttempted guards the loop, so the end state is deterministic.
+  expect(spawnRecords.length).toBeGreaterThanOrEqual(1)
+  const firstPid = spawnRecords[0]!.pid
+  const deadline = Date.now() + 30_000
+  let oldKilled = false
+  while (Date.now() < deadline) {
+    oldKilled = killRecords.some(k => k.pid === firstPid)
+    if (oldKilled && spawnRecords.length >= 2 && aliveChildCount() <= 1 && !managed.isProcessing) break
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  printTimeline('auth-retry variant')
+  const alive = aliveChildCount()
+  console.log(`summary auth-retry: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} firstPidKilled=${oldKilled}`)
+  expect(oldKilled).toBe(true)
+  expect(spawnRecords.length).toBeGreaterThanOrEqual(2)
+  expect(alive).toBeLessThanOrEqual(1)
+}, 60_000)

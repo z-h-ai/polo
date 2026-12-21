@@ -821,6 +821,27 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         }
         // Track which session user is actively viewing (for unread state machine).
         return sessionManager.setActiveViewingSession(sessionId, command.workspaceId)
+      case 'clearActiveViewing':
+        {
+          // [leak fix] the chat view left (ChatPage unmounted — back to the
+          // list / panel closed): drop the workspace's active-viewing binding
+          // and hand the session's agent runtime back. Same workspace-context
+          // guard as setActiveViewing, minus the session lookup (the session
+          // may legitimately be gone already).
+          const activeWorkspaceId = ctx.workspaceId
+            ?? (
+              ctx.webContentsId === null
+                ? null
+                : deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
+            )
+          if (!activeWorkspaceId || command.workspaceId !== activeWorkspaceId) {
+            throw Object.assign(
+              new Error('Active session does not belong to the RPC client workspace'),
+              { code: 'workspace_context_mismatch' },
+            )
+          }
+        }
+        return sessionManager.setActiveViewingSession(null, command.workspaceId)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':

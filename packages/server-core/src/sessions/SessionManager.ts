@@ -1481,6 +1481,32 @@ export interface GoalInternalContinuationMeta {
 
 const PI_SDK_MESSAGE_ID_CACHE_LIMIT = 256
 
+// ============================================================================
+// [fix-agent-subprocess-leak] Agent runtime ownership boundaries.
+//
+// Every managed session that has sent at least one message holds a live
+// PiAgent subprocess (~150-200MB). Until now nothing ever disposed it short of
+// process exit: no lifecycle boundary existed between "the turn ended" and
+// "the App quit", so driving patterns that put each message on a fresh (or
+// abandoned) session leaked one subprocess per message. The ownership model is
+// 「哪里启动的哪里负责关掉」— the runtime is handed back at the moment its owner
+// leaves:
+//   1. VIEWING-LEFT: leaving a session's chat view (switching to another
+//      session, or navigating home) disposes that session's runtime — unless
+//      it still has pending work (see isAgentRuntimeReclaimBlocked).
+//   2. TURN-END: a turn that finishes on a session nobody is viewing anymore
+//      disposes immediately ('viewing-left-after-turn') — the callback that
+//      covers "switched away while the turn was still running".
+//   3. AUTH-RETRY: the auth-expiry teardown goes through the bounded disposal
+//      instead of a bare `managed.agent = null` orphan.
+//   4. QUIT: cleanup() disposes everything still live, bounded (~3s).
+// Single-session reuse semantics are untouched: while the user stays on a
+// session, its next message keeps reusing its live runtime (turn-start and
+// send paths never dispose).
+// ============================================================================
+/** Total quit-path disposal budget in cleanup() — quit must never hang on teardown. */
+const AGENT_QUIT_DISPOSE_TOTAL_TIMEOUT_MS = 3_000
+
 export interface AutoRetryPendingHost {
   autoRetryPending?: {
     content: string
@@ -7473,6 +7499,114 @@ export class SessionManager implements ISessionManager {
     return this.withAgentRuntimeLifecycleLock(managed, () => this.refreshAgentRuntimeUnlocked(managed, reason))
   }
 
+  // ==========================================================================
+  // [fix-agent-subprocess-leak] Agent runtime ownership hand-back.
+  //
+  // The viewing boundary: when the user leaves a session's chat view, its
+  // runtime is handed back (disposed) — either immediately at the boundary
+  // ('viewing-left'), or right when the turn that was still running settles
+  // ('viewing-left-after-turn'). No timers: the boundaries are the two events
+  // that end ownership of the runtime. Disposals run under the same per-
+  // session lifecycle lock as tryRefreshAgentRuntime and re-validate the
+  // guards inside the lock.
+  // ==========================================================================
+
+  /**
+   * Guard predicate: true when the managed session still has pending work or
+   * pending machinery — its runtime must not be handed back at a boundary.
+   * Deliberately over-inclusive ("宁多勿漏"): a missed guard would kill a live
+   * turn's subprocess, while an extra guard only leaves the runtime for a
+   * later boundary (next leave / quit cleanup).
+   */
+  private isAgentRuntimeReclaimBlocked(
+    managed: ManagedSession,
+    opts?: { ignoreAgentProcessingFlag?: boolean },
+  ): boolean {
+    return managed.isProcessing
+      || managed.stopRequested === true
+      || managed.turnStartReserved === true
+      || (opts?.ignoreAgentProcessingFlag !== true && managed.agent?.isProcessing() === true)
+      || managed.messageQueue.length > 0
+      // NOTE: chatStartReservation is deliberately NOT a guard here. It is
+      // installed inside the chat-start critical section — always AFTER
+      // setProcessing(true) — and is never cleared after the turn (its
+      // `started` promise simply resolves), so it is stale-by-design on every
+      // idle product-space session. The window it protects is fully covered
+      // by isProcessing + turnStartReserved above.
+      || managed.questionLifecycleTombstone !== undefined
+      || managed.pendingQuestion !== undefined
+      || managed.pendingAgentResume !== undefined
+      || managed.resumeRetryTimer !== undefined
+      || managed.authRetryInProgress === true
+      || managed.autoRetryTimer !== undefined
+      || managed.autoRetryPending !== undefined
+      || managed.disposalIncomplete !== undefined
+      || managed.sessionMigrating === true
+      || managed.isAsyncOperationOngoing === true
+  }
+
+  /** True when NO workspace's chat view currently shows this session. */
+  private isSessionViewingLeft(managed: ManagedSession): boolean {
+    for (const viewedSessionId of this.activeViewingSession.values()) {
+      if (viewedSessionId === managed.id) return false
+    }
+    return true
+  }
+
+  /**
+   * Fire-and-forget hand-back: dispose the session's runtime if it is safe
+   * (no pending work). Callers are the ownership boundaries — leaving the
+   * session's view, or its turn settling after the user already left.
+   *
+   * `ignoreAgentProcessingFlag` (turn-end boundary only): onProcessingStopped
+   * IS the authoritative turn-stop decision; the backend's own processing flag
+   * clears one tick later, so it must not veto the manager's boundary here.
+   * The leave boundary keeps the flag as an extra guard.
+   */
+  private disposeAgentRuntimeAtViewingBoundary(
+    managed: ManagedSession | undefined,
+    reason: string,
+    opts?: { ignoreAgentProcessingFlag?: boolean },
+  ): void {
+    if (!managed?.agent) return
+    if (this.isAgentRuntimeReclaimBlocked(managed, opts)) return
+    void this.withAgentRuntimeLifecycleLock(managed, async () => {
+      // Re-validate inside the lifecycle lock: a turn may have claimed the
+      // session between the boundary and this lock acquisition.
+      if (!managed.agent || this.isAgentRuntimeReclaimBlocked(managed, opts)) return
+      sessionLog.info(`[agent-lifecycle] Handing back agent runtime for session ${managed.id} (${reason})`)
+      await this.disposeManagedAgentRuntime(managed, reason, { bestEffort: true })
+    }).catch(error => {
+      sessionLog.warn(`[agent-lifecycle] Runtime hand-back failed for session ${managed.id} (${reason}):`, error)
+    })
+  }
+
+  /**
+   * [fix-agent-subprocess-leak] Quit-path bottom line (cleanup()): dispose
+   * every live agent runtime so no PiAgent subprocess survives into process
+   * teardown. Best-effort with a hard total deadline — quit never hangs on
+   * disposal; whatever does not settle in time is left to process exit.
+   */
+  private async disposeAllAgentRuntimesOnQuit(): Promise<void> {
+    const live = [...this.sessions.values()].filter(m => m.agent)
+    if (live.length === 0) return
+    sessionLog.info(`Quit disposal: disposing ${live.length} agent runtime(s)`)
+    let deadlineFired = false
+    const deadline = new Promise<void>(resolve => {
+      const timer = setTimeout(() => { deadlineFired = true; resolve() }, AGENT_QUIT_DISPOSE_TOTAL_TIMEOUT_MS)
+      timer.unref?.()
+    })
+    await Promise.race([
+      deadline,
+      Promise.allSettled(live.map(managed =>
+        this.withAgentRuntimeLifecycleLock(managed, () =>
+          this.disposeManagedAgentRuntime(managed, 'quit', { bestEffort: true })))),
+    ])
+    if (deadlineFired) {
+      sessionLog.warn(`Quit disposal: exceeded its ${AGENT_QUIT_DISPOSE_TOTAL_TIMEOUT_MS}ms budget; remaining runtimes are left to process exit`)
+    }
+  }
+
   private async runAgentRuntimeRefresh(
     managed: ManagedSession,
     backendContext: ReturnType<typeof resolveBackendContext>,
@@ -9778,10 +9912,15 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Set which session the user is actively viewing.
-   * Called when user navigates to a session. Used to determine whether to mark
-   * new messages as unread - if user is viewing, don't mark unread.
+   * Called when user navigates to a session (or, with null, when they leave
+   * the chat view for the home/list). Tracks unread state AND — [leak fix] —
+   * is the ownership boundary that hands back the PREVIOUS session's agent
+   * runtime: leaving X's view means X's PiAgent subprocess is no longer
+   * owned by a visible chat and is disposed here (unless it still has
+   * pending work; the turn-end boundary then catches it when it settles).
    */
   setActiveViewingSession(sessionId: string | null, workspaceId: string): void {
+    const previousSessionId = this.activeViewingSession.get(workspaceId)
     if (sessionId) {
       this.activeViewingSession.set(workspaceId, sessionId)
       // When user starts viewing a session that's not processing, clear unread
@@ -9792,6 +9931,14 @@ export class SessionManager implements ISessionManager {
     } else {
       this.activeViewingSession.delete(workspaceId)
     }
+    // [leak fix] viewing actually moved off X (a same-id re-emission from a
+    // refocus is NOT a leave): hand X's runtime back at this boundary.
+    const leftSessionId = previousSessionId !== undefined && previousSessionId !== sessionId
+      ? previousSessionId
+      : undefined
+    if (leftSessionId !== undefined) {
+      this.disposeAgentRuntimeAtViewingBoundary(this.sessions.get(leftSessionId), 'viewing-left')
+    }
   }
 
   /**
@@ -9799,7 +9946,13 @@ export class SessionManager implements ISessionManager {
    * Called when all windows leave a workspace to ensure read/unread state is correct.
    */
   clearActiveViewingSession(workspaceId: string): void {
+    // [leak fix] this is the "moved off to empty" leave boundary (workspace
+    // switch with no window left behind) — hand the runtime back too.
+    const previousSessionId = this.activeViewingSession.get(workspaceId)
     this.activeViewingSession.delete(workspaceId)
+    if (previousSessionId !== undefined) {
+      this.disposeAgentRuntimeAtViewingBoundary(this.sessions.get(previousSessionId), 'viewing-left')
+    }
   }
 
   /**
@@ -12904,9 +13057,21 @@ export class SessionManager implements ISessionManager {
         sessionLog.info(`[auth-retry] Resetting summarization client for session ${sessionId}`)
         resetSummarizationClient()
 
-        // 2. Destroy the agent — the new agent's postInit() will refresh auth
+        // 2. Destroy the agent — the new agent's postInit() will refresh auth.
+        // [fix-agent-subprocess-leak] the previous bare `managed.agent = null`
+        // orphaned the live PiAgent subprocess (never killed — a subprocess
+        // leaked on every auth-expired message). Route through the same bounded
+        // disposal every other caller uses, under the per-session lifecycle
+        // lock so it cannot race a concurrent runtime refresh/hand-back.
+        // Best-effort: a failed disposal never blocks the retry (this whole
+        // block already runs inside the setImmediate try/catch below).
         sessionLog.info(`[auth-retry] Destroying agent for session ${sessionId}`)
-        managed.agent = null
+        try {
+          await this.withAgentRuntimeLifecycleLock(managed, () =>
+            this.disposeManagedAgentRuntime(managed, 'auth-retry', { bestEffort: true }))
+        } catch (disposeError) {
+          sessionLog.warn(`[auth-retry] Agent runtime disposal for session ${sessionId} failed; continuing retry:`, disposeError)
+        }
 
         // 3. Retry the message
         const retryMessage = managed.lastSentMessage
@@ -13025,6 +13190,14 @@ export class SessionManager implements ISessionManager {
     // naturally, and blocking epochs have no live calls (those were aborted at
     // the transition itself).
     this.clearBrowserControlAtTurnEnd(managed)
+    // [leak fix] turn-end ownership boundary ('viewing-left-after-turn'): if
+    // the user left this session's view while the turn was still running, the
+    // viewing-left boundary skipped the disposal (guards) — hand the runtime
+    // back now that the turn has settled. A queued-message replay keeps the
+    // runtime via the messageQueue guard until ITS turn ends here too.
+    if (this.isSessionViewingLeft(managed)) {
+      this.disposeAgentRuntimeAtViewingBoundary(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
+    }
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot
@@ -18576,6 +18749,13 @@ export class SessionManager implements ISessionManager {
     // keeps invoking a closure over THIS cleaned-up instance after shutdown
     // (the newest SessionManager instance owns the module-level seam).
     setAssistantBillingRecoverTickSubscriber(undefined)
+
+    // [fix-agent-subprocess-leak] quit-path bottom line: cleanup() is the
+    // App-exit path, and until now it never disposed any managed.agent — every
+    // session that had sent at least one message kept its ~150-200MB PiAgent
+    // subprocess alive until process exit. Dispose them all here, bounded so
+    // quit never hangs (see disposeAllAgentRuntimesOnQuit).
+    await this.disposeAllAgentRuntimesOnQuit()
 
     sessionLog.info('Cleanup complete')
   }

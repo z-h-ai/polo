@@ -265,6 +265,7 @@ const BASE_CONTEXT = {
   onMarkSessionRead: noop,
   onMarkSessionUnread: noop,
   onSetActiveViewingSession: noop,
+  onClearActiveViewingSession: noop,
   getDraft: () => '',
   hydrateDraftAttachments: async () => [],
   onInputChange: noop,
