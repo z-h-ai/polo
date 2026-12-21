@@ -51,6 +51,9 @@ export const FILE_WRITE_LIMITS = {
   textCapBytes: 10 * 1024 * 1024,
   /** Binary sniff window. */
   sniffBytes: 8192,
+  /** Engine-produced binaries (pptx/docx/xlsx) go through the same pipeline
+   * up to this cap (plan: 引擎 100MB). */
+  engineCapBytes: 100 * 1024 * 1024,
 } as const
 
 const WRITE_LOCK_ROOT = join(CONFIG_DIR, 'file-edit', 'locks')
@@ -310,6 +313,76 @@ export async function writeTextFile(input: WriteTextInput, ctx: WritePipelineCon
   if (newRaw.byteLength > FILE_WRITE_LIMITS.textCapBytes) {
     return { status: 'refused', reason: 'too-large' }
   }
+
+  return lockedHistoryWrite(realPath, currentRaw, currentRev, newRaw, input, ctx)
+}
+
+/* ------------------------------------------------------------------ */
+/* writeBinaryFile — engine artifacts (pptx/docx/xlsx)                 */
+/* ------------------------------------------------------------------ */
+
+export interface WriteBinaryInput {
+  path: string
+  content: Buffer
+  baseRev?: string
+  reason: WriteTextInput['reason']
+  origin?: WriteTextInput['origin']
+}
+
+/**
+ * Same pipeline as `writeTextFile` for NON-UTF-8 payloads: identical guards,
+ * identical grant gate, identical per-file lock, rev (TOCTOU) re-check,
+ * history hooks and atomic rename — only the content is bytes and the size
+ * cap is the engine's 100MB instead of the text 10MiB. The target must
+ * exist (an engine edit edits an existing file).
+ */
+export async function writeBinaryFile(input: WriteBinaryInput, ctx: WritePipelineContext): Promise<FileWriteTextResult> {
+  const resolved = await resolveForRead(input.path, ctx)
+  if (!resolved.ok) return resolved.refused
+  const { realPath, scope } = resolved.resolved
+
+  for (const pattern of SENSITIVE_PATH_PATTERNS) {
+    if (pattern.test(realPath)) return { status: 'refused', reason: 'sensitive' }
+  }
+
+  const st = statOrMissing(realPath)
+  if (st.kind === 'missing') return { status: 'refused', reason: 'missing' }
+  if (!st.regular) return { status: 'refused', reason: 'not-regular-file' }
+  if (input.content.byteLength > FILE_WRITE_LIMITS.engineCapBytes || st.sizeBytes > FILE_WRITE_LIMITS.engineCapBytes) {
+    return { status: 'refused', reason: 'too-large' }
+  }
+
+  const grant = checkWriteGrant({
+    realPath,
+    writeScope: scope.scope,
+    origin: input.origin,
+    sessionPermissionMode: ctx.sessionPermissionMode,
+    sessionId: ctx.sessionId,
+    workspaceId: ctx.workspaceId ?? undefined,
+  })
+  if (grant.required && !grant.granted) return { status: 'grant-required' }
+
+  const currentRaw = readRaw(realPath)
+  const currentRev = sha256Hex(currentRaw)
+  if (input.baseRev && input.baseRev !== currentRev) {
+    return { status: 'conflict', currentRev }
+  }
+
+  return lockedHistoryWrite(realPath, currentRaw, currentRev, input.content, input, ctx)
+}
+
+/**
+ * The locked write core shared by text and binary paths: history ①③, temp
+ * file ②, rename ④, best-effort dir fsync ⑤ — unchanged from U2.
+ */
+async function lockedHistoryWrite(
+  realPath: string,
+  currentRaw: Buffer | null,
+  currentRev: string,
+  newRaw: Buffer,
+  input: Pick<WriteTextInput, 'reason' | 'origin'>,
+  ctx: WritePipelineContext,
+): Promise<FileWriteTextResult> {
   const newRev = sha256Hex(newRaw)
 
   // Nothing to do: same bytes on disk, no write, no history churn.
@@ -467,10 +540,13 @@ export async function dispatchFileEdit(request: FileEditRequest, ctx: WritePipel
       return { op: 'describe', result: await describeFile(request.path, ctx) }
     case 'readText':
       return { op: 'readText', result: await readTextFile(request.path, ctx) }
-    case 'applyEdits':
-      // U4 wires the engines; the schema and channel exist from U2 so the
-      // renderer can ship against a stable shape.
-      return { op: 'applyEdits', result: { status: 'failed', reason: 'unsupported-format' } }
+    case 'applyEdits': {
+      // U4: the engine dispatcher (text → text-edit-at, office →
+      // office_edit_at.py, pdf → notDone). Dynamic import keeps the
+      // module graph acyclic (apply-edits writes through this module).
+      const { applyEditsTo } = await import('./apply-edits')
+      return { op: 'applyEdits', result: await applyEditsTo(request, ctx) }
+    }
     case 'history': {
       if (request.action === 'list') {
         return { op: 'history', result: listHistoryFor(request.path) }
