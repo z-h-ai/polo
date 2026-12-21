@@ -184,8 +184,7 @@ const EXEMPTED_FILES: string[] = [
   // --- （U1 已落地清空） ---
   // --- （U2 已落地清空） ---
   // --- （U3 已落地清空） ---
-  // --- U4 设置收尾 ---
-  'pages/settings/SettingsNavigator.tsx',
+  // --- （U4 已落地清空） ---
   // --- U5 首页遗留（b1 欠账；应用图标 tile 两处改后带行内豁免标记） ---
   'components/tab-browser/HomePage.tsx',
   'components/tab-browser/MemberAppCard.tsx',

@@ -581,3 +581,22 @@ utils 2 文件 55、transport banner 7——全 0 fail。typecheck:all / lint / 
 **闸门图**：after-u3-b3/ 12 张（6 场景浅深）逐张目检通过：登录四态卡白面细边无投影；
 空间选择卡投影消失（改前后对比 before-b3/before-product-space-select-*.png 底部
 投影差可见）；输入框弹出层保留轻投影（ApiKeyInput 真浮层不动）。
+
+## U4 · 设置收尾（2026-12-21）
+
+**改动**（Plan D6：只 2 处圆角 + ServerSettingsPage warning）：SettingsNavigator
+:110/:143 `rounded-[8px]`→`rounded-lg`（导航骨架不动）；ServerSettingsPage:187/:266
+`bg-warning` 假令牌条改 `bg-info/10 border-info/20 text-info`（D4-3；warning 类无
+令牌、改前 CSS 不生成，属呈现缺陷修复）。SettingsEditRow 无引用不动（Q18）。
+
+**守卫**：两表删 U4 组行（各 1）；守卫 17 pass。
+
+**定向测试**：pages/settings/__tests__ 17 文件 103 用例全 0 fail（含
+SettingsNavigator.assistant-shortcut）。typecheck:all / lint / i18n 三项过；再生链
+七步全绿。
+
+**闸门图**：after-u4-b3/ 36 张（settings×18 浅深）与 before-b3/ 逐张像素对照：
+全部 0 个 >3Δ 像素——与「仅 2 处圆角变化」一致（0.5px 刻度差的抗锯齿低于阈值）；
+警示条是条件态（开关后才出现），补交互探针图
+u4-settings-server-warnings-{light,dark}.png：真实点击「启用服务器模式」后两条
+警示条（needsRestart + 未启用 TLS）以 info 家族样式渲染，深浅可读。
