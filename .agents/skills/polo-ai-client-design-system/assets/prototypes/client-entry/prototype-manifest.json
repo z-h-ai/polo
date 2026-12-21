@@ -4,7 +4,7 @@
   "revision": "poo70-workbench-r15-closure",
   "design_revision": "native-materials-r7-client-design-system-20261101",
   "source_manifest": "docs/mvp-complete-flow-hifi/prototype-manifest.json",
-  "source_manifest_sha256": "e32ba209074f7dfe9a21ff690cb57152f65e0be463043cbfead0269f271bd9a7",
+  "source_manifest_sha256": "e90c2370d1bd7f6b918705bb630e18d3b59771ddadbd15ceb650d73e750ab2ea",
   "product_export": "docs/mvp-complete-flow-hifi/prototype.html",
   "target": {
     "languages": [

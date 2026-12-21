@@ -458,3 +458,54 @@ EditPopover 内联 16 → `rounded-2xl`、annotations/lazy 两漏收件收刻度
 正则字面量/JSX 文本内的 `//`、注释开始符不吞其后真实类名，复核方三条注入探针
 入库为自测），白名单补逻辑方位前缀 s/e/ss/se/es/ee，ui 侧补扫 annotations/lazy
 （两文件第一轮已收刻度）。两豁免表仍为空。
+
+# POO-453 第 3 批（B3）——设置、应用、技能、登录、计费、企业圈子收安静纸面
+
+## U0 · 准备（2026-12-21，分支 POO-453/feat/quiet-paper-batch3，基线 667769314）
+
+**两边界**：`build.py --check` 与 `prototype_refresh --check --boundary {new-task,main-integration}`
+在 HEAD 均为 current。注意：`build.py --check` 需要发布时同款环境变量
+`VITE_BIN=/Users/wow/project/z-h-ai/polo-dir/main/node_modules/.bin/vite`——该值经
+vite `import.meta.env` 内联进 entries/baseline.html，缺省时 bundle 差 74 字节报 drift
+（本工作树首次直跑即因此失败；带该变量逐字节再生通过）。
+
+**守卫扩建（D7 + 审查修正①②③，跨单元串行改）**：
+- `rounded-scale-guard.test.ts`：WALK_DIRS 加 B3 十二棵树；SINGLE_FILES 加
+  `pages/settings/**`（18 文件）、`pages/SkillInfoPage.tsx`、`App.tsx`、`utils/session.ts`；
+  永久排除补 Q18 六文件（AllAppsView/ManageHomeAppsDialog/OrganizationAppCard/AppIcon/
+  SettingsEditRow/WorkspaceCreationScreen/ConnectionIcon）；豁免表列全量 50 文件
+  （U1 16 + U2 12 + U3 17 + U4 1 + U5 3 + U6 1）；「表为空」断言改为
+  「表全量登记（非空）」；行内豁免标记 `uio3-exempt:` 同行生效（stripComments
+  保留带标记注释），自测探针入库。8 pass。
+- `hardcoded-color-guard.test.ts`：由双文件契约扩为通用扫描（保留 b2 两文件契约
+  测试）。色相清单 amber/yellow/orange/emerald/green/red/blue/sky + warning 令牌
+  （修正③）；扫描范围与圆角守卫同款 + `components/ResetConfirmationDialog.tsx`；
+  豁免表列全量 32 文件（U1 11 + U2 7 + U3 3 + U4 1 + U6 10；MessagingPlatformIcon
+  品牌色为 hex 字面量不入调色板类扫描，U2 改码时按 D3 加行内标记）；
+  新增 warning 零出现与 `--on-accent` 调用点零出现断言（修正①：限 renderer，
+  排除 lib/client-workbench-style.ts 继承声明；残余表 U6 清空）。9 pass。
+
+**场景与出图**：scenes.tsx 新增 8 场景（project-skills-list / project-prompts-page /
+automations-list-panel / automation-info-page / product-space-select /
+messaging-pairing-code-dialog / messaging-whatsapp-connect-dialog / circle-detail-support），
+自动化与消息五场景整体复用 playground 注册（registryEntryScene，条目无 wrapper 时
+补挂 NavigationProvider——AutomationInfoPage 走 useNavigation，playground 全局有、
+基线场景层需自挂）；fixtures.tsx 增技能/提示词/支持分区夹具（本地改动点、已保存态、
+待审核徽标各有承载行）。capture.js 同名键 41 个 + 圈子深路由就绪选择器。
+改前图 `before-b3/` 82 张（41 场景 × 浅深）已逐张目检：技能列表本地改动琥珀点与
+待审核徽标、自动化详情琥珀/绿徽标、空间选择受限红标与紫 CTA、WhatsApp 二维码、
+设置 18 页、登录四态、圈子三分区、画廊、对话/回复卡/genui 卡全部挂载正常。
+
+**D9 复核冻结（决定 28 延续，七条全部在 HEAD 复现）**：
+| 项 | HEAD 复核 | U7 动作 |
+|---|---|---|
+| DEV-18 | zh-Hans creatorSkills 段仍写「Skill」（新建 Skill 草稿/Skill slug/type.skill/slugPlaceholder） | 文案统一「技能」，7 语言核对 |
+| DEV-24 | MessagingSettingsPage.tsx:894 `settings.messaging.<platform>.notConnected` zh-Hans 缺键回退英文 | 补 7 语言键 |
+| DEV-26 | CircleSubscriptionPanel.tsx:400/:411 分区头与页头重复圈子名+状态 pill | 去分区头重复 |
+| BUG-037 | ProjectSkillsListPanel 待审核徽标无数字替代组数量（isolated:370 钉现状） | 徽标带数字；断言随单元更新（修正⑥） |
+| BUG-048 | ProjectPromptsPage 空态右栏留白（技能页有完整空态） | 空态面对齐技能页 |
+| BUG-060 | CrashFallback.tsx:19-25 标题「请重启」按钮「重新加载」；上报关闭仍写已上报 | 文案对齐实况 |
+| DEV-13 | zh-Hans.json:4293 退出确认框写「清空本机…本地数据」实际全保留 | 文案对齐实况（7 语言） |
+
+**13 道产品拍板项**：只整理待问清单（编号/现状/问题/改前图引用）交编排方统一问
+（决定 30），本批不加入口不改行为；答复除纯文案外转功能缺陷卡（修正⑦）。

@@ -1,29 +1,44 @@
 /**
- * POO-452 B2 (D7) — 圆角刻度守卫（renderer 侧）。
+ * POO-452 B2 (D7) — 圆角刻度守卫（renderer 侧）；POO-453 B3 (D7) 扩建为终批全量。
  *
  * 本批范围内不得再出现任意值圆角 `rounded[-<side>]-[<数字>px]`：全部收敛到
  * Tailwind 刻度类（15px 根字号下 xs=1.875 / sm=3.75 / md=5.625 / lg=7.5 /
  * xl=11.25 / 2xl=15，见 Plan D1 映射表；带方位的写法如 rounded-b-[12px] →
  * rounded-b-xl）。`rounded-full`、`rounded-[inherit]` 与非数字任意值不在守卫范围。
  *
- * 扫描范围（Plan §4 第 2 批 renderer 部分）：app-shell（含 input/）、chat、
- * browser、project-context、right-sidebar、info、ui 七棵树 +
- * projects/ProjectSettingsView.tsx + pages/ChatPage.tsx。C/projects 其余与
- * 其它页面属第 1/3 批，不在扫描内。
+ * 扫描范围（POO-452 B2 §4 + POO-453 B3 D7 扩建）：app-shell（含 input/）、chat、
+ * browser、project-context、right-sidebar、info、ui 七棵树 + circles、
+ * project-skills、project-prompts、automations、onboarding、product-space、
+ * messaging、workspace、support、apisetup、settings、tab-browser 十二棵树 +
+ * projects/ProjectSettingsView.tsx + pages/ChatPage.tsx + pages/settings/** +
+ * pages/SkillInfoPage.tsx + App.tsx + utils/session.ts。
  *
- * 永久排除（Plan 审查修正节 D7）：
+ * 永久排除（Plan 审查修正节 D7；Q18 死代码不改不删）：
  * - `__tests__` 自身（契约测试断言合法引用旧类名字面量）；
- * - `components/chat/EmptyStateHint.tsx`（组件只被演示场引用，走不到）。
+ * - `components/chat/EmptyStateHint.tsx`（组件只被演示场引用，走不到）；
+ * - B3 Q18：`components/tab-browser/AllAppsView.tsx`、
+ *   `components/tab-browser/ManageHomeAppsDialog.tsx`、
+ *   `components/tab-browser/OrganizationAppCard.tsx`、
+ *   `components/tab-browser/AppIcon.tsx`、
+ *   `components/settings/SettingsEditRow.tsx`（D6：组件无引用）、
+ *   `components/workspace/WorkspaceCreationScreen.tsx`（仅被无挂载的
+ *   WorkspaceSwitcher / CompactWorkspaceSwitcher 引用）、
+ *   `components/icons/ConnectionIcon.tsx`。
  *
- * 豁免表随单元收缩：U1 落地时列出 U2–U5 尚未改到的文件；对应单元落地时
- * 删除对应行；U7 收尾时必须为空表。
+ * 行内豁免标记（B3 D1 唯一圆角豁免：应用图标 tile 42px 方 + 13px 角，Q14-A，
+ * 角是图标形状的组成部分）：类名同行带 `uio3-exempt: <原因>` 注释即放行，
+ * 仅同行生效；原因是文字引用的注释不算标记。
+ *
+ * 豁免表随单元收缩（B3 D7）：U0 落地时列全量待改文件（U1–U6 各组）；
+ * 对应单元落地时删除对应行；U6 收口时表清空并恢复「表为空」断言。
  *
  * 另有反向断言：`rounded-` 后缀必须在刻度白名单（xs/sm/md/lg/xl/2xl × 方位
  * 前缀 t/b/l/r/tl/tr/bl/br 与逻辑方位 s/e/ss/se/es/ee，配 full/none 关键字）
  * 内，抓字母重复的无效类名（复审修正新增，POO-452 B2）。
  * 守卫语义（复核裁决）：注释里的旧类名是文字引用不算使用——剥注释用
  * TypeScript 解析器取真实注释区间（字符串/模板串/正则字面量/JSX 文本内的
- * `//` 与注释符不吞真实类名，注入探针已入库为自测），prose 不再误报。
+ * `//` 与注释符不吞真实类名，注入探针已入库为自测），prose 不再误报；
+ * B3 起带豁免标记的注释保留原文（标记行放行）。
  *
  * 自身用字符串片段拼出模式，不匹配本文件。
  * 运行：`bun test --isolate ./apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts`
@@ -81,7 +96,9 @@ function stripComments(source: string): string {
   let lastEnd = -1
   for (const { pos, end } of cuts.sort((a, b) => a.pos - b.pos)) {
     if (pos < lastEnd) continue
-    out += text.slice(cursor, pos) + ' '
+    const segment = text.slice(pos, end)
+    // B3：带行内豁免标记的注释保留原文（标记行放行靠它；其余 prose 照剥）。
+    out += text.slice(cursor, pos) + (segment.includes(EXEMPT_MARKER) ? ` ${segment} ` : ' ')
     cursor = end
     lastEnd = end
   }
@@ -103,6 +120,7 @@ function invalidRoundedTokens(content: string): string[] {
 }
 
 const WALK_DIRS = [
+  // POO-452 B2 批内七棵树。
   'app-shell',
   'chat',
   'browser',
@@ -110,20 +128,133 @@ const WALK_DIRS = [
   'right-sidebar',
   'info',
   'ui',
+  // POO-453 B3 D7 扩建十二棵树。
+  'circles',
+  'project-skills',
+  'project-prompts',
+  'automations',
+  'onboarding',
+  'product-space',
+  'messaging',
+  'workspace',
+  'support',
+  'apisetup',
+  'settings',
+  'tab-browser',
 ].map(d => join(C, d))
 const SINGLE_FILES = [
   join(C, 'projects/ProjectSettingsView.tsx'),
   join(RENDERER, 'pages/ChatPage.tsx'),
+  // POO-453 B3 D7：P/settings/**、P/SkillInfoPage.tsx、App.tsx、utils/session.ts。
+  ...walkSettingsPages(),
+  join(RENDERER, 'pages/SkillInfoPage.tsx'),
+  join(RENDERER, 'App.tsx'),
+  join(RENDERER, 'utils/session.ts'),
 ]
 
+function walkSettingsPages(): string[] {
+  const dir = join(RENDERER, 'pages/settings')
+  return readdirSync(dir)
+    .filter(entry => /\.(ts|tsx)$/.test(entry))
+    .map(entry => join(dir, entry))
+}
+
 /** 永久排除（相对 RENDERER；守卫规则本身，不属于任何单元的欠账）。 */
-const PERMANENT_EXCLUSIONS = ['components/chat/EmptyStateHint.tsx']
+const PERMANENT_EXCLUSIONS = [
+  // POO-452 B2。
+  'components/chat/EmptyStateHint.tsx',
+  // POO-453 B3 Q18 死代码（不改不删）。
+  'components/tab-browser/AllAppsView.tsx',
+  'components/tab-browser/ManageHomeAppsDialog.tsx',
+  'components/tab-browser/OrganizationAppCard.tsx',
+  'components/tab-browser/AppIcon.tsx',
+  'components/settings/SettingsEditRow.tsx',
+  'components/workspace/WorkspaceCreationScreen.tsx',
+  'components/icons/ConnectionIcon.tsx',
+]
+
+/** 行内豁免标记（D1 唯一圆角豁免：应用图标 tile 13px 角，Q14-A）。同行生效。 */
+const EXEMPT_MARKER = 'uio3-exempt'
 
 /**
  * 豁免表（相对 RENDERER，随单元收缩；落地一个单元删一组）。
- * U5 起批内全部清零——表为空且必须保持为空。
+ * U0 落地时列全量待改文件（POO-453 B3 U1–U6）；U6 收口时表清空并恢复空断言。
  */
-const EXEMPTED_FILES: string[] = []
+const EXEMPTED_FILES: string[] = [
+  // --- U1 技能与自动化（POO-453 B3） ---
+  'components/project-skills/ProjectSkillHistoryDrawer.tsx',
+  'components/project-skills/ProjectSkillSubmitDialog.tsx',
+  'components/project-skills/ProjectSkillDraftCard.tsx',
+  'components/project-skills/ProjectSkillsEmptyState.tsx',
+  'components/project-skills/ProjectSkillsListPanel.tsx',
+  'components/project-skills/ProjectSkillDetailPage.tsx',
+  'components/project-skills/ProjectSkillReviewPanel.tsx',
+  'components/project-prompts/ProjectPromptReviewPanel.tsx',
+  'components/project-prompts/ProjectPromptSubmitDialog.tsx',
+  'components/project-prompts/ProjectPromptDraftCard.tsx',
+  'components/project-prompts/ProjectPromptsPage.tsx',
+  'components/automations/AutomationCard.tsx',
+  'components/automations/AutomationInfoPage.tsx',
+  'components/automations/AutomationsListPanel.tsx',
+  'components/automations/AutomationAvatar.tsx',
+  'components/automations/CronBuilder.tsx',
+  // --- U2 圈子与企业 ---
+  'components/circles/CircleDetailPage.tsx',
+  'components/circles/CircleContentPanel.tsx',
+  'components/circles/LeaveCircleDialog.tsx',
+  'components/circles/CircleSupportPanel.tsx',
+  'components/circles/CircleSkillSummary.tsx',
+  'components/circles/CircleReturnPanel.tsx',
+  'components/circles/CircleUpdatesPanel.tsx',
+  'components/circles/MyCirclesPage.tsx',
+  'components/circles/MemberCircleRow.tsx',
+  'components/circles/CircleSubscriptionPanel.tsx',
+  'components/messaging/MessagingPlatformIcon.tsx',
+  'components/workspace/primitives.tsx',
+  // --- U3 启动登录与空间 ---
+  'components/onboarding/AdminLoginStep.tsx',
+  'components/onboarding/ProviderSelectStep.tsx',
+  'components/onboarding/APISetupStep.tsx',
+  'components/onboarding/OnboardingWizard.tsx',
+  'components/onboarding/BrowserLoginStep.tsx',
+  'components/onboarding/AdminKickedStep.tsx',
+  'components/apisetup/ApiKeyInput.tsx',
+  'components/product-space/ProductSpaceErrorScreen.tsx',
+  'components/product-space/ProductSpaceContractGate.tsx',
+  'components/product-space/CreateProjectDialog.tsx',
+  'components/product-space/ProductSpaceSwitchDialog.tsx',
+  'components/product-space/ProductSpaceSwitcher.tsx',
+  'components/product-space/ProductSpacePreparationScreen.tsx',
+  'components/product-space/HomeSpaceContext.tsx',
+  'components/product-space/ProductSpaceSelectScreen.tsx',
+  'App.tsx',
+  'utils/session.ts',
+  // --- U4 设置收尾 ---
+  'pages/settings/SettingsNavigator.tsx',
+  // --- U5 首页遗留（b1 欠账；应用图标 tile 两处改后带行内豁免标记） ---
+  'components/tab-browser/HomePage.tsx',
+  'components/tab-browser/MemberAppCard.tsx',
+  'components/tab-browser/HomeAppErrorToastDescription.tsx',
+  // --- U6 全产品收口 ---
+  'components/support/ReportProblemDialog.tsx',
+]
+
+/**
+ * 提取文件内的任意值圆角违规（按行报 L 行号与类名）：
+ * 剥注释后逐行匹配 PATTERN；带豁免标记的行放行（标记同行生效）。
+ */
+function arbitraryRoundedOffenders(content: string): string[] {
+  const stripped = stripComments(content)
+  const offenders: string[] = []
+  stripped.split('\n').forEach((line, index) => {
+    if (line.includes(EXEMPT_MARKER)) return
+    for (const match of line.matchAll(new RegExp(PATTERN.source, 'g'))) {
+      offenders.push(`L${index + 1}: ${match[0]}`)
+    }
+  })
+  return offenders
+}
+
 function walk(dir: string, acc: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry)
@@ -138,18 +269,17 @@ function walk(dir: string, acc: string[] = []): string[] {
   return acc
 }
 
-describe('POO-452 B2 D7 — renderer 批内圆角全部在刻度上（rounded-[Npx] = 0，豁免表随单元收缩）', () => {
-  it('扫描批内七棵树与两个单文件；不在豁免表的文件出现任意值圆角即失败', () => {
+describe('POO-453 B3 D7 — renderer 批内圆角全部在刻度上（rounded-[Npx] = 0，豁免表随单元收缩）', () => {
+  it('扫描 B2 七棵树 + B3 十二棵树与单文件；不在豁免表的文件出现任意值圆角即失败', () => {
     const files = [...WALK_DIRS.flatMap(d => walk(d)), ...SINGLE_FILES]
-    expect(files.length).toBeGreaterThan(150)
+    expect(files.length).toBeGreaterThan(300)
 
     const offenders: string[] = []
     for (const file of files) {
       const rel = relative(RENDERER, file)
       if (PERMANENT_EXCLUSIONS.includes(rel)) continue
       if (EXEMPTED_FILES.includes(rel)) continue
-      const content = stripComments(readFileSync(file, 'utf-8'))
-      if (PATTERN.test(content)) offenders.push(rel)
+      offenders.push(...arbitraryRoundedOffenders(readFileSync(file, 'utf-8')).map(hit => `${rel}: ${hit}`))
     }
     expect(offenders).toEqual([])
   })
@@ -158,14 +288,14 @@ describe('POO-452 B2 D7 — renderer 批内圆角全部在刻度上（rounded-[N
     for (const rel of EXEMPTED_FILES) {
       const content = readFileSync(join(RENDERER, rel), 'utf-8')
       expect(
-        PATTERN.test(content),
+        arbitraryRoundedOffenders(content).length,
         `${rel} 已不带任意值圆角——从豁免表删掉这行`
-      ).toBe(true)
+      ).toBeGreaterThan(0)
     }
   })
 
-  it('豁免表保持为空（U5 起批内全清零；新欠账应改回刻度类而不是加行）——与 ui 侧同款', () => {
-    expect(EXEMPTED_FILES).toEqual([])
+  it('豁免表全量登记批内待改文件（U0–U5 非空；U6 收口清空后改回空断言）——B3 D7 审查修正②', () => {
+    expect(EXEMPTED_FILES.length).toBeGreaterThan(0)
   })
 
   it('rounded- 后缀必须在刻度白名单内（方位+刻度组合；抓字母重复的无效类名）', () => {
@@ -228,5 +358,23 @@ describe('POO-452 B2 D7 复审加固 — stripComments 与刻度白名单自测�
     expect(
       invalidRoundedTokens('rounded-s-s-lg rounded-b-b-xl rounded-l-l-md rounded-t-t-2xl rounded-foo rounded-md-lg')
     ).toEqual(['rounded-s-s-lg', 'rounded-b-b-xl', 'rounded-l-l-md', 'rounded-t-t-2xl', 'rounded-foo', 'rounded-md-lg'])
+  })
+
+  it('行内豁免标记自测（B3 D1/D7）：标记同行放行，非同行与无标记照抓', () => {
+    // 同行标记（应用图标 tile 形态）放行。
+    expect(arbitraryRoundedOffenders(`const a = 'size-[42px] rounded-[13px]' // uio3-exempt: Q14-A 应用图标 tile 角是图标形状组成部分`)).toEqual([])
+    expect(arbitraryRoundedOffenders(`const a = 'rounded-[13px]' /* uio3-exempt: Q14-A */`)).toEqual([])
+    // 标记在上一行（非同行）不放行。
+    expect(
+      arbitraryRoundedOffenders(`// uio3-exempt: 上一行的标记不算\nconst a = 'rounded-[13px]'`).length
+    ).toBe(1)
+    // 无标记照抓；同行其他无标记类名一起报。
+    expect(arbitraryRoundedOffenders(`const a = 'rounded-[13px]'`).length).toBe(1)
+    expect(arbitraryRoundedOffenders(`const a = 'rounded-[13px] rounded-[9px]'`).length).toBe(2)
+    // 注释里出现「uio3-exempt」字样但注释外的真实类名仍要放行判定基于同行——
+    // 剥注释后标记保留，同行代码放行；下一行无标记照抓。
+    expect(
+      arbitraryRoundedOffenders(`const a = 'rounded-[13px]' /* uio3-exempt: x */\nconst b = 'rounded-[9px]'`).length
+    ).toBe(1)
   })
 })
