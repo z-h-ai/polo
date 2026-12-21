@@ -79,6 +79,14 @@ export interface CreateWindowOptions {
   focused?: boolean
   /** Deep link URL to navigate to after window loads (without ?window= param) */
   initialDeepLink?: string
+  /**
+   * POO-433 (BUG-002): where `initialDeepLink` entered main. Only handleDeepLink
+   * knows the origin of the link it clamped/forwarded, so it passes it here;
+   * the payload below carries it to the renderer. Anything else (the
+   * app-internal "open session in new window" handler) omits it and defaults
+   * to `'external'`.
+   */
+  initialDeepLinkOrigin?: 'external' | 'internal'
   /** Full URL to restore from saved state (preserves route/query params) */
   restoreUrl?: string
   launchContext?: WorkbenchWindowContext
@@ -344,7 +352,7 @@ export class WindowManager {
   createWindow(options: CreateWindowOptions): BrowserWindow {
     this.setupWebviewSecurity()
 
-    const { workspaceId, focused = false, initialDeepLink, restoreUrl } = options
+    const { workspaceId, focused = false, initialDeepLink, initialDeepLinkOrigin, restoreUrl } = options
 
     // Load platform-specific app icon
     // In packaged app, resources are at dist/resources/ (same level as __dirname)
@@ -614,6 +622,12 @@ export class WindowManager {
                 actionParams: target.actionParams,
                 callbackId: target.callbackId,
                 joinToken: target.joinToken,
+                // POO-433 (BUG-002): the origin the link entered main with —
+                // the renderer reads it to clamp the default permission of
+                // external new-session links without an explicit mode.
+                // Unlabeled (e.g. the app-internal open-session-in-new-window
+                // handler) fails safe as 'external'.
+                origin: initialDeepLinkOrigin ?? 'external',
               })
             }, 100)
           }

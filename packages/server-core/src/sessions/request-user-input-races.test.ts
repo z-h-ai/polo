@@ -1,7 +1,10 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
+import { FALLBACK_CONFIG_DEFAULTS } from '@polo-ai/shared/config/storage'
+import { pendingShareRevokeFilePath, resolvePendingShareRevokesRoot } from './pending-share-revokes.ts'
 import * as serverCoreDomain from '@polo-ai/server-core/domain'
 
 // Fault injection for releaseBrowserOwnershipOnForcedStop — must be installed
@@ -34,6 +37,12 @@ const { buildQuestionFixtures } = await import('./request-user-input-fixtures.ts
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } = await import('../runtime/product-space-executions')
 const { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } = await import('../handlers/rpc/trusted-product-space-account')
 
+// POO-432 门禁：CONFIG_DIR 与 config-defaults.json 的路径是 import 期解析的。
+// 只在「导入时 POLO_AI_CONFIG_DIR 已经设置」（即本次进程已隔离）才允许
+// beforeEach 补写 defaults；未隔离的门禁下 CONFIG_DIR 指向真实 ~/.polo-ai，
+// 绝不能写。在所有 import 完成后立即捕获，避免被测试内的改动污染。
+const IMPORT_TIME_CONFIG_DIR_ENV = process.env.POLO_AI_CONFIG_DIR
+
 const TEST_ACCOUNT_ID = 'account-a'
 const TEST_SPACE_ID = 'space-personal'
 
@@ -59,6 +68,11 @@ const TEST_SPACE_ID = 'space-personal'
 
 describe('request_user_input race + fault coverage (restored from b5bd957f)', () => {
   let tmpRoot: string
+  // POO-432: the delete flow persists a pending-share-revoke record under
+  // POLO_AI_CONFIG_DIR (resolved at call time). Every test here must run
+  // against a temp config dir — never the real ~/.polo-ai.
+  let configRoot: string
+  let originalConfigDirEnv: string | undefined
   let sm: InstanceType<typeof import('./SessionManager').SessionManager>
   let events: Array<Record<string, unknown>>
   let flushCalls: number
@@ -69,6 +83,18 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
 
   beforeEach(() => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'sm-question-races-'))
+    configRoot = mkdtempSync(join(tmpdir(), 'sm-question-races-config-'))
+    originalConfigDirEnv = process.env.POLO_AI_CONFIG_DIR
+    process.env.POLO_AI_CONFIG_DIR = configRoot
+    // POO-432 门禁要求本文件在隔离 POLO_AI_CONFIG_DIR 下可跑。CONFIG_DIR 与
+    // config-defaults.json 的路径是 import 期解析的；隔离空目录缺该文件时，
+    // 冷加载路径上的 loadConfigDefaults 会抛错（agent 恢复失败，用例误报）。
+    // 仅当导入时已隔离才补写 fallback defaults；未隔离时不写，避免碰真实
+    // ~/.polo-ai（其 config-defaults.json 本就存在，不会走这个分支）。
+    if (IMPORT_TIME_CONFIG_DIR_ENV !== undefined && !existsSync(join(CONFIG_DIR, 'config-defaults.json'))) {
+      mkdirSync(CONFIG_DIR, { recursive: true })
+      writeFileSync(join(CONFIG_DIR, 'config-defaults.json'), `${JSON.stringify(FALLBACK_CONFIG_DEFAULTS, null, 2)}\n`, 'utf-8')
+    }
     sm = new SessionManager()
     events = []
     flushCalls = 0
@@ -97,6 +123,9 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
     seededSessionIds.clear()
     await new Promise(r => setTimeout(r, 650))
     rmSync(tmpRoot, { recursive: true, force: true })
+    rmSync(configRoot, { recursive: true, force: true })
+    if (originalConfigDirEnv === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = originalConfigDirEnv
   })
 
   afterAll(() => {
@@ -438,6 +467,17 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
     await sm.respondToQuestion('r-del-window', makeAnswerResolution(request))
     expect(agentInitCalls).toBe(1)
 
+    // POO-432: respondToQuestion 触发冷加载（ensureMessagesLoaded →
+    // loadMessagesFromDisk），后者把磁盘头原样覆写回内存记录的分享字段
+    // （sharedUrl/sharedId/sharedWriteToken 是对同一个 map 条目对象的赋值，
+    // 并不是「替换了 managed 记录」）。磁盘头没有分享字段，于是上面种下的
+    // sharedId 被磁盘值（undefined）覆盖丢失——下面的删除实际上从未跨过撤销
+    // 窗口。在同一个存活条目上重新补盖，让删除真正走 share-revoke 路径
+    // （并自 POO-432 起落一条 pending-share-revoke 记录）。
+    const liveManaged = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('r-del-window') as unknown as { sharedId?: string; sharedUrl?: string }
+    liveManaged.sharedId = 'share-123'
+    liveManaged.sharedUrl = 'https://viewer.example.com/s/share-123'
+
     // Slow external I/O: the share revoke stalls for 1400ms inside
     // deleteSession — the delete promise stays unresolved PAST the 1000ms
     // retry expiry, so this test genuinely crosses the window in which the
@@ -464,6 +504,10 @@ describe('request_user_input race + fault coverage (restored from b5bd957f)', ()
       await new Promise(r => setTimeout(r, 1500))
       expect(agentInitCalls).toBe(1)
       expect(events.filter(e => e.type === 'error').length).toBe(errorEventsMidWindow)
+      // POO-432: the revoke stalled (offline), so the pending-share-revoke
+      // record for share-123 MUST still exist in the temp config dir — the
+      // retry queue takes over from here (and never from the real ~/.polo-ai).
+      expect(existsSync(pendingShareRevokeFilePath(resolvePendingShareRevokesRoot(configRoot), 'share-123'))).toBe(true)
     } finally {
       globalThis.fetch = realFetch
     }
