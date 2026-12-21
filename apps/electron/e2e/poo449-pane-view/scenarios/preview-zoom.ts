@@ -32,9 +32,15 @@ type Ctx = Parameters<Scenario['run']>[0]
 
 export const PREVIEW_ZOOM: Scenario = {
   id: 'UEV-10',
-  title: '预览放大：内嵌代码查看器无缩放控件（U9 契约）；viewer-zoom 家族与右栏头部同源',
+  title: '预览放大（partial）：内嵌代码查看器无缩放控件（U9 契约）；viewer-zoom 家族与右栏头部同源——全屏放大分支需带 tool-output 的夹具消息',
   unit: 'U9',
-  status: 'implemented',
+  // 复查口径修正（P1-2 ④）: 'partial' — what runs here asserts the EMBEDDED
+  // rule (zoom-less code viewer + the shared testid family), NOT the card's
+  // fullscreen zoom. Staying out of the default implemented set keeps the
+  // partial card from being recorded green by a default run; select it
+  // explicitly with POO449_SCENARIOS=UEV-10 (the gap + the component-level
+  // fullscreen coverage are documented in EVIDENCE.md §3/§5).
+  status: 'partial',
   async run(ctx) {
     const path = `${ctx.workspace}/fixtures/${FIXTURE_TS}`
     await openFileTab(ctx, path)

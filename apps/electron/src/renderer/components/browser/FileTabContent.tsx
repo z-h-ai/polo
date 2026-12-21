@@ -132,8 +132,8 @@ export function FileTabContent({
             ? <MissingFileFace tab={tab} sessionId={sessionId} />
             : fileState === 'source-only'
               ? <SourceOnlyFace tab={tab} />
-              : fileState === 'project'
-                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+                : fileState === 'project'
+                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} embedded={host === 'sidebar'} />
                 : fileState === 'entry'
                   ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
                   : isFileTabUnboundReference(tab.url)

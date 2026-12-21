@@ -21,6 +21,28 @@ if (typeof (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserve
   }
 }
 
+// Review P1-2 ②-1: a CONTROLLABLE ResizeObserver (the passive stub above
+// never fires) — the narrow-header cases feed the scroll column's clientWidth
+// by hand, the same rect-model discipline OfficePreview.isolated documents.
+// disconnect() drops the callback so unmounted viewers stop receiving fires.
+const resizeCallbacks: Array<ResizeObserverCallback> = []
+;(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+  private readonly cb: ResizeObserverCallback
+  constructor(cb: ResizeObserverCallback) {
+    this.cb = cb
+    resizeCallbacks.push(cb)
+  }
+  observe() {}
+  unobserve() {}
+  disconnect() {
+    const index = resizeCallbacks.indexOf(this.cb)
+    if (index >= 0) resizeCallbacks.splice(index, 1)
+  }
+}
+const fireResize = () => {
+  for (const cb of [...resizeCallbacks]) cb([], {} as ResizeObserver)
+}
+
 // react-pdf stands-ins: Document fires the load-success with a FAKE doc
 // proxy (numPages + outline + page viewport); Page echoes its props into
 // the DOM so the tests can assert which page renders at which width.
@@ -248,5 +270,81 @@ describe('PdfPagedViewer (POO-449 U5)', () => {
     // overlay.loadFailed + loadPdfFailedDetail copy.
     expect(screen.getByText('Load Failed')).toBeTruthy()
     expect(screen.getByText(/disk gone/)).toBeTruthy()
+  })
+})
+
+// ── review P1-2 ②-1: the PDF header's narrow tiers ──────────────────────────
+//
+// happy-dom does no layout — the GEOMETRY side is the repo's rect-model
+// convention (BrowserAreaTabStrip.layout / OfficePreview.isolated): constant
+// intrinsic widths from the class names, coupled to the mounted DOM facts.
+// The REAL rect assertions at 240px run in the poo449 e2e harness (UEV-15's
+// PDF leg, real Chromium layout).
+describe('PdfPagedViewer 窄栏头部 (review P1-2 ②-1)', () => {
+  /** Feed the scroll column's clientWidth (the header's measured width) and
+   * fire the observer — the viewer re-renders its header tiers. */
+  async function feedPaneWidth(width: number) {
+    const scroll = document.querySelector('[data-testid="pdf-viewer"] .min-h-0.flex-1.overflow-auto') as HTMLElement | null
+    expect(scroll).toBeTruthy()
+    Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => width })
+    fireResize()
+    await act(async () => { await flush() })
+  }
+
+  it('240px floor: total dropped, zoom goes mini (−/+ only), the shrink-0 content fits the line', async () => {
+    mountViewer()
+    await waitFor(() => expect(screen.getByTestId('pdf-page-total')).toBeTruthy())
+    await feedPaneWidth(240)
+
+    // Tier: the pill loses 「/ N」 and the zoom loses its menu — steps remain.
+    await waitFor(() => expect(screen.queryByTestId('pdf-page-total')).toBeNull())
+    expect(screen.queryByTestId('viewer-zoom-menu-toggle')).toBeNull()
+    expect(screen.getByTestId('viewer-zoom-out')).toBeTruthy()
+    expect(screen.getByTestId('viewer-zoom-in')).toBeTruthy()
+    expect(screen.getByTestId('pdf-page-input')).toBeTruthy()
+    const close = screen.getByTitle('Close (Esc)')
+
+    // Rect model: pill (px-1 8 + arrows 24×2 + input 36 + gaps 2×2) +
+    // mini zoom (28+1+28) + close (p-1.5×2 + 16 icon) + the two gap-2 gaps,
+    // against the line minus the header's px-3.
+    const pill = 8 + 24 + 36 + 24 + 4
+    const zoomMini = 28 + 1 + 28
+    const closeButton = 28
+    const rightSide = pill + zoomMini + closeButton + 8 + 8
+    expect(rightSide).toBeLessThanOrEqual(240 - 24)
+    // The close button stays inside the viewer root (the e2e UEV-15 PDF leg
+    // asserts the real rect at this width).
+    expect(screen.getByTestId('pdf-viewer').contains(close)).toBe(true)
+  })
+
+  it('306px: pill-narrow tier — total stays out, the compact zoom middle returns', async () => {
+    mountViewer()
+    await waitFor(() => expect(screen.getByTestId('pdf-page-total')).toBeTruthy())
+    await feedPaneWidth(306)
+
+    await waitFor(() => expect(screen.queryByTestId('pdf-page-total')).toBeNull())
+    expect(screen.getByTestId('viewer-zoom-menu-toggle')).toBeTruthy()
+    const middle = screen.getByTestId('viewer-zoom-menu-toggle')
+    expect(middle.className).toContain('min-w-[56px]')
+    expect(middle.className).not.toContain('min-w-[84px]')
+    const close = screen.getByTitle('Close (Esc)')
+
+    // Rect model: pill 96 + compact zoom (28+1+56+1+28) + close + gaps.
+    const pill = 8 + 24 + 36 + 24 + 4
+    const zoomCompact = 28 + 1 + 56 + 1 + 28
+    const rightSide = pill + zoomCompact + 28 + 8 + 8
+    expect(rightSide).toBeLessThanOrEqual(306 - 24)
+    expect(screen.getByTestId('pdf-viewer').contains(close)).toBe(true)
+  })
+
+  it('above the pill threshold the full header returns (total + normal middle)', async () => {
+    mountViewer()
+    await waitFor(() => expect(screen.getByTestId('pdf-page-total')).toBeTruthy())
+    await feedPaneWidth(360)
+
+    await waitFor(() => expect(screen.getByTestId('pdf-page-total').textContent).toContain('3'))
+    expect(screen.getByTestId('viewer-zoom-menu-toggle').className).toContain('min-w-[84px]')
+    // aria-label mirrors the title's full 「N / M」 text (②偏离条件 3).
+    expect(screen.getByTestId('pdf-page-input').parentElement?.getAttribute('aria-label')).toContain('1')
   })
 })

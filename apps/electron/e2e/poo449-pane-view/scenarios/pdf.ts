@@ -3,10 +3,11 @@
  *
  * UEV-05: 指南-60页.pdf opens in the paged viewer; ‹/› page one at a time
  * (‹ disabled at the first page), typing 40 into pdf-page-input lands on
- * page 40 with exactly one rendered canvas, and the zoom steps change the
- * rendered page's REAL rect (fit-width fills the pane minus the p-4
- * padding, − steps the scale down) — the geometry the isolated tests
- * cannot produce.
+ * page 40 with exactly one rendered canvas, and the zoom steps are asserted
+ * at STEP-EFFECT strength (复查口径修正): − drops the rendered percent
+ * strictly below the pre-click value and the canvas rect follows; + climbs
+ * strictly back above — fit-width still fills the pane minus the p-4
+ * padding. The geometry the isolated tests cannot produce.
  *
  * UEV-06: 指南-带目录.pdf shows the outline toggle → panel lists the 3-level
  * bookmarks (12 entries, make-fixtures.py) → clicking an entry jumps to its
@@ -51,9 +52,19 @@ const pageInputValue = (ctx: Ctx) =>
     return el ? (Number(el.value) || null) : null
   })()`)
 
+/** The ZoomControl middle's rendered percent (null when the menu button is
+ * collapsed away on a mini header). */
+const zoomPercent = (ctx: Ctx) =>
+  ctx.js<number | null>(`(() => {
+    const el = document.querySelector('[data-testid="viewer-zoom-menu-toggle"]')
+    if (!el) return null
+    const m = /(\\d+)\\s*%/.exec(el.textContent ?? '')
+    return m ? Number(m[1]) : null
+  })()`)
+
 export const PDF_60P: Scenario = {
   id: 'UEV-05',
-  title: '60 页 PDF：上一页/下一页、输入页码 40、缩放步进与适合宽度（真实键鼠 + rect）',
+  title: '60 页 PDF：上一页/下一页、输入页码 40、缩放步进（−/＋ 各自严格生效）与适合宽度（真实键鼠 + rect）',
   unit: 'U5',
   status: 'implemented',
   async run(ctx) {
@@ -61,8 +72,10 @@ export const PDF_60P: Scenario = {
     // The header renders the paged chrome.
     await waitFor(ctx, '[data-testid="pdf-page-input"]')
     await waitFor(ctx, '[data-testid="pdf-page-total"]')
+    // 复查口径修正（P1-2 ④）: the total span renders the literal "/ 60"
+    // prefix — the raw textContent is NOT a bare 60.
     const total = await domText(ctx, '[data-testid="pdf-page-total"]')
-    ctx.check('UEV-05 前置：60 页文档装进分页查看器（总页数 60）', total === '60', { total })
+    ctx.check('UEV-05 前置：60 页文档装进分页查看器（总页数文本「/ 60」）', total === '/ 60', { total })
     ctx.check('UEV-05 前置：初始页为第 1 页', (await pageInputValue(ctx)) === 1, { page: await pageInputValue(ctx) })
 
     // ‹ disabled on page 1; › pages forward exactly once.
@@ -101,9 +114,34 @@ export const PDF_60P: Scenario = {
       { fitWidth: fitWidthRect, paneWidth: paneRect?.width },
     )
     ctx.check('UEV-05 步骤：真实点击缩放 −', await clickVisibleReal(ctx, '[data-testid="viewer-zoom-out"]'), null)
-    await new Promise(r => setTimeout(r, 300))
+    // 复查口径修正（P1-2 ④）: step EFFECT is the contract — the rendered
+    // percent must go strictly BELOW the pre-click value (and the canvas
+    // with it), not merely「smaller than the 100% fit width」which a dead
+    // button could satisfy by luck of the fit computation.
+    const percentBeforeMinus = await zoomPercent(ctx)
+    await ctx.until(async () => {
+      const p = await zoomPercent(ctx)
+      return p !== null && percentBeforeMinus !== null && p < percentBeforeMinus
+    }, 8000)
+    const percentAfterMinus = await zoomPercent(ctx)
     const widthStepped = (await visibleRectOf(ctx, '[data-testid="pdf-viewer"] canvas'))?.width ?? 0
-    ctx.check('UEV-05：− 后画布变小（步进生效）', widthStepped < widthAt100, { widthAt100, widthStepped })
+    ctx.check(
+      'UEV-05：− 步进生效（scale 严格小于 − 前，画布同步变小）',
+      percentBeforeMinus !== null && percentAfterMinus !== null && percentAfterMinus < percentBeforeMinus && widthStepped < widthAt100,
+      { percentBeforeMinus, percentAfterMinus, widthAt100, widthStepped },
+    )
+    // And the reverse step: + must climb strictly ABOVE the post−− value.
+    ctx.check('UEV-05 步骤：真实点击缩放 +', await clickVisibleReal(ctx, '[data-testid="viewer-zoom-in"]'), null)
+    await ctx.until(async () => {
+      const p = await zoomPercent(ctx)
+      return p !== null && percentAfterMinus !== null && p > percentAfterMinus
+    }, 8000)
+    const percentAfterPlus = await zoomPercent(ctx)
+    ctx.check(
+      'UEV-05：+ 步进生效（scale 严格大于 − 后）',
+      percentAfterMinus !== null && percentAfterPlus !== null && percentAfterPlus > percentAfterMinus,
+      { percentAfterMinus, percentAfterPlus },
+    )
     await ctx.capture('UEV-05-zoom-stepped')
 
     ctx.check('UEV-05 收尾：页签仍为文件页签', (await paneProbe(ctx)).contentFile, null)

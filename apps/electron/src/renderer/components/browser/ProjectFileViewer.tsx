@@ -49,9 +49,16 @@ export interface ProjectFileViewerProps {
    * pptx viewer (absent on the no-session overlay, which has no tab).
    */
   tabId?: string
+  /**
+   * Review P1-2 ②-2 (UEV-15): the sidebar host's embedded header mode — the
+   * OFFICE branch threads it to OfficeDocumentView so the project docx/
+   * xlsx/pptx keep every control at narrow panes (the FilePreviewPane family
+   * is already embedded-shape). The no-session overlay host omits it.
+   */
+  embedded?: boolean
 }
 
-export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, embedded }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -126,7 +133,7 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId }
   if (officeKind) {
     return (
       <ViewerStateKeyProvider stateKey={viewerStateKey}>
-        <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} onClose={onClose} />
+        <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} embedded={embedded} onClose={onClose} />
       </ViewerStateKeyProvider>
     )
   }

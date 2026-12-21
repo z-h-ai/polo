@@ -190,8 +190,12 @@ export interface OfficePreviewProps {
 }
 
 /** The narrow-header threshold (ZoomControl's compact contract, plan §U4):
- * below this the pptx toggles come out and the zoom middle goes compact. */
-const HEADER_NARROW_WIDTH = 340
+ * below this the pptx toggles come out and the zoom middle goes compact.
+ * Review P1-2 ②-3: 380 — every control fully present needs ≈370–380px
+ * (page pill + toggles + normal zoom + close + gaps), so the old 340 left a
+ * dead zone where the toggles were still mounted AND the pill's page text
+ * truncated to ~0–14px. Above 380 the full header fits un-truncated. */
+const HEADER_NARROW_WIDTH = 380
 
 export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed, findNonce, embedded = false }: OfficePreviewProps) {
   const { t } = useTranslation()
@@ -399,6 +403,10 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
       className="flex min-w-0 items-center gap-0.5 rounded-[6px] bg-background px-1 shadow-minimal"
       data-testid="office-page-indicator"
       title={t('viewer.pageIndicator', { current: slideTotal > 0 ? currentSlide + 1 : '–', total: slideTotal > 0 ? slideTotal : '–' })}
+      // Review P1-2 ②偏离条件 3: the full 「N / M」 lives on the accessible
+      // name too — under flex pressure the visible text may truncate to the
+      // bare arrows (the recorded UEV-15 deviation), the label never does.
+      aria-label={t('viewer.pageIndicator', { current: slideTotal > 0 ? currentSlide + 1 : '–', total: slideTotal > 0 ? slideTotal : '–' })}
     >
       <button
         type="button"

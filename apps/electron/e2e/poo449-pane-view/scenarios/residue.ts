@@ -16,6 +16,8 @@
  *        → 零残留（修后：owner 的 SurfaceLeaveDismiss 收掉 Dialog）
  * - P3  REPRO-P3  输入框「+」面板开着 → 真实 ⌘1     → 零残留（owner 收掉面板）
  * - P4  REPRO-P4  弹出独立窗口 → 焦点在区域外 → 真实 ⌘W → 回首页；零残留
+ * - P5  REPRO-P5  文件页 AssetRow ⋯ 菜单（非受控 DropdownMenu 家族）开着 →
+ *        真实 ⌘1 → 零残留（复查 P1-1/P1-4 补路径：包裹层 open 镜像 + nonce）
  *
  * NOTE (recorded deviation, see EVIDENCE.md): the plan's P2a/P2b says
  * 「项目文件页打开重命名」— the files page itself has NO rename entry on
@@ -37,6 +39,7 @@ import {
   clickAt,
   clickSelectorReal,
   clickVisibleReal,
+  domClick,
   hoverSelectorReal,
   openFileTab,
   openTabs,
@@ -552,4 +555,66 @@ export const REPRO_P4: Scenario = {
   },
 }
 
-export const REPRO_SCENARIOS: Scenario[] = [REPRO_P1, REPRO_P2A, REPRO_P2B, REPRO_P3, REPRO_P4]
+/* ── P5: 文件页 AssetRow ⋯ 菜单（非受控 DropdownMenu 家族）开着 → 真实 ⌘1 ── */
+
+/** 复查 P1-1/P1-4 补路径: the matrix had NO path that really opens the
+ * UNCONTROLLED DropdownMenu family (the wrapped `@/components/ui/dropdown-menu`
+ * root — mirror + key nonce) before a surface switch. The project files
+ * page's AssetRow ⋯ menu is one such caller, reachable on the fixture
+ * project. Real click opens it, real ⌘1 leaves the page, zero residue. */
+export const REPRO_P5: Scenario = {
+  id: 'REPRO-P5',
+  title: 'U0-P5 文件页 AssetRow ⋯ 菜单（非受控 DropdownMenu）开着 → 真实 ⌘1（修后口径：零残留）',
+  unit: 'U0-REPRO',
+  status: 'implemented',
+  async run(ctx) {
+    await ensureProjectSurface(ctx)
+    const before = await surfaceSnapshot(ctx, '离开前（项目面）')
+
+    // Switch to the files page (the merged library) — a navigation click; the
+    // MENU open below stays a REAL click (the matrix discipline).
+    ctx.check('P5 步骤：切到文件页', await domClick(ctx, '[data-testid="pc-tab-files"]'), null)
+    await waitFor(ctx, '[data-testid="pc-library"]', 15000)
+    await waitFor(ctx, '[data-testid="pc-asset-menu-as-449-notes"]', 15000)
+
+    const menuClicked = await clickVisibleReal(ctx, '[data-testid="pc-asset-menu-as-449-notes"]')
+    ctx.check('P5 步骤：真实点击文件行 ⋯ 菜单', menuClicked, null)
+    // The Radix content portals to body; its items are role=menuitem.
+    await ctx.until(async () => (await ctx.js<number>(`document.querySelectorAll('[role="menuitem"]').length`)) > 0, 8000)
+    await new Promise(r => setTimeout(r, 400))
+    const menuOpenLayers = await bodyLayers(ctx)
+    ctx.check('P5 步骤：非受控 DropdownMenu 在 body 层打开（探针可见）', menuOpenLayers.length > 0, digestLayers(menuOpenLayers))
+    const menuOpenSnapshot = await surfaceSnapshot(ctx, '⋯ 菜单开着（⌘1 前）')
+    await ctx.capture('REPRO-P5-menu-open')
+
+    await pressChord(ctx, { key: '1', meta: true })
+    await ctx.until(async () => (await activeTabType(ctx)) === 'home', 10000)
+    await waitNativeParked(ctx)
+    await settleForAudit(ctx)
+    const after = await surfaceSnapshot(ctx, '真实 ⌘1 切首页后（settle 600ms）')
+    await ctx.capture('REPRO-P5-after-cmd1')
+
+    const residue = after.bodyLayers
+    console.log(`  [P5 RESULT] bodyLayers after ⌘1: ${residue.length} layer(s) — 修后口径 零残留: ${residue.length === 0 ? '达标' : 'FAIL'}`)
+    if (residue.length > 0) console.log(`  [P5 RESIDUE] ${JSON.stringify(digestLayers(residue))}`)
+
+    ctx.evidence('REPRO-P5', {
+      windowSize: ctx.host.getSize(),
+      viewport: await ctx.js<[number, number]>('[window.innerWidth, window.innerHeight]'),
+      fixture: 'pc-asset-menu-as-449-notes（文件页 AssetRow，包裹层非受控 DropdownMenu：open 镜像 + key nonce）',
+      planExpectation: '零残留（非受控家族已登记：owner 的强制关闭镜像 false 并重挂 Root，⌘1 切首页时 ChatPage 卸载/Radix portal 随之移除）',
+      before,
+      menuOpenSnapshot: { ...menuOpenSnapshot, layersDigest: digestLayers(menuOpenLayers) },
+      after,
+      afterLayersDigest: digestLayers(residue),
+      zeroResidue: residue.length === 0,
+      timings: { settleAfterSwitchMs: 600, menuOpenWaitMs: 400 },
+    })
+
+    ctx.check('P5 步骤：⌘1 落地（首页激活）', (await activeTabType(ctx)) === 'home', null)
+    ctx.check('P5 零残留：⌘1 切首页后 body 层为空', residue.length === 0, digestLayers(residue))
+    await cleanupBodyLayers(ctx, 'P5')
+  },
+}
+
+export const REPRO_SCENARIOS: Scenario[] = [REPRO_P1, REPRO_P2A, REPRO_P2B, REPRO_P3, REPRO_P4, REPRO_P5]

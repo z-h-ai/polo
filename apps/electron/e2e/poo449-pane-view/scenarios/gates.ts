@@ -4,8 +4,12 @@
  *
  * - too-large-101mb.pdf (>100MB mirror): the 「文件过大」 face; NONE of the
  *   new viewer testids (pdf-viewer / office chrome) ever mount;
- * - too-large-26mib.xlsx (>25MiB library cap): the TEXT version face (the
- *   bounded extractor), not the grid;
+ * - too-large-26mib.xlsx (>25MiB library cap): skips the grid pre-read; the
+ *   text extraction then answers UNSUPPORTED on this harness (main.ts's
+ *   fixture channel only answers text-ish files), so the product lands the
+ *   CANNOT-PREVIEW face (复查口径修正 P1-2 ④: the text-version notice never
+ *   appears here, and the old `.office-xlsx-grid` selector names an element
+ *   the product does not have — an empty assertion);
  * - no console errors across the whole leg.
  *
  * Run: POO449_SCENARIOS=UEV-16 bun apps/electron/e2e/poo449-pane-view/run.mjs
@@ -32,7 +36,7 @@ const VIEWER_TESTIDS = [
 
 export const RENDER_GATES: Scenario = {
   id: 'UEV-16',
-  title: '渲染门：101MB pdf 出 too-large；26MiB xlsx 走文字版；新查看器 testid 不出现；无 console error',
+  title: '渲染门：101MB pdf 出 too-large；26MiB xlsx 走 cannot-preview（harness 文本通道不支持 xlsx）；新查看器 testid 不出现；无 console error',
   unit: 'U5',
   status: 'implemented',
   async run(ctx) {
@@ -46,18 +50,23 @@ export const RENDER_GATES: Scenario = {
     }
     await ctx.capture('UEV-16-pdf-gate')
 
-    // ── the 25MiB xlsx pre-check takes the text version ────────────────────
+    // ── the 25MiB xlsx gate: pre-read skipped, extraction unsupported here ─
     await openFileTab(ctx, `${ctx.workspace}/fixtures/too-large-26mib.xlsx`)
     await ctx.until(async () => (await paneProbe(ctx)).contentFile)
-    // The xlsx over its LIBRARY cap (25 MiB) skips the grid and reads the
-    // text version through the bounded extractor.
-    await waitFor(ctx, '[data-testid="browser-area-file-office-text-loading"]')
-    await waitFor(ctx, '[data-testid="office-text-version-notice"]')
-    ctx.check('UEV-16：26MiB xlsx → 文字版（说明条出现）', (await domCount(ctx, '[data-testid="office-text-version-notice"]')) === 1, null)
-    ctx.check('UEV-16：xlsx 不挂网格查看器', (await domCount(ctx, '[data-testid="xlsx-viewer-stub"], .office-xlsx-grid')) === 0, null)
-    await ctx.capture('UEV-16-xlsx-text')
+    // The xlsx over its LIBRARY cap (25 MiB) skips the grid pre-read; the
+    // bounded extractor then answers `unsupported` on this harness — the
+    // product's terminal face is cannot-preview (with the OS exits), NOT the
+    // text version.
+    await waitFor(ctx, '[data-testid="browser-area-file-office-cannot-preview"]', 30000)
+    ctx.check('UEV-16：26MiB xlsx → cannot-preview 面（harness 文本通道不支持 xlsx）', (await domCount(ctx, '[data-testid="browser-area-file-office-cannot-preview"]')) === 1, { face: await domText(ctx, '[data-testid="browser-area-file-office-cannot-preview"]') })
+    ctx.check('UEV-16：文字版说明条不出现（unsupported 走不到文字版）', (await domCount(ctx, '[data-testid="office-text-version-notice"]')) === 0, null)
+    // No viewer chrome on the gate face either.
+    for (const testid of ['[data-testid="office-page-indicator"]', '[data-testid="office-thumb-rail"]', '[data-testid="office-search-panel"]', '[data-testid="viewer-zoom"]']) {
+      ctx.check(`UEV-16：xlsx 门内不挂查看器（${testid} 不存在）`, (await domCount(ctx, testid)) === 0, null)
+    }
+    await ctx.capture('UEV-16-xlsx-cannot-preview')
 
-    // The extraction is bounded — its face resolves (notice) with no error.
+    // The gate faces resolve with no production-surface console error.
     const consoleErrors = ctx.guestConsoleErrors()
     ctx.check('UEV-16：无 console error', consoleErrors.length === 0, consoleErrors.slice(0, 5))
   },

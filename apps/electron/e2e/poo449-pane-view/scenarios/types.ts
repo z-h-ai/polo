@@ -14,9 +14,13 @@ export interface Scenario {
   title: string
   unit: string
   /** 'implemented' runs in the default set; 'defined' is a placeholder that
-   * fails loudly when explicitly selected. U0's REPRO matrix uses unit
-   * 'U0-REPRO' (POO449_SCENARIOS=REPRO expands to the whole group). */
-  status: 'implemented' | 'defined'
+   * fails loudly when explicitly selected; 'partial' (复查 P1-2 ④) asserts a
+   * real SUBSET of the UEV card — it stays OUT of the default run so a
+   * partial card is never recorded green, and is selected explicitly
+   * (POO449_SCENARIOS=UEV-XX) with the gap documented in EVIDENCE.md. U0's
+   * REPRO matrix uses unit 'U0-REPRO' (POO449_SCENARIOS=REPRO expands to the
+   * whole group). */
+  status: 'implemented' | 'defined' | 'partial'
   run: (ctx: ScenarioContext) => Promise<void>
 }
 

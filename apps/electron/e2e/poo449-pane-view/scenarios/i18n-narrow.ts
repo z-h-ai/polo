@@ -10,14 +10,18 @@
  * UEV-15: REAL keyboard on the pane sash (focus the separator, ArrowLeft
  * until the 240px floor) puts the pane at its minimum; then the pptx page
  * nav, the zoom control and the close button all have NON-ZERO rects fully
- * INSIDE the pane's inner frame and each takes a REAL click. This is the
- * real-layout proof the isolated rect-model test (OfficePreview.isolated)
- * documents.
+ * INSIDE the pane's inner frame and each takes a REAL click — and the same
+ * floor is proven for the PDF header (复查 P1-2 ②-1 补腿: the pill drops
+ * 「/ N」, the zoom middle collapses to −/+ (mini), and the close button's
+ * REAL rect stays inside the pane). This is the real-layout proof the
+ * isolated rect-model tests (OfficePreview.isolated / PdfPagedViewer.isolated)
+ * document.
  *
  * Run: POO449_SCENARIOS=UEV-14 bun apps/electron/e2e/poo449-pane-view/run.mjs
  */
 import type { Scenario } from './types'
 import {
+  FIXTURE_PDF_60P,
   FIXTURE_PPTX,
   clickVisibleReal,
   domCount,
@@ -101,7 +105,7 @@ export const I18N_LANGS: Scenario = {
 
 export const NARROW_25: Scenario = {
   id: 'UEV-15',
-  title: '最窄 25%（240px 地板）：页码/缩放/关闭 rect 非零且不出内框，可真实点击',
+  title: '最窄 25%（240px 地板）：pptx + PDF 两腿——页码/缩放/关闭 rect 非零且不出内框，可真实点击；PDF 头部窄栏规则（胶囊无总数、缩放 mini）',
   unit: 'U4',
   status: 'implemented',
   async run(ctx) {
@@ -166,6 +170,77 @@ export const NARROW_25: Scenario = {
     const middleText = await domText(ctx, '[data-testid="viewer-zoom-menu-toggle"]')
     ctx.check('UEV-15：缩放中键 compact（仅 N%）', Boolean(middleText && /%/.test(middleText) && !middleText.includes('overlay.fitWidth')), { middleText })
     await pressChord(ctx, { key: 'Escape' })
-    ctx.check('UEV-15 步骤：真实点击关闭（viewer 头部的关闭钮）', await clickVisibleReal(ctx, closeSel), null)
+    // 复查偏离条件 3: the visible 「N / M」 may truncate at the floor (the
+    // recorded UEV-15 deviation, EVIDENCE §6) — the accessible name carries
+    // the FULL text and never truncates.
+    const officePillAria = await ctx.js<string | null>(`document.querySelector('[data-testid="office-page-indicator"]')?.getAttribute('aria-label') ?? null`)
+    const officePillTitle = await ctx.js<string | null>(`document.querySelector('[data-testid="office-page-indicator"]')?.getAttribute('title') ?? null`)
+    ctx.check(
+      'UEV-15：页码胶囊 aria-label 承载完整页码文本（= title，不随可见截断）',
+      Boolean(officePillAria && officePillTitle && officePillAria === officePillTitle && officePillAria.length > 0),
+      { officePillAria, officePillTitle },
+    )
+
+    // ── the PDF header at the same floor (review P1-2 ②-1 补腿) ───────────
+    // The PDF chrome's right side is page pill + zoom + close, all shrink-0 —
+    // at the floor the new tiers answer: the pill drops 「/ N」, the zoom
+    // middle comes OUT (mini −/+), and the close button's REAL rect stays
+    // inside the pane.
+    await openFileTab(ctx, `${ctx.workspace}/fixtures/${FIXTURE_PDF_60P}`)
+    await waitFor(ctx, '[data-testid="pdf-viewer"]')
+    const pdfFloorWidth = (await paneProbe(ctx)).width
+    ctx.check('UEV-15(pdf)：打开 PDF 页签后右栏仍在地板宽', pdfFloorWidth >= 236 && pdfFloorWidth <= 246, { pdfFloorWidth })
+    await ctx.capture('UEV-15-pdf-narrow-pane')
+
+    // The narrow tiers themselves (DOM facts).
+    ctx.check('UEV-15(pdf)：窄栏下页码胶囊去掉「/ N」总数', (await domCount(ctx, '[data-testid="pdf-page-total"]')) === 0, null)
+    ctx.check('UEV-15(pdf)：窄栏下缩放中键收起（mini，仅 −/+）', (await domCount(ctx, '[data-testid="viewer-zoom-menu-toggle"]')) === 0, null)
+    // REAL rects: every remaining control non-zero and inside the pane.
+    const pdfCloseSel = `button[title="${closeTitle}"]`
+    const pdfProbe = await ctx.js<Record<string, { width: number; height: number; right: number; paneRight: number } | null>>(`(() => {
+      const pane = document.querySelector('[data-right-sidebar-pane="true"]')
+      if (!pane) return {}
+      const pr = pane.getBoundingClientRect()
+      const out = {}
+      for (const [name, sel] of Object.entries({
+        prev: '[data-testid="pdf-prev"]',
+        pageInput: '[data-testid="pdf-page-input"]',
+        next: '[data-testid="pdf-next"]',
+        zoom: '[data-testid="viewer-zoom"]',
+        zoomOut: '[data-testid="viewer-zoom-out"]',
+        close: ${JSON.stringify(pdfCloseSel)},
+      })) {
+        const el = pane.querySelector(sel)
+        if (!el) { out[name] = null; continue }
+        const r = el.getBoundingClientRect()
+        out[name] = { width: Math.round(r.width), height: Math.round(r.height), right: Math.round(r.right), paneRight: Math.round(pr.right) }
+      }
+      return out
+    })()`)
+    for (const [name, rect] of Object.entries(pdfProbe)) {
+      ctx.check(
+        `UEV-15(pdf)：${name} rect 非零且不出栏右缘`,
+        Boolean(rect && rect.width > 0 && rect.height > 0 && rect.right <= rect.paneRight + 1),
+        { name, rect },
+      )
+    }
+    await ctx.capture('UEV-15-pdf-rects')
+
+    // The pill's accessible name carries the FULL 「N / M」 text (the total
+    // is gone visually; a11y keeps it).
+    const pdfPillAria = await ctx.js<string | null>(`document.querySelector('[data-testid="pdf-page-input"]')?.parentElement?.getAttribute('aria-label') ?? null`)
+    ctx.check('UEV-15(pdf)：页码胶囊 aria-label 承载完整页码文本', Boolean(pdfPillAria && pdfPillAria.length > 0), { pdfPillAria })
+
+    // REAL clicks: the mini header stays fully operable at the floor.
+    ctx.check('UEV-15(pdf) 步骤：真实点击 › 下一页', await clickVisibleReal(ctx, '[data-testid="pdf-next"]'), null)
+    await ctx.until(async () => {
+      const page = await ctx.js<number | null>(`(() => {
+        const el = document.querySelector('[data-testid="pdf-page-input"]')
+        return el ? (Number(el.value) || null) : null
+      })()`)
+      return page === 2
+    }, 8000)
+    ctx.check('UEV-15(pdf) 步骤：真实点击缩放 −（mini 下仍可点）', await clickVisibleReal(ctx, '[data-testid="viewer-zoom-out"]'), null)
+    ctx.check('UEV-15(pdf) 步骤：真实点击关闭（PDF 头部关闭钮）', await clickVisibleReal(ctx, pdfCloseSel), null)
   },
 }
