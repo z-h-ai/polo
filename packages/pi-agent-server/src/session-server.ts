@@ -2093,6 +2093,17 @@ function replayPoloThinkingLevelAfterModelSwitch(session: AgentSession, origin: 
 async function handleSetThinkingLevel(msg: Extract<InboundMessage, { type: 'set_thinking_level' }>): Promise<void> {
   debugLog(`[set_thinking_level] Received: ${msg.level}`);
 
+  // POO-435 review (F5, pre-existing gap): record the Polo level in initConfig
+  // BEFORE the no-session early return, mirroring handleSetModel (POO-349
+  // review item 4). ensureSession() builds every (re)created session from
+  // initConfig.thinkingLevel, so without this a set_thinking_level sent
+  // before the first session is lost, and a register_tools-triggered session
+  // rebuild silently reverts the wire to the stale init level. An unknown
+  // level is not recorded (same mapping guard as below).
+  if (initConfig && THINKING_TO_PI[msg.level as keyof typeof THINKING_TO_PI]) {
+    initConfig.thinkingLevel = msg.level;
+  }
+
   if (!piSession) {
     debugLog('[set_thinking_level] No active session, ignoring');
     return;
