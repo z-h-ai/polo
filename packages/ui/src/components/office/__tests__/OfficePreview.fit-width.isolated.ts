@@ -61,6 +61,8 @@ mock.module('@aiden0z/pptx-renderer/browser', () => ({
   parseZipLazyMedia: async () => ({ files: [] }),
   buildPresentation: () => ({ width: 720, height: 405, slides: [] }),
   materializeSlideNodes: () => {},
+  // POO-449 U6a: the view API imports the search surface from the same module.
+  searchPresentation: () => [],
   renderSlide: () => ({ element: createElement('div'), ready: Promise.resolve(), dispose: () => {} }),
 }))
 
@@ -106,10 +108,28 @@ function stubBelowPaneReading(container: HTMLElement, clientWidth: number, scrol
   Object.defineProperty(scroll, 'scrollWidth', { configurable: true, get: () => scrollWidth })
 }
 
-async function renderDocx(): Promise<{ container: HTMLElement; getByTitle: ReturnType<typeof import('@testing-library/react')['getByTitle']> }> {
+async function renderDocx(): Promise<{
+  container: HTMLElement
+  getByTitle: ReturnType<typeof import('@testing-library/react')['getByTitle']>
+  getByTestId: ReturnType<typeof import('@testing-library/react')['getByTestId']>
+}> {
   const rendered = render(createElement(OfficePreview, baseProps))
   await waitFor(() => expect(rendered.getByTestId('office-docx-content')).toBeTruthy())
   return rendered
+}
+
+/**
+ * POO-449 U6b: the 「适合宽度」 text button became the merged ZoomControl's
+ * MENU item (viewer-zoom-fit-width). One helper performs the same user
+ * gesture through the new chrome: open the menu, fire the item (the menu
+ * closes with it).
+ */
+function clickFitWidth(
+  getByTitle: (title: string) => HTMLElement,
+  getByTestId: (id: string) => HTMLElement,
+): void {
+  fireEvent.click(getByTitle('viewer.zoomOptions'))
+  fireEvent.click(getByTestId('viewer-zoom-fit-width'))
 }
 
 describe('OfficePreview 适合宽度', () => {
@@ -119,16 +139,16 @@ describe('OfficePreview 适合宽度', () => {
   })
 
   it('shrinks a real overflow to fit, WITHOUT compounding on repeated clicks', async () => {
-    const { container, getByTitle } = await renderDocx()
+    const { container, getByTitle, getByTestId } = await renderDocx()
     // 2000px natural content in a 1000px pane at zoom 1: the container's
     // scrollWidth reads 2000 → one proportion lands 1 × 1000/2000 = 50%.
     stubGeometry(container, 1000, 2000)
-    fireEvent.click(getByTitle('overlay.fitWidth'))
+    clickFitWidth(getByTitle, getByTestId)
     expect(container.textContent ?? '').toContain('50%')
     // After the fit the zoomed content no longer overflows (2000 × 0.5 = the
     // pane) — the next clicks read no overflow and must HOLD 50%.
-    fireEvent.click(getByTitle('overlay.fitWidth'))
-    fireEvent.click(getByTitle('overlay.fitWidth'))
+    clickFitWidth(getByTitle, getByTestId)
+    clickFitWidth(getByTitle, getByTestId)
     expect(container.textContent ?? '').toContain('50%')
     expect(container.textContent ?? '').not.toContain('49%')
     expect(container.textContent ?? '').not.toContain('48%')
@@ -136,13 +156,13 @@ describe('OfficePreview 适合宽度', () => {
   })
 
   it('leaves a non-overflowing document at 100% — repeated clicks must NOT cascade (the real-DOM 98/96/94 bug)', async () => {
-    const { container, getByTitle } = await renderDocx()
+    const { container, getByTitle, getByTestId } = await renderDocx()
     // 800px natural in a 1000px pane: the container reads scrollWidth ==
     // clientWidth → no overflow → untouched, however often clicked.
     stubGeometry(container, 1000, 800)
-    fireEvent.click(getByTitle('overlay.fitWidth'))
-    fireEvent.click(getByTitle('overlay.fitWidth'))
-    fireEvent.click(getByTitle('overlay.fitWidth'))
+    clickFitWidth(getByTitle, getByTestId)
+    clickFitWidth(getByTitle, getByTestId)
+    clickFitWidth(getByTitle, getByTestId)
     expect(container.textContent ?? '').toContain('100%')
     expect(container.textContent ?? '').not.toContain('98%')
     expect(container.textContent ?? '').not.toContain('96%')
@@ -161,17 +181,17 @@ describe('OfficePreview 适合宽度', () => {
     const scroll = container.querySelector('[data-testid="office-preview-scroll"]') as HTMLElement
     Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => 520 })
     Object.defineProperty(scroll, 'scrollWidth', { configurable: true, get: () => 520 })
-    fireEvent.click(getByTitle('overlay.fitWidth'))
+    clickFitWidth(getByTitle, getByTestId)
     expect(container.textContent ?? '').toContain('100%')
     expect(container.textContent ?? '').not.toContain('29%')
   })
 
   it('never ZOOMS IN — a below-the-pane reading holds 100% (only-shrink backstop)', async () => {
-    const { container, getByTitle } = await renderDocx()
+    const { container, getByTitle, getByTestId } = await renderDocx()
     // Real DOM clamps a container's scrollWidth to ≥ clientWidth; the guard
     // keeps 适合宽度 one-sided even if a reading ever comes back smaller.
     stubBelowPaneReading(container, 1000, 800)
-    fireEvent.click(getByTitle('overlay.fitWidth'))
+    clickFitWidth(getByTitle, getByTestId)
     expect(container.textContent ?? '').toContain('100%')
     expect(container.textContent ?? '').not.toContain('125%')
   })

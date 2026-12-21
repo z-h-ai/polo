@@ -40,6 +40,8 @@ import {
   type SlideHandle,
 } from '@aiden0z/pptx-renderer/browser'
 import { installLinkGuard, safeDocumentLink } from './office-link-guard'
+import { createPptxViewApi, PPTX_SEARCH_HIT_ACTIVE_CLASS, PPTX_SEARCH_HIT_CLASS, type PptxViewApiHandle } from './pptx-view-api'
+import { useViewerViewState } from '../../context/viewer-state'
 import type { OfficeContentProps } from './OfficePreview'
 
 /** Gutter between slides (px). */
@@ -75,6 +77,21 @@ function ensurePptxFrameStyles(): void {
     '  background: #ffffff;',
     '  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);',
     '}',
+    // POO-449 U6a: the search overlays live INSIDE the scaled host, so the
+    // coordinates are intrinsic slide units — no zoom math here. Non-zero
+    // text stays untouched (pointer-events none).
+    `.${PPTX_SEARCH_HIT_CLASS} {`,
+    '  position: absolute;',
+    '  pointer-events: none;',
+    '  border-radius: 2px;',
+    '  background: rgba(250, 204, 21, 0.35);',
+    '  outline: 1px solid rgba(202, 138, 4, 0.55);',
+    '  z-index: 5;',
+    '}',
+    `.${PPTX_SEARCH_HIT_CLASS}.${PPTX_SEARCH_HIT_ACTIVE_CLASS} {`,
+    '  background: rgba(250, 204, 21, 0.55);',
+    '  outline: 2px solid rgba(202, 138, 4, 0.85);',
+    '}',
   ].join('\n')
   document.head.appendChild(style)
 }
@@ -92,11 +109,13 @@ export default function OfficePptxContent({
   onReady,
   onFailed,
   getOuterSizing,
+  viewApiRef,
+  onCurrentSlideChange,
 }: OfficeContentProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
-  const callbacks = useRef({ onOpenLink, onReady, onFailed })
-  callbacks.current = { onOpenLink, onReady, onFailed }
+  const callbacks = useRef({ onOpenLink, onReady, onFailed, onCurrentSlideChange })
+  callbacks.current = { onOpenLink, onReady, onFailed, onCurrentSlideChange }
   // POO-321 复查 (P1): the host's zoom-invariant sizing source, latest
   // identity per render (the effects below read it at call time).
   const getOuterSizingRef = useRef(getOuterSizing)
@@ -126,12 +145,56 @@ export default function OfficePptxContent({
   // lazy-render IntersectionObserver waits for it so the opening pane's
   // near-zero frames never all count as 「in viewport」.
   const [sizedToken, setSizedToken] = useState(0)
+  // POO-449 U6a: the view API handed to the chrome (search / highlights /
+  // thumbnails / slide navigation). Built per document; disposed in the build
+  // teardown below (thumbnails + highlights ride the same lifecycle as the
+  // media cache).
+  const apiHandleRef = useRef<PptxViewApiHandle | null>(null)
+  // POO-449 U6a: the saved slide is restored ONCE per document, at the first
+  // frame-ready moment (a real pane width + slide 1 painted) — scrollIntoView
+  // against unsized frames (the zero-width mount) would land nowhere.
+  const restoredRef = useRef(false)
+  // Latest saved viewer state for the restore (read at the ready moment, not
+  // captured by the build effect's closure).
+  const savedViewerState = useViewerViewState()
+  const savedViewerStateRef = useRef(savedViewerState)
+  savedViewerStateRef.current = savedViewerState
+  // The slide frames currently pressed by the scroll container's TOP EDGE —
+  // the current-page source of truth (§U6a: the frame the top edge line rests
+  // on; in the gaps between frames the set empties and the value HOLDS).
+  const topEdgeSlidesRef = useRef<Set<number>>(new Set())
+
+  // POO-449 U6a: report the current slide to the chrome (header indicator +
+  // viewer-state persistence). `total` rides along so the chrome can render
+  // 「3 / 12」 without a second channel.
+  const reportSlide = (index: number): void => {
+    const total = presentation.current?.slides.length ?? 0
+    callbacks.current.onCurrentSlideChange?.(index, total)
+  }
+
+  // POO-449 U6a: restore the saved slide (viewer-state bucket via the host's
+  // provider) once per document, at the first frame-ready moment — going home
+  // and back must land on the slide the user left (UEV-01). A saved 0/absent
+  // stays at slide 1; the restore goes through the SAME goToSlide path the
+  // chrome uses, so the chrome's indicator reports the target immediately.
+  const maybeRestoreSavedSlide = (): void => {
+    if (restoredRef.current) return
+    restoredRef.current = true
+    const saved = savedViewerStateRef.current.slideIndex
+    if (typeof saved === 'number' && saved >= 1) {
+      apiHandleRef.current?.api.goToSlide(Math.floor(saved))
+      return
+    }
+    reportSlide(0)
+  }
 
   useEffect(() => {
     const list = listRef.current
     if (!list) return
     let cancelled = false
     docCancelledRef.current = false
+    restoredRef.current = false
+    topEdgeSlidesRef.current = new Set()
     let built: PresentationData | null = null
 
     ;(async () => {
@@ -199,6 +262,24 @@ export default function OfficePptxContent({
         return true
       }
 
+      // POO-449 U6a: the chrome-facing view API — search, highlights,
+      // thumbnails, slide navigation. Rebuilt per document; the previous
+      // handle's thumbnails/highlights release before the new build's frames
+      // replace the DOM.
+      apiHandleRef.current?.dispose()
+      const handle = createPptxViewApi({
+        getPresentation: () => presentation.current,
+        getSlot: (index) => {
+          const slot = slots.current[index]
+          return slot ? { frame: slot.frame, host: slot.host } : null
+        },
+        ensureRendered,
+        getMediaCache: () => mediaCache.current,
+        reportCurrentSlide: reportSlide,
+      })
+      apiHandleRef.current = handle
+      if (viewApiRef) viewApiRef.current = handle.api
+
       setBuildToken((token) => token + 1)
       // The FIRST slide paints immediately — and readiness is only reported
       // once it HAS painted (U4 review P2: onReady used to fire before the
@@ -209,7 +290,10 @@ export default function OfficePptxContent({
       if (layoutRef.current()) {
         firstFrameReadyRef.current = true
         await ensureRendered(0)
-        if (!cancelled) callbacks.current.onReady()
+        if (!cancelled) {
+          maybeRestoreSavedSlide()
+          callbacks.current.onReady()
+        }
       }
     })().catch((error: unknown) => {
       if (!cancelled) callbacks.current.onFailed(error)
@@ -225,6 +309,13 @@ export default function OfficePptxContent({
       setSizedToken(0)
       for (const slot of slots.current) slot.handle?.dispose()
       slots.current = []
+      // POO-449 U6a: the chrome's artifacts (thumbnail handles, highlight
+      // overlays) release with the document — BEFORE the shared blob URLs
+      // revoke, since rendered thumbnails reference them.
+      apiHandleRef.current?.dispose()
+      apiHandleRef.current = null
+      if (viewApiRef) viewApiRef.current = null
+      topEdgeSlidesRef.current = new Set()
       presentation.current = null
       for (const url of mediaCache.current.values()) URL.revokeObjectURL(url)
       mediaCache.current.clear()
@@ -273,7 +364,12 @@ export default function OfficePptxContent({
             // POO-321 复查 (P2-1): the render is async — an unmount or a
             // document swap while it was pending must not report the OLD
             // document's readiness (the build path guards the same way).
-            if (!docCancelledRef.current) callbacks.current.onReady()
+            if (!docCancelledRef.current) {
+              // POO-449 U6a: the deferred first-frame render is also the
+              // restore moment for the zero-width mount (parking→embed).
+              maybeRestoreSavedSlide()
+              callbacks.current.onReady()
+            }
           })
         }
       })
@@ -354,6 +450,39 @@ export default function OfficePptxContent({
     for (const slot of slots.current) observer.observe(slot.frame)
     return () => observer.disconnect()
   }, [buildToken, sizedToken])
+
+  // POO-449 U6a — the CURRENT-SLIDE tracking (opt-in: the chrome passes
+  // `onCurrentSlideChange`/`viewApiRef`). §U6a 定案: the current page is the
+  // frame the OUTER SCROLLER'S TOP EDGE rests on. The observer's root is that
+  // scroller shrunk to a thin line at its top edge (bottom rootMargin
+  // −99.9%); a frame intersecting the line is 「压着」 it. Frames parked IN a
+  // gap leave the set empty and the last value HOLDS. Of the (at most two)
+  // frames on the line the LATER one wins — its top edge has already passed.
+  // `goToSlide` reports its target immediately (the api), so the indicator
+  // never waits for the scroll to settle.
+  useEffect(() => {
+    if (buildToken === 0) return
+    if (!onCurrentSlideChange && !viewApiRef) return
+    if (typeof IntersectionObserver === 'undefined') return
+    const root = getOuterSizingRef.current?.()?.element ?? null
+    const tracked = topEdgeSlidesRef.current
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const index = slots.current.findIndex((slot) => slot.frame === entry.target)
+          if (index < 0) continue
+          if (entry.isIntersecting) tracked.add(index)
+          else tracked.delete(index)
+        }
+        let current = -1
+        for (const index of tracked) current = Math.max(current, index)
+        if (current >= 0) reportSlide(current)
+      },
+      { root, rootMargin: '0px 0px -99.9% 0px', threshold: 0 },
+    )
+    for (const slot of slots.current) observer.observe(slot.frame)
+    return () => observer.disconnect()
+  }, [buildToken, onCurrentSlideChange, viewApiRef])
 
   // The whole preview root is a link-guard surface too (any DOM anchors the
   // slide renderer emits); shape-level links go through onNavigate above. A

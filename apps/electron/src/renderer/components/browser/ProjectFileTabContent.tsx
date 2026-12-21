@@ -290,7 +290,7 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
                 state, so a same-instance path switch must remount it. The tab
                 mirror's `sizeBytes` rides along so the office entry can judge
                 the xlsx library cap BEFORE reading (U4b 随批改进 1). */}
-            <ProjectFileViewer key={tab.url} path={tab.url} sizeBytes={tab.sizeBytes} onClose={closeTab} sessionId={sessionId} />
+            <ProjectFileViewer key={tab.url} path={tab.url} sizeBytes={tab.sizeBytes} onClose={closeTab} sessionId={sessionId} tabId={tab.id} />
           </div>
         </>
       )}

@@ -869,6 +869,12 @@ export interface ElectronAPI {
   fileWriteText(input: import('@polo-ai/shared/protocol').FileWriteTextInput): Promise<import('@polo-ai/shared/protocol').FileWriteTextResult>
   /** POO-450 (U2): describe / read / applyEdits / history / writeGrant / changeSets / syncPending. */
   fileEdit(request: import('@polo-ai/shared/protocol').FileEditRequest): Promise<import('@polo-ai/shared/protocol').FileEditResponse>
+  /** POO-449 (U10): convert a legacy Office document (.doc/.xls/.ppt) to its
+   * modern format so the viewers can open it. The renderer supplies the
+   * LOCAL source path ONLY — the output file's name and directory are
+   * decided trusted-side (the app's data dir), and the source file is never
+   * modified. Closed status set; a raw converter error never crosses. */
+  convertLegacyOffice(path: string): Promise<import('@polo-ai/shared/utils').ConvertLegacyOfficeResult>
   openFileDialog(): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).

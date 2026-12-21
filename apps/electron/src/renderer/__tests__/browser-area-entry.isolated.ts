@@ -115,6 +115,7 @@ mock.module('@polo-ai/ui', () => {
     // here exercises the unpreviewable path), the same shape as the office
     // passthroughs above.
     isPreviewableFileName: () => true,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: platformCtx.usePlatform,
     PlatformProvider: platformCtx.PlatformProvider,
   }

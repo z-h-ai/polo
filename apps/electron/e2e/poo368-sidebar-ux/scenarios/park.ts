@@ -6,7 +6,7 @@
  * subset: session switch keeps per-session area state; narrow AUTO return is
  * silent).
  */
-import type { Scenario } from './types'
+import type { Scenario, ScenarioContext } from './types'
 import {
   SESSION_PLAIN,
   SESSION_PROJECT,
@@ -119,6 +119,36 @@ export const SX04: Scenario = {
   },
 }
 
+
+/**
+ * POO-449 (U11): body-level leftover probe — the same allowlist as the
+ * renderer's `findLeftoverBodyLayers` (body-layer-audit), inlined as a
+ * harness expression so poo368 needs no preload change. A leftover is any
+ * element child of <body> that is not the app root, a style/media node, a
+ * toast host, the vite error overlay, a declared-persistent layer (drag
+ * sash overlay, FAB) or an aria-live region — plus the body-level
+ * pointer-events lock Radix modals leave behind.
+ */
+const BODY_LEFTOVER_JS = `(() => {
+  const skip = (el) =>
+    el.id === 'root' ||
+    ['SCRIPT', 'STYLE', 'LINK', 'TEMPLATE'].includes(el.tagName) ||
+    el.tagName === 'VITE-ERROR-OVERLAY' ||
+    el.hasAttribute?.('data-sonner-toaster') ||
+    el.getAttribute?.('data-body-layer-persistent') != null ||
+    (el.tagName === 'SECTION' && el.getAttribute?.('aria-live'))
+  const leftovers = [...document.body.children]
+    .filter((el) => !skip(el))
+    .map((el) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + ' ' + String(el.className).slice(0, 80))
+  if (document.body.style.pointerEvents === 'none') leftovers.push('BODY_POINTER_EVENTS_NONE')
+  return leftovers
+})()`
+
+async function assertNoBodyLeftovers(ctx: ScenarioContext, label: string): Promise<void> {
+  const leftovers = await ctx.js<string[]>(BODY_LEFTOVER_JS)
+  ctx.check(`${label}：首页 body 层零残留（POO-449）`, leftovers.length === 0, leftovers)
+}
+
 export const SX05: Scenario = {
   id: 'SX-05',
   title: '网页/文件/应用页签开着返回首页：主窗口右侧零原生残留；回项目恢复离开前页签',
@@ -136,6 +166,7 @@ export const SX05: Scenario = {
     ctx.check('web：首页期间无嵌入原生面（park）', webFaces.every(f => !f.embedded), webFaces)
     ctx.check('web：首页右栏 pane 折叠（≤1 宽 hidden）或卸载', await paneFolded(ctx), await paneProbe(ctx))
     await ctx.capture('SX-05-home-no-residue-web')
+    await assertNoBodyLeftovers(ctx, 'web')
     ctx.check('回项目', await activateTab(ctx, projectId), null)
     await ctx.until(async () => (await paneExpanded(ctx)) && (await paneProbe(ctx)).contentWeb)
     const webResumed = await paneProbe(ctx)
@@ -150,6 +181,7 @@ export const SX05: Scenario = {
     const fileFaces = ctx.nativeFaces()
     ctx.check('文件：首页期间无嵌入原生面（park）', fileFaces.every(f => !f.embedded), fileFaces)
     await ctx.capture('SX-05-home-no-residue-file')
+    await assertNoBodyLeftovers(ctx, '文件')
     ctx.check('回项目（文件）', await activateTab(ctx, projectId), null)
     await ctx.until(async () => (await paneExpanded(ctx)) && (await paneProbe(ctx)).contentFile)
     ctx.check('文件：回项目恢复文件页签', (await paneProbe(ctx)).contentFile, await paneProbe(ctx))
@@ -163,6 +195,7 @@ export const SX05: Scenario = {
     const appFaces = ctx.nativeFaces()
     ctx.check('应用：首页期间无嵌入原生面（park）', appFaces.every(f => !f.embedded), appFaces)
     await ctx.capture('SX-05-home-no-residue-app')
+    await assertNoBodyLeftovers(ctx, '应用')
     ctx.check('回项目（应用）', await activateTab(ctx, projectId), null)
     await ctx.until(async () => (await paneExpanded(ctx)) && (await paneProbe(ctx)).contentCanvas)
     ctx.check('应用：回项目恢复应用页签', (await paneProbe(ctx)).contentCanvas, await paneProbe(ctx))

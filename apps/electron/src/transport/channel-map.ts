@@ -101,6 +101,11 @@ export const CHANNEL_MAP = {
   // POO-450 (U2): the file editor's write pipeline (LOCAL_ONLY — local paths).
   fileWriteText: invoke(RPC_CHANNELS.file.WRITE_TEXT),
   fileEdit: invoke(RPC_CHANNELS.file.EDIT),
+  // POO-449 (U10): legacy Office (.doc/.xls/.ppt) → modern format conversion —
+  // the ONE new channel this card adds. LOCAL_ONLY (see routing.ts): the
+  // renderer supplies the source path only; the output path is decided
+  // trusted-side.
+  convertLegacyOffice: invoke(RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),

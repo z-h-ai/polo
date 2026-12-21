@@ -142,6 +142,9 @@ mock.module('@polo-ai/ui', () => {
     ImagePreviewOverlay: NullComponent,
     JSONPreviewOverlay: NullComponent,
     PDFPreviewOverlay: NullComponent,
+    // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+    PdfPagedViewer: NullComponent,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     MultiDiffPreviewOverlay: NullComponent,
     TerminalPreviewOverlay: NullComponent,
     GenericOverlay: NullComponent,
@@ -154,6 +157,7 @@ mock.module('@polo-ai/ui', () => {
     // POO-368 rule 10: FileTabContent names this barrel export too; this
     // suite never renders the file face, so the same no-preview stub stance.
     isPreviewableFileName: () => false,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     detectLanguage: () => 'text',
     detectLanguageFromPath: () => 'text',
     parseReadResult: () => null,

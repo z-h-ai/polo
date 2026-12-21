@@ -6,10 +6,11 @@
  */
 
 import * as React from 'react'
-import { useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import JsonView from '@uiw/react-json-view'
 import { ContentFrame } from './ContentFrame'
+import { copyTextWithFeedback } from '../../lib/clipboard'
 
 /**
  * Recursively parse stringified JSON within JSON values.
@@ -97,6 +98,48 @@ const poloAiLightTheme = {
   '--w-rjv-background-color': 'transparent',
 }
 
+/**
+ * POO-449 (U8): the tree's per-node copy rides the unified clipboard helper
+ * (the library's own click handler fails silently). The JSON values come
+ * from `JSON.parse`, so the default 2-space stringify reproduces exactly
+ * what the library's handler would have copied.
+ */
+function JsonNodeCopyButton({ value }: { value: unknown }) {
+  const { t } = useTranslation()
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+  }, [])
+
+  const handleClick = useCallback((event: React.MouseEvent) => {
+    // Keep the tree's own click semantics (no node toggle under the icon).
+    event.stopPropagation()
+    void copyTextWithFeedback(JSON.stringify(value, null, 2)).then((ok) => {
+      if (!ok) return
+      setCopied(true)
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => setCopied(false), 2000)
+    })
+  }, [value])
+
+  return copied ? (
+    <Check
+      className="ml-1.5 inline-flex cursor-pointer text-success"
+      size={10}
+      onClick={handleClick}
+      aria-label={t('common.copied')}
+    />
+  ) : (
+    <Copy
+      className="ml-1.5 inline-flex cursor-pointer text-muted-foreground hover:text-foreground"
+      size={10}
+      onClick={handleClick}
+      aria-label={t('common.copyJson')}
+    />
+  )
+}
+
 export function JSONPreviewOverlay({
   isOpen,
   onClose,
@@ -152,25 +195,9 @@ export function JSONPreviewOverlay({
               displayDataTypes={false}
               shortenTextAfterLength={100}
             >
-              {/* Custom copy icon using lucide-react */}
+              {/* Custom copy icon — unified clipboard feedback (POO-449 U8) */}
               <JsonView.Copied
-                render={(props) => {
-                  // Type assertion needed - @uiw/react-json-view types don't include data-copied
-                  const isCopied = (props as Record<string, unknown>)['data-copied']
-                  return isCopied ? (
-                    <Check
-                      className="ml-1.5 inline-flex cursor-pointer text-green-500"
-                      size={10}
-                      onClick={props.onClick}
-                    />
-                  ) : (
-                    <Copy
-                      className="ml-1.5 inline-flex cursor-pointer text-muted-foreground hover:text-foreground"
-                      size={10}
-                      onClick={props.onClick}
-                    />
-                  )
-                }}
+                render={(_props, result) => <JsonNodeCopyButton value={result.value} />}
               />
             </JsonView>
           </div>

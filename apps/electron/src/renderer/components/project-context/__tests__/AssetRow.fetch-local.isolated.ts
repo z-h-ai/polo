@@ -79,9 +79,13 @@ mock.module('@polo-ai/ui', async () => {
     ImagePreviewOverlay: () => null,
     JSONPreviewOverlay: () => null,
     PDFPreviewOverlay: () => null,
+    // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+    PdfPagedViewer: () => null,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     Tooltip,
     TooltipTrigger,

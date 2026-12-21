@@ -2,6 +2,7 @@ import * as React from 'react'
 import * as ReactDOM from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { cn } from '../../lib/utils'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 
 export interface FilterableSelectRenderState {
   selected: boolean
@@ -123,6 +124,10 @@ export function FilterableSelectPopover<T>({
     onToggle(item)
     if (closeOnSelect) onOpenChange(false)
   }, [onToggle, closeOnSelect, onOpenChange])
+
+  // POO-449 U2: the anchored portal pair registers while open — the owner's
+  // dismiss runs the component's own close path (Esc semantics).
+  useRegisterBodyLayer(open, () => onOpenChange(false), 'FilterableSelectPopover')
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowDown') {

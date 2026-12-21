@@ -57,6 +57,10 @@ mock.module('@polo-ai/ui', () => {
     },
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: (filePath: string) => {
       // The test double mirrors the REAL module's markdown / image branches
@@ -65,6 +69,11 @@ mock.module('@polo-ai/ui', () => {
       if (/\.md$/i.test(filePath)) return { type: 'markdown', canPreview: true }
       if (/\.(heic|heif|tiff|tif)$/i.test(filePath)) return { type: 'image', canPreview: true }
       return { type: null, canPreview: false }
+    },
+    // POO-449 (U10): the legacy converter dispatch — mirrors the real pure function.
+    legacyOfficeKind: (filePath: string) => {
+      const ext = filePath.slice(filePath.lastIndexOf('.') + 1).toLowerCase()
+      return ext === 'doc' || ext === 'xls' || ext === 'ppt' ? ext : null
     },
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     // The SHARED office entry (OfficeDocumentView) hosts these — the project

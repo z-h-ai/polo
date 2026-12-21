@@ -4,6 +4,10 @@ import { useAtomValue } from 'jotai'
 import { Archive, BookmarkCheck, FolderOpen, Info, Plus, Search, SearchX, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto, PcEntrySummaryDto } from '@polo-ai/shared/protocol'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -193,6 +197,11 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
   const [versionsAsset, setVersionsAsset] = React.useState<PcAssetDto | null>(null)
   const [preview, setPreview] = React.useState<PreviewState | null>(null)
   const [previewLoading, setPreviewLoading] = React.useState(false)
+
+  // POO-449 U2: the no-session preview overlay (ViewportPortal body float)
+  // registers while `preview` is open — the surface owner closes through the
+  // same `setPreview(null)` the overlay's own onClose runs.
+  useRegisterBodyLayer(preview !== null, () => setPreview(null), 'ProjectFileLibraryPreview')
 
   /* ── POO-328: the merged facts half (hook + filter state) ─────────────── */
 

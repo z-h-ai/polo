@@ -112,6 +112,13 @@ export const RPC_CHANNELS = {
     // details (the context bridge strips them).
     WRITE_TEXT: 'file:writeText',
     EDIT: 'file:edit',
+    // POO-449 (U10 / UEV-12): legacy Office → modern format CONVERSION. The
+    // renderer hands over a LOCAL absolute source path ONLY — the output path,
+    // file name and directory are decided by the trusted server-core handler
+    // (products land under the app's userData `legacy-office-converted/`),
+    // so this is not a general renderer-write channel. Runs LOCAL (local
+    // files, local converters).
+    CONVERT_LEGACY_OFFICE: 'file:convert-legacy-office',
     OPEN_DIALOG: 'file:openDialog',
     READ_ATTACHMENT: 'file:readAttachment',
     READ_USER_ATTACHMENT: 'file:readUserAttachment',

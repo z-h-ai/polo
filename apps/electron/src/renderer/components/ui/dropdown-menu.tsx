@@ -2,6 +2,10 @@ import * as React from "react"
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu"
 import { CheckIcon, ChevronRightIcon, CircleIcon } from "lucide-react"
 
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from "@polo-ai/ui/context"
 import { cn } from "@/lib/utils"
 
 const SUPPORTED_HOVER_PREFIXES = ["bg-", "text-", "border-", "ring-", "opacity-"]
@@ -27,10 +31,24 @@ function mirrorHoverToOpenStateClasses(className?: string): string | undefined {
   return cn(...mirrored, className)
 }
 
+/**
+ * POO-449 U2: the DROPDOWN-MENU family registers at the wrapper root
+ * (controlled usages only — see the Dialog twin's note).
+ */
 function DropdownMenu({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />
+  useRegisterBodyLayer(open === true, () => onOpenChange?.(false), "DropdownMenu")
+  return (
+    <DropdownMenuPrimitive.Root
+      data-slot="dropdown-menu"
+      open={open}
+      onOpenChange={onOpenChange}
+      {...props}
+    />
+  )
 }
 
 function DropdownMenuPortal({

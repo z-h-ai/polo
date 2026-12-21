@@ -115,6 +115,11 @@ mock.module('@polo-ai/ui', () => {
     FileTypeIcon: () => null,
     getFileTypeLabel: () => 'File',
     isPreviewableFileName: (fileName: string) => /\.(html?|md|txt|json|pdf|png|jpe?g|gif|webp|svg|docx|xlsx|pptx)$/i.test(fileName ?? ''),
+    // POO-449 (U10): FileTabContent's legacy dispatch reads this at import.
+    legacyOfficeKind: (filePath: string) => {
+      const ext = filePath.slice(filePath.lastIndexOf('.') + 1).toLowerCase()
+      return ext === 'doc' || ext === 'xls' || ext === 'ppt' ? ext : null
+    },
     OfficePreview: () => null,
     OfficeTextVersion: () => null,
     MultiDiffPreviewOverlay: () => null,

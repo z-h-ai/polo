@@ -19,6 +19,7 @@ import { useEffect, type ReactNode } from 'react'
 import * as ReactDOM from 'react-dom'
 import { type LucideIcon } from 'lucide-react'
 import { useOverlayMode, OVERLAY_LAYOUT } from '../../lib/layout'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 import { FullscreenOverlayBase } from './FullscreenOverlayBase'
 import { FullscreenOverlayBaseHeader } from './FullscreenOverlayBaseHeader'
 import { OverlayErrorBanner } from './OverlayErrorBanner'
@@ -109,6 +110,12 @@ export function PreviewOverlay({
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [isOpen, isModal, onClose])
+
+  // POO-449 U2: the open overlay's own modal-level registration (the portal
+  // this component renders in modal mode). Fullscreen mode adds the SAME
+  // contract through FullscreenOverlayBase's registration — closing twice is
+  // a no-op; embedded mode renders nothing portal-level and stays unowned.
+  useRegisterBodyLayer(isOpen && !embedded, onClose, 'PreviewOverlay')
 
   if (!isOpen && !embedded) return null
 

@@ -108,6 +108,13 @@ export interface PreviewHeaderProps {
   rightActions?: React.ReactNode
   /** Height of the header (default: 50px for windows, 44px for overlays) */
   height?: number
+  /**
+   * Minimum width of the LEFT spacer (POO-449 U4). The 70px default reserves
+   * room for the macOS traffic lights in window contexts; embedded headers
+   * (no traffic lights over the content) pass 0 so narrow panes keep every
+   * real control visible.
+   */
+  leftSpacerMin?: number
   /** Additional className for the header */
   className?: string
   /** Inline styles */
@@ -127,6 +134,7 @@ export function PreviewHeader({
   onClose,
   rightActions,
   height = 50,
+  leftSpacerMin = 70,
   className,
   style,
 }: PreviewHeaderProps) {
@@ -140,7 +148,7 @@ export function PreviewHeader({
       style={{ height, ...style }}
     >
       {/* Left side - space for traffic lights on macOS, flex-1 to balance with right side */}
-      <div className="flex-1 min-w-[70px]" />
+      <div className="flex-1" style={{ minWidth: leftSpacerMin }} />
 
       {/* Center - badges row. no-drag so badges are clickable in the window drag region. */}
       <div className="flex items-center gap-2 min-w-0" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>

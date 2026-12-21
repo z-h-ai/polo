@@ -53,7 +53,8 @@ import {
   resolveSessionArea,
   type BrowserAreaMirror,
 } from './atoms/browser-area'
-import { browserFindResultsAtom, browserInstancesMapAtom } from './atoms/browser-pane'
+import { browserInstancesMapAtom } from './atoms/browser-pane'
+import { useAreaFindBar } from './hooks/use-area-find-bar'
 import { activeElementPickingAtom } from './atoms/sidebar-browser'
 // Self-hosted @font-face declarations (POO-414 R1) — before app styles.
 import './fonts.css'
@@ -143,18 +144,25 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   const mirrors = useAtomValue(browserAreaMirrorsAtom)
   const instanceMap = useAtomValue(browserInstancesMapAtom)
   const picking = useAtomValue(activeElementPickingAtom)
-  const findResults = useAtomValue(browserFindResultsAtom)
   // U7 (decision J): inside the standalone window EVERYTHING counts as
   // 「焦点在区域」 — ⌘W closes the ACTIVE tab, ⌘F/⌘L land on this renderer.
   const rootRef = React.useRef<HTMLDivElement | null>(null)
   const navRowHandleRef = React.useRef<import('./components/browser/BrowserAreaNavRow').BrowserAreaNavRowHandle | null>(null)
-  const [findOpen, setFindOpen] = React.useState(false)
-  const [findQuery, setFindQuery] = React.useState('')
+  // The mirror resolves BEFORE the area sync now: the active tab feeds the
+  // find hook (pure selectors over the atom mirror — safe to hoist).
+  const mirror = resolveSessionArea(mirrors, payload.sessionId, payload.workspaceId, null)
+  const tabs = displayTabs(mirror)
+  const activeTab = activeTabOf(mirror)
+  // POO-449 U3 (BUG-053): the find state + the ⌘F ROUTING live in the shared
+  // hook — web tabs open the bar (现状), pptx bumps the viewer-find nonce,
+  // every other kind ignores the nudge.
+  const findBar = useAreaFindBar(activeTab)
+  const { findOpen, findQuery, setFindQuery, findResult, closeFindBar, findNext } = findBar
   const sync = useBrowserAreaSync({
     currentSessionId: payload.sessionId,
     activeWorkspaceId: payload.workspaceId,
     remoteWorkspaceId: null,
-    onFindRequested: () => { setFindOpen(true) },
+    onFindRequested: findBar.handleFindRequested,
     onFocusAddressRequested: () => { navRowHandleRef.current?.focusAddress() },
   })
   // The instance mirror (nav-row loading / history flags) + the surviving
@@ -167,39 +175,10 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
     onSelectSession: () => { /* the carrier is bound to its one conversation */ },
   })
 
-  const mirror = resolveSessionArea(mirrors, payload.sessionId, payload.workspaceId, null)
-  const tabs = displayTabs(mirror)
-  const activeTab = activeTabOf(mirror)
   const activeInstance = activeTab ? instanceMap.get(activeTab.id) ?? null : null
   const elementPicking = Boolean(activeTab && picking?.instanceId === activeTab.id)
   const pickElement = usePickElement(mirror)
   const sessionId = mirror?.info.sessionId ?? payload.sessionId
-  const findResult = activeTab ? findResults.get(activeTab.id) ?? null : null
-
-  // U7 ⌘F: search the ACTIVE WEB tab; Esc / × stops and clears.
-  React.useEffect(() => {
-    const api = window.electronAPI?.browserPane
-    const tabId = activeTab?.kind === 'web' ? activeTab.id : null
-    if (!findOpen || !api?.findInPage || !tabId) return
-    if (!findQuery.trim()) {
-      api.stopFindInPage?.(tabId, 'clearSelection').catch(() => {})
-      return
-    }
-    api.findInPage(tabId, findQuery).catch(() => {})
-  }, [findQuery, findOpen, activeTab?.id, activeTab?.kind])
-  const closeFindBar = React.useCallback(() => {
-    setFindOpen(false)
-    setFindQuery('')
-    const tabId = activeTab?.kind === 'web' ? activeTab.id : null
-    const api = window.electronAPI?.browserPane
-    if (tabId && api?.stopFindInPage) api.stopFindInPage(tabId, 'clearSelection').catch(() => {})
-  }, [activeTab?.id, activeTab?.kind])
-  const findNext = React.useCallback((forward: boolean) => {
-    const tabId = activeTab?.kind === 'web' ? activeTab.id : null
-    const api = window.electronAPI?.browserPane
-    if (!tabId || !api?.findInPage || !findQuery.trim()) return
-    api.findInPage(tabId, findQuery, { findNext: true, forward }).catch(() => {})
-  }, [activeTab?.id, activeTab?.kind, findQuery])
 
   // U7: the whole carrier is the area root.
   useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? payload.sessionId, rootRef, sync })

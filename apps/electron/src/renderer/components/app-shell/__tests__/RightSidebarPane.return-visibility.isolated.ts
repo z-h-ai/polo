@@ -113,6 +113,10 @@ mock.module('@polo-ai/ui', () => {
     ImagePreviewOverlay: passthrough('div'),
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     OfficePreview: passthrough('div'),
     OfficeTextVersion: passthrough('div'),
@@ -121,6 +125,7 @@ mock.module('@polo-ai/ui', () => {
     // only (same pattern as the office passthroughs; no test here exercises
     // the unpreviewable path).
     isPreviewableFileName: () => true,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
   }
 })

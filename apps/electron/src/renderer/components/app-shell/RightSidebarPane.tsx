@@ -69,10 +69,11 @@ import {
   displayTabs,
   resolveSessionArea,
 } from '@/atoms/browser-area'
-import { browserFindResultsAtom, browserInstancesMapAtom } from '@/atoms/browser-pane'
+import { browserInstancesMapAtom } from '@/atoms/browser-pane'
 import { activateTabAtom, openTabsAtom } from '@/atoms/tab-browser'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
+import { useAreaFindBar } from '@/hooks/use-area-find-bar'
 import { useNativePaneOcclusion } from '@/hooks/use-native-pane-occlusion'
 import { BrowserAreaChrome } from '@/components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from '@/components/browser/BrowserAreaContent'
@@ -233,57 +234,28 @@ export function RightSidebarPane({
   // surface ONLY. Every broadcast writer in atoms/browser-area.ts is
   // idempotent (pure upserts / set-if-changed), so the double subscription
   // changes nothing about the mirror.
+  //
+  // POO-449 U3 (BUG-053): the find state + the ⌘F ROUTING live in the shared
+  // hook — web tabs open the bar (现状), pptx bumps the viewer-find nonce,
+  // every other kind ignores the nudge.
+  const findBar = useAreaFindBar(activeTab)
+  const { findOpen, findQuery, setFindQuery, findResult, closeFindBar, findNext } = findBar
   const area = useBrowserAreaSync({
     currentSessionId,
     activeWorkspaceId,
     remoteWorkspaceId,
-    // POO-265 U7 (decision J): area shortcuts from Main open the find bar and
-    // focus the address bar here (⌘F / ⌘L on any of the area's webContents).
-    onFindRequested: () => { setFindOpen(true) },
+    // POO-265 U7 (decision J): area shortcuts from Main land here (⌘F / ⌘L on
+    // any of the area's webContents).
+    onFindRequested: findBar.handleFindRequested,
     onFocusAddressRequested: () => { navRowHandleRef.current?.focusAddress() },
   })
   // U7 ⌘L: the nav row's `focusAddress` handle (U4a contract).
   const navRowHandleRef = useRef<import('@/components/browser/BrowserAreaNavRow').BrowserAreaNavRowHandle | null>(null)
-  // U7 (Spec D12 ⌘F): the find bar + the tab's findInPage mirror.
-  const [findOpen, setFindOpen] = useState(false)
-  const [findQuery, setFindQuery] = useState('')
-  const findResults = useAtomValue(browserFindResultsAtom)
-  const findResult = activeTab ? findResults.get(activeTab.id) ?? null : null
 
   // The ambient jotai store (the <JotaiProvider> context store), NOT
   // getDefaultStore() — a default-store write lands in a different store and
   // the useAtomValue readers above would never see it (POO-135 r3).
   const store = useStore()
-
-  // U7 ⌘F: run the search on the ACTIVE WEB tab as the query changes; closing
-  // stops the search and clears the highlights (Spec D12: Esc closes).
-  const findTabRef = useRef<{ id: string | null }>({ id: null })
-  useEffect(() => {
-    findTabRef.current.id = activeTab?.kind === 'web' ? activeTab.id : null
-  }, [activeTab?.id, activeTab?.kind])
-  useEffect(() => {
-    const tabId = findTabRef.current.id
-    const api = window.electronAPI?.browserPane
-    if (!findOpen || !api?.findInPage || !tabId) return
-    if (!findQuery.trim()) {
-      api.stopFindInPage?.(tabId, 'clearSelection').catch(() => {})
-      return
-    }
-    api.findInPage(tabId, findQuery).catch(() => {})
-  }, [findQuery, findOpen, activeTab?.id])
-  const closeFindBar = useCallback(() => {
-    setFindOpen(false)
-    setFindQuery('')
-    const tabId = activeTab?.id
-    const api = window.electronAPI?.browserPane
-    if (tabId && api?.stopFindInPage) api.stopFindInPage(tabId, 'clearSelection').catch(() => {})
-  }, [activeTab?.id])
-  const findNext = useCallback((forward: boolean) => {
-    const tabId = activeTab?.id
-    const api = window.electronAPI?.browserPane
-    if (!tabId || !api?.findInPage || !findQuery.trim()) return
-    api.findInPage(tabId, findQuery, { findNext: true, forward }).catch(() => {})
-  }, [activeTab?.id, findQuery])
 
   // POO-196 R3 (D8) → POO-368 U2 multi-source: the content slot withdraws
   // while ANY suspension source is up (members drawer, surface hidden,
@@ -468,6 +440,10 @@ export function RightSidebarPane({
           <div
             className="fixed inset-0 z-panel cursor-col-resize"
             data-right-sidebar-drag-mask="true"
+            // POO-449 U1: a BY-DESIGN body-level portal (mounts only under an
+            // active pointer drag) — the audit's permanent allowlist, not a
+            // registry layer.
+            data-body-layer-persistent="true"
             aria-hidden="true"
           />,
           document.body,

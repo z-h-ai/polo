@@ -3,6 +3,10 @@ import { useTranslation } from 'react-i18next'
 import { ChevronDown, ChevronRight, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcEntryDto, PcEntryVersionDetail } from '@polo-ai/shared/protocol'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
 import { formatAssetDate } from './AssetRow'
@@ -46,6 +50,11 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
   const [expandedLoading, setExpandedLoading] = React.useState(false)
   const [expandedErrorKey, setExpandedErrorKey] = React.useState<string | null>(null)
   const [restoringVersion, setRestoringVersion] = React.useState<number | null>(null)
+
+  // POO-449 U2: the overlay (ViewportPortal body float) registers for the
+  // whole mount window (entry non-null) — the surface owner closes through
+  // this component's own onClose.
+  useRegisterBodyLayer(entry !== null, onClose, 'EntryHistoryPopover')
 
   const loadHistory = React.useCallback(async (entryId: string) => {
     setLoading(true)

@@ -1132,6 +1132,10 @@ app.whenReady().then(async () => {
             // POO-106 S1: managed-skill enablement lives under the desktop
             // userData dir, scoped per account × local workspace.
             managedSkillsRoot: join(app.getPath('userData'), 'managed-skills'),
+            // POO-449 (U10): legacy Office conversion products land under the
+            // desktop's userData dir — never beside the source file, so user
+            // and project folders stay unpolluted.
+            legacyOfficeConvertedRoot: join(app.getPath('userData'), 'legacy-office-converted'),
             windowManager: windowManager ?? undefined,
             browserPaneManager: browserPaneManager ?? undefined,
             browserAreaManager: browserAreaManager ?? undefined,

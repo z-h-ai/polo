@@ -28,6 +28,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import { toast } from 'sonner'
 import { Loader2 } from 'lucide-react'
 import {
@@ -38,6 +39,7 @@ import {
 } from '@polo-ai/ui'
 import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils/image-transcode'
 import { useOptionalTheme } from '@/context/ThemeContext'
+import { viewerFindRequestAtomFamily } from '@/atoms/viewer-find'
 import { createChatLinkOpener } from '@/lib/chat-link-routing'
 import { FileOsActionButtons } from './FileOsActionButtons'
 
@@ -97,14 +99,25 @@ export interface OfficeDocumentViewProps {
   sizeBytes?: number | null
   /** The conversation links belong to (absent → links open externally). */
   sessionId?: string
+  /**
+   * POO-449 U6b (UEV-11): the hosting tab's id — the ⌘F nudge channel
+   * (`viewerFindRequestAtomFamily`) is keyed per tab; the nonce rides down to
+   * the pptx viewer's search panel. Absent (the no-session overlay) → no find
+   * receiver.
+   */
+  tabId?: string
   /** The header close mapping — the tab passes closeTab, the overlay its own. */
   onClose: () => void
 }
 
-export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, onClose }: OfficeDocumentViewProps) {
+export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, onClose }: OfficeDocumentViewProps) {
   const { t } = useTranslation()
   const platform = usePlatform()
   const isDark = useOptionalTheme()?.isDark ?? false
+  // POO-449 U6b (UEV-11): the tab's ⌘F request counter (U3's family). The
+  // '' family atom only exists so the hook is unconditional; without a tab id
+  // the nonce never reaches the viewer.
+  const findNonceValue = useAtomValue(viewerFindRequestAtomFamily(tabId ?? ''))
   const openLink = useCallback(
     (url: string) => {
       // The url branch of the unified open entry — document links already
@@ -198,6 +211,9 @@ export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, onClose }
           onClose={onClose}
           onOpenLink={openLink}
           onRenderFailed={() => setPhase('text')}
+          // POO-449 U6b: the ⌘F nudge rides the tab's family atom — only a
+          // real tab id opens the pptx search panel.
+          findNonce={tabId ? findNonceValue : undefined}
         />
       )
 }

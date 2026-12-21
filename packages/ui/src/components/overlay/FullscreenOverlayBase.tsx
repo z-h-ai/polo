@@ -33,6 +33,7 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { usePlatform } from '../../context/PlatformContext'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 import { cn } from '../../lib/utils'
 import { getDismissibleLayerBridge } from '../../lib/dismissible-layer-bridge'
 import { FullscreenOverlayBaseHeader, type OverlayTypeBadge } from './FullscreenOverlayBaseHeader'
@@ -129,6 +130,12 @@ export function FullscreenOverlayBase({
       close: onClose,
     })
   }, [isOpen, onClose])
+
+  // POO-449 U2: the fullscreen overlay's Dialog.Root is used DIRECTLY — the
+  // open fact and the same onClose a user Esc runs register it with the
+  // surface owner (on top of the DismissibleLayerBridge stack above, which
+  // owns Esc precedence, not surface-leave).
+  useRegisterBodyLayer(isOpen, onClose, 'FullscreenOverlayBase')
 
   // Hide macOS traffic lights when overlay opens, restore when it closes
   // This prevents accidental clicks on window controls behind the fullscreen overlay

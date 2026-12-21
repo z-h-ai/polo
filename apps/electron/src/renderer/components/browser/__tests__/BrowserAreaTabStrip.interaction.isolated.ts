@@ -116,6 +116,9 @@ mock.module('@polo-ai/ui', () => {
   const ImagePreviewOverlay = () => createElement('div', null, 'IMAGE PREVIEW')
   const JSONPreviewOverlay = () => createElement('div', null, 'JSON PREVIEW')
   const PDFPreviewOverlay = () => createElement('div', null, 'PDF PREVIEW')
+  // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+  const PdfPagedViewer = () => createElement('div', null, 'PDF PAGED')
+  const ViewerStateKeyProvider = ({ children }: any) => children ?? null
   const Markdown = ({ children }: any) => createElement('div', null, children ?? null)
   const classifyFile = (path: string) =>
     path.endsWith('.zip')
@@ -139,7 +142,9 @@ mock.module('@polo-ai/ui', () => {
   // .zip tab here still rides the classifier's own answer; no project file
   // tab is mounted in this suite).
   const isPreviewableFileName = () => true
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, usePlatform }
+  // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
+  const legacyOfficeKind = () => null
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

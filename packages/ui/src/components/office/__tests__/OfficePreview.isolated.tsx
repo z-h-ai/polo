@@ -118,6 +118,8 @@ mock.module('@aiden0z/pptx-renderer/browser', () => ({
   parseZipLazyMedia: async () => ({ files: [] }),
   buildPresentation: () => ({ width: 720, height: 405, slides: [{ id: 'slide-1' }] }),
   materializeSlideNodes: () => {},
+  // POO-449 U6a: the view API imports the search surface from the same module.
+  searchPresentation: () => [],
   renderSlide: () => {
     const element = document.createElement('div')
     element.dataset.testid = 'pptx-slide-stub'
@@ -174,19 +176,21 @@ describe('OfficePreview', () => {
     // Windows drive paths alike.
     expect(text).not.toContain('/Users/')
     expect(text).not.toMatch(/[A-Za-z]:[\\/]/)
-    // The only title'd chrome is the zoom / fit-width / close cluster.
+    // The only title'd chrome is the merged zoom control (POO-449 U6b: the
+    // − / N% / + cluster; fit-width lives INSIDE its menu — no title'd button
+    // anymore) and the header close.
     const titles = [...container.querySelectorAll('button[title]')].map((button) => button.getAttribute('title'))
-    for (const expected of ['overlay.zoomOut', 'overlay.zoomIn', 'overlay.zoomPresets', 'overlay.zoomReset', 'overlay.fitWidth', 'common.closeEsc']) {
+    for (const expected of ['viewer.zoomOut', 'viewer.zoomIn', 'viewer.zoomOptions', 'common.closeEsc']) {
       expect(titles).toContain(expected)
     }
     for (const title of titles) {
-      expect(title === 'common.closeEsc' || title.startsWith('overlay.')).toBe(true)
+      expect(title === 'common.closeEsc' || title.startsWith('viewer.') || title.startsWith('overlay.')).toBe(true)
     }
   })
 
   it('the right side has working zoom controls, fit-width and close', async () => {
     const closeCalls: number[] = []
-    const { container, getByTestId, getByTitle } = render(
+    const { container, getByTestId, getByTitle, queryByTestId } = render(
       React.createElement(OfficePreview, baseProps({ kind: 'pptx', onClose: () => closeCalls.push(1) })),
     )
     await waitFor(() => expect(getByTestId('office-pptx-content')).toBeTruthy())
@@ -209,12 +213,16 @@ describe('OfficePreview', () => {
       return element as HTMLElement
     })
     expect(slide.textContent).toContain('第 1 张幻灯片')
-    // Zoom in via the + control — the percent readout updates (ZoomControls).
-    fireEvent.click(getByTitle('overlay.zoomIn'))
+    // Zoom in via the merged ZoomControl's + (POO-449 U6b) — the percent
+    // readout updates in the middle button.
+    fireEvent.click(getByTitle('viewer.zoomIn'))
     expect(container.textContent ?? '').toContain('120%')
-    // 适合宽度 exists and stays clickable (widths are 0 in happy-dom → no-op).
-    fireEvent.click(getByTitle('overlay.fitWidth'))
-    expect(getByTitle('overlay.fitWidth')).toBeTruthy()
+    // 适合宽度 lives in the ZoomControl's menu now: open it and fire the item
+    // (widths are 0 in happy-dom → the fit itself is a no-op); the menu
+    // closes after the item fires.
+    fireEvent.click(getByTitle('viewer.zoomOptions'))
+    fireEvent.click(getByTestId('viewer-zoom-fit-width'))
+    expect(queryByTestId('viewer-zoom-fit-width')).toBeNull()
     // Close rides the header's own button.
     fireEvent.click(getByTitle('common.closeEsc'))
     expect(closeCalls).toEqual([1])

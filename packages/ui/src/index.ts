@@ -27,6 +27,13 @@ export {
   useSaveToProject,
   type SaveToProjectEntryActions,
   type SaveToProjectEntryStatus,
+  BodyLayerScopeProvider,
+  useRegisterBodyLayer,
+  type BodyLayerScopeProviderProps,
+  ViewerStateKeyProvider,
+  useViewerViewState,
+  useUpdateViewerViewState,
+  type ViewerStateKeyProviderProps,
 } from './context'
 
 // Chat components
@@ -210,6 +217,7 @@ export {
   PreviewOverlay,
   ContentFrame,
   CopyButton,
+  ZoomControl,
   type FullscreenOverlayBaseProps,
   type FullscreenOverlayBaseHeaderProps,
   type OverlayTypeBadge,
@@ -217,6 +225,8 @@ export {
   type ContentFrameProps,
   type BadgeVariant,
   type CopyButtonProps,
+  type ZoomControlProps,
+  type ZoomControlFit,
   // Specialized overlays
   CodePreviewOverlay,
   MultiDiffPreviewOverlay,
@@ -256,11 +266,22 @@ export {
   OfficeTextVersion,
   type OfficeTextVersionProps,
 } from './components/office/OfficeTextVersion'
+// POO-449 U6a: the pptx view API surface (the type + the search-hit shape the
+// chrome and hosts see; the implementation stays internal to OfficePptxContent).
+export type { PptxViewApi, PptxSearchHit } from './components/office/pptx-view-api'
+
+// PDF paged viewer (POO-449 U5 — the right-sidebar surface; chat side keeps
+// PDFPreviewOverlay untouched)
+export {
+  PdfPagedViewer,
+  type PdfPagedViewerProps,
+} from './components/pdf'
 
 // File classification (for link interceptor)
 export {
   classifyFile,
   isPreviewableFileName,
+  legacyOfficeKind,
   type FilePreviewType,
   type FileClassification,
 } from './lib/file-classification'
@@ -271,6 +292,13 @@ export {
   openExternalUrl,
   type OpenExternalUrlResult,
 } from './lib/open-external-url'
+// POO-449 U4: the unified clipboard write with toast-on-failure.
+export { copyTextWithFeedback } from './lib/clipboard'
+// POO-449 U4: the viewer-state store's test hooks (the store itself is
+// reached through the context hooks above).
+export {
+  resetViewerStateForTests,
+} from './lib/viewer-state'
 export {
   setDismissibleLayerBridge,
   getDismissibleLayerBridge,
@@ -279,6 +307,18 @@ export {
   type DismissibleLayerSnapshot,
   type DismissibleLayerType,
 } from './lib/dismissible-layer-bridge'
+
+// POO-449 U1: the body-layer registry + its React scope binding — the
+// "leaving the polo surface closes its body-level overlays" mechanism.
+export {
+  registerBodyLayer,
+  dismissBodyLayers,
+  listBodyLayers,
+  resetBodyLayersForTests,
+  POLO_SURFACE_SCOPE,
+  type BodyLayerScope,
+  type BodyLayerEntry,
+} from './lib/body-layer-registry'
 
 // Layout constants and hooks
 export {

@@ -53,6 +53,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // A remote workspace server can't resolve these paths, so they never proxy.
   RPC_CHANNELS.file.WRITE_TEXT,
   RPC_CHANNELS.file.EDIT,
+  // POO-449 (U10): the legacy Office (.doc/.xls/.ppt) → modern format
+  // converter. Same boundary as EXTRACT_DOCUMENT_TEXT: the path is the USER's
+  // local file and the converters (LibreOffice / textutil / SheetJS) run in
+  // the local runtime; products are written to THIS device's app-data
+  // directory (the handler, not the renderer, owns the output path), so it
+  // never proxies to a remote workspace server.
+  RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE,
   // file — draft hydration for user-attached paths. Paths in drafts.json were captured
   // via webUtils.getPathForFile in the renderer, so they point at the user's local machine
   // — even when the workspace itself lives on a remote server. Routing this REMOTE_ELIGIBLE

@@ -10,7 +10,7 @@
  * onOpenFileExternal and onRevealInFinder come from PlatformContext — no per-overlay callbacks.
  */
 
-import { useState, useCallback, type ReactNode } from 'react'
+import { useState, useCallback, useEffect, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import * as ContextMenu from '@radix-ui/react-context-menu'
 import { Check, Copy, ExternalLink, FolderOpen, type LucideIcon } from 'lucide-react'
@@ -22,6 +22,8 @@ import {
   StyledDropdownMenuItem,
 } from '../ui/StyledDropdown'
 import { usePlatform } from '../../context/PlatformContext'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
+import { copyTextWithFeedback } from '../../lib/clipboard'
 import { cn } from '../../lib/utils'
 
 /** Structured type badge — tool/format indicator (e.g. "Read", "Image", "Bash") */
@@ -55,6 +57,18 @@ export interface FullscreenOverlayBaseHeaderProps {
   headerActions?: ReactNode
   /** When provided, renders a built-in copy button (matching close button style) */
   copyContent?: string
+  /**
+   * POO-449 U4: the header sits INSIDE host chrome (right-sidebar pane,
+   * embedded viewer) where no macOS traffic lights float over the content —
+   * drop the left spacer entirely so narrow panes keep every control.
+   */
+  embedded?: boolean
+  /**
+   * Extra badges-row elements rendered after the structured badges — a
+   * viewer-hosted control that belongs on the LEFT side (e.g. PdfPagedViewer's
+   * table-of-contents toggle, POO-449 U5).
+   */
+  children?: ReactNode
 }
 
 /**
@@ -112,6 +126,24 @@ function FilePathBadge({ filePath }: FilePathBadgeProps) {
   // POO-179: menu actions localize; the file-manager name (Finder/Explorer)
   // and the real path stay as provided.
   const revealLabel = t('chat.showInFileManager', { fileManager: fileManagerName || 'Finder' })
+  // POO-449 U2: the badge carries TWO menus and BOTH register.
+  // - The left-click DROPDOWN (StyledDropdown's Radix Root, controlled-support)
+  //   is the reachable one — the right-click ContextMenu.Trigger sits above it
+  //   in an `asChild` chain whose DOM handler the non-DOM Root child drops.
+  //   Its `dropdownOpen` is a controlled mirror: the owner's close runs
+  //   `setDropdownOpen(false)`, the same call a user Esc produces.
+  const [dropdownOpen, setDropdownOpen] = useState(false)
+  useRegisterBodyLayer(dropdownOpen, () => setDropdownOpen(false), 'OverlayFilePathDropdownMenu')
+  // - The right-click menu's Radix Root is UNCONTROLLED-ONLY (an `open` prop
+  //   is ignored), so `menuOpen` mirrors Radix's notifications and a forced
+  //   close works by REMOUNTING the root (key nonce) — the open portal
+  //   unmounts in the same commit.
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [closeNonce, setCloseNonce] = useState(0)
+  useRegisterBodyLayer(menuOpen, () => {
+    setMenuOpen(false)
+    setCloseNonce((nonce) => nonce + 1)
+  }, 'OverlayFilePathContextMenu')
 
   const handleOpen = useCallback(() => {
     onOpenFileExternal?.(filePath)
@@ -167,9 +199,9 @@ function FilePathBadge({ filePath }: FilePathBadgeProps) {
 
   // Wrap: ContextMenu (right-click) wraps DropdownMenu (left-click) wraps the badge
   return (
-    <ContextMenu.Root>
+    <ContextMenu.Root key={closeNonce} onOpenChange={setMenuOpen}>
       <ContextMenu.Trigger asChild>
-        <DropdownMenu>
+        <DropdownMenu open={dropdownOpen} onOpenChange={setDropdownOpen}>
           <DropdownMenuTrigger asChild>
             {/* Badge that responds to left-click (dropdown) and right-click (context menu) */}
             <button
@@ -212,43 +244,55 @@ export function FullscreenOverlayBaseHeader({
   subtitle,
   headerActions,
   copyContent,
+  embedded,
+  children,
 }: FullscreenOverlayBaseHeaderProps) {
   const { t } = useTranslation()
   const [copied, setCopied] = useState(false)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+  }, [])
 
+  // POO-449 U4: the built-in copy rides the unified clipboard helper —
+  // success flips the icon and shows a visible 「已复制」 for 2s
+  // (aria-live), failure surfaces the localized toast from the helper.
   const handleCopy = useCallback(async () => {
     if (!copyContent) return
-    try {
-      await navigator.clipboard.writeText(copyContent)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    } catch (err) {
-      console.error('Failed to copy:', err)
-    }
+    const ok = await copyTextWithFeedback(copyContent)
+    if (!ok) return
+    setCopied(true)
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+    copiedTimerRef.current = setTimeout(() => setCopied(false), 2000)
   }, [copyContent])
 
   // Built-in copy button + any custom header actions, rendered in PreviewHeader's right actions area
   const rightActions = (
     <>
       {copyContent != null && (
-        <button
-          onClick={handleCopy}
-          className={cn(
-            'p-1.5 rounded-[6px] bg-background shadow-minimal cursor-pointer',
-            'opacity-70 hover:opacity-100 transition-opacity',
-            'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-          )}
-          title={copied ? t('common.copied') : t('common.copyAll')}
-        >
-          {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-1">
+          <span aria-live="polite" className={cn('text-xs text-success transition-opacity', copied ? 'opacity-100' : 'opacity-0')} data-testid="overlay-header-copied">
+            {t('common.copied')}
+          </span>
+          <button
+            onClick={handleCopy}
+            className={cn(
+              'p-1.5 rounded-[6px] bg-background shadow-minimal cursor-pointer',
+              'opacity-70 hover:opacity-100 transition-opacity',
+              'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+            )}
+            title={copied ? t('common.copied') : t('common.copyAll')}
+          >
+            {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+          </button>
+        </div>
       )}
       {headerActions}
     </>
   )
 
   return (
-    <PreviewHeader onClose={onClose} height={48} rightActions={rightActions}>
+    <PreviewHeader onClose={onClose} height={48} leftSpacerMin={embedded ? 0 : undefined} rightActions={rightActions}>
       {typeBadge && (
         <PreviewHeaderBadge
           icon={typeBadge.icon}
@@ -265,6 +309,7 @@ export function FullscreenOverlayBaseHeader({
         <PreviewHeaderBadge label={title} onClick={onTitleClick} shrinkable />
       ) : null}
       {subtitle && <PreviewHeaderBadge label={subtitle} />}
+      {children}
     </PreviewHeader>
   )
 }

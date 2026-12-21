@@ -2,8 +2,18 @@ import * as React from "react"
 import * as SelectPrimitive from "@radix-ui/react-select"
 import { Check, ChevronDown, ChevronUp } from "lucide-react"
 import { cn } from "../../lib/utils"
+import { useRegisterBodyLayer } from "../../context/body-layer-scope"
 
-const Select = SelectPrimitive.Root
+/**
+ * POO-449 U2: the ROOT alias is a function wrapper so CONTROLLED usages
+ * (`open === true`) register their one body layer into the nearest scope —
+ * the owner's dismiss runs `onOpenChange(false)`, the same call a user Esc
+ * produces. Uncontrolled usages register nothing, exactly as before.
+ */
+function Select(props: React.ComponentProps<typeof SelectPrimitive.Root>) {
+  useRegisterBodyLayer(props.open === true, () => props.onOpenChange?.(false), 'Select')
+  return <SelectPrimitive.Root {...props} />
+}
 
 const SelectGroup = SelectPrimitive.Group
 

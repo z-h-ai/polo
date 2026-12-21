@@ -74,9 +74,14 @@ mock.module('@polo-ai/ui', async () => {
     ImagePreviewOverlay: () => null,
     JSONPreviewOverlay: () => null,
     PDFPreviewOverlay: () => null,
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: () => null,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
     // POO-304 (U4 修复批 P1-8): the SHARED office entry (OfficeDocumentView,
     // reached through ProjectFileViewer) hosts these — inert stubs satisfy the
     // imports; this file never opens an office tab.
