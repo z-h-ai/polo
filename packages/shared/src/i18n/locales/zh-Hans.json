@@ -2692,7 +2692,7 @@
   "projectContext.saveToProject.toast.retry": "重试",
   "projectContext.saveToProject.toast.saved": "已保存到项目资料库 ·「{{name}}」",
   "projectContext.saveToProject.toast.updated": "「{{name}}」已更新为新版本",
-  "projectContext.saveToProject.toast.viewFiles": "在资料库查看",
+  "projectContext.saveToProject.toast.viewFiles": "查看",
   "projectContext.saveToProject.unnamedFile": "未命名",
   "projectContext.saveToProject.uploaded": "已存入项目资料库",
   "projectContext.size.bytes": "{{value}} B",

@@ -2692,7 +2692,7 @@
   "projectContext.saveToProject.toast.retry": "Retry",
   "projectContext.saveToProject.toast.saved": "Saved to project library · “{{name}}”",
   "projectContext.saveToProject.toast.updated": "“{{name}}” updated to a new version",
-  "projectContext.saveToProject.toast.viewFiles": "View in library",
+  "projectContext.saveToProject.toast.viewFiles": "View",
   "projectContext.saveToProject.unnamedFile": "Untitled",
   "projectContext.saveToProject.uploaded": "Saved to project library",
   "projectContext.size.bytes": "{{value}} B",
