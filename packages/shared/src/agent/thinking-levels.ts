@@ -4,7 +4,9 @@
  * Six-tier thinking system for extended reasoning:
  * - OFF: No extended thinking (disabled)
  * - Low: Light reasoning, faster responses
- * - Medium: Balanced speed and reasoning (default)
+ * - Medium: Balanced speed and reasoning (legacy pre-POO-435 default — a
+ *   stored 'medium' counts as "unspecified"; the built-in default is now
+ *   {@link DEFAULT_THINKING_LEVEL}, i.e. `max`)
  * - High: Deep reasoning for complex tasks
  * - XHigh: Extra-high reasoning — Anthropic's recommended level for Opus 4.7 agentic/coding work
  * - Max: Maximum effort reasoning
@@ -17,6 +19,8 @@
  * - Pi/OpenAI: reasoning_effort via Pi SDK levels. Pi's ceiling is `xhigh`,
  *   so Polo AI's `max` saturates there.
  */
+
+import type { ThinkingLevel as PiThinkingLevel } from '@mariozechner/pi-agent-core';
 
 /**
  * Ordered list of valid thinking level IDs. Single source of truth — the
@@ -59,8 +63,193 @@ export const THINKING_LEVELS: readonly ThinkingLevelDefinition[] = [
   { id: 'max', nameKey: 'thinking.max', descriptionKey: 'thinking.maxDesc' },
 ] as const;
 
-/** Default thinking level for new sessions when workspace has no default */
-export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'medium';
+/**
+ * Built-in default thinking level for sessions with no caller-specified level
+ * and no backend thinking policy (POO-435: thinking stays ON at maximum).
+ */
+export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'max';
+
+/**
+ * POO-435 (review M4): auxiliary (helper) calls are pinned to thinking OFF —
+ * exactly the pre-POO-435 behavior, where reasoning:false clamped every
+ * request to off. Orchestrator decision 2026-12-20: no cost/latency change
+ * for helper traffic. Pinned paths:
+ * - session title generation (SessionManager.generateTitle, incl. its
+ *   temporary agent),
+ * - the remote-transfer migration summary agent,
+ * - ephemeral queryLlm sessions (mini completions for titles / MCP /
+ *   migration summaries, and call_llm queries),
+ * - the COMPACTION summary, manual AND pi's auto-compaction, via the public
+ *   compaction_start/compaction_end event pin in
+ *   packages/pi-agent-server/src/session-server.ts (review R3,
+ *   handleCompactionThinkingPin).
+ */
+export const HELPER_THINKING_LEVEL: ThinkingLevel = 'off';
+
+/**
+ * How a custom-endpoint model family expects thinking to be sent on the wire
+ * (POO-435). Verified against the staging gateway on 2026-12-20:
+ * - `deepseek`: pi-ai sends `thinking: { type: 'enabled' | 'disabled' }` plus
+ *   `reasoning_effort` when thinking is on, and requires a `reasoning_content`
+ *   placeholder on historical assistant messages.
+ * - `glm`: pi-ai sends `enable_thinking`. NOTE: the upstream glm gateway
+ *   IGNORES `enable_thinking: false`, so the glm family cannot be turned down
+ *   — non-off levels and off both end up thinking. Do not try to force it off.
+ * - `unknown`: no thinking parameters are sent (same as before POO-435).
+ */
+export type ThinkingFamily = 'deepseek' | 'glm' | 'unknown';
+
+/**
+ * Detect the thinking-parameter family from a model id. The Polo gateway
+ * addresses every vendor through the same base URL, so the family can only be
+ * judged from the model id itself (never from the endpoint).
+ */
+export function detectThinkingFamily(modelId: string): ThinkingFamily {
+  const bare = (modelId || '').toLowerCase();
+  if (bare.startsWith('pi/')) return detectThinkingFamily(bare.slice(3));
+  if (bare.startsWith('deepseek')) return 'deepseek';
+  if (bare.startsWith('glm')) return 'glm';
+  return 'unknown';
+}
+
+/**
+ * POO-435 (review L4): `thinkingFamily` arrives from user-configured
+ * connection data — a stale or malformed value must not erase a model's
+ * reasoning declaration. Anything that is not one of the three known
+ * families normalizes to undefined so id detection applies instead.
+ */
+export function normalizeThinkingFamily(value: unknown): ThinkingFamily | undefined {
+  return value === 'deepseek' || value === 'glm' || value === 'unknown' ? value : undefined;
+}
+
+/**
+ * Backend-administered thinking policy (POL-398 contract). Arrives as an
+ * optional top-level `thinkingPolicy` field on the admin llm-connections
+ * response; absence means "no policy" and the built-in default applies.
+ */
+export interface ThinkingPolicy {
+  version: 1;
+  /** Level used when neither the caller nor a per-model entry matches. */
+  defaultLevel: ThinkingLevel;
+  /** Per-model-id level overrides (exact model id keys). */
+  models?: Record<string, ThinkingLevel>;
+  /** Whether callers (app / automations) may pin a level. Default: denied. */
+  callerOverride?: 'allowed' | 'denied';
+  /** When present with callerOverride 'allowed', only these levels may be pinned. */
+  callerAllowedLevels?: ThinkingLevel[];
+}
+
+/** Built-in policy shape used when the backend sends none. */
+export const DEFAULT_THINKING_POLICY: ThinkingPolicy = {
+  version: 1,
+  defaultLevel: DEFAULT_THINKING_LEVEL,
+};
+
+/**
+ * Leniently parse a raw `thinkingPolicy` value from the admin response.
+ * An invalid policy (not an object, `version` !== 1, missing/invalid levels,
+ * malformed maps) counts as NO policy and returns undefined — the built-in
+ * default applies. Nothing is thrown.
+ */
+export function parseThinkingPolicy(raw: unknown): ThinkingPolicy | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (record.version !== 1) return undefined;
+  const defaultLevel = normalizeThinkingLevel(record.defaultLevel);
+  if (!defaultLevel) return undefined;
+  let models: Record<string, ThinkingLevel> | undefined;
+  if (record.models !== undefined) {
+    if (typeof record.models !== 'object' || record.models === null || Array.isArray(record.models)) return undefined;
+    models = {};
+    for (const [modelId, level] of Object.entries(record.models)) {
+      const normalized = normalizeThinkingLevel(level);
+      if (!normalized) return undefined;
+      models[modelId] = normalized;
+    }
+  }
+  let callerOverride: ThinkingPolicy['callerOverride'] | undefined;
+  if (record.callerOverride !== undefined) {
+    if (record.callerOverride !== 'allowed' && record.callerOverride !== 'denied') return undefined;
+    callerOverride = record.callerOverride;
+  }
+  let callerAllowedLevels: ThinkingLevel[] | undefined;
+  if (record.callerAllowedLevels !== undefined) {
+    if (!Array.isArray(record.callerAllowedLevels)) return undefined;
+    callerAllowedLevels = [];
+    for (const level of record.callerAllowedLevels) {
+      const normalized = normalizeThinkingLevel(level);
+      if (!normalized) return undefined;
+      callerAllowedLevels.push(normalized);
+    }
+  }
+  return {
+    version: 1,
+    defaultLevel,
+    ...(models ? { models } : {}),
+    ...(callerOverride ? { callerOverride } : {}),
+    ...(callerAllowedLevels ? { callerAllowedLevels } : {}),
+  };
+}
+
+/**
+ * Whether a caller-specified level may be pinned under the given policy:
+ * `callerOverride` must be 'allowed' and, when `callerAllowedLevels` is
+ * given, the level must be in that set.
+ */
+export function isCallerLevelAllowed(policy: ThinkingPolicy, level: ThinkingLevel): boolean {
+  if (policy.callerOverride !== 'allowed') return false;
+  if (policy.callerAllowedLevels === undefined) return true;
+  return policy.callerAllowedLevels.includes(level);
+}
+
+/**
+ * Whether a stored session level is the OLD built-in default. Since 2026-06
+ * (POL-48) no UI could set 'medium' deliberately, so a stored 'medium' is
+ * treated as "unspecified" and re-resolved under the current rules.
+ */
+export function isLegacyDefaultThinkingLevel(level: unknown): boolean {
+  return level === 'medium';
+}
+
+/** Inputs for {@link resolveEffectiveThinkingLevel}; unknown fields are tolerated. */
+export interface EffectiveThinkingLevelInput {
+  /** Model id the session will run (for per-model policy entries). */
+  modelId?: string;
+  /** Caller-specified level (app / automation via the SDK); unknown values are ignored. */
+  callerLevel?: unknown;
+  /** Raw backend policy; invalid values count as no policy. */
+  policy?: unknown;
+}
+
+/**
+ * The ONE resolution rule for a session's effective thinking level (POO-435):
+ *
+ * 1. No valid policy: a caller-specified level wins; otherwise the built-in
+ *    default ({@link DEFAULT_THINKING_LEVEL}, 'max').
+ * 2. Valid policy: a caller-specified level wins when the policy allows
+ *    caller overrides and the level is in the allowed set; otherwise the
+ *    policy's per-model level, then the policy's default level.
+ * 3. An invalid policy counts as no policy.
+ */
+export function resolveEffectiveThinkingLevel(input: EffectiveThinkingLevelInput): ThinkingLevel {
+  const callerLevel = normalizeThinkingLevel(input.callerLevel);
+  const policy = parseThinkingPolicy(input.policy);
+  if (policy && callerLevel !== undefined && isCallerLevelAllowed(policy, callerLevel)) {
+    return callerLevel;
+  }
+  if (policy) {
+    // Own-property check only (review nit): `models` is a plain object, so a
+    // model id like 'constructor' or 'toString' would otherwise resolve to
+    // the inherited Object.prototype member instead of falling through.
+    const modelLevel =
+      input.modelId !== undefined && policy.models !== undefined && Object.hasOwn(policy.models, input.modelId)
+        ? policy.models[input.modelId]
+        : undefined;
+    if (modelLevel) return modelLevel;
+    return policy.defaultLevel;
+  }
+  return callerLevel ?? DEFAULT_THINKING_LEVEL;
+}
 
 /**
  * Map ThinkingLevel to Anthropic SDK effort parameter.
@@ -74,6 +263,27 @@ export const THINKING_TO_EFFORT: Record<ThinkingLevel, 'low' | 'medium' | 'high'
   high: 'high',
   xhigh: 'xhigh',
   max: 'max',
+};
+
+/**
+ * Map Polo AI's {@link ThinkingLevel} to Pi's `ThinkingLevel`.
+ * Pi's ceiling is `xhigh`; Polo AI's `max` saturates there.
+ *
+ * Lives in this leaf module (review R4/F1): the Host LLM worker path must
+ * resolve it WITHOUT importing the pi backend's `constants.ts`, which drags
+ * in the pi SDK surface and is poison-listed by the host module-isolation
+ * guard (`host-bootstrap.test.ts`). `backend/pi/constants.ts` re-exports this
+ * constant for the session path, so existing consumers keep their import
+ * shape. The only import above is type-only — this module still has zero
+ * runtime imports.
+ */
+export const THINKING_TO_PI: Record<ThinkingLevel, PiThinkingLevel> = {
+  off: 'off',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  max: 'xhigh',
 };
 
 /**

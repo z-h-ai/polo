@@ -61,6 +61,7 @@
     "./runtime/legacy-state-cleaners": "./src/runtime/legacy-state-cleaners.ts",
     "./runtime/product-space-catalog-authority": "./src/runtime/product-space-catalog-authority.ts",
     "./sessions": "./src/sessions/index.ts",
+    "./sessions/turn-timing": "./src/sessions/turn-timing.ts",
     "./webui": "./src/webui/index.ts"
   },
   "scripts": {

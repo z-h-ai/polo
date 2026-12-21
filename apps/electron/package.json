@@ -1,7 +1,6 @@
 {
   "name": "@polo-ai/electron",
-  "version": "0.83.1",
-  "description": "Electron desktop app for Polo AI",
+  "version": "0.84.0",  "description": "Electron desktop app for Polo AI",
   "main": "dist/entry.cjs",
   "private": true,
   "author": {

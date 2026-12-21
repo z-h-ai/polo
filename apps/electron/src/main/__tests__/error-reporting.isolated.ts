@@ -657,4 +657,28 @@ describe('error reporting with a configured ingest URL', () => {
     expect(() => beforeSend(poisoned)).not.toThrow()
     expect(beforeSend(poisoned)).toBeNull()
   })
+
+  it('wired the POO-437 timing sink at init, and toggle-off clears the timing queue immediately', async () => {
+    const { recordTurnTiming, getTimingQueueLengthForTests, clearTimingQueue, normalizeTurnTimingRecord } = await import('@polo-ai/shared/diagnostics')
+    const valid = normalizeTurnTimingRecord({
+      v: 1, appVersion: '0.83.0', platform: 'darwin-arm64', sessionKind: 'desktop', billing: 'none',
+      newSession: false, modelFamily: 'unknown', stopReason: 'end_turn',
+      sendToAgentReadyMs: null, agentReadyToChatStartingMs: null,
+      chatStartingToFirstActivityMs: null, chatStartingToFirstTextMs: null,
+      totalMs: 5, steps: 0, retries: 0, httpErrors: 0,
+    })!
+    // initErrorReporting ran at module scope: the timing sink rides the same
+    // gates (live toggle, read-only admin URL loader, packaged build), so a
+    // record is queued for upload AND written to the local diag log.
+    recordTurnTiming(valid)
+    expect(getTimingQueueLengthForTests()).toBe(1)
+    expect(readDiagTail(20).some((line) => line.includes('"turn_timing"'))).toBe(true)
+    // The toggle's off path clears the TIMING queue with the error queue:
+    // nothing already queued may leave the machine on a quick off/on cycle.
+    applyErrorReportingToggle(false)
+    expect(getTimingQueueLengthForTests()).toBe(0)
+    applyErrorReportingToggle(true)
+    expect(getTimingQueueLengthForTests()).toBe(0)
+    clearTimingQueue()
+  })
 })

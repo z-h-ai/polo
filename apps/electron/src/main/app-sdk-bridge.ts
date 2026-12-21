@@ -46,6 +46,9 @@ const HOST_FEATURES = [
   'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
   'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
   'session', 'app_skills',
+  // POO-435 (review M5): session create accepts thinkingLevel; older SDKs
+  // never send the field, older hosts simply don't list the feature.
+  'thinking_level',
 ] as const satisfies HostInfo['features']
 /** Storage/publish behaviour injected by Main; each call names the account from the launch record. */
 export interface AppSdkPublishPort {

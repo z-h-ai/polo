@@ -28,7 +28,11 @@ export interface ResolvedBackendRuntimePaths {
   interceptorBundlePath?: string;
   bridgeServerPath?: string;
   piServerPath?: string;
-  nodeRuntimePath?: string;
+  /** ALWAYS resolved: host override → bundled bun (vendor/resources) → the
+   *  current executable. Non-optional by contract — consumers must not re-add
+   *  a `|| process.execPath` fallback on top (it can never trigger and hides
+   *  the resolver's own guarantee). */
+  nodeRuntimePath: string;
   bundledRuntimePath?: string;
 }
 

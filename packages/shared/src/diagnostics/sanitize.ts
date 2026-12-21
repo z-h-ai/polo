@@ -321,9 +321,14 @@ export type DiagFieldValue = string | number | boolean | null | undefined | read
 
 /**
  * Coerce one whitelisted field into a JSON-safe value. Returns `undefined`
- * for anything that is not a primitive or a short string list.
+ * for anything that is not a primitive or a short string list; an explicit
+ * `null` passes through as `null` (POO-437: the timing record's four
+ * nullable phase keys — "the phase was not reached" is a value, and the
+ * whitelist allows the key, so the local log keeps it instead of silently
+ * dropping it).
  */
-export function coerceDiagField(value: unknown): string | number | boolean | string[] | undefined {
+export function coerceDiagField(value: unknown): string | number | boolean | string[] | null | undefined {
+  if (value === null) return null;
   if (typeof value === 'string') return scrubDiagString(value);
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
   if (typeof value === 'boolean') return value;

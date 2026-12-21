@@ -825,7 +825,14 @@ export type AgentEvent =
   | { type: 'shell_killed'; shellId: string; turnId?: string }
   | { type: 'source_activated'; sourceSlug: string; originalMessage: string }
   | { type: 'usage_update'; usage: Pick<AgentEventUsage, 'inputTokens' | 'contextWindow'> }
-  | { type: 'steer_undelivered'; message: string };
+  | { type: 'steer_undelivered'; message: string }
+  // POO-436: content-free thinking-progress signal. Emitted by the Pi event
+  // adapter on thinking_start / thinking_end (plus the turn's text_start,
+  // message end, abort and error paths so a stretch never dangles). One
+  // stretch yields at most start+end; thinking_delta yields NOTHING — this
+  // type deliberately has NO text field and must never gain one, so thinking
+  // content can never reach the renderer, diagnostics or session.jsonl.
+  | { type: 'thinking_activity'; phase: 'start' | 'end'; turnId?: string };
 
 /**
  * Generate a unique message ID

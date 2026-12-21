@@ -658,3 +658,98 @@ describe('POO-288: rejection tracing without request content', () => {
     } finally { errorSpy.mockRestore() }
   })
 })
+
+describe('POO-439: the proxy-generated in-flight-limit 409 tells the model SDK not to retry', () => {
+  /** Managed-gate proxy whose admission always throws the given error. */
+  async function startBillingThrowFixture(beforeSend: () => Promise<never>) {
+    const upstream = await startUpstream((_request, response) => {
+      response.end('unexpected')
+    })
+    const proxy = await startInvocationCredentialProxy(
+      {
+        upstreamBaseUrl: upstream,
+        credential: 'managed-real-secret',
+        credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+      },
+      { billing: { beforeSend } as never },
+    )
+    proxies.push(proxy)
+    return proxy
+  }
+
+  async function postChatCompletion(
+    url: string,
+    headers: Record<string, string>,
+    body: string,
+  ): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(url, { method: 'POST', headers }, response => {
+        const chunks: Buffer[] = []
+        response.on('data', chunk => chunks.push(Buffer.from(chunk)))
+        response.once('end', () => resolve({
+          status: response.statusCode || 0,
+          body: Buffer.concat(chunks).toString('utf-8'),
+          headers: response.headers,
+        }))
+      })
+      request.once('error', reject)
+      request.end(body)
+    })
+  }
+
+  it('stamps x-should-retry: false on its own in-flight-limit 409 (POO-239 sentinel intact)', async () => {
+    const proxy = await startBillingThrowFixture(async () => {
+      const error = new Error('in-flight ceiling reached') as Error & { errorCode?: string }
+      error.errorCode = 'in_flight_limit'
+      throw error
+    })
+    const response = await postChatCompletion(
+      `${proxy.url}/v1/chat/completions`,
+      { authorization: `Bearer ${proxy.capability}`, 'content-type': 'application/json' },
+      JSON.stringify({ model: 'any-model', messages: [{ role: 'user', content: 'hi' }] }),
+    )
+
+    // The definitive admission verdict, unchanged shape…
+    expect(response.status).toBe(409)
+    expect(response.body).toContain('POLO_IN_FLIGHT_LIMIT')
+    // …plus the new "do not retry" marker the provider SDKs (openai 6.x,
+    // @anthropic-ai/sdk 0.x) honour INSTEAD OF their default 409-retry-twice.
+    expect(response.headers['x-should-retry']).toBe('false')
+  })
+
+  it('does NOT stamp the header on other locally generated rejections or upstream pass-throughs', async () => {
+    // Local 502 (plain admission failure): no header.
+    const failingProxy = await startBillingThrowFixture(async () => {
+      throw new Error('unexpected admission')
+    })
+    const rejected = await postChatCompletion(
+      `${failingProxy.url}/v1/chat/completions`,
+      { authorization: `Bearer ${failingProxy.capability}`, 'content-type': 'application/json' },
+      JSON.stringify({ model: 'any-model', messages: [{ role: 'user', content: 'hi' }] }),
+    )
+    expect(rejected.status).toBe(502)
+    expect(rejected.headers['x-should-retry']).toBeUndefined()
+
+    // Upstream pass-through 409: relayed untouched — the proxy must never
+    // decide retry policy for a REAL upstream answer. (Plain proxy, no
+    // billing: the request is relayed, not admitted.)
+    const passThrough = await startUpstream((_request, response) => {
+      response.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' })
+      response.end('upstream says no')
+    })
+    const passingProxy = await startInvocationCredentialProxy({
+      upstreamBaseUrl: passThrough,
+      credential: 'managed-real-secret',
+      credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+    })
+    proxies.push(passingProxy)
+    const relayed = await postChatCompletion(
+      `${passingProxy.url}/v1/chat/completions`,
+      { authorization: `Bearer ${passingProxy.capability}`, 'content-type': 'application/json' },
+      JSON.stringify({ model: 'any-model', messages: [{ role: 'user', content: 'hi' }] }),
+    )
+    expect(relayed.status).toBe(409)
+    expect(relayed.body).toBe('upstream says no')
+    expect(relayed.headers['x-should-retry']).toBeUndefined()
+  })
+})

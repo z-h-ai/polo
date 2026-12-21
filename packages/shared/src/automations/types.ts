@@ -63,8 +63,11 @@ export interface PromptAction {
   /** Model ID for the created session (falls back to provider default if invalid) */
   model?: string;
   /**
-   * Thinking level for the created session.
-   * When omitted, falls back to the workspace default (then DEFAULT_THINKING_LEVEL).
+   * Thinking level for the created session (a caller-specified level —
+   * allowed only when the backend thinking policy permits caller overrides).
+   * When omitted, the session follows the backend policy, then the built-in
+   * DEFAULT_THINKING_LEVEL ('max'). Workspace/global defaults no longer
+   * participate (POO-435).
    */
   thinkingLevel?: ThinkingLevel;
 }
