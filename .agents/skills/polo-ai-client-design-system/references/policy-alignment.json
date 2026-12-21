@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_sha256": "99eaff8b18c81e6b6a63e6fc61cbc09a4b14a2de4d56e16123ed143f1b1c4f35",
+  "model_sha256": "34377708aa4a0d4a82976844aa22307b4778fc4fcaedaf5582a4109c65a00e5f",
   "decisions": [
     {
       "id": "D-CURRENT-STYLE",
