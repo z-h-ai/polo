@@ -386,3 +386,139 @@ describe('POO-304 U3: a tab closed during the spinner is never re-opened', () =>
     expect(closeTabCalls).toHaveLength(0)
   })
 })
+
+/* ------------------------------------------------------------------ */
+/* POO-450 (U13): the periodic recheck, the dirty guard and 已更新      */
+/* ------------------------------------------------------------------ */
+
+import * as registry from '../../components/file-editor/fileEditorRegistry'
+import { setFileEditorClockForTests } from '../../components/file-editor/fileEditorRegistry'
+import { ManualClock } from '../../components/file-editor/__tests__/manual-clock'
+import * as projectFileSync from '../../components/file-editor/useProjectFileSync'
+
+const BOUND_PATH = '/tmp/project-folder/报表.md'
+
+function resetU13State(): void {
+  registry.__resetForTests()
+  projectFileSync.__resetProjectFileSyncForTests()
+  setFileEditorClockForTests(null)
+}
+
+describe('POO-450 U13: the version recheck gains includeEditLease + the dirty guard', () => {
+  it('the recheck detail read carries includeEditLease (the U12 header read refresh rides it)', async () => {
+    resetU13State()
+    assetQueue = [{ asset: { current: { version: 3, checksumSha256: 'f'.repeat(64) }, revision: 51, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    expect(assetCalls).toHaveLength(1)
+    expect(assetCalls[0]!.includeEditLease).toBe(true)
+    resetU13State()
+  })
+
+  it('unwritten edits + a newer server version raise the incoming state and DO NOT overwrite the copy', async () => {
+    resetU13State()
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'mine\n', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    registry.setPendingContent(BOUND_PATH, 'mine-dirty\n')
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: null }, revision: 60, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    // No download — the copy is untouched; the three-option owns the decision.
+    expect(fetchCalls).toHaveLength(0)
+    expect(openFileCalls).toHaveLength(0)
+    const snapshot = projectFileSync.getSnapshot(BOUND_PATH)
+    expect(snapshot?.incoming?.version).toBe(4)
+    expect(snapshot?.incoming?.revision).toBe(60)
+    resetU13State()
+  })
+
+  it('a CLEAN file auto-rebinds a newer version and flashes 已更新', async () => {
+    resetU13State()
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: null }, revision: 61, trashedAt: null } }]
+    fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    expect(fetchCalls).toHaveLength(1)
+    expect(openFileCalls).toHaveLength(1)
+    expect(openFileCalls[0]!.ref && (openFileCalls[0]!.ref as Record<string, unknown>).version).toBe(4)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.updatedFlashAt).not.toBeNull()
+    clock.advance(10_000)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.updatedFlashAt).toBeNull()
+    resetU13State()
+  })
+
+  it('the 60s periodic timer re-runs the recheck after the dedup window', async () => {
+    resetU13State()
+    const realNow = Date.now
+    let fakeNow = realNow()
+    Date.now = () => fakeNow
+    const intervals: Array<{ fn: () => void; ms: number }> = []
+    const originalSetInterval = window.setInterval.bind(window)
+    ;(window as unknown as { setInterval: (fn: () => void, ms: number) => unknown }).setInterval = (fn: () => void, ms: number) => {
+      intervals.push({ fn, ms })
+      return 0
+    }
+    try {
+      assetQueue = [
+        { asset: { current: { version: 3, checksumSha256: null }, revision: 50, trashedAt: null } },
+        { asset: { current: { version: 3, checksumSha256: null }, revision: 50, trashedAt: null } },
+      ]
+      const tab = boundTab()
+      render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+      await waitFor(() => expect(assetCalls).toHaveLength(1))
+      // Exactly ONE 60s periodic timer for the bound tab (other 50ms-style
+      // timers from RTL/happy-dom internals don't count).
+      const mine = intervals.filter((interval) => interval.ms === 60_000)
+      expect(mine).toHaveLength(1)
+      // Inside the dedup window: the timer fires but the recheck dedupes.
+      fakeNow += 30_000
+      intervals[0]!.fn()
+      await act(async () => {})
+      expect(assetCalls).toHaveLength(1)
+      // Past the window: the periodic recheck runs.
+      fakeNow += 31_000
+      intervals[0]!.fn()
+      await waitFor(() => expect(assetCalls).toHaveLength(2))
+    } finally {
+      ;(window as unknown as { setInterval: (fn: () => void, ms: number) => unknown }).setInterval = originalSetInterval as never
+      Date.now = realNow
+      resetU13State()
+    }
+  })
+
+  it('after a sync action resolves (a published publish bumps actionSeq), the tab re-aligns through a recheck', async () => {
+    resetU13State()
+    assetQueue = [
+      { asset: { current: { version: 3, checksumSha256: null }, revision: 50, trashedAt: null } },
+      { asset: { current: { version: 3, checksumSha256: null }, revision: 50, trashedAt: null } },
+    ]
+    // A real publish through the sync engine — the SAME flow the conflict
+    // cards' resolutions end with.
+    projectFileSync.setProjectFileSyncBridgeForTests({
+      fileEdit: async (request: { op: string }) => {
+        if (request.op === 'describe') return { op: 'describe', result: { realPath: BOUND_PATH, kind: 'text', sizeBytes: 4, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: 'a'.repeat(64) } }
+        if (request.op === 'syncPending') return { op: 'syncPending', result: { attempted: 1, remaining: 0, result: { status: 'published', assetId: 'asset-1', version: 6, name: '报表.md', revision: 51 } } }
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      pcGetAsset: async () => ({ asset: { revision: 50, current: { version: 3, checksumSha256: null } } }),
+      pcFetchProjectFile: async () => ({ path: BOUND_PATH, version: 6, name: '报表.md', reused: true, layer: 'material' }),
+      fileWriteText: async () => ({ status: 'written', rev: 'b'.repeat(64), sizeBytes: 4, historyId: null }),
+    })
+    const tab = boundTab()
+    render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(assetCalls).toHaveLength(1))
+    // The sync publish resolves — actionSeq bumps, the watcher re-runs the
+    // recheck WITHOUT waiting for the dedup window. (The harness has no
+    // FileEditorHost, so the pc identity attaches explicitly.)
+    await act(async () => {
+      projectFileSync.attachProjectFileSync(BOUND_PATH, {
+        workspaceId: 'ws-1',
+        productSpaceId: 'ps-1',
+        projectId: 'pj-1',
+        assetId: 'asset-1',
+      })
+      projectFileSync.publishNow(BOUND_PATH, 'self-save')
+    })
+    await waitFor(() => expect(assetCalls).toHaveLength(2), { timeout: 2_000 })
+    resetU13State()
+  })
+})

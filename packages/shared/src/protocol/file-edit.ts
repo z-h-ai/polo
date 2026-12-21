@@ -207,8 +207,10 @@ export const FileEditRequestSchema = z.discriminatedUnion('op', [
     edits: z.array(FileEditOpSchema).min(1).max(50),
     baseRev: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     /** undo/revert = the renderer's rebuild batches; ai-edit = the U6 session
-     * tool (history label + the immediate project-publish trigger). */
-    reason: z.enum(['undo', 'revert', 'ai-edit']),
+     * tool (history label + the immediate project-publish trigger); merge =
+     * U13's office merge replay (the recorded ops re-applied on the fetched
+     * latest version). */
+    reason: z.enum(['undo', 'revert', 'ai-edit', 'merge']),
     origin: FileEditOriginSchema.optional(),
   }).strict(),
   z.discriminatedUnion('action', [
@@ -231,8 +233,37 @@ export const FileEditRequestSchema = z.discriminatedUnion('op', [
     }).strict(),
   ]),
   /** Quiet badge / ⌘Z rebuild — change-set store (populated from U6). */
-  z.object({ op: z.literal('changeSets'), action: z.literal('list'), path: z.string().min(1).max(4096) }).strict(),
-  z.object({ op: z.literal('syncPending') }).strict(),
+  z.discriminatedUnion('action', [
+    z.object({ op: z.literal('changeSets'), action: z.literal('list'), path: z.string().min(1).max(4096) }).strict(),
+    /**
+     * POO-450 (U13 并入项 A): persist an undo across restarts. The renderer's
+     * ⌘Z / checklist undo only lived in the in-memory registry before — the
+     * trusted-side change-set store (which the list op reads) must hear about
+     * it or a restarted client re-offers undone records. `changeSetId` is the
+     * set's correlation id (its `toolUseId`, the same key U6 recorded it
+     * under); unknown ids are ignored by the store.
+     */
+    z.object({
+      op: z.literal('changeSets'), action: z.literal('markUndone'),
+      path: z.string().min(1).max(4096),
+      changeSetId: z.string().min(1).max(128),
+      recordIds: z.array(z.string().min(1).max(128)).min(1).max(200),
+    }).strict(),
+  ]),
+  z.object({
+    op: z.literal('syncPending'),
+    /**
+     * POO-450 (U13): a TARGETED publish for one project file (the sync
+     * controller's debounced self-save / leave flush / merge re-publish).
+     * Absent = the journal-wide retry (startup 补传 / quit 冲洗).
+     */
+    path: z.string().min(1).max(4096).optional(),
+    productSpaceId: z.string().min(1).max(128).optional(),
+    projectId: z.string().min(1).max(128).optional(),
+    assetId: z.string().min(1).max(128).optional(),
+    /** The pc revision the caller last saw — the CAS token (409 → three-option). */
+    expectedRevision: z.number().int().min(1).optional(),
+  }).strict(),
 ])
 export type FileEditRequest = z.output<typeof FileEditRequestSchema>
 
@@ -324,9 +355,48 @@ export const FileChangeSetsResultSchema = z.object({
 }).strict()
 export type FileChangeSetsResult = z.output<typeof FileChangeSetsResultSchema>
 
+/** U13 并入项 A: the markUndone answer — the updated set, or null when the
+ * caller named ids/set the store does not know. */
+export const FileChangeSetsMarkUndoneResultSchema = z.object({
+  updated: FileEditChangeSetSchema.nullable(),
+}).strict()
+export type FileChangeSetsMarkUndoneResult = z.output<typeof FileChangeSetsMarkUndoneResultSchema>
+
+/** One journal entry that still stands between the caller and the cloud —
+ * the CAS conflicts the sync controller owns (realPath maps it back to the
+ * file the renderer is showing). */
+export const FileSyncPendingConflictSchema = z.object({
+  assetId: z.string().min(1),
+  realPath: z.string().min(1).optional(),
+  currentRevision: z.number().int().min(1).optional(),
+}).strict()
+export type FileSyncPendingConflict = z.output<typeof FileSyncPendingConflictSchema>
+
+/** The targeted publish's structured outcome (U13). */
+export const FileSyncPublishOutcomeSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('published'),
+    assetId: z.string().min(1),
+    version: z.number().int().min(0),
+    name: z.string(),
+    /** The asset's new CAS token — the next publish's expectedRevision. */
+    revision: z.number().int().min(1).optional(),
+  }).strict(),
+  z.object({
+    status: z.literal('conflict'),
+    currentRevision: z.number().int().min(1).optional(),
+  }).strict(),
+  z.object({ status: z.literal('missing') }).strict(),
+])
+export type FileSyncPublishOutcome = z.output<typeof FileSyncPublishOutcomeSchema>
+
 export const FileSyncPendingResultSchema = z.object({
   attempted: z.number().int().min(0),
   remaining: z.number().int().min(0),
+  /** U13: the targeted publish's own outcome (present when `path` rode the request). */
+  result: FileSyncPublishOutcomeSchema.optional(),
+  /** Journal entries that still conflict after the retry (startup 补传). */
+  conflicts: z.array(FileSyncPendingConflictSchema).max(50).optional(),
 }).strict()
 export type FileSyncPendingResult = z.output<typeof FileSyncPendingResultSchema>
 
@@ -336,7 +406,7 @@ export const FileEditResponseSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('applyEdits'), result: FileEditApplyResultSchema }).strict(),
   z.object({ op: z.literal('history'), result: z.union([FileHistoryListResultSchema, FileHistoryReadResultSchema, FileWriteTextResultSchema]) }).strict(),
   z.object({ op: z.literal('writeGrant'), result: z.union([FileWriteGrantCheckResultSchema, FileWriteGrantResultSchema]) }).strict(),
-  z.object({ op: z.literal('changeSets'), result: FileChangeSetsResultSchema }).strict(),
+  z.object({ op: z.literal('changeSets'), result: z.union([FileChangeSetsResultSchema, FileChangeSetsMarkUndoneResultSchema]) }).strict(),
   z.object({ op: z.literal('syncPending'), result: FileSyncPendingResultSchema }).strict(),
 ])
 export type FileEditResponse = z.output<typeof FileEditResponseSchema>

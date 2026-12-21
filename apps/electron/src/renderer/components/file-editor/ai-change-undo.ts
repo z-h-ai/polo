@@ -14,14 +14,24 @@ import * as fileEditorRegistry from './fileEditorRegistry'
 
 /** The file:edit surface the undo needs (window.electronAPI in production). */
 interface FileEditApplyBridge {
-  fileEdit(request: {
-    op: 'applyEdits'
-    path: string
-    edits: unknown[]
-    reason: 'undo'
-    origin: { kind: 'user' }
-    baseRev?: string
-  }): Promise<{ op: 'applyEdits'; result: unknown }>
+  fileEdit(request:
+    | {
+        op: 'applyEdits'
+        path: string
+        edits: unknown[]
+        reason: 'undo'
+        origin: { kind: 'user' }
+        baseRev?: string
+      }
+    // U13 并入项 A: the trusted-side change-set mirror of a successful undo.
+    | {
+        op: 'changeSets'
+        action: 'markUndone'
+        path: string
+        changeSetId: string
+        recordIds: string[]
+      }
+  ): Promise<{ op: string; result: unknown }>
 }
 
 function applyBridge(): FileEditApplyBridge {
@@ -102,9 +112,17 @@ export async function undoChangeRecords(realPath: string, records: readonly File
   const notDonePoints = new Set((result.notDone ?? []).map((entry) => entry.point).filter((point): point is string => typeof point === 'string'))
   const undoneIds = attemptedIds.filter((id) => !notDonePoints.has(id))
   if (undoneIds.length > 0) {
+    // Group BEFORE the registry marks them undone (the grouping reads the
+    // pre-undo undoneIds).
+    const storeMirror = groupUndoneIdsByChangeSet(realPath, undoneIds)
     fileEditorRegistry.markChangeRecordsUndone(realPath, undoneIds, result.rev)
     // The file's bytes changed under the viewers — they re-read on the bump.
-    fileEditorRegistry.bumpContentRevision(realPath)
+    fileEditorRegistry.bumpContentRevision(realPath, 'undo')
+    // U13 并入项 A: mirror the undo into the trusted-side change-set store so
+    // a restarted client's quiet badge / ⌘Z rebuild agrees (best-effort —
+    // the registry truth is already updated; the mirror retry rides the next
+    // undo of the same set).
+    void persistUndoneToChangeSetStore(realPath, storeMirror)
   }
   return {
     status: result.status === 'applied' && skipped.length === 0 ? 'applied' : 'partial',
@@ -112,4 +130,40 @@ export async function undoChangeRecords(realPath: string, records: readonly File
     notDone: result.notDone ?? [],
     skipped,
   }
+}
+
+/**
+ * U13 并入项 A: per change set, the newly-undone record ids (records the set
+ * knows that the caller undid and that were not already undone). Callers
+ * capture this BEFORE the registry marks them undone.
+ */
+function groupUndoneIdsByChangeSet(realPath: string, undoneIds: readonly string[]): Array<{ toolUseId: string; recordIds: string[] }> {
+  const sets = fileEditorRegistry.getSnapshot(realPath)?.changeSets ?? []
+  const idSet = new Set(undoneIds)
+  const grouped: Array<{ toolUseId: string; recordIds: string[] }> = []
+  for (const set of sets) {
+    const hits = set.records
+      .filter((record) => idSet.has(record.id) && !set.undoneIds.includes(record.id))
+      .map((record) => record.id)
+    if (hits.length > 0) grouped.push({ toolUseId: set.toolUseId, recordIds: hits })
+  }
+  return grouped
+}
+
+/**
+ * U13 并入项 A: tell the trusted-side store (`file:edit changeSets
+ * markUndone`) which records a change set lost. Fire-and-forget: a transport
+ * failure only means the mirror catches up on the next undo of the same set.
+ */
+function persistUndoneToChangeSetStore(realPath: string, grouped: Array<{ toolUseId: string; recordIds: string[] }>): Promise<void> {
+  if (grouped.length === 0) return Promise.resolve()
+  const calls = grouped.map((group) => applyBridge().fileEdit({
+    op: 'changeSets',
+    action: 'markUndone',
+    path: realPath,
+    // The store keys sets by their correlation id (toolUseId).
+    changeSetId: group.toolUseId,
+    recordIds: group.recordIds,
+  }).catch(() => { /* best-effort mirror */ }))
+  return Promise.all(calls).then(() => undefined)
 }

@@ -564,12 +564,22 @@ export async function dispatchFileEdit(request: FileEditRequest, ctx: WritePipel
     }
     case 'changeSets': {
       // U6: the change-set store (one FileEditChangeSet per edit_file_at
-      // call, keyed by the file's real path, newest first).
-      const { listChangeSetsFor } = await import('./change-set-store')
-      return { op: 'changeSets', result: { sets: listChangeSetsFor(historyKeyFor(request.path)) } }
+      // call, keyed by the file's real path, newest first). U13 并入项 A:
+      // markUndone persists the renderer's undo into the SAME store, so a
+      // restarted client's quiet badge / ⌘Z rebuild matches what was undone.
+      const { listChangeSetsFor, markChangeSetRecordsUndone } = await import('./change-set-store')
+      const key = historyKeyFor(request.path)
+      if (request.action === 'markUndone') {
+        const updated = markChangeSetRecordsUndone(key, request.changeSetId, request.recordIds)
+        return { op: 'changeSets', result: { updated } }
+      }
+      return { op: 'changeSets', result: { sets: listChangeSetsFor(key) } }
     }
     case 'syncPending':
-      // U5 wires the pending-upload journal.
+      // U13: the RPC layer (SC/handlers/rpc/file-edit.ts) intercepts
+      // syncPending — the publish needs HandlerDeps + RequestContext the
+      // pipeline never sees. Reaching here means a pipeline-direct caller;
+      // answer the neutral no-journal shape rather than pretending a flush.
       return { op: 'syncPending', result: { attempted: 0, remaining: 0 } }
   }
 }

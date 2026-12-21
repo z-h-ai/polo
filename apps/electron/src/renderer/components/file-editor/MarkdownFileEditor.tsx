@@ -29,6 +29,7 @@ import type { FileSelectionAnchorHint } from '@polo-ai/ui/file-editor'
 import { useFileEditorContext } from './FileEditorContext'
 import { FormatStrip } from './FormatStrip'
 import { SaveStatusChip } from './SaveStatusChip'
+import { SyncStatusChip } from './ProjectFileSyncCards'
 import * as fileEditorRegistry from './fileEditorRegistry'
 import type { FileEditorRegistrySnapshot } from './fileEditorRegistry'
 import {
@@ -333,6 +334,7 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
         )}
         <div className="flex items-center gap-1.5">
           <SaveStatusChip realPath={realPath} />
+          <SyncStatusChip realPath={realPath} />
           {canToggle && (
             <div className="flex items-center overflow-hidden rounded-[6px] border border-border" role="group" aria-label={t('fileEditor.md.modeToggle')}>
               <button

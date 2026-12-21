@@ -22,6 +22,8 @@ import type { FileEditorDescribeInfo, FileEditorRegistrySnapshot } from './fileE
 import { useEditLease } from './useEditLease'
 import type { EditLeaseController, EditLeaseScope } from './useEditLease'
 import { ensureFileEditorEventBridge } from './session-events'
+import { useProjectFileSync, getSnapshot as getSyncSnapshot } from './useProjectFileSync'
+import type { ProjectFileSyncController } from './useProjectFileSync'
 import { sendFileEditInstruction } from './send-instruction'
 import type { FileEditorSendBridge } from './send-instruction'
 import type { FileEditInstructionTarget } from './build-instruction'
@@ -53,6 +55,11 @@ export interface FileEditorMountOptions {
   planMode?: boolean
   /** The office viewer fell back to the extracted-text version. */
   officeRenderFallback?: boolean
+  /**
+   * U13: the hosting tab's id (the project tab passes it) — feeds the
+   * appliedAfterWait attention flash; absent mounts skip the flash.
+   */
+  tabId?: string
 }
 
 export interface FileEditorController {
@@ -106,6 +113,12 @@ export interface FileEditorController {
    * highlight lifecycle, the undo actions and the ⌘Z gate.
    */
   ai: AiResultSurfaceController
+  /**
+   * U13: the project-file sync controller — debounced/ immediate publishes,
+   * the CAS-conflict three-option state and its resolutions. Non-project
+   * mounts get an inert snapshot (hasProject false).
+   */
+  sync: ProjectFileSyncController
   /**
    * U9: the active assistant-change highlight (the UI viewer slice's optional
    * member) — adapters reveal + mark from it; null when nothing is marked.
@@ -223,8 +236,10 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
     fileEditorRegistry.getPendingContent(realPath),
   ), [realPath])
-  // U13 wires the pending-upload journal; nothing pends until then.
-  const leaseUploadPending = useCallback(() => false, [])
+  // U13 (并入项 B): a project publish IN FLIGHT keeps the lease renewing —
+  // the sync controller flips the flag when the publish starts and when it
+  // settles (完成/失败置 false).
+  const leaseUploadPending = useCallback(() => getSyncSnapshot(realPath)?.uploadPending === true, [realPath])
   const leaseAssistantEditInFlight = useCallback(() => (
     fileEditorRegistry.getInFlightWrite(realPath) !== null
     || fileEditorRegistry.getSnapshot(realPath)?.pendingInstruction != null
@@ -339,6 +354,16 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
   }, [sendInstructionBase, ai])
   sendProxyRef.current = sendInstruction
 
+  // ── U13: the project-file sync controller ─────────────────────────────
+  // Non-project mounts pass project undefined — the engine stays inert.
+  const sync = useProjectFileSync({
+    realPath: options.realPath,
+    format,
+    project: options.project,
+    workspaceId: options.workspaceId,
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+  })
+
   const status: FileEditorController['status'] = snapshot?.loaded ? 'ready' : 'loading'
   return {
     options,
@@ -363,6 +388,7 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     // cards read the surface controller.
     changeHighlight: ai.highlight,
     ai,
+    sync,
   }
 }
 

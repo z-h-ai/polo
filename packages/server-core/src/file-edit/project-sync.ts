@@ -18,6 +18,7 @@ import { basename } from 'path'
 import { pcUploadFile } from '../project-context/service'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { RequestContext } from '../transport/types'
+import type { FileSyncPendingConflict } from '@polo-ai/shared/protocol'
 import { enqueuePendingUpload, markPendingUploadAttempt, removePendingUpload } from './journal'
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -45,7 +46,7 @@ export interface PublishProjectFileEditInput {
 }
 
 export type PublishProjectFileEditResult =
-  | { status: 'published'; assetId: string; version: number; name: string }
+  | { status: 'published'; assetId: string; version: number; name: string; revision?: number }
   | { status: 'conflict'; currentRevision?: number }
   | { status: 'retry'; reason: 'network' | 'unavailable' | 'io-error' | 'forbidden'; detail?: string }
   | { status: 'missing' }
@@ -108,7 +109,7 @@ export async function publishProjectFileEdit(
 
   try {
     const result = await pcUploadFile(publish.deps, publish.ctx, uploadInput)
-    const asset = (result as { asset?: { id?: unknown; name?: unknown; currentVersion?: unknown } } | null)?.asset
+    const asset = (result as { asset?: { id?: unknown; name?: unknown; currentVersion?: unknown; revision?: unknown } } | null)?.asset
     const version = typeof asset?.currentVersion === 'number' ? asset.currentVersion : 0
     removePendingUpload(journalEntry.id)
     return {
@@ -116,6 +117,9 @@ export async function publishProjectFileEdit(
       assetId: typeof asset?.id === 'string' ? asset.id : input.assetId,
       version,
       name: typeof asset?.name === 'string' ? asset.name : uploadInput.name,
+      // U13: the new CAS token rides back so the renderer's NEXT publish
+      // carries a current expectedRevision (冲突绝不静默覆盖).
+      ...(typeof asset?.revision === 'number' && asset.revision >= 1 ? { revision: asset.revision } : {}),
     }
   } catch (error) {
     const code = errorCodeOf(error)
@@ -145,11 +149,11 @@ export async function publishProjectFileEdit(
 export async function syncPendingUploads(
   publish: PublishDeps,
   options: { maxAttempts?: number } = {},
-): Promise<{ attempted: number; remaining: number; conflicts: Array<{ id: string; assetId: string }> }> {
+): Promise<{ attempted: number; remaining: number; conflicts: FileSyncPendingConflict[] }> {
   const { listPendingUploads } = await import('./journal')
   const entries = listPendingUploads()
   const max = options.maxAttempts ?? 3
-  const conflicts: Array<{ id: string; assetId: string }> = []
+  const conflicts: FileSyncPendingConflict[] = []
   let attempted = 0
   for (const entry of entries) {
     if (attempted >= max) break
@@ -164,9 +168,38 @@ export async function syncPendingUploads(
       reason: entry.reason,
     }, publish)
     if (result.status === 'conflict') {
-      conflicts.push({ id: entry.id, assetId: entry.assetId })
+      // U13: realPath + the current revision ride back so the renderer can
+      // route the conflict onto the file's three-option card.
+      conflicts.push({
+        assetId: entry.assetId,
+        ...(entry.realPath ? { realPath: entry.realPath } : {}),
+        ...(result.currentRevision !== undefined ? { currentRevision: result.currentRevision } : {}),
+      })
     }
   }
   const remaining = listPendingUploads().length
   return { attempted, remaining, conflicts }
+}
+
+/**
+ * U13 退出冲洗: drain the pending-upload journal before the app quits —
+ * bounded at `timeoutMs` (Plan: before-quit 等待 ≤3s). Never throws: a
+ * timed-out or failed drain leaves the journal intact and the NEXT launch's
+ * 启动补传 retries (the journal is the durability, not this await).
+ */
+export async function flushPendingUploadsBeforeQuit(
+  publish: PublishDeps,
+  timeoutMs = 3_000,
+): Promise<{ drained: true; attempted: number; remaining: number } | { drained: false; reason: 'timeout' | 'unavailable' }> {
+  try {
+    const drained = await Promise.race([
+      syncPendingUploads(publish).then((outcome) => ({ drained: true as const, attempted: outcome.attempted, remaining: outcome.remaining })),
+      new Promise<{ drained: false; reason: 'timeout' }>((resolve) => {
+        setTimeout(() => resolve({ drained: false, reason: 'timeout' }), timeoutMs)
+      }),
+    ])
+    return drained
+  } catch {
+    return { drained: false, reason: 'unavailable' }
+  }
 }

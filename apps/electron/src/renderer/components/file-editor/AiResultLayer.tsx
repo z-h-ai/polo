@@ -16,7 +16,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FolderOutput } from 'lucide-react'
+import { FolderOutput, Loader2 } from 'lucide-react'
 import { AnchoredLayer, useAnchoredLayerRect } from './AnchoredLayer'
 import { computeMiniInputPosition } from './MiniInputCard'
 import { AiResultCard, AiFailureCard } from './AiResultCard'
@@ -34,6 +34,7 @@ const CARD_WIDTH: Record<string, number> = {
   failed: 400,
   'plan-mode': 400,
   review: 440,
+  deferred: 340,
   notice: 340,
 }
 
@@ -63,6 +64,7 @@ export function AiResultLayer({ containerRef }: { containerRef: RefObject<HTMLEl
           {surface.kind === 'compare' ? <CompareSurface editor={editor} /> : null}
           {surface.kind === 'failed' ? <FailedSurface editor={editor} /> : null}
           {surface.kind === 'plan-mode' ? <PlanModeSurface editor={editor} /> : null}
+          {surface.kind === 'deferred' ? <DeferredSurface editor={editor} /> : null}
           {surface.kind === 'review' ? <ReviewSurface editor={editor} areaHeight={layerRect?.height ?? null} /> : null}
           {surface.kind === 'none' && forkNotice ? (
             <NoticeCard testId="file-editor-ai-forked-card" icon={<FolderOutput className="size-4 shrink-0 text-accent" aria-hidden="true" />} label={'fileEditor.fork.opened'} name={forkNotice.name ?? ''} />
@@ -172,6 +174,27 @@ function FailedSurface({ editor }: { editor: Editor }) {
   }
 
   return <AiFailureCard onRetry={() => void handleRetry()} retrying={retrying} onPauseChange={ai.setResultFadePaused} />
+}
+
+/** U13 礼让: the deferred status — 「正在改，等她停下我就改」 in the result
+ * position until the assistant's write applies (appliedAfterWait replaces it
+ * with the result card + the system notification). */
+function DeferredSurface({ editor }: { editor: Editor }) {
+  const { t } = useTranslation()
+  const surface = editor.ai.surface
+  if (surface.kind !== 'deferred') return null
+  return (
+    <div
+      data-file-editor-ai-card=""
+      data-testid="file-editor-ai-deferred-card"
+      className="pointer-events-auto w-[340px] max-w-full rounded-lg border bg-popover px-3 py-2.5 text-popover-foreground shadow-strong"
+    >
+      <div className="flex items-center gap-2 text-[13px] leading-5">
+        <Loader2 className="size-4 shrink-0 animate-spin motion-reduce:animate-none text-accent" aria-hidden="true" />
+        <span>{t('fileEditor.deferred.waiting')}</span>
+      </div>
+    </div>
+  )
 }
 
 function PlanModeSurface({ editor }: { editor: Editor }) {

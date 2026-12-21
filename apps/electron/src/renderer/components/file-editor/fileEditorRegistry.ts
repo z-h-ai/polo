@@ -45,6 +45,12 @@ export function setFileEditorClockForTests(next: FileEditorClock | null): void {
 
 export type FileEditorSavePhase = 'clean' | 'dirty' | 'saving' | 'failed'
 
+/**
+ * U13: why the file's bytes changed outside the autosave debounce — drives
+ * the project publish's IMMEDIATE trigger and its history label.
+ */
+export type FileEditorUploadReason = 'ai-edit' | 'undo' | 'restore' | 'merge' | 'revert'
+
 export type FileEditorSaveFailure =
   | { kind: 'conflict'; currentRev: string }
   | { kind: 'grant-required' }
@@ -146,6 +152,8 @@ interface FileEditorEntry {
   changeSetSeq: number
   quietBadgeCount: number
   contentRevision: number
+  /** U13: the upload reason of the latest contentRevision bump. */
+  lastUploadReason: FileEditorUploadReason | null
   queuedEvents: FileEditorQueuedEvent[]
   grantRequests: FileEditorGrantRequest[]
   conflict: { currentRev: string; reportedAt: number } | null
@@ -196,6 +204,7 @@ function newEntry(realPath: string): FileEditorEntry {
     changeSetSeq: 0,
     quietBadgeCount: 0,
     contentRevision: 0,
+    lastUploadReason: null,
     queuedEvents: [],
     grantRequests: [],
     conflict: null,
@@ -529,7 +538,13 @@ export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type
     // `deferred` keeps the pending instruction (the courtesy wait continues).
     pendingInstruction: event.status === 'deferred' ? entry.pendingInstruction : null,
     noResultNotice: null,
-    ...(changedContent ? { contentRevision: entry.contentRevision + 1 } : {}),
+    ...(changedContent
+      ? {
+          contentRevision: entry.contentRevision + 1,
+          // U13: an applied assistant edit publishes IMMEDIATELY (reason ai-edit).
+          lastUploadReason: 'ai-edit' as const,
+        }
+      : {}),
     ...(changedContent && typeof event.rev === 'string'
       ? { lastWrittenRev: event.rev, initialRev: event.rev }
       : {}),
@@ -679,11 +694,25 @@ export function markChangeRecordsUndone(realPath: string, recordIds: readonly st
   })
 }
 
-/** U9: bump the content revision so the viewers re-read their bytes. */
-export function bumpContentRevision(realPath: string): void {
+/**
+ * U9: bump the content revision so the viewers re-read their bytes.
+ * U13: the OPTIONAL reason records WHY the bytes changed outside the
+ * autosave path (ai-edit | undo | restore | merge | revert) — the project
+ * sync controller reads it to publish immediately under the right label
+ * (助手改动/撤销/还原/合并 → 立即上传).
+ */
+export function bumpContentRevision(realPath: string, uploadReason?: FileEditorUploadReason): void {
   const entry = entries.get(realPath)
   if (!entry) return
-  patchEntry(realPath, { contentRevision: entry.contentRevision + 1 })
+  patchEntry(realPath, {
+    contentRevision: entry.contentRevision + 1,
+    ...(uploadReason !== undefined ? { lastUploadReason: uploadReason } : {}),
+  })
+}
+
+/** The upload reason of the LATEST contentRevision bump (U13 sync reads). */
+export function getLastUploadReason(realPath: string): FileEditorUploadReason | null {
+  return entries.get(realPath)?.lastUploadReason ?? null
 }
 
 /**

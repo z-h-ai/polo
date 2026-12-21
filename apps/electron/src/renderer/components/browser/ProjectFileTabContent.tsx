@@ -43,6 +43,7 @@ import {
   type ProjectFileFailureReason,
 } from '@/hooks/use-project-file-source'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
+import { useProjectFileSyncState } from '@/components/file-editor/useProjectFileSync'
 import { ProjectFileViewer } from './ProjectFileViewer'
 import { FileOsActionButtons } from './FileOsActionButtons'
 import { ReferenceFailureFace } from './FileTabStatusFaces'
@@ -158,6 +159,10 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
   const { t } = useTranslation()
   const source = useProjectFileSource({ tab, sessionId, workspaceId })
   const file = tab.file?.state === 'project' ? tab.file : null
+  // POO-450 (U13): the 「已更新」 badge — armed by the recheck's clean
+  // auto-rebind, cleared by the sync store's 10s timer.
+  const syncState = useProjectFileSyncState(tab.file?.state === 'project' && !tab.url.startsWith('polo-ref://') ? tab.url : null)
+  const updatedFlash = syncState?.updatedFlashAt != null
 
   const [versionNoticeDismissed, setVersionNoticeDismissed] = useState(false)
   const [unverifiedDismissed, setUnverifiedDismissed] = useState(false)
@@ -258,6 +263,15 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
         <TooLargeFace path={tab.url} />
       ) : (
         <>
+          {updatedFlash && (
+            <div
+              role="status"
+              data-testid="browser-area-file-project-updated-badge"
+              className="flex items-center gap-2 border-b border-border bg-accent/10 px-3 py-1.5 text-[12px] text-accent"
+            >
+              {t('fileEditor.sync.updated')}
+            </div>
+          )}
           {readonlyNoticeKey && !readonlyNoticeDismissed && (
             <NoticeBar
               testId="browser-area-file-project-readonly-notice"

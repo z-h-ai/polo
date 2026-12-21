@@ -165,6 +165,10 @@ export function HistoryVersionsPanel({ tab, onClose }: HistoryVersionsPanelProps
       const result = response.result as FileWriteTextResult
       if (result.status === 'written') {
         toast.success(t('fileEditor.history.restoredToast', { time: formatSavedAt(entry.savedAt, i18n.resolvedLanguage) }))
+        // POO-450 (U13): 还原 → 立即上传 — the write went through the
+        // pipeline directly (not the autosave engine), so the sync
+        // controller learns about it through the reason-carrying bump.
+        fileEditorRegistry.bumpContentRevision(path, 'restore')
       } else if (result.status === 'refused' && result.reason === 'too-large') {
         toast.error(t('fileEditor.history.refusedTooLarge'))
       } else if (result.status === 'refused' && result.reason === 'not-utf8') {

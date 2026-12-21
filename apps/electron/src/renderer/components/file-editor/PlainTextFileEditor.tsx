@@ -18,6 +18,7 @@ import { truncateFileSelectionText } from '@polo-ai/ui/file-editor'
 import { useFileEditorContext } from './FileEditorContext'
 import { AiQuietMarker } from './AiQuietMarker'
 import { SaveStatusChip } from './SaveStatusChip'
+import { SyncStatusChip } from './ProjectFileSyncCards'
 import * as fileEditorRegistry from './fileEditorRegistry'
 import {
   lineColFromOffset,
@@ -161,6 +162,7 @@ export function PlainTextFileEditor({ onClose, filePath, badgeTitle }: PlainText
         headerActions={<>
           <AiQuietMarker />
           <SaveStatusChip realPath={realPath} />
+          <SyncStatusChip realPath={realPath} />
         </>}
       />
       <textarea

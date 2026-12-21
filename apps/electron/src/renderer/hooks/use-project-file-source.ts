@@ -46,6 +46,8 @@ import type { BrowserAreaOpenFileRef } from '@polo-ai/shared/protocol'
 import type { BrowserAreaTabInfo } from '../../shared/types'
 import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
+import * as fileEditorRegistry from '../components/file-editor/fileEditorRegistry'
+import * as projectFileSync from '../components/file-editor/useProjectFileSync'
 
 /** The closed failure-reason set (D4). `signin` is the split-out admin
  * session-expired face (P3 review; POO-383: the copy rides the first-class
@@ -114,6 +116,9 @@ const lastRecheckAt = new Map<string, number>()
 const LAST_RECHECK_ENTRIES_MAX = 200
 
 const RECHECK_DEDUPE_MS = 60_000
+
+/** POO-450 (U13): the periodic recheck period — 60 秒周期复核. */
+export const RECHECK_PERIOD_MS = 60_000
 
 function stampRecheck(tabId: string, at: number): void {
   // Re-insertion refreshes nothing but the value (a plain Map keeps insertion
@@ -276,8 +281,9 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
 
   /** One fetch attempt + the confirm branch + the bind. `cancelCloses` is
    * true for the unbound flow (nothing shown yet — Q8-B closes the tab) and
-   * false for a recheck re-download (content stays). */
-  const runFetch = useCallback(async (options: { largeFileConfirmed?: boolean; cancelCloses: boolean }): Promise<void> => {
+   * false for a recheck re-download (content stays). `armedBy: 'recheck'`
+   * marks the U13 auto-rebind — its success flashes 「已更新」. */
+  const runFetch = useCallback(async (options: { largeFileConfirmed?: boolean; cancelCloses: boolean; armedBy?: 'initial' | 'recheck' }): Promise<void> => {
     const sid = sessionIdRef.current
     const currentWorkspace = workspaceIdRef.current
     const currentFile = tabRef.current.file
@@ -327,6 +333,11 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
         return
       }
       await bindLocalCopy(result)
+      // U13: the periodic recheck's clean auto-rebind flashes 「已更新」
+      // (10s badge; page/scroll ride the viewer-state bucket).
+      if (options.armedBy === 'recheck' && !disposedRef.current && seq === runSeqRef.current) {
+        projectFileSync.noteUpdatedFlash(tabRef.current.url)
+      }
     } catch (error) {
       if (disposedRef.current || seq !== runSeqRef.current) return
       const reason = await mapFailure(error)
@@ -343,10 +354,18 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
    * content and raises the unverified notice (D5). P3 review: the failure's
    * OWN reason rides along — a definite verdict (没有权限 / 已删除·回收站)
    * shows its copy in the notice slot, everything else keeps the generic
-   * 「未能确认版本」 line. */
+   * 「未能确认版本」 line.
+   *
+   * POO-450 (U13): the detail read carries `includeEditLease` (the U12
+   * header read refreshes on the same call) and feeds the sync controller
+   * the asset's revision/version/checksum (its publish CAS knowledge). A
+   * newer version NO LONGER overwrites blindly — with unwritten local edits
+   * it raises the assistant-version three-option instead (Q4-A); a CLEAN
+   * file auto-rebinds and flashes 「已更新」. */
   const runRecheck = useCallback(async (): Promise<void> => {
     const currentWorkspace = workspaceIdRef.current
-    const currentFile = tabRef.current.file
+    const currentTab = tabRef.current
+    const currentFile = currentTab.file
     if (!currentWorkspace || currentFile?.state !== 'project' || !currentFile.productSpaceId || !currentFile.projectId) return
     try {
       const detail = await window.electronAPI.pcGetAsset({
@@ -354,12 +373,35 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
         productSpaceId: currentFile.productSpaceId,
         projectId: currentFile.projectId,
         assetId: currentFile.assetId,
+        includeEditLease: true,
       })
       if (disposedRef.current) return
-      if (detail.asset.current.version === boundVersionRef.current) return
-      // A newer version exists — download it through the same machine (the
-      // dialog branch included; a cancel here keeps the shown content).
-      await runFetchRef.current({ cancelCloses: false })
+      const boundPath = currentTab.url
+      const revision = typeof detail.asset.revision === 'number' ? detail.asset.revision : null
+      const serverVersion = detail.asset.current.version
+      const checksum = detail.asset.current.checksumSha256
+      if (revision !== null) {
+        projectFileSync.noteServerAsset(boundPath, {
+          revision,
+          version: serverVersion,
+          checksumSha256: checksum,
+        })
+      }
+      if (serverVersion === boundVersionRef.current) return
+      // A newer version exists — the dirty guard decides (U13): unwritten
+      // edits raise the three-option, a clean file auto-rebinds.
+      const dirty = fileEditorRegistry.hasUnwrittenChanges(
+        fileEditorRegistry.getWrittenBaseline(boundPath)?.content ?? null,
+        fileEditorRegistry.getPendingContent(boundPath),
+      )
+      if (dirty) {
+        projectFileSync.noteIncomingVersion(boundPath, {
+          version: serverVersion,
+          ...(revision !== null ? { revision } : {}),
+        })
+        return
+      }
+      await runFetchRef.current({ cancelCloses: false, armedBy: 'recheck' })
     } catch (error) {
       if (disposedRef.current) return
       // 复查失败：内容保留 + 按原因的未确认版本提示 (D5 + P3 review).
@@ -388,6 +430,35 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     }
     void runFetchRef.current({ cancelCloses: true })
   }, [assetId, bound, boundPath, tab.id])
+
+  // POO-450 (U13): the PERIODIC version recheck — Plan U13「60 秒周期复核」
+  // (before this there was only the mount/activate check). One interval per
+  // bound tab; the 60s dedup map keeps a remount from double-checking.
+  useEffect(() => {
+    if (!assetId || !bound) return
+    const timer = window.setInterval(() => {
+      const last = lastRecheckAt.get(tabRef.current.id)
+      if (last !== undefined && Date.now() - last < RECHECK_DEDUPE_MS) return
+      stampRecheck(tabRef.current.id, Date.now())
+      void runRecheckRef.current()
+    }, RECHECK_PERIOD_MS)
+    return () => { window.clearInterval(timer) }
+  }, [assetId, bound])
+
+  // U13: after a sync-card action resolves (merge published / theirs taken),
+  // the tab's bound version re-aligns through the standard recheck — the
+  // next pass answers the reused local copy and updates the version chip.
+  const [lastActionSeq, setLastActionSeq] = useState(0)
+  const syncSnapshot = projectFileSync.useProjectFileSyncState(bound ? boundPath : null)
+  useEffect(() => {
+    if (!bound) return
+    const entry = projectFileSync.actionSeqOf(boundPath)
+    if (entry > lastActionSeq) {
+      setLastActionSeq(entry)
+      lastRecheckAt.delete(tab.id)
+      void runRecheckRef.current()
+    }
+  }, [bound, boundPath, lastActionSeq, syncSnapshot, tab.id])
 
   // P3 review: the failure face's 重试 used to close the tab unconditionally
   // on cancel — but a retry only reaches the confirm dialog when the tab had

@@ -143,6 +143,7 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, 
     ...(fileEditor?.project ? { project: fileEditor.project } : {}),
     ...(fileEditor?.projectPolicy ? { projectPolicy: fileEditor.projectPolicy } : {}),
     ...(fileEditor?.planMode ? { planMode: true } : {}),
+    ...(tabId ? { tabId } : {}),
   }
 
   // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with

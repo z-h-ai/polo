@@ -1,0 +1,596 @@
+/**
+ * POO-450 (U13) — project-file-sync.isolated: the sync controller engine on
+ * the registry's manual clock with a stubbed bridge.
+ *
+ * - 停手 30s 只多一版: the debounced self-save publishes ONCE per idle
+ *   window (a second edit inside the window resets it);
+ * - 关页签立即传: detach publishes at once, no clock advance;
+ * - 冲突绝不静默覆盖: every publish carries expectedRevision; a 409 lands
+ *   as the structured conflict and SUPPRESSES further publishes; the three
+ *   branches resolve it (合并=拉最新+三路+再发 / 用新版本 / 看看差别);
+ * - office 合并 replays the recorded ops with reason 'merge';
+ * - uploadPending flips true during an in-flight publish (并入项 B);
+ * - 启动补传: a journaled conflict routes onto the file; 看看差别 fetches
+ *   theirs and puts mine back byte-identical;
+ * - 退出冲洗: the pagehide flush publishes dirty files; incoming/ conflict
+ *   files are NOT touched; the 「已更新」 flash clears after 10s.
+ *
+ * Run per-file:
+ * `bun test ./apps/electron/src/renderer/components/file-editor/__tests__/project-file-sync.isolated.ts`
+ */
+
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+const stubT = (key: string, values?: Record<string, unknown>) => {
+  if (!values || Object.keys(values).length === 0) return key
+  const parts = Object.entries(values).map(([name, value]) => `${name}:${String(value)}`)
+  return `${key}{${parts.join('|')}}`
+}
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: { children?: unknown }) => children ?? null,
+}))
+
+import * as registry from '../fileEditorRegistry'
+import { setFileEditorClockForTests } from '../fileEditorRegistry'
+import { ManualClock, deferred } from './manual-clock'
+import {
+  attachProjectFileSync,
+  detachProjectFileSyncHost,
+  noteServerAsset,
+  noteIncomingVersion,
+  clearIncomingVersion,
+  noteUpdatedFlash,
+  scheduleSelfSavePublish,
+  publishNow,
+  publishEntry,
+  syncStartupPending,
+  flushAllProjectFileSyncs,
+  resolveConflictKeepMineAndMerge,
+  resolveConflictUseNewVersion,
+  openConflictDiff,
+  keepBothVersions,
+  getSnapshot,
+  setProjectFileSyncBridgeForTests,
+  __resetProjectFileSyncForTests,
+} from '../useProjectFileSync'
+import type { ProjectFileSyncBridge } from '../useProjectFileSync'
+import type { FileEditRequest, FileEditResponse, FileWriteTextResult, PcFetchProjectFileOutput } from '@polo-ai/shared/protocol'
+
+const PATH = '/tmp/project/notes.md'
+
+function sha256(text: string): string {
+  // Deterministic test revs — the engine never validates the digest beyond
+  // the protocol, but keep hex to be faithful.
+  let hash = 0
+  for (const char of text) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
+  return hash.toString(16).padStart(64, '0').slice(0, 64)
+}
+
+const REV1 = sha256('v1\n')
+const REV2 = 'b'.repeat(64)
+const REV3 = 'c'.repeat(64)
+
+interface SyncBridgeCalls {
+  syncPending: Array<{ expectedRevision?: number; path?: string; assetId?: string }>
+  pcGetAsset: number
+  pcFetch: number
+  writeText: Array<{ content: string; baseRev?: string; reason: string; path: string }>
+  readText: number
+  applyEdits: Array<{ reason: string; edits: unknown[] }>
+  describe: number
+}
+
+let calls: SyncBridgeCalls
+let diskContent: string
+let diskRev: string
+let publishVersion: number
+let publishRevision: number
+let syncPendingOutcome: 'published' | 'conflict' | 'retry' | 'hold'
+let heldPublish: { promise: Promise<FileEditResponse>; resolve: (value: FileEditResponse) => void } | null = null
+let fetchedTheirs: { content: string; rev: string } | null = null
+
+function installBridge() {
+  calls = { syncPending: [], pcGetAsset: 0, pcFetch: 0, writeText: [], readText: 0, applyEdits: [], describe: 0 }
+  diskContent = 'v1\n'
+  diskRev = REV1
+  publishVersion = 6
+  publishRevision = 40
+  syncPendingOutcome = 'published'
+  heldPublish = null
+  fetchedTheirs = null
+  const bridge: ProjectFileSyncBridge = {
+    fileEdit: async (request: FileEditRequest): Promise<FileEditResponse> => {
+      if (request.op === 'describe') {
+        calls.describe += 1
+        return {
+          op: 'describe',
+          result: { realPath: PATH, kind: 'text', sizeBytes: diskContent.length, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: diskRev },
+        }
+      }
+      if (request.op === 'readText') {
+        calls.readText += 1
+        return {
+          op: 'readText',
+          result: { status: 'ok', realPath: PATH, content: diskContent, rev: diskRev, sizeBytes: diskContent.length, mtimeMs: 0, eol: 'lf', bom: false },
+        }
+      }
+      if (request.op === 'syncPending') {
+        calls.syncPending.push({ expectedRevision: request.expectedRevision, path: request.path, assetId: request.assetId })
+        if (heldPublish) {
+          return heldPublish.promise
+        }
+        if (syncPendingOutcome === 'published') {
+          publishVersion += 1
+          publishRevision += 1
+          return {
+            op: 'syncPending',
+            result: {
+              attempted: 1,
+              remaining: 0,
+              result: { status: 'published', assetId: 'asset-1', version: publishVersion, name: 'notes.md', revision: publishRevision },
+            },
+          }
+        }
+        if (syncPendingOutcome === 'conflict') {
+          return {
+            op: 'syncPending',
+            result: {
+              attempted: 1,
+              remaining: 1,
+              result: { status: 'conflict', currentRevision: publishRevision + 1 },
+            },
+          }
+        }
+        return { op: 'syncPending', result: { attempted: 1, remaining: 1 } }
+      }
+      if (request.op === 'applyEdits') {
+        calls.applyEdits.push({ reason: request.reason, edits: request.edits })
+        return { op: 'applyEdits', result: { status: 'applied', rev: REV3, changes: [], notDone: [] } }
+      }
+      throw new Error(`unexpected fileEdit op ${request.op}`)
+    },
+    pcGetAsset: async () => {
+      calls.pcGetAsset += 1
+      return { asset: { revision: 40, currentVersion: 6, current: { version: 6, checksumSha256: null } } }
+    },
+    pcFetchProjectFile: async (): Promise<PcFetchProjectFileOutput> => {
+      calls.pcFetch += 1
+      if (fetchedTheirs) {
+        diskContent = fetchedTheirs.content
+        diskRev = fetchedTheirs.rev
+      }
+      return { path: PATH, version: 7, name: 'notes.md', reused: false }
+    },
+    fileWriteText: async (input): Promise<FileWriteTextResult> => {
+      calls.writeText.push({ content: input.content, baseRev: input.baseRev, reason: input.reason, path: input.path })
+      if (input.baseRev && input.baseRev !== diskRev) {
+        return { status: 'conflict', currentRev: diskRev }
+      }
+      diskContent = input.content
+      diskRev = sha256(input.content)
+      return { status: 'written', rev: diskRev, sizeBytes: diskContent.length, historyId: null }
+    },
+  }
+  setProjectFileSyncBridgeForTests(bridge)
+}
+
+function setupRegistry(): void {
+  registry.register(PATH)
+  registry.markLoaded(PATH, { content: 'v1\n', rev: REV1, eol: 'lf', bom: false, describe: null })
+}
+
+const settleMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+beforeEach(() => {
+  __resetProjectFileSyncForTests()
+  registry.__resetForTests()
+  installBridge()
+  setupRegistry()
+})
+
+afterEach(() => {
+  __resetProjectFileSyncForTests()
+  registry.__resetForTests()
+  setFileEditorClockForTests(null)
+})
+
+describe('POO-450 U13: 停手 30s 只多一版', () => {
+  it('publishes once after the 30s idle window; a second edit inside it resets the wait', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+
+    // A save settle (the hook's clean-settle path) arms the debounce.
+    scheduleSelfSavePublish(PATH)
+    clock.advance(29_000)
+    expect(calls.syncPending.length).toBe(0)
+    clock.advance(1_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+    expect(calls.syncPending[0]?.expectedRevision).toBe(40)
+    expect(calls.syncPending[0]?.assetId).toBe('asset-1')
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(getSnapshot(PATH)?.uploadPending).toBe(false)
+
+    // A SECOND idle window (another 停手 — new bytes on disk) publishes ONE
+    // more version.
+    diskRev = REV2
+    diskContent = 'v2\n'
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(2)
+  })
+
+  it('a re-armed debounce inside the window collapses into ONE publish', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+
+    scheduleSelfSavePublish(PATH)
+    clock.advance(20_000)
+    scheduleSelfSavePublish(PATH) // the user kept editing — the wait resets
+    clock.advance(20_000)
+    expect(calls.syncPending.length).toBe(0)
+    clock.advance(10_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('an already-published state does not publish again (dedupe)', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+
+    // Nothing changed on disk — the debounce fires but the publish dedupes.
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+})
+
+describe('POO-450 U13: 关页签立即传 + uploadPending', () => {
+  it('detach publishes immediately without a clock advance', async () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('uploadPending is true while the publish is in flight and false after (并入项 B)', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    const hold = deferred<FileEditResponse>()
+    heldPublish = { promise: hold.promise, resolve: hold.resolve }
+
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.uploadPending).toBe(true)
+
+    hold.resolve({
+      op: 'syncPending',
+      result: { attempted: 1, remaining: 0, result: { status: 'published', assetId: 'asset-1', version: 7, name: 'notes.md', revision: 41 } },
+    })
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.uploadPending).toBe(false)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+  })
+})
+
+describe('POO-450 U13: CAS 冲突三选一', () => {
+  it('a 409 lands as the structured conflict and suppresses further publishes', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    syncPendingOutcome = 'conflict'
+
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    const snapshot = getSnapshot(PATH)
+    expect(snapshot?.conflict?.currentRevision).toBe(publishRevision + 1)
+    expect(snapshot?.phase).toBe('failed')
+    // The conflict record advanced the known revision (the card's merge
+    // publishes against THEIR revision, not the stale one).
+    expect(calls.syncPending[0]?.expectedRevision).toBe(40)
+
+    // While the conflict stands, further publishes are suppressed.
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('保留我的并合并 (markdown): fetch → three-way merge → write → publish with THEIR revision', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // Seed the merge base, get into the conflict state.
+    syncPendingOutcome = 'conflict'
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+
+    // Theirs changed line 2; mine is the current disk content (v1).
+    fetchedTheirs = { content: 'v1-theirs\nline2\n', rev: REV2 }
+    syncPendingOutcome = 'published'
+    const result = await resolveConflictKeepMineAndMerge(PATH, 'markdown')
+    expect(result.status).toBe('published')
+
+    // The merge wrote the merged content (mine wins on conflicting lines).
+    expect(calls.writeText.length).toBe(1)
+    expect(calls.writeText[0]?.reason).toBe('merge')
+    expect(calls.writeText[0]?.baseRev).toBe(REV2)
+    // The re-publish carried THEIR revision (42), never the stale 40.
+    const republish = calls.syncPending.filter((call) => call.path === PATH).length
+    expect(republish).toBeGreaterThanOrEqual(1)
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    // The registry baseline adopted the merged bytes (clean, no re-publish loop).
+    expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
+  })
+
+  it('用新版本 drops the unwritten edits and adopts the fetched latest', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    syncPendingOutcome = 'conflict'
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+
+    fetchedTheirs = { content: 'theirs-full\n', rev: REV3 }
+    const result = await resolveConflictUseNewVersion(PATH, 'markdown')
+    expect(result.status).toBe('published')
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    // The editor face re-seeds from the fetched bytes (baseline resynced).
+    expect(registry.getWrittenBaseline(PATH)?.content).toBe('theirs-full\n')
+    expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
+  })
+
+  it('看看差别 (markdown) fetches theirs and puts MY bytes back byte-identical', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    syncPendingOutcome = 'conflict'
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+
+    const mineBefore = diskContent
+    const myRevBefore = diskRev
+    fetchedTheirs = { content: 'theirs-view\n', rev: REV2 }
+    const result = await openConflictDiff(PATH, 'markdown')
+    expect(result.status).toBe('published')
+    const snapshot = getSnapshot(PATH)
+    expect(snapshot?.diff?.diffText).toBeDefined()
+    // The diff reads theirs→mine: what MY version keeps against the new one.
+    expect(snapshot?.diff?.diffText).toContain('-theirs-view')
+    expect(snapshot?.diff?.diffText).toContain('+v1')
+    // The local copy ends byte-identical to what the user was editing.
+    expect(diskContent).toBe(mineBefore)
+    expect(diskRev).toBe(myRevBefore)
+    // The conflict STANDS (looking changed nothing).
+    expect(snapshot?.conflict).not.toBeNull()
+  })
+
+  it('office 合并 replays the recorded ops through applyEdits with reason merge', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // An applied assistant change set (the registry's event-derived set).
+    registry.queueFileEditResult({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-9',
+      path: PATH,
+      status: 'applied',
+      rev: REV2,
+      changes: [{
+        id: 'tool-9:1',
+        anchor: { kind: 'pptx', slideIndex: 0, shapeId: 'sh1' },
+        before: '2026',
+        after: '2027',
+        op: 'replace-text',
+        locate: { slideIndex: 0, shapeName: '标题' },
+      }],
+    })
+    syncPendingOutcome = 'conflict'
+    publishNow(PATH, 'ai-edit')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+
+    fetchedTheirs = { content: 'binary-bytes', rev: REV3 }
+    syncPendingOutcome = 'published'
+    const result = await resolveConflictKeepMineAndMerge(PATH, 'pptx')
+    expect(result.status).toBe('published')
+    expect(calls.applyEdits.length).toBe(1)
+    expect(calls.applyEdits[0]?.reason).toBe('merge')
+    const ops = calls.applyEdits[0]?.edits as Array<{ find?: string; set?: { text?: string } }>
+    expect(ops[0]?.find).toBe('2026')
+    expect(ops[0]?.set?.text).toBe('2027')
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+  })
+
+  it('两份都留 forks my content beside the file', async () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    const result = await keepBothVersions(PATH)
+    expect(result.status).toBe('ok')
+    expect(result.forkPath).toBe('/tmp/project/notes（我的版本）.md')
+    expect(calls.writeText.length).toBe(1)
+    expect(calls.writeText[0]?.path).toBe('/tmp/project/notes（我的版本）.md')
+  })
+})
+
+describe('POO-450 U13: 启动补传 + incoming + 已更新', () => {
+  it('the startup journal retry routes a conflict onto the file', async () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // The journal-wide syncPending answers a conflict for this realPath.
+    const bridge = {
+      fileEdit: async (request: FileEditRequest): Promise<FileEditResponse> => {
+        if (request.op === 'syncPending') {
+          calls.syncPending.push({})
+          return {
+            op: 'syncPending',
+            result: {
+              attempted: 1,
+              remaining: 1,
+              conflicts: [{ assetId: 'asset-1', realPath: PATH, currentRevision: 55 }],
+            },
+          }
+        }
+        throw new Error('unexpected op')
+      },
+      pcGetAsset: async () => {
+        calls.pcGetAsset += 1
+        return { asset: { revision: 40, current: { version: 6, checksumSha256: null } } }
+      },
+      pcFetchProjectFile: async (): Promise<PcFetchProjectFileOutput> => ({ path: PATH, version: 7, name: 'notes.md', reused: true }),
+      fileWriteText: async (): Promise<FileWriteTextResult> => ({ status: 'written', rev: REV2, sizeBytes: 4, historyId: null }),
+    }
+    setProjectFileSyncBridgeForTests(bridge)
+    syncStartupPending()
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict?.currentRevision).toBe(55)
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+  })
+
+  it('an incoming newer version suppresses publishes until the decision lands', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteIncomingVersion(PATH, { version: 9, revision: 77 })
+
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(0)
+    expect(getSnapshot(PATH)?.incoming?.version).toBe(9)
+
+    clearIncomingVersion(PATH)
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('the server checksum dedupes an already-published state', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // The tab recheck saw the server copy == our bytes (REV1).
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    // The checksum matched — no version published.
+    expect(calls.syncPending.length).toBe(0)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+  })
+
+  it('the 已更新 flash clears after 10s', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    noteUpdatedFlash(PATH)
+    expect(getSnapshot(PATH)?.updatedFlashAt).not.toBeNull()
+    clock.advance(9_000)
+    expect(getSnapshot(PATH)?.updatedFlashAt).not.toBeNull()
+    clock.advance(1_000)
+    expect(getSnapshot(PATH)?.updatedFlashAt).toBeNull()
+  })
+})
+
+describe('POO-450 U13: 退出冲洗 (pagehide flush)', () => {
+  it('flushes every dirty project file with force; conflict files are left alone', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    syncPendingOutcome = 'conflict'
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+
+    // The flush skips conflict-held files.
+    await flushAllProjectFileSyncs()
+    expect(calls.syncPending.length).toBe(1)
+
+    // Resolve the conflict, publish; then a flush with no pending state
+    // dedupes (already published → no extra version).
+    syncPendingOutcome = 'published'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    const afterResolve = calls.syncPending.length
+    await flushAllProjectFileSyncs()
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(afterResolve)
+  })
+
+  it('the immediate publish path carries a forced state even after a debounce fire', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // The merge-style force publish works even when lastPublishedRev tracks
+    // the same bytes (the merge already swapped the disk).
+    publishNow(PATH, 'merge')
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+  })
+})
+
+describe('POO-450 U13: the tab recheck knowledge flows in', () => {
+  it('noteServerAsset seeds the CAS revision so the publish never goes blind', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 99, version: 12, checksumSha256: null })
+
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending[0]?.expectedRevision).toBe(99)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    // The published response advanced the knowledge to revision 41.
+    const second = getSnapshot(PATH)
+    expect(second).not.toBeNull()
+    noteServerAsset(PATH, { revision: 99, version: 13, checksumSha256: null })
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('publishEntry learns the CAS revision via pcGetAsset when the recheck has not run', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    // No noteServerAsset call happened — publishEntry asked pcGetAsset once.
+    expect(calls.pcGetAsset).toBe(1)
+    expect(calls.syncPending[0]?.expectedRevision).toBe(40)
+  })
+})

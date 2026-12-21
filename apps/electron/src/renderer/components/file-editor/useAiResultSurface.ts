@@ -46,6 +46,9 @@ export type AiResultSurface =
   | { kind: 'failed'; event: FileEditResultEvent }
   | { kind: 'plan-mode' }
   | { kind: 'review' }
+  /** U13 礼让: the assistant's write waited for someone else's lease — the
+   * status sits in the result position until `appliedAfterWait` lands. */
+  | { kind: 'deferred'; event: FileEditResultEvent }
 
 export interface AiChangeHighlightState {
   seq: number
@@ -203,6 +206,14 @@ export function useAiResultSurface(input: UseAiResultSurfaceInput): AiResultSurf
     }
     if (event.status === 'failed' || event.status === 'blocked') {
       setSurface({ kind: 'failed', event })
+      setHighlight(null)
+      return
+    }
+    if (event.status === 'deferred') {
+      // U13 礼让呈现: 「助手正在改，等她停下我就改」 sits in the result
+      // position (no auto-fade — the courtesy wait continues); the settled
+      // `appliedAfterWait` result replaces it.
+      setSurface({ kind: 'deferred', event })
       setHighlight(null)
       return
     }

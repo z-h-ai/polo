@@ -23,6 +23,8 @@ import { useSetAtom, useStore } from 'jotai'
 import { toast } from 'sonner'
 import { classifyFile } from '@polo-ai/ui'
 import { fileSelectionDraftRefsAtomFamily, fileSelectionDraftTargetAtomFamily } from '@/atoms/file-selection-draft'
+import { clearBrowserAreaFlashAtom, flashBrowserAreaTabAtom, areaKey } from '@/atoms/browser-area'
+import { BROWSER_AREA_FLASH_MS } from '@/hooks/use-browser-area-sync'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
 import { FileEditorHost } from './FileEditorHost'
 import { useFileEditorContext } from './FileEditorContext'
@@ -30,6 +32,7 @@ import { AnchoredLayer } from './AnchoredLayer'
 import { MiniInputCard, computeMiniInputPosition } from './MiniInputCard'
 import { PendingCard } from './PendingCard'
 import { AiResultLayer } from './AiResultLayer'
+import { ProjectFileSyncCards } from './ProjectFileSyncCards'
 import { countActiveChangeRecords } from './ai-change-model'
 import * as fileEditorRegistry from './fileEditorRegistry'
 import type { FileEditorMountOptions, UseFileEditorHooks } from './useFileEditor'
@@ -292,8 +295,65 @@ export function FileEditorMount({ options, sessionId, workspaceId, children }: F
         {children}
         <FileEditorCards containerRef={areaRef} />
         <AiResultLayer containerRef={areaRef} />
+        <ProjectFileSyncCards containerRef={areaRef} />
         <CmdZCapture containerRef={areaRef} />
+        <AppliedAfterWaitNotice sessionId={sessionId} workspaceId={workspaceId} />
       </div>
     </FileEditorHost>
   )
+}
+
+/**
+ * U13 礼让收口: when a deferred assistant write APPLIES (the lease freed),
+ * the result card opens through the normal event path — this adds the
+ * SYSTEM notification (showNotification, the useNotifications precedent)
+ * and the hosting tab's attention flash (the FLASH_TAB mark, best-effort:
+ * absent tabId/area mirror = no flash).
+ */
+function AppliedAfterWaitNotice({ sessionId, workspaceId }: { sessionId?: string; workspaceId?: string | null }) {
+  const { t } = useTranslation()
+  const editor = useFileEditorContext()
+  const snapshot = editor.snapshot
+  const store = useStore()
+  const flashTab = useSetAtom(flashBrowserAreaTabAtom)
+  const clearFlash = useSetAtom(clearBrowserAreaFlashAtom)
+  const seenRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    const events = snapshot?.queuedEvents ?? []
+    const newest = events.length > 0 ? events[events.length - 1] : null
+    if (!newest || newest.type !== 'file_edit_result') return
+    if (!newest.appliedAfterWait) return
+    const marker = `${newest.toolUseId}:${newest.path}`
+    if (seenRef.current === marker) return
+    seenRef.current = marker
+    const name = newest.path.replaceAll('\\', '/').split('/').pop() ?? newest.path
+    const api = (window as unknown as {
+      electronAPI?: { showNotification?: (title: string, body: string, workspaceId: string, sessionId: string) => Promise<void> }
+    }).electronAPI
+    if (api?.showNotification && workspaceId && sessionId) {
+      void api.showNotification(
+        t('fileEditor.notify.appliedTitle'),
+        t('fileEditor.notify.appliedBody', { name }),
+        workspaceId,
+        sessionId,
+      ).catch(() => { /* best-effort */ })
+    }
+    // 页签闪烁 — the tab id rides only mounts that know it (the project tab;
+    // the no-session overlay skips). The mark expires like Main's own pings.
+    const tabId = editor.options.tabId
+    if (tabId && sessionId) {
+      const payloadWorkspaceId = workspaceId ?? null
+      try {
+        flashTab({ workspaceId: payloadWorkspaceId, remoteWorkspaceId: null, sessionId, tabId })
+        const areaKeyOfFlash = areaKey(payloadWorkspaceId, sessionId)
+        window.setTimeout(() => {
+          clearFlash({ key: areaKeyOfFlash, tabId })
+        }, BROWSER_AREA_FLASH_MS)
+      } catch {
+        // No area mirror in this root — the flash is best-effort.
+      }
+    }
+  }, [snapshot, t, workspaceId, sessionId, flashTab, clearFlash, editor.options.tabId])
+  return null
 }
