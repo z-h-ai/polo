@@ -434,7 +434,9 @@ export type DiagEventInput = {
 export interface DiagLogRecord {
   ts: string;
   event: DiagEventName;
-  [field: string]: string | number | boolean | readonly string[] | undefined;
+  // `null` is a value here (POO-437: the timing record's four nullable phase
+  // keys land verbatim — "not reached" must stay distinguishable from absent).
+  [field: string]: string | number | boolean | readonly string[] | null | undefined;
 }
 
 export type DiagPrevRunExit = 'first_run' | 'clean' | 'abnormal';

@@ -129,7 +129,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
     return agent
   }
 
-  function installAgentFactory(managed: { agent?: unknown } & Record<string, unknown>) {
+  function installAgentFactory(managed: { agent?: unknown }) {
     const builds: FakeAgent[] = []
     ;(sm as unknown as { getOrCreateAgent: (m: { agent?: unknown }) => Promise<unknown> }).getOrCreateAgent = async (m) => {
       if (m.agent) return m.agent
@@ -162,7 +162,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
         { type: 'complete' },
       ],
     })
-    managed.agent = agent
+    ;(managed as unknown as { agent?: unknown }).agent = agent
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -188,7 +188,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
   it('a turn that ended on a tool boundary reports tool_use, not end_turn', async () => {
     const sessionId = 'timing-tool-use'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({
       yields: [
         { type: 'text_complete', text: 'running the tool', isIntermediate: true, turnId: 't1' },
         { type: 'complete' },
@@ -207,7 +207,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
       yields: [{ type: 'text_delta', text: 'partial' }, { type: 'complete' }],
       beforeComplete: () => { managed.stopRequested = true },
     })
-    managed.agent = agent
+    ;(managed as unknown as { agent?: unknown }).agent = agent
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -220,7 +220,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
   it('a chat error exit emits exactly one error record', async () => {
     const sessionId = 'timing-error'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({ throwInChat: new Error('kaboom') })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({ throwInChat: new Error('kaboom') })
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -232,7 +232,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
   it('surfaced error events count as httpErrors', async () => {
     const sessionId = 'timing-http-error'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({
       yields: [
         { type: 'error', message: 'provider 500' },
         { type: 'complete' },
@@ -251,7 +251,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
       yields: [{ type: 'text_delta', text: 'handing off' }, { type: 'complete' }],
       beforeComplete: () => { managed.isProcessing = false },
     })
-    managed.agent = agent
+    ;(managed as unknown as { agent?: unknown }).agent = agent
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -261,7 +261,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
   it('a turn that completes and then errors emits only ONE record', async () => {
     const sessionId = 'timing-once'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -287,7 +287,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
   it('a non-desktop send (internal continuation) records NOTHING', async () => {
     const sessionId = 'timing-internal'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello')
@@ -299,7 +299,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
   it('an automation send records NOTHING', async () => {
     const sessionId = 'timing-automation'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'automation' })
@@ -312,7 +312,7 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
     setAdminClientIdentity(null)
     const sessionId = 'timing-no-identity'
     const managed = buildSession(sessionId)
-    managed.agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent({ yields: [{ type: 'complete' }] })
     installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello', undefined, undefined, { invocationSource: 'desktop' })
