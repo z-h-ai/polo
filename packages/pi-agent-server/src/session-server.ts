@@ -78,6 +78,7 @@ import { handleLargeResponse, estimateTokens, tokenLimitFor } from '../../shared
 import { withTimeout, LLM_QUERY_TIMEOUT_MS } from '../../shared/src/agent/llm-tool.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../../shared/src/agent/llm-tool.ts';
 import { PI_TOOL_NAME_MAP, THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts';
+import type { ThinkingLevel as PiThinkingLevel } from '@mariozechner/pi-agent-core';
 import { HELPER_THINKING_LEVEL } from '../../shared/src/agent/thinking-levels.ts';
 import { getDefaultSummarizationModel } from '../../shared/src/config/models.ts';
 import { createWebFetchTool } from './tools/web-fetch.ts';
@@ -274,6 +275,20 @@ let piSession: AgentSession | null = null;
 let piModelRegistry: PiModelRegistry | null = null;
 let moduleAuthStorage: PiAuthStorage | null = null;
 let unsubscribeEvents: (() => void) | null = null;
+
+/**
+ * POO-435 (review R2): the most recent Polo-resolved thinking level, as the
+ * worker's single source of truth. pi's `AgentSession.setModel` re-derives the
+ * level from the PREVIOUS model (agent-session.js `_getThinkingLevelForModelSwitch`):
+ * when the old model's family does not support thinking it falls back to pi's
+ * settings default, so a switch from a non-thinking family onto deepseek lands
+ * on `medium` on the wire while Polo still believes max. Set at session
+ * creation (`init`) and by every `set_thinking_level`; replayed after both
+ * `setModel` call sites. Pi clamps the replayed value with the same
+ * per-family model-definition logic used at creation (`thinkingLevelMap`,
+ * `reasoning`), so unknown families simply keep no-op clamping.
+ */
+let lastPoloThinkingLevel: PiThinkingLevel | undefined;
 
 // Init config (set on 'init' message)
 let initConfig: Extract<InboundMessage, { type: 'init' }> | null = null;
@@ -684,6 +699,9 @@ async function ensureSession(): Promise<AgentSession> {
   const piThinkingLevel = THINKING_TO_PI[initConfig.thinkingLevel as keyof typeof THINKING_TO_PI];
   if (piThinkingLevel) {
     sessionOptions.thinkingLevel = piThinkingLevel;
+    // POO-435 (review R2): record the Polo-resolved level so it can be
+    // replayed after setModel (see lastPoloThinkingLevel).
+    lastPoloThinkingLevel = piThinkingLevel;
   }
 
   // Create the session — tools flow through customTools + allowlist (see comment above).
@@ -1947,6 +1965,7 @@ async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promi
       }
 
       await piSession.setModel(piModel);
+      replayPoloThinkingLevelAfterModelSwitch(piSession, 'runtime_config');
       setInterceptorApiHints(piModel as { api?: string; provider?: string; baseUrl?: string });
       debugLog(`[runtime_config] Updated runtime config and active model: ${piModel.provider}/${piModel.id}`);
     } else {
@@ -2002,11 +2021,32 @@ async function handleSetModel(msg: Extract<InboundMessage, { type: 'set_model' }
   }
   try {
     await piSession.setModel(piModel);
+    replayPoloThinkingLevelAfterModelSwitch(piSession, 'set_model');
     setInterceptorApiHints(piModel as { api?: string; provider?: string; baseUrl?: string });
     debugLog(`[set_model] Model changed to: ${msg.model} (resolved: ${piModel.provider}/${piModel.id})`);
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error);
     debugLog(`[set_model] Failed to set model: ${errorMsg}`);
+  }
+}
+
+/**
+ * POO-435 (review R2): pi's `AgentSession.setModel` re-derives the thinking
+ * level from the model being REPLACED — when that model's family does not
+ * support thinking, pi falls back to its own settings default (`medium`), so
+ * the next request on a deepseek-family model goes out at `medium` while the
+ * Polo side still believes the session level (e.g. max). Replay the last
+ * Polo-resolved level through the public `setThinkingLevel`; pi clamps it
+ * against the NEW model's definition with the same per-family logic used at
+ * session creation. No-op when Polo never sent a level (defensive).
+ */
+function replayPoloThinkingLevelAfterModelSwitch(session: AgentSession, origin: string): void {
+  if (lastPoloThinkingLevel === undefined) return;
+  try {
+    session.setThinkingLevel(lastPoloThinkingLevel);
+    debugLog(`[${origin}] Replayed Polo thinking level ${lastPoloThinkingLevel} after model switch`);
+  } catch (error) {
+    debugLog(`[${origin}] Failed to replay thinking level: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -2026,6 +2066,9 @@ async function handleSetThinkingLevel(msg: Extract<InboundMessage, { type: 'set_
 
   try {
     piSession.setThinkingLevel(piLevel);
+    // POO-435 (review R2): keep the worker-side record of the Polo level in
+    // sync so a later setModel can replay it (see lastPoloThinkingLevel).
+    lastPoloThinkingLevel = piLevel;
     debugLog(`[set_thinking_level] Thinking level changed to: ${msg.level} (mapped: ${piLevel})`);
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error);
