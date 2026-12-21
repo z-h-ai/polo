@@ -11,7 +11,7 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { getDefaultStore } from 'jotai'
+import { useStore } from 'jotai'
 import { inputSettingsAtom } from '@/atoms/app-settings'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -38,6 +38,13 @@ export const meta: DetailsPageMeta = {
 
 export default function InputSettingsPage() {
   const { t } = useTranslation()
+
+  // POO-391 真机验收缺陷①: the mirror below must ride the AMBIENT jotai
+  // store (the <JotaiProvider> context store) — the production provider
+  // creates its own store, so a getDefaultStore() write lands in a different
+  // store the composers' useAtomValue readers never see. Same discipline as
+  // RightSidebarPane / use-browser-pane-events.
+  const store = useStore()
 
   // Auto-capitalisation state
   const [autoCapitalisation, setAutoCapitalisation] = useState(true)
@@ -74,9 +81,8 @@ export default function InputSettingsPage() {
   // `input:changed`), but the push listener is only wired once a composer
   // has mounted — the direct mirror keeps the update deterministic here.
   const mirrorInputSettings = useCallback((patch: Partial<{ autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }>) => {
-    const store = getDefaultStore()
     store.set(inputSettingsAtom, { ...store.get(inputSettingsAtom), ...patch })
-  }, [])
+  }, [store])
 
   const handleAutoCapitalisationChange = useCallback(async (enabled: boolean) => {
     setAutoCapitalisation(enabled)

@@ -1,5 +1,6 @@
 import * as React from 'react'
-import { getDefaultStore, useAtomValue } from 'jotai'
+import { useAtomValue, useStore } from 'jotai'
+import type { Store } from 'jotai/vanilla/store'
 import { useTranslation } from "react-i18next"
 import { toast } from 'sonner'
 import { Command as CommandPrimitive } from 'cmdk'
@@ -114,33 +115,35 @@ import { inputSettingsAtom, type InputSettings } from '@/atoms/app-settings'
 // POO-391 U3: the input settings used to be read ONCE at mount by every
 // composer/chat surface, so a settings change only landed after switching
 // conversations. They now live in `inputSettingsAtom`; this module-level
-// loader hydrates it exactly once (concurrent callers share one request) and
-// the `input:changed` push keeps it fresh for writes from any settings page
-// (any window) and for main-process-initiated changes. Every chat surface
-// that needs the values calls `ensureInputSettingsLoaded()` and then simply
-// reads the atom.
-let inputSettingsHydration: Promise<void> | null = null
+// loader hydrates it exactly once per store (concurrent callers share one
+// request) and the `input:changed` push keeps it fresh for writes from any
+// settings page (any window) and for main-process-initiated changes. Every
+// chat surface that needs the values passes its AMBIENT store via useStore()
+// — NOT getDefaultStore(): the production <JotaiProvider> creates its own
+// store, so a default-store write is invisible to useAtomValue readers
+// (POO-391 真机验收缺陷①) — and then simply reads the atom.
+const inputSettingsHydrations = new WeakMap<Store, Promise<void>>()
+const inputSettingsPushWiredStores = new WeakSet<Store>()
 
-function applyInputSettings(settings: InputSettings): void {
-  getDefaultStore().set(inputSettingsAtom, {
+function applyInputSettings(store: Store, settings: InputSettings): void {
+  store.set(inputSettingsAtom, {
     autoCapitalisation: settings.autoCapitalisation,
     sendMessageKey: settings.sendMessageKey ?? 'enter',
     spellCheck: settings.spellCheck,
   })
 }
 
-let inputSettingsPushWired = false
-function wireInputSettingsPush(): void {
-  if (inputSettingsPushWired) return
-  inputSettingsPushWired = true
+function wireInputSettingsPush(store: Store): void {
+  if (inputSettingsPushWiredStores.has(store)) return
+  inputSettingsPushWiredStores.add(store)
   window.electronAPI?.onInputSettingsChange?.((settings) => {
-    applyInputSettings(settings)
+    applyInputSettings(store, settings)
   })
 }
 
-export function ensureInputSettingsLoaded(): Promise<void> {
-  wireInputSettingsPush()
-  if (inputSettingsHydration) return inputSettingsHydration
+export function ensureInputSettingsLoaded(store: Store): Promise<void> {
+  wireInputSettingsPush(store)
+  if (inputSettingsHydrations.has(store)) return inputSettingsHydrations.get(store)!
   const api = window.electronAPI
   if (!api?.getAutoCapitalisation) {
     // No transport (tests / webui): nothing to load — leave the atom at its
@@ -148,23 +151,24 @@ export function ensureInputSettingsLoaded(): Promise<void> {
     // first mount in embedded/test environments).
     return Promise.resolve()
   }
-  inputSettingsHydration = (async () => {
+  const hydration = (async () => {
     try {
       const [autoCapitalisation, sendMessageKey, spellCheck] = await Promise.all([
         api.getAutoCapitalisation(),
         api.getSendMessageKey(),
         api.getSpellCheck(),
       ])
-      applyInputSettings({ autoCapitalisation, sendMessageKey, spellCheck })
+      applyInputSettings(store, { autoCapitalisation, sendMessageKey, spellCheck })
     } catch (error) {
       console.error('Failed to load input settings:', error)
       // Review-B: a failed first load must not be cached — clear it so the
       // next composer mount retries instead of sticking to the defaults for
       // the whole session.
-      inputSettingsHydration = null
+      inputSettingsHydrations.delete(store)
     }
   })()
-  return inputSettingsHydration
+  inputSettingsHydrations.set(store, hydration)
+  return hydration
 }
 
 function formatFollowUpChipText(text: string, fallback: string, maxLength = 50): string {
@@ -508,9 +512,14 @@ export function FreeFormInput({
   // stable placeholder (U13) mirrors — never a second copy of the setting.
   const inputSettings = useAtomValue(inputSettingsAtom)
   const { autoCapitalisation, sendMessageKey, spellCheck } = inputSettings
+  // The ambient jotai store (the <JotaiProvider> context store), NOT
+  // getDefaultStore() — hydration and the `input:changed` push must act on
+  // the SAME store this component's useAtomValue reads, or the composer
+  // stays on its initial defaults forever (POO-391 真机验收缺陷①).
+  const store = useStore()
   React.useEffect(() => {
-    void ensureInputSettingsLoaded()
-  }, [])
+    void ensureInputSettingsLoaded(store)
+  }, [store])
   // U13: the project composer's「输入帮助」face. Open state only — the rows
   // below are derived from the REAL platform/preference capabilities each
   // render, never stored.
