@@ -115,6 +115,20 @@ export interface PreviewHeaderProps {
    * real control visible.
    */
   leftSpacerMin?: number
+  /**
+   * Review P1-2 (UEV-15): embedded headers (no traffic lights) also protect
+   * the RIGHT actions side under flex pressure. The default right side is
+   * `flex-1 min-w-[70px]` — a basis-0 grow item whose box is clamped to a
+   * fraction of the line, so at narrow widths its shrink-0 CONTENT
+   * (zoom + close) overflows and the close button is pushed out even when
+   * the line itself could fit it (the flex-1 left spacer takes the other
+   * half regardless). Embedded mode raises the right side's minimum to its
+   * own content (`min-w-fit`): the shrink then lands on the flexible center
+   * (badges / page nav truncate), the grow split at wide widths is
+   * unchanged, and window contexts (embedded absent) keep the exact
+   * symmetric `min-w-[70px]` behavior.
+   */
+  embedded?: boolean
   /** Additional className for the header */
   className?: string
   /** Inline styles */
@@ -135,6 +149,7 @@ export function PreviewHeader({
   rightActions,
   height = 50,
   leftSpacerMin = 70,
+  embedded = false,
   className,
   style,
 }: PreviewHeaderProps) {
@@ -155,8 +170,10 @@ export function PreviewHeader({
         {children}
       </div>
 
-      {/* Right side - actions + close button. no-drag so actions are clickable in the window drag region. */}
-      <div className="flex-1 min-w-[70px] flex items-center gap-2 justify-end" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+      {/* Right side - actions + close button. no-drag so actions are clickable in the window drag region.
+          Embedded (review P1-2): min-w-fit keeps the box at its content width so
+          the shrink-0 actions are never pushed out of narrow panes. */}
+      <div className={cn('flex-1 flex items-center gap-2 justify-end', embedded ? 'min-w-fit' : 'min-w-[70px]')} style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
         {rightActions}
         {onClose && (
           <button

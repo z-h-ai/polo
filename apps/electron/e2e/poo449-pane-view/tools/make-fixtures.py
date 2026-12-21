@@ -19,10 +19,11 @@ Produces, for POO-449's 万能编辑器(view) card, synthetic fixtures only
   legacy-report.doc    real Word .doc via /usr/bin/textutil -convert doc
   legacy-sheet.xls     real BIFF8 .xls via the repo's SheetJS (xlsx@0.18.5)
                        through tools/make-xls.mjs (bun)
-  legacy-deck.ppt      NOT GENERATED: a real .ppt needs LibreOffice (or a
-                       BIFF-binary writer that does not exist in the tree).
-                       Recorded as an U0 未竟项 — UEV-12's .ppt leg is the
-                       `unavailable` face by design (capability matrix).
+  legacy-deck.ppt      real .ppt via soffice reverse-converting the
+                       generated deck-budget-12.pptx — AUTO-GATED: only
+                       produced when a WORKING soffice exists (review P1-4;
+                       the U0 machine's wrapper was dangling, so the file
+                       is absent there and main.ts records the absence)
 
 The 101MB pdf / 26MiB xlsx render-gate files are NOT produced here — the
 harness generates those as runtime SPARSE files (see main.ts) and they are
@@ -374,11 +375,57 @@ def make_legacy_xls(path):
     return path
 
 
+def find_soffice():
+    """A WORKING soffice (existence + `--version` exit 0) or None. The same
+    candidate order the converter's engine probe uses."""
+    candidates = [
+        "soffice",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        os.path.join(os.path.expanduser("~"), "Applications/LibreOffice.app/Contents/MacOS/soffice"),
+    ]
+    for candidate in candidates:
+        if candidate != "soffice" and not os.path.exists(candidate):
+            continue
+        try:
+            subprocess.run([candidate, "--version"], check=True, capture_output=True, timeout=30)
+            return candidate
+        except Exception:
+            continue
+    return None
+
+
+def make_legacy_ppt(path, pptx_path):
+    """Real .ppt = soffice reverse-converts the generated pptx (review P1-4).
+    Gated on a working LibreOffice; raises FileNotFoundError when absent so
+    the caller records the skip instead of producing a fake binary."""
+    soffice = find_soffice()
+    if not soffice:
+        raise FileNotFoundError("no working LibreOffice on this machine")
+    with tempfile.TemporaryDirectory(prefix="poo449-fix-profile-") as profile:
+        out_dir = os.path.dirname(path)
+        sh([
+            soffice,
+            f"-env:UserInstallation=file://{profile}",
+            "--headless", "--norestore", "--convert-to", "ppt",
+            "--outdir", out_dir, pptx_path,
+        ])
+    produced = os.path.join(out_dir, os.path.basename(pptx_path).replace(".pptx", ".ppt"))
+    if not os.path.exists(produced) or os.path.getsize(produced) == 0:
+        raise RuntimeError("soffice reported success but produced no .ppt")
+    if produced != path:
+        shutil.move(produced, path)
+    # The CFB container magic (a real binary .ppt, not an OOXML zip).
+    with open(path, "rb") as f:
+        if f.read(2) != b"\xd0\xcf":
+            raise RuntimeError("the produced .ppt is not a CFB container")
+    return path
+
+
 def warn_legacy_ppt():
-    print("NOTE: legacy-deck.ppt NOT generated — no usable LibreOffice on this "
-          "machine (wrapper dangling) and no BIFF ppt writer in the tree. "
-          "UEV-12's .ppt leg is the `unavailable` face by design; U10 should "
-          "record this in its go/no-go spike.")
+    print("NOTE: legacy-deck.ppt NOT generated — no working LibreOffice on "
+          "this machine (wrapper dangling) and no BIFF ppt writer in the "
+          "tree. UEV-12's .ppt leg stays the `unavailable` face by design; "
+          "the converter's LibreOffice integration test skips the same way.")
 
 
 # ── text fixtures ──────────────────────────────────────────────────────────
@@ -518,7 +565,17 @@ def main():
     make_legacy_xls(xls)
     print("legacy-sheet.xls", os.path.getsize(xls), "bytes")
 
-    warn_legacy_ppt()
+    # legacy-deck.ppt (review P1-4): soffice reverse-converts the pptx above.
+    # Auto-gated — a machine without a working LibreOffice keeps the
+    # documented absence (main.ts records it; UEV-12's .ppt leg is the
+    # `unavailable` face there by design).
+    ppt = os.path.join(OUT, "legacy-deck.ppt")
+    try:
+        make_legacy_ppt(ppt, deck)
+        print("legacy-deck.ppt", os.path.getsize(ppt), "bytes")
+    except (FileNotFoundError, RuntimeError, subprocess.CalledProcessError) as err:
+        warn_legacy_ppt()
+        print(f"      ({err})")
 
     with open(os.path.join(OUT, "outline-notes.md"), "w", encoding="utf-8") as f:
         f.write(OUTLINE_MD)

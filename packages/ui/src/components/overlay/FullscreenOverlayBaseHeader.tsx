@@ -292,7 +292,7 @@ export function FullscreenOverlayBaseHeader({
   )
 
   return (
-    <PreviewHeader onClose={onClose} height={48} leftSpacerMin={embedded ? 0 : undefined} rightActions={rightActions}>
+    <PreviewHeader onClose={onClose} height={48} leftSpacerMin={embedded ? 0 : undefined} embedded={embedded} rightActions={rightActions}>
       {typeBadge && (
         <PreviewHeaderBadge
           icon={typeBadge.icon}

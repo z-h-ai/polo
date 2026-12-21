@@ -1,19 +1,94 @@
 /**
- * UEV-07 — PPT chrome (U6a+U6b): thumbnails rail to slide 3 (「3 / 12」),
- * search 「预算」 hits slides 3 and 7, jump + .polo-pptx-search-hit overlay.
+ * UEV-07 — PPT chrome (U6a+U6b), REAL input where real input is possible:
  *
- * U0 PLACEHOLDER: fill after U6a/U6b. The committed fixture
- * fixtures/deck-budget-12.pptx already guarantees 「预算」 on slides 3 and 7.
+ * - the thumbnail toggle opens the rail (office-thumb-rail) with 12 items;
+ *   a REAL click on thumb #3 flips the header to 「3 / 12」;
+ * - the search toggle opens the inline panel; the query rides the bridge's
+ *   React-native input setter (sendInputEvent cannot inject CJK — the REAL
+ *   typing contract is covered by the ASCII page-input in UEV-05); the
+ *   debounced results list slides 3 and 7 (「第 N 页 · k 处」);
+ * - clicking the first hit navigates to slide 3 and the highlight overlay
+ *   (.polo-pptx-search-hit) appears on the rendered frame;
+ * - closing the panel clears the highlights and unmounts the panel.
+ *
+ * The committed fixture fixtures/deck-budget-12.pptx guarantees 「预算」 on
+ * slides 3 and 7.
+ *
+ * Run: POO449_SCENARIOS=UEV-07 bun apps/electron/e2e/poo449-pane-view/run.mjs
  */
 import type { Scenario } from './types'
+import {
+  FIXTURE_PPTX,
+  clickVisibleReal,
+  domCount,
+  domText,
+  openFileTab,
+  paneProbe,
+  visibleRectOf,
+  waitFor,
+  waitForGone,
+} from './helpers'
+
+type Ctx = Parameters<Scenario['run']>[0]
 
 export const PPTX_CHROME: Scenario = {
   id: 'UEV-07',
-  title: 'PPT：缩略图跳第 3 页（3 / 12）、搜索「预算」第 3/7 页、高亮（U6b 后填充）',
+  title: 'PPT：缩略图跳第 3 页（3 / 12）、搜索「预算」第 3/7 页、点命中跳页 + 高亮',
   unit: 'U6',
-  status: 'defined',
+  status: 'implemented',
   async run(ctx) {
-    void ctx
-    throw new Error('UEV-07 not implemented yet — fill this scenario when U6a/U6b land. TODO: office-thumb-<n> click → office-page-indicator 3 / 12; office-search-input 「预算」 → office-search-results pages [3,7]; click hit → goToSlide + .polo-pptx-search-hit.')
+    const path = `${ctx.workspace}/fixtures/${FIXTURE_PPTX}`
+    await openFileTab(ctx, path)
+    await ctx.until(async () => (await paneProbe(ctx)).contentFile)
+    // The office header chrome mounts with the viewer.
+    await waitFor(ctx, '[data-testid="office-page-indicator"]')
+    const idleIndicator = await domText(ctx, '[data-testid="office-page-indicator"]')
+    ctx.check('UEV-07 前置：页码指示器出现', Boolean(idleIndicator), { idleIndicator })
+
+    // ── thumbnails ────────────────────────────────────────────────────────
+    ctx.check('UEV-07 步骤：真实点击缩略图开关', await clickVisibleReal(ctx, '[data-testid="office-thumbs-toggle"]'), null)
+    await waitFor(ctx, '[data-testid="office-thumb-rail"]')
+    // The rail lazily renders all 12 (the serial queue drains quickly on a
+    // synthetic single-slide stub only in unit tests — the REAL deck here
+    // renders on demand; wait the count up).
+    await ctx.until(async () => (await domCount(ctx, '[data-testid="office-thumb-rail"] [data-testid^="office-thumb-"]')) === 12, 20000)
+    ctx.check('UEV-07：缩略图栏列出 12 张', (await domCount(ctx, '[data-testid="office-thumb-rail"] [data-testid^="office-thumb-"]')) === 12, null)
+    await ctx.capture('UEV-07-thumb-rail')
+
+    // REAL click on the 3rd thumbnail → the indicator flips to 3 / 12.
+    ctx.check('UEV-07 步骤：真实点击第 3 张缩略图', await clickVisibleReal(ctx, '[data-testid="office-thumb-2"]'), null)
+    await ctx.until(async () => (await domText(ctx, '[data-testid="office-page-indicator"]'))?.includes('3 / 12') === true, 10000)
+    ctx.check('UEV-07：指示器 = 3 / 12', (await domText(ctx, '[data-testid="office-page-indicator"]'))?.includes('3 / 12') === true, { indicator: await domText(ctx, '[data-testid="office-page-indicator"]') })
+
+    // ── search ────────────────────────────────────────────────────────────
+    ctx.check('UEV-07 步骤：真实点击搜索开关', await clickVisibleReal(ctx, '[data-testid="office-search-toggle"]'), null)
+    await waitFor(ctx, '[data-testid="office-search-panel"]')
+    await waitFor(ctx, '[data-testid="office-search-input"]')
+    // CJK query via the React-native setter (real typing cannot inject CJK
+    // through sendInputEvent's accelerator vocabulary).
+    ctx.check('UEV-07 步骤：输入「预算」', await ctx.js<boolean>(`window.__harness.setInputValue('[data-testid="office-search-input"]', '预算')`), null)
+    // Debounced 200ms — wait for the grouped rows.
+    await ctx.until(async () => (await domCount(ctx, '[data-testid="office-search-results"] [data-testid^="office-search-hit-"]')) === 2, 10000)
+    const rowSlides = await ctx.js<string[]>(`Array.from(document.querySelectorAll('[data-testid="office-search-results"] [data-testid^="office-search-hit-"]')).map(el => el.getAttribute('data-slide'))`)
+    ctx.check('UEV-07：「预算」命中第 3、7 页（0 基 2、6）', JSON.stringify(rowSlides) === JSON.stringify(['2', '6']), { rowSlides })
+    const rowText = await domText(ctx, '[data-testid="office-search-results"]')
+    ctx.check('UEV-07：结果行带页码 + 次数（「第 N 页」口径）', Boolean(rowText && rowText.includes('第 3 页') && rowText.includes('第 7 页')), { rowText: rowText?.slice(0, 120) })
+    await ctx.capture('UEV-07-search-results')
+
+    // Clicking the first hit navigates AND paints the highlight overlay on
+    // the rendered frame.
+    ctx.check('UEV-07 步骤：真实点击第一条命中', await clickVisibleReal(ctx, '[data-testid="office-search-results"] [data-testid^="office-search-hit-"]'), null)
+    await ctx.until(async () => (await domCount(ctx, '.polo-pptx-search-hit')) > 0, 10000)
+    const hits = await domCount(ctx, '.polo-pptx-search-hit')
+    ctx.check('UEV-07：跳转后帧上出现高亮覆盖（≥1）', hits >= 1, { hits })
+    const hitRect = await visibleRectOf(ctx, '.polo-pptx-search-hit')
+    ctx.check('UEV-07：高亮覆盖可见（rect 非零）', Boolean(hitRect && hitRect.width > 0 && hitRect.height > 0), { hitRect })
+    await ctx.capture('UEV-07-highlight')
+
+    // Closing clears the highlights and unmounts the panel.
+    ctx.check('UEV-07 步骤：真实点击搜索关闭', await clickVisibleReal(ctx, '[data-testid="office-search-close"]'), null)
+    await waitForGone(ctx, '[data-testid="office-search-panel"]')
+    await ctx.until(async () => (await domCount(ctx, '.polo-pptx-search-hit')) === 0, 8000)
+    ctx.check('UEV-07：关闭后高亮清空', (await domCount(ctx, '.polo-pptx-search-hit')) === 0, null)
   },
 }

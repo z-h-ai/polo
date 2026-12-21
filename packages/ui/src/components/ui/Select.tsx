@@ -5,14 +5,42 @@ import { cn } from "../../lib/utils"
 import { useRegisterBodyLayer } from "../../context/body-layer-scope"
 
 /**
- * POO-449 U2: the ROOT alias is a function wrapper so CONTROLLED usages
- * (`open === true`) register their one body layer into the nearest scope —
- * the owner's dismiss runs `onOpenChange(false)`, the same call a user Esc
- * produces. Uncontrolled usages register nothing, exactly as before.
+ * POO-449 U2 + review P1-1: the ROOT alias is a function wrapper so EVERY
+ * usage registers its one body layer into the nearest scope. Controlled
+ * callers keep their exact contract (the owner's dismiss runs
+ * `onOpenChange(false)`, the same call a user Esc produces). Uncontrolled
+ * callers — all current ones — are covered by an OPEN MIRROR the wrapper
+ * keeps from `onOpenChange` (Radix Select.Root supports a controlled `open`);
+ * the owner's dismiss mirrors false AND remounts the root via a key nonce, so
+ * the open portal unmounts in the same commit. Normal interactions never
+ * touch the nonce — outside-click / Esc / item-select behavior is unchanged.
  */
 function Select(props: React.ComponentProps<typeof SelectPrimitive.Root>) {
-  useRegisterBodyLayer(props.open === true, () => props.onOpenChange?.(false), 'Select')
-  return <SelectPrimitive.Root {...props} />
+  const { open, onOpenChange, ...rest } = props
+  const [mirrorOpen, setMirrorOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  const isControlled = open !== undefined
+  const isOpen = isControlled ? open === true : mirrorOpen
+  useRegisterBodyLayer(isOpen, () => {
+    if (isControlled) {
+      onOpenChange?.(false)
+    } else {
+      setMirrorOpen(false)
+      setCloseNonce((nonce) => nonce + 1)
+    }
+  }, 'Select')
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    if (!isControlled) setMirrorOpen(next)
+    onOpenChange?.(next)
+  }, [isControlled, onOpenChange])
+  return (
+    <SelectPrimitive.Root
+      key={closeNonce}
+      open={isControlled ? open : mirrorOpen}
+      onOpenChange={handleOpenChange}
+      {...rest}
+    />
+  )
 }
 
 const SelectGroup = SelectPrimitive.Group

@@ -171,9 +171,15 @@ export function ZoomControl({
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((open) => !open)}
           data-testid={`${testId}-menu-toggle`}
-          className="flex h-7 min-w-[84px] cursor-pointer items-center justify-center gap-1 whitespace-nowrap px-2 text-[12px] tabular-nums transition-colors hover:bg-foreground/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          // Review P1-2: compact REALLY narrows the middle button (≈56px, bare
+          // 「N%」) — the label-only compact left the 84px min in place and
+          // clipped narrow headers anyway.
+          className={cn(
+            'flex h-7 cursor-pointer items-center justify-center gap-1 whitespace-nowrap px-2 text-[12px] tabular-nums transition-colors hover:bg-foreground/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+            compact ? 'min-w-[56px]' : 'min-w-[84px]',
+          )}
         >
-          <span className={compact ? 'min-w-[2.25rem]' : undefined}>{middleLabel}</span>
+          <span className={compact ? 'min-w-[1.5rem]' : undefined}>{middleLabel}</span>
           <ChevronDown className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
         </button>
         {menuOpen && (

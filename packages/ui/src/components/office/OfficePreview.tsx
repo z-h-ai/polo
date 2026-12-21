@@ -174,13 +174,26 @@ export interface OfficePreviewProps {
   /**
    * POO-449 U6b (UEV-11): the ⌘F request nonce for the hosting tab (the
    * host's `viewerFindRequestAtomFamily(tabId)` subscription). A NEW nonce
-   * opens the pptx search panel and focuses its input. Absent / 0 / unchanged
-   * → no-op. Only meaningful for pptx (the only kind with a find receiver).
+   * (strictly greater than the one present at mount) opens the pptx search
+   * panel and focuses its input. Absent / 0 / unchanged → no-op. Only
+   * meaningful for pptx (the only kind with a find receiver).
    */
   findNonce?: number
+  /**
+   * Review P1-2 (UEV-15): the header mounts WITHOUT the macOS traffic-light
+   * spacer when the host is the sidebar pane (the popout window keeps it).
+   * Threads to FullscreenOverlayBaseHeader → PreviewHeader, which also lets
+   * the right actions side keep its content width under flex pressure (see
+   * PreviewHeader's `embedded`).
+   */
+  embedded?: boolean
 }
 
-export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed, findNonce }: OfficePreviewProps) {
+/** The narrow-header threshold (ZoomControl's compact contract, plan §U4):
+ * below this the pptx toggles come out and the zoom middle goes compact. */
+const HEADER_NARROW_WIDTH = 340
+
+export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed, findNonce, embedded = false }: OfficePreviewProps) {
   const { t } = useTranslation()
   const isPptx = kind === 'pptx'
   // POO-449 U6b: slide/zoom/thumbs survive the viewer's unmounts through
@@ -224,13 +237,43 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   // POO-449 U6b (UEV-11): a fresh ⌘F nonce opens the search panel and focuses
   // the input (the panel focuses on mount too). pptx only — the other kinds
   // have no find receiver (U3's routing).
+  // Review P1-3: the nonce counter LIVES OUTSIDE this component (the host's
+  // atomFamily never resets), so a remount with nonce ≥ 1 must NOT count as a
+  // new ⌘F — `seenRef` seeds from the mount-time value and only a CHANGE
+  // after mount opens the panel. This restores 「unchanged → no-op」 for
+  // tab switches / collapse-remount cycles (UEV-01/02).
   const [searchFocusNonce, setSearchFocusNonce] = useState(0)
+  const seenFindNonceRef = useRef<number>(typeof findNonce === 'number' && findNonce > 0 ? findNonce : 0)
   useEffect(() => {
     if (!isPptx) return
     if (typeof findNonce !== 'number' || findNonce <= 0) return
+    if (seenFindNonceRef.current >= findNonce) return
+    seenFindNonceRef.current = findNonce
     setSearchOpen(true)
     setSearchFocusNonce(findNonce)
   }, [findNonce, isPptx])
+
+  // Review P1-2 (UEV-15): the header must keep every control clickable at the
+  // pane's 240px floor. Collapse order (plan §U4, adapted — OfficePreview has
+  // no filename badge; `embedded` already drops the traffic-light spacer):
+  // the zoom middle goes COMPACT (bare N%) and the thumbs/search toggles come
+  // out below the narrow threshold, leaving page nav + zoom + close. The page
+  // nav's own label truncates under flex pressure (its capsule is min-w-0;
+  // the arrows and every other control stay shrink-0), so even the 240px pptx
+  // floor never pushes the close button out.
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const [rootWidth, setRootWidth] = useState<number | null>(null)
+  useEffect(() => {
+    const root = rootRef.current
+    if (!root || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      setRootWidth(root.clientWidth)
+    })
+    observer.observe(root)
+    setRootWidth(root.clientWidth)
+    return () => observer.disconnect()
+  }, [])
+  const headerNarrow = rootWidth !== null && rootWidth > 0 && rootWidth < HEADER_NARROW_WIDTH
 
   // Persistence writes (no provider → dropped).
   useEffect(() => {
@@ -328,11 +371,13 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   // ── header (right): the merged zoom control ────────────────────────────
   // POO-449 U6b: one control answers 「怎么让内容大小合适」 for all three
   // kinds (the old ZoomControls + 适合宽度 text button is gone; docx/xlsx get
-  // no 适合整页 entry, pptx does). 100% preset = reset.
+  // no 适合整页 entry, pptx does). 100% preset = reset. Review P1-2: compact
+  // under the narrow threshold — the middle button shrinks to the bare N%.
   const headerActions = (
     <ZoomControl
       scale={scale}
       fit={null}
+      compact={headerNarrow}
       onZoomIn={() => stepZoom(1)}
       onZoomOut={() => stepZoom(-1)}
       onFitWidth={fitWidth}
@@ -345,9 +390,13 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   )
 
   // ── header (left): the pptx page chrome ────────────────────────────────
+  // Review P1-2: the capsule is min-w-0 (NOT shrink-0) and its label
+  // truncates — under flex pressure the 「N / M」 text yields BEFORE the
+  // arrows, so the ‹ › buttons stay clickable and the close button never
+  // leaves the pane even at the 240px floor.
   const pageNav = (
     <div
-      className="flex shrink-0 items-center gap-0.5 rounded-[6px] bg-background px-1 shadow-minimal"
+      className="flex min-w-0 items-center gap-0.5 rounded-[6px] bg-background px-1 shadow-minimal"
       data-testid="office-page-indicator"
       title={t('viewer.pageIndicator', { current: slideTotal > 0 ? currentSlide + 1 : '–', total: slideTotal > 0 ? slideTotal : '–' })}
     >
@@ -358,11 +407,11 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
         title={t('viewer.prevSlide')}
         disabled={currentSlide <= 0}
         onClick={() => goToSlide(currentSlide - 1)}
-        className="flex h-7 w-6 cursor-pointer items-center justify-center opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30"
+        className="flex h-7 w-6 shrink-0 cursor-pointer items-center justify-center opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
-      <span className="select-none px-0.5 text-[12px] tabular-nums text-foreground/80">
+      <span className="min-w-0 truncate select-none px-0.5 text-[12px] tabular-nums text-foreground/80">
         {slideTotal > 0 ? `${currentSlide + 1} / ${slideTotal}` : '– / –'}
       </span>
       <button
@@ -372,7 +421,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
         title={t('viewer.nextSlide')}
         disabled={slideTotal > 0 && currentSlide >= slideTotal - 1}
         onClick={() => goToSlide(currentSlide + 1)}
-        className="flex h-7 w-6 cursor-pointer items-center justify-center opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30"
+        className="flex h-7 w-6 shrink-0 cursor-pointer items-center justify-center opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30"
       >
         <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -420,16 +469,19 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
 
   return (
     <div
+      ref={rootRef}
       className="flex h-full min-h-0 w-full flex-col bg-background"
       data-testid="office-preview"
       data-office-kind={kind}
     >
       {/* 定案 Q5-A 备注: no typeBadge / filePath / title — docx/xlsx keep the
-          left side empty; the pptx chrome rides the header's children slot. */}
-      <FullscreenOverlayBaseHeader onClose={onClose} headerActions={headerActions}>
+          left side empty; the pptx chrome rides the header's children slot.
+          Review P1-2: `embedded` (sidebar host) drops the traffic-light
+          spacer and lets the right actions keep their content width. */}
+      <FullscreenOverlayBaseHeader onClose={onClose} headerActions={headerActions} embedded={embedded}>
         {isPptx && pageNav}
-        {isPptx && thumbsToggle}
-        {isPptx && searchToggle}
+        {isPptx && !headerNarrow && thumbsToggle}
+        {isPptx && !headerNarrow && searchToggle}
       </FullscreenOverlayBaseHeader>
       {/* POO-449 U6b: the search panel docks INLINE under the header — NOT a
           portal, NOT a body layer (it unmounts with the viewer chrome). */}

@@ -51,15 +51,44 @@ export function mirrorHoverToOpenStateClasses(className?: string): string | unde
 /**
  * Re-export raw primitives that need no styling.
  *
- * POO-449 U2: the ROOT alias is a function wrapper so CONTROLLED usages
- * (`open === true`) register their one body layer into the nearest scope —
- * the owner's dismiss runs `onOpenChange(false)`, the same call a user Esc
- * produces. Uncontrolled usages (`open === undefined`) cannot be closed
- * externally and register nothing, exactly as before.
+ * POO-449 U2 + review P1-1: the ROOT alias is a function wrapper so EVERY
+ * usage registers its one body layer into the nearest scope. Controlled
+ * callers keep their exact contract — the owner's dismiss runs
+ * `onOpenChange(false)`, the same call a user Esc produces. Uncontrolled
+ * callers (TurnCard, AcceptPlanDropdown,
+ * TableExportDropdown, MarkdownDatatableBlock, ItemNavigator) are covered by
+ * an OPEN MIRROR the wrapper keeps from `onOpenChange`; the owner's dismiss
+ * mirrors false AND remounts the root via a key nonce, so the open portal
+ * unmounts in the same commit (the FileLinkContextMenu pattern). Normal
+ * interactions never touch the nonce — outside-click / Esc / item-select
+ * behavior is unchanged.
  */
 function DropdownMenu(props: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  useRegisterBodyLayer(props.open === true, () => props.onOpenChange?.(false), 'StyledDropdownMenu')
-  return <DropdownMenuPrimitive.Root {...props} />
+  const { open, onOpenChange, ...rest } = props
+  const [mirrorOpen, setMirrorOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  const isControlled = open !== undefined
+  const isOpen = isControlled ? open === true : mirrorOpen
+  useRegisterBodyLayer(isOpen, () => {
+    if (isControlled) {
+      onOpenChange?.(false)
+    } else {
+      setMirrorOpen(false)
+      setCloseNonce((nonce) => nonce + 1)
+    }
+  }, 'StyledDropdownMenu')
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    if (!isControlled) setMirrorOpen(next)
+    onOpenChange?.(next)
+  }, [isControlled, onOpenChange])
+  return (
+    <DropdownMenuPrimitive.Root
+      key={closeNonce}
+      open={isControlled ? open : mirrorOpen}
+      onOpenChange={handleOpenChange}
+      {...rest}
+    />
+  )
 }
 const DropdownMenuSub = DropdownMenuPrimitive.Sub
 

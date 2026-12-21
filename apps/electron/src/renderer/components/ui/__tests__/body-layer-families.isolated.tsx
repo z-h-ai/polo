@@ -189,10 +189,10 @@ const FAMILIES: FamilyCase[] = [
       createElement(DropdownMenuContent, null, createElement(DropdownMenuItem, null, '条目'))),
   },
   {
-    // Radix ContextMenu.Root is uncontrolled-only: the wrapper's `open` is a
-    // TRACKING prop (it keys the registration), the real portal opens via
-    // the trigger's contextmenu event, and the owner's close remounts the
-    // root (see the wrapper's note).
+    // Radix ContextMenu.Root is uncontrolled-only: the wrapper keeps a mirror
+    // of Radix's onOpenChange notifications, the real portal opens via the
+    // trigger's contextmenu event, and the owner's close remounts the root
+    // (see the wrapper's note).
     label: 'ContextMenu',
     marker: '[role="menu"]',
     render: (open, setOpen) => createElement(ContextMenu, { open, onOpenChange: setOpen },
@@ -209,6 +209,67 @@ const FAMILIES: FamilyCase[] = [
     render: (open, setOpen) => createElement(Drawer, { open, onOpenChange: setOpen },
       createElement(DrawerPortal, null,
         createElement(DrawerContent, null, createElement(DrawerHeader, null, createElement(DrawerTitle, null, '抽屉'))))),
+  },
+  // ── review P1-1: UNCONTROLLED forms of the three menu families ───────────
+  // The dominant app usage has NO open prop: the wrapper's own open mirror
+  // (kept from onOpenChange) is what registers, and the owner's dismiss
+  // remounts the root (key nonce). Opened here through the real trigger path.
+  {
+    label: 'DropdownMenu',
+    marker: '[data-slot="dropdown-menu-content"]',
+    render: () => createElement(DropdownMenu, null,
+      createElement(AppDropdownMenuTrigger, { asChild: true }, createElement('button', { type: 'button', 'data-testid': 'dd-uncontrolled-trigger' }, '菜单')),
+      createElement(DropdownMenuContent, null, createElement(DropdownMenuItem, null, '条目'))),
+    openAction: () => {
+      // Radix dropdown triggers open on the pointer-down path (the same
+      // sequence the OverlayFilePathDropdownMenu case uses).
+      const trigger = document.querySelector('[data-testid="dd-uncontrolled-trigger"]') as HTMLElement
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+      fireEvent.click(trigger)
+    },
+    internalOpen: true,
+  },
+  {
+    label: 'ContextMenu',
+    marker: '[role="menu"]',
+    render: () => createElement(ContextMenu, null,
+      createElement(ContextMenuTrigger, null, createElement('span', { 'data-testid': 'ctx-uncontrolled-target' }, '右键目标')),
+      createElement(ContextMenuContent, null, createElement(ContextMenuItem, null, '条目'))),
+    openAction: () => fireEvent.contextMenu(document.querySelector('[data-testid="ctx-uncontrolled-target"]') as HTMLElement),
+    internalOpen: true,
+  },
+  {
+    label: 'Select',
+    marker: '[data-slot="select-content"]',
+    render: () => createElement(Select, null,
+      createElement(SelectTrigger, { 'data-testid': 'select-uncontrolled-trigger' }, createElement(SelectValue, null)),
+      createElement(SelectContent, null, createElement(SelectItem, { value: 'a' }, '甲'))),
+    openAction: () => {
+      // Radix select triggers open on the pointer-down path.
+      const trigger = document.querySelector('[data-testid="select-uncontrolled-trigger"]') as HTMLElement
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1, pointerType: 'mouse' })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1, pointerType: 'mouse' })
+      fireEvent.click(trigger)
+    },
+    internalOpen: true,
+  },
+  {
+    // The packages/ui dropdown twin — TurnCard / AcceptPlanDropdown /
+    // TableExportDropdown / MarkdownDatatableBlock / ItemNavigator all use it
+    // exactly like this (no open prop).
+    label: 'StyledDropdownMenu',
+    marker: '[data-slot="dropdown-menu-content"]',
+    render: () => createElement(StyledDropdownMenu, null,
+      createElement(DropdownMenuTrigger, { asChild: true }, createElement('button', { type: 'button', 'data-testid': 'styled-uncontrolled-trigger' }, 'styled')),
+      createElement(StyledDropdownMenuContent, null, createElement(StyledDropdownMenuItem, null, '条目'))),
+    openAction: () => {
+      const trigger = document.querySelector('[data-testid="styled-uncontrolled-trigger"]') as HTMLElement
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+      fireEvent.click(trigger)
+    },
+    internalOpen: true,
   },
   // ── packages/ui families ─────────────────────────────────────────────────
   {
