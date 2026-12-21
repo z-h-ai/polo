@@ -1888,11 +1888,15 @@ export class LocalAppRuntimeCoordinator {
         // level — the same resolver rule as app sessions: caller did not
         // specify (no per-call level parameter in this card) → backend policy
         // → built-in default max. Previously this path silently DISABLED
-        // thinking on reasoning families. `model` may be undefined when the
-        // executor resolves the space default; per-model policy entries then
-        // simply do not match and the policy default applies.
+        // thinking on reasoning families. Review F2: resolve against the model
+        // the request ACTUALLY runs on — a per-call `model` must see its own
+        // per-model policy entry, not the space/workspace default's. When the
+        // call omits `model`, the executor falls back to its connection's
+        // defaultModel chain (`input.model ?? options.model`,
+        // host-llm-executor.ts) whose options.model IS the `model` resolved
+        // above, so the fallback below mirrors the executor's resolution.
         const effectiveThinkingLevel = resolveEffectiveThinkingLevel({
-          modelId: model,
+          modelId: parsed.data.model ?? model,
           policy: parseThinkingPolicy(getAdminThinkingPolicy()),
         })
         const result = await executor.execute({
