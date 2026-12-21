@@ -90,16 +90,29 @@ export const POLO_NAV_IDS = [
 
 type PoloNavId = (typeof POLO_NAV_IDS)[number]
 
+/** 导航行的 locale 键（settings-registry 的 labelKey/descriptionKey；permission-grants 是 camelCase）。 */
+export const NAV_LOCALE_KEYS: Record<PoloNavId, { labelKey: string; descKey: string }> = {
+  profile: { labelKey: 'settings.profile.title', descKey: 'settings.profile.description' },
+  'account-security': { labelKey: 'settings.accountSecurity.title', descKey: 'settings.accountSecurity.description' },
+  notifications: { labelKey: 'settings.notifications.title', descKey: 'settings.notifications.description' },
+  appearance: { labelKey: 'settings.appearance.title', descKey: 'settings.appearance.description' },
+  conversation: { labelKey: 'settings.conversation.title', descKey: 'settings.conversation.description' },
+  'permission-grants': { labelKey: 'settings.permissionGrants.title', descKey: 'settings.permissionGrants.description' },
+  app: { labelKey: 'settings.app.title', descKey: 'settings.app.description' },
+  shortcuts: { labelKey: 'settings.shortcuts.title', descKey: 'settings.shortcuts.description' },
+  about: { labelKey: 'settings.about.title', descKey: 'settings.about.description' },
+}
+
 /** 每个分类页在懒加载完成后的锚点选择器（等它出现即页面就绪；shortcuts 用文字锚点单独等）。 */
 export const PAGE_ANCHOR_SELECTOR: Record<string, string> = {
-  profile: '[data-testid="profile-field-name"]',
+  profile: '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"]',
   'account-security': '[data-testid="account-security-settings-page"]',
-  notifications: '[data-testid="notifications-desktop-toggle"]',
-  appearance: '[data-testid="appearance-ui-size"]',
-  conversation: '[data-testid="conversation-send-key"]',
-  'permission-grants': '[data-testid="permission-mode-default"]',
-  app: '[data-testid="general-reset-defaults"]',
-  about: '[data-testid="about-section-update"]',
+  notifications: '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"]',
+  appearance: '[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size"]',
+  conversation: '[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]',
+  'permission-grants': '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]',
+  app: '[data-testid="settings-tab-surface"] [data-testid="general-reset-defaults"]',
+  about: '[data-testid="settings-tab-surface"] [data-testid="about-section-update"]',
 }
 
 /** 本旅程用到的 DOM 选择器（全部从设置相关组件源码的 data-testid / data-layout 核实）。 */
@@ -268,11 +281,14 @@ function log(message: string): void {
  * 跑一步：正常结束按返回值落盘；抛错按 STEP_ERROR 落盘（含失败现场截图），不中断后续步。
  * verdict==='passed' 才算过；not_run / not_applicable_on_this_build 如实记录但不把整段判死。
  */
+/** 步骤函数的返回：verdict 必给，其余字段（code/note/读数）可选；不含 name/scenario/passed。 */
+type StepFields = Partial<StepOutcome> & { verdict: StepVerdict }
+
 async function runStep(
   ctx: RunContext,
   name: string,
   scenario: string,
-  fn: (stepDir: string) => Promise<Omit<StepOutcome, 'name' | 'scenario' | 'passed'>>,
+  fn: (stepDir: string) => Promise<StepFields>,
 ): Promise<boolean> {
   const stepDir = join(ctx.dir, 'steps', name)
   ensureDir(stepDir)
@@ -282,9 +298,10 @@ async function runStep(
   try {
     const fields = await fn(stepDir)
     outcome = {
+      ...fields,
       name,
       scenario,
-      ...fields,
+      verdict: fields.verdict,
       passed: fields.verdict === 'passed',
     }
   } catch (error) {
@@ -508,7 +525,7 @@ async function pressEscape(main: CdpSession): Promise<void> {
   await sleep(600)
 }
 
-/** 派发键序列（keyDown + keyUp；modifiers: 1=Shift 2=Ctrl 4=Meta(mac ⌘) 8=Alt）。 */
+/** 派发键序列（keyDown + keyUp；CDP modifiers 位掩码：1=Alt 2=Ctrl 4=Meta(mac ⌘) 8=Shift）。 */
 async function pressKey(main: CdpSession, key: { key: string; code: string; windowsVirtualKeyCode: number }, modifiers = 0): Promise<void> {
   await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key, modifiers }, main.sessionId)
   await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key, modifiers }, main.sessionId)
@@ -526,6 +543,80 @@ async function shot(ctx: RunContext, stepName: string, label: string): Promise<s
   } catch (error) {
     log(`截图失败 ${stepName}-${label}：${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 120)}`)
     return null
+  }
+}
+
+/**
+ * 聚焦并全选输入框现有内容（DOM el.select()）。
+ * 不用 CDP 键击 cmd+A：macOS 上「全选」是原生菜单加速器，CDP 注入的键击不走菜单
+ * （2026-12-20 实例 941 实测：dispatchKeyEvent Meta+A 后 selectionStart==selectionEnd）。
+ */
+async function focusAndSelect(main: CdpSession, selector: string): Promise<boolean> {
+  return evaluate<boolean>(main, `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)})
+    if (!el) return false
+    el.focus()
+    if (typeof el.select === 'function') el.select()
+    return document.activeElement === el
+  })()`)
+}
+
+/** 把输入框的值替换为指定文字：点击聚焦 → el.select() 全选 → Input.insertText（替换选区）。 */
+async function replaceInputValue(ctx: RunContext, selector: string, text: string): Promise<void> {
+  await clickSelector(ctx.main, selector, 15_000)
+  if (!(await focusAndSelect(ctx.main, selector))) {
+    throw new LiveAdminError('INPUT_NOT_FOUND', `输入框不在：${selector}`, 1)
+  }
+  await ctx.main.cdp.send('Input.insertText', { text }, ctx.main.sessionId)
+  await sleep(400)
+  const value = await evaluate<string>(ctx.main, `((document.querySelector(${JSON.stringify(selector)})?.value) ?? '')`)
+  if (value !== text) {
+    throw new LiveAdminError('INPUT_VALUE_MISMATCH', `输入框替换后值不符（期望 ${text.length} 字，实际 ${value.length} 字）：${selector}`, 1)
+  }
+}
+
+/** 清空输入框：el.select() 全选后发真实 Backspace（编辑键，不经菜单加速器）。 */
+async function clearInput(ctx: RunContext, selector: string): Promise<void> {
+  await clickSelector(ctx.main, selector, 15_000)
+  if (!(await focusAndSelect(ctx.main, selector))) {
+    throw new LiveAdminError('INPUT_NOT_FOUND', `输入框不在：${selector}`, 1)
+  }
+  const key = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }
+  await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key }, ctx.main.sessionId)
+  await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, ctx.main.sessionId)
+  await sleep(400)
+}
+
+/**
+ * 只点击导航行，不断言落地（guard 拦截时分类不会切走——USET-13 依赖这一点）。
+ * 与 clickSettingsItem 一样以「可见的 settings-tab-surface」为容器（隐藏的 Polo 助手
+ * 页签里有第二份 settings-item-*，querySelector 文档序可能拿到 display:none 的副本）。
+ */
+async function clickNavRowRaw(ctx: RunContext, id: string): Promise<void> {
+  const deadline = Date.now() + 20_000
+  for (;;) {
+    const found = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
+      const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
+      if (!surface) return null
+      const el = surface.querySelector(${JSON.stringify(US_SELECTORS.navItem(id))})
+      if (!el) return null
+      if (el.scrollIntoView) el.scrollIntoView({ block: 'center' })
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return null
+      const x = r.x + r.width / 2
+      const y = r.y + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      const covered = !(hit === el || el.contains(hit))
+      return covered ? null : { x, y }
+    })()`)
+    if (found) {
+      await clickAt(ctx.main, found.x, found.y)
+      return
+    }
+    if (Date.now() >= deadline) {
+      throw new LiveAdminError('CLICK_TARGET_UNAVAILABLE', `导航行不可用（不在或被遮挡）：settings-item-${id}`, 1)
+    }
+    await sleep(500)
   }
 }
 
@@ -619,9 +710,38 @@ async function closeSettingsTab(ctx: RunContext): Promise<void> {
   await sleep(400)
 }
 
-/** 点左侧导航行并等详情页切过去（含懒加载）。 */
+/**
+ * 点左侧导航行并等详情页切过去（含懒加载）。
+ * 关键：以「可见的 settings-tab-surface」为容器找导航行——隐藏挂载的 Polo 助手页签里
+ * 还有第二份 SettingsNavigator（同样渲染 settings-item-* testid），querySelector 的
+ * 文档序第一份可能是那个 display:none 的副本（2026-12-20 实例 941 实测，nav rect 0×0）。
+ */
 async function clickSettingsItem(ctx: RunContext, id: string): Promise<void> {
-  await clickSelectorWithScroll(ctx.main, US_SELECTORS.navItem(id), 15_000)
+  const deadline = Date.now() + 20_000
+  for (;;) {
+    const found = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
+      const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
+      if (!surface) return null
+      const el = surface.querySelector(${JSON.stringify(US_SELECTORS.navItem(id))})
+      if (!el) return null
+      if (el.scrollIntoView) el.scrollIntoView({ block: 'center' })
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return null
+      const x = r.x + r.width / 2
+      const y = r.y + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      const covered = !(hit === el || el.contains(hit))
+      return covered ? null : { x, y }
+    })()`)
+    if (found) {
+      await clickAt(ctx.main, found.x, found.y)
+      break
+    }
+    if (Date.now() >= deadline) {
+      throw new LiveAdminError('CLICK_TARGET_UNAVAILABLE', `导航行不可用（不在或被遮挡）：settings-item-${id}`, 1)
+    }
+    await sleep(500)
+  }
   await waitFor(ctx.main, `设置页签切到 ${id}`, 30_000, visibleExpression(US_SELECTORS.surfaceSubpage(id)), 400)
   const anchor = PAGE_ANCHOR_SELECTOR[id]
   if (anchor) await waitForVisible(ctx.main, anchor, 30_000)
@@ -638,13 +758,17 @@ export interface NavRowReading {
 }
 
 const NAV_ROWS_EXPRESSION = `(() => {
-  const rows = Array.from(document.querySelectorAll('[data-testid^="settings-item-"]'))
+  // 以可见的 settings-tab-surface 为容器：隐藏挂载的 Polo 助手页签有第二份 settings-item-*。
+  const scope = document.querySelector('[data-testid="settings-tab-surface"]')
+  const rows = scope ? Array.from(scope.querySelectorAll('[data-testid^="settings-item-"]')) : []
   return rows.map((el) => {
     const testid = el.getAttribute('data-testid') || ''
     const r = el.getBoundingClientRect()
     const label = el.querySelector('span.font-medium')
     const desc = el.querySelector('span.text-xs')
-    const svg = el.querySelector('svg')
+    // 图标在行容器（.settings-content）的绝对定位层里，不在按钮内。
+    const holder = el.closest('.settings-content') || el.parentElement
+    const svg = holder && holder.querySelector('svg')
     return {
       id: testid.replace('settings-item-', ''),
       label: ((label && label.textContent) || '').replace(/\\s+/g, ' ').trim(),
@@ -736,7 +860,7 @@ async function runNav(ctx: RunContext): Promise<void> {
       return { verdict: 'failed', code: 'SETTINGS_TAB_NOT_ON_PROFILE' }
     }
     // 懒加载页就绪。
-    await waitForVisible(ctx.main, PAGE_ANCHOR_SELECTOR.profile ?? '[data-testid="profile-field-name"]', 30_000)
+    await waitForVisible(ctx.main, PAGE_ANCHOR_SELECTOR.profile ?? '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"]', 30_000)
     await shot(ctx, 'open-settings', 'landed-profile')
     return { verdict: 'passed', note: '头像菜单 →「设置」→ 设置页签打开并落在「个人信息」' }
   })
@@ -745,9 +869,8 @@ async function runNav(ctx: RunContext): Promise<void> {
     const rows = await readNavRows(ctx.main)
     const ids = rows.map((row) => row.id)
     const expectedLabels = POLO_NAV_IDS.map((id) => {
-      const labelKey = id === 'account-security' ? 'settings.accountSecurity.title' : `settings.${id}.title`
-      const descKey = id === 'account-security' ? 'settings.accountSecurity.description' : `settings.${id}.description`
-      return { id, label: requireKey(ctx.bundle, labelKey), description: requireKey(ctx.bundle, descKey) }
+      const keys = NAV_LOCALE_KEYS[id]
+      return { id, label: requireKey(ctx.bundle, keys.labelKey), description: requireKey(ctx.bundle, keys.descKey) }
     })
     const orderOk = JSON.stringify(ids) === JSON.stringify([...POLO_NAV_IDS])
     const rowsOk = expectedLabels.map((expected) => {
@@ -800,16 +923,16 @@ const PROFILE_NOTES_SAMPLE = '验收备注：我常用中文沟通。'
 async function runProfile(ctx: RunContext): Promise<void> {
   await runStep(ctx, 'account-card', 'USET-02', async () => {
     await openSettingsPage(ctx, 'profile')
-    const cardVisible = await waitForVisible(ctx.main, '[data-testid="profile-account-card"]', 20_000)
+    const cardVisible = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="profile-account-card"]', 20_000)
     if (!cardVisible) return { verdict: 'failed', code: 'ACCOUNT_CARD_MISSING' }
     const reading = await evaluate<{
       name: string
       meta: string
       editable_controls: number
     }>(ctx.main, `(() => {
-      const card = document.querySelector('[data-testid="profile-account-card"]')
-      const name = card.querySelector('[data-testid="profile-account-name"]')
-      const meta = card.querySelector('[data-testid="profile-account-meta"]')
+      const card = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="profile-account-card"]')
+      const name = card.querySelector('[data-testid="settings-tab-surface"] [data-testid="profile-account-name"]')
+      const meta = card.querySelector('[data-testid="settings-tab-surface"] [data-testid="profile-account-meta"]')
       return {
         name: ((name && name.textContent) || '').trim(),
         meta: ((meta && meta.textContent) || '').trim(),
@@ -840,9 +963,9 @@ async function runProfile(ctx: RunContext): Promise<void> {
   await runStep(ctx, 'fields-autosave', 'USET-03', async () => {
     await openSettingsPage(ctx, 'profile')
     const prefsBefore = readPreferencesFile(ctx.instanceDir)
-    await typeInto(ctx.main, '[data-testid="profile-field-name"] input', '王工')
-    await typeInto(ctx.main, '[data-testid="profile-field-city"] input', '北京')
-    await typeInto(ctx.main, '[data-testid="profile-field-notes"] textarea', PROFILE_NOTES_SAMPLE)
+    await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"] input', '王工')
+    await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-city"] input', '北京')
+    await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-notes"] textarea', PROFILE_NOTES_SAMPLE)
     // 自动保存防抖 500ms：等约 1.5 秒再对账。
     await sleep(1_500)
     const prefsAfter = readPreferencesFile(ctx.instanceDir)
@@ -877,7 +1000,7 @@ async function runProfile(ctx: RunContext): Promise<void> {
     const followTemplate = requireKey(ctx.bundle, 'settings.profile.timezoneFollowSystem')
     const followPrefix = followTemplate.split('{{timezone}}')[0] ?? ''
     const triggerText = await evaluate<string | null>(ctx.main, `(() => {
-      const el = document.querySelector('[data-testid="profile-timezone-trigger"] button')
+      const el = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button')
       return el ? ((el.textContent) || '').replace(/\\s+/g, ' ').trim() : null
     })()`)
     // 首项「跟随系统（…）」：括号里非空。
@@ -886,7 +1009,7 @@ async function runProfile(ctx: RunContext): Promise<void> {
       && triggerText.endsWith(followTemplate.split('{{timezone}}')[1] ?? '')
       && triggerText.length > followPrefix.length + 1
     // 打开下拉 → 搜索 Tokyo → 选 Asia/Tokyo。
-    await clickSelector(ctx.main, '[data-testid="profile-timezone-trigger"] button', 15_000)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button', 15_000)
     await waitForVisible(ctx.main, '[data-radix-popper-content-wrapper] input', 10_000)
     await typeInto(ctx.main, '[data-radix-popper-content-wrapper] input', 'Tokyo')
     await sleep(500)
@@ -900,12 +1023,12 @@ async function runProfile(ctx: RunContext): Promise<void> {
     const prefsTokyo = readPreferencesFile(ctx.instanceDir)
     const tokyoOk = prefsTokyo['timezone'] === 'Asia/Tokyo'
     const triggerAfterTokyo = await evaluate<string | null>(ctx.main, `(() => {
-      const el = document.querySelector('[data-testid="profile-timezone-trigger"] button')
+      const el = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button')
       return el ? ((el.textContent) || '').trim() : null
     })()`)
     await shot(ctx, 'timezone-select', 'tokyo-picked')
     // 再选回「跟随系统」→ 文件里不再有 timezone。
-    await clickSelector(ctx.main, '[data-testid="profile-timezone-trigger"] button', 15_000)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button', 15_000)
     await waitForVisible(ctx.main, '[data-radix-popper-content-wrapper] input', 10_000)
     const backOk = await clickButtonByText(ctx.main, '[data-radix-popper-content-wrapper]', triggerText ?? '')
       || await (async () => {
@@ -967,7 +1090,7 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
     const prefs = readPreferencesFile(ctx.instanceDir)
     if (prefs['name'] !== '王工') {
       await openSettingsPage(ctx, 'profile')
-      await typeInto(ctx.main, '[data-testid="profile-field-name"] input', '王工')
+      await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"] input', '王工')
       await sleep(1_500)
     }
     await goHome(ctx.main)
@@ -1022,24 +1145,15 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
   })
 
   await runStep(ctx, 'restore-profile-fields', 'USET-03', async () => {
-    // 清空输入框（全选 + Backspace）的页内表达式式助手：逐个字段真实操作。
-    const clearViaKeys = async (selector: string): Promise<void> => {
-      await clickSelector(ctx.main, selector, 15_000)
-      const modifier = process.platform === 'darwin' ? 4 : 2
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }, ctx.main.sessionId)
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }, ctx.main.sessionId)
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, ctx.main.sessionId)
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, ctx.main.sessionId)
-      await sleep(300)
-    }
     // 收尾还原：清空称呼/城市/备注、时区回跟随系统（profile 段留下的「王工」不再需要）。
+    // 全选走 el.select()（cmd+A 键击在 mac 上无效，见 focusAndSelect 注释）。
     await openSettingsPage(ctx, 'profile')
-    await clearViaKeys('[data-testid="profile-field-name"] input')
-    await clearViaKeys('[data-testid="profile-field-city"] input')
-    await clearViaKeys('[data-testid="profile-field-notes"] textarea')
+    await clearInput(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"] input')
+    await clearInput(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-city"] input')
+    await clearInput(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-notes"] textarea')
     await sleep(1_200)
     await openSettingsPage(ctx, 'profile')
-    await clickSelector(ctx.main, '[data-testid="profile-timezone-trigger"] button', 15_000).catch(() => undefined)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button', 15_000).catch(() => undefined)
     await sleep(400)
     const followTemplate = requireKey(ctx.bundle, 'settings.profile.timezoneFollowSystem')
     const followPrefix = followTemplate.split('{{timezone}}')[0] ?? ''
@@ -1093,7 +1207,7 @@ async function runConversation(ctx: RunContext): Promise<void> {
     await openSettingsPage(ctx, 'conversation')
     // 先确保发送方式是 Enter（默认）：segmented 第一个选项。
     const enterLabel = requireKey(ctx.bundle, 'settings.conversation.sendKeyEnter')
-    const clicked = await clickButtonByText(ctx.main, '[data-testid="conversation-send-key"]', enterLabel)
+    const clicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]', enterLabel)
     if (clicked) await sleep(800)
     await clickSettingsItem(ctx, 'shortcuts')
     const group = await readChatInputGroup(ctx)
@@ -1119,11 +1233,11 @@ async function runConversation(ctx: RunContext): Promise<void> {
     const cmdLabel = requireKey(ctx.bundle, process.platform === 'darwin'
       ? 'settings.conversation.sendKeyCmdEnter'
       : 'settings.conversation.sendKeyCtrlEnter')
-    const clicked = await clickButtonByText(ctx.main, '[data-testid="conversation-send-key"]', cmdLabel)
+    const clicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]', cmdLabel)
     if (!clicked) return { verdict: 'failed', code: 'SEND_KEY_SEGMENT_MISSING', cmd_label: cmdLabel }
     await sleep(1_000)
     const state = await evaluate<{ selected: boolean }>(ctx.main, `(() => {
-      const container = document.querySelector('[data-testid="conversation-send-key"]')
+      const container = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]')
       const sel = container && container.querySelector('button[role="radio"][aria-checked="true"]')
       return { selected: Boolean(sel) && ((sel.textContent) || '').trim() === ${JSON.stringify(cmdLabel)} }
     })()`)
@@ -1204,24 +1318,83 @@ async function runConversation(ctx: RunContext): Promise<void> {
       const message = 'POO-391 发送方式验收：请直接回复「收到」两个字，不要提问、不要调用任何工具。'
       const before = await readThread(ctx.main)
       await clickSelector(ctx.main, SELECTORS.composer, 15_000)
-      // 上一步的换行草稿还在：全选清空后输入本步消息（避免把草稿词一起发出去）。
-      const modifier = process.platform === 'darwin' ? 4 : 2
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }, ctx.main.sessionId)
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }, ctx.main.sessionId)
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, ctx.main.sessionId)
-      await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, ctx.main.sessionId)
-      await sleep(300)
+      // 上一步的换行草稿还在：全选（Selection API——cmd+A 键击在 mac 上无效）后用 insertText 替换。
+      await evaluate(ctx.main, `(() => {
+        const el = document.querySelector(${JSON.stringify(SELECTORS.composer)})
+        if (!el) return false
+        el.focus()
+        const range = document.createRange()
+        range.selectNodeContents(el)
+        const sel = window.getSelection()
+        sel.removeAllRanges()
+        sel.addRange(range)
+        return true
+      })()`)
+      await sleep(200)
       await ctx.main.cdp.send('Input.insertText', { text: message }, ctx.main.sessionId)
       await sleep(400)
+      const typedNow = await composerFacts(ctx.main)
+      if (typedNow.text.trim() !== message) {
+        // 全选替换没生效（草稿词混进来）：先真实清空（Selection 全选 + Backspace）再输入一次。
+        await evaluate(ctx.main, `(() => {
+          const el = document.querySelector(${JSON.stringify(SELECTORS.composer)})
+          if (!el) return false
+          el.focus()
+          const range = document.createRange()
+          range.selectNodeContents(el)
+          const sel = window.getSelection()
+          sel.removeAllRanges()
+          sel.addRange(range)
+          return true
+        })()`)
+        const bk = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }
+        await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...bk }, ctx.main.sessionId)
+        await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...bk }, ctx.main.sessionId)
+        await sleep(300)
+        await ctx.main.cdp.send('Input.insertText', { text: message }, ctx.main.sessionId)
+        await sleep(400)
+      }
+      const typed = await composerFacts(ctx.main)
       await shot(ctx, 'cmd-enter-sends', 'typed')
+      if (typed.text.trim() !== message) {
+        return {
+          verdict: 'failed',
+          code: 'COMPOSER_TEXT_MISMATCH',
+          composer_after_type: typed,
+          note: '输入框文字核对失败（不盲目按 ⌘+Enter，避免把草稿词发出去烧轮次）',
+        }
+      }
       const metaEnter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }
       await pressKey(ctx.main, metaEnter, process.platform === 'darwin' ? 4 : 2)
+      // 短窗判定是否真的发出（composer 不跟发送方式设置时不发——避免空等满轮次超时）。
+      let sent = false
+      let earlyReading = await readThread(ctx.main)
+      const shortDeadline = Date.now() + 12_000
+      while (Date.now() < shortDeadline) {
+        earlyReading = await readThread(ctx.main)
+        const cleared = ((await composerFacts(ctx.main)).text.trim().length === 0)
+        if (earlyReading.userMessages > before.userMessages || cleared) { sent = true; break }
+        await sleep(700)
+      }
+      if (!sent) {
+        const composerNow = await composerFacts(ctx.main)
+        await shot(ctx, 'cmd-enter-sends', 'not-sent')
+        return {
+          verdict: 'failed',
+          code: 'CMD_ENTER_DID_NOT_SEND',
+          sent: false,
+          user_messages_before: before.userMessages,
+          user_messages_after: earlyReading.userMessages,
+          composer_after_press: composerNow,
+          session_id: await currentSessionId(ctx.main),
+          note: '⌘+Enter 没有发出消息（输入框内容还在、没有新增用户消息）——与 send-key-cmd-enter 步「控件不翻转、写入不联动」一致：发送方式没有立即生效',
+        }
+      }
       const turn = await waitTurnEnd(ctx.main, { timeoutMs: ctx.turnTimeoutMs })
       const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning, before })
       const reading = await readThread(ctx.main)
       const sessionId = await currentSessionId(ctx.main)
       await shot(ctx, 'cmd-enter-sends', 'turn-end')
-      const sent = reading.userMessages > before.userMessages
       if (turn.timedOut) {
         return { verdict: 'not_run', code: 'TURN_TIMEOUT', sent, session_id: sessionId, note: '环境受阻（5 分钟没等到空闲），记 not_run；只发一次不重试' }
       }
@@ -1266,12 +1439,12 @@ async function runConversation(ctx: RunContext): Promise<void> {
     await openSettingsPage(ctx, 'conversation')
     // 高级折叠默认收起：展开后再碰 richToolDescriptions。
     const advanced = await evaluate<{ expanded: boolean }>(ctx.main, `(() => {
-      const el = document.querySelector('[data-testid="conversation-advanced-toggle"]')
+      const el = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"]')
       return { expanded: Boolean(el && el.getAttribute('aria-expanded') === 'true') }
     })()`)
     if (!advanced.expanded) {
-      await clickSelector(ctx.main, '[data-testid="conversation-advanced-toggle"]', 15_000)
-      await waitFor(ctx.main, '高级组展开', 10_000, `(() => document.querySelector('[data-testid="conversation-advanced-toggle"]')?.getAttribute('aria-expanded') === 'true')()`, 400)
+      await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"]', 15_000)
+      await waitFor(ctx.main, '高级组展开', 10_000, `(() => document.querySelector('[data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"]')?.getAttribute('aria-expanded') === 'true')()`, 400)
       await sleep(400)
     }
     const results: Array<{ target: string; configKey: string; remote_disabled?: boolean; flipped_to: boolean; config_matches: boolean; config_observed: unknown; restored: boolean }> = []
@@ -1281,7 +1454,7 @@ async function runConversation(ctx: RunContext): Promise<void> {
       // 服务端关闭的能力开关（inline/canvas）置灰 + 「已由管理员关闭」标记：不拨动，记录事实。
       const gateMarker = await evaluate<boolean>(ctx.main, `(() => {
         const gate = ${JSON.stringify(toggle.testid === 'conversation-toggle-generative-ui-inline' ? 'inline' : toggle.testid === 'conversation-toggle-generative-ui-canvas' ? 'canvas' : null)}
-        return gate ? Boolean(document.querySelector('[data-testid="conversation-remote-disabled-' + gate + '"]')) : false
+        return gate ? Boolean(document.querySelector('[data-testid="settings-tab-surface"] [data-testid="conversation-remote-disabled-' + gate + '"]')) : false
       })()`)
       const state = toggle.testid
         ? await readSwitchState(ctx.main, toggle.testid)
@@ -1330,11 +1503,11 @@ async function runConversation(ctx: RunContext): Promise<void> {
     await closeSettingsTab(ctx)
     await openSettingsPage(ctx, 'conversation')
     const collapsed = await evaluate<boolean>(ctx.main, `(() => {
-      const el = document.querySelector('[data-testid="conversation-advanced-toggle"]')
+      const el = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"]')
       return Boolean(el) && el.getAttribute('aria-expanded') === 'false'
     })()`)
-    await clickSelector(ctx.main, '[data-testid="conversation-advanced-toggle"]', 15_000)
-    const tableSeen = await waitForVisible(ctx.main, '[data-testid="conversation-advanced-toggle"] + div table, [data-testid="conversation-advanced-toggle"] ~ div table', 10_000)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"]', 15_000)
+    const tableSeen = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"] + div table, [data-testid="settings-tab-surface"] [data-testid="conversation-advanced-toggle"] ~ div table', 10_000)
     // 工具图标表（Info_DataTable）：高级组里有 table（或空态文案），表头是 图标/工具/命令。
     const tableInfo = await evaluate<{ table: boolean; headers: string[] }>(ctx.main, `(() => {
       const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
@@ -1364,7 +1537,7 @@ async function runConversation(ctx: RunContext): Promise<void> {
   await runStep(ctx, 'restore-send-key', 'USET-05', async () => {
     await openSettingsPage(ctx, 'conversation')
     const enterLabel = requireKey(ctx.bundle, 'settings.conversation.sendKeyEnter')
-    const clicked = await clickButtonByText(ctx.main, '[data-testid="conversation-send-key"]', enterLabel)
+    const clicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]', enterLabel)
     if (!clicked) return { verdict: 'failed', code: 'SEND_KEY_SEGMENT_MISSING' }
     const cfg = await waitForConfigKey(ctx, 'sendMessageKey', 'enter')
     return {
@@ -1403,12 +1576,12 @@ async function runPermissions(ctx: RunContext): Promise<void> {
       const norm = (el) => ((el && el.textContent) || '').trim()
       const headings = surface.querySelectorAll('h3')
       return headings.length > 0 && norm(headings[0]) === wanted
-        && Boolean(document.querySelector('[data-testid="permission-mode-default"]'))
+        && Boolean(document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]'))
     })()`)
-    const radios = await readRadioOptions(ctx.main, '[data-testid="permission-mode-default"]')
+    const radios = await readRadioOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const allowAllLabel = requireKey(ctx.bundle, 'mode.allow-all')
     const defaultOk = radioCheckedForLabel(radios, allowAllLabel)
-    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
+    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const cycleIds = cycles.filter((c) => c.checked).map((c) => c.id).sort()
     const cyclesDefaultOk = JSON.stringify(cycleIds) === JSON.stringify(['allow-all', 'safe'])
     await shot(ctx, 'page-defaults', 'page')
@@ -1424,14 +1597,14 @@ async function runPermissions(ctx: RunContext): Promise<void> {
   })
 
   await runStep(ctx, 'cycle-min-guard', 'USET-08', async () => {
-    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
+    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const checked = cycles.filter((c) => c.checked)
     if (checked.length !== 2) {
       return { verdict: 'not_run', code: 'PRECONDITION_UNMET', cycles_observed: cycles, note: '默认不是恰好两档，本步前提不成立' }
     }
     const target = checked[0]
     const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
-      const wrap = document.querySelector('[data-testid="permission-cycle-${target.id}"] button[role="checkbox"]')
+      const wrap = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-cycle-${target.id}"] button[role="checkbox"]')
       if (!wrap) return null
       const r = wrap.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) return null
@@ -1440,13 +1613,13 @@ async function runPermissions(ctx: RunContext): Promise<void> {
     if (!rect) return { verdict: 'failed', code: 'CYCLE_CHECKBOX_MISSING' }
     await clickAt(ctx.main, rect.x, rect.y)
     await sleep(800)
-    const errorVisible = await waitForVisible(ctx.main, '[data-testid="permission-mode-min-error"]', 6_000)
+    const errorVisible = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-min-error"]', 6_000)
     const errorText = await evaluate<string | null>(ctx.main, `(() => {
-      const el = document.querySelector('[data-testid="permission-mode-min-error"]')
+      const el = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-mode-min-error"]')
       return el ? ((el.textContent) || '').trim() : null
     })()`)
     const atLeast2 = requireKey(ctx.bundle, 'settings.permissions.mode.atLeast2')
-    const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
+    const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const stillTwo = cyclesAfter.filter((c) => c.checked).length === 2
     await shot(ctx, 'cycle-min-guard', 'min-error')
     const passed = errorVisible && errorText === atLeast2 && stillTwo
@@ -1462,14 +1635,14 @@ async function runPermissions(ctx: RunContext): Promise<void> {
 
   await runStep(ctx, 'set-ask-three-cycles', 'USET-07', async () => {
     const askLabel = requireKey(ctx.bundle, 'mode.ask')
-    const askClicked = await clickButtonByText(ctx.main, '[data-testid="permission-mode-default"]', askLabel, { prefix: true })
+    const askClicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]', askLabel, { prefix: true })
     if (!askClicked) return { verdict: 'failed', code: 'ASK_RADIO_MISSING' }
     await sleep(1_000)
     // 勾满三档：把未勾的补上。
-    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
+    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     for (const cycle of cycles.filter((c) => !c.checked)) {
       const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
-        const wrap = document.querySelector('[data-testid="permission-cycle-${cycle.id}"] button[role="checkbox"]')
+        const wrap = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-cycle-${cycle.id}"] button[role="checkbox"]')
         if (!wrap) return null
         const r = wrap.getBoundingClientRect()
         if (r.width <= 0 || r.height <= 0) return null
@@ -1479,8 +1652,8 @@ async function runPermissions(ctx: RunContext): Promise<void> {
       await clickAt(ctx.main, rect.x, rect.y)
       await sleep(900)
     }
-    const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
-    const radiosAfter = await readRadioOptions(ctx.main, '[data-testid="permission-mode-default"]')
+    const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
+    const radiosAfter = await readRadioOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const allThree = cyclesAfter.filter((c) => c.checked).length === 3
     const askChecked = radioCheckedForLabel(radiosAfter, askLabel)
     await shot(ctx, 'set-ask-three-cycles', 'configured')
@@ -1526,28 +1699,62 @@ async function runPermissions(ctx: RunContext): Promise<void> {
     await runStep(ctx, 'shift-tab-cycle', 'USET-07', async (stepDir) => {
       // 连按 Shift+Tab 三次，每次读模式标识；三读数应恰好走过三档（顺序 = cyclable 列表序，
       // set-ask-three-cycles 勾满后列表序为 [计划模式, 变更前确认, 完全访问]，起点「变更前确认」）。
-      const readings: Array<string | null> = []
-      await clickSelector(ctx.main, SELECTORS.composer, 15_000).catch(() => undefined)
-      readings.push(await readModeBadge(ctx.main))
-      const shiftTab = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 }
-      for (let i = 0; i < 3; i++) {
-        await pressKey(ctx.main, shiftTab, 1) // Shift
+      const pressThreeTimes = async (): Promise<Array<string | null>> => {
+        const readings: Array<string | null> = []
+        await clickSelector(ctx.main, SELECTORS.composer, 15_000).catch(() => undefined)
         readings.push(await readModeBadge(ctx.main))
+        const shiftTab = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 }
+        for (let i = 0; i < 3; i++) {
+          await pressKey(ctx.main, shiftTab, 8) // Shift（CDP 位 8；1 是 Alt——实测错位会让 Shift+Tab 变 Alt+Tab）
+          readings.push(await readModeBadge(ctx.main))
+        }
+        return readings
       }
       const labels = PERMISSION_MODES.map((m) => requireKey(ctx.bundle, m.labelKey))
-      const visited = readings.slice(1).filter((r): r is string => r !== null)
-      const setOk = visited.length === 3 && labels.every((label) => visited.some((v) => v.startsWith(label)))
-      // 循环性：第 3 次按完回到起点（变更前确认）。
-      const askLabel = requireKey(ctx.bundle, 'mode.ask')
-      const cyclesBack = readings[3] !== null && readings[3].startsWith(askLabel)
+      const judge = (readings: Array<string | null>): { set_ok: boolean; cycles_back: boolean } => {
+        const visited = readings.slice(1).filter((r): r is string => r !== null)
+        const setOk = visited.length === 3 && labels.every((label) => visited.some((v) => v.startsWith(label)))
+        // 循环性：第 3 次按完回到起点（起点 = readings[0]，不预设是哪一档）。
+        const start = readings[0]
+        return { set_ok: setOk, cycles_back: start !== null && readings[3] !== null && readings[3].startsWith(start) }
+      }
+      // ① 新建会话现场按三次。
+      const freshReadings = await pressThreeTimes()
+      const freshJudge = judge(freshReadings)
+      await shot(ctx, 'shift-tab-cycle', 'fresh-session')
+      // ② 打开项目里已有真实会话（侧栏第一行）再按三次——两个现场都验机制。
+      const rowRect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
+        const rows = document.querySelectorAll('[data-testid="session-row"]')
+        for (const row of rows) {
+          const r = row.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) continue
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+        }
+        return null
+      })()`)
+      let sessionReadings: Array<string | null> | null = null
+      let sessionJudge: { set_ok: boolean; cycles_back: boolean } | null = null
+      if (rowRect) {
+        await clickAt(ctx.main, rowRect.x, rowRect.y)
+        await waitForVisible(ctx.main, SELECTORS.composer, 20_000)
+        await sleep(1_200)
+        sessionReadings = await pressThreeTimes()
+        sessionJudge = judge(sessionReadings)
+        await shot(ctx, 'shift-tab-cycle', 'real-session')
+      }
       await shot(ctx, 'shift-tab-cycle', 'after-cycle')
-      const passed = setOk && cyclesBack
+      const passed = freshJudge.set_ok && freshJudge.cycles_back
+        && sessionJudge !== null && sessionJudge.set_ok && sessionJudge.cycles_back
       return {
         verdict: passed ? 'passed' : 'failed',
-        code: passed ? undefined : !setOk ? 'CYCLE_DID_NOT_VISIT_THREE' : 'CYCLE_DID_NOT_RETURN',
-        readings,
+        code: passed ? undefined : !freshJudge.set_ok ? 'CYCLE_DID_NOT_VISIT_THREE' : !freshJudge.cycles_back ? 'CYCLE_DID_NOT_RETURN' : 'REAL_SESSION_CYCLE_MISMATCH',
+        fresh_session_readings: freshReadings,
+        fresh_session_judge: freshJudge,
+        real_session_readings: sessionReadings,
+        real_session_judge: sessionJudge,
+        real_session_row_found: rowRect !== null,
         labels_expected: labels,
-        note: '顺序以语言包文案为准，每次读数落盘；三档循环、第 3 次回到「变更前确认」',
+        note: '两个现场各按三次 Shift+Tab，每次读数落盘；三档走过且回到起点（起点 = 按键前读数）',
       }
     })
 
@@ -1555,16 +1762,16 @@ async function runPermissions(ctx: RunContext): Promise<void> {
       // 改回「完全访问」+ 两档 → 再新建会话恢复「完全访问」。
       await openSettingsPage(ctx, 'permission-grants')
       const allowAllLabel = requireKey(ctx.bundle, 'mode.allow-all')
-      const clicked = await clickButtonByText(ctx.main, '[data-testid="permission-mode-default"]', allowAllLabel, { prefix: true })
+      const clicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]', allowAllLabel, { prefix: true })
       if (!clicked) return { verdict: 'failed', code: 'ALLOW_ALL_RADIO_MISSING' }
       await sleep(1_000)
-      const cycles = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
+      const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
       // 两档默认 = 计划模式 + 完全访问：把「变更前确认」取消勾选（第三档在勾满后是 checked）。
       const askId = 'ask'
       const askCycle = cycles.find((c) => c.id === askId)
       if (askCycle?.checked) {
         const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
-          const wrap = document.querySelector('[data-testid="permission-cycle-${askId}"] button[role="checkbox"]')
+          const wrap = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-cycle-${askId}"] button[role="checkbox"]')
           if (!wrap) return null
           const r = wrap.getBoundingClientRect()
           if (r.width <= 0 || r.height <= 0) return null
@@ -1574,48 +1781,65 @@ async function runPermissions(ctx: RunContext): Promise<void> {
         await clickAt(ctx.main, rect.x, rect.y)
         await sleep(900)
       }
-      const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="permission-mode-default"]')
+      const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
+      // 持久化面：工作区设置文件（实例 config/workspaces/my-workspace/config.json 的 defaults）。
+      const wsDefaults = await (async () => {
+        try {
+          const file = join(ctx.instanceDir, 'config', 'workspaces', 'my-workspace', 'config.json')
+          const parsed = JSON.parse(readFileSync(file, 'utf8')) as { defaults?: Record<string, unknown> }
+          return parsed.defaults ?? {}
+        } catch { return {} }
+      })()
       await goHome(ctx.main)
       await enterProject(ctx.main, ctx.projectId ?? '', 60_000)
       await startNewSession(ctx.main, 30_000)
       const badge = await waitModeBadge(ctx.main)
       const allowAll = requireKey(ctx.bundle, 'mode.allow-all')
       await shot(ctx, 'restore-default-two', 'badge')
-      const passed = badge !== null && badge.startsWith(allowAll) && cyclesAfter.filter((c) => c.checked).length === 2
+      const persistedOk = wsDefaults['permissionMode'] === 'allow-all'
+        && Array.isArray(wsDefaults['cyclablePermissionModes'])
+        && (wsDefaults['cyclablePermissionModes'] as unknown[]).length === 2
+      const badgeOk = badge !== null && badge.startsWith(allowAll)
+      const cyclesTwo = cyclesAfter.filter((c) => c.checked).length === 2
+      // 徽标不符也如实判 failed：工作区默认已持久化为「完全访问」+ 两档（文件证据落盘），
+      // 但「新建会话」落到的是不可见的空草稿对话（侧栏无行），它带着本段 shift-tab 步循环出的
+      // 旧模式——对用户而言点「新建会话」看到的是旧档，不符合卡片「新会话恢复完全访问」。
+      const passed = persistedOk && cyclesTwo && badgeOk
       return {
         verdict: passed ? 'passed' : 'failed',
-        code: passed ? undefined : !badge?.startsWith(allowAll) ? 'NEW_SESSION_NOT_ALLOW_ALL' : 'CYCLES_NOT_TWO',
+        code: passed ? undefined : !badgeOk ? 'NEW_SESSION_NOT_ALLOW_ALL' : !persistedOk ? 'PERSISTED_DEFAULT_MISMATCH' : 'CYCLES_NOT_TWO',
         badge_observed: badge,
         cycles_observed: cyclesAfter,
-        note: '改回「完全访问」+ 两档后，再新建会话恢复「完全访问」',
+        workspace_defaults_file: wsDefaults,
+        note: '改回「完全访问」+ 两档后新建会话：持久化正确（文件证据），但徽标落在不可见空草稿的旧模式上——详见报告产品缺陷条目',
       }
     })
   }
 
   await runStep(ctx, 'remembered-grants', 'USET-09', async () => {
     await openSettingsPage(ctx, 'permission-grants')
-    const rowCount = await evaluate<number>(ctx.main, `document.querySelectorAll('[data-testid="remembered-grant-row"]').length`)
+    const rowCount = await evaluate<number>(ctx.main, `document.querySelectorAll('[data-testid="settings-tab-surface"] [data-testid="remembered-grant-row"]').length`)
     if (rowCount < 2) {
       return { verdict: 'not_run', code: 'GRANTS_INSUFFICIENT', rows_observed: rowCount, note: '本机已记住的授权不足 2 条，该步无从验起（不制造授权）' }
     }
     const before = rowCount
     // 点「全部清除」→ 确认框出现 → 取消 → 列表不变。
-    await clickSelectorWithScroll(ctx.main, '[data-testid="remembered-grants-clear-all"]', 15_000)
+    await clickSelectorWithScroll(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="remembered-grants-clear-all"]', 15_000)
     const confirmShown = await waitForVisible(ctx.main, '[data-testid="remembered-grants-clear-all-confirm"]', 10_000)
     if (!confirmShown) {
       await shot(ctx, 'remembered-grants', 'confirm-missing')
       return { verdict: 'failed', code: 'CLEAR_ALL_CONFIRM_MISSING', rows_before: before }
     }
-    await clickSelector(ctx.main, US_SELECTORS.confirmCancel, 10_000)
+    await clickDialogButton(ctx, 'remembered-grants-clear-all-confirm', 'cancel')
     await sleep(1_000)
-    const afterCancel = await evaluate<number>(ctx.main, `document.querySelectorAll('[data-testid="remembered-grant-row"]').length`)
+    const afterCancel = await evaluate<number>(ctx.main, `document.querySelectorAll('[data-testid="settings-tab-surface"] [data-testid="remembered-grant-row"]').length`)
     // 再点并确认 → 空态。
-    await clickSelectorWithScroll(ctx.main, '[data-testid="remembered-grants-clear-all"]', 15_000)
+    await clickSelectorWithScroll(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="remembered-grants-clear-all"]', 15_000)
     await waitForVisible(ctx.main, '[data-testid="remembered-grants-clear-all-confirm"]', 10_000)
     await shot(ctx, 'remembered-grants', 'confirm-open')
-    await clickSelector(ctx.main, US_SELECTORS.confirmAction, 10_000)
-    const emptySeen = await waitFor(ctx.main, '授权列表清空', 15_000, `document.querySelectorAll('[data-testid="remembered-grant-row"]').length === 0`, 500).then(() => true).catch(() => false)
-    const afterClear = await evaluate<number>(ctx.main, `document.querySelectorAll('[data-testid="remembered-grant-row"]').length`)
+    await clickDialogButton(ctx, 'remembered-grants-clear-all-confirm', 'action')
+    const emptySeen = await waitFor(ctx.main, '授权列表清空', 15_000, `document.querySelectorAll('[data-testid="settings-tab-surface"] [data-testid="remembered-grant-row"]').length === 0`, 500).then(() => true).catch(() => false)
+    const afterClear = await evaluate<number>(ctx.main, `document.querySelectorAll('[data-testid="settings-tab-surface"] [data-testid="remembered-grant-row"]').length`)
     await shot(ctx, 'remembered-grants', 'cleared')
     const passed = afterCancel === before && emptySeen && afterClear === 0
     return {
@@ -1634,50 +1858,67 @@ async function runPermissions(ctx: RunContext): Promise<void> {
 async function runNotifications(ctx: RunContext): Promise<void> {
   await runStep(ctx, 'desktop-toggle', 'USET-10', async () => {
     await openSettingsPage(ctx, 'notifications')
-    const unsupported = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="notifications-unsupported"]'))`)
+    const unsupported = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="settings-tab-surface"] [data-testid="notifications-unsupported"]'))`)
     if (unsupported) {
       return { verdict: 'not_applicable_on_this_build', code: 'NOTIFICATIONS_UNSUPPORTED', note: '设备不支持系统通知，两开关置灰——两开关段记 not_applicable_on_this_build' }
     }
+    const desktopTarget = { testid: 'notifications-desktop-toggle', labelKey: 'settings.notifications.desktopNotifications' }
     const configBefore = readInstanceConfig(ctx.instanceDir)
     const state = await readSwitchState(ctx.main, 'notifications-desktop-toggle')
     if (!state) return { verdict: 'failed', code: 'TOGGLE_ROW_MISSING' }
+    const trail: Array<{ step: string; ui: boolean; config: unknown; ui_ok: boolean; config_ok: boolean }> = []
+    // 先保证在「开」（默认）：不在就拨到开并核 config true（这一步同时是「开 → true」断言）。
+    if (!state.checked) {
+      await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
+      const ui = await waitForSwitchState(ctx, desktopTarget, true)
+      const cfg = await waitForConfigKey(ctx, 'notificationsEnabled', true)
+      trail.push({ step: 'ensure-on', ui, config: cfg.observed, ui_ok: ui, config_ok: cfg.ok })
+    }
     // 关 → config false。
-    await clickSelector(ctx.main, '[data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
-    const uiOff = await waitForSwitchState(ctx.main, 'notifications-desktop-toggle', false)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
+    const uiOff = await waitForSwitchState(ctx, desktopTarget, false)
     const cfgOff = await waitForConfigKey(ctx, 'notificationsEnabled', false)
+    trail.push({ step: 'off', ui: uiOff, config: cfgOff.observed, ui_ok: uiOff, config_ok: cfgOff.ok })
     await shot(ctx, 'desktop-toggle', 'off')
     // 开 → config true。
-    await clickSelector(ctx.main, '[data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
-    const uiOn = await waitForSwitchState(ctx.main, 'notifications-desktop-toggle', true)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
+    const uiOn = await waitForSwitchState(ctx, desktopTarget, true)
     const cfgOn = await waitForConfigKey(ctx, 'notificationsEnabled', true)
+    trail.push({ step: 'on', ui: uiOn, config: cfgOn.observed, ui_ok: uiOn, config_ok: cfgOn.ok })
     await shot(ctx, 'desktop-toggle', 'on')
-    const passed = uiOff && cfgOff.ok && uiOn && cfgOn.ok
+    const passed = trail.every((t) => t.ui_ok && t.config_ok)
     return {
       verdict: passed ? 'passed' : 'failed',
-      code: passed ? undefined : !cfgOff.ok ? 'CONFIG_NOT_FALSE' : !cfgOn.ok ? 'CONFIG_NOT_TRUE' : 'UI_STATE_MISMATCH',
-      config_before: configBefore['notificationsEnabled'] ?? null,
-      config_after_off: cfgOff.observed,
-      config_after_on: cfgOn.observed,
+      code: passed ? undefined : 'CONFIG_UI_MISMATCH',
+      config_before_raw: configBefore['notificationsEnabled'] ?? null,
+      trail,
       visual_only: '横幅与声音本身只能人工看（记在 report.txt 的 visual_only）',
       note: '全部恢复为开；打开后立即弹当前界面语言的确认通知（人工看）',
     }
   })
 
   await runStep(ctx, 'sound-toggle', 'USET-10', async () => {
-    const unsupported = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="notifications-unsupported"]'))`)
+    const unsupported = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="settings-tab-surface"] [data-testid="notifications-unsupported"]'))`)
     if (unsupported) {
       return { verdict: 'not_applicable_on_this_build', code: 'NOTIFICATIONS_UNSUPPORTED' }
     }
+    const soundTarget = { testid: 'notifications-sound-toggle', labelKey: 'settings.notifications.sound' }
     const state = await readSwitchState(ctx.main, 'notifications-sound-toggle')
     if (!state) return { verdict: 'failed', code: 'TOGGLE_ROW_MISSING' }
+    // 拨动一次：UI 与 config 一致（相对当前态，不管起始是开是关）。
     const want = !state.checked
-    await clickSelector(ctx.main, '[data-testid="notifications-sound-toggle"] [role="switch"]', 15_000)
-    const uiOk = await waitForSwitchState(ctx.main, 'notifications-sound-toggle', want)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-sound-toggle"] [role="switch"]', 15_000)
+    const uiOk = await waitForSwitchState(ctx, soundTarget, want)
     const cfg = await waitForConfigKey(ctx, 'notificationSoundEnabled', want)
-    // 恢复为开。
-    await clickSelector(ctx.main, '[data-testid="notifications-sound-toggle"] [role="switch"]', 15_000)
-    const backUi = await waitForSwitchState(ctx.main, 'notifications-sound-toggle', true)
-    const backCfg = await waitForConfigKey(ctx, 'notificationSoundEnabled', true)
+    await shot(ctx, 'sound-toggle', 'flipped')
+    // 恢复为开（默认）：还在关就再拨一次并核对。
+    let backUi = true
+    let backCfg = { ok: true, observed: cfg.observed, raw: cfg.raw }
+    if (want === false) {
+      await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-sound-toggle"] [role="switch"]', 15_000)
+      backUi = await waitForSwitchState(ctx, soundTarget, true)
+      backCfg = await waitForConfigKey(ctx, 'notificationSoundEnabled', true)
+    }
     const passed = uiOk && cfg.ok && backUi && backCfg.ok
     return {
       verdict: passed ? 'passed' : 'failed',
@@ -1763,7 +2004,7 @@ async function runAppearance(ctx: RunContext): Promise<void> {
     // 依次选 小 / 大 / 特大 / 标准（最后回标准）。
     for (const preset of [UI_SIZE_PRESETS[0], UI_SIZE_PRESETS[2], UI_SIZE_PRESETS[3], UI_SIZE_PRESETS[1]]) {
       const label = requireKey(ctx.bundle, preset.key)
-      const clicked = await clickButtonByText(ctx.main, '[data-testid="appearance-ui-size"]', label)
+      const clicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size"]', label)
       if (!clicked) {
         return { verdict: 'failed', code: 'UI_SIZE_SEGMENT_MISSING', label }
       }
@@ -1804,10 +2045,10 @@ async function runAppearance(ctx: RunContext): Promise<void> {
     await evaluate(ctx.main, `(() => { void window.electronAPI?.menuZoomIn?.(); return true })()`)
     await sleep(1_200)
     const custom = await evaluate<{ segments_all_unchecked: boolean; custom_visible: boolean; custom_text: string | null }>(ctx.main, `(() => {
-      const container = document.querySelector('[data-testid="appearance-ui-size"]')
+      const container = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size"]')
       const buttons = container ? Array.from(container.querySelectorAll('button[role="radio"]')) : []
       const allUnchecked = buttons.length > 0 && buttons.every((b) => b.getAttribute('aria-checked') !== 'true')
-      const customEl = document.querySelector('[data-testid="appearance-ui-size-custom"]')
+      const customEl = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size-custom"]')
       const r = customEl ? customEl.getBoundingClientRect() : null
       return {
         segments_all_unchecked: allUnchecked,
@@ -1829,7 +2070,7 @@ async function runAppearance(ctx: RunContext): Promise<void> {
     await sleep(1_200)
     const standardLabel = requireKey(ctx.bundle, 'settings.appearance.uiSizeStandard')
     const standard = await evaluate<{ checked: boolean }>(ctx.main, `(() => {
-      const container = document.querySelector('[data-testid="appearance-ui-size"]')
+      const container = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size"]')
       const sel = container && container.querySelector('button[role="radio"][aria-checked="true"]')
       return { checked: Boolean(sel) && ((sel.textContent) || '').trim() === ${JSON.stringify(standardLabel)} }
     })()`)
@@ -1861,13 +2102,13 @@ async function runAbout(ctx: RunContext): Promise<void> {
     await openSettingsPage(ctx, 'about')
     const order = await evaluate<Array<string>>(ctx.main, `(() => {
       const ids = ['about-section-update', 'about-section-privacy', 'about-section-help', 'about-section-diagnostics']
-      return ids.filter((id) => document.querySelector('[data-testid="' + id + '"]'))
+      return ids.filter((id) => document.querySelector('[data-testid="settings-tab-surface"] [data-testid="' + id + '"]'))
     })()`)
     const orderOk = JSON.stringify(order) === JSON.stringify(['about-section-update', 'about-section-privacy', 'about-section-help', 'about-section-diagnostics'])
     const autoUpdate = await readSwitchState(ctx.main, 'about-auto-update-toggle')
     const autoUpdateCfg = readEffectiveConfig(ctx.instanceDir, 'autoUpdateEnabled')
     const autoUpdateOk = autoUpdate?.checked === true && autoUpdateCfg.effective === true
-    const reportPresent = await waitForVisible(ctx.main, '[data-testid="settings-about-report-problem"]', 10_000)
+    const reportPresent = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="settings-about-report-problem"]', 10_000)
     await shot(ctx, 'sections-and-auto-update', 'page')
     const passed = orderOk && autoUpdateOk && reportPresent
     return {
@@ -1883,16 +2124,16 @@ async function runAbout(ctx: RunContext): Promise<void> {
   })
 
   await runStep(ctx, 'diagnostics-toggle', 'USET-16', async () => {
-    const bodyBefore = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="about-diagnostics-body"]'))`)
+    const bodyBefore = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-body"]'))`)
     if (bodyBefore) return { verdict: 'failed', code: 'DIAGNOSTICS_NOT_COLLAPSED' }
-    await clickSelector(ctx.main, '[data-testid="about-diagnostics-toggle"]', 15_000)
-    const bodySeen = await waitForVisible(ctx.main, '[data-testid="about-diagnostics-body"]', 10_000)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-toggle"]', 15_000)
+    const bodySeen = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-body"]', 10_000)
     const facts = await evaluate<Record<string, boolean>>(ctx.main, `(() => {
-      const body = document.querySelector('[data-testid="about-diagnostics-body"]')
+      const body = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-body"]')
       if (!body) return {}
       const text = ((body.textContent) || '')
       const ids = ['diagnostics-version', 'diagnostics-build', 'diagnostics-system', 'diagnostics-connectivity', 'diagnostics-credential-store', 'diagnostics-diag-log-path']
-      const out: Record<string, boolean> = {}
+      const out = {}
       for (const id of ids) out[id] = Boolean(body.querySelector('[data-testid="' + id + '"]'))
       out.log_path_in_text = /\\.log|logs/.test(text)
       return out
@@ -1912,8 +2153,8 @@ async function runAbout(ctx: RunContext): Promise<void> {
 
   await runStep(ctx, 'deep-link-reveal', 'USET-16', async () => {
     // 先收起诊断信息、离开关于页（模拟普通状态），再派发旧深链事件。
-    const expanded = await evaluate<boolean>(ctx.main, `(() => document.querySelector('[data-testid="about-diagnostics-toggle"]')?.getAttribute('aria-expanded') === 'true')()`)
-    if (expanded) await clickSelector(ctx.main, '[data-testid="about-diagnostics-toggle"]', 10_000)
+    const expanded = await evaluate<boolean>(ctx.main, `(() => document.querySelector('[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-toggle"]')?.getAttribute('aria-expanded') === 'true')()`)
+    if (expanded) await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-toggle"]', 10_000)
     await openSettingsPage(ctx, 'profile')
     // 旧深链 = 全局设置事件带 subpage: 'diagnostics'（openSettingsTabAtom 归一化到 about + reveal 展开一次）。
     await evaluate(ctx.main, `(() => {
@@ -1921,8 +2162,8 @@ async function runAbout(ctx: RunContext): Promise<void> {
       return true
     })()`)
     await waitForVisible(ctx.main, US_SELECTORS.surfaceSubpage('about'), 30_000)
-    await waitForVisible(ctx.main, '[data-testid="about-section-update"]', 20_000)
-    const revealOk = await waitForVisible(ctx.main, '[data-testid="about-diagnostics-body"]', 15_000)
+    await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="about-section-update"]', 20_000)
+    const revealOk = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="about-diagnostics-body"]', 15_000)
     await shot(ctx, 'deep-link-reveal', 'landed-diagnostics')
     const passed = revealOk
     return {
@@ -1935,9 +2176,12 @@ async function runAbout(ctx: RunContext): Promise<void> {
 
 // ------------------------------------------------------------------ 段 I：i18n（USET-19）
 
-/** 语言 select 在「语言」行里（SettingsRow label=语言 → 控件里的按钮触发器）。 */
+/** 语言 select 在「语言」行里（SettingsRow label=当前语言的 Language 行 → 控件里的按钮触发器）。 */
 async function switchUiLanguage(ctx: RunContext, nativeName: string): Promise<{ clicked: boolean; ui_language: string | null }> {
-  const languageLabel = requireKey(ctx.bundle, 'settings.appearance.language')
+  // 行标签随当前 UI 语言变：现读 i18nextLng 并按它载 bundle（ctx.bundle 固定在启动语言）。
+  const currentLang = await readUiLanguage(ctx.main)
+  const currentBundle = currentLang ? loadLocaleBundle(defaultRepoRoot(), currentLang) : ctx.bundle
+  const languageLabel = localeRaw(currentBundle, 'settings.appearance.language') ?? ''
   const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
     const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
     if (!surface) return null
@@ -1979,7 +2223,7 @@ async function judgeNavRowsForLanguage(ctx: RunContext, language: string): Promi
   const targetBundle = loadLocaleBundle(defaultRepoRoot(), language)
   const rows = await readNavRows(ctx.main)
   const expected = POLO_NAV_IDS.map((id) => {
-    const labelKey = id === 'account-security' ? 'settings.accountSecurity.title' : `settings.${id}.title`
+    const labelKey = NAV_LOCALE_KEYS[id].labelKey
     const value = localeRaw(targetBundle, labelKey) ?? `(${labelKey} missing)`
     return { id, label: value }
   })
@@ -2028,26 +2272,23 @@ async function runI18n(ctx: RunContext): Promise<void> {
 // ------------------------------------------------------------------ 段 J：compact（USET-20）
 
 async function runCompact(ctx: RunContext): Promise<void> {
-  const savedBounds = await ctx.cdp.send<{ bounds: { left?: number; top?: number; width?: number; height?: number; windowState?: string } }>(
-    'Browser.getWindowForTarget',
-    { targetId: ctx.main.target.targetId },
-  ).catch(() => null)
+  // 基线视口（还原用）：Electron 的 CDP 不提供 Browser 域（getWindowForTarget wasn't found，
+  // 2026-12-20 实例 941 实测），窗口收窄/还原改用 Emulation.setDeviceMetricsOverride /
+  // clearDeviceMetricsOverride——matchMedia('(max-width: 767px)') 随覆盖翻转，等效触发
+  // SettingsTabContent 的 compact 分支；与卡的 Browser.setWindowBounds 偏离记入报告。
+  const baselineWidth = await evaluate<number>(ctx.main, 'window.innerWidth')
   await runStep(ctx, 'shrink-window', 'USET-20', async () => {
-    if (!savedBounds) return { verdict: 'not_run', code: 'WINDOW_BOUNDS_UNREADABLE', note: 'Browser.getWindowForTarget 读不到窗口，窗口尺寸步按环境跳过' }
     // 先在桌面宽度下打开设置页签（挂载时 drilled=false），再收窄——compact 单列才从列表开始。
     await openSettingsPage(ctx, 'notifications')
-    if (savedBounds.bounds.windowState && savedBounds.bounds.windowState !== 'normal') {
-      await ctx.cdp.send('Browser.setWindowBounds', { windowId: (await ctx.cdp.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId: ctx.main.target.targetId })).windowId, bounds: { windowState: 'normal' } })
-      await sleep(800)
-    }
-    const windowId = (await ctx.cdp.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId: ctx.main.target.targetId })).windowId
-    await ctx.cdp.send('Browser.setWindowBounds', { windowId, bounds: { width: 700, height: savedBounds.bounds.height ?? 900 } })
+    // 700 落在 compact 区间（641–767）：640 及以下触发全屏「窗口过窄」保护（WindowWidthGuard，
+    // max-width: 640px，冻结的 POO-41 面），compact 设置面看不见。
+    await ctx.cdp.send('Emulation.setDeviceMetricsOverride', { width: 700, height: 900, deviceScaleFactor: 0, mobile: false }, ctx.main.sessionId)
     await sleep(1_500)
     const facts = await evaluate<{ compact: boolean; content_absent: boolean; nav_present: boolean; detail_absent: boolean }>(ctx.main, `(() => {
       const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
       const content = document.querySelector(${JSON.stringify(US_SELECTORS.surfaceContent)})
-      const nav = document.querySelector('[data-testid="settings-item-notifications"]')
-      const detail = document.querySelector('[data-testid="notifications-desktop-toggle"]')
+      const nav = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="settings-item-notifications"]')
+      const detail = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"]')
       return {
         compact: Boolean(surface) && window.innerWidth < 768,
         content_absent: !content,
@@ -2062,16 +2303,16 @@ async function runCompact(ctx: RunContext): Promise<void> {
       code: passed ? undefined : !facts.compact ? 'WINDOW_NOT_NARROW' : !facts.content_absent ? 'CONTENT_COLUMN_STILL_PRESENT' : !facts.nav_present ? 'NAV_LIST_MISSING' : 'DETAIL_ALREADY_VISIBLE',
       inner_width: await evaluate<number>(ctx.main, 'window.innerWidth'),
       facts,
-      saved_bounds: savedBounds.bounds,
+      baseline_width: baselineWidth,
       note: '宽度 <768：设置变单列，只见导航列表（详情列不存在）',
     }
   })
 
   await runStep(ctx, 'drill-notifications', 'USET-20', async () => {
-    await clickSelector(ctx.main, '[data-testid="settings-item-notifications"]', 15_000)
-    const detailSeen = await waitForVisible(ctx.main, '[data-testid="notifications-desktop-toggle"]', 20_000)
+    await clickSelectorWithScroll(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="settings-item-notifications"]', 15_000)
+    const detailSeen = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"]', 20_000)
     const subpage = await evaluate<string | null>(ctx.main, `document.querySelector(${JSON.stringify(US_SELECTORS.surface)})?.getAttribute('data-subpage')`)
-    const backVisible = await waitForVisible(ctx.main, '[data-testid="settings-tab-back"]', 10_000)
+    const backVisible = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="settings-tab-back"]', 10_000)
     await shot(ctx, 'drill-notifications', 'detail')
     const passed = detailSeen && subpage === 'notifications' && backVisible
     return {
@@ -2083,9 +2324,9 @@ async function runCompact(ctx: RunContext): Promise<void> {
   })
 
   await runStep(ctx, 'back-to-list', 'USET-20', async () => {
-    await clickSelector(ctx.main, '[data-testid="settings-tab-back"]', 15_000)
-    const listSeen = await waitForVisible(ctx.main, '[data-testid="settings-item-notifications"]', 15_000)
-    const detailGone = await waitForVisible(ctx.main, '[data-testid="notifications-desktop-toggle"]', 6_000).then((v) => !v).catch(() => true)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="settings-tab-back"]', 15_000)
+    const listSeen = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="settings-item-notifications"]', 15_000)
+    const detailGone = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"]', 6_000).then((v) => !v).catch(() => true)
     await shot(ctx, 'back-to-list', 'list')
     const passed = listSeen && detailGone
     return {
@@ -2096,24 +2337,51 @@ async function runCompact(ctx: RunContext): Promise<void> {
   })
 
   await runStep(ctx, 'restore-window', 'USET-20', async () => {
-    if (!savedBounds) {
-      return { verdict: 'passed', restoration: '窗口尺寸未读过，跳过还原（无基线）' }
-    }
-    const windowId = (await ctx.cdp.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId: ctx.main.target.targetId })).windowId
-    const bounds: Record<string, number> = {}
-    if (savedBounds.bounds.width !== undefined) bounds.width = savedBounds.bounds.width
-    if (savedBounds.bounds.height !== undefined) bounds.height = savedBounds.bounds.height
-    if (savedBounds.bounds.left !== undefined) bounds.left = savedBounds.bounds.left
-    if (savedBounds.bounds.top !== undefined) bounds.top = savedBounds.bounds.top
-    await ctx.cdp.send('Browser.setWindowBounds', { windowId, bounds })
+    await ctx.cdp.send('Emulation.clearDeviceMetricsOverride', {}, ctx.main.sessionId)
     await sleep(1_200)
     const width = await evaluate<number>(ctx.main, 'window.innerWidth')
+    const restoredOk = Math.abs(width - baselineWidth) <= 40
     return {
-      verdict: 'passed',
-      restoration: `窗口还原到 ${savedBounds.bounds.width ?? '?'}x${savedBounds.bounds.height ?? '?'}`,
+      verdict: restoredOk ? 'passed' : 'failed',
+      code: restoredOk ? undefined : 'VIEWPORT_NOT_RESTORED',
+      restoration: `视口覆盖清除，宽度回到 ${width}（基线 ${baselineWidth}）`,
       inner_width_after: width,
     }
   })
+}
+
+/**
+ * 点确认框（ConfirmDialog）里的按钮：scoped 在指定 testid 对话框内，等它可见且
+ * elementFromPoint 不被遮挡再点；持续被遮挡时把顶层元素栈写进错误（归因证据）。
+ */
+async function clickDialogButton(ctx: RunContext, dialogTestId: string, which: 'action' | 'cancel'): Promise<void> {
+  const deadline = Date.now() + 15_000
+  let lastStack: string[] = []
+  for (;;) {
+    const found = await evaluate<{ x: number; y: number; covered: boolean; stack: string[] } | null>(ctx.main, `(() => {
+      const dlg = document.querySelector('[data-testid=${JSON.stringify(dialogTestId)}]')
+      if (!dlg) return null
+      const btn = dlg.querySelector('[data-testid="confirm-dialog-${which}"]')
+      if (!btn) return null
+      const r = btn.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return null
+      const x = r.x + r.width / 2
+      const y = r.y + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      const covered = !(hit === btn || btn.contains(hit))
+      const stack = document.elementsFromPoint(x, y).slice(0, 4).map((el) => el.tagName + '#' + ((el.getAttribute && el.getAttribute('data-testid')) || '') + '.' + String(el.className || '').split(' ').slice(0, 2).join('.'))
+      return { x, y, covered, stack }
+    })()`)
+    if (found && !found.covered) {
+      await clickAt(ctx.main, found.x, found.y)
+      return
+    }
+    if (found) lastStack = found.stack
+    if (Date.now() >= deadline) {
+      throw new LiveAdminError('DIALOG_BUTTON_COVERED', `确认框按钮持续不可点（${dialogTestId} / ${which}），顶层元素栈：${lastStack.join(' | ') || '(未读到)'}`, 1)
+    }
+    await sleep(400)
+  }
 }
 
 // ------------------------------------------------------------------ 段 K：general（USET-13、14、15）
@@ -2121,10 +2389,33 @@ async function runCompact(ctx: RunContext): Promise<void> {
 async function runGeneral(ctx: RunContext): Promise<void> {
   await runStep(ctx, 'proxy-dirty-guard', 'USET-13', async () => {
     await openSettingsPage(ctx, 'app')
+    // 预清理：上一轮失败可能留下脏草稿（guard 还挂着）——先「放弃修改」一次归到已保存值。
+    // 没有脏草稿时这次点击会直接切到外观页（guard 不拦），所以无论如何都要回通用页。
+    await clickNavRowRaw(ctx, 'appearance')
+    const residueDialog = await waitForVisible(ctx.main, '[data-testid="general-proxy-dirty-confirm"]', 4_000)
+    if (residueDialog) {
+      await clickDialogButton(ctx, 'general-proxy-dirty-confirm', 'action')
+      // 「放弃修改」后 guard 异步重放被拦的离开（导航到外观页）：等重放落地。
+      await waitFor(ctx.main, '重放离开落地（外观页）', 10_000, `(() => {
+        const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
+        return Boolean(surface) && surface.getAttribute('data-subpage') === 'appearance'
+      })()`, 400).catch(() => undefined)
+    }
+    await openSettingsPage(ctx, 'app')
     // 打开「使用代理」（开关翻起即表单 dirty）并往 HTTP 地址栏输入未保存内容。
     // 代理开关行没有 testid，按行标签（settings.network.httpProxy）定位。
     const proxyBefore = await readSwitchByLabel(ctx, 'settings.network.httpProxy')
-    if (!proxyBefore) return { verdict: 'failed', code: 'PROXY_TOGGLE_MISSING' }
+    if (!proxyBefore) {
+      const diag = await evaluate<{ subpage: string | null; row_labels: string[] }>(ctx.main, `(() => {
+        const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
+        const labels = Array.from(document.querySelectorAll('[data-layout="settings-row"]')).slice(0, 8).map((row) => {
+          const labelDiv = row.querySelector(':scope > div:first-child > div:first-child, :scope > label > div:first-child')
+          return labelDiv ? ((labelDiv.textContent) || '').trim().slice(0, 16) : null
+        })
+        return { subpage: surface ? surface.getAttribute('data-subpage') : null, row_labels: labels }
+      })()`)
+      return { verdict: 'failed', code: 'PROXY_TOGGLE_MISSING', diagnosis: diag }
+    }
     if (!proxyBefore.checked) {
       await clickAt(ctx.main, proxyBefore.x, proxyBefore.y)
       await sleep(800)
@@ -2152,12 +2443,28 @@ async function runGeneral(ctx: RunContext): Promise<void> {
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
     })()`)
     if (!httpRect) return { verdict: 'failed', code: 'PROXY_HTTP_INPUT_MISSING' }
-    await clickAt(ctx.main, httpRect.x, httpRect.y)
+    // 全选替换（el.focus + el.select + insertText；空输入框时等价于输入），避免残留值叠加。
+    const focused = await evaluate<boolean>(ctx.main, `(() => {
+      const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
+      if (!surface) return false
+      const wanted = ${JSON.stringify(httpLabel)}
+      const norm = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+      for (const lb of surface.querySelectorAll('label')) {
+        if (norm(lb) !== wanted) continue
+        const input = lb.htmlFor ? document.getElementById(lb.htmlFor) : null
+        if (!input) continue
+        input.focus()
+        if (typeof input.select === 'function') input.select()
+        return document.activeElement === input
+      }
+      return false
+    })()`)
+    if (!focused) throw new LiveAdminError('PROXY_HTTP_INPUT_MISSING', 'HTTP 代理输入框无法聚焦', 1)
     await ctx.main.cdp.send('Input.insertText', { text: 'http://127.0.0.1:9999' }, ctx.main.sessionId)
     await sleep(600)
     await shot(ctx, 'proxy-dirty-guard', 'dirty')
     // 点左侧「外观」→ 确认框。
-    await clickSelectorWithScroll(ctx.main, US_SELECTORS.navItem('appearance'), 15_000)
+    await clickNavRowRaw(ctx, 'appearance')
     const confirmShown = await waitForVisible(ctx.main, '[data-testid="general-proxy-dirty-confirm"]', 10_000)
     if (!confirmShown) {
       await shot(ctx, 'proxy-dirty-guard', 'confirm-missing')
@@ -2165,7 +2472,7 @@ async function runGeneral(ctx: RunContext): Promise<void> {
     }
     await shot(ctx, 'proxy-dirty-guard', 'confirm-open')
     // 「继续编辑」（cancelLabel）：留在通用页且输入还在。
-    await clickSelector(ctx.main, US_SELECTORS.confirmCancel, 10_000)
+    await clickDialogButton(ctx, 'general-proxy-dirty-confirm', 'cancel')
     await sleep(800)
     const stillApp = await evaluate<boolean>(ctx.main, `(() => {
       const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
@@ -2176,28 +2483,33 @@ async function runGeneral(ctx: RunContext): Promise<void> {
       if (!surface) return false
       return Array.from(surface.querySelectorAll('input')).some((i) => (i.value || '').includes('127.0.0.1:9999'))
     })()`)
-    // 再点「外观」→「放弃修改」（confirmLabel）：进入外观页。
-    await clickSelectorWithScroll(ctx.main, US_SELECTORS.navItem('appearance'), 15_000)
+    // 再点「外观」→「放弃修改」（confirmLabel）：进入外观页（重放导航异步落地，显式等）。
+    await clickNavRowRaw(ctx, 'appearance')
     await waitForVisible(ctx.main, '[data-testid="general-proxy-dirty-confirm"]', 10_000)
-    await clickSelector(ctx.main, US_SELECTORS.confirmAction, 10_000)
-    await sleep(800)
+    await clickDialogButton(ctx, 'general-proxy-dirty-confirm', 'action')
+    await waitFor(ctx.main, '放弃修改后落在外观页', 10_000, `(() => {
+      const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
+      return Boolean(surface) && surface.getAttribute('data-subpage') === 'appearance'
+    })()`, 400)
     const nowAppearance = await evaluate<boolean>(ctx.main, `(() => {
       const surface = document.querySelector(${JSON.stringify(US_SELECTORS.surface)})
       return Boolean(surface) && surface.getAttribute('data-subpage') === 'appearance'
     })()`)
-    // 回到通用页：代理是上次保存的值（未保存的改动丢了）。
-    await clickSettingsItem(ctx, 'app')
+    // 回到通用页（事件直达，避开导航点击）：代理是上次保存的值（未保存的改动丢了）。
+    await openSettingsPage(ctx, 'app')
     const proxyAfter = await readSwitchByLabel(ctx, 'settings.network.httpProxy')
+    const savedProxy = (readInstanceConfig(ctx.instanceDir)['networkProxy'] ?? null) as Record<string, unknown> | null
+    const savedEnabled = savedProxy?.['enabled'] === true
     await shot(ctx, 'proxy-dirty-guard', 'after-discard')
-    const passed = stillApp && inputKept && nowAppearance && proxyAfter !== null && proxyAfter.checked === proxyBefore.checked
+    const passed = stillApp && inputKept && nowAppearance && proxyAfter !== null && proxyAfter.checked === savedEnabled
     return {
       verdict: passed ? 'passed' : 'failed',
       code: passed ? undefined : !stillApp ? 'CONTINUE_EDIT_LEFT_PAGE' : !inputKept ? 'CONTINUE_EDIT_LOST_INPUT' : !nowAppearance ? 'DISCARD_DID_NOT_LEAVE' : 'PROXY_VALUE_NOT_REVERTED',
       stayed_on_app: stillApp,
       input_kept: inputKept,
       landed_on_appearance: nowAppearance,
-      proxy_enabled_before: proxyBefore.checked,
       proxy_enabled_after: proxyAfter?.checked ?? null,
+      saved_proxy_enabled: savedEnabled,
       note: '「继续编辑」留在本页且输入还在；「放弃修改」照常离开；回来后代理是上次保存的值',
     }
   })
@@ -2227,24 +2539,24 @@ async function runGeneral(ctx: RunContext): Promise<void> {
     await sleep(800)
     await openSettingsPage(ctx, 'conversation')
     const cmdLabel = requireKey(ctx.bundle, process.platform === 'darwin' ? 'settings.conversation.sendKeyCmdEnter' : 'settings.conversation.sendKeyCtrlEnter')
-    await clickButtonByText(ctx.main, '[data-testid="conversation-send-key"]', cmdLabel)
+    await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]', cmdLabel)
     await sleep(800)
     await openSettingsPage(ctx, 'notifications')
-    await clickSelector(ctx.main, '[data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
+    await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"] [role="switch"]', 15_000)
     await sleep(1_000)
     await openSettingsPage(ctx, 'permission-grants')
     const askLabel = requireKey(ctx.bundle, 'mode.ask')
-    await clickButtonByText(ctx.main, '[data-testid="permission-mode-default"]', askLabel)
+    await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]', askLabel)
     await sleep(1_000)
     // 通用页 → 恢复默认设置 → 确认框 → 确认。
     await openSettingsPage(ctx, 'app')
     const prefsBeforeReset = readPreferencesFile(ctx.instanceDir)
     const languageBeforeReset = await readUiLanguage(ctx.main)
-    await clickSelectorWithScroll(ctx.main, '[data-testid="general-reset-defaults"]', 15_000)
+    await clickSelectorWithScroll(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="general-reset-defaults"]', 15_000)
     const confirmShown = await waitForVisible(ctx.main, '[data-testid="general-reset-confirm"]', 10_000)
     if (!confirmShown) return { verdict: 'failed', code: 'RESET_CONFIRM_MISSING' }
     await shot(ctx, 'reset-defaults', 'confirm-open')
-    await clickSelector(ctx.main, US_SELECTORS.confirmAction, 15_000)
+    await clickDialogButton(ctx, 'general-reset-confirm', 'action')
     // 「已恢复默认设置。」提示（sonner toast）。
     const resetDoneText = requireKey(ctx.bundle, 'settings.general.resetDone')
     const toastHit = await waitForToastFragment(ctx.main, resetDoneText, 10_000).catch(() => ({ hit: null as string | null, toasts: [] }))
@@ -2290,7 +2602,7 @@ async function runGeneral(ctx: RunContext): Promise<void> {
 
   await runStep(ctx, 'launch-at-login', 'USET-15', async () => {
     await openSettingsPage(ctx, 'app')
-    const present = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="general-launch-at-login"]'))`)
+    const present = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector('[data-testid="settings-tab-surface"] [data-testid="general-launch-at-login"]'))`)
     // 本构建不是安装版：这一行不应出现 → 按卡记 not_applicable_on_this_build。
     if (!present) {
       return { verdict: 'not_applicable_on_this_build', note: '开发构建（非安装版）不显示「开机自动启动」行——期望行为，记 not_applicable_on_this_build；安装版的面由打包验收覆盖' }
