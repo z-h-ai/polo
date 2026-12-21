@@ -20,7 +20,7 @@ const NavButton = forwardRef<HTMLButtonElement, NavButtonProps>(
       type="button"
       disabled={disabled}
       className={cn(
-        'h-7 w-7 flex items-center justify-center rounded-[6px]',
+        'h-7 w-7 flex items-center justify-center rounded-md',
         'hover:bg-foreground/5 focus:outline-none focus-visible:ring-0',
         'disabled:opacity-30 disabled:pointer-events-none',
         'transition-colors duration-100',
@@ -259,7 +259,7 @@ export function BrowserControls({
           placeholder={t('browser.urlPlaceholder')}
           title={typeof navigationHint === 'string' ? navigationHint : undefined}
           className={cn(
-            'w-full rounded-[8px] bg-transparent px-3 pl-8 text-[14px] text-foreground/70 outline-none transition-all',
+            'w-full rounded-lg bg-transparent px-3 pl-8 text-[14px] text-foreground/70 outline-none transition-all',
             compact ? 'h-[28px]' : 'h-[30px]',
             !safeThemeColor && (isFocused
               ? 'bg-background border border-transparent shadow-minimal'
@@ -286,7 +286,7 @@ export function BrowserControls({
           <div
             role="alert"
             className={cn(
-              'pointer-events-none absolute inset-0 flex items-center rounded-[8px] pl-8 pr-3 text-xs',
+              'pointer-events-none absolute inset-0 flex items-center rounded-lg pl-8 pr-3 text-xs',
               safeThemeColor ? '' : 'bg-background border border-destructive/40',
             )}
             style={safeThemeColor ? { backgroundColor: safeThemeColor } : undefined}

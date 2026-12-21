@@ -63,6 +63,13 @@ const SCENES = {
   conversation: 'assistant-conversation',
   'conversation-streaming': 'assistant-conversation-streaming',
   'session-list': 'assistant-session-list',
+  // POO-452 B2 U1 闸门：六个回复内容块件。
+  'genui-card': 'genui-card',
+  'genui-app-card': 'genui-app-card',
+  'genui-chart': 'genui-chart',
+  'image-card-stack': 'image-card-stack',
+  'distill-suggestion-card': 'distill-suggestion-card',
+  'chat-transfer-row': 'chat-transfer-row',
 }
 
 /**
@@ -80,6 +87,12 @@ const SCENE_READY_SELECTOR = {
   conversation: null,
   'conversation-streaming': null,
   'session-list': null,
+  'genui-card': null,
+  'genui-app-card': null,
+  'genui-chart': null,
+  'image-card-stack': null,
+  'distill-suggestion-card': null,
+  'chat-transfer-row': null,
 }
 
 function parseArgs(argv) {

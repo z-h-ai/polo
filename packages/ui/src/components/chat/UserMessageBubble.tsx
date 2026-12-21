@@ -44,7 +44,7 @@ function isEditRequestBadge(badge: ContentBadge): boolean {
 function EditRequestBadge({ badge }: { badge: ContentBadge }) {
   const displayLabel = badge.collapsedLabel || badge.label
   return (
-    <span className="inline-flex items-center h-[28px] px-2.5 rounded-[8px] bg-background shadow-minimal text-[14px] text-muted-foreground">
+    <span className="inline-flex items-center h-[28px] px-2.5 rounded-lg bg-background shadow-minimal text-[14px] text-muted-foreground">
       {displayLabel}
     </span>
   )
@@ -85,7 +85,7 @@ function InlineBadge({
       data-state={invalidSkillMention?.state}
       title={invalidSkillMention?.title}
       className={cn(
-        "inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-[5px] bg-background shadow-minimal text-[14px] align-middle",
+        "inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-md bg-background shadow-minimal text-[14px] align-middle",
         invalidSkillMention && "border border-destructive/30"
       )}
       style={{ verticalAlign: 'middle', transform: 'translateY(-1px)' }}
@@ -94,11 +94,11 @@ function InlineBadge({
         <img
           src={badge.iconDataUrl}
           alt=""
-          className="h-[12px] w-[12px] rounded-[2px] shrink-0"
+          className="h-[12px] w-[12px] rounded-xs shrink-0"
         />
       ) : (
         <span className={cn(
-          "h-[12px] w-[12px] rounded-[2px] bg-foreground/5 flex items-center justify-center shrink-0 text-[14px]",
+          "h-[12px] w-[12px] rounded-xs bg-foreground/5 flex items-center justify-center shrink-0 text-[14px]",
           invalidSkillMention ? "text-destructive/70" : "text-foreground/50"
         )}>
           {badge.type === 'skill' ? SKILL_ICON_TEXT : badge.type === 'context' ? CONTEXT_ICON_TEXT : SOURCE_ICON_TEXT}
@@ -129,10 +129,10 @@ function CommandBadge({ badge }: { badge: ContentBadge }) {
   const displayLabel = isKnownCompact ? t('commands.compactBadge') : badge.label
   return (
     <span
-      className="inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-[5px] bg-background shadow-minimal text-[14px] align-middle"
+      className="inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-md bg-background shadow-minimal text-[14px] align-middle"
       style={{ verticalAlign: 'middle', transform: 'translateY(-1px)' }}
     >
-      <span className="h-[12px] w-[12px] rounded-[2px] bg-foreground/5 flex items-center justify-center text-foreground/50 shrink-0 text-[14px] font-medium">
+      <span className="h-[12px] w-[12px] rounded-xs bg-foreground/5 flex items-center justify-center text-foreground/50 shrink-0 text-[14px] font-medium">
         {COMMAND_ICON_TEXT}
       </span>
       <span className="truncate max-w-[200px]">{displayLabel}</span>
@@ -151,11 +151,11 @@ function ContextBadge({ badge }: { badge: ContentBadge }) {
 
   return (
     <span
-      className="inline-flex items-center gap-1 h-[22px] px-1.5 mr-1 rounded-[5px] bg-background shadow-minimal text-[14px] align-middle"
+      className="inline-flex items-center gap-1 h-[22px] px-1.5 mr-1 rounded-md bg-background shadow-minimal text-[14px] align-middle"
       style={{ verticalAlign: 'middle', transform: 'translateY(-1px)' }}
       title={t('chat.contextBadge')}
     >
-      <span className="h-[12px] w-[12px] rounded-[2px] bg-foreground/5 flex items-center justify-center text-foreground/50 shrink-0 text-[14px]">
+      <span className="h-[12px] w-[12px] rounded-xs bg-foreground/5 flex items-center justify-center text-foreground/50 shrink-0 text-[14px]">
         {CONTEXT_ICON_TEXT}
       </span>
       <span className="truncate max-w-[200px] text-muted-foreground">{displayLabel}</span>
@@ -229,7 +229,7 @@ function InlineFileBadge({
       role={isClickable ? 'button' : undefined}
       onClick={() => isClickable && onFileClick!(badge.filePath!)}
       className={cn(
-        "inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-[5px] bg-background shadow-minimal text-[14px] align-middle",
+        "inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-md bg-background shadow-minimal text-[14px] align-middle",
         isClickable && "hover:bg-foreground/5 transition-colors cursor-pointer"
       )}
       style={{ verticalAlign: 'middle', transform: 'translateY(-1px)' }}
@@ -582,8 +582,8 @@ export function UserMessageBubble({
                   /* POO-330 (D2) FOLDER: folder icon + name + gray
                      「N 个文件 · X MB」 (design q4-a) — the third attachment
                      branch, no preview, no click target. */
-                  <div className="flex items-center gap-2.5 rounded-[8px] bg-user-message-bubble pl-1.5 pr-3 py-1.5">
-                    <div className="h-11 w-8 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-2.5 rounded-lg bg-user-message-bubble pl-1.5 pr-3 py-1.5">
+                    <div className="h-11 w-8 rounded-md overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
                       <FolderAttachmentIcon className="h-5 w-5" />
                     </div>
                     <div className="flex flex-col min-w-0 max-w-[120px]">
@@ -599,7 +599,7 @@ export function UserMessageBubble({
                   </div>
                 ) : isImage ? (
                   /* IMAGE: Square thumbnail only */
-                  <div className="h-14 w-14 rounded-[8px] overflow-hidden bg-background shadow-minimal">
+                  <div className="h-14 w-14 rounded-lg overflow-hidden bg-background shadow-minimal">
                     {hasThumbnail ? (
                       <img
                         src={`data:image/png;base64,${att.thumbnailBase64}`}
@@ -614,8 +614,8 @@ export function UserMessageBubble({
                   </div>
                 ) : (
                   /* DOCUMENT: Bubble with thumbnail/icon + 2-line text */
-                  <div className="flex items-center gap-2.5 rounded-[8px] bg-user-message-bubble pl-1.5 pr-3 py-1.5">
-                    <div className="h-11 w-8 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-2.5 rounded-lg bg-user-message-bubble pl-1.5 pr-3 py-1.5">
+                    <div className="h-11 w-8 rounded-md overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
                       {hasThumbnail ? (
                         <img
                           src={`data:image/png;base64,${att.thumbnailBase64}`}
@@ -658,7 +658,7 @@ export function UserMessageBubble({
           (#616 follow-up). */}
       <div
         className={cn(
-          "max-w-[80%] bg-user-message-bubble rounded-[16px] break-words min-w-0 select-text [&_p]:m-0",
+          "max-w-[80%] bg-user-message-bubble rounded-2xl break-words min-w-0 select-text [&_p]:m-0",
           compactMode ? "px-4 py-2" : "px-5 py-3.5"
         )}
       >

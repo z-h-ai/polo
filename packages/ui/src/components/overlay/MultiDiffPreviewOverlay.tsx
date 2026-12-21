@@ -343,17 +343,18 @@ export function MultiDiffPreviewOverlay({
             {fileSections.map((section) => (
               <div key={section.key} className="flex flex-col gap-4">
                 {section.changes.map((change) => (
+                  /* POO-452 B2 (D1): 内联 borderRadius: 12 移除，rounded-xl 刻度类已在本体上 */
                   <div
                     key={change.id}
                     ref={(el) => setChangeRef(change.id, el)}
                     className="rounded-xl overflow-hidden bg-background shadow-minimal"
-                    style={{ minHeight: change.error ? undefined : 200, borderRadius: 12 }}
+                    style={{ minHeight: change.error ? undefined : 200 }}
                   >
                     {change.error ? (
                       // Errored change — tinted error banner
                       <div className="px-4 py-4">
                         <div
-                          className="flex items-start gap-3 px-4 py-3 rounded-[8px] bg-[color-mix(in_oklab,var(--destructive)_5%,var(--background))] shadow-tinted"
+                          className="flex items-start gap-3 px-4 py-3 rounded-lg bg-[color-mix(in_oklab,var(--destructive)_5%,var(--background))] shadow-tinted"
                           style={{ '--shadow-color': 'var(--destructive-rgb)' } as React.CSSProperties}
                         >
                           <X className="w-4 h-4 text-destructive shrink-0 mt-0.5" />

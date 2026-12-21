@@ -234,3 +234,66 @@ build.py --check，全 exit 0），两边界复查均转 current。
   DEV-18 输入框「拖入 Skill 压缩包」提示、文件夹「单击展开、双击打开」提示。
 - 不在「渲染层展示标签」内、不动：`ChatDisplay.tsx:469` 等处 `formatElapsed`
   的 `45s`/`1:02` 数字时长格式（修正节实际改清单未含，非文案标签）。
+
+## U1 · 回复内容（2026-12-21）与闸门出图
+
+**改动**：packages/ui 批内 51 个文件 162 处 `rounded-[Npx]` → 刻度类（D1 映射，
+含方位变体 rounded-l/r-[6px]→l/r-md、rounded-t-[16px]→t-2xl）；GenUiChart:268
+内联 `borderRadius: 8` → recharts `Tooltip wrapperClassName="rounded-lg"`（recharts 3
+把 Tooltip props 整包透传 DefaultTooltipContent，wrapperClassName 落在可见内容盒）；
+PreviewOverlay:206 内联 16 → `rounded-2xl` 类、MultiDiffPreviewOverlay:350 内联 12
+移除（rounded-xl 已在本体）；ImageCardStack:179 `shadow-[1px_3px_8px_…]` →
+`shadow-thin`；双线 3 处去描边类（GenUICard:751/948 去 `border
+border-foreground/[0.06]`、ElementReferenceChips:55 去 `border border-border`，
+均保留 shadow-minimal 细线）；office 两处注入 CSS（OfficeDocxContent/OfficePptxContent）
+真阴影退 `0 0 0 1px rgba(var(--foreground-rgb), 0.06)` + 纸面 `#ffffff` →
+`var(--surface)`；守卫测试 ×2 落地（app-shell 与 U/chat __tests__，renderer 侧带
+U2–U5 逐单元收缩豁免表 + 表内文件必须仍带任意值的反向检查；排除 `__tests__`
+自身与 EmptyStateHint；范围外 annotations/lazy 两文件不扫）；eslint 例外表移除
+ImageCardStack。TurnCard 容器（:2630 rounded-lg）未动，quiet-paper-face 契约
+测试过（364 pass 含全目录）。
+
+**偏差（与 Plan/修正节不符处）**：
+1. `BrowserControls.tsx` 未移出 eslint 例外表——修正节称「已过期」不准：该文件
+   :272 有内联 boxShadow，但是地址栏聚焦环（`0 0 0 1.5px var(--tb-focus-ring)`，
+   工具栏专属令牌），非卡片阴影；换 shadow-minimal 会改聚焦反馈颜色与宽度，
+   超出「只去真阴影」范围，故保留例外并在注释里写明。
+2. `ElementReferenceChips.tsx` 归属：修正节把它的双线（:55）与 GenUICard 并列，
+   未写单元；按内容块件归 U1 一并处理。
+
+**e2e 签名（修正节必改 4）**：apps-refactor-lib.ts:2153 GenUICard 容器签名
+`rounded-[8px]` → `rounded-lg`，并加 `bg-surface` 排除（TurnCard 回复卡容器同签名，
+不排除则每轮多计 1）；:2057 接口注释与 journeys/README.md:166/169/175 同步。
+内联卡基数不变（仅剔除回复卡本体）；apps-refactor.test.ts 132 pass（差值断言
+用夹具读数，不受基数影响）。重跑清单按修正节，全量泳道/electron:build 留给
+编排方统一跑（本单元只跑 lib 纯函数单测）。
+
+**闸门出图（after-u1-b2/，1440×900，10 场景 × 浅深共 20 张，逐张目检全过）**：
+
+- 对话页 3 场景 + 流式（conversation / chat-turn-card / chat-turn-card-tasks /
+  conversation-streaming 浅深）：回复白卡（暗面抬亮）+ 一条细边无阴影，圆角在
+  刻度上；卡内代码块/页脚/徽章无叠影；用户气泡不变；流式态末行渐隐为流式
+  预览语义（正常态无）。UIO2-01/02/09 基础面成立。
+- **「白底叠白底」重点核查**：GenUICard secondary 按钮（双线去除后只剩
+  shadow-minimal 细线）、ChatTransferRow 两行、DistillSuggestionCard 条目行、
+  GenUI 图例 chips——浅深两态全部靠细线分得开，无叠白（深色靠抬亮面 + 细边）。
+- genui-card 浅深：stat-card/alert/progress/action-buttons 四块型平涂细边正常；
+  按钮 fixture 无 sessionId 呈禁用态（场景注释已写明）。
+- genui-chart 浅深：双系列柱图 + 图例 chips 正常（tooltip 悬停态截图取不到，
+  wrapperClassName=rounded-lg 经类型检查与 recharts 3 透传源码核实）。
+- genui-app-card 浅深：只有头部门可见——`<webview>` 是 Electron 专属元素，
+  无头 Chrome 不渲染画布（320px 体区不出现）；卡片门/头部门细边圆角已可核，
+  应用画布本体留 electron:build/真机验收（与 confirmation.md 既有「隔离实例
+  验收」清单同类）。
+- image-card-stack 浅深：堆叠卡 + 细线边正常（shadow-thin 落地）；场景容器需
+  显式高度（首版塌成条，已加 h-[360px] 重出）。
+- distill-suggestion-card 浅深：条目行/主按钮/全选行细边正常。
+- chat-transfer-row 浅深：awaiting_user 决策行 + done 上传行细线可辨。
+- 已知既有现象（非回归，before-b2 同条件一致）：深色会话图代码区右侧渐隐
+  （Shiki 高亮缺失 + 暗色代码渲染既有表现）；视口底部灰带（capture 工具侧）。
+
+**再生与验证**：scenes.tsx 加 6 场景后哈希更新 + adopt.py --update + 七步链全
+exit 0（基线 44 场景）；`bun run typecheck:all` exit 0；`bun run lint` exit 0；
+i18n 三项 OK；定向测试：chat 364 / markdown 225 / overlay 11 / office 22
+（6 isolated + guard）/ renderer chat 5 / apps-refactor lib 132 / 守卫 ×2
+（ui 侧 2 pass、app-shell 侧 2 pass 89 断言）/ source-baseline tsc exit 0。
