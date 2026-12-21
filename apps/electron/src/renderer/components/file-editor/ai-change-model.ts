@@ -28,11 +28,13 @@ import type { FileEditChangeRecord, FileEditChangeSet, FileEditOp } from '@polo-
  * Whether the record can be inverted at all. `truncated` records lost part of
  * the before/after text (≤500 chars) — the inverse would write a PARTIAL
  * string back, so they are refused (the UI disables the row). A set-style
- * record without any styleBefore field has nothing to restore to.
+ * record without any styleBefore field has nothing to restore to. A PURE
+ * deletion (empty after) has no find text for its inverse — the engine would
+ * answer `unsupported`, so the row is refused up front (P2 review).
  */
 export function canInvertChangeRecord(record: FileEditChangeRecord): boolean {
   if (record.truncated) return false
-  if (record.op === 'replace-text') return true
+  if (record.op === 'replace-text') return record.after.length > 0
   if (record.op === 'set-value') return true
   // set-style: restore needs at least one captured prior style field.
   return !!record.styleBefore && Object.keys(record.styleBefore).length > 0
@@ -71,11 +73,13 @@ export function inverseOf(record: FileEditChangeRecord): FileEditOp | null {
       }
     }
     case 'set-value':
-      // before is the literal prior cell value (string form); the engine
-      // coerces it back onto the cell.
+      // P2 (撤销保真): valueBefore carries the engine's ORIGINAL cell value
+      // WITH its JSON type — an inverse built from `before` alone would turn
+      // a number/boolean cell into text (downstream formulas break). Absent
+      // on pre-fix records: fall back to the string form.
       return {
         anchor: record.anchor,
-        set: { value: record.before },
+        set: { value: record.valueBefore !== undefined ? record.valueBefore : record.before },
       }
   }
 }

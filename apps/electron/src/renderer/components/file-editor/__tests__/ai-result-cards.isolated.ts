@@ -368,4 +368,20 @@ describe('POO-450 U9 AiAskCard + AiFailureCard', () => {
     fireEvent.click(getByTestId('file-editor-ai-failed-retry'))
     expect(retried).toBe(1)
   })
+
+  it('P2: the failure card says WHY when the event carries a reason', () => {
+    const cases: Array<[string | undefined, string]> = [
+      ['not_the_named_file', 'fileEditor.failed.reason.notNamed'],
+      ['grant-required', 'fileEditor.failed.reason.grantRequired'],
+      ['policy_forbidden', 'fileEditor.failed.reason.managersOnly'],
+      ['lease-timeout', 'fileEditor.failed.reason.leaseTimeout'],
+      [undefined, 'fileEditor.failed.body'],
+      ['refused:out-of-scope', 'fileEditor.failed.body'],
+    ]
+    for (const [reason, label] of cases) {
+      const { getByTestId, unmount } = render(createElement(AiFailureCard, { onRetry: () => {}, reason }))
+      expect(getByTestId('file-editor-ai-failed-card').textContent).toContain(label)
+      unmount()
+    }
+  })
 })

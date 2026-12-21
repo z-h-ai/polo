@@ -429,15 +429,32 @@ def _pptx_set_style(
 # DOCX
 # ------------------------------------------------------------------ #
 
+def _header_content_key(part: Any) -> str:
+    """POO-450 review P3: a CONTENT key for header/footer dedup.
+
+    `section.header` returns a fresh proxy object per access, so `id(part)`
+    never matched across sections — the same physical header part linked from
+    two sectPr entries was yielded twice. The part's serialized story text is
+    stable regardless of proxy identity; the paragraph number is only a UI
+    hint (never used for locating), so identical content yielding once is the
+    intended "same content reachable twice" dedup."""
+    lines: list[str] = [paragraph.text for paragraph in part.paragraphs]
+    for table in getattr(part, "tables", ()) or ():
+        for row in table.rows:
+            for cell in row.cells:
+                lines.append(cell.text)
+    return "\n".join(lines)
+
+
 def iter_docx_paragraphs(doc: Any):
     """Yield (paragraph, number) for body, table cells and headers/footers.
 
     Dedup only where the same content is reachable twice: merged cells
     (compared with `is` while the proxies are pinned by the traversal — lxml
     element proxies are transient, `id()` is NOT stable) and header/footer
-    parts inherited by later sections (`is_linked_to_previous`). The 1-based
-    number is a stable hint for the UI's 「第 N 段」 label — never used for
-    locating."""
+    parts shared by later sections (deduped by CONTENT key — proxy `id()` is
+    not stable across `section.header` accesses either). The 1-based number
+    is a stable hint for the UI's 「第 N 段」 label — never used for locating."""
     counter = 0
 
     def numbered(paragraph: Any):
@@ -459,14 +476,15 @@ def iter_docx_paragraphs(doc: Any):
         yield numbered(paragraph)
     for table in doc.tables:
         yield from table_paragraphs(table)
-    seen_parts: set[int] = set()
+    seen_parts: set[str] = set()
     for section in doc.sections:
         for part in (section.header, section.footer):
             if part is None or part.is_linked_to_previous:
                 continue
-            if id(part) in seen_parts:
+            key = _header_content_key(part)
+            if key in seen_parts:
                 continue
-            seen_parts.add(id(part))
+            seen_parts.add(key)
             for paragraph in part.paragraphs:
                 yield numbered(paragraph)
             for table in getattr(part, "tables", ()) or ():

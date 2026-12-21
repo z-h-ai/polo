@@ -55,12 +55,14 @@ describe('POO-450 U9 inverseOf (mechanism 3/5)', () => {
     })
   })
 
-  it('the inverse of a pure deletion is an insertion (no find)', () => {
-    const op = inverseOf(record({ before: '附注', after: '' }))
-    expect(op).toEqual({
-      anchor: { kind: 'pptx', slideIndex: 2, shapeId: 'shape-9' },
-      set: { text: '附注' },
-    })
+  it('a pure deletion is NOT invertible (its insertion would carry no find — the engine refuses it)', () => {
+    // P2 review (撤销保真): the inverse of after==='' has no find text, the
+    // engine answers unsupported — the row must be refused up front.
+    const pureDeletion = record({ before: '附注', after: '' })
+    expect(canInvertChangeRecord(pureDeletion)).toBe(false)
+    expect(inverseOf(pureDeletion)).toBeNull()
+    // A replace (non-empty after) stays invertible.
+    expect(canInvertChangeRecord(record({ before: '附注', after: '标题' }))).toBe(true)
   })
 
   it('set-style restores styleBefore (docx anchors keep a find hint)', () => {
@@ -85,6 +87,43 @@ describe('POO-450 U9 inverseOf (mechanism 3/5)', () => {
       anchor: { kind: 'pptx', slideIndex: 2, shapeId: 'shape-9' },
       set: { color: '#888888' },
     })
+  })
+
+  it('P2 (撤销保真): valueBefore restores the cell value WITH its JSON type', () => {
+    // A number cell undone from the display string alone would turn the
+    // cell into TEXT (downstream formulas break) — the engine's original
+    // value rides valueBefore and is restored verbatim.
+    const op = inverseOf(record({
+      op: 'set-value',
+      anchor: { kind: 'xlsx', sheetName: '预算', range: 'B3' },
+      before: '12',
+      after: '1.2万',
+      locate: { sheetName: '预算', cell: 'B3' },
+      valueBefore: 12,
+    }))
+    expect(op).toEqual({
+      anchor: { kind: 'xlsx', sheetName: '预算', range: 'B3' },
+      set: { value: 12 },
+    })
+    // Boolean cells too.
+    const flag = inverseOf(record({
+      op: 'set-value',
+      anchor: { kind: 'xlsx', sheetName: '预算', range: 'C1' },
+      before: 'TRUE',
+      after: 'FALSE',
+      locate: { sheetName: '预算', cell: 'C1' },
+      valueBefore: true,
+    }))
+    expect((flag as { set: { value: unknown } }).set.value).toBe(true)
+    // Pre-fix records (no valueBefore) fall back to the string form.
+    const legacy = inverseOf(record({
+      op: 'set-value',
+      anchor: { kind: 'xlsx', sheetName: '预算', range: 'B3' },
+      before: '12',
+      after: '1.2万',
+      locate: { sheetName: '预算', cell: 'B3' },
+    }))
+    expect((legacy as { set: { value: unknown } }).set.value).toBe('12')
   })
 
   it('set-value restores the literal before value', () => {

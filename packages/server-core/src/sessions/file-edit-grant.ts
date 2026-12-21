@@ -385,6 +385,9 @@ export interface FileEditAtToolFacadeInput {
     toolUseId: string
     path: string
     status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'
+    /** POO-450 review P2: WHY blocked/failed — the renderer's failure card
+     * maps it to the specific copy (非点名文件/需位置授权/仅管理员可改). */
+    reason?: string
     changes?: FileEditChangeRecord[]
     notDone?: import('@polo-ai/shared/protocol').FileEditNotDone[]
     note?: string
@@ -536,7 +539,7 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
       const verdict = checkFileEditNamedFile(sessionId, req.file, turn.turnGeneration)
       if (!verdict.ok) {
         const outcome: FileEditAtOutcome = { status: 'blocked', reason: verdict.reason, detail: verdict.detail }
-        emitFileEditEvent({ toolUseId: req.toolUseId, path: req.file, status: 'blocked', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+        emitFileEditEvent({ toolUseId: req.toolUseId, path: req.file, status: 'blocked', reason: verdict.reason, ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
         return outcome
       }
       const { grant, realPath } = verdict
@@ -544,7 +547,7 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
       // ② the per-turn write-policy verdict (managers-policy member).
       if (!turn.projectFilesWritable) {
         const outcome: FileEditAtOutcome = { status: 'blocked', reason: 'policy_forbidden', detail: 'this project only allows managers to edit files' }
-        emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'blocked', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+        emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'blocked', reason: 'policy_forbidden', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
         return outcome
       }
 
@@ -591,14 +594,14 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
         const described = await describeFile(realPath, toolCtx)
         if (described.writeScope === 'blocked') {
           const outcome: FileEditAtOutcome = { status: 'failed', reason: 'refused:out-of-scope', detail: 'the file is not writable from this session' }
-          emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+          emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', reason: 'refused:out-of-scope', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
           return outcome
         }
         if (described.writeScope === 'external') {
           const grantState = await checkWriteGrantFor(realPath, toolCtx)
           if (grantState.required && !grantState.granted) {
             const outcome: FileEditAtOutcome = { status: 'blocked', reason: 'grant-required', detail: 'the file is outside the session territory and needs the user\'s location approval' }
-            emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'blocked', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+            emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'blocked', reason: 'grant-required', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
             return outcome
           }
         }
@@ -611,7 +614,7 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
         } catch (error) {
           input.logger?.warn?.('[file-edit] fork clone failed:', error instanceof Error ? error.message : String(error))
           const outcome: FileEditAtOutcome = { status: 'failed', reason: 'fork-failed', detail: error instanceof Error ? error.message : String(error) }
-          emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
+          emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', reason: 'fork-failed', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
           return outcome
         }
       }
@@ -720,6 +723,7 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
         toolUseId: req.toolUseId,
         path: targetPath,
         status: outcome.status === 'blocked' ? 'blocked' : 'failed',
+        ...(outcome.status === 'blocked' || outcome.status === 'failed' ? { reason: outcome.reason } : {}),
         ...(req.note !== undefined ? { note: req.note } : {}),
         ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}),
         ...(forkedPath !== undefined ? { forkedPath } : {}),

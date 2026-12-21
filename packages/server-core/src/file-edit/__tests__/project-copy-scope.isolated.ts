@@ -190,3 +190,23 @@ bunDescribe('write scope does not inherit the classifier fail-open (POO-450 revi
     expect(scope).toEqual({ scope: 'blocked', reason: 'classifier-restricted' })
   })
 })
+
+bunDescribe('tmpdir/home territory comparison resolves symlinks (POO-450 review 漏派)', () => {
+  it('a file inside the OS tempdir is own through BOTH path shapes (/var vs /private/var)', async () => {
+    const tempFile = join(tmpdir(), `.polo450-tmp-shape-${process.pid}-${Date.now()}.md`)
+    writeFileSync(tempFile, 'temp\n', 'utf-8')
+    try {
+      // Unresolved shape (macOS: /var/folders/…): compared against a
+      // RESOLVED tmpdir root it used to fall outside its own territory.
+      expect(resolveWriteScope(tempFile, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
+      // Real shape (/private/var/folders/…): the territory roots must be
+      // resolved the same way or this judged out-of-scope of ITSELF.
+      const { realpathSync } = await import('fs')
+      const real = realpathSync.native(tempFile)
+      expect(real).not.toBe(tempFile) // only meaningful where /var is a symlink
+      expect(resolveWriteScope(real, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
+    } finally {
+      rmSync(tempFile, { force: true })
+    }
+  })
+})

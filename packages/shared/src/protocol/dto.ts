@@ -472,7 +472,10 @@ export type SessionEvent =
   //      JSONL; the durable chat record is the tool_start/tool_result pair.
   //   3. `path` is the REALPATH — the tool refuses anything but the turn's
   //      named file, so the renderer keys dispatch by it.
-  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string }
+  //   4. POO-450 review P2: `reason` rides blocked/failed events so the
+  //      failure card can say WHY (非点名文件 / 需位置授权 / 仅管理员可改 /
+  //      lease-timeout); applied/partial/deferred carry none.
+  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; reason?: string; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string }
   // POO-450 (interface D): the assistant asks the sidebar to open a file
   // (`open_file_in_sidebar`, and the forkOnWrite "另出一份" hand-off). The
   // renderer routes it to the existing `browserArea.openFile`. TRANSIENT UI

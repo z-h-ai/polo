@@ -22,6 +22,9 @@ export interface FileEditResultEvent {
   /** Realpath — the tool refuses anything but the named file, so this IS the key. */
   path: string
   status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'
+  /** P2: WHY blocked/failed — the failure card maps it to the specific copy
+   * (非点名文件 / 需位置授权 / 仅管理员可改 / lease-timeout). */
+  reason?: string
   changes?: FileEditChangeRecord[]
   notDone?: FileEditNotDone[]
   note?: string

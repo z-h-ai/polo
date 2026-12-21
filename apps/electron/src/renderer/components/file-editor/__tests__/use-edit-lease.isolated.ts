@@ -357,3 +357,48 @@ describe('POO-450 U12: the U3 outcome → capability-matrix mappers (pure)', () 
     expect(leaseInputFromAssetLease(LEASE('x'), true)).toEqual({ availability: 'available', heldByOther: false })
   })
 })
+
+describe('POO-450 review P2: 停续后继续输入重新取租约', () => {
+  it('an interaction while idle (no focus change) RE-ACQUIRES instead of staying leaseless', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000), leaseFor(300_000)]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    // The acquire counts as one interaction → the first tick renews.
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+    // 停续: no interaction past the window → the renew loop stops, phase idle.
+    clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(captured?.state.phase).toBe('idle')
+    expect(clock.pendingCount()).toBe(0)
+
+    // The user resumes typing (a focus event already happened long ago) —
+    // noteInteraction must re-acquire, or 「一次一个人改」 silently dies.
+    calls.answers = [leaseFor(300_000)]
+    await act(async () => { captured?.noteInteraction() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew', 'acquire'])
+    expect(captured?.state.phase).toBe('held')
+    // And the renew loop is armed again.
+    clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew', 'acquire', 'renew'])
+  })
+
+  it('an interaction while held-but-not-renewing still resumes the renew loop (no double acquire)', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    await act(async () => { captured?.noteInteraction() })
+    await settle()
+    // No extra acquire while held.
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire'])
+  })
+})

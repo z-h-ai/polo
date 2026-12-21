@@ -14,6 +14,7 @@
 
 import { isAbsolute, normalize } from 'path'
 import { homedir, tmpdir } from 'os'
+import { realpathSync } from 'node:fs'
 import { CONFIG_DIR } from '@polo-ai/shared/config'
 import { classifySinglePathStrict, type LocalAccessScopeContext } from '@polo-ai/shared/agent/core/local-access-scope'
 
@@ -36,9 +37,27 @@ function within(child: string, parent: string | undefined): boolean {
   return child.startsWith(parent.endsWith('/') ? parent : parent + '/')
 }
 
-/** `~/.polo-ai` internals are off limits except the caller's session dir. */
+/**
+ * POO-450 review (漏派): macOS symlinks `/var` → `/private/var` (and `home`
+ * may be a symlink) — the realPath candidate arrives RESOLVED, so comparing
+ * it against the unresolved `tmpdir()`/`homedir()` strings judged a temp
+ * file out-of-scope of ITSELF. Resolve the territory roots the same way.
+ */
+function realpathSafeSync(p: string): string {
+  try {
+    return realpathSync.native(p)
+  } catch {
+    return p
+  }
+}
+
+/** `~/.polo-ai` internals are off limits except the caller's session dir.
+ * CONFIG_DIR resolves like every other root — a tempdir-shaped config dir
+ * (POLO_AI_CONFIG_DIR under /var) would silently stop matching once the
+ * candidate is resolved. */
 function isConfigInternal(realPath: string, ctx: WriteScopeContext): boolean {
-  if (!within(realPath, CONFIG_DIR)) return false
+  const configRoot = realpathSafeSync(CONFIG_DIR)
+  if (!within(realPath, configRoot)) return false
   return !within(realPath, ctx.sessionDir ?? '')
 }
 
@@ -47,9 +66,12 @@ export function resolveWriteScope(realPath: string, ctx: WriteScopeContext = {})
   reason?: 'out-of-scope' | 'config-internal' | 'classifier-error' | 'classifier-restricted'
 } {
   if (!isAbsolute(realPath)) return { scope: 'blocked', reason: 'out-of-scope' }
-  const p = normalize(realPath)
-  const home = homedir()
-  const temp = tmpdir()
+  // Both sides resolved: an unresolved candidate (e.g. a `/tmp/…` shape on
+  // macOS whose real bytes live under `/private/tmp`) must not fall outside
+  // its own territory either.
+  const p = normalize(realpathSafeSync(realPath))
+  const home = realpathSafeSync(homedir())
+  const temp = realpathSafeSync(tmpdir())
 
   // Own territory first — includes the project's local file copies and the
   // session dir even though the latter lives under CONFIG_DIR.

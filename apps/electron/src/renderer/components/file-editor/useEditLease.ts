@@ -437,8 +437,17 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
   const noteInteraction = useCallback(() => {
     lastInteractionAtRef.current = clock.now()
     // An interaction while held-but-not-renewing resumes the renew loop.
-    if (stateRef.current.phase === 'held' && renewTimerRef.current === null) scheduleRenew()
-  }, [scheduleRenew])
+    if (stateRef.current.phase === 'held') {
+      if (renewTimerRef.current === null) scheduleRenew()
+      return
+    }
+    // P2 (停续恢复): renewing STOPPED when the interactions ran out (phase
+    // back to idle) — the user resuming to type WITHOUT a focus change (the
+    // marker just expired) must RE-ACQUIRE, or 「一次一个人改」 silently dies
+    // and only the CAS guard remains. held-by-other / unavailable / forbidden
+    // keep their verdicts (the acquire itself re-decides on explicit intents).
+    if (stateRef.current.phase === 'idle') void acquire()
+  }, [scheduleRenew, acquire])
 
   const leaseInput = useMemo<FileEditorLeaseInput | null>(() => {
     if (state.phase === 'dormant') return null

@@ -75,6 +75,9 @@ function installElectronApi() {
         if (request.op === 'history' && request.action === 'restore') {
           return { op: 'history', result: restoreResult ?? { status: 'written', rev: '2'.repeat(64), sizeBytes: 10, historyId: '9' } }
         }
+        if (request.op === 'readText') {
+          return { op: 'readText', result: { status: 'ok', realPath: PATH, content: '# restored\n', rev: '2'.repeat(64), sizeBytes: 11, mtimeMs: 0, eol: 'lf', bom: false } }
+        }
         throw new Error(`unexpected request ${JSON.stringify(request)}`)
       },
     },
@@ -221,8 +224,10 @@ describe('POO-450 U11 HistoryVersionsPanel: 回到这一版', () => {
     await waitFor(() => expect(screen.getByTestId('file-history-restore-confirm')).toBeTruthy())
     await act(async () => { fireEvent.click(screen.getByTestId('confirm-dialog-action')) })
     await waitFor(() => expect(historyRequests.some((r) => (r as Record<string, unknown>).action === 'restore')).toBe(true))
+    // P2 (review): the restore rides the registry's current disk rev as its
+    // CAS baseRev — an external change since the last write answers conflict.
     expect(historyRequests.find((r) => (r as Record<string, unknown>).action === 'restore')).toEqual({
-      op: 'history', action: 'restore', path: PATH, id: '1',
+      op: 'history', action: 'restore', path: PATH, id: '1', baseRev: '1'.repeat(64),
     })
   })
 
@@ -269,5 +274,57 @@ describe('POO-450 U11 HistoryVersionsPanel: 裁决 3 — project tabs never show
     // A source-only tab IS a local file — its menu offers the item, the panel serves it.
     expect(historyPanelPathFor({ ...tabFixture(), file: { state: 'source-only' } } as never)).toBe(PATH)
     expect(historyPanelPathFor(tabFixture() as never)).toBe(PATH)
+  })
+})
+
+describe('POO-450 review B: history restore CAS, resync, office disable, the initial label', () => {
+  it('P3 (轮 A initial): the file\'s FIRST snapshot shows the 「初始」 source label', async () => {
+    historyResponse = {
+      op: 'history',
+      result: { entries: [entry('1', { initial: true })], currentId: null },
+    }
+    renderPanel()
+    await waitFor(() => expect(screen.getByTestId('file-history-row-1')).toBeTruthy())
+    expect(screen.getByTestId('file-history-row-1').textContent).toContain('fileEditor.history.source.initial')
+    // The restore button stays available for the initial snapshot.
+    expect(screen.getByTestId('file-history-restore-1')).toBeTruthy()
+  })
+
+  it('P2: the restore carries baseRev (the registry\'s current disk rev) and ADOPTS the restored bytes', async () => {
+    registry.register(PATH)
+    registry.markLoaded(PATH, { content: 'old editor bytes\n', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    renderPanel()
+    await waitFor(() => expect(screen.getByTestId('file-history-restore-1')).toBeTruthy())
+    await act(async () => { fireEvent.click(screen.getByTestId('file-history-restore-1')) })
+    await waitFor(() => expect(historyRequests.some((r) => (r as Record<string, unknown>).action === 'restore')).toBe(true))
+    expect(historyRequests.find((r) => (r as Record<string, unknown>).action === 'restore')).toEqual({
+      op: 'history', action: 'restore', path: PATH, id: '1', baseRev: 'a'.repeat(64),
+    })
+    // Success resyncs the registry baseline so the editor face re-seeds from
+    // the RESTORED content (the discarded content never resurrects).
+    await waitFor(() => expect(registry.getWrittenBaseline(PATH)?.content).toBe('# restored\n'))
+    expect(registry.getWrittenBaseline(PATH)?.rev).toBe('2'.repeat(64))
+    expect(registry.getSnapshot(PATH)?.contentRevision).toBeGreaterThanOrEqual(1)
+  })
+
+  it('P2: a conflict restore surfaces the three-option state instead of silently overwriting', async () => {
+    registry.register(PATH)
+    registry.markLoaded(PATH, { content: 'editor bytes\n', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    restoreResult = { status: 'conflict', currentRev: 'f'.repeat(64) }
+    renderPanel()
+    await waitFor(() => expect(screen.getByTestId('file-history-restore-1')).toBeTruthy())
+    await act(async () => { fireEvent.click(screen.getByTestId('file-history-restore-1')) })
+    await waitFor(() => expect(toastCalls.some((c) => c.type === 'error' && c.message.startsWith('fileEditor.history.restoreConflict'))).toBe(true))
+    // The conflict reaches the registry (the mount's card layer consumes it).
+    expect(registry.getSnapshot(PATH)?.conflict?.currentRev).toBe('f'.repeat(64))
+  })
+
+  it('P2 (确认): office entries are disabled up front with the not-utf8 explanation', async () => {
+    const docxTab = tabFixture({ url: '/tmp/sess/report.docx', title: 'report.docx' })
+    renderPanel(docxTab)
+    await waitFor(() => expect(screen.getByTestId('file-history-row-1')).toBeTruthy())
+    const button = screen.getByTestId('file-history-restore-1') as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    expect(button.title).toBe('fileEditor.history.refusedNotUtf8')
   })
 })

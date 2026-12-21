@@ -54,6 +54,24 @@ describe('POO-450 U10 guard: construct whitelist scan', () => {
     ])
   })
 
+  it('P2 review: ordinary generics and autolinks are NOT html (paired or known tags only)', () => {
+    // The old regex matched any <Letter…> shape — both of these are prose.
+    expect(scanMarkdownConstructs('the map is Map<String, Int> here')).toEqual([])
+    expect(scanMarkdownConstructs('see <https://example.com/docs> for details')).toEqual([])
+    expect(scanMarkdownConstructs('List<Int> and Map<K,V> stay plain')).toEqual([])
+    // A KNOWN tag name still hits without any pairing.
+    expect(scanMarkdownConstructs('plain <div> text')).toEqual(['html@L1'])
+    expect(scanMarkdownConstructs('plain </div> text')).toEqual(['html@L1'])
+    // An arbitrary-name fragment hits when it PAIRS.
+    expect(scanMarkdownConstructs('<foo>bar</foo>')).toEqual(['html@L1'])
+    expect(scanMarkdownConstructs('<foo>line one\n</foo>')).toEqual(['html@L1'])
+    // …but an unpaired stray does not.
+    expect(scanMarkdownConstructs('a <foo> b')).toEqual([])
+    // Comments and doctypes stay hits.
+    expect(scanMarkdownConstructs('before <!-- secret --> after')).toEqual(['html@L1'])
+    expect(scanMarkdownConstructs('<!DOCTYPE html>')).toEqual(['html@L1'])
+  })
+
   it('ignores lookalike constructs inside fenced and inline code', () => {
     expect(scanMarkdownConstructs('```\n<div>not real</div>\n| a | b |\n```')).toEqual([])
     expect(scanMarkdownConstructs('Use `<div>` tags and `| a |` pipes.')).toEqual([])

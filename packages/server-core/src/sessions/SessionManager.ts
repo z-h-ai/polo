@@ -3699,6 +3699,7 @@ export class SessionManager implements ISessionManager {
           toolUseId: entry.toolUseId,
           path: entry.realPath,
           status: outcome.status,
+          ...(outcome.status === 'blocked' || outcome.status === 'failed' ? { reason: outcome.reason } : {}),
           ...(outcome.status === 'applied' || outcome.status === 'partial' || outcome.status === 'nothing-to-do'
             ? { changes: outcome.changes, notDone: outcome.notDone, rev: outcome.rev }
             : {}),

@@ -154,12 +154,26 @@ export function AiResultCard({
 }
 
 export interface AiFailureCardProps {
-  /** The failed/blocked turn — the copy is generic (the event carries no
-   * reason; the conversation holds the assistant's explanation). */
+  /** The failed/blocked turn — the copy is generic (the conversation holds
+   * the assistant's explanation). */
   onRetry: () => void
   retrying?: boolean
   onPauseChange?: (paused: boolean) => void
   className?: string
+  /** P2: the event's `reason` — known causes get the specific 「为什么」 line
+   * (非点名文件 / 需位置授权 / 仅管理员可改 / 等待超时); anything else keeps
+   * the generic body. */
+  reason?: string
+}
+
+/** The closed reason → copy mapping (file_edit_result blocked/failed). */
+export function failureReasonLabelKey(reason: string | undefined): string {
+  if (!reason) return 'fileEditor.failed.body'
+  if (reason === 'not_the_named_file') return 'fileEditor.failed.reason.notNamed'
+  if (reason === 'grant-required') return 'fileEditor.failed.reason.grantRequired'
+  if (reason === 'policy_forbidden') return 'fileEditor.failed.reason.managersOnly'
+  if (reason === 'lease-timeout') return 'fileEditor.failed.reason.leaseTimeout'
+  return 'fileEditor.failed.body'
 }
 
 /**
@@ -167,7 +181,7 @@ export interface AiFailureCardProps {
  * op set as a NEW message round (the model re-plans; we never replay the tool
  * call behind its back).
  */
-export function AiFailureCard({ onRetry, retrying = false, onPauseChange, className }: AiFailureCardProps) {
+export function AiFailureCard({ onRetry, retrying = false, onPauseChange, className, reason }: AiFailureCardProps) {
   const { t } = useTranslation()
   const pauseRef = useRef(onPauseChange)
   pauseRef.current = onPauseChange
@@ -192,7 +206,7 @@ export function AiFailureCard({ onRetry, retrying = false, onPauseChange, classN
           <CircleAlert className="size-4 shrink-0 text-destructive" aria-hidden="true" />
           <span className="text-[14px] font-medium">{t('fileEditor.failed.title')}</span>
         </div>
-        <p className="mt-1.5 text-[13px] leading-5 text-muted-foreground">{t('fileEditor.failed.body')}</p>
+        <p className="mt-1.5 text-[13px] leading-5 text-muted-foreground">{t(failureReasonLabelKey(reason))}</p>
         <div className="mt-2 flex items-center justify-end">
           <button
             type="button"

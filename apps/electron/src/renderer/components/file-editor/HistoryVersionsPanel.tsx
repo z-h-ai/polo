@@ -35,6 +35,15 @@ import { fileTabPathFromUrl, isFileTabUnboundReference } from '../browser/file-t
  * blob would blow the write cap anyway — the row is disabled up front (U11). */
 export const FILE_HISTORY_LARGE_ENTRY_BYTES = 25 * 1024 * 1024
 
+/** P2 (确认): office/pdf files are stored as BLOBS — the pipeline refuses a
+ * restore with `not-utf8`, so the button is disabled up front with the same
+ * explanation (回到这一版 for these formats never worked). */
+const HISTORY_NOT_UTF8_EXTENSIONS = /\.(docx?|xlsx?|pptx?|pdf|pages|numbers|key|odt|ods|odp)$/i
+
+function isOfficeEntryPath(path: string): boolean {
+  return HISTORY_NOT_UTF8_EXTENSIONS.test(path)
+}
+
 /** The i18n key per history reason (U11 source labels — the wire's closed
  * reason set; 「当前」 marks the current entry instead of an initial row). */
 export const HISTORY_REASON_LABEL_KEYS: Record<FileHistoryEntry['reason'], string> = {
@@ -160,11 +169,35 @@ export function HistoryVersionsPanel({ tab, onClose }: HistoryVersionsPanelProps
     try {
       const api = bridge()
       if (!api) return
-      const response = await api.fileEdit({ op: 'history', action: 'restore', path, id: entry.id })
+      // P2: the restore rides the SAME CAS guard as every write — the
+      // registry's known rev (the current disk bytes). A file changed
+      // externally since the last write/read answers `conflict` instead of
+      // silently overwriting the external change (冲突分支可达).
+      const baseRev = fileEditorRegistry.getWriteMeta(path).baseRev
+      const response = await api.fileEdit({
+        op: 'history', action: 'restore', path, id: entry.id,
+        ...(baseRev ? { baseRev } : {}),
+      })
       if (response.op !== 'history') return
       const result = response.result as FileWriteTextResult
       if (result.status === 'written') {
         toast.success(t('fileEditor.history.restoredToast', { time: formatSavedAt(entry.savedAt, i18n.resolvedLanguage) }))
+        // P2: adopt the restored bytes as the clean baseline so a mounted
+        // editor face re-seeds from the RESTORED content (the next save does
+        // not resurrect the discarded content through a stale baseline).
+        try {
+          const read = await api.fileEdit({ op: 'readText', path })
+          if (read.op === 'readText' && read.result.status === 'ok') {
+            fileEditorRegistry.resyncWrittenBaseline(path, {
+              content: read.result.content,
+              rev: read.result.rev,
+              eol: read.result.eol,
+              bom: read.result.bom,
+            })
+          }
+        } catch {
+          // The bump below still lets the faces re-read the disk themselves.
+        }
         // POO-450 (U13): 还原 → 立即上传 — the write went through the
         // pipeline directly (not the autosave engine), so the sync
         // controller learns about it through the reason-carrying bump.
@@ -174,6 +207,7 @@ export function HistoryVersionsPanel({ tab, onClose }: HistoryVersionsPanelProps
       } else if (result.status === 'refused' && result.reason === 'not-utf8') {
         toast.error(t('fileEditor.history.refusedNotUtf8'))
       } else if (result.status === 'conflict') {
+        fileEditorRegistry.reportConflict(path, result.currentRev)
         toast.error(t('fileEditor.history.restoreConflict'))
       } else {
         toast.error(t('fileEditor.history.restoreFailed'))
@@ -230,6 +264,15 @@ export function HistoryVersionsPanel({ tab, onClose }: HistoryVersionsPanelProps
         {!state.loading && !state.error && state.entries.map((entry) => {
           const current = entry.id === state.currentId
           const tooLarge = entry.sizeBytes > FILE_HISTORY_LARGE_ENTRY_BYTES
+          // P2: office/pdf history blobs never restore (not-utf8) — disabled
+          // up front with the same explanation the refusal would toast.
+          const notUtf8 = isOfficeEntryPath(path ?? '')
+          const notRestorable = tooLarge || notUtf8
+          // P3 (轮 A added `initial`): the file's FIRST snapshot shows the
+          // 「初始」 source label whatever write created it.
+          const sourceLabel = entry.initial
+            ? t('fileEditor.history.source.initial')
+            : t(HISTORY_REASON_LABEL_KEYS[entry.reason])
           return (
             <div
               key={entry.id}
@@ -241,7 +284,7 @@ export function HistoryVersionsPanel({ tab, onClose }: HistoryVersionsPanelProps
               )}
             >
               <span className={cn('shrink-0 font-medium', current ? 'text-accent' : 'text-foreground')}>
-                {t(HISTORY_REASON_LABEL_KEYS[entry.reason])}
+                {sourceLabel}
               </span>
               <span className="min-w-0 flex-1 truncate text-muted-foreground">
                 {formatSavedAt(entry.savedAt, i18n.resolvedLanguage)}
@@ -255,8 +298,12 @@ export function HistoryVersionsPanel({ tab, onClose }: HistoryVersionsPanelProps
               ) : (
                 <button
                   type="button"
-                  disabled={tooLarge || restoringId !== null}
-                  title={tooLarge ? t('fileEditor.history.refusedTooLarge') : undefined}
+                  disabled={notRestorable || restoringId !== null}
+                  title={tooLarge
+                    ? t('fileEditor.history.refusedTooLarge')
+                    : notUtf8
+                      ? t('fileEditor.history.refusedNotUtf8')
+                      : undefined}
                   onClick={() => { void restore(entry) }}
                   data-testid={`file-history-restore-${entry.id}`}
                   className="shrink-0 rounded-[8px] border border-border px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"

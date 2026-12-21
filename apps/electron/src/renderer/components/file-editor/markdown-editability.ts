@@ -72,10 +72,74 @@ export function __disposeMarkdownGuardForTests(): void {
 /* Check 1: construct whitelist scan                                   */
 /* ------------------------------------------------------------------ */
 
-const HTML_TAG_RE = /<\/?[a-zA-Z][^>\n]*>|<!--|-->|<![a-zA-Z]/
+/**
+ * P2: HTML detection WITHOUT the ordinary-text false positives
+ * (`Map<String, Int>`, autolinks like `<https://…>`): a bare tag token only
+ * counts when its NAME is a known HTML tag, or when the same non-code source
+ * carries a PAIRED closing tag (`<foo>…</foo>` — an arbitrary-name HTML
+ * fragment). Comments and doctypes stay hits.
+ */
 const FOOTNOTE_RE = /\[\^[^\]\s]+\]/
 const TABLE_ROW_RE = /^\s{0,3}\|.+\|\s*$/
 const FRONTMATTER_RE = /^---[ \t]*\r?\n[\s\S]*\r?\n---[ \t]*(\r?\n|$)/
+const KNOWN_HTML_TAG_NAMES = new Set([
+  'a', 'abbr', 'acronym', 'address', 'applet', 'area', 'article', 'aside', 'audio', 'b', 'base',
+  'basefont', 'bdi', 'bdo', 'big', 'blockquote', 'body', 'br', 'button', 'canvas', 'caption',
+  'center', 'cite', 'code', 'col', 'colgroup', 'data', 'datalist', 'dd', 'del', 'details', 'dfn',
+  'dialog', 'dir', 'div', 'dl', 'dt', 'em', 'embed', 'fieldset', 'figcaption', 'figure', 'font',
+  'footer', 'form', 'frame', 'frameset', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header',
+  'hgroup', 'hr', 'html', 'i', 'iframe', 'img', 'input', 'ins', 'kbd', 'label', 'legend', 'li',
+  'link', 'main', 'map', 'mark', 'menu', 'meta', 'meter', 'nav', 'noframes', 'noscript', 'object',
+  'ol', 'optgroup', 'option', 'output', 'p', 'param', 'picture', 'pre', 'progress', 'q', 'rp',
+  'rt', 'ruby', 's', 'samp', 'script', 'search', 'section', 'select', 'slot', 'small', 'source',
+  'span', 'strike', 'strong', 'style', 'sub', 'summary', 'sup', 'svg', 'table', 'tbody', 'td',
+  'template', 'textarea', 'tfoot', 'th', 'thead', 'time', 'title', 'tr', 'track', 'tt', 'u', 'ul',
+  'var', 'video', 'wbr',
+])
+/** `<tag …>` / `</tag>` / `<tag/>` tokens — the name is captured for the pair check. */
+const HTML_TAG_TOKEN_RE = /<(\/)?([a-zA-Z][a-zA-Z0-9]*)(?:\s?[^<>]*)?>|<!--|-->|<!DOCTYPE/gi
+
+interface BareLine {
+  text: string
+  index: number
+}
+
+/** Line indexes carrying an HTML construct (known tag, paired arbitrary
+ * fragment, comment or doctype). */
+function scanHtmlHitIndexes(bareLines: BareLine[]): Set<number> {
+  const hits = new Set<number>()
+  const openNames = new Set<string>()
+  const closeNames = new Set<string>()
+  for (const { text, index } of bareLines) {
+    for (const match of text.matchAll(HTML_TAG_TOKEN_RE)) {
+      const token = match[0].toUpperCase()
+      if (token.startsWith('<!--') || token === '-->' || token.startsWith('<!DOCTYPE')) {
+        hits.add(index)
+        continue
+      }
+      const name = match[2]!.toLowerCase()
+      if (KNOWN_HTML_TAG_NAMES.has(name)) {
+        hits.add(index)
+        continue
+      }
+      (match[1] === '/' ? closeNames : openNames).add(name)
+    }
+  }
+  // Arbitrary-name fragments pair up (`<foo>…</foo>`) — an unpaired stray
+  // like `Map<String, Int>` or an autolink `<https://…>` stays prose.
+  if (openNames.size > 0) {
+    for (const { text, index } of bareLines) {
+      if (hits.has(index)) continue
+      for (const name of openNames) {
+        if (closeNames.has(name) && new RegExp(`<${name}(?:\\s[^<>]*)?>`, 'i').test(text)) {
+          hits.add(index)
+          break
+        }
+      }
+    }
+  }
+  return hits
+}
 
 /**
  * Strip inline code spans (`…`) so scanning ignores code content; fenced
@@ -90,6 +154,9 @@ export function scanMarkdownConstructs(source: string): string[] {
   const hits: string[] = []
   const lines = source.split('\n')
   let fence: { char: string; length: number } | null = null
+  const bareLines: BareLine[] = []
+  const footnoteLines: number[] = []
+  const tableLines: number[] = []
   lines.forEach((line, index) => {
     const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/)
     if (fence) {
@@ -102,12 +169,26 @@ export function scanMarkdownConstructs(source: string): string[] {
       return
     }
     const bare = stripInlineCode(line)
-    if (HTML_TAG_RE.test(bare)) hits.push(`html@L${index + 1}`)
-    else if (FOOTNOTE_RE.test(bare)) hits.push(`footnote@L${index + 1}`)
-    else if (TABLE_ROW_RE.test(line)) hits.push(`table@L${index + 1}`)
+    bareLines.push({ text: bare, index })
+    if (FOOTNOTE_RE.test(bare)) footnoteLines.push(index)
+    else if (TABLE_ROW_RE.test(line)) tableLines.push(index)
   })
+  const htmlHitIndexes = scanHtmlHitIndexes(bareLines)
+  for (const index of htmlHitIndexes) hits.push(`html@L${index + 1}`)
+  // Preserve the original priority chain: a line reported as html is not
+  // re-reported as footnote/table.
+  for (const index of footnoteLines) {
+    if (!htmlHitIndexes.has(index)) hits.push(`footnote@L${index + 1}`)
+  }
+  for (const index of tableLines) {
+    if (!htmlHitIndexes.has(index)) hits.push(`table@L${index + 1}`)
+  }
   if (FRONTMATTER_RE.test(source)) hits.push('frontmatter@L1')
-  return hits
+  return hits.sort((a, b) => {
+    const lineA = Number(a.match(/L(\d+)/)?.[1] ?? 0)
+    const lineB = Number(b.match(/L(\d+)/)?.[1] ?? 0)
+    return lineA - lineB
+  })
 }
 
 /* ------------------------------------------------------------------ */

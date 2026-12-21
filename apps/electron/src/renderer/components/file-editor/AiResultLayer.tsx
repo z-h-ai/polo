@@ -173,7 +173,7 @@ function FailedSurface({ editor }: { editor: Editor }) {
     }
   }
 
-  return <AiFailureCard onRetry={() => void handleRetry()} retrying={retrying} onPauseChange={ai.setResultFadePaused} />
+  return <AiFailureCard reason={ai.surface.kind === 'failed' ? ai.surface.event.reason : undefined} onRetry={() => void handleRetry()} retrying={retrying} onPauseChange={ai.setResultFadePaused} />
 }
 
 /** U13 礼让: the deferred status — 「正在改，等她停下我就改」 in the result
