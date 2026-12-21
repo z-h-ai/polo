@@ -15,12 +15,17 @@
  *     init bound) is killed and cold-started exactly once — the send
  *     completes on a fresh child (SND-03, review medium), reports adopted:
  *     false (final outcome);
+ *   - a teardown (disposeForRestart / destroy) landing DURING the adopted
+ *     handshake never cold-restarts: the child is killed, no second child
+ *     appears, no prompt is sent and the send rejects (re-review must-fix 1);
+ *   - the cold-start FALLBACK child failing its own handshake is killed too —
+ *     no wedged child lingers as `this.subprocess` (re-review must-fix 2);
  *   - an empty pool spawns cold as usual (zero regression), adopted: false.
  *
  * Credentials are stubbed per instance: the tests never touch the real
  * credential store and never reach the network.
  */
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterAll, afterEach, describe, expect, it } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,7 +37,7 @@ import {
   prewarmPiSubprocess,
   type WarmPiSpawnSpec,
 } from '../pi-warm-process.ts'
-import { disableDiagLog, enableDiagLog, onDiagEvent, type DiagLogRecord } from '../../diagnostics/diag-log.ts'
+import { enableDiagLog, onDiagEvent, type DiagLogRecord } from '../../diagnostics/diag-log.ts'
 import type { BackendConfig } from '../backend/types.ts'
 
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'warm-adopt-agent-')))
@@ -42,8 +47,14 @@ const ENV_OVERRIDES = { POLO_AI_WORKSPACE_PATH: ROOT, ANTHROPIC_DEFAULT_HAIKU_MO
 /** JSONL stub that answers every init with ready (and auto-compaction pings). */
 const READY_SERVER = join(ROOT, 'ready-server.js')
 /** JSONL stub whose FIRST process instance stays silent on init (a wedged
- *  warm child); later instances answer — the marker file tells them apart. */
+ *  warm child); later instances answer — the marker file tells them apart.
+ *  A `prompt` is answered with a bare agent_end so a full `chat()` turn can
+ *  complete on a (wrongly) respawned child — the teardown test's mutant must
+ *  be observable as a COMPLETED turn, not a hang. */
 const SILENT_FIRST_SERVER = join(ROOT, 'silent-first-server.js')
+/** JSONL stub where EVERY instance stays silent on init — the warm child AND
+ *  its cold-start fallback are both wedged (the fallback-cleanup probe). */
+const SILENT_ALWAYS_SERVER = join(ROOT, 'silent-always-server.js')
 
 writeFileSync(READY_SERVER, [
   'const fs = require("node:fs");',
@@ -72,8 +83,22 @@ writeFileSync(SILENT_FIRST_SERVER, [
   '      try { fs.writeFileSync(process.env.WARM_ADOPT_MARKER, "1"); } catch {}',
   '      // silent: the init handshake hangs for THIS child',
   '    }',
+  '  } else if (msg.type === "prompt") {',
+  '    process.stdout.write(JSON.stringify({ type: "event", canonicalTurnId: msg.canonicalTurnId, event: { type: "agent_end" } }) + "\\n");',
   '  } else if (msg.type === "set_auto_compaction") {',
   '    process.stdout.write(JSON.stringify({ type: "set_auto_compaction_result", id: msg.id, updated: true }) + "\\n");',
+  '  }',
+  '});',
+].join('\n'))
+
+writeFileSync(SILENT_ALWAYS_SERVER, [
+  'const fs = require("node:fs");',
+  'const rl = require("node:readline").createInterface({ input: process.stdin });',
+  'rl.on("line", (line) => {',
+  '  if (process.env.WARM_ADOPT_PROBE) { try { fs.appendFileSync(process.env.WARM_ADOPT_PROBE, line + "\\n"); } catch {} }',
+  '  let msg; try { msg = JSON.parse(line); } catch { return; }',
+  '  if (msg.type === "init") {',
+  '    // silent: the init handshake hangs for EVERY child of this stub',
   '  }',
   '});',
 ].join('\n'))
@@ -145,6 +170,16 @@ function isExited(child: { exitCode: number | null; signalCode: string | null })
   return child.exitCode !== null || child.signalCode !== null
 }
 
+/** Deterministic exit wait: a synchronous kill (destroy → killSubprocess)
+ *  reports `killed` long before the child's exit event dispatches. */
+async function waitForChildExit(child: { exitCode: number | null; signalCode: string | null }): Promise<void> {
+  const deadline = Date.now() + 5_000
+  while (!isExited(child)) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for child exit')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
 async function spawnAndWait(config: BackendConfig): Promise<PiAgent> {
   const agent = new PiAgent(config)
   stubCredentials(agent)
@@ -160,11 +195,88 @@ function probeLines(probePath: string): Array<Record<string, unknown>> {
     .map(line => JSON.parse(line) as Record<string, unknown>)
 }
 
+/**
+ * POO-438 (re-review must-fix 1): drive the PUBLIC `chat()` on a silent
+ * prewarmed child and tear the runtime down MID-HANDSHAKE — via
+ * `disposeForRestart()` (session close/delete/refresh) or `destroy()`.
+ * The pinned outcome: the send REJECTS, the adopted child is killed, and NO
+ * replacement child is spawned (exactly one `init` ever, no `prompt`).
+ */
+async function teardownMidHandshake(mode: 'dispose' | 'destroy'): Promise<void> {
+  const probe = join(ROOT, `probe-teardown-${mode}.log`)
+  const marker = join(ROOT, `teardown-${mode}.marker`)
+  rmSync(marker, { force: true })
+  process.env.WARM_ADOPT_PROBE = probe
+  process.env.WARM_ADOPT_MARKER = marker
+  const spec = warmSpec(SILENT_FIRST_SERVER)
+  const warmChild = prewarmPiSubprocess(spec)
+  expect(warmChild).not.toBeNull()
+
+  const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
+  // The TEARDOWN — never the init bound — must be what ends this handshake.
+  PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 5_000
+  const agent = new PiAgent(makeAgentConfig(SILENT_FIRST_SERVER, {
+    // chatImpl merges the per-turn callback lease BEFORE spawning — both
+    // teardown variants share ONE owner token so the second variant's merge
+    // stays owner-verified against the first one's lease.
+    sessionCallbackOwnerToken: 'unit-owner-token',
+  }))
+  stubCredentials(agent)
+  try {
+    let chatError: unknown = null
+    const events: Array<Record<string, unknown>> = []
+    const chatDone = (async (): Promise<void> => {
+      try {
+        for await (const event of agent.chat('unit prompt')) {
+          events.push(event as Record<string, unknown>)
+        }
+      } catch (error) {
+        chatError = error
+      }
+    })()
+    // The adopted child is silent on init: the handshake is PENDING here.
+    // Tear the runtime down mid-handshake (well inside the 5s bound).
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(chatError).toBeNull()
+    if (mode === 'dispose') await agent.disposeForRestart()
+    else agent.destroy()
+    await chatDone
+
+    // The turn must FAIL. The public chat API surfaces a subprocess failure
+    // as an ERROR EVENT (chatImpl's catch converts the spawnSubprocess throw
+    // into error + complete) — a completed turn with no error would mean the
+    // send ran on a cold-restarted replacement on the discarded runtime.
+    const surfacedFailure = chatError !== null
+      || events.some(event => event.type === 'error' || event.type === 'typed_error')
+    expect(surfacedFailure).toBe(true)
+    // NO replacement child: exactly ONE init was ever sent (to the adopted
+    // child); the mutant cold-respawns a second child and completes the turn.
+    expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(1)
+    // The turn never reached a model: no prompt on the torn-down runtime.
+    expect(probeLines(probe).some(msg => msg.type === 'prompt')).toBe(false)
+    // The adopted child did not survive as an orphan.
+    await waitForChildExit(warmChild!)
+    expect(isExited(warmChild!)).toBe(true)
+  } finally {
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = previousBound
+    delete process.env.WARM_ADOPT_PROBE
+    delete process.env.WARM_ADOPT_MARKER
+  }
+}
+
 afterEach(() => {
   disposeWarmPiSubprocess()
   // Environment hygiene for subsequent tests in this isolated process.
   delete process.env.WARM_ADOPT_PROBE
   delete process.env.WARM_ADOPT_MARKER
+})
+
+// POO-438 (re-review, adopted suggestion f): the module-level temp root (its
+// name starts with the warm-adopt-agent- prefix) is removed once the whole
+// isolated run is over — nothing outside this process ever matched it.
+afterAll(() => {
+  offDiag()
+  rmSync(ROOT, { recursive: true, force: true })
 })
 
 describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assistant', () => {
@@ -250,6 +362,60 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       delete process.env.WARM_ADOPT_PROBE
       delete process.env.WARM_ADOPT_MARKER
       agent?.destroy()
+    }
+  })
+
+  // POO-438 (re-review must-fix 1): the reviewer's scenario — a teardown
+  // (disposeForRestart, and destroy() equivalently) landing while the adopted
+  // child's handshake is still pending. Before the fix the catch cold-started
+  // a SECOND child and ran the whole turn on the discarded runtime; the pin:
+  // reject the send, kill the child, spawn nothing.
+  it('a disposeForRestart DURING the adopted handshake rejects the send and never cold-restarts', async () => {
+    await teardownMidHandshake('dispose')
+  })
+
+  it('a destroy() DURING the adopted handshake rejects the send and never cold-restarts', async () => {
+    await teardownMidHandshake('destroy')
+  })
+
+  // POO-438 (re-review must-fix 2): the cold-start FALLBACK child failing its
+  // OWN handshake (both children silent) must be killed before the error
+  // propagates — no wedged child stays behind as `this.subprocess`.
+  it('a fallback child whose own handshake fails is killed and never lingers as subprocess', async () => {
+    const probe = join(ROOT, 'probe-fallback-failure.log')
+    process.env.WARM_ADOPT_PROBE = probe
+    const spec = warmSpec(SILENT_ALWAYS_SERVER)
+    const warmChild = prewarmPiSubprocess(spec)
+    expect(warmChild).not.toBeNull()
+
+    const previousBound = PiAgent.SUBPROCESS_INIT_TIMEOUT_MS
+    // Short bound: BOTH handshakes (adopted, then the cold fallback) must hit
+    // the timeout fast — the scenario is two wedged children in a row.
+    PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = 400
+    const agent = new PiAgent(makeAgentConfig(SILENT_ALWAYS_SERVER))
+    stubCredentials(agent)
+    try {
+      let spawnError: unknown = null
+      try {
+        await (agent as unknown as { spawnSubprocess(): Promise<void> }).spawnSubprocess()
+      } catch (error) {
+        spawnError = error
+      }
+      expect(spawnError).toBeInstanceOf(Error)
+      // NO stuck child remains: the slot is empty after the failed fallback …
+      expect((agent as unknown as { subprocess: unknown }).subprocess).toBeNull()
+      // … its readline was closed and dropped (no stray line can reach
+      // handleLine from the killed child anymore).
+      expect((agent as unknown as { readline: unknown }).readline).toBeNull()
+      // Exactly TWO children were started — the adopted one and ONE fallback;
+      // no third respawn after the fallback failed its handshake too.
+      expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(2)
+      // The wedged warm child was killed (the pre-existing behaviour).
+      expect(isExited(warmChild!)).toBe(true)
+    } finally {
+      PiAgent.SUBPROCESS_INIT_TIMEOUT_MS = previousBound
+      delete process.env.WARM_ADOPT_PROBE
+      agent.destroy()
     }
   })
 

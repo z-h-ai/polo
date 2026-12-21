@@ -683,6 +683,13 @@ export class PiAgent extends BaseAgent {
   // reject settles a still-pending handshake on child exit, spawn error,
   // intentional teardown and the overall timeout below.
   private subprocessReadyReject: ((error: Error) => void) | null = null;
+  // POO-438 (re-review must-fix 1): bumped by EVERY intentional teardown
+  // (killSubprocess / killSubprocessGracefully). spawnSubprocess snapshots it
+  // when the init handshake starts; if it differs when that handshake fails,
+  // the runtime this send belonged to was torn down MID-HANDSHAKE and the
+  // failure handler must only clean up (kill the child) and rethrow — never
+  // cold-start a replacement on a runtime the session layer has discarded.
+  private subprocessTeardownGeneration = 0;
   private invocationCredentialProxy: InvocationCredentialProxy | null = null;
   // POO-247: set when the subprocess died or errored ON ITS OWN (exit/error
   // events) — an intentionally-killed subprocess (destroy/killSubprocess)
@@ -1116,6 +1123,12 @@ export class PiAgent extends BaseAgent {
     // Set up ready promise BEFORE spawning — a child that dies within the
     // spawn window must find the reject handle already in place (the
     // pre-POO-438 ordering, kept).
+    // POO-438 (re-review must-fix 1): snapshot the teardown generation NOW —
+    // the handshake window opens here. A teardown landing any time after this
+    // line (destroy / disposeForRestart / reconnect / clearHistory …) changes
+    // the generation, so a handshake failure below is recognised as
+    // teardown-caused instead of triggering a cold restart.
+    const teardownGenerationAtHandshakeStart = this.subprocessTeardownGeneration;
     const ready = this.beginSubprocessReady();
     const warmChild = warmProfile
       ? acquirePiSubprocess({ nodePath, args, env: childEnv, cwd, profile: warmProfile })
@@ -1181,6 +1194,16 @@ export class PiAgent extends BaseAgent {
       await startAttempt(child, ready);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (this.subprocessTeardownGeneration !== teardownGenerationAtHandshakeStart) {
+        // POO-438 (re-review must-fix 1): the agent was torn down WHILE this
+        // handshake was in flight (destroy / disposeForRestart / reconnect …)
+        // — the teardown itself rejected the handshake and killed the child.
+        // Mirror the cold path: kill (idempotent), spawn NO replacement and
+        // surface the error. A model turn must never run, and no orphan child
+        // may be spawned, on a runtime the session layer has discarded.
+        this.killFailedHandshakeChild(child);
+        throw error;
+      }
       if (!warmChild) {
         // Cold spawn failed the handshake (exit/error/timeout): the child
         // cannot serve this session. Never leave it lingering, then surface
@@ -1205,7 +1228,17 @@ export class PiAgent extends BaseAgent {
       // A fresh spawn is a healthy runtime — clear any death mark the failed
       // handshake left (same semantics as the top of this method).
       this.unexpectedSubprocessExit = false;
-      await startAttempt(child, fallbackReady);
+      try {
+        await startAttempt(child, fallbackReady);
+      } catch (fallbackError) {
+        // POO-438 (re-review must-fix 2): the FALLBACK child failed its OWN
+        // handshake (exit/error/timeout). It can never serve this session —
+        // kill it exactly like the cold path does, so no wedged child lingers
+        // as `this.subprocess` (its readline still feeding handleLine) under
+        // a caller that is about to see this error.
+        this.killFailedHandshakeChild(child);
+        throw fallbackError;
+      }
     }
 
     // POO-438 acceptance mark — boolean only, written ONCE per spawn with the
@@ -1293,6 +1326,11 @@ export class PiAgent extends BaseAgent {
    * so its (delayed) exit never marks the runtime unhealthy.
    */
   private killFailedHandshakeChild(child: ChildProcess): void {
+    // POO-438 (re-review, adopted suggestion d): CLOSE the killed child's
+    // readline, not just drop the reference — same as killSubprocess below —
+    // so buffered stdout lines of the dying child can never leak into
+    // handleLine afterwards.
+    this.readline?.close();
     this.readline = null;
     this.dropPendingSubprocessReady('Pi subprocess init handshake failed');
     this.intentionallyKilledChildren.add(child);
@@ -4711,6 +4749,13 @@ export class PiAgent extends BaseAgent {
       child.once('exit', (code, signal) => resolve({ code, signal }));
     });
 
+    // POO-438 (re-review must-fix 1): mark the teardown BEFORE the signal —
+    // same ordering as the intentional-kill registration below. The child's
+    // exit handler settles a pending handshake, and it beats this method's
+    // own continuation: the generation must already be bumped when the
+    // spawnSubprocess catch decides between "clean up and rethrow" and
+    // "cold-start a replacement".
+    this.subprocessTeardownGeneration++;
     try {
       this.send({ type: 'shutdown' });
     } catch {
@@ -4759,6 +4804,11 @@ export class PiAgent extends BaseAgent {
    * Kill the subprocess and clean up resources.
    */
   private killSubprocess(): void {
+    // POO-438 (re-review must-fix 1): mark the teardown FIRST (mirrors the
+    // intentional-kill registration below) so a handshake that fails BECAUSE
+    // of it is never answered with a cold restart — the generation snapshot
+    // in spawnSubprocess sees the change in the failure handler.
+    this.subprocessTeardownGeneration++;
     if (this.readline) {
       this.readline.close();
       this.readline = null;
