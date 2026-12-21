@@ -126,8 +126,11 @@ describe('TopBar real account-menu ProductSpace entry', () => {
     // POO-434 安静纸面: base colors are no longer published onto the host —
     // the submenu inherits the theme's --info instead of pinning a literal.
     expect(submenu.style.getPropertyValue('--info')).toBe('')
-    // Review #6: the muted alias binds to the §13.14 material muted value.
-    expect(submenu.style.getPropertyValue('--muted-foreground')).toBe('var(--client-material-fg-muted)')
+    // POO-434 复审 L3 + 第二轮复查修正: secondary text follows the theme too —
+    // the host publishes NO --muted-foreground alias anymore, so the submenu
+    // inherits the theme-derived token from the renderer root instead of the
+    // retired §13.14 literal pin.
+    expect(submenu.style.getPropertyValue('--muted-foreground')).toBe('')
     rows[1]!.focus()
     await user.keyboard('{Enter}')
     expect(select).toHaveBeenCalledWith('enterprise')
