@@ -14,13 +14,17 @@
 
 /* Viewer-specific overrides */
 
-/* Override background to pure white (cards/buttons pop on the off-white page) */
+/* Override background to pure white (cards/buttons pop on the off-white page).
+   POO-434: pin the elevated card surface too — TurnCard consumes --surface
+   and the share page runs outside the Electron theme cascade. */
 :root {
   --background: white;
+  --surface: white;
 }
 
 .dark {
   --background: oklch(0.26 0.01 270);
+  --surface: oklch(0.31 0.01 270);
 }
 
 html, body, #root {

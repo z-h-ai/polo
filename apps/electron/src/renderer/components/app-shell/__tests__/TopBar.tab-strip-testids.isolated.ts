@@ -21,7 +21,7 @@ setupI18n()
 
 // --- Controllable tab shell ---------------------------------------------------
 
-import { POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types'
+import { HOME_TAB_ID, POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types'
 
 const closeTabSpy = mock((_tabId: string) => {})
 const activateTabSpy = mock((_tabId: string) => {})
@@ -133,6 +133,28 @@ describe('TopBar strip tabs carry stable identifiers (POO-339)', () => {
     expect(tabs.map(tab => tab.appId)).toEqual([POLO_TAB.appId, canvasAppTab.appId, spaceAppTab.appId])
     // Exactly one tab is active, and it is the one the shell says is active.
     expect(tabs.map(tab => tab.active)).toEqual([false, true, false])
+  })
+
+  it('POO-434 复审 H2: the ACTIVE tab (strip + home) carries the shadow-minimal hairline face; inactive tabs stay bare', () => {
+    // Active tab sits on the same bg-background as the bar itself — without
+    // the hairline face it disappears into the bar (the review's dark-home
+    // screenshot finding). shadow-minimal IS the 1px hairline token since U1.
+    shellActiveTabId = canvasAppTab.id
+    render(tree())
+    const activeStripTab = document.querySelector('[data-testid="topbar-tab"][data-active="true"]')!
+    expect(activeStripTab.className).toContain('bg-background')
+    expect(activeStripTab.className).toContain('shadow-minimal')
+    for (const inactive of Array.from(document.querySelectorAll<HTMLElement>('[data-testid="topbar-tab"][data-active="false"]'))) {
+      expect(inactive.className).not.toContain('shadow-minimal')
+    }
+    cleanup()
+
+    shellActiveTabId = HOME_TAB_ID
+    render(tree())
+    const homeTab = document.querySelector('[data-testid="topbar-home-tab"]')!
+    expect(homeTab.className).toContain('shadow-minimal')
+    const activeStripAfterHome = document.querySelectorAll('[data-testid="topbar-tab"][data-active="true"]')
+    expect(activeStripAfterHome.length).toBe(0)
   })
 
   it('POO339: the app id is exposed separately from the tab id (a canvas app tab id is NOT the app id)', () => {

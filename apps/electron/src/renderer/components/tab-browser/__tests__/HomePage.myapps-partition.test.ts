@@ -307,6 +307,13 @@ describe('HomePage 我的应用 partition × C12 (list is the single source)', (
     expect(screen.getByTestId('home-myapp-open-app-2')).toBeTruthy()
     expect(screen.getByTestId('home-myapp-open-app-3')).toBeTruthy()
 
+    // POO-434 裁定 B: the row's primary open button lifts nothing — hover is
+    // the subtle accent wash only (no translate, no hover shadow).
+    const openClass = screen.getByTestId('home-myapp-open-app-2').className
+    expect(openClass).toContain('hover:bg-accent/90')
+    expect(openClass).not.toContain('-translate-y')
+    expect(openClass).not.toContain('hover:shadow')
+
     // app-1 carries publishedEntryId ON THE ROW → published badge + withdraw,
     // no publish entry; the unpublished rows flip the other way.
     expect(screen.getByTestId('home-myapp-badge-app-1').textContent).toBe('Published')

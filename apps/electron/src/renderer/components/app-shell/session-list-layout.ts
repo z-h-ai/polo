@@ -22,6 +22,8 @@ export const SESSION_LIST_MAX_WIDTH = 480
 export const SESSION_LIST_HOVER_OPEN_DELAY_MS = 300
 export const SESSION_LIST_HOVER_CLOSE_DELAY_MS = 200
 export const SESSION_LIST_OVERLAY_LAYER_ID = 'session-list-overlay'
+/** POO-434 U3 (Q16-A): the yield-band category navigation overlay's Esc layer id. */
+export const CATEGORY_NAV_OVERLAY_LAYER_ID = 'category-nav-overlay'
 
 /**
  * Resolve initial persisted mode. POO-398 规则 05 (Q5-A): the retired 'pinned'
@@ -112,29 +114,46 @@ export function resolveSessionListDragEnd(params: {
 }
 
 export interface NavigatorToggleActionConfig {
-  mode: 'restore' | 'sidebar'
+  mode: 'restore' | 'sidebar' | 'category-overlay'
   /** POO-398 规则 01/08: state-paired copy — 打开左侧栏 / 收起·打开分类导航. */
   labelKey: 'navigator.leftbar.open' | 'navigator.s1.hide' | 'navigator.s1.open'
   pressed: boolean
 }
 
 /**
- * POO-398 规则 01 (Q1-CUR) + 08 (Q8-A): single PanelLeft button in the
- * navigator header — the main switch (主开关).
- * - In overlay mode: clicking opens the left sidebar as a column
- *   (「打开左侧栏」 — no more 固定为列 copy).
- * - In column mode: clicking toggles the classification sidebar with
- *   state-paired copy (「收起/打开分类导航」).
+ * POO-398 规则 01 (Q1-CUR) + 08 (Q8-A), POO-434 U3 (Q16-A): single PanelLeft
+ * button in the navigator header — the main switch (主开关). The action is a
+ * PURE matrix over the space form and the sidebar's preference × derived
+ * visibility:
+ * - Session list is the overlay: clicking restores it (「打开左侧栏」) — the
+ *   category overlay never competes with it (Q16-A: 导航自身是浮层时开关仍是
+ *   restore 模式).
+ * - Yield band (navigator is a column but the derivation hosts no sidebar
+ *   column): the click opens the classification navigation as a floating
+ *   overlay — 「打开左侧栏」, pressed false. It writes NO preference and does
+ *   NOT read one: BOTH stored sub-states (preference ON or OFF) open the
+ *   overlay, and widening the window brings the column back by itself.
+ * - Otherwise: toggles the classification sidebar with state-paired copy
+ *   (「收起/打开分类导航」) riding the DERIVED visibility.
  */
 export function resolveNavigatorToggleAction(params: {
   navigatorAsOverlay: boolean
   /**
-   * The classification sidebar's visibility. 复查 P2-2: pass the DERIVED
-   * visibility (AppShell's isAssistantSidebarVisible — space-yield included),
-   * not the raw stored preference, or the pressed state/label would claim a
-   * column the derivation is currently hiding.
+   * Whether the SPACE DERIVATION hosts the sidebar column at all
+   * (AppShell's spaceDecision.sidebarColumnVisible — preference-independent).
+   * The yield band keys on THIS: the navigator is a column while the
+   * derivation hosts none → the only action that can surface the
+   * classification content is the transient category overlay, whatever the
+   * stored preference says.
    */
-  effectiveSidebarVisible: boolean
+  derivationHostsSidebarColumn: boolean
+  /**
+   * The classification sidebar's DERIVED visibility (AppShell's
+   * isAssistantSidebarVisible). Only the sidebar branch reads it, for
+   * state-paired label/pressed: the pressed state must not claim a column
+   * that is not on screen (复查 P2-2).
+   */
+  sidebarColumnVisible: boolean
 }): NavigatorToggleActionConfig {
   if (params.navigatorAsOverlay) {
     return {
@@ -143,9 +162,19 @@ export function resolveNavigatorToggleAction(params: {
       pressed: false,
     }
   }
+  // Q16-A yield band: whenever the derivation cannot host the column, the
+  // ask could never land — the click becomes the category navigation overlay
+  // (transient — no preference write, no preference read).
+  if (!params.derivationHostsSidebarColumn) {
+    return {
+      mode: 'category-overlay',
+      labelKey: 'navigator.leftbar.open',
+      pressed: false,
+    }
+  }
   return {
     mode: 'sidebar',
-    labelKey: params.effectiveSidebarVisible ? 'navigator.s1.hide' : 'navigator.s1.open',
-    pressed: params.effectiveSidebarVisible,
+    labelKey: params.sidebarColumnVisible ? 'navigator.s1.hide' : 'navigator.s1.open',
+    pressed: params.sidebarColumnVisible,
   }
 }

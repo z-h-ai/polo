@@ -9,6 +9,28 @@
    (renderer/index.css is source(none) + an explicit production scan list). */
 @source './scenes.tsx';
 @source './gallery.tsx';
+/* POO-434 复审维护: the design-token contract guards and the shared UI
+   stylesheet are DESIGN INPUTS even though no scene imports them. The
+   renderer scan list (index.css @source) enumerates the components/contexts/
+   pages/… trees — that is why component-directory tests land in the module
+   graph — but it never covered these four paths, so their edits never
+   reached build.py's input fingerprint and prototype_refresh reported them
+   as unreviewed-input-changes. Register each path explicitly (not a
+   directory glob: the surrounding test dirs hold dozens of files the
+   baseline does not consume):
+   - renderer/__tests__/muted-foreground-contrast.test.ts — token guard
+     (derived muted-foreground + hairline/modal shadow contracts);
+   - renderer/lib/__tests__/client-workbench-style.test.ts — workbench
+     adapter contract (what the hosts publish vs inherit);
+   - packages/shared/…/theme-muted-contrast.test.ts — themeToCSS derivation
+     contract (25 combos, two backdrops, premultiplied alpha);
+   - packages/ui/src/styles/index.css — defines --surface and the
+     --color-surface bridge behind bg-surface, consumed by the UI
+     components these scenes render. */
+@source '../../../../../../apps/electron/src/renderer/__tests__/muted-foreground-contrast.test.ts';
+@source '../../../../../../apps/electron/src/renderer/lib/__tests__/client-workbench-style.test.ts';
+@source '../../../../../../packages/shared/src/config/__tests__/theme-muted-contrast.test.ts';
+@source '../../../../../../packages/ui/src/styles/index.css';
 
 /* Browsing-shell override, scoped to this baseline document only.
    The renderer ships `overflow: hidden` on html/body because the Electron

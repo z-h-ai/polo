@@ -22,6 +22,8 @@ G4 `sources/g4-product.css`、`sources/g4-review-record.md`、固定 Renderer `s
 
 ## 微透材质合同（POO-105，用户 2026-10-19 接受 explore-r5 A）
 
+> 复审注（POO-434，2026-12-20）：本合同的「24px blur 微透」已被 Spec §13.15「安静纸面」取代——纯色主题下材质面改为不透明、blur 令牌为 0（`backdrop-filter` 声明保留），前景实色与禁用合同的字面色沿用；Haze 风景主题的毛玻璃不在取代范围内。
+
 默认浅色增加「微透材质」层，权威确认摘录在 `references/poo105-confirmation.md`，固定参考快照在 `assets/prototypes/poo105-materials/approved-r5.html`（绑定见同目录 `source-binding.json`）。合同要点：
 
 - 作用域：`data-client-material="light"` 标记 + 默认浅色主题同时成立才生效——视觉暗色判定用 `isDark`（覆盖系统深色、Scenic 壁纸与深色专属自定义主题），存在自定义主题文件（`presetTheme`）时不投放；第三方 App 内部不套用。缺标记时全部回落既有不透明样式。

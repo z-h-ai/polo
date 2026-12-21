@@ -111,7 +111,7 @@ export function ProjectEntryHistoryErrorFace({ projectName, createOrigin, onRetr
       <button
         type="button"
         data-testid="project-entry-retry"
-        className="mt-[4px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+        className="mt-[4px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
         onClick={onRetry}
       >
         {t('project.entry.reloadHistory')}

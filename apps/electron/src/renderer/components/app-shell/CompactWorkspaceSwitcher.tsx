@@ -206,7 +206,7 @@ export function CompactWorkspaceSwitcher({
           <button
             type="button"
             data-workspace-switcher="topbar"
-            className="titlebar-no-drag ml-1 h-9 flex-1 min-w-0 flex items-center justify-start gap-1 px-3 rounded-[8px] border border-foreground/6 text-sm text-foreground/55 hover:bg-foreground/5 hover:text-foreground transition-colors cursor-pointer data-[state=open]:bg-foreground/5 data-[state=open]:text-foreground"
+            className="titlebar-no-drag ml-1 h-9 flex-1 min-w-0 flex items-center justify-start gap-1 px-3 rounded-lg border border-foreground/6 text-sm text-foreground/55 hover:bg-foreground/5 hover:text-foreground transition-colors cursor-pointer data-[state=open]:bg-foreground/5 data-[state=open]:text-foreground"
             aria-label={t('workspace.selectWorkspace')}
           >
             <CrossfadeAvatar
@@ -288,7 +288,7 @@ export function CompactWorkspaceSwitcher({
                     <button
                       type="button"
                       onClick={() => handleRemoveWorkspace(workspace)}
-                      className="shrink-0 h-9 w-9 rounded-[8px] flex items-center justify-center text-foreground/50 hover:text-destructive hover:bg-destructive/10 transition-colors"
+                      className="shrink-0 h-9 w-9 rounded-lg flex items-center justify-center text-foreground/50 hover:text-destructive hover:bg-destructive/10 transition-colors"
                       aria-label={t("workspace.removeWorkspace")}
                     >
                       <Trash2 className="h-4 w-4" />
@@ -298,7 +298,7 @@ export function CompactWorkspaceSwitcher({
                     <button
                       type="button"
                       onClick={() => { onSelect(workspace.id, true); setOpen(false) }}
-                      className="shrink-0 h-9 w-9 rounded-[8px] flex items-center justify-center text-foreground/50 hover:text-foreground hover:bg-foreground/10 transition-colors"
+                      className="shrink-0 h-9 w-9 rounded-lg flex items-center justify-center text-foreground/50 hover:text-foreground hover:bg-foreground/10 transition-colors"
                       aria-label={t("sidebarMenu.openInNewWindow")}
                     >
                       <ExternalLink className="h-4 w-4" />

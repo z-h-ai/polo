@@ -351,7 +351,11 @@ describe('POO-430 U3 — 悬停显隐（⋯ 与 继续/开始 按钮）', () => 
 
     const card = workCard('pj-hover')
     expect(card.className).toContain('group')
-    expect(card.className).toContain('hover:-translate-y-[1px]')
+    // POO-434 U2: the card hover is the border tint only — no lift, no shadow.
+    expect(card.className).toContain('hover:border-foreground-20')
+    expect(card.className).not.toContain('-translate-y')
+    expect(card.className).not.toContain('shadow-middle')
+    expect(card.className).not.toContain('shadow-xs')
 
     const menu = card.querySelector('[data-testid="home-project-menu"]') as HTMLButtonElement
     expect(menu.getAttribute('aria-label')).toBe('更多操作')

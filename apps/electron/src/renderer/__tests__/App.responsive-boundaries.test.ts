@@ -40,7 +40,10 @@ function manifestSelectedRendererCss(): string {
   // The Home route lives in the main renderer entry (src/renderer/index.html).
   // Vite attaches CSS to the ENTRY/CHUNK nodes of the import graph, so the
   // authoritative selection = walk imports from the entry and collect the
-  // union of `css` arrays.
+  // union of `css` arrays, concatenated in walk order. Since v0.81.0 the
+  // entry graph statically carries a second CSS asset (file-classification),
+  // so the old "exactly one asset" invariant no longer holds; the contract
+  // below only needs the Home launcher + token rules from the main sheet.
   const entryKey = Object.keys(manifest).find(
     key => key.endsWith('index.html') && manifest[key]?.isEntry,
   )
@@ -59,12 +62,10 @@ function manifestSelectedRendererCss(): string {
   }
   walk(entryKey)
   const uniqueCss = [...new Set(cssFiles)]
-  if (uniqueCss.length !== 1) {
-    throw new Error(
-      `expected exactly one manifest-selected CSS asset for the renderer entry graph, got ${uniqueCss.length}: ${uniqueCss.join(', ')}`,
-    )
+  if (uniqueCss.length === 0) {
+    throw new Error('manifest-selected renderer entry graph carries no CSS assets — stale build output?')
   }
-  return readFileSync(join(rendererDist, uniqueCss[0]!), 'utf8')
+  return uniqueCss.map(file => readFileSync(join(rendererDist, file), 'utf8')).join('\n')
 }
 
 /** Strip ALL whitespace so minified media-query spacing cannot matter. */
@@ -196,19 +197,30 @@ describe('Home launcher responsive-boundary contract (manifest-selected compiled
     expect(desktopJoined.includes('.p-\\[18px\\]{padding:18px}')).toBe(false)
   })
 
-  it('emits the frozen scoped-token parity for the Home/guard surfaces (light + dark)', () => {
-    // R42: the surface-scoped parity block must be TOP-LEVEL so the `.dark`
-    // descendant form matches html.dark, and both surfaces carry the frozen
-    // source-derived accent/muted values.
-    // Minified forms: Lightning CSS drops quotes inside attribute selectors
-    // and normalizes oklch lightness to percentages.
+  it('POO-434: the frozen scoped-token parity is gone — gated surfaces inherit the theme', () => {
+    // The frozen POO-41 surface block (Home launcher / narrow-window guard /
+    // Catalog) was removed by 安静纸面 U1: no pinned accent/success/muted
+    // values, no font pin, no font-smoothing override, and no region-scoped
+    // card elevation anymore.
     // flatCss is whitespace-stripped: oklch components lose their separators.
-    expect(flatCss.includes('--accent:#6e56cf')).toBe(true)
-    expect(flatCss.includes('--muted-foreground:oklch(52%.012270)')).toBe(true)
-    expect(flatCss.includes('--accent:#a98be1')).toBe(true)
-    expect(flatCss.includes('--muted-foreground:oklch(68%.01270)')).toBe(true)
-    expect(flatCss.includes('.dark[data-testid=home-app-hub]')).toBe(true)
-    expect(flatCss.includes('.dark[data-testid=window-width-guard]')).toBe(true)
+    expect(flatCss.includes('--accent:#6e56cf')).toBe(false)
+    expect(flatCss.includes('--accent:#a98be1')).toBe(false)
+    expect(flatCss.includes('--success:#27956a')).toBe(false)
+    expect(flatCss.includes('--success:#62c99a')).toBe(false)
+    expect(flatCss.includes('--muted-foreground:oklch(52%.012270)')).toBe(false)
+    expect(flatCss.includes('--muted-foreground:oklch(68%.01270)')).toBe(false)
+    expect(flatCss.includes('.dark[data-testid=home-app-hub]')).toBe(false)
+    expect(flatCss.includes('.dark[data-testid=window-width-guard]')).toBe(false)
+    expect(flatCss.includes('-webkit-font-smoothing:auto')).toBe(false)
+    // The old scoped two-layer card elevation is gone (no blur shadows at all
+    // for the hairline --shadow-xs), and the global token compiles to a ring.
+    expect(flatCss.includes('8px22px')).toBe(false)
+    expect(flatCss.includes('12px26px')).toBe(false)
+    expect(flatCss.includes('--shadow-xs:0001pxrgba(var(--foreground-rgb),var(--shadow-border-opacity))')).toBe(true)
+    // The quiet-paper default palette reaches the compiled sheet: warm paper
+    // background and the derived muted-foreground mix.
+    expect(flatCss.includes('--background:#fbfbfa')).toBe(true)
+    expect(flatCss).toMatch(/--muted-foreground:color-mix\(insrgb,var\(--foreground\)\d+%,var\(--background\)\)/)
   })
 
   it('covers the full 760/761/1080/1081 contract: exactly the two inclusive min-width boundaries for the Home launcher', () => {
