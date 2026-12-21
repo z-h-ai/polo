@@ -650,6 +650,7 @@ function AppShellContent({
     onUnarchiveSession,
     onMarkSessionRead,
     onMarkSessionUnread,
+    onClearActiveViewingSession,
     onSessionStatusChange,
     onRenameSession,
   onOpenSettings,
@@ -986,6 +987,25 @@ function AppShellContent({
       }
     }
     return null
+  }, [navState])
+
+  // [leak fix] Shell view-state ownership boundary — the REAL "left the chat
+  // view" edge. ChatPage can stay mounted (0x0 hidden) after navigating home,
+  // so its unmount cleanup never fires; this effect watches the authoritative
+  // shell state instead: whenever the viewed chat moves off session X (home,
+  // another session, another navigator), emit clearActiveViewing(X). The
+  // main process CASes the clear against the session currently holding the
+  // workspace binding, so ordering vs ChatPage's setActiveViewing(Y) (child
+  // effects fire before this parent effect) is idempotent — Y is never hurt.
+  const lastViewedSessionRef = React.useRef<string | null>(null)
+  React.useEffect(() => {
+    const currentSessionId = isSessionsNavigation(navState) ? navState.details?.sessionId ?? null : null
+    const previousViewedSessionId = lastViewedSessionRef.current
+    lastViewedSessionRef.current = currentSessionId
+    if (previousViewedSessionId !== null && previousViewedSessionId !== currentSessionId) {
+      onClearActiveViewingSession(previousViewedSessionId)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navState])
 
   const sessionFilter = sessionsContext?.filter ?? null

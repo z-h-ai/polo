@@ -2769,11 +2769,15 @@ export default function App() {
     window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', workspaceId: windowWorkspaceId ?? '' })
   }, [updateSessionById, windowWorkspaceId])
 
-  // [leak fix] the chat view left (ChatPage unmounted: back to the session
-  // list, panel closed). Nothing else tells the main process the user moved
-  // off this session, so its agent runtime would stay pinned as "viewing".
+  // [leak fix] the chat view left. Emitted from two places: the shell
+  // view-state effect (AppShell watches navState.details leaving a session —
+  // the REAL boundary, since ChatPage can stay mounted at 0x0 after "home")
+  // and ChatPage's unmount cleanup as a fallback. The payload carries the
+  // leaving sessionId; the main process CASes the clear against the session
+  // currently holding the workspace binding, so out-of-order events (after a
+  // setActiveViewing(Y)) can never dispose Y's runtime.
   const handleClearActiveViewingSession = useCallback((sessionId: string) => {
-    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', workspaceId: windowWorkspaceId ?? '' })
+    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', sessionId, workspaceId: windowWorkspaceId ?? '' })
   }, [windowWorkspaceId])
 
   const handleMarkSessionRead = useCallback((sessionId: string) => {

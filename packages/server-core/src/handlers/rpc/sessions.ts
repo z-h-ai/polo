@@ -823,11 +823,13 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.setActiveViewingSession(sessionId, command.workspaceId)
       case 'clearActiveViewing':
         {
-          // [leak fix] the chat view left (ChatPage unmounted — back to the
-          // list / panel closed): drop the workspace's active-viewing binding
-          // and hand the session's agent runtime back. Same workspace-context
-          // guard as setActiveViewing, minus the session lookup (the session
-          // may legitimately be gone already).
+          // [leak fix] the chat view left (shell view state moved off this
+          // session — home / another session / another navigator; ChatPage
+          // unmount emits the same scoped command as a fallback). The CAS in
+          // the manager only clears when THIS session still holds the
+          // workspace's binding, so an event ordered after set(Y) can never
+          // touch Y. Same workspace-context guard as setActiveViewing, minus
+          // the session lookup (the session may legitimately be gone already).
           const activeWorkspaceId = ctx.workspaceId
             ?? (
               ctx.webContentsId === null
@@ -841,7 +843,7 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
             )
           }
         }
-        return sessionManager.setActiveViewingSession(null, command.workspaceId)
+        return sessionManager.clearActiveViewingSession(command.sessionId, command.workspaceId)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':

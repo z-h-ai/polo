@@ -72,7 +72,10 @@ export interface ISessionManager {
     options?: { projectId?: string },
   ): Promise<void>
   setActiveViewingSession(sessionId: string | null, workspaceId: string): void
-  clearActiveViewingSession(workspaceId: string): void
+  /** Session-scoped CAS: only clears when `sessionId` currently holds the binding. */
+  clearActiveViewingSession(sessionId: string, workspaceId: string): void
+  /** Workspace-wide clear (workspace switch with no windows left behind). */
+  clearWorkspaceActiveViewing(workspaceId: string): void
 
   // ---------------------------------------------------------------------------
   // Session configuration

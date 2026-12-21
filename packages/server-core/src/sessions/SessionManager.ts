@@ -9942,12 +9942,26 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Clear active viewing session for a workspace.
-   * Called when all windows leave a workspace to ensure read/unread state is correct.
+   * [leak fix] Session-SCOPED CAS clear of the viewing binding: only the
+   * session that is CURRENTLY the workspace's active view may clear it —
+   * otherwise this is a no-op. Drives the shell view-state boundary
+   * (navState.details leaving a session) and ChatPage's unmount fallback.
+   * Out-of-order events can never hurt the successor: if set(Y) landed before
+   * clear(X), X is no longer the binding and Y's runtime is untouched.
    */
-  clearActiveViewingSession(workspaceId: string): void {
-    // [leak fix] this is the "moved off to empty" leave boundary (workspace
-    // switch with no window left behind) — hand the runtime back too.
+  clearActiveViewingSession(scopedSessionId: string, workspaceId: string): void {
+    if (this.activeViewingSession.get(workspaceId) !== scopedSessionId) return
+    this.activeViewingSession.delete(workspaceId)
+    this.disposeAgentRuntimeAtViewingBoundary(this.sessions.get(scopedSessionId), 'viewing-left')
+  }
+
+  /**
+   * Clear the whole workspace's viewing binding. Called when all windows
+   * leave a workspace (workspace switch) to ensure read/unread state is
+   * correct — and, [leak fix], the previously viewed session's runtime is
+   * handed back at this "moved off to empty" boundary too.
+   */
+  clearWorkspaceActiveViewing(workspaceId: string): void {
     const previousSessionId = this.activeViewingSession.get(workspaceId)
     this.activeViewingSession.delete(workspaceId)
     if (previousSessionId !== undefined) {

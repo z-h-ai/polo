@@ -573,10 +573,10 @@ test('[leak fix] navigating home mid-turn disposes the runtime once the turn set
   expect(spawnRecords.length).toBe(1)
   const childA = fakeChildren[0]!
 
-  // User navigates home mid-turn ('clearActiveViewing' → null). The
-  // viewing-left boundary runs while the turn is live and must be skipped by
-  // the guards.
-  sm.setActiveViewingSession(null, workspace.id)
+  // User navigates home mid-turn — the shell view-state boundary emits the
+  // session-scoped clearActiveViewing. The viewing-left boundary runs while
+  // the turn is live and must be skipped by the guards.
+  sm.clearActiveViewingSession(managedSessionA.id, workspace.id)
   expect(killRecords.some(k => k.pid === childA.pid)).toBe(false)
 
   await sendPromise
@@ -602,8 +602,9 @@ test('[leak fix] returning to a handed-back session cold-starts one fresh runtim
   const childA = fakeChildren[0]!
   expect(childA.exited).toBe(false)
 
-  // User navigates home → the runtime is handed back at the leave boundary.
-  sm.setActiveViewingSession(null, workspace.id)
+  // User navigates home → the shell emits the session-scoped clearActiveViewing
+  // and the runtime is handed back at the leave boundary.
+  sm.clearActiveViewingSession(sessionA.id, workspace.id)
   const childAKilled = await waitForChildKilled(childA.pid, 10_000)
   expect(childAKilled).toBe(true)
   expect(aliveChildCount()).toBe(0)
@@ -622,6 +623,73 @@ test('[leak fix] returning to a handed-back session cold-starts one fresh runtim
   expect(alive).toBe(1)
   expect(newChild.exited).toBe(false)
   expect(killRecords.some(k => k.pid === childA.pid)).toBe(true)
+}, 60_000)
+
+// [leak fix] clearActiveViewing is a session-scoped CAS against the workspace
+// viewing binding: whichever order the shell events land in — set(Y) BEFORE
+// clear(X), or clear(X) BEFORE set(Y) — the outcome is identical (X handed
+// back, Y untouched). An out-of-order clear can never dispose the successor's
+// runtime. This is what makes the shell view-state effect and ChatPage's
+// setActiveViewing safe to interleave on a session switch.
+test('[leak fix] clearActiveViewing is order-idempotent against the viewing binding', async () => {
+  t0 = Date.now()
+
+  // ---- order 1: set(Y) lands first, clear(X) arrives afterwards ----
+  const sessionX = createSessionRecord(`cas-x-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionX.id, workspace.id)
+  await sm.sendMessage(sessionX.id, 'X message one')
+  await waitForSessionSettled(sessionX)
+  const childX = fakeChildren[0]!
+  expect(childX.exited).toBe(false)
+
+  const sessionY = createSessionRecord(`cas-y-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionY.id, workspace.id) // A→B hand-off: X disposed via the previous-id path
+  await sm.sendMessage(sessionY.id, 'Y message one')
+  await waitForSessionSettled(sessionY)
+  const childY = fakeChildren[1]!
+  await waitForChildKilled(childX.pid, 10_000)
+  expect(childX.exited).toBe(true)
+  expect(childY.exited).toBe(false)
+
+  // Out-of-order clear for X — X no longer holds the binding, pure no-op.
+  const killsBeforeOutOfOrderClear = killRecords.length
+  sm.clearActiveViewingSession(sessionX.id, workspace.id)
+  expect(killRecords.length).toBe(killsBeforeOutOfOrderClear)
+  expect(aliveChildCount()).toBe(1)
+
+  // Y untouched and still reusing its runtime.
+  await sm.sendMessage(sessionY.id, 'Y message two')
+  await waitForSessionSettled(sessionY)
+  expect(spawnRecords.length).toBe(2)
+
+  // ---- order 2: clear(C) lands first, set(D) afterwards ----
+  const sessionC = createSessionRecord(`cas-c-${sessionCounter}`)
+  sm.setActiveViewingSession(sessionC.id, workspace.id)
+  await sm.sendMessage(sessionC.id, 'C message one')
+  await waitForSessionSettled(sessionC)
+  const childC = fakeChildren[2]!
+  expect(childC.exited).toBe(false)
+
+  const sessionD = createSessionRecord(`cas-d-${sessionCounter}`)
+  sm.clearActiveViewingSession(sessionC.id, workspace.id) // C still holds the binding → disposed
+  await waitForChildKilled(childC.pid, 10_000)
+  expect(childC.exited).toBe(true)
+
+  sm.setActiveViewingSession(sessionD.id, workspace.id) // successor arrives after the clear
+  await sm.sendMessage(sessionD.id, 'D message one')
+  await waitForSessionSettled(sessionD)
+  const childD = fakeChildren[3]!
+
+  await sm.sendMessage(sessionD.id, 'D message two')
+  await waitForSessionSettled(sessionD)
+
+  printTimeline('CAS ordering variant')
+  const alive = aliveChildCount()
+  console.log(`summary cas-ordering: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childDAlive=${!childD.exited}`)
+  expect(spawnRecords.length).toBe(4)
+  expect(killRecords.length).toBe(3)
+  expect(alive).toBe(1)
+  expect(childD.exited).toBe(false)
 }, 60_000)
 
 // [fix-agent-subprocess-leak] auth-retry leg: the old attemptAuthRetry path did
