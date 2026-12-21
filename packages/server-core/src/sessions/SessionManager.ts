@@ -2816,8 +2816,14 @@ export class SessionManager implements ISessionManager {
       return undefined // The verified desktop proxy owns every HTTP billing attempt.
     }
     if (connection?.managedBy !== 'admin') return undefined
-    const scope = this.assistantBillingScopeFor(managed, connection)
-    if (!scope) return undefined
+    // POO-437 re-review: the CONSTRUCTION-time scope must stay fail-closed —
+    // building the agent without billing hooks (scope unavailable / offline
+    // read-only / a managedTrustedScope error) would let the local proxy skip
+    // admission entirely. The never-throwing `assistantBillingScopeFor` is
+    // only for the timing tracker's protocol attribution, never here.
+    const original = this.managedTrustedScope(managed), adminOrigin = getAdminUrl()
+    if (!original || !adminOrigin || isRuntimeOfflineReadOnly()) throw new Error('Trusted assistant billing scope is unavailable')
+    const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', adminOrigin, accountId: original.accountId, productSpaceId: original.productSpaceId }
     const fence = getRuntimeFenceGeneration(), accountGeneration = getTrustedAccountGeneration()
     return createAssistantBillingHooks(scope, () => {
       const current = this.managedTrustedScope(managed)
