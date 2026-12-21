@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "c8a73aa269ef85549f41c3628cad83af9e29504cb46e6e7fc949c372c5776e7d"
+    "entries/baseline.html": "2f7f682a3db8d5bbdf782b6d14b85515343e550f44d5780d8bf7b70562e9081c"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "b63103702df3395bc2674bae81205b905031a126de43782dd3b532d5320583ec",
+  "input_fingerprint": "39f6eb6b484198840daa9d7684fcd55e885a80924765fa55753b0f5ab96b570f",
   "inputs": {
     "lockfiles": {
       "bun.lock": "05bfbd95064552e05a9245347cf88410306b003972112f5a20367fc1952d2da7",
@@ -503,6 +503,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/error-message-actions.test.ts": "8db0b174e3f5facd200c96cede921076c2b2ccfe0492d53313bd88286f2960a6",
       "apps/electron/src/renderer/components/app-shell/__tests__/genui-webview-lifecycle.test.ts": "aaacc64d2a1984a67c139678d89987be4de782cd7e5ec728af9ffe8b6c380fe3",
       "apps/electron/src/renderer/components/app-shell/__tests__/goal-status.test.ts": "00eca9b8fded3819c8eb8f955fa49d402b56788eac13093768673d12d3010061",
+      "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts": "4374dc68c60c9122afbd8151482293fb48d8296541ab440eb87b1c84f00fd6d5",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts": "f4462986c30fc6fa70b2c9f306c45e174e001e95a3579b808771c244d0b377b0",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout.test.ts": "0f98fa957db195775744f9352a91ebedc57f73c90876d02e6c462c45906166e5",
       "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts": "ca55c82f8aab75551f57ff628a34ffc23ba61d8f9a9bbd97d2e09194daf3e4cc",
@@ -570,7 +571,7 @@
       "apps/electron/src/renderer/components/app-shell/input/useAutoGrow.ts": "1d43c2206c031fb2fde39142c78037e2563762905316c2a55303804209060046",
       "apps/electron/src/renderer/components/app-shell/input/useModelVisionToggle.ts": "7fcd89b253f6ba444da0ab53dc2a8249434260fe6c932a6b54b61b21c6860937",
       "apps/electron/src/renderer/components/app-shell/input/working-directory-history.ts": "e97cf0a8260730a28bc8be2bd5f9c19c9ba897f44e90beaa67d0b839d3ac0d45",
-      "apps/electron/src/renderer/components/app-shell/panel-constants.ts": "1c6c254837ec65448404a60e8455596fc7ac26eea8fdf8c8e6e7e39c5ce54dc4",
+      "apps/electron/src/renderer/components/app-shell/panel-constants.ts": "f7d533bec3a0586cb1caafa2c078f850215dfeab695a5a612e696dee76e6594f",
       "apps/electron/src/renderer/components/app-shell/plan-approval-message.ts": "7a8c89ae8e39d5ff9cb988efedca53b268bfa127d8981786e4b8351e3991b9be",
       "apps/electron/src/renderer/components/app-shell/right-pane-layout.ts": "3e084d3672494cd0ab0d4beebdd2503183c48e41b22e521599d6c427d43dbbda",
       "apps/electron/src/renderer/components/app-shell/session-list-layout.ts": "16f7bdf97a47b5501c4343bba852a9e402489659e4ff24813f9b07fdcba3259c",
@@ -1947,39 +1948,10 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "81d94ab17a3b9a654c928ac65f1b6756786e81c7",
+    "head": "2ddb334e1367564696f0d91ccb9ea178de09b239",
     "head_dirty": [
-      "apps/electron/src/renderer/components/app-shell/ChatDisplay.tsx",
-      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts",
-      "apps/electron/src/renderer/components/chat/AuthRequestCard.tsx",
-      "apps/electron/src/renderer/components/ui/CompactSourceSelector.tsx",
-      "apps/electron/src/renderer/components/ui/CompactWorkingDirectorySelector.tsx",
-      "apps/electron/src/renderer/components/ui/EditPopover.tsx",
-      "apps/electron/src/renderer/components/ui/HeaderIconButton.tsx",
-      "apps/electron/src/renderer/components/ui/LazyCalendar.tsx",
-      "apps/electron/src/renderer/components/ui/PanelHeaderCenterButton.tsx",
-      "apps/electron/src/renderer/components/ui/SourceSelectorPopover.tsx",
-      "apps/electron/src/renderer/components/ui/TopBarButton.tsx",
-      "apps/electron/src/renderer/components/ui/calendar.tsx",
-      "apps/electron/src/renderer/components/ui/client-workbench.ts",
-      "apps/electron/src/renderer/components/ui/confirm-dialog.tsx",
-      "apps/electron/src/renderer/components/ui/entity-icon.tsx",
-      "apps/electron/src/renderer/components/ui/entity-list-empty.tsx",
-      "apps/electron/src/renderer/components/ui/entity-list.tsx",
-      "apps/electron/src/renderer/components/ui/entity-row.tsx",
-      "apps/electron/src/renderer/components/ui/flat-panel.tsx",
-      "apps/electron/src/renderer/components/ui/label-menu.tsx",
-      "apps/electron/src/renderer/components/ui/label-value-popover.tsx",
-      "apps/electron/src/renderer/components/ui/mention-badge.tsx",
-      "apps/electron/src/renderer/components/ui/mention-menu.tsx",
-      "apps/electron/src/renderer/components/ui/metadata-badge.tsx",
-      "apps/electron/src/renderer/components/ui/rich-text-input.tsx",
-      "apps/electron/src/renderer/components/ui/session-status-menu.tsx",
-      "apps/electron/src/renderer/components/ui/slash-command-menu.tsx",
-      "apps/electron/src/renderer/components/ui/sortable-list.tsx",
-      "apps/electron/src/renderer/components/ui/styled-context-menu.tsx",
-      "apps/electron/src/renderer/components/ui/workbench-controls.tsx",
-      "apps/electron/src/renderer/pages/ChatPage.tsx"
+      "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts",
+      "apps/electron/src/renderer/components/app-shell/panel-constants.ts"
     ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
