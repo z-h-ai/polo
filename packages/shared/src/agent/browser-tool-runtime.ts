@@ -1194,7 +1194,10 @@ async function executeSingleCommand(args: {
     return fns.authorizeCommand(parts, (facts, lease) => {
       const guarded = {...fns};
       if (fns.executeAuthorizedAction) {
-        for (const method of ['navigate','goBack','goForward','click','clickAt','drag','fill','type','select','sendKey','upload'] as const) {
+        // POO-477 (承接 POO-292 遗留一): evaluate joins the authorized dispatch
+        // so its pre-dispatch review (top-level frame identity, electron side)
+        // runs with the SAME inspected facts the authorization decided on.
+        for (const method of ['navigate','goBack','goForward','click','clickAt','drag','fill','type','select','sendKey','upload','evaluate'] as const) {
           (guarded as unknown as Record<string, unknown>)[method] = (...values: unknown[]) => fns.executeAuthorizedAction!(parts, facts, method, values, lease);
         }
       }

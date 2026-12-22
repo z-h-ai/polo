@@ -67,6 +67,25 @@ import type {
 
 export type { BrowserInstanceInfo }
 
+/**
+ * POO-477 (承接 POO-292 遗留一): the pre-dispatch review for an authorized
+ * arbitrary script. Between the authorization and the dispatch the TOP-LEVEL
+ * frame identity — url + documentId, the same trusted anchors the inspected
+ * facts carry — must be UNCHANGED. Evaluate has no usable element digest (its
+ * probe resolves the volatile page-level target by design), so the identity
+ * comparison replaces the digest comparison the element verbs get.
+ *
+ * A mismatch refuses with the SAME 「Browser target changed」 verdict the click
+ * path uses: isPageChangeRefusal maps it to the settled 'page_or_policy_changed'
+ * notice for a presented card, the audit records not_dispatched, and an
+ * unconfirmed action may re-authorize against fresh facts in perform's bounded
+ * retry. Unit-testable on purpose — no electron imports run in the function.
+ */
+export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'url' | 'documentId'>, top: { url: string; documentId: string } | null | undefined): void {
+  if (!top || top.url !== facts.url || top.documentId !== facts.documentId)
+    throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+}
+
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
 const TOOLBAR_LOAD_MAX_RETRIES = 4
 const TOOLBAR_LOAD_RETRY_DELAY_MS = 500
@@ -3275,9 +3294,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       permit.started=true
     }
     // POO-400 rule 6/EXT-11: drag and upload are card-gated on external pages
-    // and can now reach this dispatcher through an authorized lease. evaluate
-    // deliberately stays unmapped (pre-dispatch re-check is POO-292's scope).
-    const allowed:Record<string,string>={navigate:'navigate',back:'goBack',forward:'goForward',click:'click', 'click-at':'clickAt', fill:'fill',type:'type',select:'select',key:'sendKey',paste:'sendKey',drag:'drag',upload:'upload'}
+    // and can now reach this dispatcher through an authorized lease. POO-477
+    // (承接 POO-292 遗留一): evaluate is mapped too — its pre-dispatch review is
+    // the TOP-LEVEL frame identity comparison (assertEvaluateTargetUnchanged),
+    // not the element digest.
+    const allowed:Record<string,string>={navigate:'navigate',back:'goBack',forward:'goForward',click:'click', 'click-at':'clickAt', fill:'fill',type:'type',select:'select',key:'sendKey',paste:'sendKey',drag:'drag',upload:'upload',evaluate:'evaluate'}
     if(facts.browserId!==id||allowed[parts[0]??'']!==method)throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser command binding changed; nothing was executed')
     const check=async(point?:{x:number;y:number})=>{
       let current:BrowserActionFacts
@@ -3306,6 +3327,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         // setFileInputFiles never consults the guard, so without this call
         // withActionGuard's checks never ran for these two verbs.
         case 'drag':await instance.cdp.beforeActionInput();return this.drag(id,args[0] as number,args[1] as number,args[2] as number,args[3] as number)
+        case 'evaluate':{
+          // POO-477 (承接 POO-292 遗留一): before any script runs, re-read the
+          // TOP-LEVEL frame identity and refuse on any change. Deliberately NOT
+          // routed through beforeActionInput — the shared digest check resolves
+          // the volatile page-level target for evaluate and would fire on every
+          // dynamic page; assertEvaluateTargetUnchanged IS this verb's check.
+          const top=await instance.cdp.topFrameIdentity().catch(() => null)
+          assertEvaluateTargetUnchanged(facts,top)
+          return this.evaluate(id,args[0] as string)
+        }
         case 'upload':{
           // POO-400 EXT-11: the authorized upload reuses uploadFile's exact
           // validation (workspace whitelist + sensitive-file refusal). A

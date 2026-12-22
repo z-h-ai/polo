@@ -2245,3 +2245,107 @@ describe('POO-378 U5: evaluate error surface and digest display', () => {
     }
   })
 })
+
+describe('POO-477 (承接 POO-292 遗留一): evaluate pre-dispatch review', async () => {
+  // Lazy import: the electron mock above must be installed before this module
+  // loads (same pattern as the BrowserPaneManager import below).
+  const { assertEvaluateTargetUnchanged } = await import('../browser-pane-manager')
+  const coreFacts = (url = 'https://shop.example.com/', documentId = 'frame-1:load-1') => ({
+    documentId,
+    url,
+    frameUrl: url,
+    connected: true,
+    tag: 'body',
+    role: '',
+    name: '',
+    href: '',
+    inputType: '',
+    formText: '',
+    fields: {},
+    hasInlineMutation: false,
+    zoomFactor: 1,
+    targetId: '42',
+  })
+  /** Installs a cdp double. The real guard only runs the shared digest check
+   *  when the dispatched method calls beforeActionInput — evaluate never does
+   *  (its review is the top-frame identity instead), so this double runs the
+   *  dispatch directly, exactly like the production evaluate path. */
+  function installCdp(instance: any, top: { url: string; documentId: string } | null) {
+    ;(instance as any).cdp = {
+      topFrameIdentity: mock(async () => {
+        if (top === null) throw new Error('Page.getFrameTree failed')
+        return top
+      }),
+      evaluateExpression: mock(async (expression: string) => ({ ran: expression })),
+      withActionGuard: mock(async (_check: () => Promise<void>, dispatch: () => Promise<unknown>) => dispatch()),
+      beforeActionInput: mock(async () => {}),
+    }
+  }
+
+  it('assertEvaluateTargetUnchanged passes on identical identity and refuses on any change', () => {
+    const facts = coreFacts()
+    expect(() => assertEvaluateTargetUnchanged(facts, { url: facts.url, documentId: facts.documentId })).not.toThrow()
+    // A navigation before the dispatch → refused with the SAME verdict text
+    // the element verbs use (isPageChangeRefusal → page_or_policy_changed).
+    expect(() => assertEvaluateTargetUnchanged(facts, { url: 'https://other.example/', documentId: facts.documentId })).toThrow('Browser target changed; nothing was executed')
+    // A document swap (same URL, new loader) is a change too.
+    expect(() => assertEvaluateTargetUnchanged(facts, { url: facts.url, documentId: 'frame-1:load-2' })).toThrow(BrowserActionNotDispatched)
+    // A failed top-frame read refuses closed.
+    expect(() => assertEvaluateTargetUnchanged(facts, null)).toThrow('Browser target changed; nothing was executed')
+    expect(() => assertEvaluateTargetUnchanged(facts, undefined)).toThrow('Browser target changed; nothing was executed')
+  })
+
+  it('the authorized evaluate re-checks the top-level frame, then dispatches once', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('eval-review')
+    const instance = manager.getInstance('eval-review')! as any
+    try {
+      const facts = { ...coreFacts(), browserId: 'eval-review' }
+      installCdp(instance, { url: facts.url, documentId: facts.documentId })
+      const result = await manager.executeAuthorizedAction(
+        'eval-review',
+        ['evaluate', 'document.title'],
+        facts,
+        'evaluate',
+        ['document.title'],
+        'b'.repeat(36),
+        Date.now() + 60_000,
+      )
+      expect(result).toEqual({ ran: 'document.title' })
+      expect(instance.cdp.evaluateExpression).toHaveBeenCalledTimes(1)
+    } finally { manager.destroyAll() }
+  })
+
+  it('a page change between authorization and dispatch refuses the script before any input', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('eval-changed')
+    const instance = manager.getInstance('eval-changed')! as any
+    try {
+      const facts = { ...coreFacts(), browserId: 'eval-changed' }
+      installCdp(instance, { url: 'https://shop.example.com/checkout', documentId: 'frame-1:load-2' })
+      await expect(manager.executeAuthorizedAction(
+        'eval-changed',
+        ['evaluate', 'window.writes++'],
+        facts,
+        'evaluate',
+        ['window.writes++'],
+        'c'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+      // Nothing reached the page.
+      expect(instance.cdp.evaluateExpression).not.toHaveBeenCalled()
+      // A dead top-frame read refuses closed as well.
+      installCdp(instance, null)
+      await expect(manager.executeAuthorizedAction(
+        'eval-changed',
+        ['evaluate', 'window.writes++'],
+        facts,
+        'evaluate',
+        ['window.writes++'],
+        'd'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('Browser target changed')
+      expect(instance.cdp.evaluateExpression).not.toHaveBeenCalled()
+    } finally { manager.destroyAll() }
+  })
+})

@@ -901,10 +901,21 @@ export class BrowserCDP {
     }
   }
 
+  /** POO-477 (POO-292 遗留一): the TOP-LEVEL frame identity — the same trusted
+   *  url + documentId view inspectAction builds its facts from. The authorized
+   *  arbitrary-script dispatch re-reads this right before the script runs and
+   *  refuses on any change: evaluate has no usable element digest (its probe
+   *  resolves the volatile page-level target by design), so the identity
+   *  comparison replaces the digest comparison the other verbs get. */
+  async topFrameIdentity(): Promise<{ url: string; documentId: string }> {
+    const tree = await this.send('Page.getFrameTree')
+    const frame = tree.frameTree.frame
+    return { url: frame.url, documentId: frame.id + ':' + frame.loaderId }
+  }
+
   /** Read-only facts for Host authorization. Resolves the original DOM node,
    * never accepts page/model supplied authorization or executable JS. */
-  async inspectAction(parts: string[]): Promise<Omit<import('@polo-ai/shared/agent/browser-action-authorization').BrowserActionFacts, 'browserId'>> {
-    const tree = await this.send('Page.getFrameTree');
+  async inspectAction(parts: string[]): Promise<Omit<import('@polo-ai/shared/agent/browser-action-authorization').BrowserActionFacts, 'browserId'>> {    const tree = await this.send('Page.getFrameTree');
     const frame = tree.frameTree.frame;
     let objectId: string | undefined;
     let targetId = "";
