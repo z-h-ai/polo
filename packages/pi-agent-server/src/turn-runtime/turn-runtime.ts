@@ -516,9 +516,19 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             try {
               await deps.session.agent.continue();
             } catch (error) {
-              debug(`recovery continue failed: ${error instanceof Error ? error.message : String(error)}`);
-              // finalize releases any still-held error before the terminal —
-              // the red card lands on the baseline error path.
+              const message = error instanceof Error ? error.message : String(error);
+              debug(`recovery continue failed: ${message}`);
+              // Unit 5 review (P3): the ORIGINAL held error died at the
+              // discard above (the resend was committed), and a continue()
+              // that throws usually never produced a fresh error event to
+              // repopulate the slot — finalize alone would end this turn
+              // SILENTLY (outcome on polo_turn_end only, no error on the
+              // wire). Surface it on the error channel like the outer
+              // `turn loop failed` handler, then finalize. (If a fresh error
+              // event DID arrive mid-continue, it repopulates the slot and
+              // finalize still releases it — both signals describe the same
+              // failure.)
+              deps.emitError(message, 'prompt_error');
               finalize('error');
               return;
             }

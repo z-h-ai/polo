@@ -9,7 +9,15 @@
 export type TurnRuntimeParams = { -readonly [K in keyof typeof TURN_RUNTIME]: number };
 
 export const TURN_RUNTIME = {
-  /** Watchdog: no first provider event this long after the request was issued ends the turn as no_response. */
+  /**
+   * Watchdog: no first provider event this long after the request was issued
+   * ends the turn as no_response. 2026-12-22 预发实测校准 (staging,
+   * deepseek-flash, thinking high, streaming — probe-firstevent.json): the
+   * first reasoning delta arrived at 855 / 812 / 770 ms over 3 runs, ≈35×
+   * margin — the 30s default STAYS. The earlier "content only at the end"
+   * shapes (probe-ceiling-b.log, 71s/114s) were total-latency artifacts of
+   * non-streaming probes, not the streaming production path.
+   */
   firstEventTimeoutMs: 30_000,
   /** Watchdog: no stream data for this long while a request is in flight ends the turn as stalled. */
   streamIdleTimeoutMs: 600_000,
@@ -72,10 +80,16 @@ export const OUTPUT_LIMITS = {
    * first ladder value strictly below the rejected one. Rejected at the last
    * rung → the original error surfaces.
    *
-   * Production gateway rejection shape (POO-479 probe, plan unit 5): a bare
-   * EMPTY-BODY 400 — openai-node surfaces it as "400 status code (no body)".
-   * The SDK's isContextOverflow matches that shape via its Cerebras pattern,
-   * which the exclusion table in turn-runtime/output-limit.ts filters out.
+   * Production gateway rejection shapes (POO-479 probes, plan unit 5): TWO
+   * forms coexist on the gateway. (a) a bare EMPTY-BODY 400 — openai-node
+   * surfaces it as "400 status code (no body)" (probe-ceiling-a.log);
+   * (b) a 400 WITH a JSON error body, e.g. an explicit 1048576 cap returns
+   * `{"error":{"message":"Invalid max_tokens value, the valid range of
+   * max_tokens is [1, 393216] …"}}` (probe-firstevent.json, 2026-12-22). The
+   * output-limit classifier covers BOTH (OL-02/03 empty body, OL-05 JSON
+   * body); the SDK's isContextOverflow matches the empty-body shape via its
+   * Cerebras pattern, which the exclusion table in turn-runtime/output-limit.ts
+   * filters out.
    *
    * Overflow verdict (FINAL, POO-479 review round): TRUE overflow = the error
    * message matches the SDK overflow word list AND the context occupancy is
@@ -95,32 +109,53 @@ export const OUTPUT_LIMITS = {
 } as const;
 
 /**
- * Unit 5 pre-production calibration checklist — results are recorded HERE and
- * in the test fixtures (plan §4 unit 5):
- *  1. Probe the gateway's rejection text for an explicit 1048576 cap
- *     (`scripts/probe/length-probe.ts` `cap-accept`) and pin the fixture to
- *     that exact shape.
- *  2. Measure the p95 of request-issue → first stream event with thinking ON
- *     (probe logs show first content arriving only at the END of the total
- *     latency — 71s / 114s). If the healthy path can exceed
- *     `firstEventTimeoutMs`, raise the constant HERE before the release;
- *     the 30s default must not kill healthy long generations.
- *  3. Probe what shape the gateway returns for a TRUE context overflow
- *     (needed to keep the overflow verdict's word list honest — the
- *     downgrade ladder's empty-body 400 shape must stay distinguishable
- *     from it).
- *  4. The delay from a compaction END to the follow-up request being issued
- *     (`compactResendStartTimeoutMs` guards exactly that gap — review I3;
- *     first-event latency after the request is item 2's measurement). The
- *     gap is normally milliseconds; if a real environment (slow disk
- *     rebuilding agent state, big kept-recent sets) can exceed 10s, raise
- *     the constant HERE.
- *  5. (POO-479 unit 4 review) The p95 of SESSION RESTORE (ensureSessionReady
- *     / worker session rebuild) → request issued. The main process's 30s
- *     「prompt written → request issued」watch spans the WHOLE gap INCLUDING
- *     that restore (the worker emits `started` only once the request is
- *     actually issued), so a slow rebuild (big session file, cold caches,
- *     slow disk) eats into the same budget — measure it; if a healthy
- *     restore can approach 30s, raise the main-process constant (or split
- *     the phase) rather than letting restores kill turns.
+ * Unit 5 pre-production calibration — RESULTS, recorded 2026-12-22 (plan §4
+ * unit 5; probes in the 2026-12-21 user-session-continue-diagnosis report).
+ * Every constant below was re-checked against these numbers; none changed.
+ *
+ *  1. cap-accept, re-run 2026-12-22 (probe-firstevent.json): 32768 / 65536 /
+ *     131072 / 262144 all accepted (200); an explicit 1048576 is rejected
+ *     400 WITH a JSON error body ("Invalid max_tokens value, the valid range
+ *     of max_tokens is [1, 393216] …"). The earlier probe had recorded an
+ *     EMPTY-body 400 (probe-ceiling-a.log) — BOTH shapes coexist on the
+ *     gateway; the output-limit classifier already has tests for both
+ *     (OL-02/03 empty body, OL-05 JSON body). No code change needed.
+ *  2. First-event latency (预发 deepseek-flash 实测, thinking high,
+ *     streaming, 3 runs): firstReasoningAtMs = 855 / 812 / 770 — <1s to the
+ *     first reasoning delta on the streaming path. Margin vs
+ *     `firstEventTimeoutMs` ≈ 35× → 30s STAYS (see the constant above).
+ *  3. TRUE overflow shape (probe-ceiling-c.json): an ~888k-token input
+ *     returns 502 "Credential proxy upstream request failed" — wrapped by
+ *     the credential proxy, the upstream error text is NOT visible, so the
+ *     overflow word list cannot match and true-overflow recovery does not
+ *     trigger in that shape. Impact is bounded: deepseek-flash's DECLARED
+ *     window (131072) is far below its real one (≥510k), so the pre-send
+ *     compaction fires long before a real overflow can; for models that
+ *     declare ≥ their real window, a true overflow ends the turn as `error`
+ *     (bounded, content preserved, the message is visible). Known
+ *     limitation, not a defect.
+ *  4. Compaction end → resend request issued (`compactResendStartTimeoutMs`
+ *     guards exactly this Polo-internal gap — review I3): not re-probed on
+ *     staging; the loopback wire tests (turn-runtime.wire.test.ts W4) pin
+ *     the resend to be issued within milliseconds of the compaction → 10s
+ *     STAYS.
+ *  5. (POO-479 unit 4 review) prompt written → first model request issued —
+ *     the WHOLE gap the main-process no-motion watch covers, INCLUDING the
+ *     worker's session restore. Real `session-server.ts` subprocess + loop
+ *     upstream, 5 fresh workers per variant, 2026-12-22 (Bun, M-series;
+ *     restore measured locally — the cost is JSONL parse + agent-state
+ *     rebuild, independent of the gateway):
+ *      - fresh small session (session creation included): p95 = 7ms,
+ *        max = 7ms (values 6,6,6,6,7);
+ *      - warm second turn in the same worker: ≤ 2ms;
+ *      - a PREWRITTEN 2000-message session (1000 user/assistant pairs)
+ *        restored by ensureSession()/continueRecent(): p95 = 11ms,
+ *        max = 11ms (values 11,11,11,11,11; the issued request carried all
+ *        2000 restored messages, proving the restore ran inside the
+ *        measured gap).
+ *     Margin vs NO_MOTION_RESEND_TIMEOUT_MS (30s, shared/src/
+ *     turn-runtime-flags.ts) ≈ 2700× → BOTH 30s constants STAY. If a real
+ *     environment ever approaches 30s here (huge session file, cold caches,
+ *     slow disk), raise THAT constant (3× the observed p95, rounded up to a
+ *     multiple of 5s) rather than letting restores kill turns.
  */
