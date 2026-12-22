@@ -1130,11 +1130,17 @@ describe('BrowserCDP', () => {
         '<label><span>银行卡号</span><input id="bank-no" type="text"></label>',
         '<label for="login-pw">登录密码</label><input id="login-pw" type="text">',
         // Review P1-3②: loosened English card-number wording — separator and
-        // case insensitive (cardNumber, Card no., card-no…).
+        // case insensitive (cardNumber, Card no., card-no…). Third-round
+        // review P3-1 adds the cc-num variant (ccnum) and Credit/Debit card
+        // annotations, plus grouped 16-19 digit values (spaces stripped).
         '<input id="cardnum" name="cardNumber">',
         '<input id="cardno-ph" placeholder="Card no.">',
         '<input id="card-dash" name="card-number">',
+        '<input id="ccnum" name="ccnum">',
+        '<label for="credit-label">Credit Card</label><input id="credit-label" name="card">',
+        '<input id="debit-ph" placeholder="Debit card">',
         '<input id="digits" inputmode="numeric" name="member-card" value="6222021234567890">',
+        '<input id="digits-spaced" inputmode="numeric" name="member-card" value="4111 1111 1111 1111">',
         '<input id="digits-short" inputmode="numeric" name="member-card" value="12345">',
         '<input id="digits-noname" inputmode="numeric" value="6222021234567890">',
         '<textarea id="note" placeholder="备注"></textarea>',
@@ -1157,8 +1163,15 @@ describe('BrowserCDP', () => {
       expect(probe.call(q('cardnum'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
       expect(probe.call(q('cardno-ph'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
       expect(probe.call(q('card-dash'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // P3-1: the cc-num variant and Credit/Debit card annotations hit.
+      expect(probe.call(q('ccnum'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('credit-label'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('debit-ph'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
       // 16-19 consecutive digits + card-named numeric field → credential.
       expect(probe.call(q('digits'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // P3-1: grouped digit spellings hit too (spaces stripped before the
+      // 16-19 digit match).
+      expect(probe.call(q('digits-spaced'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
       // Too short → not the digits arm; the card qualifier wording does not
       // hit 'member-card' either (no number/no/# qualifier).
       expect(probe.call(q('digits-short'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
@@ -1190,7 +1203,7 @@ describe('BrowserCDP', () => {
       expect(huge.iconClueText).toHaveLength(500)
     })
 
-    it('containerText: ONLY a word-boundary confirm button reads its dialog and an onsubmit form reads its text', async () => {
+    it('containerText: ONLY a word-boundary confirm button reads its dialog (the onsubmit form branch is gone)', async () => {
       const { wc, clueDeclaration } = captureClueProbe()
       const cdp = new BrowserCDP(wc as any)
       await cdp.inspectAction(['click', 'target'])
@@ -1201,9 +1214,12 @@ describe('BrowserCDP', () => {
         // P2-1: `ok` inside a word (Book now / Cookie settings) is NOT a
         // confirm-type hit — the match needs the word boundary.
         '<div role="dialog" id="book-dialog"><p>预订房间</p><button id="book">Book now</button></div>',
-        // P1-4 (b): an inline onsubmit attribute is the only form signal.
+        // Third-round review P1-B: the inline-onsubmit form-text branch was
+        // REMOVED — onsubmit fires on submit, not while typing, and the branch
+        // dyed clicks and ANY target inside the form (traditional sites got
+        // the same mis-ask the React narrowing fixed).
         '<form id="payform" onsubmit="return false"><p>订单金额 100 元 支付</p><input id="amount" value="">'
-        + '<button id="go" type="submit">提交订单</button></form>',
+        + '<button id="go" type="submit">提交订单</button><a id="back-cart">返回购物车</a></form>',
         // Delegated listeners (React) without onsubmit: no container text.
         '<form id="reactform"><p>结算 提交订单</p><input id="amount2"></form>',
         '<div id="wrap">自动保存备注内容<input id="autosave" onchange="save()"></div>',
@@ -1218,28 +1234,37 @@ describe('BrowserCDP', () => {
       expect(probe.call(q('orphan-ok'), 'click', '确认')).toMatchObject({ containerText: '' })
       // P2-1: `ok` embedded in a word no longer reads as confirm-type.
       expect(probe.call(q('book'), 'click', 'Book now')).toMatchObject({ containerText: '' })
-      // P1-4 (b): form carries an inline onsubmit attribute → the form's
-      // visible text (the real auto-submit signal).
-      const go = probe.call(q('go'), 'click', '提交订单') as { containerText: string }
-      expect(go.containerText).toContain('订单金额 100 元')
-      // Filling a field inside the same onsubmit form reads the form text too.
-      const amount = probe.call(q('amount'), 'fill', '金额') as { containerText: string }
-      expect(amount.containerText).toContain('订单金额 100 元')
-      // P1-4: a form WITHOUT onsubmit (React-style delegated listeners) never
-      // dyes the container text — the checkout-address mis-ask is gone.
+      // P1-B: an onsubmit form's text NO LONGER dyes anything — not the
+      // submit button click, not a field fill, not an unrelated link inside
+      // the same form (「支付」 in the form text must not pop a funds card).
+      expect(probe.call(q('go'), 'click', '提交订单')).toMatchObject({ containerText: '' })
+      expect(probe.call(q('amount'), 'fill', '金额')).toMatchObject({ containerText: '' })
+      expect(probe.call(q('back-cart'), 'click', '返回购物车')).toMatchObject({ containerText: '' })
+      // A form WITHOUT onsubmit (React-style delegated listeners) never dyed
+      // the container text either — the checkout-address mis-ask stays gone.
       expect(probe.call(q('amount2'), 'fill', '地址')).toMatchObject({ containerText: '' })
-      // An inline-mutation input outside any form → '' (no dialog, no onsubmit).
+      // An inline-mutation input outside any form → '' (no dialog).
       expect(probe.call(q('autosave'), 'fill', '备注')).toMatchObject({ containerText: '' })
     })
 
-    it('regionText: the focused editable element contributes its OWN text only (review P3-④)', async () => {
+    it('regionText: own text + the submit controls of the nearest form/dialog (P1-C); links and non-submit buttons stay out', async () => {
       const { wc, clueDeclaration } = captureClueProbe()
       const cdp = new BrowserCDP(wc as any)
       await cdp.inspectAction(['key', 'Enter'])
       const win = new Window()
       win.document.body.innerHTML = [
-        // The composer's surroundings (删除草稿 link) must NOT dye the Enter region.
-        '<div id="chat"><p>发送消息给团队</p><a id="draft-link">删除草稿</a><textarea id="msg" placeholder="输入消息"></textarea></div>',
+        // Chat composer: placeholder alone was all the old probe saw — with
+        // the form's 「发送」 submit button joining, Enter recognizes outbound.
+        '<form id="chat"><textarea id="msg" placeholder="输入消息"></textarea>'
+        + '<button id="send" type="submit">发送</button>'
+        // A plain link and an explicit non-submit button never join.
+        + '<a id="draft-link">删除草稿</a><button id="draft-btn" type="button">删除草稿</button>'
+        + '<input id="publish-go" type="submit" value="发布"></form>',
+        // Rich-text editor + toolbar send button under ONE dialog (role=button
+        // submit-class control).
+        '<div role="dialog" id="composer-dialog"><div id="editor" contenteditable="true"></div>'
+        + '<span id="toolbar-send" role="button">发送</span></div>',
+        // No form/dialog around the editable → no submit labels at all.
         '<div id="clean-chat"><p>删除草稿</p><textarea id="bare"></textarea></div>',
         '<button id="elsewhere">打开详情</button>',
       ].join('')
@@ -1251,15 +1276,26 @@ describe('BrowserCDP', () => {
       const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
       // If happy-dom keeps focus on body the probe reads '' — the REAL page
       // world always reports the focused element; assert at least no throw
-      // and, when focus sticks, the element's OWN text (its placeholder).
+      // and, when focus sticks, the region carries own text + submit labels.
       if (win.document.activeElement === focused) {
         expect(keyed.regionText).toContain('输入消息')
-        // The surrounding chat text (发送消息给团队 / 删除草稿) no longer joins.
-        expect(keyed.regionText).not.toContain('发送消息给团队')
+        // P1-C: the form's submit buttons join — the chat 「发送」 and the
+        // input[type=submit] value both dye the region (Enter → outbound).
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).toContain('发布')
+        // Plain links and explicit non-submit buttons NEVER join.
         expect(keyed.regionText).not.toContain('删除草稿')
       }
-      // A bare editable (no placeholder/value/label) reads '' even next to a
-      // 删除草稿 link — the误染 regression stays closed.
+      // Rich-text editor inside the dialog: the toolbar's [role=button] send
+      // control joins the (empty) own text → outbound words present.
+      const editor = q('editor') as any
+      editor.focus()
+      if (win.document.activeElement === editor) {
+        const editorKeyed = probe.call(editor, 'key', '', false) as { regionText: string }
+        expect(editorKeyed.regionText).toContain('发送')
+      }
+      // A bare editable with NO enclosing form/dialog reads '' even next to a
+      // 删除草稿 paragraph — the误染 regression stays closed.
       const bare = q('bare') as any
       bare.focus()
       if (win.document.activeElement === bare) {

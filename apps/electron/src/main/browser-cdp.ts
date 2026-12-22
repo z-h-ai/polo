@@ -1070,8 +1070,9 @@ export class BrowserCDP {
     // type, autofill tokens, credential words in the element's identity plus
     // its <label> text, 16-19-digit card values), ③ icon clues (class names,
     // data-icon / icon-* attributes, svg-use hrefs), ④ a confirm-type
-    // button's dialog text, ⑤ an onsubmit-form's container text and the key
-    // command's focused-editable own text. Clues ONLY feed the black-list
+    // button's dialog text, ⑤ the key command's region text (the focused
+    // editable's own text plus the submit-control labels of its enclosing
+    // form/dialog). Clues ONLY feed the black-list
     // model's classification (the POO-477 wiring reads them from the
     // non-digest display block); they never reach a confirmation card and
     // never enter the action digest. Best-effort like every display probe: a
@@ -1094,9 +1095,12 @@ export class BrowserCDP {
             // P1-3①: label[for] and the wrapping label — a field named "code"
             // labelled 验证码 is a credential target even though its name is
             // clean); a 16-19 digit value in a card-named numeric/text
-            // inputmode field. The English card-number wording is loosened
-            // (review P1-3②): card + separator-insensitive number/no/num/#
-            // (cardNumber, card-number, card_no, "Card no.", card #…) — the
+            // inputmode field (third-round review P3-1: spaces stripped first —
+            // grouped "4111 1111 1111 1111" spellings hit too). The English
+            // card-number wording is loosened (review P1-3② and third-round
+            // review P3-1): card/cc + separator-insensitive number/no/num/#
+            // (cardNumber, card-number, card_no, ccnum, "Card no.", card #…)
+            // and Credit/Debit card annotations — the
             // value the user is ABOUT to type is judged at the authorization
             // core instead, where the 16-19 digit rule runs on the input value.
             let isCredentialTarget = false;
@@ -1117,15 +1121,16 @@ export class BrowserCDP {
                 if (wrapping) labelText += ' ' + trim(wrapping.textContent);
               }
               const identity = trim([target.getAttribute('name'), target.getAttribute('id'), target.getAttribute('placeholder'), target.getAttribute('aria-label'), labelText].join(' ')).toLowerCase();
-              const words = /密码|验证码|卡号|安全码|password|passcode|otp|card[\\s._#-]*(?:number|no|num|#)/i;
+              const words = /密码|验证码|卡号|安全码|password|passcode|otp|(?:card|cc)[\\s._#-]*(?:number|no|num|#)|(?:credit|debit)[\\s._#-]*card/i;
               const inputMode = trim(target.getAttribute('inputmode')).toLowerCase();
               isCredentialTarget = (target.localName === 'input' && type === 'password')
                 || ['password', 'cc-number', 'cc-csc', 'one-time-code'].some(marker => autocomplete.includes(marker))
                 || words.test(identity)
                 || ((inputMode === 'numeric' || inputMode === 'text')
-                  // \\d on purpose: this source lives in a template literal —
-                  // a single backslash would evaluate away before dispatch.
-                  && /^\\d{16,19}$/.test(trim(target.value))
+                  // \\s strip + \\d on purpose: this source lives in a template
+                  // literal — a single backslash would evaluate away before
+                  // dispatch.
+                  && /^\\d{16,19}$/.test(trim(target.value).replace(/\\s+/g, ''))
                   && /卡|card|卡号/i.test(trim(target.getAttribute('name') + ' ' + target.getAttribute('placeholder'))));
             }
             // ③ icon clues: class names + icon attributes + svg-use hrefs (≤500).
@@ -1140,31 +1145,34 @@ export class BrowserCDP {
             const use = typeof target.querySelector === 'function' ? target.querySelector('use') : null;
             if (use) iconParts.push(trim(use.getAttribute('href') || use.getAttribute('xlink:href')));
             const iconClueText = iconParts.filter(Boolean).join(' ').slice(0, 500);
-            // ④/⑤ container text — ONLY the two spec'd shapes (review P1-4):
-            // (a) a confirm-type button (word-boundary hit on 确认|确定|ok|
-            // confirm — P2-1: Book now / Look up / Cookie settings carry an
-            // "ok" INSIDE a word and must not read as confirm-type) reads its
-            // nearest dialog; (b) a target inside a form that carries an
-            // INLINE onsubmit attribute (a real auto-submit signal) reads that
-            // form's text. Delegated listeners (React) never trigger container
-            // text — checkout forms must not dye an address fill with the
-            // submit button's words. Every other case answers ''.
+            // ④ container text — ONE source only (third-round review P1-B): a
+            // confirm-type button (word-boundary hit on 确认|确定|ok|confirm —
+            // P2-1: Book now / Look up / Cookie settings carry an "ok" INSIDE a
+            // word and must not read as confirm-type) reads its nearest
+            // dialog. The inline-onsubmit form-text branch was REMOVED:
+            // onsubmit fires on SUBMIT, not while typing, and the branch dyed
+            // clicks and any target inside the form — traditional sites got
+            // the same mis-ask the React narrowing already fixed. Delegated
+            // listeners (React) never triggered it anyway. Every other case
+            // answers ''.
             let containerText = '';
             const targetText = trim(targetLabelText) || trim(target.innerText);
-            if (/(?:确认|确定|\b(?:ok|confirm)\b)/i.test(targetText)) {
+            if (/(?:确认|确定|\b(?:ok|confirm)\b)/i.test(targetText))
               containerText = visibleText(target.closest('dialog,[role="dialog"]')).slice(0, 300);
-            } else {
-              // NOTE: the form selector below uses double quotes on purpose —
-              // the CDP test mock routes the facts probe by that single-quoted
-              // form-substring literal, which this probe must not match.
-              const form = target.form || target.closest("form");
-              if (form && form.hasAttribute('onsubmit'))
-                containerText = visibleText(form).slice(0, 300);
-            }
-            // ⑤ key region text (review P3-④): the focused editable element's
-            // OWN text only (placeholder / value / label / aria-label, ≤300).
-            // The old dialog/form/parent-container read dyed a chat Enter with
-            // unrelated page words (a 「删除草稿」 link beside the composer).
+            // ⑤ key region text (review P3-④, third-round review P1-C widened):
+            // the focused editable element's OWN text (placeholder / value /
+            // label / aria-label) PLUS the labels of the SUBMIT controls in its
+            // nearest form/[role=dialog]. The own-text-only read missed the
+            // chat composer: an 「输入消息」 placeholder plus the form's
+            // 「发送」 button — Enter bypassed the outbound card. Only
+            // submit-class controls join: input[type=submit]'s value, a
+            // <button> whose type is submit or default (explicit type=button
+            // and type=reset are NOT submit), and [role=button] submit-class
+            // controls (accessibility name = visible text, aria-label
+            // fallback). Plain links and non-submit buttons stay out — the
+            // 「删除草稿」 link beside a composer must not dye the region. The
+            // older whole-container read dyed a chat Enter with unrelated page
+            // words; this read is scoped to submit controls only.
             let regionText = '';
             if (verb === 'key') {
               const editable = (document.activeElement || target).closest('[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],textarea,input');
@@ -1176,7 +1184,25 @@ export class BrowserCDP {
                   for (const l of editable.labels) { const t = trim(l.textContent); if (t) { ownLabelText = t; break; } }
                 }
                 const ownAriaLabel = trim(editable.getAttribute('aria-label'));
-                regionText = [ownPlaceholder, ownValue, ownLabelText, ownAriaLabel].filter(Boolean).join(' ').slice(0, 300);
+                const submitLabels = [];
+                const region = editable.closest('form,[role="dialog"]');
+                if (region && typeof region.querySelectorAll === 'function') {
+                  for (const control of region.querySelectorAll('input[type="submit"],button,[role="button"]')) {
+                    const controlTag = String(control.localName || '').toLowerCase();
+                    if (controlTag === 'input') {
+                      const submitValue = trim(control.getAttribute('value'));
+                      if (submitValue) submitLabels.push(submitValue);
+                      continue;
+                    }
+                    if (controlTag === 'button') {
+                      const buttonType = trim(control.getAttribute('type')).toLowerCase();
+                      if (buttonType === 'button' || buttonType === 'reset') continue;
+                    }
+                    const controlLabel = trim(control.innerText) || trim(control.getAttribute('aria-label'));
+                    if (controlLabel) submitLabels.push(controlLabel);
+                  }
+                }
+                regionText = [ownPlaceholder, ownValue, ownLabelText, ownAriaLabel, ...submitLabels].filter(Boolean).join(' ').slice(0, 300);
               }
             }
             return { isCredentialTarget, iconClueText, containerText, regionText };

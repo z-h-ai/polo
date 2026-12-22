@@ -308,6 +308,17 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		await expectCard(f, f.auth.perform(['fill', '@e1', '4111111111111111'], f.dispatch), { reasonKey: 'blacklist:credential', blacklistItem: 'credential' })
 	})
 
+	test('fill 16 位分组卡号（带空格）：核心 16-19 位判断先去空白再匹配（第三轮 P3-1）', async () => {
+		// 「4111 1111 1111 1111」的分组书写同样命中 —— 信号构造处对 inputValue
+		// 先去空白再跑 /^\d{16,19}$/。
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'input'; f2.role = ''; f2.inputType = 'text'
+			f2.display = { pageTitle: '结账', targetLabel: '收件地址' }
+		})
+		await expectCard(f, f.auth.perform(['fill', '@e1', '4111 1111 1111 1111'], f.dispatch), { reasonKey: 'blacklist:credential', blacklistItem: 'credential' })
+	})
+
 	test('「保存」完整要素完全访问下不再出业务卡（Q7）：豁免运营词 → OTHER → 黑名单制放行', async () => {
 		const f = wiringFixture({ mode: 'allow-all' })
 		f.setFacts(f2 => {
@@ -338,8 +349,10 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		await expect(run).rejects.toThrow('denied')
 	})
 
-	test('originalAuthority 在模型 card 之后、业务要素齐全时仍生效：直接派发，审计 confirmed', async () => {
+	test('originalAuthority 在模型 card 之后、业务要素齐全时仍生效：直接派发，审计 original_authority', async () => {
 		// POO-113 语义保持：用户原话的完整支付模板授权压过模型的资金卡。
+		// 第三轮审查 P2-5：审计 reason 用独立值 original_authority —— confirmed
+		// 只留给用户点了本动作的卡（requestId 存在），不与原话模板授权混用。
 		const f = wiringFixture({ mode: 'allow-all', userText: '支付订单 POO-113-100 给 Merchant 金额100 CNY' })
 		f.setFacts(f2 => {
 			f2.name = '支付'; f2.formText = 'Pay order'
@@ -349,7 +362,8 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		expect(await f.auth.perform(['click', '@e1'], f.dispatch)).toBe(1)
 		expect(f.request).toBeUndefined()
 		expect(f.effects).toBe(1)
-		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'confirmed' })
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'original_authority' })
+		expect(auditOf(f, 'dispatched')).toMatchObject({ reason: 'original_authority' })
 	})
 
 	test('React 委托监听 + 结算表单：containerText 收窄后完全访问放行（不再因表单文字误问）', async () => {
@@ -368,14 +382,20 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:other:allow-all' })
 	})
 
-	test('form 带 onsubmit 属性：containerText=表单文字含「支付」→ 完全访问也出资金卡', async () => {
-		// P1-4 (b)：真实自动提交信号（内联 onsubmit）才取 form 文字 —— 资金词每次问。
+	test('onsubmit 支已删（第三轮 P1-B）：form onsubmit+「支付」不再出卡 —— 结算表单点「返回购物车」完全访问放行', async () => {
+		// P1-4 (b) 反转：内联 onsubmit 的表单文字不再进 containerText —— onsubmit
+		// 在提交时触发而非输入时，且波及点击/任意目标，传统站点同款误问。探测不再
+		// 送表单文字（browser-cdp.test.ts 钉探测侧），资金词只剩 formText，完全访问
+		// 档不参与（方案 A）→ 模型按 OTHER 判 → 放行。
 		const f = wiringFixture({ mode: 'allow-all' })
 		f.setFacts(f2 => {
-			f2.name = '提交订单'; f2.formText = '收银台 订单金额 100 元 支付'
-			f2.display = { pageTitle: '收银台', targetLabel: '提交订单', containerText: '收银台 订单金额 100 元 支付' }
+			f2.name = '返回购物车'; f2.formText = '收银台 订单金额 100 元 支付 提交订单'
+			f2.display = { pageTitle: '收银台', targetLabel: '返回购物车' }
 		})
-		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:funds', matchedWord: '支付', matchedList: 'funds' })
+		expect(await f.auth.perform(['click', '@e1'], f.dispatch)).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(f.effects).toBe(1)
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:other:allow-all', reasonKey: 'other:allow-all' })
 	})
 
 	test('「确定」+ 对话框文字「删除此项目？」→ destructive 卡（词边界确认类 + dialog 文字）', async () => {
@@ -456,10 +476,12 @@ describe('POO-477 审查修复 P2-4：WIRE-02 串联场景', () => {
 })
 
 // ---------------------------------------------------------------------------
-// P1-2：协商不得越过模型 —— 模型裁决为 card 时 act auto 一律不自动执行；
-// 模型 execute（browse）时协商通道照旧。
+// P1-2（第三轮 P1-A 收窄）：协商不越过黑名单卡 —— 仅当模型裁决为 card 且带黑
+// 名单命中项（blacklistItem 非空）时压制 agreementAuto；OTHER 卡照旧走协商
+// （询问档现状：认不出的干净动作仍按两模型一致自动执行）；模型 execute
+// （browse / other:allow-all / 记住的授权）时协商通道照旧。
 // ---------------------------------------------------------------------------
-describe('POO-477 审查修复 P1-2：协商 auto 遇模型出卡', () => {
+describe('POO-477 审查修复 P1-2/P1-A：协商 auto 遇模型黑名单卡压制、OTHER 卡照旧', () => {
 	test('act auto + 「退款」按钮 → 模型 funds → 不自动执行、出卡（完全访问档）', async () => {
 		const f = wiringFixture({ mode: 'allow-all' })
 		f.enableAutoAccept()
@@ -488,6 +510,19 @@ describe('POO-477 审查修复 P1-2：协商 auto 遇模型出卡', () => {
 		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:funds' })
 		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
 		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('act auto + 询问档 + 干净认不出按钮 → 模型 OTHER 卡不压协商，两模型一致照旧自动执行（P1-A 回归钉）', async () => {
+		// 第三轮 P1-A：上轮「模型出卡一律压协商」让询问/未设档位下协商通道整体
+		// 失效 —— OTHER 卡（blacklistItem 为空）不再压制，未设档位（按 ask 语义）
+		// 的干净认不出按钮恢复自动执行，审计 two_model_agreement。
+		const f = wiringFixture({ mode: undefined })
+		f.enableAutoAccept()
+		// wiringFixture 默认即认不出的「收起产品面板」按钮（无词表命中）。
+		expect(await f.auth.perform(['click', '@e1'], f.dispatch, { automatic: true, agreement: 'auto' })).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(f.effects).toBe(1)
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'two_model_agreement', reasonKey: 'other' })
 	})
 
 	test('act auto + 模型 browse（打开详情）→ 照旧自动执行，审计 two_model_agreement', async () => {

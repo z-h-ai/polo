@@ -789,6 +789,23 @@ describe('navigate / key / evaluate / upload / scroll 分类细则', () => {
     expect(decide(base({ verb: 'key', keyName: 'Enter', regionText: '' })).reasonKey).toBe('other:allow-all');
   });
 
+  it('P1-C 聊天回车：placeholder「输入消息」+ 提交控件「发送」并存的区域文字 → outbound（探测修正方向钉）', () => {
+    // 第三轮 P1-C：regionText 现在含最近 form/dialog 内提交控件的标签 —— 聊天框
+    // placeholder 只有「输入消息」时，旧的只看自身文字的探测认不出外发，回车绕卡。
+    const chat = decide(base({ verb: 'key', keyName: 'Enter', regionText: '输入消息 发送' }));
+    expect(chat.tier).toBe('recordable');
+    expect(chat.blacklistItem).toMatchObject({ item: 'outbound', matchedWord: '发送', matchedList: 'outbound' });
+    expect(chat.cardOptions).toContain('allow-once');
+    // 同一区域文字在记住授权下放行（outbound 可记项）。
+    expect(decide(base({ verb: 'key', keyName: 'Enter', regionText: '输入消息 发送', grant: { session: true, forever: false } })).reasonKey).toBe('grant:session');
+  });
+
+  it('P1-C 回车区域无任何提交控件词（只有 placeholder）→ OTHER：完全访问放行、询问档出卡', () => {
+    // 只有「输入消息」自身文字、无发送类提交控件的区域不染外发词。
+    expect(decide(base({ verb: 'key', keyName: 'Enter', regionText: '输入消息' })).reasonKey).toBe('other:allow-all');
+    expect(decide(base({ mode: 'ask', verb: 'key', keyName: 'Enter', regionText: '输入消息' })).reasonKey).toBe('other');
+  });
+
   it('evaluate 脚本正文绝不参与匹配：字段被塞入脚正文也不误判词表', () => {
     const d = decide(base({ verb: 'evaluate', inputValue: 'fetch("https://api.example.com/pay")' }));
     expect(d.blacklistItem).toMatchObject({ item: 'script', reasonKey: 'blacklist:script' });

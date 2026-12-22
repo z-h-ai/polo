@@ -116,7 +116,9 @@ export interface BrowserAuthSignal {
   inputValue: string;
   /** navigate 的目标地址文本。 */
   destinationText: string;
-  /** key 按键所在区域文字（聊天输入区/表单区），由调用方取（spec §5 规则 5）；
+  /** key 按键所在区域文字，由调用方取（spec §5 规则 5；第三轮 P1-C：= 聚焦可编辑
+   *  元素自身文字 + 最近 form/[role=dialog] 内提交控件的标签 —— 聊天框 placeholder
+   *  「输入消息」+ 表单「发送」按钮靠它认出外发；普通链接与非提交按钮不进）；
    *  仅激活键（回车/Return/空格，见 keyName）并入统一匹配文本（P1-1/P2-3/第二轮 P1），其余按键不查区域。 */
   regionText: string;
   /** 按键名（key 动词必传，如 'Enter'、'Space'、'a'、'Escape'；非 key 动词传空串 ——
@@ -153,8 +155,10 @@ export interface BrowserAuthSignal {
   formText: string;
   /** 图标线索（样式名/图标名，如 'trash' 垃圾桶），由调用方从 class/图标名提取（P2-4）。 */
   iconClueText?: string;
-  /** 确认类按钮的对话框文字 / 自动提交控件所在区域文字（spec §5 规则 4/5，如「立即支付」，P2-4）。
-   *  第二轮裁决收紧填写范围：整块表单文字不再放这里，改填必填的 formText（方案 A）。 */
+  /** 确认类按钮的对话框文字（spec §5 规则 4，如「删除此账户？」，P2-4）。
+   *  第二轮裁决收紧填写范围：整块表单文字不再放这里，改填必填的 formText（方案 A）；
+   *  第三轮裁决（P1-B）再收窄：内联 onsubmit 表单文字支已删 —— onsubmit 在提交时
+   *  触发而非输入时，且波及点击/任意目标，传统站点同款误问。 */
   containerText?: string;
   /** 目标 role（如 'tab'，标签页点击按浏览读取放行）。 */
   role?: string;

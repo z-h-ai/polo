@@ -91,33 +91,34 @@ export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'u
 }
 
 /**
- * POO-477 review P2-3: Polo's OWN temp STAGING prefixes — the tmpdir shapes
- * Polo itself writes and a browser upload may legitimately consume:
- *   - polo-ai-transfer-<uuid>/          chunked chat-transfer staging
- *                                       (server-core handlers/rpc/transfer)
- *   - polo-pc-upload-staging/<batchId>/ zip-batch staging
- *                                       (server-core project-context/batch-staging)
- *   - polo-transcode-<random>/          image transcode output (main/platform)
- *   - polo-myapps-<random>/             genui app bundle staging (handlers/genui)
- *   - polo-aipboard-<ts>.png            clipboard-image staging FILES directly
- *                                       under tmpdir (shared utils/files)
- *   - polo-app-pi-sess-<random>/        ephemeral app session dirs
- *                                       (main app-sdk-session)
- * Entries are PATH PREFIXES, not directory names: mkdtemp templates carry a
- * random suffix and the clipboard staging writes files (not dirs), so the
- * match is a literal startsWith against the canonical temp root (trailing
- * separators are part of the prefix where the staging root is a fixed name).
- * Deliberately NOT listed: polo-host-llm- (the host LLM subprocess's PRIVATE
- * HOME — config/credential-bearing, never an upload source).
+ * POO-477 review P2-3 (third-round review P2-6 narrowed): Polo's OWN temp
+ * STAGING prefixes — the tmpdir shapes Polo itself writes and a browser upload
+ * may legitimately consume. Each entry names its real writer:
  */
 const BROWSER_UPLOAD_TMP_STAGING_PREFIXES: readonly string[] = [
+  // 分块聊天转送的暂存目录（写入方：server-core handlers/rpc/transfer，polo-ai-transfer-<uuid>/）。
   'polo-ai-transfer-',
+  // 项目上下文 zip 批量上传的暂存目录（写入方：server-core project-context/batch-staging，polo-pc-upload-staging/<batchId>/）。
   'polo-pc-upload-staging/',
+  // 图片转码输出目录（写入方：main/platform 转码器，polo-transcode-<random>/）。
   'polo-transcode-',
+  // genui 应用构建包暂存目录（写入方：server-core handlers/genui，polo-myapps-<random>/）。
   'polo-myapps-',
+  // 剪贴板图片暂存「文件」（写入方：shared utils/files，polo-aipboard-<ts>.png 直接落在 tmpdir 根下）。
   'polo-aipboard-',
-  'polo-app-pi-sess-',
 ]
+// Entries are PATH PREFIXES, not directory names: mkdtemp templates carry a
+// random suffix and the clipboard staging writes files (not dirs), so the
+// match is a literal startsWith against the canonical temp root (trailing
+// separators are part of the prefix where the staging root is a fixed name).
+// Deliberately NOT listed (third-round review P2-6):
+//   - polo-host-llm-       the host LLM subprocess's PRIVATE HOME —
+//                          config/credential-bearing, never an upload source;
+//   - polo-app-pi-sess-    the app-SDK subprocess's PRIVATE HOME
+//                          (app-sdk-session spawns it with HOME/TMPDIR/TMP/TEMP
+//                          and sessionPath all pointing there) — it holds
+//                          another session's conversation records, never an
+//                          upload source.
 
 /**
  * POO-404 rule 13 (承接于 POO-477, browser upload scenario only): the allowed

@@ -2381,14 +2381,19 @@ describe('POO-404 rule 13 (承接于 POO-477) + review P2-3: browser upload narr
       // Every listed staging prefix passes the guard (dir-shaped and the
       // clipboard FILE shape alike); tmpdir-root and other Polo-ish-but-
       // unlisted names do not.
-      for (const prefix of ['polo-ai-transfer-x', join('polo-pc-upload-staging', 'batch'), 'polo-myapps-x', 'polo-app-pi-sess-x']) {
+      for (const prefix of ['polo-ai-transfer-x', join('polo-pc-upload-staging', 'batch'), 'polo-myapps-x']) {
         expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, prefix, 'file.bin'))).toBe(false)
       }
       expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-aipboard-1730000000000.png'))).toBe(false)
       expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'random-download.bin'))).toBe(true)
       expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-unknown-1', 'f'))).toBe(true)
-      // The LLM subprocess private home stays OUTSIDE the allowance on purpose.
+      // The two subprocess PRIVATE HOMEs stay OUTSIDE the allowance on
+      // purpose: the host-LLM home is config/credential-bearing, and the
+      // app-SDK session dir (polo-app-pi-sess-, third-round review P2-6) has
+      // HOME/TMPDIR/sessionPath all pointing into it — it holds another
+      // session's conversation records, never an upload source.
       expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-host-llm-x', '.config', 'cfg.json'))).toBe(true)
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-app-pi-sess-x', 'session.json'))).toBe(true)
       // Paths OUTSIDE the temp directory are not this guard's concern (home/
       // workspace handling stays with the shared validator).
       expect(outsideBrowserUploadTmpStaging(join(homedir(), 'docs', 'report.txt'))).toBe(false)

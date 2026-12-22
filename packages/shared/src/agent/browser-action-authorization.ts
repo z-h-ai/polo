@@ -54,11 +54,18 @@ export interface BrowserActionFacts {
         isCredentialTarget?: boolean;
         /** POO-477 clue ③: class names + icon attributes + svg-use hrefs (≤500 chars). */
         iconClueText?: string;
-        /** POO-477 clue ④/⑤: confirm-type button's dialog text or an auto-submitting
-         *  input's container text (≤300 chars); '' outside those two cases. */
+        /** POO-477 clue ④ (third-round review P1-B narrowed): a confirm-type
+         *  button's nearest dialog text (≤300 chars); '' everywhere else — the
+         *  inline-onsubmit form-text source was REMOVED (onsubmit fires on
+         *  submit, not on input, and it dyed clicks and any target inside the
+         *  form). */
         containerText?: string;
-        /** POO-477 clue ⑤ (key verb only): visible text around the focused editable
-         *  region (≤300 chars); '' for every other verb. */
+        /** POO-477 clue ⑤ (key verb only; third-round review P1-C widened): the
+         *  focused editable's own text (placeholder/value/label/aria-label)
+         *  PLUS the submit-control labels of its nearest form/[role=dialog]
+         *  (input[type=submit] value, submit/default-typed button text,
+         *  [role=button] label) — plain links and non-submit buttons never
+         *  join (≤300 chars); '' for every other verb. */
         regionText?: string;
     };
 }
@@ -766,19 +773,22 @@ export class BrowserActionAuthorization {
         //   承接，行为不变）；模型 card → 业务要素齐全（pay/send/delete/save 的
         //   REQUIRED_FIELDS 完整）沿用现有业务卡呈现，否则现有 external 卡；
         //   originalAuthority（用户原话模板授权）在模型 card 之后、业务要素齐全
-        //   时仍生效（保持 POO-113 语义，审计 confirmed）。kindOf 保留用于业务
+        //   时仍生效（保持 POO-113 语义，审计 original_authority——第三轮审查
+        //   P2-5：confirmed 只留给用户点了本动作的卡）。kindOf 保留用于业务
         //   要素与本机分类，但不再决定「问不问」。本机 loopback 页面不进模型
         //   （kindOf 先答 'local'，spec §7 本机规则一行不改）；两模型协商通道
-        //   照旧，但模型裁决为 card 时一律不自动执行（审查 P1-2：协商不得越过
-        //   模型）。evaluate 的脚本正文由模型在动词层面强制排除。
+        //   照旧，但模型裁决为黑名单卡（blacklistItem 非空）时不自动执行（审查
+        //   P1-2，第三轮 P1-A 收窄：OTHER 卡照旧走协商，协商不得越过黑名单）。
+        //   evaluate 的脚本正文由模型在动词层面强制排除。
         // 档位映射（fail-safe）：undefined / 未知值 → 'ask'（现状 undefined 永不
         // frees；ask 语义 = 认不出就问，保守出卡）。
         // ------------------------------------------------------------------
         // 凭证识别（spec §1：凭证是前六项，任何档位每次问、任何授权盖不过）：
         // 密码框/验证码/银行卡号栏来自 display 线索（cdp 探测）；「即将输入的值」
         // 的 16–19 位连续数字在这里判（审查 P1-3③：探测只能看到旧值，正在输入
-        // 的卡号只能在授权核心的信号构造处判）。模型对凭证目标恒出卡（credential
-        // 属 ALWAYS_ASK，任何 grant 都盖不过）。
+        // 的卡号只能在授权核心的信号构造处判；第三轮审查 P3-1：匹配前先去空白
+        // ——「4111 1111 1111 1111」的分组书写同样命中）。模型对凭证目标恒出卡
+        // （credential 属 ALWAYS_ASK，任何 grant 都盖不过）。
         const signalInputValue = verb === 'fill' ? fillInputValue(parts)
             : verb === 'type' || verb === 'paste' ? typedInputText(parts)
                 : verb === 'select' ? selectInputValue(parts)
@@ -798,7 +808,7 @@ export class BrowserActionAuthorization {
                     // 模型只对激活键（回车/空格）把它并入匹配文本。
                     regionText: verb === 'key' ? facts.display?.regionText ?? '' : '',
                     keyName: verb === 'key' ? parts[1] ?? '' : '',
-                    isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue),
+                    isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue.replace(/\s+/g, '')),
                     factsIncomplete: facts.incomplete === true,
                     opsWords: policy.policy.dangerousWords,
                     grant: authzHints?.grant ?? { session: false, forever: false },
@@ -890,10 +900,14 @@ export class BrowserActionAuthorization {
             && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
             && agreementVerdict === null
             && !isSubmitControl
-            // POO-477（审查 P1-2）：模型裁决为 card 时协商一律不自动执行（不只凭证
-            // 旁路——spec §1 前六项凌驾一切，两模型的 auto 一致也不是用户授权，不能
-            // 盖过任何模型出卡裁决）。模型 execute 时协商通道照旧。
-            && !externalModelCard
+            // POO-477（第三轮审查 P1-A，修订上轮 P1-2）：协商压制收窄到黑名单卡 ——
+            // 仅当模型裁决为 card 且带黑名单命中项（blacklistItem 非空：前六项任何
+            // 档位每次问、后三项无记住授权）时压制 agreementAuto，spec §1 前六项凌驾
+            // 一切，两模型的 auto 一致也不是用户授权，盖不过黑名单。OTHER/未知动词卡
+            // 照旧走协商（询问档现状：认不出的干净动作仍按两模型一致自动执行，回归
+            // 修复——上轮一律压制让询问/计划/未设档位下的协商通道整体失效）。模型
+            // execute 时协商通道照旧。
+            && !(externalModelCard && externalModelDecision!.blacklistItem !== null)
             && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
         // or it asked 'auto' but this second check refused (rule 5: no
@@ -915,7 +929,9 @@ export class BrowserActionAuthorization {
         // Rule 13: the audit records the authorization source. Precedence:
         // the most immediate source wins; a two-model agreement outranks the
         // passive grants; 'confirmed' means the user clicked a card for THIS
-        // action (requestId exists). POO-477 adds the model's execute reasons
+        // action (requestId exists); the originalAuthority path is audited as
+        // `original_authority` (third-round review P2-5 — never conflated with
+        // a card click). POO-477 adds the model's execute reasons
         // (model:browse / model:other:allow-all / model:grant:session /
         // model:grant:forever) at the tail — every EXTERNAL action is ruled by
         // the model first (review P1-1), and none of the earlier sources can
@@ -964,7 +980,8 @@ export class BrowserActionAuthorization {
             // user; 协商通道照旧), and a MODEL CARD asks with the business face
             // when the business fields are complete, the external face otherwise.
             // originalAuthority survives the model card on complete business
-            // facts (POO-113, audited as confirmed).
+            // facts (POO-113, audited as original_authority — third-round
+            // review P2-5).
             if (!agreementAuto && (agreementForcedCard || (kind !== 'ordinary' && !externalModelAuto) || externalModelCard) && !turnGrant && !modeFree && !sessionGranted && !originalAuthorityApplies) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
@@ -1043,7 +1060,12 @@ export class BrowserActionAuthorization {
                     throw Error('Browser action or policy changed before dispatch; nothing was executed');
                 }
                 this.deps.assertCurrent(scope);
-                await audit('dispatching', grantReason ?? (requestId || originalAuthorityApplies ? 'confirmed' : undefined));
+                // Rule 13 (third-round review P2-5): 'confirmed' keeps its exact
+                // meaning — the user clicked a card for THIS action (requestId
+                // exists). The originalAuthority path gets its own audit value
+                // `original_authority` (the user's verbatim command-template
+                // authorization, not a card click and not a passive grant).
+                await audit('dispatching', grantReason ?? (requestId ? 'confirmed' : originalAuthorityApplies ? 'original_authority' : undefined));
                 assertNotCancelled();
                 this.deps.assertCurrent(scope);
                 if (browserActionDigest(parts)!==auditBase.commandDigest || browserActionDigest(this.deps.userMessages()) !== userSource)
@@ -1056,7 +1078,7 @@ export class BrowserActionAuthorization {
                 this.dispatches.add(controller);
                 try {
                     const result = await dispatch(latestFacts, { id: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 120000, scope, signal: controller.signal });
-                    await audit('dispatched', grantReason ?? (requestId || originalAuthorityApplies ? 'confirmed' : undefined));
+                    await audit('dispatched', grantReason ?? (requestId ? 'confirmed' : originalAuthorityApplies ? 'original_authority' : undefined));
                     return result;
                 }
                 catch (e) {
