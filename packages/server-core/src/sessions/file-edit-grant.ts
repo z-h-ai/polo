@@ -225,7 +225,7 @@ export interface RunDeferredFileEditRetryInput {
    * emits — status 'applied' reused, no card payload). Absent = the retry
    * publish stays silent (the old logger-only behavior).
    */
-  emitPublishReceipt?: (receipt: { toolUseId: string; path: string; publishOutcome: 'published' | 'retry' | 'conflict' }) => void
+  emitPublishReceipt?: (receipt: { toolUseId: string; path: string; publishOutcome: 'published' | 'retry' | 'conflict'; publishedChecksumSha256?: string }) => void
   logger?: { warn?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void }
 }
 
@@ -371,11 +371,15 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
         ...(baselineChecksumSha256 !== undefined ? { baselineChecksumSha256 } : {}),
         reason: 'ai-edit',
       }, { deps: input.deps, ctx: input.requestContext }).then((published) => {
-        // R5 H4 (G4-b): the receipt — same shape as the live path's.
+        // R5 H4 (G4-b): the receipt — same shape as the live path's. R7 H4:
+        // the published receipt carries the uploaded bytes' checksum so the
+        // renderer can gate its knowledge advances on 「written bytes ===
+        // published bytes」.
         input.emitPublishReceipt?.({
           toolUseId: entry.toolUseId,
           path: targetPath,
           publishOutcome: published.status === 'published' ? 'published' : published.status === 'conflict' ? 'conflict' : 'retry',
+          ...(published.status === 'published' ? { publishedChecksumSha256: published.checksumSha256 } : {}),
         })
       }).catch(() => {
         // The journal entry stays (enqueuePendingUpload inside publish);
@@ -464,6 +468,10 @@ export interface FileEditAtToolFacadeInput {
      * payload) so the renderer can advance its sync knowledge — the
      * publish-knowledge loop no longer depends on the 60s recheck alone. */
     publishOutcome?: 'published' | 'retry' | 'conflict'
+    /** POO-450 R7 H4: a 'published' receipt carries the sha256 of the bytes
+     * the upload ACTUALLY landed — the renderer's knowledge-advance gate
+     * (writtenRev === publishedChecksumSha256). Absent on retry/conflict. */
+    publishedChecksumSha256?: string
   }) => void
   emitOpenFileInSidebar: (event: { path: string; title?: string; toolUseId?: string }) => void
   /**
@@ -768,12 +776,17 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
             // R5 H4 (G4-b): the settled outcome rides back as a pure receipt
             // (status 'applied' reused, no card payload — the renderer's
             // intake advances ONLY the sync knowledge; the result card and
-            // queue semantics are untouched).
+            // queue semantics are untouched). R7 H4: a 'published' receipt
+            // carries the uploaded bytes' checksum — the renderer gates the
+            // knowledge advances on 「written bytes === published bytes」 so
+            // a self-save that settled inside the receipt window is never
+            // certified by a receipt about OLDER bytes.
             emitFileEditEvent({
               toolUseId: req.toolUseId,
               path: targetPath,
               status: 'applied',
               publishOutcome: published.status === 'published' ? 'published' : published.status === 'conflict' ? 'conflict' : 'retry',
+              ...(published.status === 'published' ? { publishedChecksumSha256: published.checksumSha256 } : {}),
             })
           }).catch((error) => {
             input.logger?.warn?.('[file-edit] project publish failed (journal keeps the entry):', error instanceof Error ? error.message : String(error))

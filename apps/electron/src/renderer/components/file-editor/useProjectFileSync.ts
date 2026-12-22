@@ -844,11 +844,22 @@ export type TrustedPublishOutcome = 'published' | 'retry' | 'conflict'
  * reused 'applied', NO card payload) closes that signal gap. Card/queue
  * semantics are untouched — this only advances the SYNC knowledge:
  *
- * - published → the server holds the assistant's bytes: advance the publish
- *   knowledge like confirmServerBytes does (lastPublishedRev adopts the
- *   registry's writtenRev on a CLEAN face — on a dirty face the writtenRev
- *   is the user's, not what was published), clear a stale 「未同步」 phase
- *   and clear the assistant ownership (the upload loop is closed).
+ * - published → the server holds EXACTLY the bytes the receipt names
+ *   (`publishedChecksumSha256`, the trusted side's publish-time digest).
+ *   R7 H4: the three knowledge advances (adopt lastPublishedRev / idle /
+ *   clear a stale conflict card) are ALL gated on the registry's
+ *   writtenRev EQUALING that checksum. Without the gate a user self-save
+ *   that settled inside the receipt window (自存去抖 1s vs the office
+ *   upload's duration) was certified published by a receipt about the
+ *   assistant's OLDER bytes — the 30s debounce then deduped against the
+ *   false knowledge and the user's bytes rode NO journal: silently lost
+ *   on the next auto-rebind (R7 探针 C1/D1). On a match the adoption is
+ *   exact (writtenRev IS what landed); on a mismatch the receipt only
+ *   flips the assistant ownership closed (the assistant's bytes DID land)
+ *   plus clears a failed phase the receipt CHAIN itself had raised
+ *   (lastError 'trusted-publish-*') — publish knowledge goes back to the
+ *   60s recheck's confirmServerBytes chain. A receipt without a checksum
+ *   (defensive: nothing provable) never advances the knowledge either.
  * - retry | conflict → the bytes did NOT land: phase failed surfaces the
  *   「未同步到项目 · 重试」 chip; the chip's retry walks the existing
  *   syncPending semantics. A conflict receipt never STACKS a card over an
@@ -856,21 +867,36 @@ export type TrustedPublishOutcome = 'published' | 'retry' | 'conflict'
  *   owns the file; the journal conflict routing via 启动补传 stays the
  *   card's source of truth).
  */
-export function noteTrustedPublishReceipt(realPath: string, outcome: TrustedPublishOutcome): void {
+export function noteTrustedPublishReceipt(realPath: string, outcome: TrustedPublishOutcome, publishedChecksumSha256?: string): void {
   const entry = entries.get(realPath)
   if (!entry?.project) return
   if (outcome === 'published') {
     const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
+    // THE R7 H4 gate: the receipt certifies its own checksum's bytes — the
+    // registry's current written bytes must BE those bytes for the knowledge
+    // advances to fire.
+    const certifiesWrittenBytes = typeof publishedChecksumSha256 === 'string'
+      && publishedChecksumSha256.length > 0
+      && writtenRev === publishedChecksumSha256
     const cleanFace = !fileEditorRegistry.hasUnwrittenChanges(
       fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
       fileEditorRegistry.getPendingContent(realPath),
     )
+    const staleReceiptFailure = entry.phase === 'failed'
+      && (entry.lastError === 'trusted-publish-retry' || entry.lastError === 'trusted-publish-conflict')
     patchEntry(realPath, {
-      ...(cleanFace && writtenRev !== null ? { lastPublishedRev: writtenRev } : {}),
-      phase: 'idle' as const,
-      lastError: null,
+      ...(certifiesWrittenBytes && writtenRev !== null ? { lastPublishedRev: writtenRev } : {}),
+      ...(certifiesWrittenBytes ? { phase: 'idle' as const, lastError: null } : {}),
+      // The assistant's bytes landed either way — the ownership loop closes
+      // (a later user write re-takes it through scheduleSelfSavePublish /
+      // publishNow before any renderer CAS, as before).
       assistantOwned: false,
-      ...(cleanFace && entry.conflict ? { conflict: null } : {}),
+      ...(certifiesWrittenBytes && cleanFace && entry.conflict ? { conflict: null } : {}),
+      // Mismatch + a failed phase the receipt chain itself raised: that
+      // chip's premise (these bytes not on the server) is gone. A failed
+      // phase from a USER-source publish (undo/self-save network failure —
+      // R7 探针 D1) keeps its chip: its bytes are genuinely unpublished.
+      ...(!certifiesWrittenBytes && staleReceiptFailure ? { phase: 'idle' as const, lastError: null } : {}),
     })
     return
   }

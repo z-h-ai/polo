@@ -1298,10 +1298,12 @@ describe('POO-450 R5 H1: 保守分支只认 bind 落戳字段，incoming 守卫�
 
 /* ------------------------------------------------------------------ */
 /* POO-450 R5 H4: 发布结果回执——只推进 sync 知识，不碰结果面             */
+/* R7 H4: published 回执携带已发布字节 checksum，三项推进以                */
+/* 「registry writtenRev === publishedChecksumSha256」为闸               */
 /* ------------------------------------------------------------------ */
 
-describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合）', () => {
-  function dispatchReceipt(outcome: 'published' | 'retry' | 'conflict'): void {
+describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合；R7 H4 checksum 闸）', () => {
+  function dispatchReceipt(outcome: 'published' | 'retry' | 'conflict', publishedChecksumSha256?: string): void {
     dispatchFileEditorSessionEvent({
       type: 'file_edit_result',
       sessionId: 's1',
@@ -1309,6 +1311,7 @@ describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合）', ()
       path: PATH,
       status: 'applied',
       publishOutcome: outcome,
+      ...(publishedChecksumSha256 !== undefined ? { publishedChecksumSha256 } : {}),
     })
   }
 
@@ -1332,8 +1335,9 @@ describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合）', ()
     const queuedAfterApply = registry.getSnapshot(PATH)?.queuedEvents.length ?? 0
     const setsAfterApply = registry.getSnapshot(PATH)?.changeSets.length ?? 0
     expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
-    // The trusted publish settles and its receipt arrives.
-    dispatchReceipt('published')
+    // The trusted publish settles and its receipt arrives — R7 H4: with the
+    // uploaded bytes' checksum, and it names exactly the written rev.
+    dispatchReceipt('published', REV2)
     expect(getSnapshot(PATH)?.phase).toBe('idle')
     expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
     // The result surface is untouched by the RECEIPT: nothing queued, no
@@ -1363,7 +1367,7 @@ describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合）', ()
     publishNow(PATH, 'self-save')
     await settleMicrotasks()
     expect(getSnapshot(PATH)?.phase).toBe('failed')
-    dispatchReceipt('published')
+    dispatchReceipt('published', REVJ)
     expect(getSnapshot(PATH)?.phase).toBe('idle')
     expect(getSnapshot(PATH)?.lastError).toBeNull()
     expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
@@ -1412,6 +1416,99 @@ describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合）', ()
     expect(getSnapshot(PATH)).toBeNull()
     noteIncomingVersion(PATH, { version: 4 }) // project-less entry
     dispatchReceipt('retry')
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+  })
+
+  // R7 H4 用例 a（探针 C1 场景）: 回执窗口内用户自存 → B2 不被认证，
+  // 防抖发布照常把用户字节送入 syncPending（journal/服务器）。
+  it('R7 H4-a: 回执（B1）落在用户自存（B2）之后 → B2 不被认证为已发布；30s 防抖发布照常入 journal', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    const AI_REV = 'a'.repeat(64)
+    const USER_REV = 'f'.repeat(64)
+    // The assistant's applied event (its bytes B1, trusted publish in flight).
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-h4a',
+      path: PATH,
+      status: 'applied',
+      rev: AI_REV,
+      changes: [],
+    })
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(AI_REV)
+    // The user saves ON TOP inside the receipt window (self-save settle).
+    diskRev = USER_REV
+    registry.markLoaded(PATH, { content: 'v40+ai+user\n', rev: USER_REV, eol: 'lf', bom: false, describe: null })
+    scheduleSelfSavePublish(PATH)
+    // B1's receipt lands — it must NOT certify B2.
+    dispatchReceipt('published', AI_REV)
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(USER_REV)
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
+    // The 30s debounce fires → the USER's bytes go to syncPending (durable).
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+    // After the user publish lands, the verdict closes correctly.
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  // R7 H4 用例 b（探针 D1 场景）: undo 发布失败（chip 亮起）后迟到回执
+  // （B1 已发布）→ chip 不被抹、B2 不被认证；离开文件时 B2 照常补传。
+  it('R7 H4-b: undo 失败 chip + 迟到 published 回执（B1）→ chip 保持、B2 不被认证；离开文件补传 B2', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    const AI_REV = 'a'.repeat(64)
+    const USER_REV = 'f'.repeat(64)
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-h4b',
+      path: PATH,
+      status: 'applied',
+      rev: AI_REV,
+      changes: [],
+    })
+    // The user's undo publish fails (network) — the 「未同步到项目 · 重试」 chip.
+    diskRev = USER_REV
+    registry.markLoaded(PATH, { content: 'v40+ai+undo\n', rev: USER_REV, eol: 'lf', bom: false, describe: null })
+    syncPendingOutcome = 'retry'
+    publishNow(PATH, 'undo')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    // B1's trusted upload settles AFTER the failed B2 publish.
+    dispatchReceipt('published', AI_REV)
+    // The chip stays (B2 is genuinely unpublished) and B2 is NOT certified.
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
+    // Leaving the file flushes B2 (the undo attempt + the leave publish).
+    syncPendingOutcome = 'published'
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(2)
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  // R7 H4 用例 c（防御）: 不带 checksum 的 published 回执不推进发布知识
+  // （60s 复核的 confirmServerBytes 链持有裁决权），仅闭合 assistantOwned。
+  it('R7 H4-c: 无 checksum 的 published 回执不推进发布知识（只翻 assistantOwned）', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-h4c',
+      path: PATH,
+      status: 'applied',
+      rev: REV2,
+      changes: [],
+    })
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
+    dispatchReceipt('published')
+    // Nothing provable → the publish knowledge does NOT advance (the 60s
+    // recheck's confirmServerBytes chain owns the verdict).
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
     expect(getSnapshot(PATH)?.phase).toBe('idle')
   })
 })

@@ -41,6 +41,13 @@ export interface FileEditResultEvent {
    * The intake below advances ONLY the sync knowledge: never queued, never
    * re-opens the result card, never clears the queue. */
   publishOutcome?: 'published' | 'retry' | 'conflict'
+  /** R7 H4: a 'published' receipt carries the sha256 of the bytes the
+   * trusted side ACTUALLY uploaded — the receipt's knowledge advances are
+   * gated on the registry's writtenRev EQUALING it. Absent on
+   * retry/conflict (nothing landed) — and an absent checksum on 'published'
+   * never advances the publish knowledge (fail-safe: the 60s recheck's
+   * confirmServerBytes chain owns the verdict instead). */
+  publishedChecksumSha256?: string
 }
 
 /** Interface D: the assistant asks the sidebar to open a file. */
@@ -87,7 +94,7 @@ export function dispatchFileEditorSessionEvent(event: FileEditorQueuedEvent): vo
     // card payload and must not touch the result surface at all (不重开结果
     // 卡、不清队列、不动 pending 语义). It only advances the sync knowledge.
     if (event.publishOutcome) {
-      projectFileSync.noteTrustedPublishReceipt(event.path, event.publishOutcome)
+      projectFileSync.noteTrustedPublishReceipt(event.path, event.publishOutcome, event.publishedChecksumSha256)
       return
     }
     fileEditorRegistry.queueFileEditResult(event)

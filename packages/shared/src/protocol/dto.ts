@@ -484,7 +484,17 @@ export type SessionEvent =
   //      result card, never clears the queue. Without it a trusted-side
   //      publish failure was invisible to the renderer (phase stayed idle,
   //      the 「未同步」 chip never appeared, retry only logged).
-  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; reason?: string; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string; publishOutcome?: 'published' | 'retry' | 'conflict' }
+  //   6. POO-450 R7 H4: `publishedChecksumSha256` rides a `publishOutcome:
+  //      'published'` receipt — the sha256 of the bytes the trusted side
+  //      ACTUALLY uploaded (project-sync's publish-time digest). The
+  //      renderer gates the receipt's three knowledge advances on the
+  //      registry's writtenRev EQUALING this checksum: without the gate a
+  //      user self-save that settled inside the receipt window was certified
+  //      published by a receipt about the assistant's older bytes, and its
+  //      bytes were then on no journal (the 30s debounce deduped against the
+  //      false knowledge) — silently lost on the next auto-rebind. Absent on
+  //      retry/conflict (nothing landed) and on the catch-path retry.
+  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; reason?: string; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string; publishOutcome?: 'published' | 'retry' | 'conflict'; publishedChecksumSha256?: string }
   // POO-450 (interface D): the assistant asks the sidebar to open a file
   // (`open_file_in_sidebar`, and the forkOnWrite "另出一份" hand-off). The
   // renderer routes it to the existing `browserArea.openFile`. TRANSIENT UI

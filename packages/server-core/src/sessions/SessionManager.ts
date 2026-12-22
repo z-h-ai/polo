@@ -3697,6 +3697,9 @@ export class SessionManager implements ISessionManager {
               path: receipt.path,
               status: 'applied',
               publishOutcome: receipt.publishOutcome,
+              // R7 H4: the published bytes' checksum — the renderer's receipt
+              // gate (writtenRev === publishedChecksumSha256).
+              ...(receipt.publishedChecksumSha256 ? { publishedChecksumSha256: receipt.publishedChecksumSha256 } : {}),
             }, entry.workspaceId)
           },
           logger: {

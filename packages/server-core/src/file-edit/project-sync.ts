@@ -57,7 +57,17 @@ export interface PublishProjectFileEditInput {
 }
 
 export type PublishProjectFileEditResult =
-  | { status: 'published'; assetId: string; version: number; name: string; revision?: number }
+  | {
+      status: 'published'
+      assetId: string
+      version: number
+      name: string
+      revision?: number
+      /** R7 H4: the sha256 of the bytes THIS publish actually uploaded (the
+       * publish-time digest, the same value the completed upload verified).
+       * The renderer's receipt gate reads it — 「回执认证的是这批字节」. */
+      checksumSha256: string
+    }
   | { status: 'conflict'; currentRevision?: number }
   | { status: 'retry'; reason: 'network' | 'unavailable' | 'io-error' | 'forbidden'; detail?: string }
   | { status: 'missing' }
@@ -200,6 +210,8 @@ export async function publishProjectFileEdit(
       assetId: typeof asset?.id === 'string' ? asset.id : input.assetId,
       version,
       name: typeof asset?.name === 'string' ? asset.name : uploadInput.name,
+      // R7 H4: the exact bytes this upload landed — the receipt's gate value.
+      checksumSha256,
       // U13: the new CAS token rides back so the renderer's NEXT publish
       // carries a current expectedRevision (冲突绝不静默覆盖).
       ...(typeof asset?.revision === 'number' && asset.revision >= 1 ? { revision: asset.revision } : {}),
