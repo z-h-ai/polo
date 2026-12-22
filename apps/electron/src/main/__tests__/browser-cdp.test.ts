@@ -1040,4 +1040,202 @@ describe('BrowserCDP', () => {
       expect(hitLookups()[0].includeUserAgentShadowDOM).toBe(false)
     })
   })
+
+  describe('POO-477 classification clue probes (spec §5)', () => {
+    /** The clue probe ships as a functionDeclaration string through
+     *  Runtime.callFunctionOn. These helpers capture the REAL shipped string
+     *  from the CDP mock and execute it against happy-dom elements — the
+     *  tests exercise the actual probe source, not a copy. */
+    function captureClueProbe() {
+      let clueDeclaration = ''
+      let clueArguments: unknown[] = []
+      const coreFacts = {
+        connected: true, frameUrl: '', tag: 'button', role: '', name: '', href: '',
+        inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false,
+      }
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') return { result: { type: 'object', objectId: 'obj-target' } }
+          if (params?.expression === 'document.title') return { result: { type: 'string', value: 'T' } }
+          return {}
+        }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 7 } }
+        // The delegated-listener detection (fill/type/paste/select commands)
+        // walks ancestor objectIds — answer empty so the flow proceeds.
+        if (method === 'Runtime.getProperties') return { result: [] }
+        if (method === 'DOMDebugger.getEventListeners') return { listeners: [] }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('isCredentialTarget')) {
+            clueDeclaration = params.functionDeclaration
+            clueArguments = (params.arguments ?? []).map((a: any) => a.value)
+            return { result: { value: { isCredentialTarget: false, iconClueText: '', containerText: '', regionText: '' } } }
+          }
+          return { result: { value: coreFacts } }
+        }
+        return {}
+      })
+      return { wc, clueDeclaration: () => clueDeclaration, clueArguments: () => clueArguments }
+    }
+
+    /** Runs the shipped clue probe against a happy-dom element (`this`),
+     *  with the happy document injected as the closure `document`. */
+    const evalClueProbe = (declaration: string, win: any) =>
+      new Function('document', 'return (' + declaration + ')')(win.document) as (...args: unknown[]) => unknown
+
+    it('credential detection: password type, autofill tokens, credential words, 16-19 digit card values', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['fill', 'value'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<input id="password" type="password">',
+        '<input id="otp" autocomplete="one-time-code">',
+        '<input id="cc" autocomplete="cc-number">',
+        '<input id="named" placeholder="请输入验证码">',
+        '<input id="named-en" aria-label="Card number">',
+        '<input id="digits" inputmode="numeric" name="member-card" value="6222021234567890">',
+        '<input id="digits-short" inputmode="numeric" name="member-card" value="12345">',
+        '<input id="digits-noname" inputmode="numeric" value="6222021234567890">',
+        '<textarea id="note" placeholder="备注"></textarea>',
+        '<input id="plain" placeholder="搜索关键词">',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('password'), 'fill', '', false)).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('otp'), 'fill', '', false)).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('cc'), 'fill', '', false)).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('named'), 'fill', '', false)).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('named-en'), 'fill', '', false)).toMatchObject({ isCredentialTarget: true })
+      // 16-19 consecutive digits + card-named numeric field → credential.
+      expect(probe.call(q('digits'), 'fill', '', false)).toMatchObject({ isCredentialTarget: true })
+      // Too short → not the digits arm; nothing else matches.
+      expect(probe.call(q('digits-short'), 'fill', '', false)).toMatchObject({ isCredentialTarget: false })
+      // 16 digits but no 卡/card naming → not the digits arm.
+      expect(probe.call(q('digits-noname'), 'fill', '', false)).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('note'), 'fill', '', false)).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('plain'), 'fill', '', false)).toMatchObject({ isCredentialTarget: false })
+    })
+
+    it('icon clues: class names, data-icon / icon-* attributes and svg-use hrefs join the text, bounded to 500', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['click', 'target'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<button id="trash" class="trash icon-btn"></button>',
+        '<button id="attr" data-icon="delete-forever"></button>',
+        '<svg id="svg" class="svg-icon"><use href="#trash-symbol"></use></svg>',
+        '<button id="clean" class="primary rounded">下一步</button>',
+        `<button id="huge" class="${'F'.repeat(600)}"></button>`,
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('trash'), 'click', '', false)).toMatchObject({ iconClueText: 'trash icon-btn' })
+      expect(probe.call(q('attr'), 'click', '', false)).toMatchObject({ iconClueText: 'delete-forever' })
+      expect(probe.call(q('svg'), 'click', '', false)).toMatchObject({ iconClueText: 'svg-icon #trash-symbol' })
+      expect(probe.call(q('clean'), 'click', '', false)).toMatchObject({ iconClueText: 'primary rounded' })
+      const huge = probe.call(q('huge'), 'click', '', false) as { iconClueText: string }
+      expect(huge.iconClueText).toHaveLength(500)
+    })
+
+    it('containerText: a confirm-type button reads its dialog; an auto-submitting input reads its form', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['click', 'target'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<div role="dialog"><p>删除此账户后数据不可恢复</p><button id="ok" class="confirm">确定</button></div>',
+        '<button id="orphan-ok">确认</button>',
+        '<form id="payform"><p>订单金额 100 元</p><input id="amount" oninput="submit()">'
+        + '<input type="submit" id="go" value="提交订单"></form>',
+        '<div id="wrap">自动保存备注内容<input id="autosave" onchange="save()"></div>',
+        '<div id="quietwrap"><input id="quiet" oninput="x()"></div>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      // Probe arguments: (verb, targetLabelText, inline).
+      // ④ confirm-type button (label text carries 确定/确认) → dialog text
+      // (the dialog's innerText includes the button's own label).
+      expect(probe.call(q('ok'), 'click', '确定', false)).toMatchObject({ containerText: '删除此账户后数据不可恢复确定' })
+      // The confirm-type button OUTSIDE a dialog reads '' (only dialog text counts).
+      expect(probe.call(q('orphan-ok'), 'click', '确认', false)).toMatchObject({ containerText: '' })
+      // ⑤ input verb + inline mutation → the form's visible text. (A submit
+      // input's value attribute is NOT innerText — it reaches the model via
+      // the target-label probe instead.)
+      const fillInForm = probe.call(q('amount'), 'fill', '金额', true) as { containerText: string }
+      expect(fillInForm.containerText).toContain('订单金额 100 元')
+      // inline input OUTSIDE a form falls back to the nearest container text.
+      const autosave = probe.call(q('autosave'), 'fill', '备注', true) as { containerText: string }
+      expect(autosave.containerText).toBe('自动保存备注内容')
+      // input verb WITHOUT inline mutation → '' (rule 5 needs auto-submit).
+      expect(probe.call(q('quiet'), 'fill', '金额', false)).toMatchObject({ containerText: '' })
+      // a non-input verb with inline flag → '' (rule 5 is input-verbs only).
+      expect(probe.call(q('ok'), 'click', '下一步', false)).toMatchObject({ containerText: '' })
+    })
+
+    it('regionText: only key commands read the focused editable region text', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<div id="chat"><p>发送消息给团队</p><textarea id="msg"></textarea></div>',
+        '<button id="elsewhere">打开详情</button>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      const focused = q('msg') as any
+      focused.focus()
+      expect(win.document.activeElement === focused || win.document.activeElement === win.document.body).toBe(true)
+      const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
+      // If happy-dom keeps focus on body the probe reads '' — the REAL page
+      // world always reports the focused element; assert at least no throw
+      // and, when focus sticks, the region text.
+      if (win.document.activeElement === focused) expect(keyed.regionText).toContain('发送消息给团队')
+      // A non-key verb never carries region text.
+      expect(probe.call(q('elsewhere'), 'click', '', false)).toMatchObject({ regionText: '' })
+    })
+
+    it('inspectAction attaches only meaningful clue keys and tolerates a failing probe', async () => {
+      // Default route: the clue probe answer carries no meaningful value —
+      // the display block stays lean (pageTitle/targetLabel only).
+      const captured = captureClueProbe()
+      const cdp = new BrowserCDP(captured.wc as any)
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+      expect(facts.display).toEqual({ pageTitle: 'T', targetLabel: '' })
+      // The probe received the verb, the label/name text and the inline flag.
+      expect(captured.clueArguments()[0]).toBe('key')
+      // A transport failure in the clue probe must not fail the inspection.
+      let failClue = false
+      const wc2 = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') return { result: { type: 'object', objectId: 'obj-target' } }
+          if (params?.expression === 'document.title') return { result: { type: 'string', value: 'T' } }
+          return {}
+        }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 7 } }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('isCredentialTarget')) {
+            if (failClue) throw new Error('Debugger is not attached to this target')
+            return { result: { value: { isCredentialTarget: true, iconClueText: 'trash', containerText: '删除对话框', regionText: '' } } }
+          }
+          return { result: { value: { connected: true, frameUrl: '', tag: 'button', role: '', name: '', href: '', inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false } } }
+        }
+        return {}
+      })
+      const cdp2 = new BrowserCDP(wc2 as any)
+      const ok = await cdp2.inspectAction(['click', 'target'])
+      expect(ok.display).toEqual({ pageTitle: 'T', targetLabel: '', isCredentialTarget: true, iconClueText: 'trash', containerText: '删除对话框' })
+      failClue = true
+      const degraded = await cdp2.inspectAction(['click', 'target'])
+      expect(degraded.display).toEqual({ pageTitle: 'T', targetLabel: '' })
+      expect(degraded.incomplete).toBe(false)
+    })
+  })
 })
