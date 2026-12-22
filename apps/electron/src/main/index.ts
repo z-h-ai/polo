@@ -1060,6 +1060,12 @@ app.whenReady().then(async () => {
             updateBadgeCount,
             onSessionStarted,
             onSessionStopped,
+            // POO-468: the reminder decider — the main process owns the
+            // viewing/focus/switch decision; the session layer only reports
+            // the FACT after its state is durable.
+            onReminderEvent: (event) => {
+              void import('./notification-decider').then(({ decideReminder }) => decideReminder(event))
+            },
             captureException: (error, context) => {
               Sentry.captureException(error instanceof Error ? error : new Error(String(error)), {
                 tags: {

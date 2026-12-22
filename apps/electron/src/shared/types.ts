@@ -1,5 +1,5 @@
 import type { LocalAppAdmissionFailure } from '@polo-ai/shared/protocol'
-import type { BrowserEmbedBounds, BrowserElementPickerEvent, BrowserDownloadUiEvent, CanvasPaneApp, CanvasPanePopoutState } from '@polo-ai/shared/protocol'
+import type { BrowserEmbedBounds, BrowserElementPickerEvent, BrowserDownloadUiEvent, CanvasPaneApp, CanvasPanePopoutState, SessionDisplayNameRegistry } from '@polo-ai/shared/protocol'
 // POO-391 U-last: the push-listener signatures below derive their payload
 // types from BroadcastEventMap (single source of truth) instead of restating
 // them. Type-only import of the channel constant — `typeof` in type positions
@@ -1955,7 +1955,15 @@ export interface ElectronAPI {
   onBadgeDrawWindows(callback: (data: { count: number }) => void): () => void
   getWindowFocusState(): Promise<boolean>
   onWindowFocusChange(callback: (isFocused: boolean) => void): () => void
-  onNotificationNavigate(callback: (data: { workspaceId: string; sessionId: string }) => void): () => void
+  /** POO-468: the system notification click — `messageId` deep links straight
+   *  to the fresh event (same focusMessage contract as the bell row click). */
+  onNotificationNavigate(callback: (data: { workspaceId: string; sessionId: string; messageId?: string }) => void): () => void
+  /** POO-468: the in-app 轻提示 push (N6-A) — 等你处理／没跑成 while a Polo
+   *  window has focus (payload derived from BroadcastEventMap). */
+  onNotificationNudge(callback: (...args: BroadcastEventMap[typeof RPC_CHANNELS.notification.NUDGE]) => void): () => void
+  /** POO-468: push the sessionId → {projectName, sessionName} registry the
+   *  main process titles reminders with (Q9B). Full snapshot replace. */
+  registerDisplayNames(registry: SessionDisplayNameRegistry): Promise<void>
 
   // Theme preferences sync across windows
   broadcastThemePreferences(preferences: { mode: string; colorTheme: string; font: string }): Promise<void>

@@ -49,18 +49,34 @@ export function setNotificationEventSink(sink: EventSink, resolver?: ClientResol
 }
 
 /**
+ * POO-468: accessors for the reminder decider — it shares THIS module's sink
+ * and client resolver so nudge pushes and click routes target clients the
+ * same way (one wiring point in index.ts).
+ */
+export function getNotificationEventSink(): EventSink | null {
+  return eventSink
+}
+
+export function getNotificationClientResolver(): ClientResolver | null {
+  return clientResolver
+}
+
+/**
  * Show a native notification for a new message
  *
  * @param title - Notification title (e.g., session name)
  * @param body - Notification body (e.g., message preview)
  * @param workspaceId - Workspace ID for navigation
  * @param sessionId - Session ID for navigation
+ * @param messageId - POO-468: the fresh event's message id — the click deep
+ *   links straight to that message (same focusMessage contract as the bell).
  */
 export function showNotification(
   title: string,
   body: string,
   workspaceId: string,
-  sessionId: string
+  sessionId: string,
+  messageId?: string
 ): void {
   // POO-391 U2: this is the single exit for every notification (settings
   // confirmations, permission/question prompts, completions), so the master
@@ -86,8 +102,8 @@ export function showNotification(
   })
 
   notification.on('click', () => {
-    mainLog.info('Notification clicked:', { workspaceId, sessionId })
-    handleNotificationClick(workspaceId, sessionId)
+    mainLog.info('Notification clicked:', { workspaceId, sessionId, messageId })
+    handleNotificationClick(workspaceId, sessionId, messageId)
   })
 
   notification.show()
@@ -97,7 +113,7 @@ export function showNotification(
 /**
  * Handle notification click - focus window and navigate to session
  */
-function handleNotificationClick(workspaceId: string, sessionId: string): void {
+function handleNotificationClick(workspaceId: string, sessionId: string, messageId?: string): void {
   if (!windowManager) {
     mainLog.error('WindowManager not initialized for notification click')
     return
@@ -142,11 +158,13 @@ function handleNotificationClick(workspaceId: string, sessionId: string): void {
         eventSink(RPC_CHANNELS.notification.NAVIGATE, { to: 'client', clientId }, {
           workspaceId,
           sessionId,
+          messageId,
         })
       } else {
         eventSink(RPC_CHANNELS.notification.NAVIGATE, { to: 'workspace', workspaceId }, {
           workspaceId,
           sessionId,
+          messageId,
         })
       }
     }

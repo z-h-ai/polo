@@ -3,6 +3,9 @@ import { RPC_CHANNELS } from '../../shared/types'
 import * as actualConfigStorage from '@polo-ai/shared/config/storage'
 
 let clickHandler: (() => void) | null = null
+// POO-468: the focused-window answer drives the reminder decision (focused →
+// nudge push; none → system notification). Tests point it at a mock window.
+let focusedWindow: { webContents: { id: number; isDestroyed(): boolean }; isDestroyed(): boolean } | null = null
 
 // POO-391 U2: notifications created by showNotification, with their options —
 // the sound switch manifests as `silent`.
@@ -26,6 +29,20 @@ mock.module('@polo-ai/shared/config/storage', () => ({
   setNotificationsEnabled: (enabled: boolean) => { notificationConfig.enabled = enabled },
   getNotificationSoundEnabled: () => notificationConfig.soundEnabled,
   setNotificationSoundEnabled: (enabled: boolean) => { notificationConfig.soundEnabled = enabled },
+}))
+
+// POO-468: the decider composes its copy through the shared i18n singleton,
+// which no main-process unit test initializes. Deterministic stub: keys pass
+// through (with the interpolated summary), so assertions pin WHICH copy was
+// chosen rather than the translation text.
+mock.module('@polo-ai/shared/i18n', () => ({
+  i18n: {
+    t: (key: string, opts?: Record<string, unknown>) =>
+      opts && typeof opts === 'object' && 'summary' in opts
+        ? `${key}:${String((opts as { summary: unknown }).summary)}`
+        : key,
+    changeLanguage: () => {},
+  },
 }))
 
 mock.module('electron', () => {
@@ -55,6 +72,8 @@ mock.module('electron', () => {
     },
     BrowserWindow: {
       getAllWindows: () => [],
+      // POO-468: the reminder decider reads the focused window (nudge target).
+      getFocusedWindow: () => focusedWindow,
     },
     nativeImage: {
       createFromPath: () => ({}),
@@ -68,6 +87,214 @@ beforeEach(() => {
   createdNotifications.length = 0
   notificationConfig.enabled = true
   notificationConfig.soundEnabled = true
+})
+
+// POO-468: the reminder decision table (notification-decider.ts). The i18n
+// copy is the REAL module — assertions match on the composed body prefixes.
+describe('reminder decision table (POO-468)', () => {
+  const makeWindow = (webContentsId: number) => ({
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    restore: () => {},
+    focus: () => {},
+    webContents: { id: webContentsId, isDestroyed: () => false },
+  })
+
+  const baseEvent = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    sessionId: 'rem-sess',
+    workspaceId: 'rem-ws',
+    kind: 'permission',
+    summary: '运行 bash?',
+    messageId: 'rem-msg',
+    sessionName: '权限会话',
+    isViewing: false,
+    ...overrides,
+  }) as never
+
+  beforeEach(async () => {
+    focusedWindow = null
+    // The registry is module state — never leak it between decision cases.
+    const decider = await import('../notification-decider')
+    decider.resetSessionDisplayNamesForTest()
+  })
+
+  it('a watched conversation sends NOTHING — no notification, no nudge', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideReminder(baseEvent({ isViewing: true }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(0)
+  })
+
+  it('not watching + Polo focused → the in-app nudge ONLY (no system notification)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 11 ? 'client-11' : undefined)
+    notifications.initNotificationService({
+      getWindowByWorkspace: () => makeWindow(11),
+      createWindow: () => makeWindow(11),
+    } as any)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideReminder(baseEvent())
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(1)
+    expect(pushed[0]!.channel).toBe(RPC_CHANNELS.notification.NUDGE)
+    // The nudge targets the FOCUSED window's client (preferSingleClient).
+    expect(pushed[0]!.target).toEqual({ to: 'client', clientId: 'client-11' })
+    const payload = pushed[0]!.args[0] as { kind: string; title: string; body: string; messageId?: string }
+    expect(payload.kind).toBe('needs')
+    expect(payload.title).toBe('权限会话') // registry miss → session name
+    expect(payload.body).toBe('notifications.reminder.permission:运行 bash?')
+    expect(payload.messageId).toBe('rem-msg')
+  })
+
+  it('the nudge copies the registry project name as the title (Q9B)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    notifications.setNotificationEventSink((() => {}) as any)
+    focusedWindow = makeWindow(11) as never
+    decider.setSessionDisplayNames({ 'rem-sess': { projectName: '数据整理', sessionName: '权限会话' } })
+
+    decider.decideReminder(baseEvent({ kind: 'question', summary: '用 A 还是 B？' }))
+
+    expect(createdNotifications.length).toBe(0)
+  })
+
+  it('not watching + no focused window → the system notification ONLY (no nudge)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+    notifications.initNotificationService({
+      getWindowByWorkspace: () => makeWindow(12),
+      createWindow: () => makeWindow(12),
+    } as any)
+    focusedWindow = null
+
+    decider.decideReminder(baseEvent({ kind: 'failed', summary: 'API 超时' }))
+
+    expect(createdNotifications.length).toBe(1)
+    expect(createdNotifications[0]!.body).toBe('notifications.reminder.failed:API 超时')
+    expect(pushed.length).toBe(0)
+  })
+
+  it('做完了 never nudges a focused Polo — the badge is the whole reminder (N5-B)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideReminder(baseEvent({ kind: 'done', summary: '周报写好了' }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(0)
+  })
+
+  it('做完了 with no focused window still gets the system notification (关窗照常提醒)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    notifications.setNotificationEventSink((() => {}) as any)
+    focusedWindow = null
+
+    decider.decideReminder(baseEvent({ kind: 'done', summary: '周报写好了' }))
+
+    expect(createdNotifications.length).toBe(1)
+    expect(createdNotifications[0]!.body).toBe('notifications.reminder.done:周报写好了')
+  })
+
+  it('the master switch gates BOTH channels', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+    notificationConfig.enabled = false
+    focusedWindow = makeWindow(11) as never
+    decider.decideReminder(baseEvent())
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(0)
+
+    focusedWindow = null
+    decider.decideReminder(baseEvent())
+    expect(createdNotifications.length).toBe(0)
+  })
+
+  it('the system notification click carries the messageId to NAVIGATE', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 12 ? 'client-12' : undefined)
+    notifications.initNotificationService({
+      getWindowByWorkspace: () => makeWindow(12),
+      createWindow: () => makeWindow(12),
+    } as any)
+    focusedWindow = null
+
+    decider.decideReminder(baseEvent({ kind: 'done', summary: '好了' }))
+    expect(createdNotifications.length).toBe(1)
+    clickHandler?.()
+
+    expect(pushed.length).toBe(1)
+    expect(pushed[0]!.channel).toBe(RPC_CHANNELS.notification.NAVIGATE)
+    expect(pushed[0]!.args[0]).toMatchObject({ workspaceId: 'rem-ws', sessionId: 'rem-sess', messageId: 'rem-msg' })
+  })
+
+  it('the display-name registry: project name wins, junk entries are dropped', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 11 ? 'client-11' : undefined)
+    notifications.initNotificationService({
+      getWindowByWorkspace: () => makeWindow(11),
+      createWindow: () => makeWindow(11),
+    } as any)
+    focusedWindow = makeWindow(11) as never
+    decider.setSessionDisplayNames({
+      'rem-sess': { projectName: '数据整理', sessionName: '权限会话' },
+      'bad-entry': 'not-an-object' as never,
+    })
+
+    decider.decideReminder(baseEvent())
+
+    const payload = pushed[0]!.args[0] as { title: string }
+    expect(payload.title).toBe('数据整理')
+    expect(createdNotifications.length).toBe(0)
+  })
+
+  it('a needs reminder without any name falls back to the generic new-conversation title', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 11 ? 'client-11' : undefined)
+    notifications.initNotificationService({
+      getWindowByWorkspace: () => makeWindow(11),
+      createWindow: () => makeWindow(11),
+    } as any)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideReminder(baseEvent({ sessionName: undefined, summary: '' }))
+
+    const payload = pushed[0]!.args[0] as { title: string; body: string }
+    expect(payload.title).toBe('chat.newConversationTitle')
+    expect(payload.body).toBe('notifications.reminder.permissionPlain') // plain fallback copy
+    expect(createdNotifications.length).toBe(0)
+  })
 })
 
 describe('notification click routing', () => {

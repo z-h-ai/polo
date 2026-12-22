@@ -32,6 +32,9 @@ export const CHANNEL_MAP = {
   // POO-467: bell panel aggregate + seen-ledger write.
   getNotificationCenter: invoke(RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER),
   markNotificationsSeen: invoke(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN),
+  // POO-468: the renderer's display-name registry for the reminder decider
+  // (system-notification titles = project names, Q9B).
+  registerDisplayNames: invoke(RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES),
   getSessionMessages: invoke(RPC_CHANNELS.sessions.GET_MESSAGES),
   createSession: invoke(RPC_CHANNELS.sessions.CREATE),
   // POO-438: fire-and-forget prewarm of ONE managed-desktop assistant
@@ -676,6 +679,8 @@ export const CHANNEL_MAP = {
   getWindowFocusState: invoke(RPC_CHANNELS.window.GET_FOCUS_STATE),
   onWindowFocusChange: listener(RPC_CHANNELS.window.FOCUS_STATE),
   onNotificationNavigate: listener(RPC_CHANNELS.notification.NAVIGATE),
+  // POO-468: the in-app 轻提示 push (main → renderer, focused Polo).
+  onNotificationNudge: listener(RPC_CHANNELS.notification.NUDGE),
 
   // Git
   getGitBranch: invoke(RPC_CHANNELS.git.GET_BRANCH),

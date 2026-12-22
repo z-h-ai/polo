@@ -12,6 +12,7 @@ import type {
   SessionEvent,
   UnreadSummary,
   NotificationCenterSnapshot,
+  NotificationNudgePayload,
   UpdateInfo,
   BrowserInstanceInfo,
   BrowserAreaInfo,
@@ -111,8 +112,13 @@ export interface BroadcastEventMap {
   // POO-265 U8: a file open fell back to the sandbox viewer (no file tab).
   [RPC_CHANNELS.browserArea.FILE_FALLBACK]: [payload: BrowserAreaFileFallbackPayload]
 
-  // Navigation events (per-window)
-  [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string }]
+  // Navigation events (per-window). POO-468: `messageId` rides the click of
+  // a fresh-event notification — the renderer deep links straight to the
+  // event (same focusMessage contract as the bell row click).
+  [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string; messageId?: string }]
+  // POO-468: the in-app 轻提示 (N6-A) shown while a Polo window has focus —
+  // 等你处理／没跑成 only (N5-B; 做完了 updates the badge and nothing else).
+  [RPC_CHANNELS.notification.NUDGE]: [payload: NotificationNudgePayload]
   [RPC_CHANNELS.deeplink.NAVIGATE]: [navigation: DeepLinkNavigation]
 
   // Copilot device code event

@@ -356,6 +356,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // notification — local OS notifications
   RPC_CHANNELS.notification.SHOW,
   RPC_CHANNELS.notification.NAVIGATE,
+  // POO-468: the in-app nudge push and the display-name registry are the
+  // local reminder pipeline — pushed/served by THIS machine's main process.
+  RPC_CHANNELS.notification.NUDGE,
+  RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES,
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
   // POO-391 U2: sound toggle and device support live in this device's config /

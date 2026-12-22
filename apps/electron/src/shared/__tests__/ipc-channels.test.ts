@@ -331,6 +331,7 @@ const EXPECTED_CHANNELS: string[] = [
   "notification:getSoundEnabled",
   "notification:getSupport",
   "notification:navigate",
+  "notification:nudge",
   "notification:setEnabled",
   "notification:setSoundEnabled",
   "notification:show",
@@ -511,6 +512,7 @@ const EXPECTED_CHANNELS: string[] = [
   "sessions:migratePersonalHistory",
   "sessions:notificationCenterChanged",
   "sessions:prewarmAgent",
+  "sessions:registerDisplayNames",
   "sessions:respondToCredential",
   "sessions:respondToPermission",
   "sessions:respondToQuestion",
@@ -630,6 +632,7 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:updateRemote"
 ]
 
+
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length
 // End auto-generated
 
@@ -686,6 +689,16 @@ describe('BroadcastEventMap payload shapes', () => {
     type Payload = BroadcastEventMap[typeof RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED]
     const _check: AssertTuple<Payload, 1> = true
     expect(_check).toBe(true)
+  })
+
+  it('notification:nudge carries (payload) with the POO-468 shape', () => {
+    type Payload = BroadcastEventMap[typeof RPC_CHANNELS.notification.NUDGE]
+    const _check: AssertTuple<Payload, 1> = true
+    expect(_check).toBe(true)
+    // kind is the two-value reminder taxonomy — 做完了 never nudges (N5-B).
+    type Kind = Payload[0]['kind']
+    const kind: Kind = 'needs'
+    expect(kind === 'needs' || kind === 'failed').toBe(true)
   })
 
   it('badge:draw carries (data) with the POO-467 optional accent', () => {
