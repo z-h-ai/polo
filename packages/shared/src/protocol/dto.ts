@@ -559,6 +559,13 @@ export type SessionCommand =
   | { type: 'markRead' }
   | { type: 'markUnread' }
   | { type: 'setActiveViewing'; workspaceId: string }
+  /**
+   * POO-467 (A5): the window/panel STOPPED looking at this session (unmount,
+   * window blur, panel blur). Complements `setActiveViewing` so「正在看」
+   * reflects reality — the missing half that made completed sessions ring the
+   * bell as fake unread (BUG-032).
+   */
+  | { type: 'clearActiveViewing'; workspaceId: string }
   | { type: 'setPermissionMode'; mode: PermissionMode }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }
@@ -884,6 +891,59 @@ export interface UnreadSummary {
   totalUnreadSessions: number
   byWorkspace: Record<string, number>
   hasUnreadByWorkspace: Record<string, boolean>
+}
+
+// ---------------------------------------------------------------------------
+// POO-467 notification center (bell panel) types
+// ---------------------------------------------------------------------------
+
+/** What a notification-center row talks about. The main-process snapshot
+ * produces the first five; 'running' rows are synthesized renderer-side
+ * (「正在进行」 group, merged from the session metadata mirror). */
+export type NotificationCenterItemKind =
+  | 'permission'
+  | 'question'
+  | 'credential'
+  | 'done'
+  | 'failed'
+  | 'running'
+
+/** One row of the notification center (needs / fresh groups). */
+export interface NotificationCenterItem {
+  sessionId: string
+  /** Hosting workspace of the session (renderer tab routing). */
+  workspaceId: string
+  /** POO-205: owning project when the session is project-bound. */
+  projectId?: string
+  /** Session title at snapshot time (panel line 1). */
+  title?: string
+  kind: NotificationCenterItemKind
+  /** WHAT happened / what is being waited on. */
+  summary: string
+  /** Message the row deep links to. */
+  messageId?: string
+  /** When the event happened (ms epoch). */
+  at: number
+  /** Present on 「看过的」 rows only (ms epoch, ledger write time). */
+  seenAt?: number
+}
+
+/** Aggregate answer of `sessions:getNotificationCenter`. */
+export interface NotificationCenterSnapshot {
+  /** 等你处理 — the session blocks on the user (red badge). */
+  needs: NotificationCenterItem[]
+  /** 新动态 — finished/failed while the user was not looking. */
+  fresh: NotificationCenterItem[]
+  /** 看过的 — seen ledger, newest first, capped (≤20 per scope). */
+  seen: NotificationCenterItem[]
+  /** Sessions currently processing in scope (「正在进行」 count). */
+  runningCount: number
+}
+
+/** Result of `sessions:markNotificationsSeen`. */
+export interface MarkNotificationsSeenResult {
+  /** Session ids that actually transitioned to seen. */
+  marked: string[]
 }
 
 export interface ShareResult {

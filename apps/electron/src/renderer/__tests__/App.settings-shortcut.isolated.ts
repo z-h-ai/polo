@@ -184,6 +184,10 @@ const electronApiExplicit: Record<string, unknown> = {
   getSources: async () => [],
   getSkills: async () => [],
   getUnreadSummary: async () => ({ totalUnreadSessions: 0, byWorkspace: {}, hasUnreadByWorkspace: {} }),
+  // POO-467: the bell aggregate RPC + push — the TopBar bell consumes both on mount.
+  getNotificationCenter: async () => ({ needs: [], fresh: [], seen: [], runningCount: 0 }),
+  markNotificationsSeen: async () => ({ marked: [] }),
+  onNotificationCenterChanged: (_cb: unknown) => () => {},
   getTheme: async () => 'light',
   getWorkspaces: async () => [],
   productSpaceGetCatalog: async () => ({

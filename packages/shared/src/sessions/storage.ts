@@ -646,6 +646,11 @@ export async function updateSessionMetadata(
     | 'labels'
     | 'lastReadMessageId'
     | 'hasUnread'
+    // POO-467: notification center per-session state (header-only writes)
+    | 'lastFresh'
+    | 'needsAttention'
+    | 'needsKind'
+    | 'needsSummary'
     | 'enabledSourceSlugs'
     | 'workingDirectory'
     | 'sdkCwd'
@@ -678,6 +683,13 @@ export async function updateSessionMetadata(
   if (updates.permissionMode !== undefined) session.permissionMode = updates.permissionMode;
   if ('lastReadMessageId' in updates) session.lastReadMessageId = updates.lastReadMessageId;
   if ('hasUnread' in updates) session.hasUnread = updates.hasUnread;
+  // POO-467: 'in updates' (not !== undefined) so clearing (needsAttention:
+  // false / lastFresh: undefined) is representable — same contract as the
+  // sharedUrl family below.
+  if ('lastFresh' in updates) session.lastFresh = updates.lastFresh;
+  if ('needsAttention' in updates) session.needsAttention = updates.needsAttention;
+  if ('needsKind' in updates) session.needsKind = updates.needsKind;
+  if ('needsSummary' in updates) session.needsSummary = updates.needsSummary;
   if ('sharedUrl' in updates) session.sharedUrl = updates.sharedUrl;
   if ('sharedId' in updates) session.sharedId = updates.sharedId;
   if ('sharedWriteToken' in updates) session.sharedWriteToken = updates.sharedWriteToken;

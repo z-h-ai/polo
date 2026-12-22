@@ -26,6 +26,8 @@ import type {
   QuestionResolution,
   QuestionResolutionResult,
   GoalProjection,
+  NotificationCenterSnapshot,
+  MarkNotificationsSeenResult,
 } from '@polo-ai/shared/protocol'
 import type { SessionBundle, DispatchMode } from '@polo-ai/shared/sessions'
 import type { EventSink } from '../transport'
@@ -82,6 +84,13 @@ export interface ISessionManager {
   ): Promise<void>
   setActiveViewingSession(sessionId: string | null, workspaceId: string): void
   clearActiveViewingSession(workspaceId: string): void
+  // POO-467: bell aggregate + seen ledger + stale-viewing clear.
+  getNotificationCenter(scope?: { productSpaceId: string; accountId: string } | null): NotificationCenterSnapshot
+  markNotificationsSeen(
+    sessionIds: string[],
+    scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
+  ): Promise<MarkNotificationsSeenResult>
+  clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void
 
   // ---------------------------------------------------------------------------
   // Session configuration

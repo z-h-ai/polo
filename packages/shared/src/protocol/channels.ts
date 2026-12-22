@@ -22,6 +22,12 @@ export const RPC_CHANNELS = {
     GET_UNREAD_SUMMARY: 'sessions:getUnreadSummary',
     MARK_ALL_READ: 'sessions:markAllRead',
     UNREAD_SUMMARY_CHANGED: 'sessions:unreadSummaryChanged',
+    // POO-467: bell panel aggregate (needs / fresh / seen / running) + its
+    // push channel + the seen-ledger write. Seen state is authoritative in
+    // the main process (D9) so the badge survives window close.
+    GET_NOTIFICATION_CENTER: 'sessions:getNotificationCenter',
+    NOTIFICATION_CENTER_CHANGED: 'sessions:notificationCenterChanged',
+    MARK_NOTIFICATIONS_SEEN: 'sessions:markNotificationsSeen',
     CREATE: 'sessions:create',
     // POO-438: the renderer's project new-conversation page asks the local
     // server to pre-spawn ONE managed-desktop assistant subprocess so the

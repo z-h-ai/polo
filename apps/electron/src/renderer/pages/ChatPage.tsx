@@ -112,6 +112,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     onMarkSessionRead,
     onMarkSessionUnread,
     onSetActiveViewingSession,
+    onClearActiveViewingSession,
     getDraft,
     hydrateDraftAttachments,
     onInputChange,
@@ -263,9 +264,24 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // 1. If not processing → clear hasUnread immediately
   // 2. If processing → when it completes, main process will clear hasUnread
   // The main process handles all the logic; we just report viewing state.
+  //
+  // POO-467 (A5): the report now has its MISSING HALF — a cleanup that says
+  // "not looking anymore" on unmount, window blur, or chat-panel blur
+  // (BUG-032 fake unread: without it the main process kept the stale binding
+  // and completions of conversations nobody was reading stayed silent). The
+  // cleanup runs the LAST handler version via a ref; the clear itself is
+  // session-scoped on the main side (a newer binding is never clobbered).
+  const clearActiveViewingRef = React.useRef(onClearActiveViewingSession)
+  clearActiveViewingRef.current = onClearActiveViewingSession
   React.useEffect(() => {
     if (session && isWindowFocused && isFocusedPanel !== false) {
       onSetActiveViewingSession(session.id)
+    }
+    return () => {
+      // Unmount (session switch / panel close / page teardown) — the effect's
+      // identity dependencies change exactly when the viewed session can
+      // change, so the clear targets the previously-viewed session id.
+      if (session) clearActiveViewingRef.current(session.id)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.id, isWindowFocused, isFocusedPanel, onSetActiveViewingSession])

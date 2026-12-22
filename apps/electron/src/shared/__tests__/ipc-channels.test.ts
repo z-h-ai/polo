@@ -498,6 +498,7 @@ const EXPECTED_CHANNELS: string[] = [
   "sessions:getFiles",
   "sessions:getMessages",
   "sessions:getNotes",
+  "sessions:getNotificationCenter",
   "sessions:getPendingPlanExecution",
   "sessions:getPermissionModeState",
   "sessions:getUnreadSummary",
@@ -506,7 +507,9 @@ const EXPECTED_CHANNELS: string[] = [
   "sessions:importRemoteTransfer",
   "sessions:killShell",
   "sessions:markAllRead",
+  "sessions:markNotificationsSeen",
   "sessions:migratePersonalHistory",
+  "sessions:notificationCenterChanged",
   "sessions:prewarmAgent",
   "sessions:respondToCredential",
   "sessions:respondToPermission",
@@ -677,5 +680,21 @@ describe('BroadcastEventMap payload shapes', () => {
     type Payload = BroadcastEventMap[typeof RPC_CHANNELS.projectPrompts.DRAFT_PROPOSED]
     const _check: AssertTuple<Payload, 1> = true
     expect(_check).toBe(true)
+  })
+
+  it('sessions:notificationCenterChanged carries (snapshot)', () => {
+    type Payload = BroadcastEventMap[typeof RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED]
+    const _check: AssertTuple<Payload, 1> = true
+    expect(_check).toBe(true)
+  })
+
+  it('badge:draw carries (data) with the POO-467 optional accent', () => {
+    type Payload = BroadcastEventMap[typeof RPC_CHANNELS.badge.DRAW]
+    const _check: AssertTuple<Payload, 1> = true
+    expect(_check).toBe(true)
+    // The accent rides the SAME data object (never a second argument).
+    type Data = Payload[0]
+    const accent: Data extends { accent?: infer A } ? A : never = 'needs'
+    expect(accent === 'needs' || accent === 'neutral').toBe(true)
   })
 })

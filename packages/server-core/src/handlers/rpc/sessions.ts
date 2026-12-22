@@ -224,6 +224,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET,
   RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY,
   RPC_CHANNELS.sessions.MARK_ALL_READ,
+  // POO-467: bell panel aggregate + seen-ledger write + push channel.
+  RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER,
+  RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN,
   RPC_CHANNELS.sessions.CREATE,
   // POO-438: best-effort prewarm of the managed-desktop assistant subprocess.
   RPC_CHANNELS.sessions.PREWARM_AGENT,
@@ -359,6 +362,47 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       accountId: summaryScopeToken.accountId,
       productSpaceId: summaryScopeToken.productSpaceId,
     })
+  })
+
+  // POO-467: the bell panel aggregate — needs / fresh / seen / running for
+  // the complete trusted scope. Same scope CAS discipline as the unread
+  // summary: an in-flight account transition discloses nothing.
+  server.handle(RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER, async () => {
+    const ncScopeToken = captureTrustedScopeToken()
+    try {
+      await sessionManager.waitForInit()
+    } catch (error) {
+      log.error('GET_NOTIFICATION_CENTER continuing after initialization failure:', error)
+    }
+    if (
+      !ncScopeToken
+      || isAccountTransitionInProgress()
+      || getAccountTransitionEpoch() !== ncScopeToken.transitionEpoch
+      || getTrustedAccountGeneration() !== ncScopeToken.accountGeneration
+      || getRuntimeFenceGeneration() !== ncScopeToken.fenceGeneration
+      || !getRuntimeActiveProductSpaceScope()
+    ) {
+      return { needs: [], fresh: [], seen: [], runningCount: 0 }
+    }
+    return sessionManager.getNotificationCenter({
+      accountId: ncScopeToken.accountId,
+      productSpaceId: ncScopeToken.productSpaceId,
+    })
+  })
+
+  // POO-467: mark sessions seen (panel eye rule / row click / 全部已读).
+  // Bound to the COMPLETE trusted scope like markAllRead — a renderer can
+  // never widen the write past its own Workspace.
+  server.handle(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN, async (
+    ctx,
+    sessionIds: string[],
+  ) => {
+    if (!Array.isArray(sessionIds)) return { marked: [] }
+    const seenScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
+    if (!seenScopeToken || !isTrustedSessionScopeTokenCurrent(seenScopeToken)) {
+      return { marked: [] }
+    }
+    return sessionManager.markNotificationsSeen(sessionIds, seenScopeToken)
   })
 
   server.handle(RPC_CHANNELS.sessions.MARK_ALL_READ, async (ctx, workspaceId: string, options?: { projectId?: string }) => {
@@ -906,6 +950,12 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.goalResume(sessionId)
       case 'goalEnd':
         return sessionManager.goalEnd(sessionId)
+      // POO-467 (A5): the window/panel STOPPED looking at this session
+      // (unmount / blur). Clears the per-workspace active-viewing binding
+      // only when it still points at this session — never clobbers a newer
+      // binding. Read-state only; safe offline.
+      case 'clearActiveViewing':
+        return sessionManager.clearActiveViewingSessionFor(sessionId, command.workspaceId)
       default: {
         const _exhaustive: never = command
         throw new Error(`Unknown session command: ${JSON.stringify(command)}`)
