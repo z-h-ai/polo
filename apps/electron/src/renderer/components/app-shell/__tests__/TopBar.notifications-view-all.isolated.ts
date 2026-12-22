@@ -43,7 +43,7 @@ import type { NotificationCenterSnapshot } from '@polo-ai/shared/protocol'
 // Tests reassign before a fresh render (the bell snapshot; the session meta
 // map feeds TopBar's project-tab focus logic AND the 正在进行 merge).
 let snapshot: NotificationCenterSnapshot = { needs: [], fresh: [], seen: [], runningCount: 0 }
-let processingMetas: Array<{ id: string; name: string; isProcessing: boolean; workspaceId: string }> = []
+let processingMetas: Array<{ id: string; name: string; isProcessing: boolean; workspaceId: string; projectId?: string; lastMessageAt?: number }> = []
 const sessionMetaMap = (): Map<string, (typeof processingMetas)[number]> => new Map(processingMetas.map(meta => [meta.id, meta]))
 
 const activateTabSpy = mock((_tabId: string) => {})
@@ -370,6 +370,11 @@ describe('TopBar notification bell (POO-467)', () => {
         { sessionId: 'no-proj', workspaceId: 'ws', kind: 'question', summary: '也有个问题', projectId: 'proj-ghost', at: NOW - 61_000 },
       ],
     })
+    // POO-467 review m4: the 正在进行 row joins the SAME 「项目 · 对话」
+    // line — a running item carries projectId like every other group.
+    processingMetas = [
+      { id: 'run-proj', name: '正在跑', isProcessing: true, workspaceId: 'ws', projectId: 'proj-1', lastMessageAt: NOW - 30_000 },
+    ]
     render(tree())
 
     await openBell()
@@ -377,6 +382,8 @@ describe('TopBar notification bell (POO-467)', () => {
     const rows = within(needsGroup).getAllByTestId('topbar-notification-row')
     expect(within(rows[0]!).getByText('飞书项目 · with-proj')).toBeTruthy()
     expect(within(rows[1]!).getByText('no-proj')).toBeTruthy()
+    const runningGroup = screen.getByTestId('topbar-notifications-group-running')
+    expect(within(runningGroup).getByTestId('topbar-notification-row').textContent).toContain('飞书项目 · 正在跑')
   })
 
   // POO-467 K3 「看到就算看过」: a fresh row held ≥ half on screen for ~1 s

@@ -447,6 +447,7 @@ function NotificationPanelBody({
                   key={item.sessionId}
                   item={item}
                   group="running"
+                  resolveProjectName={resolveProjectName}
                   stopping={stoppingIds.has(item.sessionId)}
                   onOpen={openSession}
                   onStop={stopSession}
