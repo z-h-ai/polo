@@ -211,7 +211,7 @@ export function CircleUpdatesPanel({
 
       {readState.phase === 'loading' && (
         <div
-          className="mt-[14px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[14px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-updates-loading"
           role="status"
         >
@@ -250,7 +250,7 @@ function CircleUpdatesFailure({
   if (isCircleUpdatesPermissionBlocked(error)) {
     return (
       <div
-        className="mt-[14px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+        className="mt-[14px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
         data-testid="circle-updates-forbidden"
         role="alert"
       >
@@ -262,7 +262,7 @@ function CircleUpdatesFailure({
 
   return (
     <div
-      className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+      className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
       data-testid="circle-updates-error"
       role="alert"
     >
@@ -271,7 +271,7 @@ function CircleUpdatesFailure({
         <button
           type="button"
           data-testid="circle-updates-retry"
-          className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+          className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
           onClick={onRetry}
         >
           {t('poo70.c5.retry')}
@@ -297,7 +297,7 @@ function CircleUpdatesReady({
   if (updates === null || updates.availability !== 'entries') {
     return (
       <div
-        className="mt-[14px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+        className="mt-[14px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
         data-testid="circle-updates-pending-upstream"
         role="status"
       >
@@ -316,7 +316,7 @@ function CircleUpdatesReady({
   if (entries.length === 0) {
     return (
       <div
-        className="mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
+        className="mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
         data-testid="circle-updates-empty"
         role="status"
       >

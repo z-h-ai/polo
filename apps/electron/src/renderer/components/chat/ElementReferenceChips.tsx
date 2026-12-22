@@ -50,9 +50,10 @@ export function ElementReferenceChips({ references, mode, onRemove }: {
         data-testid={mode === 'draft' ? 'element-draft-chips' : 'element-reference-chips'}
       >
         {references.map((reference) => (
+          /* POO-452 B2 (D2 双线): shadow-minimal 已是 1px 细线，去掉真 border 描边类 */
           <span
             key={reference.id}
-            className="inline-flex max-w-[280px] items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5 text-[14px] text-foreground-70 shadow-minimal"
+            className="inline-flex max-w-[280px] items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[14px] text-foreground-70 shadow-minimal"
           >
             <button
               type="button"

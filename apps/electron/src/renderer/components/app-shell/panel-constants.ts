@@ -6,11 +6,14 @@ export const PANEL_GAP = 6
 /** Padding from window edges to outermost panels (right, bottom, left when sidebar hidden) */
 export const PANEL_EDGE_INSET = 6
 
-/** Corner radius for panel edges touching the window boundary (macOS native corners → larger) */
-export const RADIUS_EDGE = isMac ? 14 : 8
+/** Corner radius for panel edges touching the window boundary (macOS native corners → larger)
+ *  POO-452 B2 (D3): 12/16 为 15px 根字号刻度的取整（2xl=15 取整到 16、xl=11.25
+ *  取整到 12）；非 mac 平台改后为 8 与 12 的反差——贴窗边角仍压窗原生 8px 角，
+ *  mac 要保住「边角大于内角」的层次。isMac 分支与内联数字写法保留（7 处调用点不改）。 */
+export const RADIUS_EDGE = isMac ? 16 : 8
 
 /** Corner radius for interior corners between panels */
-export const RADIUS_INNER = 10
+export const RADIUS_INNER = 12
 
 /** Minimum width for any content panel */
 export const PANEL_MIN_WIDTH = 440

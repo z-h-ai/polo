@@ -1,31 +1,33 @@
 /**
  * SaveToProjectTurnButton - POO-367 unit 2/3, Q1-A: the response footer's
- *「保存到项目文件」entry, styled like the sibling unframed footer text buttons
- * (复制 / Markdown).
+ * save entry, styled like the sibling unframed footer text buttons
+ * (复制 / Markdown). POO-455 (Q2-A): the entry KEEPS this quiet text-button
+ * face — no emphasized variant.
  *
- * Behavior (界面定案 Q1-A + Q6-B, review P2-3):
- * - 0 files (text-only reply) → click opens the naming dialog
- *   (`beginTextSave`; the controller derives the default name from the
- *   reply's first Markdown heading); the turn originKey tracks the green face.
+ * Behavior (POO-455 一键直存定案 Q3-B + Q6-A; review P2-3 turn scoping):
+ * - 0 files (text-only reply) → click hands the text to the controller
+ *   (`beginTextSave`): it saves DIRECTLY under the derived name (reply
+ *   heading / first line) — no naming dialog ever opens.
  * - exactly 1 file → click uploads it directly (no dialog).
  * - multiple files → a light dropdown list right above the button (radix
  *   DropdownMenu: Esc / outside click close, no fullscreen overlay); each row
  *   uploads its own file; no「全部上传」row. Rows read the status store: an
- *   already-uploaded row shows ✓ and its click NAVIGATES to the files view
- *   instead of re-uploading (a second upload would only walk the conflict
- *   dialog).
+ *   already-uploaded row shows ✓ and its click OPENS the file instead of
+ *   re-uploading (a second upload would only walk the conflict dialog).
  * - uploading → spinner, re-clicks ignored (no duplicate uploads).
  * - every collected file uploaded (or the text save, for text-only replies) →
- *   the button turns green「✓ 已上传」and click lands on the files view via
- *   `onViewAsset`; otherwise it stays a normal entry.
+ *   the button flips in place to「✓ ${uploaded}」keeping the QUIET text
+ *   colour (Q6-A: only the ✓ and the words change — never green); clicking
+ *   it routes through `onViewAsset`, which the host adapter turns into a
+ *   RIGHT-PANE open (no view jump).
  * - originKeys are TURN-SCOPED (`turn:<messageId>:file:<path>` / `turn:
- *   <messageId>`): the green face reflects THIS turn — a later turn that
+ *   <messageId>`): the saved face reflects THIS turn — a later turn that
  *   edits the same file starts fresh and its upload walks the conflict
  *   dialog into a version bump (PFU-11).
  *
  * Rendering is gated by the SaveToProjectContext: null (personal /
- * non-project session / no controller) → no button at all. The permission
- * gate itself lives on the provider side.
+ * non-project session / no controller — including read-only members, whose
+ * gate lives on the provider side) → no button at all.
  */
 
 import * as React from 'react'
@@ -77,8 +79,9 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
   const uploading = fileKeys.some((key) => statusOfKey(actions, key)?.phase === 'uploading')
     || (files.length === 0 && turnKey !== null && statusOfKey(actions, turnKey)?.phase === 'uploading')
 
-  // Q6-B green face: EVERY collected file landed THIS turn (text-only
-  // replies: the one text save). Partial uploads keep the normal entry.
+  // Q6-B / POO-455 saved face: EVERY collected file landed THIS turn
+  // (text-only replies: the one text save). Partial uploads keep the normal
+  // entry.
   const doneRecords = fileKeys.map((key) => statusOfKey(actions, key))
   const allDone = files.length > 0
     ? doneRecords.every((record) => record?.phase === 'done')
@@ -93,14 +96,17 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
 
   const handleClick = useCallback(() => {
     if (!actions) return
-    // Green face: the files view is the destination (multi-file lands there;
-    // the first landed row highlights, which is acceptable per 定案).
+    // Saved face: the click rides onViewAsset, which the host adapter routes
+    // to the conversation's RIGHT PANE (POO-455 Q3-B — no view jump; the
+    // files view is its fallback).
     if (allDone && doneAssetId) {
       actions.onViewAsset(doneAssetId)
       return
     }
     if (uploading) return
     if (files.length === 0) {
+      // POO-455 (Q3-B): the controller turns this into the derived-name
+      // DIRECT save — no naming dialog.
       actions.beginTextSave({
         textContent: text,
         originKey: turnKey ?? undefined,
@@ -134,7 +140,9 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
           className={cn(
             'turn-action-btn flex items-center gap-1.5 transition-colors select-none',
             'focus:outline-none focus-visible:underline',
-            allDone ? 'text-success hover:text-success' : 'text-muted-foreground hover:text-foreground',
+            // Q6-A (POO-455): the saved face keeps the quiet text colour —
+            // only the ✓ and the words change (never green).
+            'text-muted-foreground hover:text-foreground',
             'disabled:cursor-not-allowed disabled:opacity-70',
           )}
         >
@@ -155,9 +163,9 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
       {files.length > 1 && !allDone && (
         <StyledDropdownMenuContent align="start" side="top" sideOffset={6}>
           {files.map((filePath) => {
-            // P2-3: a row already uploaded THIS TURN shows ✓ and navigates
-            // instead of re-uploading (a second upload would only walk the
-            // conflict dialog).
+            // P2-3: a row already uploaded THIS TURN shows ✓ and OPENS the
+            // file (right pane via the host adapter) instead of re-uploading
+            // (a second upload would only walk the conflict dialog).
             const record = statusOfKey(actions, turnFileKey(filePath))
             const rowDone = record?.phase === 'done'
             return (

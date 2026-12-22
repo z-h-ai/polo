@@ -166,7 +166,7 @@ function LazyFailureState({ placeholder, onRetry }: { placeholder: React.ReactNo
           onClick={onRetry}
           data-testid="lazy-block-retry"
           className={cn(
-            'px-3 py-1.5 rounded-[6px] text-[13px]',
+            'px-3 py-1.5 rounded-md text-[13px]',
             'bg-background border border-border shadow-minimal',
             'text-foreground hover:bg-foreground/[0.03] cursor-pointer',
             'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',

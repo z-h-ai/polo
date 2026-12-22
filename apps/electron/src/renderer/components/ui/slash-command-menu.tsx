@@ -174,9 +174,9 @@ export const DEFAULT_SLASH_COMMAND_GROUPS: CommandGroup[] = [
 // Shared Styles
 // ============================================================================
 
-const MENU_CONTAINER_STYLE = 'min-w-[200px] overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small'
+const MENU_CONTAINER_STYLE = 'min-w-[200px] overflow-hidden rounded-lg bg-background text-foreground shadow-modal-small'
 const MENU_LIST_STYLE = 'max-h-[260px] overflow-y-auto py-1'
-const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 rounded-[6px] mx-1 px-2 py-1.5 text-[14px]'
+const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 rounded-md mx-1 px-2 py-1.5 text-[14px]'
 
 // POO-397 规则 05 → POO-402 U4: the flat `/` panel follows the composer card
 // (rule 12/14) via clampComposerPanelWidth; these constants now serve only the

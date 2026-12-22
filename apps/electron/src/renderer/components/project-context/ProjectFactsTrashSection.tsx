@@ -101,7 +101,7 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
 
       {facts.errorKey && (
         <div
-          className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
           role="alert"
           data-testid="pc-facts-error"
         >
@@ -131,7 +131,7 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
             )}
 
             {!facts.loading && !facts.errorKey && facts.items.length === 0 && (
-              <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+              <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
                 <Trash2 className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                 <p className="text-[13px] text-foreground">{t('projectContext.facts.trashEmptyTitle')}</p>
                 <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.trashEmptyHint')}</p>
@@ -170,7 +170,7 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
           {/* Wide: the detail opens beside the list (restore + purge inside). */}
           {!isCompactMode && detailOpen && (
             <div
-              className="flex w-[380px] shrink-0 flex-col rounded-[12px] border border-border p-3"
+              className="flex w-[380px] shrink-0 flex-col rounded-xl border border-border p-3"
               data-testid="pc-facts-detail-column"
             >
               {detailPanel('wide')}

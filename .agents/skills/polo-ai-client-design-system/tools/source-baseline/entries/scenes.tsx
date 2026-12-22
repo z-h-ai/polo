@@ -12,6 +12,9 @@ import { HomePage } from '@/components/tab-browser/HomePage'
 import { TabShell } from '@/components/tab-browser/TabShell'
 import { MyCirclesPage } from '@/components/circles/MyCirclesPage'
 import { CircleDetailPage } from '@/components/circles/CircleDetailPage'
+import { CircleSupportPanel } from '@/components/circles/CircleSupportPanel'
+import { ProjectSkillsListPanel } from '@/components/project-skills/ProjectSkillsListPanel'
+import { ProjectPromptsPage } from '@/components/project-prompts/ProjectPromptsPage'
 import { ChatDisplay } from '@/components/app-shell/ChatDisplay'
 import { SessionList } from '@/components/app-shell/SessionList'
 import { ProductSpaceSkillsDialog } from '@/components/product-space/ProductSpaceSkillsDialog'
@@ -23,13 +26,31 @@ import { SETTINGS_PAGE_COMPONENTS } from '@/pages/settings/settings-pages'
 import { NavigationProvider } from '@/contexts/NavigationContext'
 import { ActionRegistryProvider } from '@/actions/registry'
 import { chatComponents } from '@/playground/registry/chat'
+import { automationComponents } from '@/playground/registry/automations'
+import { messagingComponents } from '@/playground/registry/messaging'
+import { productSpaceSelectComponents } from '@/playground/registry/product-space-select'
+import type { ComponentEntry } from '@/playground/registry/types'
+import { GenUiAppCard } from '@polo-ai/ui/chat/GenUiAppCard'
+import { ChatTransferRow } from '@polo-ai/ui/chat/ChatTransferRow'
+import { ImageCardStack } from '@polo-ai/ui/markdown'
+import { GenUICard } from '../../../../../../packages/ui/src/components/chat/GenUICard'
+import { GenUiChartView } from '../../../../../../packages/ui/src/components/chat/GenUiChart'
+import { DistillSuggestionCard } from '../../../../../../packages/ui/src/components/chat/DistillSuggestionCard'
 // Real built-in app constant for openApp — resolving outside the renderer
 // tree on purpose: the tab id/app id pair must stay the production one.
 import { POLO_APP_DEFINITION } from '../../../../../../apps/electron/src/shared/tab-browser-types'
 import { ComponentGallery } from './gallery'
 import {
   baselineAssistantSession,
+  fixtureCircleSupportTarget,
+  fixtureProjectEnablements,
+  fixtureProjectPrompts,
+  fixtureProjectSkillLocalStates,
+  fixtureProjectSkills,
+  fixtureProjectSkillsScope,
   fixtureSessionMetas,
+  fixtureSpaceSkills,
+  fixtureSystemSkill,
   MOCK_LABELS,
   MOCK_SESSION_STATUSES,
   MOCK_SOURCES,
@@ -113,6 +134,36 @@ function chatEntryScene(id: string, entryId: string, title: string, note: string
   }
 }
 
+/**
+ * POO-453 B3 U0：通用 playground 注册表场景（automations / messaging /
+ * product-space-select）。整体复用注册表条目（wrapper/mockData 协议同源，
+ * 与 chatEntryScene 同一路径）；propOverrides 允许场景固定某个代表变体；
+ * wrapperOverride 在条目自身没有 wrapper 时补基线侧上下文（playground 全局
+ * 有 NavigationProvider，基线场景层要自己挂）。
+ */
+function registryEntryScene(
+  registry: ComponentEntry[],
+  scene: { id: string; region: string; title: string; note: string },
+  entryId: string,
+  options?: {
+    propOverrides?: Record<string, unknown>
+    wrapperOverride?: (props: { children: ReactNode }) => ReactNode
+  },
+): BaselineScene | null {
+  const entry = registry.find(c => c.id === entryId)
+  if (!entry) return null
+  const Component = entry.component
+  const Wrapper = entry.wrapper ?? options?.wrapperOverride
+  const props = { ...entryProps(entry), ...options?.propOverrides }
+  return {
+    id: scene.id,
+    region: scene.region,
+    title: scene.title,
+    note: scene.note,
+    render: () => (Wrapper ? <Wrapper><Component {...props} /></Wrapper> : <Component {...props} />),
+  }
+}
+
 type NodeWrapper = ComponentType<{ children: ReactNode }>
 
 function passthrough({ children }: { children: ReactNode }) {
@@ -166,6 +217,9 @@ function AssistantChatSurface(props: { session: BaselineAssistantSession }) {
               sessionStatuses={MOCK_SESSION_STATUSES}
               onSessionStatusChange={() => {}}
               workspaceId="playground-workspace"
+              /* POO-452 B2 (D5): pin the placeholder so before/after captures
+                 stay comparable — production rotates random hints by default. */
+              placeholder="输入 @ 提及文件…"
             />
           </div>
         ),
@@ -425,6 +479,221 @@ const chatScenes = [
   chatEntryScene('chat-turn-card-tasks', 'turn-card-multi-task', 'TurnCard（多任务嵌套）', '整体复用 playground chat 注册。'),
 ].filter((s): s is BaselineScene => s !== null)
 
+// ---------------------------------------------------------------------------
+// POO-452 B2 U1 闸门：六个回复内容块件（GenUICard / GenUiAppCard / GenUiChart /
+// ImageCardStack / DistillSuggestionCard / ChatTransferRow）的专用出图场景。
+// 全部真实生产组件 + 最小 fixture；回调为 no-op。i18n 用 renderer 全局单例
+// （ChatDisplay 场景同路径）。
+// ---------------------------------------------------------------------------
+
+/** 简单 SVG data URI（无网络依赖，深浅两态都确定）。 */
+function swatchUri(fill: string, label: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="${fill}"/><text x="40" y="90" font-size="44" fill="#ffffff" font-family="sans-serif">${label}</text></svg>`
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
+}
+
+const genuiCardScene: BaselineScene = {
+  id: 'genui-card',
+  region: '助手',
+  title: 'GenUICard（render_ui 卡家族：stat-card / alert / progress / action-buttons）',
+  note: '真实 GenUICard 注册表渲染；components fixture 覆盖四种常见块型，按钮无 sessionId 时禁用。',
+  render: () => (
+    <div className="w-[560px] p-4 rounded-lg border border-border bg-background">
+      <GenUICard
+        components={[
+          { type: 'stat-card', id: 's1', label: '本周会话', value: 128, unit: '次', delta: 0.152, trend: 'up' },
+          { type: 'alert', id: 'a1', severity: 'warning', title: '配额提醒', message: '本月用量已到 80%，建议关注。' },
+          { type: 'progress', id: 'p1', status: 'running', label: '正在部署…', percent: 62 },
+          {
+            type: 'action-buttons',
+            id: 'ab1',
+            title: '下一步',
+            buttons: [
+              { id: 'b1', label: '生成周报', style: 'primary', action: { kind: 'send-message', prompt: '生成本周周报' } },
+              { id: 'b2', label: '展开计划', style: 'secondary', action: { kind: 'fill-input', text: '请展开部署计划' } },
+            ],
+          },
+        ]}
+      />
+    </div>
+  ),
+}
+
+const genuiAppCardScene: BaselineScene = {
+  id: 'genui-app-card',
+  region: '助手',
+  title: 'GenUiAppCard（应用卡片：头部门栏 + 内容画布占位）',
+  note: '真实 GenUiAppCard；基线无 electron webview，画布区显示加载占位（真机有内容）。',
+  render: () => (
+    <div className="w-[680px] p-4 rounded-lg border border-border bg-background">
+      <GenUiAppCard
+        appId="app-baseline-weekly"
+        title="周报生成器"
+        html="<main><h1>周报生成器</h1><p>应用本体在 Electron 会话内渲染。</p></main>"
+      />
+    </div>
+  ),
+}
+
+const genuiChartScene: BaselineScene = {
+  id: 'genui-chart',
+  region: '助手',
+  title: 'GenUiChartView（图表块：双系列柱状图 + 图例切换）',
+  note: '真实 GenUiChartView（recharts）；fixture 为一周双系列，图例点击为真实受控交互。',
+  render: () => (
+    <div className="w-[640px] p-4 rounded-lg border border-border bg-background">
+      <GenUiChartView
+        component={{
+          type: 'chart',
+          id: 'c1',
+          title: '本周活跃',
+          chartType: 'bar',
+          categories: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'],
+          series: [
+            { name: '会话数', values: [18, 22, 31, 27, 35, 12, 9] },
+            { name: '任务数', values: [7, 11, 15, 12, 19, 5, 3] },
+          ],
+        }}
+      />
+    </div>
+  ),
+}
+
+const imageCardStackScene: BaselineScene = {
+  id: 'image-card-stack',
+  region: '助手',
+  title: 'ImageCardStack（图片卡堆叠：三张卡 + 底部圆点导航）',
+  note: '真实 ImageCardStack；卡片图为内联 SVG data URI（无网络依赖，深浅确定）。',
+  render: () => (
+    <div className="w-[520px] h-[360px] p-4 rounded-lg border border-border bg-background">
+      <ImageCardStack
+        items={[
+          { src: swatchUri('#7c5cff', '设计稿 A'), label: '设计稿 A', ratio: 4 / 3 },
+          { src: swatchUri('#2f9e6e', '设计稿 B'), label: '设计稿 B', ratio: 4 / 3 },
+          { src: swatchUri('#d97a2b', '设计稿 C'), label: '设计稿 C', ratio: 4 / 3 },
+        ]}
+        currentIndex={0}
+        onIndexChange={() => {}}
+      />
+    </div>
+  ),
+}
+
+const distillSuggestionCardScene: BaselineScene = {
+  id: 'distill-suggestion-card',
+  region: '助手',
+  title: 'DistillSuggestionCard（沉淀建议卡：三条建议 + 入库操作）',
+  note: '真实 DistillSuggestionCard；建议 fixture 三条，入库回调 no-op。',
+  render: () => (
+    <div className="w-[560px] p-4 rounded-lg border border-border bg-background">
+      <DistillSuggestionCard
+        suggestions={[
+          { id: 's1', title: '部署 SOP', body: '# 部署 SOP\n\n1. 构建\n2. 发布' },
+          { id: 's2', title: '结论记录', body: '## 结论\n采用 B 计划' },
+          { id: 's3', title: '会议要点', body: '- A 提案通过' },
+        ]}
+        onConfirm={async () => []}
+      />
+    </div>
+  ),
+}
+
+const chatTransferRowScene: BaselineScene = {
+  id: 'chat-transfer-row',
+  region: '助手',
+  title: 'ChatTransferRow（技能安装待确认 + 上传完成行）',
+  note: '真实 ChatTransferRow：awaiting_user 安装决策行 + done 上传行（含条目与计数）。',
+  render: () => (
+    <div className="w-[560px] p-4 space-y-2 rounded-lg border border-border bg-background">
+      <ChatTransferRow
+        model={{
+          key: 'msg-1',
+          transferId: 'dt-1',
+          kind: 'install',
+          status: 'awaiting_user',
+          name: '部署助手',
+          items: [],
+        }}
+      />
+      <ChatTransferRow
+        model={{
+          key: 'msg-2',
+          transferId: 'dt-2',
+          kind: 'upload',
+          status: 'done',
+          items: [
+            { name: 'requirements.txt', size: 1280, state: 'done', assetId: 'asset-1' },
+            { name: 'deploy.yml', size: 2410, state: 'done', assetId: 'asset-2' },
+            { name: 'README.md', size: 980, state: 'done', assetId: 'asset-3' },
+          ],
+          counts: { total: 3, done: 3, failed: 0, skipped: 0 },
+        }}
+      />
+    </div>
+  ),
+}
+
+// ---------------------------------------------------------------------------
+// POO-453 B3 U0：playground 注册表复用场景（自动化列表/详情、空间选择、
+// 两个消息对话框）。条目缺失时 filter 掉（与 chatScenes 同一容错协议）。
+// ---------------------------------------------------------------------------
+const registryScenes = [
+  registryEntryScene(
+    automationComponents,
+    {
+      id: 'automations-list-panel',
+      region: '技能与自动化',
+      title: 'AutomationsListPanel（自动化列表）',
+      note: '整体复用 playground 注册（wrapper/mockData 协议同源）：8 条混合状态 fixture，选中第一条。',
+    },
+    'automations-list-panel',
+    { wrapperOverride: messagingWrapper },
+  ),
+  registryEntryScene(
+    automationComponents,
+    {
+      id: 'automation-info-page',
+      region: '技能与自动化',
+      title: 'AutomationInfoPage（自动化详情）',
+      note: '整体复用 playground 注册：When/Then/Settings 分区 + 执行历史（Scheduled 变体）。',
+    },
+    'automation-info-page',
+    { wrapperOverride: messagingWrapper },
+  ),
+  registryEntryScene(
+    productSpaceSelectComponents,
+    {
+      id: 'product-space-select',
+      region: '空间',
+      title: 'ProductSpaceSelectScreen（登录后空间选择）',
+      note: '整体复用 playground 注册：个人 + 企业空间 fixture，回访默认上次空间（stored）。',
+    },
+    'product-space-select',
+  ),
+  registryEntryScene(
+    messagingComponents,
+    {
+      id: 'messaging-pairing-code-dialog',
+      region: '消息',
+      title: 'PairingCodeDialog（配对码对话框 · Telegram）',
+      note: '整体复用 playground 注册：6 位配对码 + 倒计时 + 打开机器人链接（对话框组件自管开合）。',
+    },
+    'messaging-pairing-code-dialog',
+    { wrapperOverride: messagingWrapper },
+  ),
+  registryEntryScene(
+    messagingComponents,
+    {
+      id: 'messaging-whatsapp-connect-dialog',
+      region: '消息',
+      title: 'WhatsAppConnectDialog（WhatsApp 连接二维码）',
+      note: '整体复用 playground 注册：show_qr 阶段合成二维码（预览件经 messaging handle 驱动状态机）。',
+    },
+    'messaging-whatsapp-connect-dialog',
+    { wrapperOverride: messagingWrapper },
+  ),
+].filter((s): s is BaselineScene => s !== null)
+
 export const baselineScenes: BaselineScene[] = [
   {
     id: 'components-gallery',
@@ -499,7 +768,72 @@ export const baselineScenes: BaselineScene[] = [
     note: '真实组件；section=subscription，fixture 返回可退订的月度订阅。',
     render: () => <CircleDetailPage circleId="circle-baseline-monthly" section="subscription" />,
   },
+  {
+    // POO-453 B3 U0：圈子支持分区（原对象例外摘要 + 回跳，C9 语义）。
+    id: 'circle-detail-support',
+    region: '圈子',
+    title: 'CircleSupportPanel（圈子支持）',
+    note: '真实组件；fixture 支持 target（原对象晨星增长圈 + 例外摘要），回跳与人工核对回调 no-op。',
+    render: () => (
+      <div className="w-[560px] rounded-lg border border-border bg-background">
+        <CircleSupportPanel target={fixtureCircleSupportTarget} onBack={() => {}} onRecheck={() => {}} />
+      </div>
+    ),
+  },
+  // ---------------------------------------------------------------------------
+  // POO-453 B3 U0：第 3 批闸门场景（技能/提示词/自动化/空间选择/消息对话框）。
+  // 面板类包一层卡片容器保持截图构图稳定；自动化与消息复用 playground 注册
+  // 条目（wrapper/mockData 协议同源，见下方 registryScenes）；skill/prompts
+  // 走 fixtures 夹具 props。
+  // ---------------------------------------------------------------------------
+  {
+    id: 'project-skills-list',
+    region: '技能与自动化',
+    title: 'ProjectSkillsListPanel（项目技能列表）',
+    note: '真实组件；fixture 三条项目技能（本地改动/已保存/待审核）+ 空间技能 + 系统技能；initialSkills 直挂，不走 IPC。',
+    render: () => (
+      <div className="w-[420px] rounded-lg border border-border bg-background">
+        <ProjectSkillsListPanel
+          scope={fixtureProjectSkillsScope}
+          initialSkills={fixtureProjectSkills}
+          initialEnablements={fixtureProjectEnablements}
+          localStates={fixtureProjectSkillLocalStates}
+          spaceSkills={fixtureSpaceSkills}
+          systemSkills={[fixtureSystemSkill]}
+          pendingReviewCount={1}
+          onSelectSkill={() => {}}
+          onCreateInChat={() => {}}
+        />
+      </div>
+    ),
+  },
+  {
+    id: 'project-prompts-page',
+    region: '技能与自动化',
+    title: 'ProjectPromptsPage（常用提示词）',
+    note: '真实组件；fixture 两条提示词（一条可直编、一条他人待审核），prompts 直挂不走 IPC。',
+    render: () => (
+      <div className="w-[420px] rounded-lg border border-border bg-background">
+        <ProjectPromptsPage
+          scope={fixtureProjectSkillsScope}
+          prompts={fixtureProjectPrompts}
+          loadFailed={false}
+          onRetry={() => {}}
+          pendingReviewCount={1}
+          onSelectPrompt={() => {}}
+          onCreate={() => {}}
+        />
+      </div>
+    ),
+  },
+  ...registryScenes,
   ...chatScenes,
+  genuiCardScene,
+  genuiAppCardScene,
+  genuiChartScene,
+  imageCardStackScene,
+  distillSuggestionCardScene,
+  chatTransferRowScene,
   assistantConversationScene(
     'assistant-conversation',
     'ChatDisplay（会话流 · 正常态）',
@@ -535,6 +869,6 @@ export const baselineScenes: BaselineScene[] = [
 ]
 
 /** Layer 2 (组件画廊) first, then layer-3 page/region scenes in product order. */
-export const sceneRegions = ['组件画廊', '登录', '工作台整页', '工作台首页', '圈子', '助手', '设置']
+export const sceneRegions = ['组件画廊', '登录', '工作台整页', '工作台首页', '圈子', '技能与自动化', '空间', '消息', '助手', '设置']
 
 export { productSpaceFixture }

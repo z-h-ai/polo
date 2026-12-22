@@ -478,6 +478,9 @@ interface ProcessingIndicatorProps {
   startTime?: number
   /** Override cycling messages with explicit status (e.g., "Compacting...") */
   statusMessage?: string
+  /** POO-436: epoch ms of the OPEN thinking stretch — shows the real
+   *  thinking-progress copy while set; the timer clears with the stretch. */
+  thinkingSince?: number
 }
 
 /**
@@ -485,28 +488,34 @@ interface ProcessingIndicatorProps {
  * Matches TurnCard header layout for visual continuity
  * Exported so tests/evidence harnesses can render it in isolation.
  */
-export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndicatorProps) {
+export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }: ProcessingIndicatorProps) {
   const { t } = useTranslation()
-  const [elapsed, setElapsed] = React.useState(0)
+  // Wall-clock snapshot ticked every second; elapsed values derive from it.
+  const [now, setNow] = React.useState(() => Date.now())
+  const mountedAt = React.useRef(Date.now())
   const [messageIndex, setMessageIndex] = React.useState(() =>
     Math.floor(Math.random() * PROCESSING_MESSAGE_KEYS.length)
   )
 
-  // Update elapsed time every second using provided startTime
+  // Tick every second; re-sync immediately when the thinking stretch (re)starts
+  // so its counter begins at 0 instead of showing a stale wall-clock gap.
   React.useEffect(() => {
-    const start = startTime || Date.now()
-    // Set initial elapsed immediately
-    setElapsed(Math.floor((Date.now() - start) / 1000))
-
+    setNow(Date.now())
     const interval = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - start) / 1000))
+      setNow(Date.now())
     }, 1000)
     return () => clearInterval(interval)
-  }, [startTime])
+  }, [startTime, thinkingSince])
 
-  // Cycle through messages every 10 seconds (only when not showing status)
+  const isThinking = typeof thinkingSince === 'number'
+  const elapsed = Math.floor((now - (startTime || mountedAt.current)) / 1000)
+  // POO-436: each thinking stretch is timed on its own, from its own start.
+  const thinkingElapsed = isThinking ? Math.max(0, Math.floor((now - thinkingSince) / 1000)) : 0
+
+  // Cycle through messages every 10 seconds (only when not showing status or
+  // the real thinking progress)
   React.useEffect(() => {
-    if (statusMessage) return  // Don't cycle when showing status
+    if (statusMessage || isThinking) return  // Don't cycle when showing status or thinking progress
     const interval = setInterval(() => {
       setMessageIndex(prev => {
         // Pick a random different message
@@ -518,10 +527,22 @@ export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndi
       })
     }, 10000)
     return () => clearInterval(interval)
-  }, [statusMessage])
+  }, [statusMessage, isThinking])
 
-  // Use status message if provided, otherwise cycle through default messages
-  const displayMessage = statusMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
+  // Use status message if provided, then the real thinking progress
+  // ("深度思考中 · 已 N 秒" — content-free, only the elapsed time), otherwise
+  // cycle through default messages.
+  const thinkingMessage = isThinking
+    ? t('chat.processing.thinkingElapsed', { elapsed: formatElapsed(thinkingElapsed) })
+    : undefined
+  const displayMessage = statusMessage || thinkingMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
+  // Stable crossfade identity ONLY while the thinking progress is what's
+  // displayed: the timer keeps ONE identity so per-second elapsed updates
+  // swap in place. Status and rotation copy key on their own text so
+  // consecutive DIFFERENT messages still crossfade (POO-436 review: pinning
+  // 'status' killed that fade). A statusMessage wins the display, so it also
+  // owns the key while present.
+  const crossfadeKey = isThinking && !statusMessage ? 'thinking' : displayMessage
 
   return (
     <div className="flex items-center gap-2 px-3 py-1 -mb-1 text-[14px] text-muted-foreground">
@@ -529,11 +550,13 @@ export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndi
       <div className="w-3 h-3 flex items-center justify-center shrink-0">
         <Spinner className="text-[14px]" />
       </div>
-      {/* Label with crossfade animation on content change only */}
+      {/* Label with crossfade animation on content change only. While the
+          thinking timer is up the key is pinned so the per-second elapsed
+          updates swap text in place instead of re-running the fade. */}
       <span className="relative h-5 flex items-center">
         <AnimatePresence mode="wait" initial={false}>
           <motion.span
-            key={displayMessage}
+            key={crossfadeKey}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -542,7 +565,7 @@ export function ProcessingIndicator({ startTime, statusMessage }: ProcessingIndi
             {displayMessage}
           </motion.span>
         </AnimatePresence>
-        {elapsed >= 1 && (
+        {!thinkingMessage && elapsed >= 1 && (
           <span className="text-muted-foreground/60 ml-1 tabular-nums">
             {formatElapsed(elapsed)}
           </span>
@@ -2315,10 +2338,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
           <div className="relative flex-1 min-h-0">
             {isFocusedPanel && awayFromBottomSessionId === session.id && turns.length > 0 && !messagesLoading && (
               <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center px-3">
+                {/* POO-452 B2 (D2 双线): shadow-tinted 已是 1px 细线，去掉真 border
+                    描边类（含 hover:border-border）避免叠双线 */}
                 <button
                   type="button"
                   onClick={handleJumpToLatest}
-                  className="pointer-events-auto flex h-8 max-w-full items-center gap-1.5 rounded-full border border-border/60 bg-background px-3 text-[14px] text-muted-foreground shadow-tinted transition-colors hover:border-border hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-info focus-visible:outline-offset-2"
+                  className="pointer-events-auto flex h-8 max-w-full items-center gap-1.5 rounded-full bg-background px-3 text-[14px] text-muted-foreground shadow-tinted transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-info focus-visible:outline-offset-2"
                 >
                   <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="truncate">{t('chat.jumpToLatest')}</span>
@@ -2383,8 +2408,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         transition={compactMode ? { duration: 0 } : { duration: 0.1 }}
                         className="flex items-center justify-center h-64 px-4"
                       >
+                        {/* POO-452 B2 (D2 双线): shadow-tinted（destructive 色）已是 1px
+                            细线，去掉真 border 描边类避免叠双线 */}
                         <div
-                          className="max-w-sm rounded-[8px] border border-destructive/20 px-4 py-3 text-center shadow-tinted"
+                          className="max-w-sm rounded-lg px-4 py-3 text-center shadow-tinted"
                           style={{
                             backgroundColor: 'oklch(from var(--destructive) l c h / 0.03)',
                             '--shadow-color': 'var(--destructive-rgb)',
@@ -2434,7 +2461,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                   )}
                   {!compactMode && hasUnrenderedLoadedMessages && (
                     <div className="flex h-64 items-center justify-center px-4 text-center">
-                      <div className="max-w-sm rounded-[8px] border border-border/50 bg-foreground/[0.03] px-4 py-3">
+                      <div className="max-w-sm rounded-lg border border-border/50 bg-foreground/[0.03] px-4 py-3">
                         <CircleAlert className="mx-auto mb-2 h-4 w-4 text-foreground/50" />
                         <div className="text-sm font-medium text-foreground/70">{t('chat.noRenderableMessages')}</div>
                         <p className="mt-1 text-xs text-foreground/50">{t('chat.reloadUnsupportedHistory')}</p>
@@ -2777,6 +2804,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     <ProcessingIndicator
                       startTime={lastUserMsg?.timestamp}
                       statusMessage={session.currentStatus?.message}
+                      thinkingSince={session.thinkingSince}
                     />
                   )
                 })()}
@@ -3028,7 +3056,7 @@ function ErrorMessage({ message: sourceMessage, onOpenUrl, sessionId, onRetry }:
     <div className="flex justify-start mt-4">
       {/* Subtle bg (3% opacity) + tinted shadow for softer error appearance */}
       <div
-        className="max-w-[80%] shadow-tinted rounded-[8px] pl-5 pr-4 pt-2 pb-2.5 break-words"
+        className="max-w-[80%] shadow-tinted rounded-lg pl-5 pr-4 pt-2 pb-2.5 break-words"
         style={{
           backgroundColor: 'oklch(from var(--destructive) l c h / 0.03)',
           '--shadow-color': 'var(--destructive-rgb)',
@@ -3155,7 +3183,7 @@ function MessageBubble({
   if (message.role === 'assistant') {
     return (
       <div className="flex justify-start group">
-        <div className="relative max-w-[90%] bg-background shadow-minimal rounded-[8px] pl-6 pr-4 py-3 break-words min-w-0 select-text">
+        <div className="relative max-w-[90%] bg-background shadow-minimal rounded-lg pl-6 pr-4 py-3 break-words min-w-0 select-text">
           {/* Pop-out button - visible on hover */}
           {onPopOut && !message.isStreaming && (
             <button
@@ -3226,7 +3254,8 @@ function MessageBubble({
         <div className="flex items-center gap-3 my-12 px-3">
           <div className="flex-1 h-px bg-border" />
           <span className="text-sm text-muted-foreground/70 select-none">
-            Conversation Compacted
+            {/* POO-452 B2 (D6): 渲染层展示标签接 i18n（DEV-15）；落盘标记未动 */}
+            {t('chat.compactedLabel')}
           </span>
           <div className="flex-1 h-px bg-border" />
         </div>
@@ -3258,7 +3287,7 @@ function MessageBubble({
             type="button"
             onClick={onRetry}
             data-testid="chat-interrupted-resend"
-            className="ml-1 rounded-[6px] border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {t('chat.resendLastMessage')}
           </button>
@@ -3280,11 +3309,13 @@ function MessageBubble({
   if (message.role === 'warning') {
     return (
       <div className="flex justify-start">
-        <div className="max-w-[80%] bg-info/10 rounded-[8px] pl-5 pr-4 pt-2 pb-2.5 break-words select-none">
+        <div className="max-w-[80%] bg-info/10 rounded-lg pl-5 pr-4 pt-2 pb-2.5 break-words select-none">
           <div className="text-xs text-info/50 mb-0.5 font-semibold">
             Warning
           </div>
-          <p className="text-sm text-info">{message.content}</p>
+          {/* D3 复审小尾巴：警告正文文字 text-info-text；上方 text-info/50
+          小标签（半透明装饰字）与 bg-info/10 色块不动。 */}
+          <p className="text-sm text-info-text">{message.content}</p>
         </div>
       </div>
     )

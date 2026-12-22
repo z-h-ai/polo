@@ -54,7 +54,7 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
           }
         }}
         className={cn(
-          'flex cursor-pointer items-center gap-3 rounded-[10px] border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
+          'flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
           selected ? 'border-accent/60' : 'border-border',
           busy && 'opacity-60',
         )}
@@ -99,7 +99,7 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
         }
       }}
       className={cn(
-        'group flex cursor-pointer items-center gap-3 rounded-[10px] border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
+        'group flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
         selected ? 'border-accent/60' : 'border-border',
         busy && 'opacity-60',
       )}
@@ -145,7 +145,7 @@ export function FactListItem({ item, selected = false, busy = false, onSelect, o
                 type="button"
                 aria-label={t('projectContext.row.actionsAria', { name: entry.title })}
                 data-testid={`pc-fact-menu-${entry.id}`}
-                className="rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
+                className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
               >
                 <MoreHorizontal className="h-4 w-4" />
               </button>

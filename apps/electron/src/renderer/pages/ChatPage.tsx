@@ -750,7 +750,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       aria-expanded={membersPanelHost.open}
       onClick={handleToggleProjectMembers}
       className={cn(
-        'inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5 titlebar-no-drag text-muted-foreground transition-[background-color,box-shadow,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        'inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 titlebar-no-drag text-muted-foreground transition-[background-color,box-shadow,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         membersPanelHost.open
           ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted'
           : 'bg-transparent hover:bg-foreground/[0.045] hover:text-foreground hover:shadow-minimal',

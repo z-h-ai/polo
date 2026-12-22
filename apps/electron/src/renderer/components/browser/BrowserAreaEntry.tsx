@@ -109,7 +109,7 @@ export function BrowserAreaEntry({
   const name = expanded ? t('browserArea.entry.collapse') : t('browserArea.entry.open')
   // POO-323: the toggle button is the SAME icon button as the conversation
   // header's 「文件 / 事实」 (PanelHeaderCenterButton / .panel-header-btn) —
-  // one geometry (p-1.5 rounded-[6px]), one hover/active vocabulary — so
+  // one geometry (p-1.5 rounded-md), one hover/active vocabulary — so
   // opening the right sidebar (or anything else in that row) can never make
   // the two drift apart.
   return (

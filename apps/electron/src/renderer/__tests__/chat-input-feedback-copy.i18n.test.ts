@@ -31,7 +31,7 @@ for (const file of localeFiles) {
 const WARNING_KEY = 'chat.attachments.storeFailedWarning'
 const PASTE_KEY = 'chatInput.pasteConvertedToFile'
 const DESCRIPTION_KEYS = [
-  'chat.flatPanel.hintFiles',   // @ panel footer hint — project files
+  'chat.flatPanel.hintFiles',   // @ panel footer hint — project library
   'chat.flatPanel.hintModes',   // / panel footer hint — modes & prompts
   'chat.flatPanel.hintSkills',  // $ panel footer hint — skills
 ] as const
@@ -91,7 +91,7 @@ describe('flat panel footer hint trio stays unified', () => {
   })
 
   it('each hint names its OWN panel scope (Q7 定案 — the footer no longer describes one shared capability list)', () => {
-    // @ → project files · / → modes & prompts · $ → skills
+    // @ → project library · / → modes & prompts · $ → skills
     const en = locales['en']
     expect(en[DESCRIPTION_KEYS[0]].toLowerCase()).toContain('file')
     expect(en[DESCRIPTION_KEYS[1]].toLowerCase()).toContain('prompt')
@@ -100,7 +100,7 @@ describe('flat panel footer hint trio stays unified', () => {
     expect(new Set(DESCRIPTION_KEYS.map(key => en[key])).size).toBe(3)
     // zh-Hans mirrors the same three scopes.
     const zh = locales['zh-Hans']
-    expect(zh[DESCRIPTION_KEYS[0]]).toContain('文件')
+    expect(zh[DESCRIPTION_KEYS[0]]).toContain('资料')
     expect(zh[DESCRIPTION_KEYS[1]]).toContain('提示词')
     expect(zh[DESCRIPTION_KEYS[2]]).toContain('技能')
   })

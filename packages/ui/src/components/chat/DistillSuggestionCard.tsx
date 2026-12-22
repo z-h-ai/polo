@@ -247,7 +247,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
 
   return (
     <div
-      className="mt-2 rounded-[8px] border border-border bg-background/60 px-3 py-2.5"
+      className="mt-2 rounded-lg border border-border bg-background/60 px-3 py-2.5"
       data-testid="pc-distill-card"
       data-status={settled ? 'settled' : confirming ? 'uploading' : 'review'}
     >
@@ -308,7 +308,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
           return (
             <li
               key={suggestion.id}
-              className="rounded-[6px] border border-border/60 bg-background px-2 py-1.5"
+              className="rounded-md border border-border/60 bg-background px-2 py-1.5"
               data-testid={`pc-distill-entry-${suggestion.id}`}
               data-status={result?.status ?? 'pending'}
             >
@@ -341,7 +341,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
                   <button
                     type="button"
                     onClick={() => toggleExpanded(suggestion.id)}
-                    className="mt-0.5 shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                    className="mt-0.5 shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
                     title={t('projectContext.related.title')}
                     data-testid={`pc-distill-related-badge-${suggestion.id}`}
                   >
@@ -360,12 +360,12 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
               </div>
               {isOpen && (
                 <>
-                  <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-[4px] bg-muted/50 px-2 py-1.5 text-xs text-foreground/90">
+                  <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 px-2 py-1.5 text-xs text-foreground/90">
                     {suggestion.body}
                   </pre>
                   {relatedState?.status === 'ready' && relatedState.items.length > 0 && (
                     <div
-                      className="mt-1.5 rounded-[6px] bg-muted/30 px-2 py-1.5"
+                      className="mt-1.5 rounded-md bg-muted/30 px-2 py-1.5"
                       data-testid={`pc-distill-related-list-${suggestion.id}`}
                     >
                       <p className="m-0 text-[11px] font-medium text-muted-foreground">
@@ -377,7 +377,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
                           return (
                             <div
                               key={item.entryId}
-                              className="rounded-[6px] bg-background px-2 py-1"
+                              className="rounded-md bg-background px-2 py-1"
                               data-testid={`pc-distill-related-item-${suggestion.id}-${item.entryId}`}
                             >
                               <button
@@ -458,8 +458,8 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
               onClick={() => { void confirm() }}
               disabled={confirming || writeDisabled || confirmCount === 0}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-sm font-medium',
-                'bg-accent text-[var(--on-accent,#fff)] hover:opacity-90',
+                'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium',
+                'bg-accent text-accent-foreground hover:opacity-90',
                 'disabled:cursor-not-allowed disabled:opacity-50',
               )}
               data-testid="pc-distill-confirm"

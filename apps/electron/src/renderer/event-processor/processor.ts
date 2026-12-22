@@ -50,6 +50,7 @@ import {
   handleQuestionResolved,
   handleUsageUpdate,
   handleGoalProjection,
+  handleThinkingActivity,
 } from './handlers/session'
 
 /**
@@ -220,6 +221,9 @@ export function processEvent(
 
     case 'goal_projection':
       return handleGoalProjection(state, event)
+
+    case 'thinking_activity':
+      return handleThinkingActivity(state, event)
 
     default: {
       // Unknown event type - return state unchanged but as new reference

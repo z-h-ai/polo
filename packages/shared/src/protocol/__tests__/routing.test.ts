@@ -124,4 +124,15 @@ describe('channel routing behavior', () => {
     expect(isLocalOnly(channel)).toBe(false)
     expect(REMOTE_ELIGIBLE_CHANNELS.has(RPC_CHANNELS.sessions.CREATE)).toBe(true)
   })
+
+  test('the assistant subprocess prewarm routes to the workspace owner like sessions.CREATE (POO-438)', () => {
+    // The prewarmed subprocess must be spawned on the SAME server the first
+    // sessions.CREATE and the agent spawn will run on — a warm child on any
+    // other machine would never match the send-time fingerprint. Same class
+    // as CREATE (and the compute-selection warm-up above).
+    const channel = RPC_CHANNELS.sessions.PREWARM_AGENT
+    expect(REMOTE_ELIGIBLE_CHANNELS.has(channel)).toBe(true)
+    expect(LOCAL_ONLY_CHANNELS.has(channel)).toBe(false)
+    expect(isLocalOnly(channel)).toBe(false)
+  })
 })

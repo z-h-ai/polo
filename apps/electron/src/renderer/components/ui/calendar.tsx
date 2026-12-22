@@ -69,7 +69,7 @@ function Calendar({
         ),
         // Individual dropdown wrapper (month or year)
         dropdown_root: cn(
-          'relative rounded-[5px] shadow-minimal',
+          'relative rounded-md shadow-minimal',
           defaultClassNames.dropdown_root
         ),
         caption_label: cn(

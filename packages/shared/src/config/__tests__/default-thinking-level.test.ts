@@ -7,7 +7,7 @@ import { THINKING_LEVEL_IDS } from '../../agent/thinking-levels.ts'
 
 const STORAGE_MODULE_PATH = pathToFileURL(join(import.meta.dir, '..', 'storage.ts')).href
 
-function setupWorkspaceConfigDir() {
+function setupWorkspaceConfigDir(options: { omitWorkspaceThinkingLevel?: boolean } = {}) {
   const configDir = mkdtempSync(join(tmpdir(), 'polo-ai-config-thinking-'))
   const workspaceRoot = join(configDir, 'workspaces', 'my-workspace')
   mkdirSync(workspaceRoot, { recursive: true })
@@ -51,7 +51,9 @@ function setupWorkspaceConfigDir() {
         richToolDescriptions: true,
       },
       workspaceDefaults: {
-        thinkingLevel: 'off',
+        // POO-435: omitting the key exercises the built-in 'max' final
+        // fallback (no fixture default, no app-level default).
+        ...(options.omitWorkspaceThinkingLevel ? {} : { thinkingLevel: 'off' }),
         // POO-363 规则 01: fixture mirrors the bundled config-defaults.json
         // (default allow-all, two-mode cycle).
         permissionMode: 'allow-all',
@@ -69,7 +71,7 @@ function runEval(configDir: string, code: string): string {
   const run = Bun.spawnSync([
     process.execPath,
     '--eval',
-    `import { getDefaultThinkingLevel, setDefaultThinkingLevel } from '${STORAGE_MODULE_PATH}'; ${code}`,
+    `import { getDefaultThinkingLevel, setDefaultThinkingLevel, getAdminThinkingPolicy, setAdminThinkingPolicy } from '${STORAGE_MODULE_PATH}'; ${code}`,
   ], {
     env: { ...process.env, POLO_AI_CONFIG_DIR: configDir },
     stdout: 'pipe',
@@ -88,6 +90,12 @@ describe('default thinking level storage', () => {
     const { configDir } = setupWorkspaceConfigDir()
     const output = runEval(configDir, "console.log(String(getDefaultThinkingLevel()))")
     expect(output).toBe('off')
+  })
+
+  it('falls back to the built-in max default when the fixture has no workspace thinking level (POO-435)', () => {
+    const { configDir } = setupWorkspaceConfigDir({ omitWorkspaceThinkingLevel: true })
+    const output = runEval(configDir, "console.log(String(getDefaultThinkingLevel()))")
+    expect(output).toBe('max')
   })
 
   it('persists defaultThinkingLevel to config.json', () => {
@@ -124,5 +132,30 @@ describe('default thinking level storage', () => {
 
     const output = runEval(configDir, "console.log(String(getDefaultThinkingLevel()))")
     expect(output).toBe('medium')
+  })
+})
+
+describe('admin thinking policy storage (POO-435)', () => {
+  it('returns undefined when no policy was synced', () => {
+    const { configDir } = setupWorkspaceConfigDir()
+    const output = runEval(configDir, "console.log(String(getAdminThinkingPolicy() === undefined))")
+    expect(output).toBe('true')
+  })
+
+  it('round-trips a synced policy and clears on undefined', () => {
+    const { configDir, configPath } = setupWorkspaceConfigDir()
+    const output = runEval(configDir, [
+      "setAdminThinkingPolicy({ version: 1, defaultLevel: 'high', models: { 'deepseek-flash': 'xhigh' }, callerOverride: 'allowed', callerAllowedLevels: ['low', 'max'] })",
+      "const a = JSON.stringify(getAdminThinkingPolicy())",
+      "setAdminThinkingPolicy(undefined)",
+      "const b = String(getAdminThinkingPolicy() === undefined)",
+      "console.log(a + '|' + b)",
+    ].join('; '))
+    expect(output).toBe(
+      '{"version":1,"defaultLevel":"high","models":{"deepseek-flash":"xhigh"},"callerOverride":"allowed","callerAllowedLevels":["low","max"]}|true',
+    )
+    // The cleared value must not linger in the stored config file.
+    const config = JSON.parse(readFileSync(configPath, 'utf-8'))
+    expect(config.adminThinkingPolicy).toBeUndefined()
   })
 })

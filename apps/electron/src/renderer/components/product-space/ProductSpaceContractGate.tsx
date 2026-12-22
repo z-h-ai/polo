@@ -36,13 +36,13 @@ export function ProductSpaceContractGate() {
       data-testid="product-space-contract-gate"
       data-gate-stage={stage}
     >
-      <section className="block w-full max-w-[520px] rounded-[20px] border border-border bg-surface p-[30px] text-center shadow-modal-small">
+      <section className="block w-full max-w-[520px] rounded-2xl border border-border bg-surface p-[30px] text-center">
         <span
           aria-hidden="true"
           className={
             stage === 'failed'
-              ? 'mx-auto mb-[18px] flex size-[52px] items-center justify-center rounded-[14px] bg-[var(--destructive-soft)] text-[25px] text-destructive'
-              : 'mx-auto mb-[18px] flex size-[52px] items-center justify-center rounded-[14px] bg-[var(--info-soft)] text-[25px] text-info'
+              ? 'mx-auto mb-[18px] flex size-[52px] items-center justify-center rounded-2xl bg-[var(--destructive-soft)] text-[25px] text-destructive'
+              : 'mx-auto mb-[18px] flex size-[52px] items-center justify-center rounded-2xl bg-[var(--info-soft)] text-[25px] text-info'
           }
         >
           {stage === 'required' ? '↑' : stage === 'downloading' ? '↓' : '!'}

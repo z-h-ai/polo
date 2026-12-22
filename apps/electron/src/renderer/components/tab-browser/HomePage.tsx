@@ -457,7 +457,7 @@ function ProjectCardMenu({ entry, spaceKind, pinned, onTogglePin, onPanelIntent 
             data-testid="home-project-menu"
             aria-label={t('home.card.menu.more')}
             aria-haspopup="menu"
-            className="grid size-[28px] place-items-center rounded-[8px] text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+            className="grid size-[28px] place-items-center rounded-lg text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
           >
             <MoreHorizontal className="size-[16px]" aria-hidden="true" />
           </button>
@@ -532,10 +532,10 @@ function HomeAppStripItem({ testId, name, description, tile, onOpen, disabledTit
           data-testid={testId}
           aria-disabled={disabledTitle ? true : undefined}
           title={disabledTitle ?? undefined}
-          className={'group flex w-[76px] shrink-0 flex-col items-center gap-[6px] rounded-[10px] p-[4px] outline-none transition-colors duration-150 hover:bg-foreground-5 focus-visible:bg-foreground-5' + (disabledTitle ? ' cursor-default opacity-60' : '')}
+          className={'group flex w-[76px] shrink-0 flex-col items-center gap-[6px] rounded-xl p-[4px] outline-none transition-colors duration-150 hover:bg-foreground-5 focus-visible:bg-foreground-5' + (disabledTitle ? ' cursor-default opacity-60' : '')}
           onClick={onOpen}
         >
-          <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px]">
+          <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px]"> {/* uio3-exempt: Q14-A 应用图标 tile，13px 角是图标形状组成部分 */}
             {tile}
           </span>
           <span className="line-clamp-2 w-full text-center text-[12px] leading-[1.4] text-foreground-70">
@@ -1817,7 +1817,7 @@ export function HomePage({ onEnterProject }: {
         <button
           type="button"
           data-testid="home-my-apps-retry"
-          className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[10px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+          className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[10px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
           onClick={() => { void myApps.refresh() }}
         >
           {t('homeApps.actions.tryAgain')}
@@ -1834,14 +1834,14 @@ export function HomePage({ onEnterProject }: {
     <>
       {phase === 'denied' && (
         <div
-          className="mt-[24px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+          className="mt-[24px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
           data-testid="home-restricted-banner"
         >
           <span>{t('homeApps.organization.accessError')}</span>
           <button
             type="button"
             data-testid="home-directory-denied-retry"
-            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-lg border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
             disabled={catalog.state.refreshing}
             onClick={() => { void catalog.sync(true) }}
           >
@@ -1851,14 +1851,14 @@ export function HomePage({ onEnterProject }: {
       )}
       {phase === 'offline' && (
         <div
-          className="mt-[24px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[24px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="home-directory-offline-banner"
         >
           <span>{t('homeApps.organization.offlineWarning')}</span>
           <button
             type="button"
             data-testid="home-directory-offline-retry"
-            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-[8px] border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
+            className="ml-[12px] inline-flex min-h-[28px] items-center rounded-lg border border-border px-[12px] font-medium text-foreground hover:bg-foreground-5"
             disabled={catalog.state.refreshing}
             onClick={() => { void catalog.sync(true) }}
           >
@@ -1871,14 +1871,14 @@ export function HomePage({ onEnterProject }: {
         silently blank the directory — the stale-catalog banner explains the
         state and carries the explicit retry. */
         <div
-          className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[24px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="home-directory-stale-banner"
         >
           <span>{t('homeApps.organization.refreshWarning')}</span>
           <button
             type="button"
             data-testid="home-directory-stale-retry"
-            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             onClick={() => { void catalog.sync(true) }}
           >
             {t('homeApps.actions.tryAgain')}
@@ -1922,7 +1922,7 @@ export function HomePage({ onEnterProject }: {
             {/* Explicit retry only — a failure never auto-executes. */}
             <button
               type="button"
-              className="mt-3 inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="mt-3 inline-flex min-h-[32px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={() => { void catalog.sync(true) }}
             >
               {t('homeApps.actions.tryAgain')}
@@ -1991,7 +1991,7 @@ export function HomePage({ onEnterProject }: {
               // no-op.
               setShowCirclesCard(value => !value)
             }}
-            className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-[10px] rounded-[12px] px-[10px] py-[9px] text-left text-foreground-70 hover:bg-foreground-5 hover:text-foreground min-[761px]:w-auto min-[761px]:min-w-[210px]"
+            className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-[10px] rounded-xl px-[10px] py-[9px] text-left text-foreground-70 hover:bg-foreground-5 hover:text-foreground min-[761px]:w-auto min-[761px]:min-w-[210px]"
           >
             <UserRoundPlus className="size-4 text-accent" aria-hidden="true" />
             <span className="grid gap-[3px]">
@@ -2138,7 +2138,7 @@ export function HomePage({ onEnterProject }: {
               data-testid="home-guide-close"
               aria-label={t('home.guide.close')}
               onClick={handleHomeGuideClose}
-              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-foreground-40 outline-none transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:border-accent"
+              className="grid size-[26px] shrink-0 place-items-center rounded-lg text-foreground-40 outline-none transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:border-accent"
             >
               <X className="size-[14px]" aria-hidden="true" />
             </button>
@@ -2150,7 +2150,7 @@ export function HomePage({ onEnterProject }: {
                 type="button"
                 data-testid={`home-guide-step-${guideStep.step}`}
                 onClick={() => handleHomeGuideStep(guideStep.step)}
-                className="flex items-start gap-[10px] rounded-[12px] border border-border bg-transparent px-[12px] py-[10px] text-left outline-none transition-colors hover:bg-foreground-5 focus-visible:border-accent"
+                className="flex items-start gap-[10px] rounded-xl border border-border bg-transparent px-[12px] py-[10px] text-left outline-none transition-colors hover:bg-foreground-5 focus-visible:border-accent"
               >
                 <span className="grid size-[22px] shrink-0 place-items-center rounded-full bg-[var(--accent-soft)] text-[12px] font-semibold leading-none text-accent">
                   {guideStep.step}
@@ -2217,7 +2217,7 @@ export function HomePage({ onEnterProject }: {
                 placeholder={t('home.projects.searchPlaceholder')}
                 aria-label={t('home.projects.searchPlaceholder')}
                 data-testid="home-project-search"
-                className="min-h-[34px] w-full appearance-none rounded-[8px] border border-border bg-surface client-material-card px-[12px] py-[7px] text-[13px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
+                className="min-h-[34px] w-full appearance-none rounded-lg border border-border bg-surface client-material-card px-[12px] py-[7px] text-[13px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
               />
               {projectsState.status === 'ready' && sortedProjects.length > 0 && projectQueryActive && filteredProjects.length === 0 && (
                 <p
@@ -2240,7 +2240,8 @@ export function HomePage({ onEnterProject }: {
                 && projectsState.reason === 'personal-unsupported'
                 && !defaultProjectEntryPending) && (
               /* C11 (R15): aligned with the client-workbench primary-button
-              spec (text-[14px] / rounded-[8px]) — POO-430 U2 raises the
+              spec (text-[14px] / rounded-lg — POO-452 batch 2 follows the
+              shared constant as it tightens the scale) — POO-430 U2 raises the
               height to min-h-[38px] (the shared constant keeps its own 32px;
               the appended utility wins, same idiom ProductSpaceSelectScreen
               uses for its 40px face). */
@@ -2305,7 +2306,7 @@ export function HomePage({ onEnterProject }: {
                     type="button"
                     data-testid="home-project-update-guide"
                     aria-expanded={versionGuideOpen}
-                    className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[12px] font-medium text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
+                    className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-accent bg-accent px-[12px] text-[12px] font-medium text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
                     onClick={() => setVersionGuideOpen(open => !open)}
                   >
                     {versionGuideOpen ? t('home.projects.collapse') : t('home.projects.updateGuideAction')}
@@ -2320,7 +2321,7 @@ export function HomePage({ onEnterProject }: {
                           <button
                             type="button"
                             data-testid="home-project-client-update"
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
                             onClick={() => navigate(routes.view.settings('about'))}
                           >
                             {t('home.projects.clientUpdateAction')}
@@ -2338,7 +2339,7 @@ export function HomePage({ onEnterProject }: {
                 <button
                   type="button"
                   data-testid="home-project-error-retry"
-                  className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                  className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
                   onClick={reloadProjects}
                 >
                   {t('homeApps.actions.tryAgain')}
@@ -2354,7 +2355,7 @@ export function HomePage({ onEnterProject }: {
                 refresh (the reload keeps the ready state), and disappears on
                 success. */
                 <div
-                  className="mb-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+                  className="mb-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
                   data-testid="home-project-stale"
                 >
                   <span className="inline-flex items-center gap-[6px]">
@@ -2365,7 +2366,7 @@ export function HomePage({ onEnterProject }: {
                     type="button"
                     data-testid="home-project-stale-retry"
                     disabled={projectsRefreshing}
-                    className="inline-flex min-h-[30px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                    className="inline-flex min-h-[30px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
                     onClick={reloadProjects}
                   >
                     {t('homeApps.actions.tryAgain')}
@@ -2534,7 +2535,7 @@ export function HomePage({ onEnterProject }: {
                               <button
                                 type="button"
                                 data-testid="home-project-resume"
-                                className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+                                className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
                                 onClick={() => {
                                   handleEnterProject(entry, entryFacts.lastSession
                                     ? { targetSessionId: entryFacts.lastSession.sessionId }
@@ -2561,7 +2562,7 @@ export function HomePage({ onEnterProject }: {
                         <button
                           type="button"
                           data-testid="home-project-collapse"
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
                           onClick={() => setProjectsExpanded(false)}
                         >
                           {t('home.projects.collapse')}
@@ -2580,7 +2581,7 @@ export function HomePage({ onEnterProject }: {
                           <button
                             type="button"
                             data-testid="home-project-expand"
-                            className="inline-flex min-h-[30px] items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+                            className="inline-flex min-h-[30px] items-center gap-[2px] whitespace-nowrap rounded-lg text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
                             onClick={() => setProjectsExpanded(true)}
                           >
                             {t('home.projects.showAllLink', { count: sortedProjects.length })}
@@ -2646,7 +2647,7 @@ export function HomePage({ onEnterProject }: {
               <button
                 type="button"
                 data-testid="home-apps-open-all"
-                className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+                className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-lg text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
                 onClick={() => setAppsDirectoryExpanded(true)}
               >
                 {t('home.apps.openAll')}
@@ -2758,7 +2759,7 @@ export function HomePage({ onEnterProject }: {
           <button
             type="button"
             data-testid="home-apps-collapse"
-            className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-[8px] text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+            className="inline-flex min-h-[30px] shrink-0 items-center gap-[2px] whitespace-nowrap rounded-lg text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
             onClick={() => setAppsDirectoryExpanded(false)}
           >
             {t('home.apps.collapseAll')}
@@ -2784,7 +2785,7 @@ export function HomePage({ onEnterProject }: {
               onChange={event => setQuery(event.target.value)}
               placeholder={t('poo70.h3.home.searchPlaceholder')}
               data-testid="home-directory-search"
-              className="min-h-[38px] w-full appearance-none rounded-[8px] border border-border bg-surface client-material-card px-[12px] py-[9px] text-[15px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
+              className="min-h-[38px] w-full appearance-none rounded-lg border border-border bg-surface client-material-card px-[12px] py-[9px] text-[15px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
             />
           </label>
           <label className="grid gap-[6px] text-[14px] text-muted-foreground">
@@ -2875,7 +2876,7 @@ export function HomePage({ onEnterProject }: {
                         aria-label={t('poo70.h3.home.hideAction')}
                         title={t('poo70.h3.home.hideAction')}
                         onClick={() => handleHideApp(entry)}
-                        className="absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                        className="absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-lg text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
                       >
                         <EyeOff className="size-[13px]" aria-hidden="true" />
                       </button>
@@ -2894,8 +2895,8 @@ export function HomePage({ onEnterProject }: {
                         onClick={() => setUninstallTarget(entry.app)}
                         className={
                           phase === 'ready'
-                            ? 'absolute right-[40px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
-                            : 'absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-[7px] text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
+                            ? 'absolute right-[40px] top-[10px] grid size-[26px] place-items-center rounded-lg text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
+                            : 'absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-lg text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
                         }
                       >
                         <Trash2 className="size-[13px]" aria-hidden="true" />
@@ -2929,14 +2930,14 @@ export function HomePage({ onEnterProject }: {
               {hiddenVisibleEntries.map(entry => (
                 <li
                   key={entry.identityKey}
-                  className="flex min-h-[34px] items-center justify-between gap-[12px] rounded-[10px] px-[10px] hover:bg-foreground-4"
+                  className="flex min-h-[34px] items-center justify-between gap-[12px] rounded-xl px-[10px] hover:bg-foreground-4"
                   data-testid={`home-directory-hidden-item-${entry.identityKey}`}
                 >
                   <span className="min-w-0 truncate text-[14px] text-foreground-70">{entry.app.name}</span>
                   <button
                     type="button"
                     data-testid={`home-directory-hidden-restore-${entry.identityKey}`}
-                    className="inline-flex min-h-[26px] shrink-0 items-center justify-center whitespace-nowrap rounded-[7px] border border-border bg-transparent px-[10px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+                    className="inline-flex min-h-[26px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[10px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
                     onClick={() => handleRestoreApp(entry)}
                   >
                     {t('poo70.h3.home.hiddenRestore')}
@@ -2952,7 +2953,7 @@ export function HomePage({ onEnterProject }: {
             className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-destructive/30 px-[20px] py-[34px] text-center"
             data-testid="home-directory-rejected"
           >
-            <span className="grid size-[52px] place-items-center rounded-[14px] bg-destructive/10 text-destructive">
+            <span className="grid size-[52px] place-items-center rounded-2xl bg-destructive/10 text-destructive">
               <ShieldQuestion className="size-[25px]" aria-hidden="true" />
             </span>
             <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
@@ -2963,7 +2964,7 @@ export function HomePage({ onEnterProject }: {
             </p>
             <button
               type="button"
-              className="mt-[4px] inline-flex min-h-[32px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="mt-[4px] inline-flex min-h-[32px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={() => { void catalog.sync(true) }}
             >
               {t('homeApps.actions.tryAgain')}
@@ -2998,7 +2999,7 @@ export function HomePage({ onEnterProject }: {
               </>
             ) : (
               <>
-                <span className="grid size-[52px] place-items-center rounded-[14px] bg-info/10 text-info">
+                <span className="grid size-[52px] place-items-center rounded-2xl bg-info/10 text-info">
                   <LayoutGrid className="size-[25px]" aria-hidden="true" />
                 </span>
                 <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
@@ -3046,7 +3047,7 @@ export function HomePage({ onEnterProject }: {
             </p>
             <button
               type="button"
-              className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="mt-[2px] inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={() => {
                 setQuery('')
                 setSourceFilter('all')
@@ -3144,7 +3145,7 @@ export function HomePage({ onEnterProject }: {
                       <div className="mb-[18px] flex items-start justify-between gap-[8px]">
                         {/* Device-local rows carry no iconUrl either — the
                         Shapes glyph tile is the local face (ex POO-154). */}
-                        <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent">
+                        <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
                           <Shapes className="size-[18px]" aria-hidden="true" />
                         </span>
                         <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground">
@@ -3156,7 +3157,7 @@ export function HomePage({ onEnterProject }: {
                         <button
                           type="button"
                           data-testid={`home-myapp-local-remove-${app.id}`}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5"
                           onClick={(event) => {
                             event.stopPropagation()
                             void removeApp(app.id)
@@ -3167,7 +3168,7 @@ export function HomePage({ onEnterProject }: {
                         <button
                           type="button"
                           data-testid={`home-myapp-local-open-${app.id}`}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
                           onClick={(event) => {
                             event.stopPropagation()
                             openApp(app)
@@ -3204,7 +3205,7 @@ export function HomePage({ onEnterProject }: {
                       <div className="mb-[18px] flex items-start justify-between gap-[8px]">
                         {/* myapps:list rows carry no iconUrl (admin wire
                         has none) — the letter tile is the only face. */}
-                        <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent">
+                        <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
                           <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>
                         </span>
                         {/* POO-340: the space-saved marker distinguishes the
@@ -3251,7 +3252,7 @@ export function HomePage({ onEnterProject }: {
                             type="button"
                             data-testid={`home-myapp-publish-${app.appId}`}
                             disabled={publishing}
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
+                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
                             onClick={() => { setPublishConfirmTarget(app) }}
                           >
                             {publishing
@@ -3264,7 +3265,7 @@ export function HomePage({ onEnterProject }: {
                             type="button"
                             data-testid={`home-myapp-withdraw-${app.appId}`}
                             disabled={withdrawing}
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
+                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
                             onClick={() => { void handleWithdrawMyApp(app) }}
                           >
                             {withdrawing
@@ -3276,7 +3277,7 @@ export function HomePage({ onEnterProject }: {
                           type="button"
                           data-testid={`home-myapp-delete-${app.appId}`}
                           disabled={deleting}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-transparent bg-transparent px-[12px] text-[13px] font-medium text-destructive hover:bg-destructive/10 disabled:opacity-60"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-transparent bg-transparent px-[12px] text-[13px] font-medium text-destructive hover:bg-destructive/10 disabled:opacity-60"
                           onClick={() => { setDeleteConfirmTarget(app) }}
                         >
                           {deleting
@@ -3291,7 +3292,7 @@ export function HomePage({ onEnterProject }: {
                           type="button"
                           data-testid={`home-myapp-open-${app.appId}`}
                           disabled={deleting}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-60"
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-60"
                           onClick={() => { void handleOpenMyApp(app) }}
                         >
                           {t('common.open')}

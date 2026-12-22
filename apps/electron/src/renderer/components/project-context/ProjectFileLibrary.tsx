@@ -1,11 +1,13 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
-import { Archive, BookmarkCheck, FolderOpen, Info, Plus, Search, SearchX, Trash2, Upload } from 'lucide-react'
+import { Archive, Bookmark, BookmarkCheck, Clock, FolderOpen, Info, MoreHorizontal, Plus, RotateCcw, Search, SearchX, Trash2, Upload, FileUp } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto, PcEntrySummaryDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { StyledDropdownMenuContent, StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { useAppShellContext } from '@/context/AppShellContext'
@@ -18,8 +20,8 @@ import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { AssetRow } from './AssetRow'
-import { basenameOfPath } from './asset-upload-prep'
-import { AssetUploadDialog, type AssetUploadInput } from './AssetUploadDialog'
+import { basenameOfPath, prepareAssetUploadFile } from './asset-upload-prep'
+import { AssetUploadDialog, projectContextUploadErrorKey, type AssetUploadInput } from './AssetUploadDialog'
 import { fileCopyInterpolation } from './project-failure-copy'
 import { AssetReplaceDialog } from './AssetReplaceDialog'
 import { AssetVersionsPopover } from './AssetVersionsPopover'
@@ -44,17 +46,30 @@ import {
 } from './useProjectAssets'
 
 /**
- * The files page of the project surface (POO-196 → POO-328): the MERGED
- * library — files and fact entries in ONE newest-first list behind a single
- * search box, with the type filter (全部 / 文件 / 事实源文件 / 事实), the
- * files-only processing-status chips, the right-end 已归档 toggle and ONE
- * trash entry whose inside switches 「文件 | 事实」. The old facts page is
- * gone (POO-328 D2): its hook (useProjectFacts) and its row/detail
- * components carry over — a fact-entry click opens the 380px detail column
- * beside the list (a list-covering detail layer when the shell is compact),
- * a file click opens the browser-area preview as before. Every server
- * mutation is permission-checked server-side; this surface renders outcomes
- * and maps `pc_*` failures to user copy via the shared error tables.
+ * The library page of the project surface (POO-196 → POO-328 → POO-456):
+ * files and fact entries live in SEPARATE newest-first lists behind ONE
+ * search box — the type filter is the 「资料 | 事实」 chip pair (default
+ * 资料; POO-456 收一层), the toolbar keeps ONLY 搜索 / 上传 / the right-end
+ * 「更多」 menu (新建事实 / 回收站 / 仅看事实源 / the 正在准备·处理失败 status
+ * narrows / the 已归档 view all live in that menu, copy unchanged), and the
+ * archived view still rides the production filter bar (its pressed 已归档
+ * toggle is the way out). The old facts page is gone (POO-328 D2): its hook
+ * (useProjectFacts) and its row/detail components carry over — a fact-entry
+ * click opens the 380px detail column beside the list (a list-covering
+ * detail layer when the shell is compact), a file click opens the
+ * browser-area preview as before. Every server mutation is permission-
+ * checked server-side; this surface renders outcomes and maps `pc_*`
+ * failures to user copy via the shared error tables.
+ *
+ * POO-456 page-level drag & drop (Plan 决策 5): while the pane is ACTIVE
+ * and the viewer holds the write bit, dropping FILES on the page uploads
+ * them directly through the SAME prepared write the upload dialog's
+ * confirmed submit makes (one plain file, no dialog); a FOLDER or a zip
+ * (and any mixed/multi drop) opens the existing upload dialog so the batch
+ * flows keep their confirm. A read-only member (and a hidden pane, and an
+ * open dialog) leaves every drag event untouched — the takeover is fully
+ * inert, and the handlers stop propagation so the parent layers (top bar /
+ * composer) keep their own takeovers exclusive.
  *
  * A disabled/unusable capability (consensus S-08+E-3) replaces the whole pane
  * with neutral guidance instead of an error face.
@@ -138,6 +153,13 @@ type LibraryDisplayMode =
   | 'facts-only'  // 事实
   | 'archived'    // the 已归档 toggle
 
+/** POO-456 page drop: the same archive test the upload dialog's pick
+ * entries use (its helper is module-private there) — an archive routes to
+ * the dialog's unpack flow, never to a direct page write. */
+function pageDropLooksLikeZip(path: string): boolean {
+  return path.toLowerCase().endsWith('.zip')
+}
+
 // POO-421 B2 (rule 06): memoized with the DEFAULT shallow comparison — the
 // ChatPage mounts re-render per streamed text delta (session atom), and the
 // library's props there are all stable between real changes (scope memo,
@@ -196,7 +218,10 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
 
   /* ── POO-328: the merged facts half (hook + filter state) ─────────────── */
 
-  const [kindFilter, setKindFilter] = React.useState<ProjectLibraryKindFilter>('all')
+  // POO-456 收一层: the chip pair defaults to 资料 — files and facts are no
+  // longer merged into one list (the merged branch below survives the port
+  // untouched but nothing routes to kind 'all' anymore).
+  const [kindFilter, setKindFilter] = React.useState<ProjectLibraryKindFilter>('files')
   const [archivedOpen, setArchivedOpen] = React.useState(false)
   const [trashKind, setTrashKind] = React.useState<'files' | 'facts'>('files')
   const [selected, setSelected] = React.useState<FactItem | null>(null)
@@ -841,12 +866,16 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
     facts.setQ(value)
   }
 
-  const filtersActive = debouncedQ.length > 0 || filters.status !== 'all' || kindFilter !== 'all'
+  // POO-456 收一层: the DEFAULT 资料 kind is not a user filter — an empty
+  // list on a fresh library must read as the PLAIN empty face (the empty
+  // card), not 「没有匹配的文件」. (Pre-POO-456 this was exactly
+  // `!filtersActive`; the simplified chrome replaces it outright.)
+  const pllEmptyFaceIdle = debouncedQ.length === 0 && filters.status === 'all' && kindFilter === 'files'
 
   // POO-261 review fix (F8): the 「参考了」 file jump — a jump into a filtered
   // list (a narrowed type filter, a search) would highlight a row that is not
-  // even rendered. The jump therefore RESETS the page first (POO-328: type
-  // 全部, archived closed, search/status cleared), then highlights the row;
+  // even rendered. The jump therefore RESETS the page first (POO-456: type
+  // 资料, archived closed, search/status cleared), then highlights the row;
   // the request is consumed immediately (the highlight itself lives HERE until
   // the next jump, so the host can clear its copy and a second click on the
   // same reference fires afresh).
@@ -857,7 +886,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
     if (!highlightAssetId) return
     // The trash view can hide the target row just like the filters do, so the
     // jump lands on the default active view.
-    setKindFilter('all')
+    setKindFilter('files')
     setArchivedOpen(false)
     setFilters((prev) => (prev.q === '' && prev.status === 'all' ? prev : { ...prev, q: '', status: 'all' }))
     if (facts.q !== '') facts.setQ('')
@@ -1227,6 +1256,108 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
     })
   }, [pendingEntryRequest, factsWanted, facts.loading, facts.isValidating, entryItems, t])
 
+  /* ── POO-456 (Plan 决策 5): page-level drag & drop ──────────────────────── */
+
+  const [pageDragActive, setPageDragActive] = React.useState(false)
+  const pageDragDepthRef = React.useRef(0)
+  // A hidden pane must not keep a lit drop overlay (the same reason the
+  // preview drops on deactivate).
+  React.useEffect(() => {
+    if (!active) {
+      setPageDragActive(false)
+      pageDragDepthRef.current = 0
+    }
+  }, [active])
+
+  // The takeover only arms for a WRITER on the LIVE pane. While the upload
+  // (or replace) dialog is open the dialog owns its own drop zone — the page
+  // stands down so a drop inside the dialog never double-routes. Read-only
+  // members get the fully inert face: no preventDefault, no stopPropagation,
+  // no state — the event travels exactly as before this code existed.
+  const pageDropArmed = active && canShare && !uploadOpen && replaceAsset === null
+
+  /**
+   * Routes one page drop (Plan 决策 5): exactly one PLAIN file uploads
+   * directly through the SAME prepared write the dialog's confirmed submit
+   * makes (`prepareAssetUploadFile` → `handleUploadSubmit`); a folder, a
+   * zip, and any mixed/multi drop open the EXISTING upload dialog instead —
+   * the batch checklists keep their confirm, the page never batch-writes on
+   * its own. A refused/failed write surfaces the mapped pc_* copy as a
+   * toast (the page's shared error table; no dialog face to fill).
+   */
+  const routePageDrop = (dirPaths: string[], filePaths: string[]) => {
+    if (dirPaths.length === 0 && filePaths.length === 1 && !pageDropLooksLikeZip(filePaths[0]!)) {
+      void (async () => {
+        try {
+          const prepared = await prepareAssetUploadFile(filePaths[0]!, maxUploadBytes)
+          await handleUploadSubmit({
+            filePath: prepared.filePath,
+            name: prepared.name,
+            source: undefined,
+            sizeBytes: prepared.sizeBytes,
+            mime: prepared.mime,
+            checksumSha256: prepared.digestSha256,
+            uploadToken: prepared.uploadToken,
+          })
+        } catch (error) {
+          toast.error(t(projectContextUploadErrorKey(error), fileCopyInterpolation(basenameOfPath(filePaths[0]!))))
+        }
+      })()
+      return
+    }
+    if (dirPaths.length > 0 || filePaths.length > 0) setUploadOpen(true)
+  }
+
+  const handlePageDragEnter = (event: React.DragEvent) => {
+    if (!pageDropArmed) return
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    event.stopPropagation()
+    pageDragDepthRef.current += 1
+    setPageDragActive(true)
+  }
+  const handlePageDragOver = (event: React.DragEvent) => {
+    if (!pageDropArmed) return
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    event.stopPropagation()
+  }
+  const handlePageDragLeave = (event: React.DragEvent) => {
+    if (!pageDropArmed) return
+    event.preventDefault()
+    event.stopPropagation()
+    pageDragDepthRef.current -= 1
+    if (pageDragDepthRef.current <= 0) {
+      pageDragDepthRef.current = 0
+      setPageDragActive(false)
+    }
+  }
+  const handlePageDrop = (event: React.DragEvent) => {
+    if (!pageDropArmed) return
+    if (!event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    event.stopPropagation()
+    pageDragDepthRef.current = 0
+    setPageDragActive(false)
+    // Folder detection rides dataTransfer.items (webkitGetAsEntry) and must
+    // run SYNCHRONOUSLY in the drop handler — the items die after an await
+    // (the same constraint the dialog's drop documents).
+    const dirPaths: string[] = []
+    const filePaths: string[] = []
+    for (const item of Array.from(event.dataTransfer.items)) {
+      if (item.kind !== 'file') continue
+      const entry = (item as unknown as {
+        webkitGetAsEntry?: () => { isDirectory: boolean } | null
+      }).webkitGetAsEntry?.()
+      const file = item.getAsFile()
+      const path = file ? (window.electronAPI.getFilePath?.(file) ?? null) : null
+      if (!path) continue
+      if (entry?.isDirectory) dirPaths.push(path)
+      else filePaths.push(path)
+    }
+    routePageDrop(dirPaths, filePaths)
+  }
+
   /* ── faces ─────────────────────────────────────────────────────────────── */
 
   const loadMoreVisible = displayMode === 'merged'
@@ -1391,8 +1522,35 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 py-2" data-testid="pc-library">
-      {/* Toolbar: search / upload / new fact / trash (D2 ordering). */}
+    <div
+      className="relative flex min-h-0 flex-1 flex-col gap-2 px-3 py-2"
+      data-testid="pc-library"
+      onDragEnter={handlePageDragEnter}
+      onDragOver={handlePageDragOver}
+      onDragLeave={handlePageDragLeave}
+      onDrop={handlePageDrop}
+    >
+      {pageDragActive && (
+        /* The drag takeover's face — the dialog's drop overlay vocabulary
+           (POO-456): pointer-events-none so the drop lands on the page. */
+        <div
+          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-accent bg-background/80"
+          data-testid="pc-library-drop-overlay"
+        >
+          <span className="flex items-center gap-2 text-[13px] font-medium text-accent">
+            <FileUp className="h-4 w-4" aria-hidden="true" />
+            {t('projectContext.upload.dropHint')}
+          </span>
+        </div>
+      )}
+      {/* Toolbar (POO-456 收一层): search / upload / the right-end 「更多」
+          menu — 新建事实 and 回收站 moved INTO that menu with the copy and
+          the WRITE-side canShare gate they carried as toolbar buttons
+          (POO-358 POL-379 rules 14/15: a viewer who cannot share never sees
+          them — the trash LIST answers 403 for a member under
+          managers-only, so the entry goes with it). The filter-type items
+          (仅看事实源 / 正在准备 / 处理失败 / 已归档) keep the old filter
+          bar's ungated visibility. */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[180px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -1417,44 +1575,94 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
             {t('projectContext.library.upload')}
           </Button>
         )}
-        {/* POO-358 (POL-379 rules 14/15): 新建事实 and the 回收站 entry are
-            WRITE affordances — hidden when the server says this viewer can
-            no longer share (the trash LIST answers 403 for a member under
-            managers-only, so the entry goes with it). */}
-        {canShare && (
-          <Button
-            className="h-8 gap-1.5 px-3 text-[12px]"
-            onClick={() => {
-              closeDetail()
-              setCreating(true)
-            }}
-            data-testid="pc-facts-new"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('projectContext.facts.newEntry')}
-          </Button>
-        )}
-        {canShare && (
-          <Button
-            variant="ghost"
-            className="h-8 gap-1.5 px-2 text-[12px] text-muted-foreground"
-            onClick={() => setView('trash')}
-            data-testid="pc-trash-button"
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('projectContext.library.trash')}
-          </Button>
-        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={t('common.more')}
+              data-testid="pll-more-button"
+              className="relative ml-auto shrink-0 rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </button>
+          </DropdownMenuTrigger>
+          <StyledDropdownMenuContent align="end" sideOffset={6}>
+            {canShare && (
+              <StyledDropdownMenuItem onClick={() => { closeDetail(); setCreating(true) }} data-testid="pll-more-new-fact">
+                <Plus className="h-3.5 w-3.5" />
+                <span className="flex-1">{t('projectContext.facts.newEntry')}</span>
+              </StyledDropdownMenuItem>
+            )}
+            {canShare && (
+              <StyledDropdownMenuItem onClick={() => setView('trash')} data-testid="pll-more-trash">
+                <Trash2 className="h-3.5 w-3.5" />
+                <span className="flex-1">{t('projectContext.library.trash')}</span>
+              </StyledDropdownMenuItem>
+            )}
+            <StyledDropdownMenuItem
+              onClick={() => setKindFilter(kindFilter === 'factsource' ? 'files' : 'factsource')}
+              data-testid="pll-more-factsource"
+            >
+              <Bookmark className="h-3.5 w-3.5" />
+              <span className="flex-1">{t('projectContext.library.factSourceOnly')}</span>
+            </StyledDropdownMenuItem>
+            <StyledDropdownMenuItem
+              onClick={() => handleFiltersChange({ status: filters.status === 'processing' ? 'all' : 'processing' })}
+              data-testid="pll-more-processing"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              <span className="flex-1">{t('projectContext.statusFilter.processing')}</span>
+            </StyledDropdownMenuItem>
+            <StyledDropdownMenuItem
+              onClick={() => handleFiltersChange({ status: filters.status === 'failed' ? 'all' : 'failed' })}
+              data-testid="pll-more-failed"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="flex-1">{t('projectContext.statusFilter.failed')}</span>
+            </StyledDropdownMenuItem>
+            <StyledDropdownMenuItem onClick={() => setArchivedOpen(true)} data-testid="pll-more-archived">
+              <Archive className="h-3.5 w-3.5" />
+              <span className="flex-1">{t('projectContext.facts.archivedView')}</span>
+            </StyledDropdownMenuItem>
+          </StyledDropdownMenuContent>
+        </DropdownMenu>
       </div>
 
-      <ProjectLibraryFilterBar
-        kind={kindFilter}
-        onKindChange={setKindFilter}
-        status={filters.status}
-        onStatusChange={(status) => handleFiltersChange({ status })}
-        archived={archivedOpen}
-        onArchivedToggle={() => setArchivedOpen((open) => !open)}
-      />
+      {/* Filter row (POO-456 收一层): the 「资料 | 事实」 chip pair ONLY —
+          the two kinds render SEPARATE lists (default 资料, no merged view).
+          The archived view — reached from the 「更多」 menu — still rides the
+          production bar, whose pressed 已归档 toggle stays the way out. */}
+      {!archivedOpen ? (
+        <div className="flex flex-wrap items-center gap-1.5" data-testid="pll-kind-row">
+          <button
+            type="button"
+            aria-pressed={kindFilter !== 'facts'}
+            onClick={() => setKindFilter('files')}
+            data-testid="pll-kind-files"
+            className={kindFilter !== 'facts' ? PROJECT_LIBRARY_CHIP_SELECTED : PROJECT_LIBRARY_CHIP_IDLE}
+          >
+            {t('projectContext.kindFilter.files')}
+          </button>
+          <button
+            type="button"
+            aria-pressed={kindFilter === 'facts'}
+            onClick={() => setKindFilter('facts')}
+            data-testid="pll-kind-facts"
+            className={kindFilter === 'facts' ? PROJECT_LIBRARY_CHIP_SELECTED : PROJECT_LIBRARY_CHIP_IDLE}
+          >
+            {t('projectContext.tabs.facts')}
+          </button>
+        </div>
+      ) : (
+        <ProjectLibraryFilterBar
+          kind={kindFilter}
+          onKindChange={setKindFilter}
+          status={filters.status}
+          onStatusChange={(status) => handleFiltersChange({ status })}
+          archived={archivedOpen}
+          onArchivedToggle={() => setArchivedOpen((open) => !open)}
+        />
+      )}
 
       {isCompactMode && detailOpen ? (
         /* Compact (PFMERGE-14): the detail covers the list — back + Esc out. */
@@ -1475,7 +1683,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
               <p
                 role="note"
                 data-testid="pc-readonly-notice"
-                className="m-0 mb-1 flex shrink-0 items-start gap-[8px] rounded-[10px] bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
+                className="m-0 mb-1 flex shrink-0 items-start gap-[8px] rounded-xl bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
               >
                 <Info className="mt-[2px] h-[14px] w-[14px] shrink-0" aria-hidden="true" />
                 <span>{t('projectContext.readOnlyNotice')}</span>
@@ -1483,7 +1691,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
             )}
             {errorKey && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
                 role="alert"
                 data-testid="pc-error"
               >
@@ -1496,7 +1704,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
 
             {factsWanted && facts.errorKey && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
                 role="alert"
                 data-testid="pc-facts-error"
               >
@@ -1528,14 +1736,14 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
                 over the 文件 view. */}
             {(staleError || (factsWanted && facts.staleError)) && (
               <div
-                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-info/30 bg-info/10 px-3 py-2 text-[12px] text-info-text"
                 role="status"
                 data-testid="pc-stale-banner"
               >
                 <span className="flex-1">{t('projectContext.library.staleListTitle')} ·</span>
                 <Button
                   variant="ghost"
-                  className="h-6 px-2 text-[12px] text-amber-600"
+                  className="h-6 px-2 text-[12px] text-info-text"
                   data-testid="pc-stale-retry"
                   onClick={() => {
                     staleError?.retry()
@@ -1558,7 +1766,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
                   <div
                     key={index}
                     aria-hidden="true"
-                    className="h-[52px] animate-pulse rounded-[10px] bg-foreground/[0.04]"
+                    className="h-[52px] animate-pulse rounded-xl bg-foreground/[0.04]"
                   />
                 ))}
               </div>
@@ -1566,57 +1774,55 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
 
             {!pendingLoad && visibleRowCount === 0 && !errorKey && !(factsWanted && facts.errorKey) && (
               displayMode === 'archived' ? (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
                   <Archive className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.facts.archivedEmptyTitle')}</p>
                   <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.archivedEmptyHint')}</p>
                 </div>
               ) : displayMode === 'facts-only' ? (
                 debouncedQ.length > 0 ? (
-                  <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty-filtered">
+                  <div className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty-filtered">
                     <SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                     <p className="text-[13px] text-foreground">{t('projectContext.facts.noMatchesTitle')}</p>
                     <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.noMatchesHint')}</p>
                   </div>
                 ) : (
-                  <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+                  <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
                     <BookmarkCheck className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                     <p className="text-[13px] text-foreground">{t('projectContext.facts.emptyTitle')}</p>
                     <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.emptyHint')}</p>
                   </div>
                 )
-              ) : filtersActive ? (
-                <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
+              // POO-456 收一层: the DEFAULT 资料 kind is not a user filter
+              // (see pllEmptyFaceIdle) — a truly empty library reads as the
+              // plain empty card, not 「没有匹配的文件」.
+              ) : !pllEmptyFaceIdle ? (
+                <div className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
                   <SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.library.noMatchesTitle')}</p>
                   <p className="text-[12px] text-muted-foreground">{t('projectContext.library.noMatchesHint')}</p>
                 </div>
               ) : (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
+                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
                   <FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
-                  <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitleMerged')}</p>
+                  <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitle')}</p>
                   {/* POO-358 review round 4 (缺陷 5): a viewer WITHOUT the
                       write permission gets the neutral read-only hint — the
-                      upload/distill guidance would steer an impossible
-                      action. The write-guidance buttons below stay
-                      canShare-gated (never render here). */}
+                      upload/drag guidance would steer an impossible action.
+                      The write-guidance button below stays canShare-gated
+                      (never renders here). POO-456: 新建事实 lives in the
+                      「更多」 menu — the empty card follows the same rule. */}
                   <p className="text-[12px] text-muted-foreground">
                     {!canShare
                       ? t('projectContext.library.emptyHintMergedReadOnly')
                       : isPersonalSpace
                         ? t('projectContext.library.emptyHintMergedPersonal')
-                        : t('projectContext.library.emptyHintMerged')}
+                        : t('projectContext.library.emptyHint')}
                   </p>
                   {canShare && (isPersonalSpace || libraryReady) && (
                     <Button className="mt-1 h-8 gap-1.5 px-3 text-[12px]" onClick={() => setUploadOpen(true)} data-testid="pc-empty-upload">
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('projectContext.library.upload')}
-                    </Button>
-                  )}
-                  {canShare && (
-                    <Button className="h-8 gap-1.5 px-3 text-[12px]" onClick={() => setCreating(true)} data-testid="pc-empty-new-fact">
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      {t('projectContext.facts.newEntry')}
                     </Button>
                   )}
                 </div>
@@ -1651,7 +1857,7 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
           {/* Wide (PFMERGE-06): the entry detail opens beside the list. */}
           {!isCompactMode && detailOpen && (
             <div
-              className="flex w-[380px] shrink-0 flex-col rounded-[12px] border border-border p-3"
+              className="flex w-[380px] shrink-0 flex-col rounded-xl border border-border p-3"
               data-testid="pc-facts-detail-column"
             >
               {detailPanel('wide')}

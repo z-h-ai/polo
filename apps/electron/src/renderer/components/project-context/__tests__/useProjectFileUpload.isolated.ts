@@ -68,6 +68,8 @@ const {
   completeUploadStatus,
   failUploadStatus,
   getUploadStatusVersion,
+  openProjectAssetInSidebar,
+  setSaveToProjectSidebarOpener,
 } = await import('../useProjectFileUpload')
 const { basenameOfPath } = await import('../asset-upload-prep')
 // POO-358 × POO-367 integration test imports: the classifier hand-off and
@@ -115,14 +117,18 @@ interface Harness {
   listQueue: Array<Record<string, unknown>>
   /** Every storeAttachment call (text path). */
   stored: Array<Record<string, unknown>>
-  /** Asset ids handed to onViewAsset (the「去文件页查看」wiring). */
+  /** Asset ids handed to onViewAsset (the files-view fallback wiring). */
   viewedAssetIds: string[]
+  /** Every browserArea.openFile call (POO-455 right-pane opener). */
+  openFileCalls: Array<Record<string, unknown>>
 }
 
 function mountHarness(input: {
   projectId: string
   scope?: { workspaceId: string; productSpaceId: string; projectId: string } | null
   onWriteForbidden?: (error: unknown, fallbackKey: string) => Promise<string>
+  /** Mount a recording browserArea.openFile (POO-455 right-pane tests). */
+  browserArea?: boolean
 } = { projectId: 'pj-t' }): Harness {
   const scope = input.scope === undefined
     ? { workspaceId: 'ws-pc', productSpaceId: 'ps-1', projectId: input.projectId }
@@ -136,6 +142,7 @@ function mountHarness(input: {
     listQueue: [],
     stored: [],
     viewedAssetIds: [],
+    openFileCalls: [],
   }
   function Harness() {
     harness.controller = useProjectFileUpload({
@@ -198,6 +205,19 @@ function mountHarness(input: {
         return { sizeBytes, mime: 'application/octet-stream', checksumSha256: 'b'.repeat(64) }
       },
       pcCancelUpload: async () => ({ cancelled: false }),
+      // POO-455: the right-pane channel the opener rides (opt-in so the
+      // fallback paths stay exercisable).
+      ...(input.browserArea
+        ? {
+pcGetAsset: async () => ({ asset: { name: '会议纪要.md', current: { version: 2 } } }),
+            browserArea: {
+              openFile: async (rpc: Record<string, unknown>) => {
+                harness.openFileCalls.push(rpc)
+                return { ok: true }
+              },
+            },
+          }
+        : {}),
     },
   })
   render(createElement(I18nextProvider, { i18n }, createElement(Harness)))
@@ -486,45 +506,65 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     expect(getUploadStatus('pj-idempotent', 'file:/tmp/连点.md')?.phase).toBe('done')
   })
 
-  it('text saves open the naming dialog with the heading default and upload as .md', async () => {
+  it('POO-455 LIB-SAVE-02: a text-only reply saves DIRECTLY under the derived heading name (no naming dialog)', async () => {
     const harness = mountHarness({ projectId: 'pj-flow-text' })
     const text = '# 部署方案\n\n第一步……'
-    harness.controller.beginTextSave({ textContent: text })
-    await until(() => harness.controller.naming !== null)
-    expect(harness.controller.naming?.defaultName).toBe('部署方案.md')
-    harness.controller.confirmTextName('我的方案')
-    // Poll the persistent status store, not the transient dialog state: the
-    // mocked flow settles on microtasks, so the `submitting` window can close
-    // before the first flush tick (the happy-dom cross-await pitfall).
-    await until(() => getUploadStatus('pj-flow-text', 'text:我的方案.md')?.phase === 'done')
+    harness.controller.beginTextSave({ textContent: text, originKey: 'turn:m-1' })
+    // No naming dialog — the flow starts right away under the derived name.
+    expect(harness.controller.naming).toBeNull()
+    // Poll the persistent status store: the mocked flow settles on
+    // microtasks (the happy-dom cross-await pitfall).
+    await until(() => getUploadStatus('pj-flow-text', 'turn:m-1')?.phase === 'done')
+    expect(harness.controller.naming).toBeNull()
     expect(harness.stored).toHaveLength(1)
     expect(harness.stored[0]).toMatchObject({ sessionId: 's-1' })
     expect((harness.stored[0].attachment as Record<string, unknown>).text).toBe(text)
+    // Exactly ONE upload, named from the reply's first heading.
+    expect(harness.uploads).toHaveLength(1)
     expect(harness.uploads[0]).toMatchObject({
       mode: 'create',
       filePath: '/sessions/s-1/attachments/att-1',
-      name: '我的方案.md',
+      name: '部署方案.md',
       source: { kind: 'session' },
     })
-    expect(getUploadStatus('pj-flow-text', 'text:我的方案.md')?.phase).toBe('done')
-    await until(() => harness.controller.naming === null)
+    // LIB-SAVE-06: the success toast carries the saved name and the「查看」
+    // action (its right-pane routing has its own test below).
+    const successToast = toastCalls.find((call) => call.method === 'success')
+    expect(successToast?.message).toContain('部署方案.md')
+    expect(successToast?.action?.label).toBe(String(i18n.t('projectContext.saveToProject.toast.viewFiles')))
   })
 
-  it('text saves fall back to the localized Untitled default when nothing derives', async () => {
+  it('POO-455: the Untitled fallback names the direct save when nothing derives (still no dialog)', async () => {
     const harness = mountHarness({ projectId: 'pj-flow-text-fallback' })
     harness.controller.beginTextSave({ textContent: '   ' })
-    // Blank text never opens the dialog.
+    // Blank text never starts a save at all.
     expect(harness.controller.naming).toBeNull()
+    expect(harness.uploads).toHaveLength(0)
     // A first line of pure styling characters derives nothing → the
-    // localized fallback names the file.
+    // localized fallback names the file (defaultOriginKey = text:<name>).
+    const untitled = `${i18n.t('projectContext.saveToProject.unnamedFile')}.md`
     harness.controller.beginTextSave({ textContent: '***\n正文' })
-    await until(() => harness.controller.naming !== null)
-    expect(harness.controller.naming?.defaultName)
-      .toBe(`${i18n.t('projectContext.saveToProject.unnamedFile')}.md`)
-    // A user-typed name with an extension is normalized to .md on confirm.
-    harness.controller.confirmTextName('方案.txt')
-    await until(() => getUploadStatus('pj-flow-text-fallback', 'text:方案.md')?.phase === 'done')
-    expect(harness.uploads[0]).toMatchObject({ name: '方案.md' })
+    expect(harness.controller.naming).toBeNull()
+    await until(() => getUploadStatus('pj-flow-text-fallback', `text:${untitled}`)?.phase === 'done')
+    expect(harness.uploads[0]).toMatchObject({ mode: 'create', name: untitled })
+  })
+
+  it('POO-455 LIB-SAVE-04: a direct text save dialogs ONLY on a same-name clash; cancel leaves nothing behind', async () => {
+    const harness = mountHarness({ projectId: 'pj-text-conflict' })
+    harness.listedNames = ['部署方案.md']
+    harness.controller.beginTextSave({ textContent: '# 部署方案\n正文' })
+    // No naming dialog — straight into the flow, which raises the conflict.
+    expect(harness.controller.naming).toBeNull()
+    await until(() => harness.controller.conflict !== null)
+    expect(harness.controller.conflict?.existing.name).toBe('部署方案.md')
+    expect(harness.controller.conflict?.proposedName).toBe('部署方案.md')
+    // The in-flight record exists while the dialog waits…
+    expect(getUploadStatus('pj-text-conflict', 'text:部署方案.md')?.phase).toBe('uploading')
+    harness.controller.resolveConflict('cancel')
+    await until(() => harness.controller.conflict === null)
+    // 取消: no upload, no half state — the library is untouched.
+    expect(harness.uploads).toHaveLength(0)
+    expect(getUploadStatus('pj-text-conflict', 'text:部署方案.md')).toBeNull()
   })
 
   it('without a project scope nothing is attempted', async () => {
@@ -640,5 +680,95 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     // …and no half state survives.
     expect(getUploadStatus('pj-refusal', 'file:/tmp/被拒文件.md')).toBeNull()
     resetProjectCapabilitiesCacheForTests()
+  })
+})
+
+describe('POO-455 right-pane opener (LIB-SAVE-03: 存完再点在对话右侧栏打开)', () => {
+  afterEach(() => {
+    cleanup()
+    setSaveToProjectSidebarOpener(null)
+    toastCalls.length = 0
+  })
+
+  it('the controller registers an opener that rides browserArea.openFile with the session + scope ref', async () => {
+    const harness = mountHarness({ projectId: 'pj-side-open', browserArea: true })
+    expect(harness.openFileCalls).toEqual([])
+    let routed = false
+    act(() => {
+      routed = openProjectAssetInSidebar('asset-9')
+    })
+    expect(routed).toBe(true)
+    // The opener resolves the asset FIRST (name + current version — the
+    // library row's POO-304 shape: title + version line in the tab), then
+    // rides browserArea.openFile with the owning scope ids.
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    expect(harness.openFileCalls).toEqual([
+      {
+        sessionId: 's-1',
+        ref: {
+          type: 'project-file',
+          id: 'asset-9',
+          version: 2,
+          refVersion: 2,
+          productSpaceId: 'ps-1',
+          projectId: 'pj-side-open',
+        },
+        title: '会议纪要.md',
+      },
+    ])
+  })
+
+  it('without a browser area the opener reports false so callers fall back to the files view', () => {
+    mountHarness({ projectId: 'pj-side-nobrowser' })
+    expect(openProjectAssetInSidebar('asset-1')).toBe(false)
+  })
+
+  it('without a project scope the opener reports false and opens nothing', () => {
+    const harness = mountHarness({ projectId: 'pj-side-noscope', scope: null, browserArea: true })
+    expect(openProjectAssetInSidebar('asset-1')).toBe(false)
+    expect(harness.openFileCalls).toEqual([])
+  })
+
+  it('unmount clears the opener slot', () => {
+    mountHarness({ projectId: 'pj-side-clear', browserArea: true })
+    cleanup()
+    expect(openProjectAssetInSidebar('asset-1')).toBe(false)
+  })
+
+  it('the success toast「查看」opens the saved asset in the right pane', async () => {
+    const harness = mountHarness({ projectId: 'pj-toast-side', browserArea: true })
+    const outcome = await harness.controller.uploadFile({ filePath: '/tmp/会议纪要.md' })
+    expect(outcome.status).toBe('uploaded')
+    const successToast = toastCalls.find((call) => call.method === 'success')
+    expect(successToast?.action).toBeTruthy()
+    await act(async () => { successToast?.action?.onClick() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    expect(harness.openFileCalls).toEqual([
+      {
+        sessionId: 's-1',
+        ref: {
+          type: 'project-file',
+          id: 'up-1',
+          version: 2,
+          refVersion: 2,
+          productSpaceId: 'ps-1',
+          projectId: 'pj-toast-side',
+        },
+        title: '会议纪要.md',
+      },
+    ])
+    // The conversation itself never jumps (POO-327).
+    expect(harness.viewedAssetIds).toEqual([])
+  })
+
+  it('without a browser area the toast「查看」falls back to the files-view navigation', async () => {
+    const harness = mountHarness({ projectId: 'pj-toast-fallback' })
+    const outcome = await harness.controller.uploadFile({ filePath: '/tmp/会议纪要.md' })
+    expect(outcome.status).toBe('uploaded')
+    const successToast = toastCalls.find((call) => call.method === 'success')
+    expect(successToast?.action).toBeTruthy()
+    await act(async () => { successToast?.action?.onClick() })
+    expect(harness.openFileCalls).toEqual([])
+    expect(harness.viewedAssetIds).toEqual(['up-1'])
   })
 })

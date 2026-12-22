@@ -237,7 +237,9 @@ export function ChatInputZoneBase({
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <div className="min-w-0 flex-1">
-            <span>{statusBanner.message}</span>
+            {/* D3 复审小尾巴：info 变体正文文字 text-info-text；容器色留给图标，
+            destructive 变体不动。 */}
+            <span className={statusBanner.variant === 'info' ? 'text-info-text' : undefined}>{statusBanner.message}</span>
             {statusBanner.detail && (
               <details data-testid="chat-status-banner-detail" className="mt-1">
                 <summary className="cursor-pointer select-none text-[14px] opacity-70 transition-opacity hover:opacity-100">

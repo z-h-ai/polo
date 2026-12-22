@@ -2054,7 +2054,7 @@ export interface ThreadReading {
   appCardButtons: ButtonLabelMatch[]
   appCards: AppCardReading[]
   canvasPlaceholders: string[]
-  /** render_ui 卡片容器数（GenUICard 容器签名：rounded-[8px] + overflow-hidden + border 且含按钮；应用卡片同签名）。 */
+  /** render_ui 卡片容器数（GenUICard 容器签名：rounded-lg + overflow-hidden + border 且含按钮；应用卡片同签名；POO-452 B2 起排除 bg-surface 回复卡本体）。 */
   genuiCards: number
   datatableBlocks: DatatableReading[]
   nativeCanvasSurface: number
@@ -2150,8 +2150,12 @@ export function readThreadExpression(): string {
       let el = b.parentElement
       for (let i = 0; i < 6 && el; i++) {
         const cl = el.classList
-        if (cl.contains('rounded-[8px]') && cl.contains('overflow-hidden') && cl.contains('border')) {
-          if (!el.querySelector('webview')) cardContainers.add(el)
+        // POO-452 B2 U1：GenUICard 容器 rounded-[8px] → rounded-lg 收刻度后与
+        // TurnCard 回复卡容器（rounded-lg + overflow-hidden + border + bg-surface）
+        // 同签名，不排除 bg-surface 本体的话 genuiCards 每轮多计 1——回复卡
+        // 本体不算 render_ui 卡（重取基数：内联卡数不变，仅剔除回复卡）。
+        if (cl.contains('rounded-lg') && cl.contains('overflow-hidden') && cl.contains('border')) {
+          if (!cl.contains('bg-surface') && !el.querySelector('webview')) cardContainers.add(el)
           break
         }
         el = el.parentElement

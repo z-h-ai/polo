@@ -365,7 +365,8 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
       onCreateInChat: mock(() => {}),
     })))
 
-    expect(screen.getByTestId('project-skills-group-review-badge').textContent).toBe('待审核')
+    // POO-453 B3 U7 (BUG-037 冻结修正): 徽标带数字，不再无数量替代组计数。
+    expect(screen.getByTestId('project-skills-group-review-badge').textContent).toBe('待审核 (2)')
     const selectedRow = screen.getByTestId('project-skill-row-sales-playbook')
     expect(selectedRow.className).toContain('accent')
     // Header count stays; the amber badge replaces the GROUP count.
@@ -418,12 +419,12 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     // mentions the drag-in install entry (定案). R3-8/N7: the root carries
     // h-full so justify-center actually centers in the overlay height.
     const main = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsEmptyState, {
-      onCreateInChat: () => onCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
+      onCreateInChat: () => onCreateInChat('帮我创建一个技能（也可以直接拖入技能压缩包 / 文件夹安装）：'),
       onImport,
     })))
     expect(main.getByTestId('project-skills-empty-state').className).toContain('h-full')
     expect(main.getByTestId('project-skills-empty-title').textContent).toContain('暂无项目技能')
-    expect(main.getByTestId('project-skills-empty-body').textContent).toContain('拖入 Skill 压缩包')
+    expect(main.getByTestId('project-skills-empty-body').textContent).toContain('拖入技能压缩包')
     const createBtn = main.getByTestId('project-skills-empty-create-chat')
     const importBtn = main.getByTestId('project-skills-empty-import')
     expect(createBtn.textContent).toContain('在对话中创建')
@@ -432,7 +433,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(main.queryByTestId('project-skills-empty-back')).toBeNull()
     fireEvent.click(createBtn)
     expect(onCreateInChat).toHaveBeenCalledTimes(1)
-    expect(onCreateInChat.mock.calls[0]![0]).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
+    expect(onCreateInChat.mock.calls[0]![0]).toBe('帮我创建一个技能（也可以直接拖入技能压缩包 / 文件夹安装）：')
     fireEvent.click(importBtn)
     expect(onImport).toHaveBeenCalledTimes(1)
 

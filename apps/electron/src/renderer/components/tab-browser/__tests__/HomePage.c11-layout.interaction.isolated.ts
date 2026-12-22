@@ -710,13 +710,13 @@ describe('C11 R16 管理技能入口', () => {
 })
 
 describe('C11 设计系统统一', () => {
-  it('创建项目按钮对齐 client-workbench 主按钮规格（POO-430 U2 升至 min-h-38 / text-14 / rounded-8）', async () => {
+  it('创建项目按钮对齐 client-workbench 主按钮规格（POO-430 U2 升至 min-h-38 / text-14；第 2 批起随规格收刻度为 rounded-lg）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
     const create = await screen.findByTestId('home-project-create')
     expect(create.className).toContain('min-h-[38px]')
     expect(create.className).toContain('text-[14px]')
-    expect(create.className).toContain('rounded-[8px]')
+    expect(create.className).toContain('rounded-lg')
   })
 
   it('POO-245 HOME-UI-01: 创建项目按钮是 inline-flex 布局（图标与文字同行、垂直居中）', async () => {

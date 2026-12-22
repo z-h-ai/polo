@@ -347,7 +347,7 @@ export function AssetUploadForm({
         onClick={() => void handlePickButton()}
         disabled={preparing || submitting}
         className={cn(
-          'flex flex-col items-center justify-center gap-1 rounded-[12px] border border-dashed border-border px-4 py-6 text-center transition-colors hover:bg-foreground/[0.03]',
+          'flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-border px-4 py-6 text-center transition-colors hover:bg-foreground/[0.03]',
           'disabled:cursor-not-allowed disabled:opacity-60',
           hidePickZone && 'hidden',
         )}
@@ -364,7 +364,7 @@ export function AssetUploadForm({
 
       {picked && (
         <dl
-          className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-[10px] border border-border bg-foreground/[0.02] px-3 py-2 text-[12px]"
+          className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-xl border border-border bg-foreground/[0.02] px-3 py-2 text-[12px]"
           data-testid={`${testIdPrefix}-file-summary`}
         >
           <dt className="text-muted-foreground">{t('projectContext.upload.size')}</dt>
@@ -397,7 +397,7 @@ export function AssetUploadForm({
               data-testid={`${testIdPrefix}-digest-copy`}
             >
               {digestCopied
-                ? <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                ? <Check className="h-3.5 w-3.5 text-success" aria-hidden="true" />
                 : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
             </button>
           </dd>
@@ -574,7 +574,7 @@ export function AssetParsingHint({ parsing }: { parsing?: PcCapabilitiesCompat['
   }
   return (
     <div
-      className="flex flex-col gap-0.5 rounded-[10px] border border-border bg-foreground/[0.02] px-3 py-2 text-[11px] text-muted-foreground"
+      className="flex flex-col gap-0.5 rounded-xl border border-border bg-foreground/[0.02] px-3 py-2 text-[11px] text-muted-foreground"
       data-testid="pc-upload-parsing-hint"
     >
       {parsing.searchable.length > 0 && (
@@ -904,7 +904,7 @@ export function AssetUploadDialog({
                         per source shape — files (multi), folder, zip unpack. */}
                     <button
                       type="button"
-                      className="flex flex-col items-center justify-center gap-1 rounded-[12px] border border-dashed border-border px-4 py-6 text-center transition-colors hover:bg-foreground/[0.03]"
+                      className="flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-border px-4 py-6 text-center transition-colors hover:bg-foreground/[0.03]"
                       onClick={() => void pickSmart()}
                       data-testid="pc-upload-pick-smart"
                     >
@@ -915,7 +915,7 @@ export function AssetUploadDialog({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-[10px] border border-border px-3 py-1.5 text-[12px] text-foreground-70 transition-colors hover:bg-foreground/5"
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-border px-3 py-1.5 text-[12px] text-foreground-70 transition-colors hover:bg-foreground/5"
                         onClick={() => void pickFolder()}
                         data-testid="pc-upload-pick-folder"
                       >
@@ -924,7 +924,7 @@ export function AssetUploadDialog({
                       </button>
                       <button
                         type="button"
-                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-[10px] border border-border px-3 py-1.5 text-[12px] text-foreground-70 transition-colors hover:bg-foreground/5"
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-border px-3 py-1.5 text-[12px] text-foreground-70 transition-colors hover:bg-foreground/5"
                         onClick={() => void pickZip()}
                         data-testid="pc-upload-pick-zip"
                       >

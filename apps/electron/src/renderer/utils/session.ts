@@ -226,7 +226,7 @@ export function highlightMatch(text: string, query: string): React.ReactNode {
 
   return React.createElement(React.Fragment, null,
     before,
-    React.createElement('span', { className: 'bg-yellow-300/30 rounded-[2px]' }, match),
+    React.createElement('span', { className: 'bg-yellow-300/30 rounded-xs' }, match), // uio3-exempt: 搜索高亮黄（b2 D4 遗留，Q2-A 例外）
     highlightMatch(after, query),
   )
 }

@@ -62,7 +62,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, store
       </div>
 
       {errorKey && (
-        <p className="rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-trash-error">
+        <p className="rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-trash-error">
           {t(errorKey, fileCopyInterpolation(''))}
         </p>
       )}
@@ -74,7 +74,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, store
       )}
 
       {!loading && !errorKey && assets.length === 0 && (
-        <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center">
+        <div className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border px-5 py-10 text-center">
           <Trash2 className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
           <p className="text-[13px] text-foreground">{t('projectContext.trash.emptyTitle')}</p>
           <p className="text-[12px] text-muted-foreground">{t('projectContext.trash.emptyHint')}</p>

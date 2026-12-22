@@ -17,8 +17,8 @@ const groupHeaderVariants = cva(
     variants: {
       variant: {
         success: 'bg-success/5 text-success',
-        info: 'bg-info/5 text-info',
-        warning: 'bg-warning/5 text-warning',
+        info: 'bg-info/5 text-info-text',
+        warning: 'bg-info/5 text-info-text',
         muted: 'bg-foreground/5 text-muted-foreground',
       },
     },

@@ -178,7 +178,7 @@ export function CreateProjectDialog({
               <div
                 role="alert"
                 data-testid="create-project-submit-error"
-                className="mb-[12px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
+                className="mb-[12px] rounded-xl bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
               >
                 {t(submitErrorKey)}
               </div>

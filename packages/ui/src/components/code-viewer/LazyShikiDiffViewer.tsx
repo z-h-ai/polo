@@ -25,7 +25,7 @@ export type { ShikiDiffViewerProps } from './ShikiDiffViewer'
 function DiffViewerPlaceholder({ className }: { className?: string }) {
   return (
     <div
-      className={cn('min-h-[120px] h-full w-full rounded-[6px] bg-muted/40 animate-pulse', className)}
+      className={cn('min-h-[120px] h-full w-full rounded-md bg-muted/40 animate-pulse', className)}
       data-testid="diff-viewer-loading"
     />
   )

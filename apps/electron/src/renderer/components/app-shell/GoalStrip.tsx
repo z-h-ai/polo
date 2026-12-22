@@ -73,8 +73,9 @@ const VERIFICATION_STATUS_META = {
     labelKey: 'goal.verificationPassed',
   },
   not_satisfied: {
-    icon: <ShieldQuestion className="h-3 w-3" strokeWidth={2.5} />,
-    className: 'bg-info/10 text-info',
+    // D3 复审小尾巴：徽章文字改 text-info-text；图标逐条目配置，显式保留裸色。
+    icon: <ShieldQuestion className="h-3 w-3 text-info" strokeWidth={2.5} />,
+    className: 'bg-info/10 text-info-text',
     labelKey: 'goal.verificationNotSatisfied',
   },
   failed: {

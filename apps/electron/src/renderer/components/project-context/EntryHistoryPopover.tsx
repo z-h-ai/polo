@@ -166,7 +166,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
           className="absolute inset-0 cursor-default border-0 bg-transparent p-0"
         />
         <div
-          className="absolute left-1/2 top-1/2 flex max-h-[70vh] w-[480px] max-w-[calc(100vw-32px)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2 overflow-y-auto rounded-[12px] border border-border bg-surface p-4 shadow-modal-small"
+          className="absolute left-1/2 top-1/2 flex max-h-[70vh] w-[480px] max-w-[calc(100vw-32px)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2 overflow-y-auto rounded-xl border border-border bg-surface p-4 shadow-modal-small"
           data-testid="pc-entry-history-popover"
         >
           <div className="flex items-center justify-between gap-2">
@@ -177,7 +177,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
               type="button"
               onClick={onClose}
               aria-label={t('common.cancel')}
-              className="shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
+              className="shrink-0 rounded-lg p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground"
               data-testid="pc-entry-history-close"
             >
               <X className="h-4 w-4" />
@@ -190,7 +190,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
             </p>
           )}
           {errorKey && (
-            <p className="m-0 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-entry-history-error">
+            <p className="m-0 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-entry-history-error">
               {t(errorKey)}
             </p>
           )}
@@ -201,7 +201,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
                 <div
                   key={row.version}
                   className={cn(
-                    'rounded-[8px] px-2 py-1.5 text-[12px]',
+                    'rounded-lg px-2 py-1.5 text-[12px]',
                     row.version === currentVersion ? 'bg-foreground/[0.03]' : '',
                   )}
                   data-testid={`pc-entry-history-row-${row.version}`}
@@ -256,7 +256,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrit
                           type="button"
                           disabled={restoringVersion !== null}
                           onClick={() => handleRestore(row.version)}
-                          className="mt-1.5 rounded-[8px] border border-border px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"
+                          className="mt-1.5 rounded-lg border border-border px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"
                           data-testid={`pc-entry-history-restore-${row.version}`}
                         >
                           {t('projectContext.entry.restoreVersion')}

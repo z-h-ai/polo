@@ -507,6 +507,7 @@ const EXPECTED_CHANNELS: string[] = [
   "sessions:killShell",
   "sessions:markAllRead",
   "sessions:migratePersonalHistory",
+  "sessions:prewarmAgent",
   "sessions:respondToCredential",
   "sessions:respondToPermission",
   "sessions:respondToQuestion",

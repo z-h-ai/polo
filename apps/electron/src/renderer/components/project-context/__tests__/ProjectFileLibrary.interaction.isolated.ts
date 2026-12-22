@@ -340,6 +340,21 @@ function renderLibrary(
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * POO-456 adaptation helper: waits for the pane-collapse BROADCAST to land
+ * in the mirror atom AND flushes the commit through the component (the
+ * mutex's pending flags clear on that effect run). The 事实 view renders no
+ * asset row, so the old outline-clearing wait on pc-asset-row-* is replaced
+ * by the mirror atom — the same mirrored truth, read one hop earlier.
+ */
+async function waitForMirrorCollapsed(sessionId: string, collapsed: boolean) {
+  await waitFor(() => {
+    const entry = getDefaultStore().get(browserAreaMirrorsAtom).get(areaKey(SCOPE.workspaceId, sessionId))
+    expect(entry?.info.collapsed).toBe(collapsed)
+  })
+  await act(async () => { await sleep(40) })
+}
+
 /** Preset the browser-area mirror the library reads (rules 09/11). */
 function setAreaMirror(sessionId: string, patch: { collapsed?: boolean; popout?: BrowserAreaInfo['popout'] } = {}) {
   const info: BrowserAreaInfo = {
@@ -458,8 +473,9 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(harness.listCalls.length).toBe(baseCalls + 1)
     expect(harness.listCalls.at(-1)).toMatchObject({ q: 'spec' })
 
-    // 失败 filter: the failed row survives, the indexed row is filtered away client-side.
-    fireEvent.click(screen.getByTestId('pc-status-filter-failed'))
+    // 失败 filter (POO-456: the status narrows live in the 「更多」 menu now):
+    // the failed row survives, the indexed row is filtered away client-side.
+    fireEvent.click(screen.getByTestId('pll-more-failed'))
     await screen.findByTestId('pc-asset-row-a-2')
     expect(screen.queryByTestId('pc-asset-row-a-1')).toBeNull()
   })
@@ -473,7 +489,8 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
-    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    // POO-456: the trash entry lives in the 「更多」 menu now.
+    fireEvent.click(screen.getByTestId('pll-more-trash'))
     const row = await screen.findByTestId('pc-asset-row-t-1')
     expect(row.getAttribute('data-testid')).toBe('pc-asset-row-t-1')
 
@@ -500,7 +517,7 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
-    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    fireEvent.click(screen.getByTestId('pll-more-trash'))
     const error = await screen.findByTestId('pc-trash-error')
     // POO-383 U5: pc_service_unavailable rides the class copy now
     // (「服务暂时不可用」-shaped, no 检查网络).
@@ -528,24 +545,37 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(screen.queryByTestId('pc-asset-row-a-1')).toBeNull()
   })
 
-  it('the available status filter rides the wire as processing=available and keeps usable rows only', async () => {
+  it('POO-456: the status chip row is retired — the 「更多」 正在准备 narrow rides the wire and keeps processing rows only', async () => {
     const harness = makeHarness({
       activeAssets: [
         asset({ id: 'a-indexed' }),
-        asset({ id: 'a-unsupported', current: { version: 1, sizeBytes: 10, mime: 'application/x-unknown', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'unsupported', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] }),
+        asset({ id: 'a-preparing', current: { version: 1, sizeBytes: 10, mime: 'text/html', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'processing', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] }),
         asset({ id: 'a-failed', current: { version: 1, sizeBytes: 10, mime: 'text/html', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'failed', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] }),
       ],
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-indexed')
 
-    fireEvent.click(screen.getByTestId('pc-status-filter-available'))
+    // The old chip row (已就绪 / 正在准备 / 处理失败 / 仅看事实源 / 已归档) is
+    // gone — the two-chip 资料|事实 row replaced it (LIB-LIB-02).
+    expect(screen.queryByTestId('pc-status-filter-available')).toBeNull()
+    expect(screen.queryByTestId('pc-filter-row')).toBeNull()
+
+    // The menu's 正在准备 narrow rides the SAME wire param the old chip set.
+    fireEvent.click(screen.getByTestId('pll-more-processing'))
     await waitFor(() => {
-      expect(harness.listCalls.at(-1)).toMatchObject({ processing: 'available' })
+      expect(harness.listCalls.at(-1)).toMatchObject({ processing: 'processing' })
     })
-    // Unsupported content is still usable (S-09): it stays under 可用.
-    await screen.findByTestId('pc-asset-row-a-unsupported')
+    await screen.findByTestId('pc-asset-row-a-preparing')
+    expect(screen.queryByTestId('pc-asset-row-a-indexed')).toBeNull()
     expect(screen.queryByTestId('pc-asset-row-a-failed')).toBeNull()
+
+    // Clicking again deselects (back to 不限状态) — the old chip's semantics.
+    fireEvent.click(screen.getByTestId('pll-more-processing'))
+    await waitFor(() => {
+      expect(harness.listCalls.at(-1)?.processing).toBeUndefined()
+    })
+    await screen.findByTestId('pc-asset-row-a-indexed')
   })
 
   it('custom member tags no longer render as filter chips (POO-261 dropped the tag vocabulary)', async () => {
@@ -697,9 +727,13 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
     // The empty face offers the upload entry on the same canShare gate.
     const emptyUpload = screen.getByTestId('pc-empty-upload') as HTMLButtonElement
     expect(emptyUpload.disabled).toBe(false)
-    // The personal merged empty hint replaces the team phrasing (POO-328).
-    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMergedPersonal'))
-    expect(screen.getByTestId('pc-empty').textContent).not.toContain(i18n.t('projectContext.library.emptyHintMerged'))
+    // POO-456/POO-454: the empty card reads the files-scope keys (emptyTitle /
+    // emptyHint) whose VALUE is now one unified sentence — the old POO-328
+    // Merged-vs-MergedPersonal discrimination is meaningless at the text level
+    // (POO-454 naming-changed) and lives on as key-level assertions in the
+    // library-chrome suite (LIB-LIB-03). Here we keep the POO-269 gate intent:
+    // personal space + canShare → the card renders WITH a usable upload entry.
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHint'))
   })
 
   it('the ENTERPRISE gate keeps libraryReady: the same fixture stays disabled', async () => {
@@ -715,8 +749,10 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
     expect(upload.disabled).toBe(true)
     // The empty-face upload entry requires a ready library in an enterprise.
     expect(screen.queryByTestId('pc-empty-upload')).toBeNull()
-    // The enterprise hint (team phrasing) is untouched (POO-328 merged copy).
-    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMerged'))
+    // POO-456: the empty card reads the files-scope hint keys (emptyTitle /
+    // emptyHint — POO-454 owns their values); the enterprise face keeps the
+    // team-phrasing hint key.
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHint'))
   })
 })
 
@@ -799,7 +835,7 @@ describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
-    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    fireEvent.click(screen.getByTestId('pll-more-trash'))
     await screen.findByTestId('pc-asset-row-t-1')
     expect(screen.queryByTestId('pc-asset-name-t-1')).toBeNull()
     expect(screen.getByTestId('pc-asset-restore-t-1')).toBeTruthy()
@@ -868,6 +904,9 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
     expect(harness.setCollapsedCalls).toHaveLength(0)
 
     // Detail opens → the pane collapses (the detail is the latest action).
@@ -877,9 +916,8 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
       { sessionId: 'sess-9', collapsed: true },
     ]))
     // FIX3 批六: the broadcast lands a beat later — wait for the mirrored
-    // truth (the row's activation outline clears) before the next step, as
-    // the real flow does.
-    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+    // truth before the next step, as the real flow does.
+    await waitForMirrorCollapsed('sess-9', true)
 
     // ANY close (the × here) restores the pane — the mutex's own collapse is
     // what gets undone.
@@ -896,14 +934,17 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
     await waitFor(() => expect(harness.setCollapsedCalls.some((call) => call.collapsed === true)).toBe(true))
     // FIX3 批六: wait for the collapse broadcast to land before closing.
-    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+    await waitForMirrorCollapsed('sess-9', true)
 
-    // Switching to 文件 re-targets the list → the detail closes → restore.
-    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
+    // Switching to 资料 re-targets the list → the detail closes → restore.
+    fireEvent.click(screen.getByTestId('pll-kind-files'))
     await waitFor(() => expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull())
     await waitFor(() => expect(harness.setCollapsedCalls.some((call) => call.collapsed === false)).toBe(true))
   })
@@ -913,6 +954,9 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
     await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
@@ -941,6 +985,9 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
         ),
       ),
     ))
+    // POO-456: fact rows render in their own 事实 view now (the compact
+    // overlay covers the same list).
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-1')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
@@ -971,7 +1018,7 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
-    fireEvent.click(screen.getByTestId('pc-status-filter-failed'))
+    fireEvent.click(screen.getByTestId('pll-more-failed'))
     // The miss borrows the previous key's rows — visible but degraded.
     const degradedList = await screen.findByTestId('pc-list')
     await waitFor(() => expect(degradedList.className).toContain('opacity-60'))
@@ -992,7 +1039,7 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
     // error face).
     harness.listFailuresLeft = 1
 
-    fireEvent.click(screen.getByTestId('pc-status-filter-failed'))
+    fireEvent.click(screen.getByTestId('pll-more-failed'))
     // The revalidation failed over kept data — the inline staleness bar.
     await screen.findByTestId('pc-stale-banner', {}, { timeout: 3000 })
     expect(screen.getByTestId('pc-asset-row-a-1')).toBeTruthy()
@@ -1009,12 +1056,14 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
 // ---------------------------------------------------------------------------
 
 describe('FIX3 批六 (P1-3): 事实借用的降权只压需要事实的视图', () => {
-  it('facts 借用在途时切「文件」→ 列表立即恢复正常（不被禁用 hook 的降权旗锁死）', async () => {
+  it('facts 借用在途时切「资料」→ 列表立即恢复正常（不被禁用 hook 的降权旗锁死）', async () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY], factsDelayMs: 400 })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
-    // The initial facts read must land BEFORE the search re-keys (a
+    // POO-456: facts render in their own 事实 view now — switch there first
+    // so the initial facts read lands BEFORE the search re-keys (a
     // key-change over an empty cache is a plain load, not a borrow).
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-1')
 
     // The search re-keys BOTH hooks: assets land instantly, the facts read
@@ -1024,10 +1073,10 @@ describe('FIX3 批六 (P1-3): 事实借用的降权只压需要事实的视图',
     await waitFor(() => expect(screen.getByTestId('pc-list').className).toContain('opacity-60'), { timeout: 3000 })
     expect(screen.getByTestId('pc-list').getAttribute('aria-busy')).toBe('true')
 
-    // 切「文件」 while the facts borrow is still in flight: the list returns
+    // 切「资料」 while the facts borrow is still in flight: the list returns
     // to normal weight IMMEDIATELY (pre-fix the disabled facts hook's stale
     // `isDegraded` kept the file list locked inert).
-    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
+    fireEvent.click(screen.getByTestId('pll-kind-files'))
     await waitFor(() => expect(screen.getByTestId('pc-list').className).not.toContain('opacity-60'), { timeout: 3000 })
     expect(screen.getByTestId('pc-list').getAttribute('aria-busy')).toBeNull()
 
@@ -1045,13 +1094,16 @@ describe('FIX3 批六 (P1-4): 恢复方向竞态 — 「参考了」跳转重开
     const harness = makeHarness({ factEntries: [FACT_ENTRY, entryB] })
     const { rerender } = renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
 
     // Detail A opens → the pane collapses (the mutex) — and the broadcast
     // lands (the async one-beat mock).
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
     await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
     await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
-    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+    await waitForMirrorCollapsed('sess-9', true)
 
     // The 「参考了」 jump to fact B: it closes the detail (the mutex sends
     // the restore) and re-opens it on B once the list settles — all before
@@ -1072,10 +1124,12 @@ describe('FIX3 批六 (P1-4): 恢复方向竞态 — 「参考了」跳转重开
 })
 
 describe('FIX3 批六 (P2-7): stale 条与 error 条同门控', () => {
-  it('facts 的 stale 条不悬挂在「文件」视图', async () => {
+  it('facts 的 stale 条不悬挂在「资料」视图', async () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: facts render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-1')
 
     // Only the FACTS revalidation fails over kept data — the staleness bar
@@ -1083,12 +1137,12 @@ describe('FIX3 批六 (P2-7): stale 条与 error 条同门控', () => {
     harness.factsFailuresLeft = 1
     fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'File' } })
     await screen.findByTestId('pc-stale-banner', {}, { timeout: 3000 })
-    expect(screen.getByTestId('pc-asset-row-a-1')).toBeTruthy()
 
-    // 切「文件」: facts are no longer wanted — the disabled hook's stale
+    // 切「资料」: facts are no longer wanted — the disabled hook's stale
     // flag must stop gating the banner (the error bar's exact gate).
-    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
+    fireEvent.click(screen.getByTestId('pll-kind-files'))
     await waitFor(() => expect(screen.queryByTestId('pc-stale-banner')).toBeNull(), { timeout: 3000 })
+    expect(screen.getByTestId('pc-asset-row-a-1')).toBeTruthy()
   })
 })
 
@@ -1097,6 +1151,9 @@ describe('FIX3 批六 (P2-10): 互斥边角三条', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
     expect(harness.setCollapsedCalls).toHaveLength(0)
 
     // The detail opens while NO mirror exists (the area has not reported).
@@ -1118,10 +1175,14 @@ describe('FIX3 批六 (P2-10): 互斥边角三条', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     const { rerender } = renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
     await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
-    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+    // The broadcast lands a beat later — wait for the mirrored truth.
+    await waitForMirrorCollapsed('sess-9', true)
 
     // Switching the session with the detail open: the OLD session's mutex
     // collapse is undone — the pane must not stay collapsed by a mutex that
@@ -1147,6 +1208,8 @@ describe('FIX3 批六 (P2-10): 互斥边角三条', () => {
     setAreaMirror('sess-9')
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     const { rerender } = renderLibrary(harness, 'user-a', { sessionId: 'sess-9', compact: true })
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-1')
 
     // The compact overlay form — the mutex never participates.
@@ -1174,7 +1237,7 @@ describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
     for (const child of Array.from(loading.children)) {
       expect(child.className).toContain('animate-pulse')
       expect(child.className).toContain('h-[52px]')
-      expect(child.className).toContain('rounded-[10px]')
+      expect(child.className).toContain('rounded-xl')
     }
     // No 「加载中」 text — the skeleton IS the status face (role=status stays).
     expect(loading.textContent).toBe('')
@@ -1189,14 +1252,21 @@ describe('FIX3 批六 (P2-13): 互斥与跳转的断言缺口', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
     await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
-    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+    // The broadcast lands a beat later — wait for the mirrored truth.
+    await waitForMirrorCollapsed('sess-9', true)
 
     // The user expands the pane under the open detail — the pane is the
     // most recent action: the detail yields (栏重现→关详情).
     setAreaMirror('sess-9', { collapsed: false })
+    // The atom write lands outside act — flush the mirror commit through the
+    // component before polling (the mutex closes the detail on that run).
+    await act(async () => { await sleep(100) })
     await waitFor(() => expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull())
     await act(async () => { await sleep(60) })
     // …and the mutex neither re-collapses nor sends a redundant restore —
@@ -1208,6 +1278,9 @@ describe('FIX3 批六 (P2-13): 互斥与跳转的断言缺口', () => {
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     const { rerender } = renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
+    // POO-456: facts render in their own view; the jump below needs the
+    // facts cache seeded either way.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-1')
 
     // A settled search seeds both caches; the jump then resets it — the
@@ -1231,6 +1304,8 @@ describe('FIX3 批六 (P2-13): 互斥与跳转的断言缺口', () => {
     setAreaMirror('sess-9')
     const harness = makeHarness({ factEntries: [FACT_ENTRY] })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-1')
 
     const user = userEvent.setup()

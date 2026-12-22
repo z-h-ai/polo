@@ -92,8 +92,8 @@ export function TransportConnectionBanner({
   const toneClasses = copy.tone === 'error'
     ? 'border-destructive/30 bg-destructive/10 text-destructive'
     : copy.tone === 'warning'
-      ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-      : 'border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+      ? 'border-info/30 bg-info/10 text-info-text'
+      : 'border-border bg-foreground-5 text-foreground'
 
   return (
     <div className={`shrink-0 border-b px-4 py-2 ${toneClasses}`}>

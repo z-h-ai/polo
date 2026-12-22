@@ -125,7 +125,7 @@ mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
 }))
 mock.module('@/components/app-shell/GoalStrip', () => ({ GoalStrip: () => null }))
 stubModule('@/components/project-context/AssetRow', ['AssetRow'])
-stubModule('@/components/project-context/AssetUploadDialog', ['AssetUploadDialog'])
+stubModule('@/components/project-context/AssetUploadDialog', ['AssetUploadDialog', 'projectContextUploadErrorKey'])
 stubModule('@/components/project-context/AssetReplaceDialog', ['AssetReplaceDialog'])
 stubModule('@/components/project-context/AssetVersionsPopover', ['AssetVersionsPopover'])
 stubModule('@/components/project-context/ProjectAssetPreviewOverlay', ['ProjectAssetPreviewOverlay'])
@@ -324,6 +324,8 @@ describe('POO-421 B2 — memoized ChatInputZone / ProjectFileLibrary bail out on
   it('ProjectFileLibrary: identical-props rerender renders the library 0 times; a changed prop renders once', async () => {
     // The library's data hooks and heavy children are stubbed; the filter bar
     // is the spy: a memoized parent that bails out cannot render its children.
+    // POO-456 收一层后，常态视图的筛选是内联 chip 行，ProjectLibraryFilterBar
+    // 只在「已归档」视图渲染——计数探针换成顶栏常驻的搜索输入框（@/components/ui/input）。
     let filterBarRenders = 0
     mock.module('@/components/project-context/ProjectLibraryFilterBar', () => ({
       ProjectLibraryFilterBar: () => {
@@ -332,6 +334,13 @@ describe('POO-421 B2 — memoized ChatInputZone / ProjectFileLibrary bail out on
       },
       PROJECT_LIBRARY_CHIP_IDLE: '',
       PROJECT_LIBRARY_CHIP_SELECTED: '',
+    }))
+    let inputRenders = 0
+    mock.module('@/components/ui/input', () => ({
+      Input: (props: Record<string, unknown>) => {
+        inputRenders += 1
+        return h('input', { ...props, 'data-testid': 'library-search' })
+      },
     }))
     const stableFilters = { q: '', status: 'all', factSource: null }
     const stubLibrary = {
@@ -418,25 +427,25 @@ describe('POO-421 B2 — memoized ChatInputZone / ProjectFileLibrary bail out on
     let view: ReturnType<typeof render>
     await act(async () => { view = render(h(ProjectFileLibrary as never, libraryProps as never)) })
     const mountedView = view!
-    expect(filterBarRenders).toBeGreaterThanOrEqual(1)
-    const rendersAtMount = filterBarRenders
+    expect(inputRenders).toBeGreaterThanOrEqual(1)
+    const rendersAtMount = inputRenders
 
     // Identical props: the memo bails the library out — the spy stays put.
     await act(async () => { mountedView.rerender(h(ProjectFileLibrary as never, libraryProps as never)) })
-    expect(filterBarRenders).toBe(rendersAtMount)
+    expect(inputRenders).toBe(rendersAtMount)
 
     // A changed prop re-renders the library (the highlight jump effect may
     // legitimately add a state-update render on top, so >= 1).
     await act(async () => {
       mountedView.rerender(h(ProjectFileLibrary as never, { ...libraryProps, highlightAssetId: 'a-1' } as never))
     })
-    expect(filterBarRenders).toBeGreaterThan(rendersAtMount)
-    const rendersAfterChange = filterBarRenders
+    expect(inputRenders).toBeGreaterThan(rendersAtMount)
+    const rendersAfterChange = inputRenders
 
     // And a follow-up rerender with THOSE props again freezes it again.
     await act(async () => {
       mountedView.rerender(h(ProjectFileLibrary as never, { ...libraryProps, highlightAssetId: 'a-1' } as never))
     })
-    expect(filterBarRenders).toBe(rendersAfterChange)
+    expect(inputRenders).toBe(rendersAfterChange)
   })
 })

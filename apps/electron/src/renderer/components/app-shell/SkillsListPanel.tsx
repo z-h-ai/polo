@@ -159,7 +159,7 @@ export function SkillsListPanel({
                 </span>
               ) : null}
               {creatorSkillHasStaleSafetyStatus(skill) ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[14px] text-amber-700">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-info/10 px-1.5 py-0.5 text-[14px] text-info-text">
                   <ShieldQuestion className="size-3" />
                   {t('creatorSkills.safety.stale')}
                 </span>

@@ -49,7 +49,7 @@ export function UsedSkillsRow({ skills, onOpenSkill, className }: UsedSkillsRowP
       data-testid="turn-used-skills"
       data-search-exclude="true"
       className={cn(
-        "flex flex-wrap items-center gap-2 w-full pl-2.5 pr-1.5 py-1.5 rounded-[8px] text-[14px] text-muted-foreground select-none",
+        "flex flex-wrap items-center gap-2 w-full pl-2.5 pr-1.5 py-1.5 rounded-lg text-[14px] text-muted-foreground select-none",
         className
       )}
     >

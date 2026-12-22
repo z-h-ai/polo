@@ -41,8 +41,8 @@ export function ProductSpacePreparationScreen({ onCancel }: { onCancel: () => vo
 
   return (
     <div style={style} className={clientWorkbenchFocusClassName + ' flex h-full items-center justify-center overflow-y-auto bg-background p-[32px]'} data-testid="product-space-preparation-screen">
-      <section className="w-full max-w-[520px] rounded-[20px] border border-border bg-surface p-[30px] text-center shadow-modal-small" aria-busy="true">
-        <span className="mx-auto mb-[18px] grid size-[52px] place-items-center rounded-[14px] bg-[var(--info-soft)] text-info" aria-hidden="true">
+      <section className="w-full max-w-[520px] rounded-2xl border border-border bg-surface p-[30px] text-center" aria-busy="true">
+        <span className="mx-auto mb-[18px] grid size-[52px] place-items-center rounded-2xl bg-[var(--info-soft)] text-info" aria-hidden="true">
           <LoaderCircle className="size-[25px] animate-spin" />
         </span>
         <h1 role="status" className="m-0 text-[24px] font-[720] tracking-[-0.035em] text-foreground">{t('productSpace.exec.status.preparing')}</h1>

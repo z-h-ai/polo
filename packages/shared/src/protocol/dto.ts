@@ -109,6 +109,13 @@ export interface Session {
     message: string
     statusType?: string
   }
+  /**
+   * POO-436: epoch ms timestamp of the OPEN thinking stretch, set by the
+   * renderer on `thinking_activity:start` and cleared on `end` and every
+   * turn-end path (complete / interrupted / error / typed_error). Transient
+   * renderer state only — never persisted, never transmitted by the renderer.
+   */
+  thinkingSince?: number
   createdAt?: number
   messageCount?: number
   tokenUsage?: {
@@ -459,6 +466,17 @@ export type SessionEvent =
   //   3. `toolUseId` rides the event once the app-question landing wires it
   //      (D7 #5) — absent in the direct-execution-only batch.
   | { type: 'chat_transfer_progress'; sessionId: string; jobId: string; transferId?: string; toolUseId: string; status: string; total: number; done: number; failed: number; skipped: number; rows?: Array<{ n: string; s?: number; t: string; r?: string; b?: number }>; isTerminal: boolean }
+  // POO-436: thinking-progress signal ("深度思考中 · 已 N 秒").
+  //
+  // TRANSIENT UI CHANNEL — same discipline as tool_input_delta:
+  //   1. Content-free by contract: phase + turnId only. The Pi adapter never
+  //      puts thinking text on this event (`thinking_delta` yields nothing),
+  //      so no thinking content can reach the renderer, the diagnostics log
+  //      or Polo's session.jsonl.
+  //   2. NEVER persisted — no message is created; nothing enters session JSONL.
+  //   3. `start` opens a stretch; `end` closes it. The renderer also clears on
+  //      every turn-end path so a missed `end` cannot hang the timer.
+  | { type: 'thinking_activity'; sessionId: string; phase: 'start' | 'end'; turnId?: string }
 
 // ---------------------------------------------------------------------------
 // POO-332 T3: chatTransfer:cancel / chatTransfer:retry (LOCAL_ONLY,

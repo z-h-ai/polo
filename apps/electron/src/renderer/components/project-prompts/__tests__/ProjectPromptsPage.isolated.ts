@@ -167,7 +167,9 @@ describe('ProjectPromptsPage — 导航列表', () => {
     let created = false
     await renderPage({ prompts: [], onCreate: () => { created = true } })
     expect(screen.getByTestId('project-prompts-empty').textContent).toContain('还没有常用提示词')
-    fireEvent.click(screen.getByTestId('project-prompts-empty-create'))
+    // POO-453 复审：列表空态的「新建」与覆层空态（ProjectPromptsEmptyState）
+    // 的「新建」testid 已分开——列表侧是 `-list-empty-create`。
+    fireEvent.click(screen.getByTestId('project-prompts-list-empty-create'))
     expect(created).toBe(true)
   })
 

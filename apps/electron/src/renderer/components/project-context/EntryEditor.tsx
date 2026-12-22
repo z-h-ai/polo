@@ -287,7 +287,7 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
 
       {conflict && (
         <div
-          className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
           role="alert"
           data-testid="pc-entry-conflict"
         >
@@ -303,7 +303,7 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
         </div>
       )}
       {!conflict && errorKey && (
-        <p className="m-0 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-entry-error">
+        <p className="m-0 rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-entry-error">
           {t(errorKey)}
         </p>
       )}

@@ -45,7 +45,7 @@ export function OfficeTextVersion({ text, onOpenExternal }: OfficeTextVersionPro
               data-testid="office-text-version-open-external"
               onClick={onOpenExternal}
               className={cn(
-                'flex h-6 shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-[12px]',
+                'flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[12px]',
                 'hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               )}
             >
@@ -58,7 +58,7 @@ export function OfficeTextVersion({ text, onOpenExternal }: OfficeTextVersionPro
             aria-label={t('common.close')}
             data-testid="office-text-version-dismiss"
             onClick={() => setDismissed(true)}
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <X className="size-3.5" aria-hidden="true" />
           </button>

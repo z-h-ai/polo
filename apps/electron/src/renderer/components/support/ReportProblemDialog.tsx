@@ -278,12 +278,12 @@ export function ReportProblemDialog({
             className="flex flex-col items-center gap-[8px] px-[20px] pb-[14px] pt-[4px] text-center"
             data-testid="report-problem-success"
           >
-            <span className="grid size-[44px] place-items-center rounded-[12px] bg-[var(--success-soft)] text-success" aria-hidden="true">
+            <span className="grid size-[44px] place-items-center rounded-xl bg-[var(--success-soft)] text-success" aria-hidden="true">
               <Check className="size-[22px]" strokeWidth={2.4} />
             </span>
             <code
               data-testid="report-problem-number"
-              className="mt-[4px] rounded-[8px] bg-muted px-[12px] py-[6px] font-mono text-[16px] font-semibold text-foreground"
+              className="mt-[4px] rounded-lg bg-muted px-[12px] py-[6px] font-mono text-[16px] font-semibold text-foreground"
             >
               {receipt.reportNumber}
             </code>
@@ -322,7 +322,7 @@ export function ReportProblemDialog({
                 <div
                   role="alert"
                   data-testid="report-problem-error"
-                  className="rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
+                  className="rounded-xl bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
                 >
                   <p className="m-0 font-medium">{failureTitle(failure, t)}</p>
                   <p className="m-[4px_0_0]">{t('support.report.error.kept')}</p>
@@ -338,7 +338,7 @@ export function ReportProblemDialog({
                 <div
                   role="alert"
                   data-testid="report-problem-not-configured"
-                  className="flex items-start gap-[8px] rounded-[10px] bg-[var(--info-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-info-text"
+                  className="flex items-start gap-[8px] rounded-xl bg-[var(--info-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-info-text"
                 >
                   <CircleAlert className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
                   <span>{t('support.report.notConfigured')}</span>
@@ -354,7 +354,7 @@ export function ReportProblemDialog({
                     size="sm"
                     value={category}
                     onValueChange={setCategory}
-                    className="rounded-[8px] bg-muted/60 p-[2px]"
+                    className="rounded-lg bg-muted/60 p-[2px]"
                     options={CATEGORY_OPTIONS.map(option => ({ value: option.value, label: t(option.labelKey) }))}
                   />
                 </div>
@@ -380,7 +380,7 @@ export function ReportProblemDialog({
                     {t('support.report.noAttachments')}
                   </p>
                 ) : (
-                  <ul className="m-0 list-none rounded-[10px] bg-muted/60 p-0" data-testid="report-problem-attachments">
+                  <ul className="m-0 list-none rounded-xl bg-muted/60 p-0" data-testid="report-problem-attachments">
                     {preview.items.map(item => (
                       <li key={item.index} className="border-border border-b last:border-b-0">
                         <label className="flex cursor-pointer items-center gap-[8px] px-[12px] py-[8px] text-[13px] leading-[1.5] text-foreground">
@@ -399,7 +399,7 @@ export function ReportProblemDialog({
               </div>
 
               <div
-                className="rounded-[10px] bg-muted/60 px-[12px] py-[10px] text-[12px] leading-[1.55] text-foreground-80"
+                className="rounded-xl bg-muted/60 px-[12px] py-[10px] text-[12px] leading-[1.55] text-foreground-80"
                 data-testid="report-problem-summary"
               >
                 <p className="m-0 font-medium text-foreground">{t('support.report.sentWith')}</p>

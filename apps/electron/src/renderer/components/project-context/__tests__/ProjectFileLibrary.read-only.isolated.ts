@@ -353,11 +353,15 @@ describe('ProjectFileLibrary read-only face (POO-358 / PFC-05)', () => {
     // The notice: the settings read-only bar's exact color/size language.
     expect(screen.getByTestId('pc-readonly-notice').textContent).toContain(i18n.t('projectContext.readOnlyNotice'))
 
-    // Toolbar: search stays; upload / 新建事实 / 回收站 all hide.
+    // Toolbar: search + the 「更多」 menu stay; upload hides, and the menu's
+    // WRITE entries (新建事实 / 回收站) hide behind the same canShare gate
+    // (POO-456) while the filter-type entries stay.
     expect(screen.getByTestId('pc-search')).toBeTruthy()
     expect(screen.queryByTestId('pc-upload-button')).toBeNull()
-    expect(screen.queryByTestId('pc-facts-new')).toBeNull()
-    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
+    expect(screen.getByTestId('pll-more-button')).toBeTruthy()
+    expect(screen.queryByTestId('pll-more-new-fact')).toBeNull()
+    expect(screen.queryByTestId('pll-more-trash')).toBeNull()
+    expect(screen.getByTestId('pll-more-factsource')).toBeTruthy()
 
     // Row menu: preview/download/versions/fetch-local stay; replace /
     // fact-source confirm / delete hide; the bookmark hides.
@@ -403,8 +407,9 @@ describe('ProjectFileLibrary read-only face (POO-358 / PFC-05)', () => {
 
     expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
     expect(screen.getByTestId('pc-upload-button')).toBeTruthy()
-    expect(screen.getByTestId('pc-facts-new')).toBeTruthy()
-    expect(screen.getByTestId('pc-trash-button')).toBeTruthy()
+    // POO-456: the write entries render in the 「更多」 menu.
+    expect(screen.getByTestId('pll-more-new-fact')).toBeTruthy()
+    expect(screen.getByTestId('pll-more-trash')).toBeTruthy()
     expect(screen.getByTestId('pc-asset-bookmark-f-1')).toBeTruthy()
     await openRowMenu('f-1')
     expect(screen.getByTestId(`pc-asset-action-replace-f-1`)).toBeTruthy()
@@ -417,11 +422,14 @@ describe('ProjectFileLibrary read-only face (POO-358 / PFC-06)', () => {
   it('no trash entry, the archived filter keeps working, and the fact detail is the pure reading face', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-1')).toBeTruthy())
 
-    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
-    // The 已归档 filter stays.
-    expect(screen.getByTestId('pc-facts-view-archived')).toBeTruthy()
+    // The trash entry stays write-gated (in the 「更多」 menu now); the
+    // 已归档 entry stays as the menu's filter item.
+    expect(screen.queryByTestId('pll-more-trash')).toBeNull()
+    expect(screen.getByTestId('pll-more-archived')).toBeTruthy()
 
     // The fact row's quick menu is gone (archive/delete were its items).
     expect(screen.queryByTestId('pc-fact-menu-e-1')).toBeNull()
@@ -480,9 +488,10 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     await waitFor(() => expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy())
     expect(screen.getByTestId('pc-readonly-notice').textContent).toContain(i18n.t('projectContext.readOnlyNotice'))
     expect(screen.queryByTestId('pc-error')).toBeNull()
-    // The refreshed read-only face hides the rest of the write affordances.
-    expect(screen.queryByTestId('pc-facts-new')).toBeNull()
-    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
+    // The refreshed read-only face hides the rest of the write affordances
+    // (POO-456: the menu's write entries with them).
+    expect(screen.queryByTestId('pll-more-new-fact')).toBeNull()
+    expect(screen.queryByTestId('pll-more-trash')).toBeNull()
     expect(screen.queryByTestId('pc-asset-bookmark-f-1')).toBeNull()
   })
 
@@ -600,8 +609,9 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
 
-    // Open the 新建事实 editor and fill title + body.
-    fireEvent.click(screen.getByTestId('pc-facts-new'))
+    // Open the 新建事实 editor (POO-456: the 「更多」 menu entry) and fill
+    // title + body.
+    fireEvent.click(screen.getByTestId('pll-more-new-fact'))
     await waitFor(() => expect(screen.getByTestId('pc-entry-editor')).toBeTruthy())
     fireEvent.change(screen.getByTestId('pc-entry-title-input'), { target: { value: '新事实' } })
     fireEvent.change(screen.getByTestId('pc-entry-body-input'), { target: { value: '内容正文' } })
@@ -641,9 +651,13 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     writable.caps = { ...writable.caps, canShare: true }
     renderLibrary(writable)
     await waitFor(() => expect(screen.getByTestId('pc-empty')).toBeTruthy())
-    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMerged'))
+    // POO-456: the empty card reads the files-scope hint keys (POO-454 owns
+    // their values) and offers ONLY the upload entry — 新建事实 lives in the
+    // 「更多」 menu.
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHint'))
     expect(screen.getByTestId('pc-empty-upload')).toBeTruthy()
-    expect(screen.getByTestId('pc-empty-new-fact')).toBeTruthy()
+    expect(screen.queryByTestId('pc-empty-new-fact')).toBeNull()
+    expect(screen.getByTestId('pll-more-new-fact')).toBeTruthy()
   })
 
   it('PFC-10: invalidation + refetch on the SAME mount restores the write entries when the policy returns to everyone', async () => {
@@ -674,8 +688,8 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
 
-    // Enter the trash view while still writable.
-    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    // Enter the trash view while still writable (POO-456: the 「更多」 menu).
+    fireEvent.click(screen.getByTestId('pll-more-trash'))
     await waitFor(() => expect(screen.getByTestId('pc-library-trash')).toBeTruthy())
     expect(screen.getByTestId('pc-trash-kind-files')).toBeTruthy()
 
@@ -693,6 +707,6 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     expect(screen.getByTestId('pc-readonly-notice').textContent).toContain(i18n.t('projectContext.readOnlyNotice'))
     // The write affordances stay gone in the fallback face.
     expect(screen.queryByTestId('pc-upload-button')).toBeNull()
-    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
+    expect(screen.queryByTestId('pll-more-trash')).toBeNull()
   })
 })

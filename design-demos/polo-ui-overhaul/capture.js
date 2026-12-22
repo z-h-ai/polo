@@ -20,6 +20,13 @@
  *   home     = workspace-home          工作台整页·首页路由（真实 TabShell + ClientHomeRouter）
  *   chat     = assistant-conversation  ChatDisplay 会话流·正常态（App.tsx renderPolo 同装配）
  *   settings = settings-app            设置注册表 app 子页
+ * POO-452 B2 新增（第 2 批对话页 6 场景）：
+ *   chat-input              = chat-input-container             InputContainer 聊天输入区
+ *   chat-turn-card          = chat-turn-card                   TurnCard 平铺任务卡
+ *   chat-turn-card-tasks    = chat-turn-card-tasks             TurnCard 多任务嵌套
+ *   conversation            = assistant-conversation           ChatDisplay 会话流·正常态
+ *   conversation-streaming  = assistant-conversation-streaming ChatDisplay 会话流·流式中
+ *   session-list            = assistant-session-list           SessionList 会话导航列表
  * 地址：assets/source-baseline/entries/baseline.html?scene=<ID>&pure=1（file:// 可开）
  */
 
@@ -49,6 +56,62 @@ const SCENES = {
   // （NavigationProvider→ChatDisplay，App.tsx renderPolo 同组合），稳定挂载。
   chat: 'assistant-conversation',
   settings: 'settings-app',
+  // POO-452 B2 U0：第 2 批对话页 6 场景（before-b2/ 改前图 + 各单元 after 图共用）。
+  'chat-input': 'chat-input-container',
+  'chat-turn-card': 'chat-turn-card',
+  'chat-turn-card-tasks': 'chat-turn-card-tasks',
+  conversation: 'assistant-conversation',
+  'conversation-streaming': 'assistant-conversation-streaming',
+  'session-list': 'assistant-session-list',
+  // POO-452 B2 U1 闸门：六个回复内容块件。
+  'genui-card': 'genui-card',
+  'genui-app-card': 'genui-app-card',
+  'genui-chart': 'genui-chart',
+  'image-card-stack': 'image-card-stack',
+  'distill-suggestion-card': 'distill-suggestion-card',
+  'chat-transfer-row': 'chat-transfer-row',
+  // POO-453 B3 U0：第 3 批闸门与回归场景（before-b3/ 改前图 + 各单元 after 图共用）。
+  'components-gallery': 'components-gallery',
+  // 登录四态（U3 闸门）。
+  'login-browser': 'login-browser',
+  'login-browser-waiting': 'login-browser-waiting',
+  'login-browser-disabled': 'login-browser-disabled',
+  'login-error': 'login-error',
+  // 首页与圈子（U5 / U2 闸门）。
+  'home-page': 'home-page',
+  'workspace-circle-detail': 'workspace-circle-detail',
+  'circles-list': 'circles-list',
+  'circle-detail-content': 'circle-detail-content',
+  'circle-detail-updates': 'circle-detail-updates',
+  'circle-detail-subscription': 'circle-detail-subscription',
+  'circle-detail-support': 'circle-detail-support',
+  // 技能 / 提示词 / 自动化（U1 闸门）。
+  'project-skills-list': 'project-skills-list',
+  'project-prompts-page': 'project-prompts-page',
+  'automations-list-panel': 'automations-list-panel',
+  'automation-info-page': 'automation-info-page',
+  // 空间选择与消息对话框（U3 / U2 闸门）。
+  'product-space-select': 'product-space-select',
+  'messaging-pairing-code-dialog': 'messaging-pairing-code-dialog',
+  'messaging-whatsapp-connect-dialog': 'messaging-whatsapp-connect-dialog',
+  // 设置 18 页（U4 闸门；settings = settings-app 同场景的旧键）。
+  'settings-profile': 'settings-profile',
+  'settings-account-security': 'settings-account-security',
+  'settings-account-security-signed-out': 'settings-account-security-signed-out',
+  'settings-notifications': 'settings-notifications',
+  'settings-conversation': 'settings-conversation',
+  'settings-about': 'settings-about',
+  'settings-permission-grants': 'settings-permission-grants',
+  'settings-appearance': 'settings-appearance',
+  'settings-input': 'settings-input',
+  'settings-tools': 'settings-tools',
+  'settings-workspace': 'settings-workspace',
+  'settings-permissions': 'settings-permissions',
+  'settings-labels': 'settings-labels',
+  'settings-messaging': 'settings-messaging',
+  'settings-server': 'settings-server',
+  'settings-shortcuts': 'settings-shortcuts',
+  'settings-preferences': 'settings-preferences',
 }
 
 /**
@@ -59,6 +122,58 @@ const SCENE_READY_SELECTOR = {
   home: null, // 首页分支就是终态
   chat: null, // assistant-conversation 直接挂载，无异步导航
   settings: null,
+  // POO-452 B2：对话页 6 场景均为直接挂载，无异步导航。
+  'chat-input': null,
+  'chat-turn-card': null,
+  'chat-turn-card-tasks': null,
+  conversation: null,
+  'conversation-streaming': null,
+  'session-list': null,
+  'genui-card': null,
+  'genui-app-card': null,
+  'genui-chart': null,
+  'image-card-stack': null,
+  'distill-suggestion-card': null,
+  'chat-transfer-row': null,
+  // POO-453 B3：新增场景除圈子详情深路由外均直接挂载。深路由要等
+  // TabShell hydrate 后 navigate 完成（.NavigateOnceToCircleDetail），
+  // 用 CircleDetailPage 自己的 testid 做就绪判定。
+  'workspace-circle-detail': '[data-testid="circle-detail-page"]',
+  'circles-list': null,
+  'circle-detail-content': '[data-testid="circle-detail-page"]',
+  'circle-detail-updates': '[data-testid="circle-detail-page"]',
+  'circle-detail-subscription': '[data-testid="circle-detail-page"]',
+  'circle-detail-support': '[data-testid="circle-support-panel"]',
+  'project-skills-list': '[data-testid="project-skills-list-panel"]',
+  'project-prompts-page': null,
+  'automations-list-panel': null,
+  'automation-info-page': null,
+  'product-space-select': null,
+  'messaging-pairing-code-dialog': null,
+  'messaging-whatsapp-connect-dialog': null,
+  'login-browser': null,
+  'login-browser-waiting': null,
+  'login-browser-disabled': null,
+  'login-error': null,
+  'home-page': null,
+  'components-gallery': null,
+  'settings-profile': null,
+  'settings-account-security': null,
+  'settings-account-security-signed-out': null,
+  'settings-notifications': null,
+  'settings-conversation': null,
+  'settings-about': null,
+  'settings-permission-grants': null,
+  'settings-appearance': null,
+  'settings-input': null,
+  'settings-tools': null,
+  'settings-workspace': null,
+  'settings-permissions': null,
+  'settings-labels': null,
+  'settings-messaging': null,
+  'settings-server': null,
+  'settings-shortcuts': null,
+  'settings-preferences': null,
 }
 
 function parseArgs(argv) {

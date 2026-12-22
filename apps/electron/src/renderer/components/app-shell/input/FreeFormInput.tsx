@@ -2228,7 +2228,7 @@ export function FreeFormInput({
           // POO-221 D5: desktop column layout — the closed inline-menu anchors (inline-flex spans) otherwise leave an empty 22.5px line box above the editor.
           !compactMode && 'flex flex-col',
           // Container styling - only when not wrapped by InputContainer
-          !unstyled && 'rounded-[16px] shadow-middle',
+          !unstyled && 'rounded-2xl shadow-middle',
           !unstyled && 'bg-background',
           isDraggingOver && 'ring-2 ring-foreground ring-offset-2 ring-offset-background bg-foreground/5'
         )}
@@ -2250,7 +2250,8 @@ export function FreeFormInput({
               <circle cx="12" cy="12" r="10" />
               <path d="M12 16v-4M12 8h.01" />
             </svg>
-            <span className="min-w-0 flex-1">{gateNotice}</span>
+            {/* D3 复审小尾巴：正文文字 text-info-text，容器色留给图标。 */}
+            <span className="min-w-0 flex-1 text-info-text">{gateNotice}</span>
           </div>
         )}
 
@@ -2501,7 +2502,7 @@ export function FreeFormInput({
                           animate={{ opacity: 1, y: 0, scale: 1 }}
                           exit={{ opacity: 0, y: -4, scale: 0.98 }}
                           transition={{ duration: 0.16, ease: [0.2, 0, 0.2, 1] }}
-                          className="inline-flex max-w-full items-center gap-1.5 overflow-hidden rounded-[6px] bg-foreground/2 pl-1.5 pr-2 py-1 text-[14px] text-foreground/80 select-none transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring client-material-fg-secondary"
+                          className="inline-flex max-w-full items-center gap-1.5 overflow-hidden rounded-md bg-foreground/2 pl-1.5 pr-2 py-1 text-[14px] text-foreground/80 select-none transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring client-material-fg-secondary"
                           onClick={(event) => {
                             const rect = event.currentTarget.getBoundingClientRect()
                             onFollowUpClick?.(item, {
@@ -2515,7 +2516,7 @@ export function FreeFormInput({
                               <span
                                 role="button"
                                 tabIndex={0}
-                                className="inline-flex h-4 min-w-4 cursor-pointer items-center justify-center rounded-[4px] bg-background px-0.5 text-[14px] font-medium text-foreground shadow-minimal focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                className="inline-flex h-4 min-w-4 cursor-pointer items-center justify-center rounded-sm bg-background px-0.5 text-[14px] font-medium text-foreground shadow-minimal focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                                 onMouseDown={(event) => {
                                   event.preventDefault()
                                   event.stopPropagation()
@@ -2612,7 +2613,7 @@ export function FreeFormInput({
               data-testid="project-composer-help-content"
               role="dialog"
               aria-label={t('project.entry.inputHelp')}
-              className="absolute bottom-full right-2 z-20 mb-2 w-[320px] rounded-[10px] border border-border bg-background p-[12px] shadow-middle"
+              className="absolute bottom-full right-2 z-20 mb-2 w-[320px] rounded-xl border border-border bg-background p-[12px] shadow-middle"
             >
               <p className="m-0 mb-[6px] text-[12px] font-semibold text-foreground">{t('project.entry.inputHelp')}</p>
               <ul className="m-0 flex list-none flex-col gap-[4px] p-0">
@@ -2659,7 +2660,7 @@ export function FreeFormInput({
                     setPlusMenuOpen(false)
                     setPlusDrawerOpen(open => !open)
                   }}
-                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
                 >
                   <Plus className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -2700,7 +2701,7 @@ export function FreeFormInput({
                             {displaySources.map((source, index) => (
                               <div
                                 key={source.config.slug}
-                                className={cn("relative h-5 w-5 rounded-[4px] bg-background shadow-minimal flex items-center justify-center", index > 0 && "-ml-1")}
+                                className={cn("relative h-5 w-5 rounded-sm bg-background shadow-minimal flex items-center justify-center", index > 0 && "-ml-1")}
                                 style={{ zIndex: index + 1 }}
                               >
                                 <SourceAvatar source={source} size="xs" />
@@ -2708,7 +2709,7 @@ export function FreeFormInput({
                             ))}
                             {remainingCount > 0 && (
                               <div
-                                className="-ml-1 h-5 w-5 rounded-[4px] bg-background shadow-minimal flex items-center justify-center text-[14px] font-medium text-muted-foreground"
+                                className="-ml-1 h-5 w-5 rounded-sm bg-background shadow-minimal flex items-center justify-center text-[14px] font-medium text-muted-foreground"
                                 style={{ zIndex: displaySources.length + 1 }}
                               >
                                 +{remainingCount}
@@ -2790,7 +2791,7 @@ export function FreeFormInput({
                       setPlusDrawerOpen(false)
                       setPlusMenuOpen(open => !open)
                     }}
-                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
                   >
                     <Plus className="h-4 w-4" aria-hidden="true" />
                   </button>
@@ -2836,7 +2837,7 @@ export function FreeFormInput({
                             {displaySources.map((source, index) => (
                               <div
                                 key={source.config.slug}
-                                className={cn("relative h-5 w-5 rounded-[4px] bg-background shadow-minimal flex items-center justify-center", index > 0 && "-ml-1")}
+                                className={cn("relative h-5 w-5 rounded-sm bg-background shadow-minimal flex items-center justify-center", index > 0 && "-ml-1")}
                                 style={{ zIndex: index + 1 }}
                               >
                                 <SourceAvatar source={source} size="xs" />
@@ -2844,7 +2845,7 @@ export function FreeFormInput({
                             ))}
                             {remainingCount > 0 && (
                               <div
-                                className="-ml-1 h-5 w-5 rounded-[4px] bg-background shadow-minimal flex items-center justify-center text-[14px] font-medium text-muted-foreground"
+                                className="-ml-1 h-5 w-5 rounded-sm bg-background shadow-minimal flex items-center justify-center text-[14px] font-medium text-muted-foreground"
                                 style={{ zIndex: displaySources.length + 1 }}
                               >
                                 +{remainingCount}
@@ -2916,7 +2917,7 @@ export function FreeFormInput({
               onClick={onRequestExpand}
               onMouseEnter={onRequestExpand}
               aria-label={t('chat.tapToType')}
-              className="flex-1 h-7 mx-1 flex items-center justify-center text-foreground/30 hover:text-foreground/60 transition-colors cursor-pointer rounded-[6px] hover:bg-foreground/5 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring client-material-fg-muted client-material-fg-hover"
+              className="flex-1 h-7 mx-1 flex items-center justify-center text-foreground/30 hover:text-foreground/60 transition-colors cursor-pointer rounded-md hover:bg-foreground/5 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring client-material-fg-muted client-material-fg-hover"
             >
               <ChevronUp className="h-4 w-4" />
             </button>
@@ -2944,7 +2945,7 @@ export function FreeFormInput({
                   aria-expanded={projectInputHelpOpen}
                   disabled={disabled}
                   onClick={() => setProjectInputHelpOpen(open => !open)}
-                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent mr-1"
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent mr-1"
                 >
                   <HelpCircle className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -2985,7 +2986,7 @@ export function FreeFormInput({
                     type="button"
                     onClick={handleCompactClick}
                     disabled={isProcessing}
-                    className="inline-flex items-center h-6 px-2 text-[14px] font-medium bg-info/10 rounded-[6px] shadow-tinted select-none cursor-pointer hover:bg-info/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="inline-flex items-center h-6 px-2 text-[14px] font-medium bg-info/10 rounded-md shadow-tinted select-none cursor-pointer hover:bg-info/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     style={{
                       '--shadow-color': 'var(--info-rgb)',
                       color: 'color-mix(in oklab, var(--info) 30%, var(--foreground))',
@@ -3115,9 +3116,9 @@ function WorkingDirectoryBadge({
   }, [popoverOpen, showFilter])
 
   // Styles matching todo-filter-menu.tsx for consistency
-  const MENU_CONTAINER_STYLE = 'min-w-[200px] max-w-[400px] overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small p-0'
+  const MENU_CONTAINER_STYLE = 'min-w-[200px] max-w-[400px] overflow-hidden rounded-lg bg-background text-foreground shadow-modal-small p-0'
   const MENU_LIST_STYLE = 'max-h-[200px] overflow-y-auto p-1 [&_[cmdk-list-sizer]]:space-y-px'
-  const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 rounded-[6px] px-3 py-1.5 text-[14px] outline-none'
+  const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 rounded-md px-3 py-1.5 text-[14px] outline-none'
 
   return (
     <>
@@ -3199,7 +3200,7 @@ function WorkingDirectoryBadge({
                     type="button"
                     onClick={(e) => handleRemoveRecent(e, path)}
                     data-touch-reveal="true"
-                    className="shrink-0 h-3 w-3 rounded-[3px] flex items-center justify-center opacity-0 group-hover/item:opacity-100 text-muted-foreground hover:text-foreground hover:bg-foreground/10 transition-all"
+                    className="shrink-0 h-3 w-3 rounded-sm flex items-center justify-center opacity-0 group-hover/item:opacity-100 text-muted-foreground hover:text-foreground hover:bg-foreground/10 transition-all"
                   >
                     <X className="h-3 w-3" />
                   </button>

@@ -110,7 +110,7 @@ function AvatarGlyph({ name }: { name: string | null }) {
   const glyph = productSpaceAvatarGlyph(name || '?', 'enterprise')
   return (
     <span
-      className="flex size-[24px] shrink-0 items-center justify-center rounded-[6px] bg-[var(--accent-soft)] text-[11px] font-semibold text-accent"
+      className="flex size-[24px] shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[11px] font-semibold text-accent"
       aria-hidden="true"
     >
       {glyph.kind === 'letter' ? glyph.letter : t(glyph.key)}
@@ -403,7 +403,7 @@ export function ProjectMembersPanel({
             aria-label={t('projectMembers.invite.backToRoster')}
             disabled={members.mutating}
             onClick={stepBack}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
           >
             <ChevronLeft className="size-4" aria-hidden="true" />
           </button>
@@ -421,7 +421,7 @@ export function ProjectMembersPanel({
           aria-label={t('common.close')}
           disabled={members.mutating}
           onClick={onClose}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
         >
           <PanelRightClose className="size-4" aria-hidden="true" />
         </button>
@@ -434,7 +434,7 @@ export function ProjectMembersPanel({
             <div
               role="status"
               data-testid="project-members-manage-error"
-              className="flex items-start gap-[8px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
+              className="flex items-start gap-[8px] rounded-xl bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
             >
               <AlertCircle className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
               <span>{t(LOST_ACCESS_KEY)}</span>
@@ -443,7 +443,7 @@ export function ProjectMembersPanel({
             <div
               role="alert"
               data-testid="project-members-action-error"
-              className="flex items-start gap-[8px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
+              className="flex items-start gap-[8px] rounded-xl bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
             >
               <AlertCircle className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
               <span>{t(actionErrorKey)}</span>
@@ -510,7 +510,7 @@ export function ProjectMembersPanel({
             </p>
           ) : (
             <ul
-              className="flex min-h-0 flex-1 flex-col overflow-y-auto rounded-[10px] border border-border"
+              className="flex min-h-0 flex-1 flex-col overflow-y-auto rounded-xl border border-border"
               data-testid="project-members-roster"
             >
               {visibleRows.map(member => {
@@ -553,7 +553,7 @@ export function ProjectMembersPanel({
                           aria-haspopup="menu"
                           aria-expanded={roleMenuOpen}
                           onClick={() => setRoleMenuFor(open => (open === member.accountId ? null : member.accountId))}
-                          className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
                         >
                           <ChevronDown className="size-3.5" aria-hidden="true" />
                         </button>
@@ -577,7 +577,7 @@ export function ProjectMembersPanel({
                             disabled={members.mutating || member.role === role}
                             onClick={() => { void confirmRoleChange(member.accountId, role) }}
                             className={cn(
-                              'flex min-h-[28px] items-center justify-between gap-[8px] rounded-[6px] px-[8px] text-left text-[12px] text-foreground transition-colors hover:bg-foreground-10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
+                              'flex min-h-[28px] items-center justify-between gap-[8px] rounded-md px-[8px] text-left text-[12px] text-foreground transition-colors hover:bg-foreground-10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
                               member.role === role && 'font-semibold text-accent',
                             )}
                           >
@@ -594,7 +594,7 @@ export function ProjectMembersPanel({
                             setRoleMenuFor(null)
                             setRemoveTarget(member.accountId)
                           }}
-                          className="mt-[2px] flex min-h-[28px] items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[12px] text-destructive transition-colors hover:bg-[var(--destructive-soft)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                          className="mt-[2px] flex min-h-[28px] items-center gap-[8px] rounded-md px-[8px] text-left text-[12px] text-destructive transition-colors hover:bg-[var(--destructive-soft)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
                         >
                           <ShieldX className="size-3.5" aria-hidden="true" />
                           {t('poo205.members.removeAction')}
@@ -676,7 +676,7 @@ export function ProjectMembersPanel({
                     : t('projectMembers.directory.empty')}
                 </p>
               ) : (
-                <ul className="flex min-h-0 flex-1 flex-col overflow-y-auto rounded-[10px] border border-border">
+                <ul className="flex min-h-0 flex-1 flex-col overflow-y-auto rounded-xl border border-border">
                   {selectableColleagues.map(colleague => {
                     const selected = selectedIds.has(colleague.accountId)
                     const selectable = rowSelectable(colleague.accountId, selected)
@@ -709,8 +709,8 @@ export function ProjectMembersPanel({
                           <span
                             aria-hidden="true"
                             className={cn(
-                              'inline-flex size-[24px] shrink-0 items-center justify-center rounded-[6px] border transition-colors',
-                              selected ? 'border-accent bg-accent text-[var(--on-accent,#fff)]' : 'border-border bg-transparent',
+                              'inline-flex size-[24px] shrink-0 items-center justify-center rounded-md border transition-colors',
+                              selected ? 'border-accent bg-accent text-accent-foreground' : 'border-border bg-transparent',
                             )}
                           >
                             {selected ? <Check className="size-3.5" /> : null}
@@ -730,7 +730,7 @@ export function ProjectMembersPanel({
                   value={selectedRole}
                   disabled={members.mutating}
                   onChange={event => setSelectedRole(event.target.value as ProjectAssignableRole)}
-                  className="h-8 min-w-0 flex-1 rounded-[8px] border border-border bg-surface px-[8px] text-[12px] text-foreground outline-none focus-visible:border-accent"
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-surface px-[8px] text-[12px] text-foreground outline-none focus-visible:border-accent"
                 >
                   {assignableRoles().map(role => (
                     <option key={role} value={role}>{t(`projectMembers.role.${role}`)}</option>

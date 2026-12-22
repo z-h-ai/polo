@@ -79,6 +79,30 @@ export function resolveProjectPromptsEscapeTarget(params: {
   return 'close-view'
 }
 
+/**
+ * POO-453 复审（BUG-048 闭环）: may the prompts view's desktop 'empty'
+ * overlay face render? The face (还没有常用提示词 + 新建) is only truthful
+ * when the directory ACTUALLY loaded and came back — the atom's `loadFailed`
+ * alone cannot tell "never loaded" from "loaded clean" (both answer
+ * `loadFailed: false` on the idle/first-paint state), so the gate also
+ * requires a non-zero `loadedAt` (projectPrompts.ts: the IDLE state carries
+ * `loadedAt: 0`; a failed refresh keeps the previous `loadedAt` and raises
+ * `loadFailed`).
+ *
+ * - loading (first paint, in-flight):       { false, 0 }    → false
+ * - load failed (retry face in the list):   { true,  any }  → false
+ * - loaded clean (真空 or non-empty):       { false, >0 }   → true
+ *
+ * Pure so the three-state contract stays unit-testable without an AppShell
+ * mount (same discipline as resolveProjectPromptsEscapeTarget).
+ */
+export function isProjectPromptsDirectoryReady(params: {
+  loadFailed: boolean
+  loadedAt: number
+}): boolean {
+  return !params.loadFailed && params.loadedAt > 0
+}
+
 /** The stable `pprompt_*` wire codes this client maps to dedicated copy —
  * anything else (and the future-code case) falls back to the generic line. */
 const PPROMPT_ERROR_KEYS: Record<string, string> = {

@@ -41,7 +41,7 @@ export function ProjectReferencesRow({ items, onOpenAsset, onOpenEntry }: Projec
         onClick={() => setExpanded(value => !value)}
         aria-expanded={expanded}
         data-testid="pc-refs-toggle"
-        className="flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         {expanded
           ? <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -63,7 +63,7 @@ export function ProjectReferencesRow({ items, onOpenAsset, onOpenEntry }: Projec
                   <button
                     type="button"
                     onClick={() => open?.(item.id, item)}
-                    className="group flex min-w-0 max-w-full items-center gap-1 rounded-[4px] px-1 py-0.5 text-left text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="group flex min-w-0 max-w-full items-center gap-1 rounded-sm px-1 py-0.5 text-left text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     data-testid={`pc-refs-item-${item.kind}-${item.id}`}
                   >
                     <span className="shrink-0">{kindLabel}</span>

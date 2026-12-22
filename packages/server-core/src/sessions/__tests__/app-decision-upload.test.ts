@@ -318,7 +318,7 @@ describe('POO-332 T4: upload decision landing (kind copy, P5 counts, toolUseId)'
 
     const pending = sm.getPendingQuestion(SESSION_ID)
     expect(pending?.appDecision?.kind).toBe('file_conflict')
-    expect(pending?.questions[0]?.question).toBe('项目文件库里已有「报告.md」，这次上传怎么处理？')
+    expect(pending?.questions[0]?.question).toBe('项目资料库里已有「报告.md」，这次上传怎么处理？')
     expect(pending?.questions[0]?.options.map(o => o.id)).toEqual([...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS])
     expect(pending?.questions[0]?.options.find(o => o.id === 'create')?.label).toBe('新建一个')
     const payload = markerPayloadOf(toolMsg.toolResult)!

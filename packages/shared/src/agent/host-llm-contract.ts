@@ -1,4 +1,5 @@
 import { parseProviderObservation, type ProviderObservationV1, type ProviderCorrelationV1 } from '../admin/provider-observation.ts'
+import type { ThinkingLevel } from './thinking-levels.ts'
 import type { BillingRuntimeAdmissionInput } from '../admin/billing-runtime-contract.ts'
 import type { BackendHostRuntimeContext } from './backend/types.ts'
 export type { BackendHostRuntimeContext }
@@ -29,7 +30,7 @@ export type HostLlmPublicResult = (
   | { status: 'no_output' | 'timed_out' | 'failed' | 'cancelled'; error: HostLlmPublicError; requestId: string; model: string; usage?: HostLlmPublicUsage }
 ) & { providerObservation?: ProviderObservationV1 }
 /** maxOutputTokens omitted resolves to the selected model's own catalog limit (per-model cap). */
-export interface HostLlmExecuteInput { model?: string; prompt: string; systemPrompt?: string; responseFormat?: 'text' | 'json_object'; maxOutputTokens?: number; timeoutMs: number; images?: string[]; signal?: AbortSignal }
+export interface HostLlmExecuteInput { model?: string; prompt: string; systemPrompt?: string; responseFormat?: 'text' | 'json_object'; maxOutputTokens?: number; timeoutMs: number; images?: string[]; signal?: AbortSignal; /** POO-435 (review R4): the EFFECTIVE level resolved main-process side (caller → policy → built-in default max); absent = old host, worker keeps its previous behavior. */ thinkingLevel?: ThinkingLevel }
 export interface HostLlmBeforeSendFacts { hostRequestId: string; model: string; transportBaseUrl: string; credentialFingerprint: string; requestBounds?: BillingRequestBounds }
 /** Server-authenticated request correlation. It stays only in Host transport memory. */
 export interface HostLlmAdmissionDecision { providerCorrelation?: ProviderCorrelationV1 }

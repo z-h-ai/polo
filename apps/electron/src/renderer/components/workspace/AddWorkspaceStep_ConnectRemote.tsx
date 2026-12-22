@@ -255,13 +255,13 @@ export function AddWorkspaceStep_ConnectRemote({
             {testState === 'testing' ? t('workspace.testing') : t('workspace.testConnection')}
           </AddWorkspaceSecondaryButton>
           {testState === 'ok' && !isFreshServer && (
-            <span className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400">
+            <span className="flex items-center gap-1 text-xs text-success-text">
               <CheckCircle className="h-3.5 w-3.5" />
               {serverVersion ? t('workspace.connectedVersion', { version: serverVersion }) : t('workspace.connected')}
             </span>
           )}
           {testState === 'ok' && isFreshServer && (
-            <span className="flex items-center gap-1 text-xs text-green-600 dark:text-green-400">
+            <span className="flex items-center gap-1 text-xs text-success-text">
               <CheckCircle className="h-3.5 w-3.5" />
               {serverVersion
                 ? t('workspace.connectedFreshServer', { version: serverVersion })
@@ -278,7 +278,7 @@ export function AddWorkspaceStep_ConnectRemote({
 
         {/* Old server warning */}
         {testState === 'ok' && !serverVersion && (
-          <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/20 text-xs text-yellow-700 dark:text-yellow-400">
+          <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-info/10 border border-info/20 text-xs text-info-text">
             <XCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
             <span>{t("workspace.olderServerWarning")}</span>
           </div>

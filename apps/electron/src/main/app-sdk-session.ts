@@ -26,7 +26,12 @@ import { createInterface } from 'node:readline'
 import { parseProviderCorrelation } from '@polo-ai/shared/admin/provider-observation'
 import { resolveBackendRuntimePaths } from '@polo-ai/shared/agent/backend/internal/runtime-resolver'
 import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-contract'
-import { getLlmConnection, type LlmConnection } from '@polo-ai/shared/config'
+import { isCallerLevelAllowed, parseThinkingPolicy, resolveEffectiveThinkingLevel, type ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+// POO-437: deep import on purpose - the sessions barrel pulls SessionManager
+// (and its whole shared-config surface) into every module graph that loads
+// this file; the tracker module alone is what the timing records need.
+import { startSdkTurnTiming, type TurnTimingExitKind } from '@polo-ai/server-core/sessions/turn-timing'
+import { getAdminThinkingPolicy, getLlmConnection, type LlmConnection } from '@polo-ai/shared/config'
 import {
   getCredentialManager,
   startInvocationCredentialProxy,
@@ -42,6 +47,7 @@ import {
 import type {
   BundledSkillSummary,
   PoloErrorCode,
+  PoloThinkingLevel,
   SessionCreateInput,
   SessionEvent,
   SessionEventEnvelope,
@@ -127,6 +133,8 @@ export interface SessionBackendCreateArgs {
   bundledSkillsDir: string | null
   enableFileSandboxTools?: boolean
   model?: string
+  /** POO-435: the caller's explicit thinking level (allowed by the policy or absent). */
+  thinkingLevel?: PoloThinkingLevel
   compactionInstructions?: string
   proxyTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
 }
@@ -221,6 +229,26 @@ function mergeSettlement(current: Settlement, next?: Settlement): Settlement {
 
 function summarizeToolContent(content: string): string {
   return content.length <= 240 ? content : `${content.slice(0, 237)}...`
+}
+
+/**
+ * POO-437: the timing facts each sandboxed session's backend factory resolves
+ * at spawn — the model id (only its family is ever recorded). The prompt path
+ * reads them to stamp the `sdk` turn-timing records; entries are removed when
+ * the session or its worker goes away, and the cap bounds a leaked session's
+ * footprint. (The session's admission fact is NOT recorded here: an SDK turn
+ * does not ride the assistant admission chain, so its records carry
+ * `billing: 'none'` and the assistant protocol dimension does not apply.)
+ */
+const sdkSessionTimingFacts = new Map<string, { modelId: string }>()
+const SDK_SESSION_TIMING_FACTS_CAP = 256
+
+function rememberSdkSessionTimingFacts(sessionId: string, facts: { modelId: string }): void {
+  if (sdkSessionTimingFacts.size >= SDK_SESSION_TIMING_FACTS_CAP && !sdkSessionTimingFacts.has(sessionId)) {
+    const oldest = sdkSessionTimingFacts.keys().next().value
+    if (oldest !== undefined) sdkSessionTimingFacts.delete(oldest)
+  }
+  sdkSessionTimingFacts.set(sessionId, facts)
 }
 
 function sessionConnectionFingerprint(connection: LlmConnection | null | undefined): string {
@@ -407,6 +435,7 @@ export class AppSdkSessionManager {
         bundledSkillsDir: loadedSkills.skillsDir,
         enableFileSandboxTools,
         ...(input.model ? { model: input.model } : {}),
+        ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
         ...(input.compaction?.instructions ? { compactionInstructions: input.compaction.instructions } : {}),
         proxyTools,
       })
@@ -488,6 +517,21 @@ export class AppSdkSessionManager {
     const turnState = { turnId, controller: turnController, cancelled: false }
     session.activeTurn = turnState
 
+    // POO-437: one timing record per SDK turn, emitted once in the `finally`
+    // below with the exit kind each branch resolves to. The model fact comes
+    // from the backend factory's spawn-time resolution; a session without
+    // recorded facts (a custom test backend) records no model family. An SDK
+    // turn does not ride the assistant admission chain (its per-step
+    // app-request bridge is a different mechanism), so the record carries
+    // `billing: 'none'` — the tracker no longer accepts an admission flag
+    // here, and the assistant v2/legacy dimension does not apply to sdk
+    // records.
+    const timingFacts = sdkSessionTimingFacts.get(sessionId)
+    const turnTiming = startSdkTurnTiming(sessionId, turnId, {
+      modelId: timingFacts?.modelId,
+    })
+    let turnTimingExit: TurnTimingExitKind = 'error'
+
     const runtimeAbort = () => {
       turnState.cancelled = true
       turnController.abort()
@@ -536,6 +580,7 @@ export class AppSdkSessionManager {
     }
 
     try {
+      turnTiming?.markChatStarting()
       const outcome = await session.backend.runTurn(
         {
           turnId,
@@ -603,6 +648,14 @@ export class AppSdkSessionManager {
             if (event.type === 'text') {
               if (event.delta) accumulatedText += event.text
               else accumulatedText = event.text
+              // POO-437: this backend's event surface (step / tool_call /
+              // tool_result / text / compaction / error) carries no
+              // thinking-activity event — POO-436's `thinking_activity:start`
+              // exists only on the desktop Pi send path, where it supplies the
+              // earlier first-activity mark. Here the first user-visible text
+              // stays the earliest observable activity, so SDK turns keep
+              // first-activity == first-text via the tracker's own fold.
+              turnTiming?.markFirstText()
               emit(event)
               return
             }
@@ -688,6 +741,7 @@ export class AppSdkSessionManager {
       const finalText = outcome.text || accumulatedText
 
       if (limitFailure) {
+        turnTimingExit = 'error'
         emit({
           type: 'failed',
           code: limitFailure.code,
@@ -710,6 +764,7 @@ export class AppSdkSessionManager {
       }
 
       if (turnState.cancelled || turnController.signal.aborted || session.disposed) {
+        turnTimingExit = 'aborted'
         emit({
           type: 'failed',
           code: 'request_cancelled',
@@ -729,6 +784,7 @@ export class AppSdkSessionManager {
       }
 
       if (outcome.errorCode || backendError) {
+        turnTimingExit = 'error'
         const code = outcome.errorCode ?? backendError!.code
         const reason = outcome.errorMessage ?? backendError?.reason ?? code
         emit({
@@ -752,6 +808,7 @@ export class AppSdkSessionManager {
       if (finalText) {
         session.messages.push({ role: 'assistant', content: finalText, at: Date.now() })
       }
+      turnTimingExit = 'complete'
       emit({ type: 'done', text: finalText, steps, toolCalls, settlement })
       return {
         status: 'completed',
@@ -762,6 +819,7 @@ export class AppSdkSessionManager {
       }
     } catch (error) {
       if (limitFailure) {
+        turnTimingExit = 'error'
         emit({
           type: 'failed',
           code: limitFailure.code,
@@ -781,6 +839,7 @@ export class AppSdkSessionManager {
         }
       }
       if (turnState.cancelled || turnController.signal.aborted || session.disposed) {
+        turnTimingExit = 'aborted'
         return {
           status: 'cancelled',
           code: 'request_cancelled',
@@ -816,6 +875,9 @@ export class AppSdkSessionManager {
         settlement,
       }
     } finally {
+      // POO-437: the turn's ONE timing record — whatever exit the branches
+      // resolved to (dedupe lives in the tracker too).
+      turnTiming?.recordExit(turnTimingExit, { steps })
       clearTimeout(turnTimer)
       session.owner.runtime.controller.signal.removeEventListener('abort', runtimeAbort)
       this.rejectPendingToolCallsForSession(sessionId, 'Turn finished')
@@ -1122,6 +1184,25 @@ export function createPiSandboxBackendFactory(
       )
     }
 
+    // POO-435: an explicitly requested thinking level must be allowed by the
+    // backend policy — creation FAILS with a stable code instead of silently
+    // downgrading. Without a caller level the effective level follows the
+    // policy (per-model → policy default), else the built-in default ('max'):
+    // the App no longer hard-codes "no thinking". The stored policy is
+    // re-parsed leniently so a corrupt value counts as "no policy".
+    const storedPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    if (args.thinkingLevel !== undefined && storedPolicy && !isCallerLevelAllowed(storedPolicy, args.thinkingLevel)) {
+      throw new AppSdkSessionError(
+        'thinking_level_not_allowed',
+        `thinking level "${args.thinkingLevel}" is not allowed by the backend thinking policy`,
+      )
+    }
+    const effectiveThinkingLevel: ThinkingLevel = resolveEffectiveThinkingLevel({
+      modelId: selectedModel,
+      callerLevel: args.thinkingLevel,
+      policy: storedPolicy,
+    })
+
     const apiKey = await resolveApiKey(conn.slug)
     if (!apiKey) {
       throw new AppSdkSessionError('host_auth_failed', 'missing LLM API credential')
@@ -1135,6 +1216,8 @@ export function createPiSandboxBackendFactory(
     }
 
     const billing = options.coordinator.createSessionBillingBridge(args.runtime)
+    // POO-437: hand the timing facts to the prompt path (see the map above).
+    rememberSdkSessionTimingFacts(args.sessionId, { modelId: selectedModel })
     const transportBaseUrl = canonicalHref.replace(/\/+$/, '')
     const customApi = conn.providerType === 'anthropic' ? 'anthropic-messages' : 'openai-completions'
     const initialConnectionFingerprint = sessionConnectionFingerprint(conn)
@@ -1445,7 +1528,9 @@ export function createPiSandboxBackendFactory(
         apiKey: proxy.capability,
         model: selectedModel,
         cwd: args.projectRootDir,
-        thinkingLevel: 'off',
+        // POO-435: the resolved effective level (policy / built-in default /
+        // allowed caller override) — no longer hard-coded 'off'.
+        thinkingLevel: effectiveThinkingLevel,
         workspaceRootPath: args.projectRootDir,
         sessionId: args.sessionId,
         sessionPath: ephemeralSessionDir,
@@ -1602,6 +1687,7 @@ export function createPiSandboxBackendFactory(
       async dispose() {
         if (disposed) return
         disposed = true
+        sdkSessionTimingFacts.delete(args.sessionId)
         sendJsonl({ type: 'shutdown' })
         if (child && !child.killed && child.exitCode === null && child.signalCode === null) {
           await new Promise<void>(resolve => {

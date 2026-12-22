@@ -337,7 +337,8 @@ function SidebarUserMenu({ config }: { config: SidebarUserMenuConfig }) {
             type="button"
             className="group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-sidebar-hover data-[state=open]:bg-sidebar-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--accent),oklch(0.50_0.18_290))] text-xs font-semibold text-white">
+            {/* POO-452 B2 (D4): 紫色渐变头像跟主题强调色走（Q7-B 派生色） */}
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-accent-foreground text-xs font-semibold">
               {initials}
             </span>
             <span className="min-w-0 flex-1">
@@ -427,8 +428,10 @@ function SidebarQuotaSection({ quota }: { quota: SidebarUserQuota }) {
         />
       </div>
       {isWarning && (
-        <div className="mt-1.5 flex items-center gap-1 text-[14px] text-info">
-          <AlertTriangle className="h-2.5 w-2.5" />
+        // D3 复审小尾巴：配额警示是文字（2.08:1 不达标）→ text-info-text；
+        // 图标显式保留裸 text-info。
+        <div className="mt-1.5 flex items-center gap-1 text-[14px] text-info-text">
+          <AlertTriangle className="h-2.5 w-2.5 text-info" />
           {t('sidebar.userMenu.quotaWarning', { percent: usagePct })}
         </div>
       )}

@@ -38,6 +38,11 @@ function normalizeCustomModels(connection: LlmConnection): Array<Record<string, 
         id,
         contextWindow: typeof model === 'string' ? undefined : model.contextWindow,
         supportsImages,
+        // POO-435 (review L1): the explicit per-model thinking family rides in
+        // the runtime signature too — it decides the reasoning/compat fields
+        // of the Pi model def, so a family-only change must drift the
+        // signature and refresh live workers instead of returning early.
+        thinkingFamily: typeof model === 'string' ? undefined : model.thinkingFamily,
       })
     })
     .sort((a, b) => String(a.id).localeCompare(String(b.id)))

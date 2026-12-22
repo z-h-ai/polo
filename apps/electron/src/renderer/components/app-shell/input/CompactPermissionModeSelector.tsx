@@ -41,17 +41,22 @@ function ModeIcon({ mode, className }: { mode: PermissionMode; className?: strin
 // Trigger chip styling per mode (matches desktop PermissionModeDropdown)
 // ============================================================================
 
-const MODE_STYLES: Record<PermissionMode, { className: string; shadowVar: string }> = {
+const MODE_STYLES: Record<PermissionMode, { className: string; textClassName: string; shadowVar: string }> = {
   safe: {
     className: 'bg-foreground/5 text-foreground/60',
+    // D3 复审小尾巴：文字色显式化（与原继承值一致，行为不变）；ask 的文字
+    // 走 text-info-text，className 里的裸色留给 pill 内图标。
+    textClassName: 'text-foreground/60',
     shadowVar: 'var(--foreground-rgb)',
   },
   ask: {
     className: 'bg-info/10 text-info',
+    textClassName: 'text-info-text',
     shadowVar: 'var(--info-rgb)',
   },
   'allow-all': {
     className: 'bg-accent/5 text-accent',
+    textClassName: 'text-accent',
     shadowVar: 'var(--accent-rgb)',
   },
 }
@@ -106,13 +111,13 @@ export function CompactPermissionModeSelector({
           type="button"
           aria-label={`${t('editPopover.label.permissionSettings')}: ${t(modeKeys.name, config.displayName)}`}
           className={cn(
-            "h-7 pl-2 pr-2.5 text-xs font-medium rounded-[6px] flex items-center gap-1.5 shadow-tinted outline-none select-none shrink-0",
+            "h-7 pl-2 pr-2.5 text-xs font-medium rounded-md flex items-center gap-1.5 shadow-tinted outline-none select-none shrink-0",
             style.className,
           )}
           style={{ '--shadow-color': style.shadowVar } as React.CSSProperties}
         >
           <ModeIcon mode={optimisticMode} className="h-3.5 w-3.5" />
-          <span>{t(modeKeys.short, config.shortName)}</span>
+          <span className={style.textClassName}>{t(modeKeys.short, config.shortName)}</span>
         </button>
       </DrawerTrigger>
 

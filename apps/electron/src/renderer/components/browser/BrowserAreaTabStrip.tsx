@@ -591,7 +591,7 @@ export function BrowserAreaTabStrip({
               data-testid={`browser-area-tab-${tab.id}`}
               data-flashing={isFlashing || undefined}
               className={cn(
-                'group relative flex h-7 min-w-0 items-center gap-1 rounded-[6px] shrink-0 touch-none',
+                'group relative flex h-7 min-w-0 items-center gap-1 rounded-md shrink-0 touch-none',
                 iconOnly ? 'px-0.5' : 'px-1.5',
                 // Truncated tabs are capped to the equal budget; clip the
                 // (shrunk) title instead of painting over the neighbor (r2 R6).
@@ -664,7 +664,7 @@ export function BrowserAreaTabStrip({
                 <button
                   type="button"
                   className={cn(
-                    'flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px]',
+                    'flex h-4 w-4 shrink-0 items-center justify-center rounded-sm',
                     'text-muted-foreground/60 hover:text-foreground hover:bg-foreground/[0.06]',
                     'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                     'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
@@ -851,7 +851,7 @@ function AgentBadge({ operating, supported, mode, sessionId, compact = false, on
             data-variant="pill"
             title={menuTitle}
             className={cn(
-              'flex h-4 shrink-0 items-center gap-0.5 rounded-[4px] px-1',
+              'flex h-4 shrink-0 items-center gap-0.5 rounded-sm px-1',
               'text-[11px] font-medium leading-none',
               'bg-primary/15 text-primary hover:bg-primary/25',
               'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',

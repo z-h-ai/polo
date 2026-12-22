@@ -136,9 +136,9 @@ function WizardStepFallback({ onContinue }: { onContinue: () => void }) {
   return (
     <section
       data-testid="onboarding-step-fallback"
-      className="flex w-full max-w-[420px] flex-col items-center rounded-[20px] border border-border bg-surface p-[30px] text-center shadow-modal-small"
+      className="flex w-full max-w-[420px] flex-col items-center rounded-2xl border border-border bg-surface p-[30px] text-center"
     >
-      <span className="grid size-[40px] flex-none place-items-center rounded-[10px] bg-foreground text-[18px] font-extrabold text-background" aria-hidden="true">
+      <span className="grid size-[40px] flex-none place-items-center rounded-xl bg-foreground text-[18px] font-extrabold text-background" aria-hidden="true">
         P
       </span>
       <h1 className="mt-[14px] m-0 text-[20px] font-bold tracking-[-0.03em] text-foreground">
@@ -151,7 +151,7 @@ function WizardStepFallback({ onContinue }: { onContinue: () => void }) {
         type="button"
         data-testid="onboarding-step-fallback-continue"
         onClick={onContinue}
-        className="mt-[20px] inline-flex min-h-[40px] w-full items-center justify-center rounded-[8px] border border-accent bg-accent px-[12px] text-[14px] font-medium text-white transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_86%,black)] client-material-control"
+        className="mt-[20px] inline-flex min-h-[40px] w-full items-center justify-center rounded-lg border border-accent bg-accent px-[12px] text-[14px] font-medium text-white transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_86%,black)] client-material-control"
       >
         {t("onboarding.stepFallback.continue")}
       </button>

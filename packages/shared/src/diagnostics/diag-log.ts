@@ -21,7 +21,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { dirname, join } from 'node:path';
 import { CONFIG_DIR } from '../config/paths.ts';
 import { setAdminRequestObserver, type AdminRequestFailureObservation } from '../admin/client.ts';
-import { CLIENT_ERRORS_PATH } from '../admin/types.ts';
+import { CLIENT_ERRORS_PATH, CLIENT_TIMINGS_PATH } from '../admin/types.ts';
 import { coerceDiagField, type DiagFieldValue } from './sanitize.ts';
 import { recordRecentAdminFailure } from './recent-failures.ts';
 
@@ -160,7 +160,177 @@ const EVENT_FIELDS = {
   // code (ENOTDIR, EACCES, …) produced by the entry's pure extractor — the
   // raw message never crosses the handoff.
   compile_cache_status: ['status', 'dir', 'reason'],
+  // POO-437: one timing record per conversation turn, written at the turn's
+  // terminal exit (complete / aborted / error). Durations, counts and enum
+  // values ONLY — never a prompt, a reply, a token, a file name or a path
+  // (the whole record is discarded when any field fails
+  // `normalizeTurnTimingRecord` below). One record per turn is the sample:
+  // this family is deliberately NOT in COALESCE_KEY_FIELDS, so the
+  // coalescing gate never folds, samples or budgets it away.
+  // Timing baseline (contract note): the clock starts AFTER the turn is
+  // committed (the message is persisted and flushed), not at the literal
+  // "send" click — a cold session's lazy agent load is part of the measured
+  // window. `retries` is currently always 0 (pi's automatic retries do not
+  // cross the event adapter yet) and an app-SDK record's `httpErrors` is
+  // currently always 0 (the sandboxed backend does not surface them).
+  turn_timing: [
+    'v', 'appVersion', 'platform', 'sessionKind', 'billing', 'newSession', 'modelFamily', 'stopReason',
+    'sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs',
+    'totalMs', 'steps', 'retries', 'httpErrors',
+  ],
+  // POO-437 review: the server accepted the batch but refused some records —
+  // counts ONLY (never the refused records themselves). Mergeable, never
+  // retried: this is the client-side visibility of a client/admin contract
+  // drift (the whole batch silently vanishing from the aggregates).
+  timing_upload_rejected: ['accepted', 'rejected'],
+  // POO-438: whether a managed-desktop send's agent started on the prewarmed
+  // assistant subprocess (`adopted: true`) or fell back to a fresh spawn
+  // (`adopted: false`). Boolean only — no paths, no fingerprints. Final
+  // arbitration: `reason` is a FIXED machine token for a refusal or fallback,
+  // declared by PiAgent's AgentWarmAdoptedReason — unauthorized |
+  // custom_endpoint | bedrock | no_warm_child | fingerprint_mismatch |
+  // handshake_failed. A true adoption carries no `reason` field at all.
+  agent_warm_adopted: ['adopted', 'reason'],
 } as const;
+
+/**
+ * POO-437 — the `turn_timing` record vocabulary and validator.
+ *
+ * The record answers "where did the time between send and the first
+ * character go" per client version and billing protocol. Its privacy posture
+ * is the whole design: every field is a number or one of the enums below —
+ * there is no free-text field at all, and `normalizeTurnTimingRecord`
+ * discards the WHOLE record when any field is missing, unknown, out of range
+ * or off-vocabulary (fail closed, never partially send).
+ */
+
+/** Wire contract version; bumped only when the field set changes. */
+export const TURN_TIMING_VERSION = 1 as const;
+
+/** Where the turn ran. `desktop` = the SessionManager send path, `sdk` = an app-SDK session. */
+export const TURN_TIMING_SESSION_KINDS = ['desktop', 'sdk'] as const;
+/** The billing protocol this turn rode (`none` = no admission chain at all). */
+export const TURN_TIMING_BILLING_PROTOCOLS = ['none', 'legacy', 'v2'] as const;
+/** Coarse model family; the model id itself never leaves the machine. */
+export const TURN_TIMING_MODEL_FAMILIES = ['deepseek', 'glm', 'unknown'] as const;
+/**
+ * Why the turn ended, in pi's stop-reason vocabulary at turn granularity.
+ * The desktop send path derives end_turn / tool_use / aborted / error from
+ * the event stream (a loop that ends right after a tool boundary is
+ * `tool_use`; `SessionManager` maps the two-class stream to this set).
+ * `unknown` covers an exit that carries no stop information; no current
+ * code path produces it.
+ */
+export const TURN_TIMING_STOP_REASONS = ['end_turn', 'tool_use', 'aborted', 'error', 'unknown'] as const;
+
+export type TurnTimingSessionKind = (typeof TURN_TIMING_SESSION_KINDS)[number];
+export type TurnTimingBilling = (typeof TURN_TIMING_BILLING_PROTOCOLS)[number];
+export type TurnTimingModelFamily = (typeof TURN_TIMING_MODEL_FAMILIES)[number];
+export type TurnTimingStopReason = (typeof TURN_TIMING_STOP_REASONS)[number];
+
+/** Same segment vocabulary the `x-polo-client` identity header validates. */
+const TURN_TIMING_APP_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+/**
+ * `<os>-<arch>` (e.g. `darwin-arm64`) — EXACTLY the contract's
+ * `identifierPattern` (packages/shared/src/admin/__fixtures__/
+ * client-timings-contract.v1.json): one pattern, one source of truth, so the
+ * admin's SAFE_IDENTIFIER_PATTERN can never disagree with this validator.
+ * The historical `darwin/arm64` shape is rejected — the backend's parser
+ * never accepted it.
+ */
+const TURN_TIMING_PLATFORM_PATTERN = /^[A-Za-z0-9._+-]{1,64}$/;
+/**
+ * Field bounds come from the contract file (see the contract-consistency
+ * test): durations are bounded at one day, steps at 1000, the failure counts
+ * at 50 — the backend refuses anything beyond these, and a record this
+ * client accepts but the backend rejects would be silently lost anyway
+ * (worse: it would burn the hourly budget). Anything off-bounds is dropped
+ * HERE, before the record can consume quota.
+ */
+const TURN_TIMING_MAX_DURATION_MS = 86_400_000;
+const TURN_TIMING_MAX_STEPS = 1_000;
+const TURN_TIMING_MAX_FAILURES = 50;
+
+export interface TurnTimingRecord {
+  v: typeof TURN_TIMING_VERSION;
+  appVersion: string;
+  platform: string;
+  sessionKind: TurnTimingSessionKind;
+  billing: TurnTimingBilling;
+  newSession: boolean;
+  modelFamily: TurnTimingModelFamily;
+  stopReason: TurnTimingStopReason;
+  /**
+   * Phase durations. `null` means the phase was NOT reached before the turn
+   * ended (the backend aggregates only non-null values) — the exit moment is
+   * never substituted for a phase the turn never got to. `totalMs` is always
+   * a number.
+   */
+  sendToAgentReadyMs: number | null;
+  agentReadyToChatStartingMs: number | null;
+  chatStartingToFirstActivityMs: number | null;
+  chatStartingToFirstTextMs: number | null;
+  totalMs: number;
+  steps: number;
+  retries: number;
+  httpErrors: number;
+}
+
+/** The exact key set of `TurnTimingRecord`, used for the fail-closed key check. */
+const TURN_TIMING_KEYS: ReadonlySet<string> = new Set([
+  'v', 'appVersion', 'platform', 'sessionKind', 'billing', 'newSession', 'modelFamily', 'stopReason',
+  'sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs',
+  'totalMs', 'steps', 'retries', 'httpErrors',
+]);
+
+function isTurnTimingEnum<T extends string>(value: unknown, vocabulary: readonly T[]): value is T {
+  return typeof value === 'string' && (vocabulary as readonly string[]).includes(value);
+}
+
+function isTurnTimingCount(value: unknown, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max;
+}
+
+function isTurnTimingDuration(value: unknown): value is number {
+  return isTurnTimingCount(value, TURN_TIMING_MAX_DURATION_MS);
+}
+
+/**
+ * Validate one turn-timing record against the contract. Returns the record
+ * as-is when every field is legal, and `null` — never a partial record —
+ * when anything is off: a missing field, an unknown field, a non-integer or
+ * negative duration, an out-of-vocabulary enum, or a string field that is
+ * not a bounded identifier/enum value. The four phase fields may also be
+ * `null` (the phase was not reached); `totalMs` may not. This is the ONLY
+ * shape that may be written to the diagnostic log or queued for upload.
+ */
+export function normalizeTurnTimingRecord(input: unknown): TurnTimingRecord | null {
+  if (typeof input !== 'object' || input === null) return null;
+  const record = input as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!TURN_TIMING_KEYS.has(key)) return null;
+  }
+  if (record.v !== TURN_TIMING_VERSION) return null;
+  if (typeof record.appVersion !== 'string' || !TURN_TIMING_APP_VERSION_PATTERN.test(record.appVersion)) return null;
+  if (typeof record.platform !== 'string' || !TURN_TIMING_PLATFORM_PATTERN.test(record.platform)) return null;
+  if (!isTurnTimingEnum(record.sessionKind, TURN_TIMING_SESSION_KINDS)) return null;
+  if (!isTurnTimingEnum(record.billing, TURN_TIMING_BILLING_PROTOCOLS)) return null;
+  if (typeof record.newSession !== 'boolean') return null;
+  if (!isTurnTimingEnum(record.modelFamily, TURN_TIMING_MODEL_FAMILIES)) return null;
+  if (!isTurnTimingEnum(record.stopReason, TURN_TIMING_STOP_REASONS)) return null;
+  // The phase fields are nullable: `null` is "not reached", a number must be
+  // a bounded duration. `totalMs` is never null.
+  for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs'] as const) {
+    const value = record[field];
+    if (value !== null && !isTurnTimingDuration(value)) return null;
+  }
+  if (!isTurnTimingDuration(record.totalMs)) return null;
+  if (!isTurnTimingCount(record.steps, TURN_TIMING_MAX_STEPS)) return null;
+  for (const field of ['retries', 'httpErrors'] as const) {
+    if (!isTurnTimingCount(record[field], TURN_TIMING_MAX_FAILURES)) return null;
+  }
+  return record as unknown as TurnTimingRecord;
+}
 
 /**
  * POO-255: which event families fold, and which fields decide "same failure
@@ -196,6 +366,11 @@ export const COALESCE_KEY_FIELDS = {
   // gate at all (COALESCE_SUCCESS_ONLY_FAMILIES below), so `ok` is the only
   // key field and the failures keep their verbatim errorCode lines.
   credential_proxy_admission: ['ok'],
+  // POO-437: one counts-only line per refused timings batch — consecutive
+  // refusals of the same shape fold (the drift is visible without flooding
+  // the tail). The counts are the signature: a different (accepted,
+  // rejected) split keeps its own bucket.
+  timing_upload_rejected: ['accepted', 'rejected'],
 } as const;
 
 /**
@@ -268,7 +443,9 @@ export type DiagEventInput = {
 export interface DiagLogRecord {
   ts: string;
   event: DiagEventName;
-  [field: string]: string | number | boolean | readonly string[] | undefined;
+  // `null` is a value here (POO-437: the timing record's four nullable phase
+  // keys land verbatim — "not reached" must stay distinguishable from absent).
+  [field: string]: string | number | boolean | readonly string[] | null | undefined;
 }
 
 export type DiagPrevRunExit = 'first_run' | 'clean' | 'abnormal';
@@ -388,6 +565,13 @@ function recordAdminRequestFailure(observation: AdminRequestFailureObservation):
     // batch, so the generic `admin_request_failed` record would only
     // duplicate it.
     if (observation.method.toUpperCase() === 'POST' && observation.pathTemplate === CLIENT_ERRORS_PATH) return;
+    // POO-437 review: the timing upload rides the same failure observer as
+    // every admin request, but it is background statistics traffic, not "the
+    // request that went wrong for the user" — offline it would emit one
+    // record per turn and evict real failures from the 50-entry ring. The
+    // sink stays silent on its failures by design (drop, never retry), so
+    // like the client-error mirror's POSTs it is excluded wholesale.
+    if (observation.method.toUpperCase() === 'POST' && observation.pathTemplate === CLIENT_TIMINGS_PATH) return;
     recordRecentAdminFailure(observation);
     writeDiagEvent({ event: 'admin_request_failed', ...observation });
   } catch {

@@ -1,6 +1,7 @@
 import { formatDistanceToNowStrict } from "date-fns"
 import type { Locale } from "date-fns"
 import { Flag, ShieldAlert, MessageCircleQuestionMark } from "lucide-react"
+import { useTranslation } from "react-i18next"
 import { useActionLabel } from "@/actions"
 import { cn } from "@/lib/utils"
 import { rendererPerf } from "@/lib/perf"
@@ -24,11 +25,11 @@ import { extractLabelId } from "@polo-ai/shared/labels"
 const PLATFORM_PILL: Record<'telegram' | 'whatsapp', { label: string; colorClass: string }> = {
   telegram: {
     label: 'Telegram',
-    colorClass: 'bg-sky-500/10 text-sky-600 dark:bg-sky-400/15 dark:text-sky-300',
+    colorClass: 'bg-sky-500/10 text-sky-600 dark:bg-sky-400/15 dark:text-sky-300', // uio3-exempt: Telegram 平台品牌色（D3 永久豁免）
   },
   whatsapp: {
     label: 'WhatsApp',
-    colorClass: 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300',
+    colorClass: 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300', // uio3-exempt: WhatsApp 平台品牌色（D3 永久豁免）
   },
 }
 
@@ -55,6 +56,7 @@ export function SessionItem({
   onRangeSelect,
 }: SessionItemProps) {
   const ctx = useSessionListContext()
+  const { t } = useTranslation()
   const { workspaces, isCompactMode } = useAppShellContext()
   const hasRemoteWorkspaces = workspaces?.some(w => w.remoteServer) ?? false
   const { hotkey: nextHotkey } = useActionLabel('chat.nextSearchMatch')
@@ -215,7 +217,8 @@ export function SessionItem({
                   key={binding.id}
                   variant="text"
                   colorClass={pill.colorClass}
-                  tooltip={`Connected to ${pill.label}`}
+                  /* POO-452 B2 (D6): 写死英文提示接 i18n（BUG-035） */
+                  tooltip={t('session.connectedTo', { platform: pill.label })}
                 >
                   {pill.label}
                 </EntityListBadge>
@@ -229,13 +232,14 @@ export function SessionItem({
           className={cn(
             "inline-flex items-center justify-center min-w-[24px] px-1 py-0.5 rounded-md text-[14px] font-medium tabular-nums leading-tight whitespace-nowrap shadow-tinted",
             isSelected
-              ? "bg-yellow-300/50 border border-yellow-500 text-yellow-900"
-              : "bg-yellow-300/10 border border-yellow-600/20 text-yellow-800"
+              ? "bg-yellow-300/50 border border-yellow-500 text-yellow-900" // uio3-exempt: 搜索高亮黄（b2 D4 遗留）
+              : "bg-yellow-300/10 border border-yellow-600/20 text-yellow-800" // uio3-exempt: 搜索高亮黄（b2 D4 遗留）
           )}
           style={{
             '--shadow-color': isSelected ? '234, 179, 8' : '133, 77, 14',
           } as React.CSSProperties}
-          title={`Matches found (${nextHotkey} next, ${prevHotkey} prev)`}
+          /* POO-452 B2 (D6): 写死英文提示接 i18n（BUG-035） */
+          title={t('session.matchesFoundHint', { next: nextHotkey, prev: prevHotkey })}
         >
           {chatMatchCount}
         </span>
