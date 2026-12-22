@@ -336,3 +336,21 @@ web/pptx 分发）落地后，本 harness 只改 harness 侧（场景 + 装配 +
   对齐仓库既有 build-time define 纪律烘入平台（build.mjs `rendererDefine`）
   绕开；产品侧建议 apps/electron vite.config.ts 补 define 或改走 preload
   暴露的平台标记。
+
+## 10. F-C 终版 HEAD 重采（2026-12-22，POO-450 第三轮审查）
+
+复审指出 §9 的三连绿 build 均含 57d94dbe0（该提交在集成线已被 revert，
+33d7e5ced），UEV-11 的取证需在最终 HEAD 重采。POO-450 F-A/F-B 修复落地后
+（sourceRef=`2a9a1d3de`，与 `git rev-parse HEAD` 一致），产品通路未动（⌘F
+路由在 Main 侧 `attachHostShortcutListener`），UEV-11 与 REPRO 回归重跑：
+
+| 场景 | 结果 | run id | 备注 |
+|---|---|---|---|
+| UEV-11 | PASS 1/1 | `run-20261222-090444-59709` | 宿主窗口 PPT 页签 ⌘F → office 搜索面板开 + 聚焦 + 收尾关；`failures: 0, orphan checks: 0` |
+| REPRO（6 条零残留门禁） | PASS 6/6 | `run-20261222-090534-67178` | 含 P5 非受控菜单路径；`failures: 0, orphan checks: 0, cleanup errors: 0` |
+
+证据根 `/tmp/poo449-pane-view-a6d9156c/evidence/`（UEV-11 的键盘/焦点取证
+沿用 §9 同名文件名落在新 run 目录；REPRO 六条 check 的前后 capture 齐）。
+两个 run 的 `runtime.json` `sourceRef` 均为 `2a9a1d3de60a99a9856a1766371a4d2b55bfeb9a`。
+UEV-11 状态维持 **implemented**；57d94dbe0 已 revert 的前提下 ⌘F 通路由
+Main 侧拦截照常服务（§9.2 的观察不变），产品代码本轮零改动。
