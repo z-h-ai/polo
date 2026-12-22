@@ -26,8 +26,9 @@
  * the project tab its own — this view never mounts over a gate.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import { toast } from 'sonner'
 import { Loader2 } from 'lucide-react'
 import {
@@ -38,7 +39,10 @@ import {
 } from '@polo-ai/ui'
 import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils/image-transcode'
 import { useOptionalTheme } from '@/context/ThemeContext'
+import { viewerFindRequestAtomFamily } from '@/atoms/viewer-find'
 import { createChatLinkOpener } from '@/lib/chat-link-routing'
+import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
+import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
 import { FileOsActionButtons } from './FileOsActionButtons'
 
 /**
@@ -97,14 +101,36 @@ export interface OfficeDocumentViewProps {
   sizeBytes?: number | null
   /** The conversation links belong to (absent → links open externally). */
   sessionId?: string
+  /**
+   * POO-449 U6b (UEV-11): the hosting tab's id — the ⌘F nudge channel
+   * (`viewerFindRequestAtomFamily`) is keyed per tab; the nonce rides down to
+   * the pptx viewer's search panel. Absent (the no-session overlay) → no find
+   * receiver.
+   */
+  tabId?: string
+  /**
+   * Review P1-2 (UEV-15): the sidebar host has no traffic lights over the
+   * content — the viewer header drops the left spacer and protects its right
+   * actions at narrow widths. The popout window keeps the default chrome.
+   */
+  embedded?: boolean
   /** The header close mapping — the tab passes closeTab, the overlay its own. */
   onClose: () => void
 }
 
-export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, onClose }: OfficeDocumentViewProps) {
+export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, embedded, onClose }: OfficeDocumentViewProps) {
   const { t } = useTranslation()
   const platform = usePlatform()
   const isDark = useOptionalTheme()?.isDark ?? false
+  // POO-450 (U9): the quiet 「助手改了 N 处」 header marker + the content
+  // revision the AI-edit/undo bumps — both ride the optional editor context
+  // (absent outside a FileEditorHost; the viewer behaves as before).
+  const editor = useOptionalFileEditorContext()
+  const contentRevision = editor?.snapshot?.contentRevision ?? 0
+  // POO-449 U6b (UEV-11): the tab's ⌘F request counter (U3's family). The
+  // '' family atom only exists so the hook is unconditional; without a tab id
+  // the nonce never reaches the viewer.
+  const findNonceValue = useAtomValue(viewerFindRequestAtomFamily(tabId ?? ''))
   const openLink = useCallback(
     (url: string) => {
       // The url branch of the unified open entry — document links already
@@ -129,6 +155,21 @@ export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, onClose }
   })
   const [bytes, setBytes] = useState<Uint8Array | null>(null)
   const [text, setText] = useState<string | null>(null)
+
+  // POO-450 (U9): an assistant edit (or an undo) wrote the file OUTSIDE the
+  // viewer's own read — re-read the bytes in place so the rendered document
+  // and the change marks reflect the new content (POO-449's reloadToken
+  // semantics: same file, content refresh, viewer state restored by the
+  // providers above). The revision the mount STARTS with is skipped — the
+  // initial read below covers it.
+  const revisionSeenRef = useRef(contentRevision)
+  useEffect(() => {
+    if (contentRevision === revisionSeenRef.current) return
+    revisionSeenRef.current = contentRevision
+    setPhase((current) => (current === 'cannot-preview' ? current : 'loading'))
+    setBytes(null)
+    setText(null)
+  }, [contentRevision])
 
   // Bytes via the SAME read path as PDF (readFileBinary)…
   useEffect(() => {
@@ -198,6 +239,14 @@ export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, onClose }
           onClose={onClose}
           onOpenLink={openLink}
           onRenderFailed={() => setPhase('text')}
+          // POO-449 U6b: the ⌘F nudge rides the tab's family atom — only a
+          // real tab id opens the pptx search panel.
+          findNonce={tabId ? findNonceValue : undefined}
+          // POO-450 (U9): the quiet 「助手改了 N 处」 marker (nothing when the
+          // file has no active assistant changes).
+          headerExtra={<AiQuietMarker />}
+          // POO-449 review P1-2: the sidebar host drops the traffic-light spacer.
+          embedded={embedded}
         />
       )
 }

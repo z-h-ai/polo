@@ -3,6 +3,10 @@ import { useTranslation } from "react-i18next"
 import { Command as CommandPrimitive } from 'cmdk'
 import { Check, Minimize2, NotebookPen } from 'lucide-react'
 import { Icon_Folder } from '@polo-ai/ui'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { cn } from '@/lib/utils'
 import { filterBySearchQuery } from '@polo-ai/shared/search'
 import { usePinyinMatcherRefresh } from '@/hooks/usePinyinMatcherRefresh'
@@ -461,6 +465,9 @@ export function InlineSlashCommand({
   const listRef = React.useRef<HTMLDivElement>(null)
   const { t } = useTranslation()
   const [selectedIndex, setSelectedIndex] = React.useState(0)
+  // POO-449 U2: the caret panel portals to body (ViewportPortal) — the
+  // surface owner closes it through the host's own open contract.
+  useRegisterBodyLayer(open, () => onOpenChange(false), 'SlashCommandMenu')
   // POO-414 review fix: fallback preload retry while the panel is open; the
   // internal bump re-renders and filterSections recomputes with the pinyin
   // tiers once the module lands mid-typing.

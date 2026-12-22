@@ -81,6 +81,8 @@ import { CompactSourceSelector } from '@/components/ui/CompactSourceSelector'
 import { CompactWorkingDirectorySelector } from '@/components/ui/CompactWorkingDirectorySelector'
 import { FreeFormInputContextBadge } from './FreeFormInputContextBadge'
 import { ElementReferenceChips } from '@/components/chat/ElementReferenceChips'
+import { FileSelectionReferenceChips } from '@/components/file-editor/FileSelectionReferenceChips'
+import type { FileSelectionReference } from '@polo-ai/shared/protocol'
 import type { FileAttachment, LoadedSource, LoadedSkill } from '../../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
 import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
@@ -243,6 +245,8 @@ export interface FreeFormInputProps {
     elementReferences?: WebElementReference[],
   /** POO-196: picked project-asset mentions attached to this send. */
   projectAssetRefs?: ProjectAssetMentionDraft[],
+  /** POO-450: captured file-selection reference snapshots attached to this send. */
+  fileSelectionReferences?: FileSelectionReference[],
   ) => void
   /**
    * POO-196 UB2 (U11): the synchronous send-admission gate. Called FIRST in
@@ -289,6 +293,10 @@ export interface FreeFormInputProps {
   elementReferencesValue?: WebElementReference[]
   /** Callback when a draft reference is removed by the user (send clears the rest). */
   onElementReferencesChange?: (references: WebElementReference[]) => void
+  /** POO-450: file-selection reference snapshots queued for this session's composer. */
+  fileSelectionRefsValue?: FileSelectionReference[]
+  /** Callback when a draft file-selection reference is removed (send clears the rest). */
+  onFileSelectionRefsChange?: (references: FileSelectionReference[]) => void
   /**
    * POO-196: @ project-asset mention surface — wired ONLY in project sessions
    * (enterprise space + session bound to the committed space). Absent = the
@@ -460,6 +468,8 @@ export function FreeFormInput({
   onAttachmentsChange,
   elementReferencesValue,
   onElementReferencesChange,
+  fileSelectionRefsValue,
+  onFileSelectionRefsChange,
   projectAssetMention,
   projectAssetRefsValue,
   onProjectAssetRefsChange,
@@ -736,6 +746,8 @@ export function FreeFormInput({
   // closure; the draft itself is read through the prop in handleSubmit).
   const onElementReferencesChangeRef = React.useRef(onElementReferencesChange)
   onElementReferencesChangeRef.current = onElementReferencesChange
+  const onFileSelectionRefsChangeRef = React.useRef(onFileSelectionRefsChange)
+  onFileSelectionRefsChangeRef.current = onFileSelectionRefsChange
 
   // Seed from parent when `attachmentsValue` changes (e.g., switching sessions).
   // `skipPersistRef` tells the save effect below that the next `attachments` change
@@ -1815,12 +1827,16 @@ export function FreeFormInput({
     // POO-196: picked project-asset mentions ride with THIS send; an empty
     // queue sends nothing (the send chain accepts an omission).
     const projectAssetSnapshot = projectAssetRefsValue
+
+    // POO-450: captured file-selection references ride with THIS send.
+    const fileSelectionSnapshot = fileSelectionRefsValue
     onSubmit(
       input.trim(),
       attachmentSnapshot.length > 0 ? attachmentSnapshot : undefined,
       mentions.skills.length > 0 ? mentions.skills : undefined,
       elementSnapshot && elementSnapshot.length > 0 ? elementSnapshot : undefined,
-      projectAssetSnapshot && projectAssetSnapshot.length > 0 ? projectAssetSnapshot : undefined
+      projectAssetSnapshot && projectAssetSnapshot.length > 0 ? projectAssetSnapshot : undefined,
+      fileSelectionSnapshot && fileSelectionSnapshot.length > 0 ? fileSelectionSnapshot : undefined
     )
     setInput('')
     setAttachments([])
@@ -1829,6 +1845,7 @@ export function FreeFormInput({
     // submission has been handed off (App clears its mirror on failure paths).
     onElementReferencesChangeRef.current?.([])
     onProjectAssetRefsChangeRef.current?.([])
+    onFileSelectionRefsChangeRef.current?.([])
     // Clear draft immediately (cancel any pending debounced sync)
     if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current)
     onInputChange?.('')
@@ -1841,7 +1858,7 @@ export function FreeFormInput({
     })
 
     return true
-  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue])
+  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue])
 
   // Listen for craft:submit-input events (simulate pressing the Send button)
   React.useEffect(() => {
@@ -2466,6 +2483,23 @@ export function FreeFormInput({
               onRemove={(assetId) => {
                 onProjectAssetRefsChangeRef.current?.(
                   (projectAssetRefsValue ?? []).filter((r) => r.assetId !== assetId),
+                )
+              }}
+            />
+          </div>
+        )}
+
+        {/* POO-450 (U8): captured file-selection references queued for the
+            next send (the mini input's handoff lands here). Removable one by
+            one; the user's typed text is never touched. */}
+        {fileSelectionRefsValue && fileSelectionRefsValue.length > 0 && (
+          <div className="px-3 pt-2.5">
+            <FileSelectionReferenceChips
+              mode="draft"
+              references={fileSelectionRefsValue}
+              onRemove={(id) => {
+                onFileSelectionRefsChangeRef.current?.(
+                  (fileSelectionRefsValue ?? []).filter((r) => r.id !== id),
                 )
               }}
             />

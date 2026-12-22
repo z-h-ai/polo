@@ -1,5 +1,9 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { cn } from '@/lib/utils'
 import { FadingText } from '@/components/ui/fading-text'
 import { SkillAvatar } from '@/components/ui/skill-avatar'
@@ -288,6 +292,9 @@ export function InlineMentionMenu({
   const menuRef = React.useRef<HTMLDivElement>(null)
   const listRef = React.useRef<HTMLDivElement>(null)
   const [selectedIndex, setSelectedIndex] = React.useState(0)
+  // POO-449 U2: the caret float portals to body (ViewportPortal) — the
+  // surface owner closes it through the host's own open contract.
+  useRegisterBodyLayer(open, () => onOpenChange(false), 'MentionMenu')
   const filteredSections = filterSections(sections, filter)
   const flatItems = flattenItems(filteredSections)
 

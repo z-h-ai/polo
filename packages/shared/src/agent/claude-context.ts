@@ -107,6 +107,13 @@ export interface ClaudeContextOptions {
    */
   getProjectContext?: () => import('@polo-ai/session-tools-core').ProjectContextFacade | null;
   /**
+   * POO-450 (U6): per-call re-authorized file-edit facade factory. Read by
+   * the edit_file_at / open_file_in_sidebar handlers AT TOOL-CALL TIME —
+   * a null/absent factory fails the tools closed. Optional: hosts without
+   * the file-editor bridge omit it.
+   */
+  getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
+  /**
    * POO-361: invoked when a session tool rejects its arguments (strict
    * validation after UI-metadata stripping). Observability only — the handler
    * still returns the readable error to the model itself. Optional: hosts
@@ -138,7 +145,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, onArgsRejected } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -270,6 +277,7 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     workspacePath,
     getTurnGeneration,
     getProjectContext,
+    ...(getFileEditAt ? { getFileEditAt } : {}),
     onArgsRejected,
     get sourcesPath() { return join(workspacePath, 'sources'); },
     get skillsPath() { return join(workspacePath, 'skills'); },

@@ -54,23 +54,25 @@ describe('fileTabPathFromUrl — the renderer-side mirror of the Main URL shape'
 })
 
 describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review m12)', () => {
-  it('a rendered document gets upload-to-project first, the OS trio, then view source', () => {
+  it('a rendered document gets upload-to-project first, the OS trio, view source, then POO-450 历史版本 LAST', () => {
     // POO-367 Q3-B: 「上传到项目文件」 FIRST on local file tabs (顶栏零新增图标);
-    // POO-304 (D11): the local-file trio, view source AFTER them (FP-22).
+    // POO-304 (D11): the local-file trio, view source AFTER them (FP-22);
+    // POO-450 (U11): 「历史版本」 at the very end (local/session files only).
     const items = fileTabActionMenuItems({ url: 'polo-file://local/tmp/a.html' })
-    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path', 'view-source'])
+    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path', 'view-source', 'history-versions'])
     expect(items.map(i => i.i18nKey)).toEqual([
       'projectContext.saveToProject.entryMenu',
       'browserArea.file.openWithDefaultApp',
       'browserArea.file.revealInFolder',
       'browserArea.file.copyPath',
       'browserPane.sidebar.viewSource',
+      'fileEditor.history.title',
     ])
   })
 
-  it('a viewer tab gets the upload item first and has no view source (its content IS the source)', () => {
+  it('a viewer tab gets the upload item first, has no view source (its content IS the source), and ends with 历史版本', () => {
     const items = fileTabActionMenuItems({ url: '/tmp/notes.txt' })
-    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path'])
+    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path', 'history-versions'])
   })
 
   it('the reveal item is marked for fileManager interpolation', () => {
@@ -78,9 +80,10 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
     expect(items.find(i => i.id === 'reveal-in-folder')?.fileManagerInterpolated).toBe(true)
   })
 
-  it('a BOUND project file offers the files-page jump first, then the OS trio (FP-22 order)', () => {
+  it('a BOUND project file offers the files-page jump first, then the OS trio (FP-22 order) — no 历史版本 (裁决 3: project tabs never show local history)', () => {
     const items = fileTabActionMenuItems({ url: '/tmp/cache/需求说明.md', file: { state: 'project', assetId: 'as-1', version: 2, refVersion: 1 } })
     expect(items.map(i => i.id)).toEqual(['show-in-files-page', 'open-default-app', 'reveal-in-folder', 'copy-path'])
+    expect(items.find(i => i.id === 'history-versions')).toBeUndefined()
   })
 
   it('an UNBOUND project file offers only the files-page jump (no local copy yet)', () => {

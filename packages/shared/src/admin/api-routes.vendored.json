@@ -2816,6 +2816,19 @@
       ]
     },
     {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/edit-lease",
+      "methods": [
+        "DELETE",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/edit-lease/renew",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/project-context/[productSpaceId]/assets/[assetId]/index-retry",
       "methods": [
         "POST"

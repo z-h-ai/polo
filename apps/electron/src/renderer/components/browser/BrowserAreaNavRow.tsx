@@ -59,10 +59,10 @@ import { useTranslation } from 'react-i18next'
 import { useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
 import { BrowserControls, SimpleDropdown, SimpleDropdownItem, usePlatform } from '@polo-ai/ui'
-import { Bookmark, Code, Copy, ExternalLink, Files, FolderOpen, Globe, Loader2, MessageSquare, MoreHorizontal, MousePointerClick, Pin, RotateCw, Upload } from 'lucide-react'
+import { Bookmark, Code, Copy, ExternalLink, Files, FolderOpen, Globe, History, Loader2, MessageSquare, MoreHorizontal, MousePointerClick, Pin, RotateCw, Upload } from 'lucide-react'
 import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
-import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
+import { fileTabHistoryPanelAtomFamily, fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { getFileManagerName } from '@/lib/platform'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { getSaveToProjectBridge } from '@/components/project-context/useProjectFileUpload'
@@ -81,6 +81,7 @@ const MENU_ITEM_ICONS: Record<FileTabMenuItemId, typeof Code> = {
   'show-in-files-page': Files,
   'show-in-facts-page': Bookmark,
   'copy-path': Copy,
+  'history-versions': History,
 }
 
 /** Stable no-ops so useSyncExternalStore stays legal while no bridge is live. */
@@ -644,6 +645,13 @@ function FileTabMenu({ tab, sessionId, disabled }: {
       case 'view-source': {
         // Toggle the shared overlay state; FileTabContent owns the withdrawal.
         const atom = fileTabSourceModeAtomFamily(tab.id)
+        store.set(atom, !store.get(atom))
+        return
+      }
+      case 'history-versions': {
+        // POO-450 (U11): open the file area's history-versions panel — the
+        // content slot overlays it INSIDE the file tab DOM (never a portal).
+        const atom = fileTabHistoryPanelAtomFamily(tab.id)
         store.set(atom, !store.get(atom))
         return
       }

@@ -30,6 +30,42 @@ export interface WebElementReference {
 }
 
 /**
+ * POO-450 (interface C): one file-selection reference snapshot — the
+ * renderer-local `FileSelection` reduced to its wire shape (≤500 chars of
+ * text). Persisted verbatim on the user message as a point-in-time snapshot;
+ * later file changes never rewrite it.
+ *
+ * Structural mirror: `anchor` mirrors `FileEditAnchor` from
+ * `@polo-ai/shared/protocol/file-edit` (the zod authority — core must stay a
+ * leaf, so the shapes are duplicated here and pinned by a shared-side
+ * assignability test). Edit both together.
+ */
+export type FileSelectionAnchor =
+  | { kind: 'pptx'; slideIndex: number; shapeId: string; shapeName?: string; paragraphIndex?: number; rowIndex?: number; cellIndex?: number }
+  | { kind: 'docx'; contextBefore?: string; contextAfter?: string }
+  | { kind: 'xlsx'; sheetName: string; range: string }
+  | { kind: 'text'; line: number; col: number }
+  | { kind: 'pdf'; pageNumber: number }
+  | { kind: 'whole-file' };
+
+export interface FileSelectionReference {
+  id: string;
+  fileName: string;
+  filePath: string;
+  format: 'pptx' | 'docx' | 'xlsx' | 'pdf' | 'markdown' | 'text';
+  anchor: FileSelectionAnchor;
+  text: string;
+  locate: {
+    page?: number;
+    sheet?: string;
+    range?: string;
+    shapeName?: string;
+    line?: number;
+    paragraph?: number;
+  };
+}
+
+/**
  * Message roles for display (runtime)
  */
 export type MessageRole =
@@ -99,6 +135,8 @@ export interface ToolDisplayMeta {
   category?: 'skill' | 'source' | 'native' | 'mcp';
   /** Skill read marker set by the server when a tool reads inside a skill directory (POO-293) */
   skill?: ToolSkillRef;
+  /** POO-450 (U6): applied-change count for `edit_file_at` (the tool row's 处数). */
+  fileEditCount?: number;
 }
 
 /**
@@ -356,6 +394,9 @@ export interface Message {
   badges?: ContentBadge[];
   /** Picked web element reference snapshots attached at send time (POO-135) */
   elementReferences?: WebElementReference[];
+  /** POO-450 (U6): file-selection reference snapshots carried by this send,
+   * persisted verbatim on the user message (point-in-time, never rewritten). */
+  fileSelectionReferences?: FileSelectionReference[];
   /** Annotation payloads for this message */
   annotations?: AnnotationV1[];
   /** POO-293: server-side resolution snapshot of the `[skill:slug]` mentions in this user message */
@@ -472,6 +513,8 @@ export interface StoredMessage {
   badges?: ContentBadge[];
   /** Picked web element reference snapshots attached at send time (POO-135) */
   elementReferences?: WebElementReference[];
+  /** POO-450 (U6): file-selection reference snapshots persisted with the user message */
+  fileSelectionReferences?: FileSelectionReference[];
   /** Annotations persisted at message level */
   annotations?: AnnotationV1[];
   /** POO-293: skill mention resolution snapshot persisted with the user message */

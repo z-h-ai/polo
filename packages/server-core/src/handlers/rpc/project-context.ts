@@ -20,6 +20,7 @@ import {
   pcSetPinned,
   pcTrashAsset,
   pcRestoreAsset,
+  pcEditLease,
   pcDownloadAsset,
   pcReadAsset,
   pcGetPreviewUrl,
@@ -55,7 +56,9 @@ import {
   PcArchiveEntryIpcSchema,
   PcCreateEntryIpcSchema,
   PcDeleteEntryIpcSchema,
+  PcEditLeaseInputSchema,
   PcFetchProjectFileInputSchema,
+  PcGetAssetInputSchema,
   PcGetDigestInputSchema,
   PcGetEntryInputSchema,
   PcGetEntryVersionInputSchema,
@@ -136,6 +139,8 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   // POO-261 C6: fetch-to-local project folder (Agent original reads and the
   // 「下载到本机」 menu action).
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
+  // POO-450 U3: the asset edit lease commands (acquire / renew / release).
+  RPC_CHANNELS.projectContext.EDIT_LEASE,
   // POO-332: chat-side transfer controls (upload_project_files jobs).
   RPC_CHANNELS.chatTransfer.CANCEL,
   RPC_CHANNELS.chatTransfer.RETRY,
@@ -285,9 +290,21 @@ export function registerProjectContextHandlers(
     return pcListAssets(deps, ctx, input)
   })
 
+  // POO-450 U3: parse through the WIRE schema so `includeEditLease` (and any
+  // future optional passthrough) is declared once, in the protocol file —
+  // the POO-385 "no hand-copied fields at the boundary" discipline.
   server.handle(RPC_CHANNELS.projectContext.GET_ASSET, async (ctx: RequestContext, rawInput: unknown) => {
-    const input = parseOrThrow(AssetIdSchema, rawInput)
+    const input = parseOrThrow(PcGetAssetInputSchema, rawInput)
     return pcGetAsset(deps, ctx, input)
+  })
+
+  // POO-450 U3 (POL-403): the edit lease commands. The service answers the
+  // structured outcome (held / held-by-other / unavailable / forbidden /
+  // released) — expected downgrades ride the return value, never a throw
+  // with details the context bridge would strip.
+  server.handle(RPC_CHANNELS.projectContext.EDIT_LEASE, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcEditLeaseInputSchema, rawInput)
+    return pcEditLease(deps, ctx, input)
   })
 
   server.handle(RPC_CHANNELS.projectContext.UPLOAD_FILE, async (ctx: RequestContext, rawInput: unknown) => {

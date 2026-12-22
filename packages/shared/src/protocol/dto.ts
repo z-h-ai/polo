@@ -11,6 +11,7 @@ import type {
   TypedError,
   ContentBadge,
   WebElementReference,
+  FileSelectionReference,
   ToolDisplayMeta,
   AnnotationV1,
   PermissionRequest as BasePermissionRequest,
@@ -26,6 +27,7 @@ import type {
 } from '../agent/index'
 import type { GoalProjection } from './goal'
 import type { ProjectAssetReference } from './project-context'
+import type { FileEditChangeRecord, FileEditNotDone } from './file-edit'
 // POO-331 S3: the appDecision payload shape is canonicalized in the
 // dependency-free session-tools-core (this import direction is the ONLY
 // allowed one — session-tools-core never imports @polo-ai/shared).
@@ -477,6 +479,45 @@ export type SessionEvent =
   //   3. `start` opens a stretch; `end` closes it. The renderer also clears on
   //      every turn-end path so a missed `end` cannot hang the timer.
   | { type: 'thinking_activity'; sessionId: string; phase: 'start' | 'end'; turnId?: string }
+  // POO-450 (interface D): the assistant's `edit_file_at` turn finished on
+  // this file — applied changes, refused points, deferred (courtesy queue)
+  // state. TRANSIENT UI CHANNEL — the same discipline as chat_transfer_progress
+  // above:
+  //   1. NEVER added to the tab protocol page whitelist (PoloaiProtocolEvent
+  //      union / toProtocolEvent fan-out) — guarded by the file-edit
+  //      isolation test (mirrors genui-tool-input-delta-isolation).
+  //   2. NEVER persisted — no message is created, nothing enters session
+  //      JSONL; the durable chat record is the tool_start/tool_result pair.
+  //   3. `path` is the REALPATH — the tool refuses anything but the turn's
+  //      named file, so the renderer keys dispatch by it.
+  //   4. POO-450 review P2: `reason` rides blocked/failed events so the
+  //      failure card can say WHY (非点名文件 / 需位置授权 / 仅管理员可改 /
+  //      lease-timeout); applied/partial/deferred carry none.
+  //   5. POO-450 R5 H4 (G4-b): `publishOutcome` marks the fire-and-forget
+  //      PROJECT publish's settled outcome as a pure RECEIPT — it rides the
+  //      SAME event type (no new event, no channel-snapshot churn) with
+  //      status reused 'applied' and NO card payload (changes/notDone/note/
+  //      needsReply/points/rev all absent). The renderer intake treats a
+  //      receipt as sync-knowledge only: never queued, never re-opens the
+  //      result card, never clears the queue. Without it a trusted-side
+  //      publish failure was invisible to the renderer (phase stayed idle,
+  //      the 「未同步」 chip never appeared, retry only logged).
+  //   6. POO-450 R7 H4: `publishedChecksumSha256` rides a `publishOutcome:
+  //      'published'` receipt — the sha256 of the bytes the trusted side
+  //      ACTUALLY uploaded (project-sync's publish-time digest). The
+  //      renderer gates the receipt's three knowledge advances on the
+  //      registry's writtenRev EQUALING this checksum: without the gate a
+  //      user self-save that settled inside the receipt window was certified
+  //      published by a receipt about the assistant's older bytes, and its
+  //      bytes were then on no journal (the 30s debounce deduped against the
+  //      false knowledge) — silently lost on the next auto-rebind. Absent on
+  //      retry/conflict (nothing landed) and on the catch-path retry.
+  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; reason?: string; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string; publishOutcome?: 'published' | 'retry' | 'conflict'; publishedChecksumSha256?: string }
+  // POO-450 (interface D): the assistant asks the sidebar to open a file
+  // (`open_file_in_sidebar`, and the forkOnWrite "另出一份" hand-off). The
+  // renderer routes it to the existing `browserArea.openFile`. TRANSIENT UI
+  // CHANNEL — same three rules as file_edit_result above.
+  | { type: 'open_file_in_sidebar'; sessionId: string; path: string; title?: string; toolUseId?: string }
 
 // ---------------------------------------------------------------------------
 // POO-332 T3: chatTransfer:cancel / chatTransfer:retry (LOCAL_ONLY,
@@ -501,6 +542,18 @@ export interface ChatTransferControlInput {
 export interface ChatTransferControlResult {
   status: 'started' | 'not_found' | 'not_running'
 }
+
+/**
+ * POO-450 (interface C): one file-selection reference snapshot — the
+ * renderer-local `FileSelection` reduced to its wire shape (≤500 chars of
+ * text). Persisted verbatim on the user message as a point-in-time snapshot;
+ * later file changes never rewrite it.
+ *
+ * The canonical shape lives on the core Message leaf (`@polo-ai/core/types`)
+ * because the user message embeds it; re-exported here so the protocol
+ * barrel keeps answering `FileSelectionReference` imports (U7 renderer).
+ */
+export type { FileSelectionAnchor, FileSelectionReference } from '@polo-ai/core/types'
 
 export interface SendMessageOptions {
   skillSlugs?: string[]
@@ -543,6 +596,25 @@ export interface SendMessageOptions {
    * current Goal first; a running Goal is never replaced by a new task).
    */
   goalIntent?: { action: 'start' }
+  /**
+   * POO-450 (U7): the point-and-say file-edit target for this turn. The
+   * reminder block (`<file_edit_target>`) is assembled by SessionManager
+   * (U6) and never persisted; the option itself rides the send chain only.
+   */
+  fileEdit?: {
+    target: {
+      path: string
+      fileName: string
+      project?: { productSpaceId: string; projectId: string; assetId: string }
+    }
+    forkOnWrite?: boolean
+  }
+  /**
+   * POO-450 (U7): file-selection reference snapshots carried by this send.
+   * Persisted on the user message as a point-in-time snapshot (U6 stamps the
+   * field on the message record); later file changes never rewrite it.
+   */
+  fileSelectionReferences?: FileSelectionReference[]
 }
 
 // ---------------------------------------------------------------------------

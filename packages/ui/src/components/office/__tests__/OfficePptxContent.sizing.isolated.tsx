@@ -63,6 +63,11 @@ mock.module('@aiden0z/pptx-renderer/browser', () => ({
     slides: [{ id: 'slide-1' }, { id: 'slide-2' }],
   }),
   materializeSlideNodes: () => {},
+  // POO-449 U6a: the view API imports the search surface from the same module.
+  searchPresentation: () => [],
+  // POO-450 U8/U9: the selection adapter + the change highlight import the
+  // text-index surface from the same module (unused by these sizing tests).
+  buildTextIndex: () => [],
   renderSlide: () => {
     renderSlideCalls++
     const element = document.createElement('div')

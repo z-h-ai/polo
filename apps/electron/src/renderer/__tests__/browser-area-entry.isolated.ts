@@ -115,8 +115,24 @@ mock.module('@polo-ai/ui', () => {
     // here exercises the unpreviewable path), the same shape as the office
     // passthroughs above.
     isPreviewableFileName: () => true,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: platformCtx.usePlatform,
     PlatformProvider: platformCtx.PlatformProvider,
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
+    // Same chain links the change-highlight helpers off the same barrel —
+    // link-time stubs only (no assertion reads them in this suite).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: ({ children }: any) => children ?? null,
   }
 })
 

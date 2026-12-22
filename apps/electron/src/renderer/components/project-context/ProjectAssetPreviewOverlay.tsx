@@ -50,11 +50,20 @@ export interface ProjectAssetPreviewOverlayProps {
   /** U4b 随批改进 1: the download grant's size snapshot — forwarded so the
    * shared office viewer can judge the xlsx library cap BEFORE reading. */
   sizeBytes?: number | null
+  /** POO-450 (U8): the asset's identity — the 指着说 mount binds it (the
+   * no-session overlay sends into a NEW visible session on first send). */
+  project?: { productSpaceId: string; projectId: string; assetId: string }
+  /** POO-450 (U8): the project policy/asset lifecycle verdicts (U12's reads)
+   * and the workspace — the lease scope + session creation input. */
+  fileEditorPolicy?: {
+    projectPolicy?: { fileEditPolicy?: 'everyone' | 'managers'; myRole?: 'owner' | 'manager' | 'member'; assetStatus?: string; trashedAt?: string | null }
+    workspaceId?: string | null
+  }
   isDark: boolean
   onClose: () => void
 }
 
-export function ProjectAssetPreviewOverlay({ path, state, tooLarge, sizeBytes, isDark, onClose }: ProjectAssetPreviewOverlayProps) {
+export function ProjectAssetPreviewOverlay({ path, state, tooLarge, sizeBytes, project, fileEditorPolicy, isDark, onClose }: ProjectAssetPreviewOverlayProps) {
   const { t } = useTranslation()
   const [source, setSource] = useState(false)
   const containerRef = React.useRef<HTMLDivElement | null>(null)
@@ -71,6 +80,9 @@ export function ProjectAssetPreviewOverlay({ path, state, tooLarge, sizeBytes, i
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        // POO-450 (U8): Esc inside the file editor's mini input belongs to
+        // the CARD (关闭并清选区) — the overlay stays up.
+        if (event.target instanceof HTMLElement && event.target.closest('[data-file-editor-mini-input]')) return
         event.preventDefault()
         event.stopPropagation()
         onClose()
@@ -141,8 +153,21 @@ export function ProjectAssetPreviewOverlay({ path, state, tooLarge, sizeBytes, i
         <div className="min-h-0 flex-1">
           {/* U4b 复查 (阻塞 1): keyed on the path — the shared viewer chain
               holds mount-time state, so a same-instance path switch must
-              remount it (same discipline as the project file tab). */}
-          <ProjectFileViewer key={path} path={path} sizeBytes={sizeBytes} onClose={onClose} />
+              remount it (same discipline as the project file tab).
+              POO-450 (U8): the 指着说 mount inputs ride along — the viewer's
+              FileEditorMount creates a visible session on the first send
+              (no conversation is bound on this overlay). */}
+          <ProjectFileViewer
+            key={path}
+            path={path}
+            sizeBytes={sizeBytes}
+            onClose={onClose}
+            fileEditor={{
+              ...(project ? { project } : {}),
+              ...(fileEditorPolicy?.projectPolicy ? { projectPolicy: fileEditorPolicy.projectPolicy } : {}),
+              workspaceId: fileEditorPolicy?.workspaceId,
+            }}
+          />
         </div>
       ) : text === null ? (
         <div role="status" className="p-4 text-xs text-muted-foreground">{t('common.loading')}</div>

@@ -4,6 +4,10 @@ import { useAtomValue } from 'jotai'
 import { Archive, Bookmark, BookmarkCheck, Clock, FolderOpen, Info, MoreHorizontal, Plus, RotateCcw, Search, SearchX, Trash2, Upload, FileUp } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto, PcEntrySummaryDto } from '@polo-ai/shared/protocol'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -215,6 +219,11 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
   const [versionsAsset, setVersionsAsset] = React.useState<PcAssetDto | null>(null)
   const [preview, setPreview] = React.useState<PreviewState | null>(null)
   const [previewLoading, setPreviewLoading] = React.useState(false)
+
+  // POO-449 U2: the no-session preview overlay (ViewportPortal body float)
+  // registers while `preview` is open — the surface owner closes through the
+  // same `setPreview(null)` the overlay's own onClose runs.
+  useRegisterBodyLayer(preview !== null, () => setPreview(null), 'ProjectFileLibraryPreview')
 
   /* ── POO-328: the merged facts half (hook + filter state) ─────────────── */
 
@@ -1912,6 +1921,21 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
             state={preview.state}
             tooLarge={preview.tooLarge}
             sizeBytes={preview.sizeBytes}
+            // POO-450 (U8): the 指着说 mount binds the asset's identity +
+            // lifecycle verdicts; with no conversation bound on this overlay
+            // the first send creates a visible session in this workspace.
+            project={{
+              productSpaceId: scopeRef.current.productSpaceId,
+              projectId: scopeRef.current.projectId,
+              assetId: preview.asset.id,
+            }}
+            fileEditorPolicy={{
+              projectPolicy: {
+                assetStatus: preview.asset.status,
+                trashedAt: preview.asset.trashedAt ?? null,
+              },
+              workspaceId: scopeRef.current.workspaceId,
+            }}
             isDark={isDark}
             onClose={() => setPreview(null)}
           />

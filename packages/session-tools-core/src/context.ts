@@ -339,6 +339,15 @@ export interface SessionToolContext {
   getProjectContext?: () => ProjectContextFacade | null;
 
   /**
+   * POO-450 (U6): per-call re-authorized file-edit facade. Null/absent = the
+   * turn was never armed as a file-edit turn (no named-file authorization, or
+   * the host has no file-editor bridge) — the edit_file_at /
+   * open_file_in_sidebar handlers fail closed. Read AT TOOL-CALL TIME so a
+   * turn that lost its named-file grant mid-flight stops resolving.
+   */
+  getFileEditAt?: () => import('./file-edit-types.ts').FileEditAtFacade | null;
+
+  /**
    * POO-361: invoked when a session tool rejects its arguments (strict
    * validation after UI-metadata stripping). Observability only — the
    * handler still returns the readable error to the model itself, and a

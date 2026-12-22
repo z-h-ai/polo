@@ -10,20 +10,24 @@ import type { Scenario } from './types'
 import i18n from 'i18next'
 import { awaitOfficeReady, harness, closeAllTabs, type OfficeDom } from './helpers'
 
-/** The localized titles the office header MAY carry — zoom out / zoom in /
- * zoom reset / zoom presets / fit width / close (with Esc hint). Anything
- * else (a file name, a path) is a failure. */
+/** The localized titles the office header MAY carry. POO-449 (U6b): the
+ * merged ZoomControl answers zoom (viewer.zoomOut / zoomIn / zoomOptions —
+ * 适合宽度 lives INSIDE its menu as a label-less item, no title attr), and
+ * the pptx header adds the page chrome (‹/› + 缩略图 + 搜索 toggles).
+ * Anything else (a file name, a path) is a failure. */
 function expectedHeaderTitles(): string[] {
   return [
-    'overlay.zoomOut', 'overlay.zoomIn', 'overlay.zoomReset', 'overlay.zoomPresets',
-    'overlay.fitWidth', 'common.closeEsc',
+    'viewer.zoomOut', 'viewer.zoomIn', 'viewer.zoomOptions',
+    'viewer.prevSlide', 'viewer.nextSlide',
+    'viewer.pptx.thumbsToggle', 'viewer.pptx.searchToggle',
+    'common.closeEsc',
   ].map(key => String(i18n.t(key)))
 }
 
 export async function assertOfficeHeader(ctx: Parameters<Scenario['run']>[0], dom: OfficeDom, label: string): Promise<void> {
   const expected = expectedHeaderTitles()
   const unexpected = dom.header!.titles.filter(title => !expected.includes(title))
-  ctx.check(`${label}: 头部 button[title] 全集只含缩放/适合宽度/关闭`, unexpected.length === 0, { titles: dom.header!.titles, unexpected })
+  ctx.check(`${label}: 头部 button[title] 全集只含缩放/翻页/缩略图/搜索/关闭`, unexpected.length === 0, { titles: dom.header!.titles, unexpected })
   ctx.check(`${label}: 头部文本不含文件名/路径`, !/\.(docx|xlsx|pptx|doc|xls|ppt)\b/i.test(dom.header!.text) && !dom.header!.text.includes('/'), { headerText: dom.header!.text.slice(0, 120) })
 }
 

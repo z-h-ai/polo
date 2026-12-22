@@ -77,6 +77,7 @@ import {
 } from "@polo-ai/ui"
 import { MemoizedAuthRequestCard } from "@/components/chat/AuthRequestCard"
 import { ElementReferenceChips } from "@/components/chat/ElementReferenceChips"
+import { FileSelectionReferenceChips } from "@/components/file-editor/FileSelectionReferenceChips"
 import { ProjectAssetChip } from "@/components/project-context/ProjectAssetChip"
 import { publishGuidedCreateInChat, publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
 import { useProjectCallableSkills } from "@/atoms/projectCallableSkills"
@@ -84,6 +85,7 @@ import { useProjectPrompts } from "@/atoms/projectPrompts"
 import { expandPromptInvocation } from "@/lib/project-prompts"
 import type { ProjectAssetMentionDraft } from "@/atoms/project-context"
 import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
+import type { FileSelectionReference } from "@polo-ai/shared/protocol"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
 import { ChatInputZone, type ChatInputStatusBanner, type StructuredInputState, type StructuredResponse, type PermissionResponse, type AdminApprovalResponse } from "./input"
 import type { RichTextInputHandle } from "@/components/ui/rich-text-input"
@@ -192,6 +194,16 @@ function readMessageProjectAssetRefs(message: Message): ProjectAssetReference[] 
   return (message as { projectAssetRefs?: ProjectAssetReference[] }).projectAssetRefs ?? []
 }
 
+/**
+ * POO-450 (U8): the persisted file-selection snapshots on a user message.
+ * Read structurally for the same reason as the project-asset refs above —
+ * the Message contract field lands with the shared layer, and this read is
+ * correct at runtime either way.
+ */
+function readMessageFileSelectionRefs(message: Message): FileSelectionReference[] {
+  return (message as { fileSelectionReferences?: FileSelectionReference[] }).fileSelectionReferences ?? []
+}
+
 function getTurnKey(turn: Turn): string {
   if (turn.type === 'user') return `user-${turn.message.id}`
   if (turn.type === 'system') return `system-${turn.message.id}`
@@ -201,7 +213,7 @@ function getTurnKey(turn: Turn): string {
 
 interface ChatDisplayProps {
   session: Session | null
-  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
+  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => void
   /** POO-366: the click opts (`relativeToSession` / `rawPath`) ride through to the area opener. */
   onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
@@ -263,6 +275,10 @@ interface ChatDisplayProps {
   elementReferencesValue?: WebElementReference[]
   /** Callback when a draft reference is removed (send clears the rest) */
   onElementReferencesChange?: (references: WebElementReference[]) => void
+  /** POO-450: file-selection reference snapshots queued for this session's composer */
+  fileSelectionRefsValue?: FileSelectionReference[]
+  /** Callback when a draft file-selection reference is removed (send clears the rest) */
+  onFileSelectionRefsChange?: (references: FileSelectionReference[]) => void
   /** POO-196: picked project-asset mentions queued for this session's composer */
   projectAssetRefsValue?: ProjectAssetMentionDraft[]
   /** Callback when a draft project-asset reference is removed (send clears the rest) */
@@ -633,6 +649,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onAttachmentsChange,
   elementReferencesValue,
   onElementReferencesChange,
+  fileSelectionRefsValue,
+  onFileSelectionRefsChange,
   projectAssetRefsValue,
   onProjectAssetRefsChange,
   // Sources
@@ -1775,7 +1793,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // (it only contributes the id here, which does not change during streaming),
   // and the remaining deps are individually stable across text deltas, so the
   // inputProps memo below holds through a pure streaming storm.
-  const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+  const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => {
     const session = composerSessionRef.current
     const hasBaseMessage = message.trim().length > 0
     const followUpSection = formatFollowUpSection(pendingFollowUpAnnotations, {
@@ -1797,7 +1815,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
     // Force stick-to-bottom when user sends a message
     isStickToBottomRef.current = true
-    onSendMessage(expandedMessage, attachments, skillSlugs, elementReferences, projectAssetRefs)
+    onSendMessage(expandedMessage, attachments, skillSlugs, elementReferences, projectAssetRefs, fileSelectionReferences)
 
     // Persist sent marker on follow-up annotations so TurnCard can distinguish
     // sent vs pending follow-ups. If user edits a follow-up later, TurnCard
@@ -2208,6 +2226,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onAttachmentsChange,
     elementReferencesValue,
     onElementReferencesChange,
+    fileSelectionRefsValue,
+    onFileSelectionRefsChange,
     projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
     onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
     projectAssetMention,
@@ -2281,6 +2301,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onAttachmentsChange,
     elementReferencesValue,
     onElementReferencesChange,
+    fileSelectionRefsValue,
+    onFileSelectionRefsChange,
     isProjectSession,
     projectAssetRefsValue,
     onProjectAssetRefsChange,
@@ -3175,6 +3197,15 @@ function MessageBubble({
             <ElementReferenceChips mode="message" references={message.elementReferences} />
           </div>
         )}
+        {/* POO-450 (U8): point-in-time file-selection snapshots attached at
+            send time (指着说的引用卡 — message state, read-only). Read
+            structurally: the Message contract field lands with the shared
+            layer and older sessions simply carry none. */}
+        {readMessageFileSelectionRefs(message).length > 0 && (
+          <div className="flex justify-end">
+            <FileSelectionReferenceChips mode="message" references={readMessageFileSelectionRefs(message)} />
+          </div>
+        )}
       </div>
     )
   }
@@ -3345,6 +3376,7 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     prev.workspaceId === next.workspaceId &&
     prev.message.elementReferences === next.message.elementReferences &&
     readMessageProjectAssetRefs(prev.message) === readMessageProjectAssetRefs(next.message) &&
+    readMessageFileSelectionRefs(prev.message) === readMessageFileSelectionRefs(next.message) &&
     prev.message.skillMentions === next.message.skillMentions &&
     prev.compactMode === next.compactMode &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&

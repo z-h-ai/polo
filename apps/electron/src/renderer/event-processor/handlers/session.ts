@@ -664,6 +664,13 @@ export function handleUserMessage(
     // `steered: true` on it and the replayed turn's reply would show a
     // phantom「已使用技能」row until reload (and a failed replay would
     // keep it forever).
+    //
+    // D2 (staging acceptance): `fileSelectionReferences` joins that exception
+    // set — the server persists the authoritative reference snapshots
+    // (slideIndex/page/shapeName/text) and stamps them on this event's
+    // message. Dropping them left the point-and-say bubble without its
+    // reference chips (FileSelectionReferenceChips) even though the
+    // session.jsonl carried the full data.
     updatedMessages = session.messages.map((m, i) => {
       if (i === existingIndex) {
         return {
@@ -671,6 +678,7 @@ export function handleUserMessage(
           isPending: false,
           isQueued: status === 'queued',
           ...(message.skillMentions ? { skillMentions: message.skillMentions } : {}),
+          ...(message.fileSelectionReferences ? { fileSelectionReferences: message.fileSelectionReferences } : {}),
           ...(status === 'processing'
             ? { steered: message.steered ?? false }
             : message.steered

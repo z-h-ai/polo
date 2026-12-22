@@ -25,8 +25,10 @@ import { getDiffStats, getUnifiedDiffStats } from '../code-viewer/diff-stats'
 import { DiffViewerControls } from '../code-viewer/DiffViewerControls'
 import { LANGUAGE_MAP } from '../code-viewer/language-map'
 import { PreviewOverlay, type BadgeVariant } from './PreviewOverlay'
+import { ZoomControl } from './ZoomControl'
 import { usePlatform } from '../../context/PlatformContext'
 import { useTranslation } from 'react-i18next'
+import { computeFitShrinkZoom } from '../../lib/zoom-fit'
 import { cn } from '../../lib/utils'
 
 /**
@@ -86,6 +88,11 @@ export interface MultiDiffPreviewOverlayProps {
 // ============================================
 // Helpers
 // ============================================
+
+/** POO-449 U9: fullscreen zoom bounds and −/+ step — same shape as Office. */
+const DIFF_ZOOM_MIN = 0.25
+const DIFF_ZOOM_MAX = 4
+const DIFF_ZOOM_FACTOR = 1.2
 
 /** A group of changes for a single file (or a single ungrouped change) */
 interface FileSection {
@@ -236,6 +243,28 @@ export function MultiDiffPreviewOverlay({
     return { additions, deletions }
   }, [changes])
 
+  // ── POO-449 U9: fullscreen preview zoom ────────────────────────────────
+  // Non-embedded modes only; default 100%, a reopen resets, and the CSS
+  // `zoom` applies to the wrapper OUTSIDE the stacked diff cards. Fit-width
+  // only shrinks an actual overflow (same rule as OfficePreview).
+  const [zoomScale, setZoomScale] = useState(1)
+  const zoomWrapperRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (isOpen) setZoomScale(1)
+  }, [isOpen])
+
+  const stepDiffZoom = useCallback((direction: 1 | -1) => {
+    setZoomScale((current) => {
+      const next = current * (direction > 0 ? DIFF_ZOOM_FACTOR : 1 / DIFF_ZOOM_FACTOR)
+      return Math.min(DIFF_ZOOM_MAX, Math.max(DIFF_ZOOM_MIN, Math.round(next * 100) / 100))
+    })
+  }, [])
+
+  const fitDiffWidth = useCallback(() => {
+    const next = computeFitShrinkZoom(zoomWrapperRef.current)
+    if (next != null) setZoomScale(next)
+  }, [])
+
   // Scroll to focused change after mount, then signal scroll completion for reveal
   useEffect(() => {
     if (!focusedChangeId) {
@@ -294,16 +323,30 @@ export function MultiDiffPreviewOverlay({
       })
     : undefined
 
-  // Header actions: total diff stats + viewer controls
+  // Header actions: total diff stats + viewer controls (+ zoom when fullscreen)
   const headerActions = (
-    <DiffViewerControls
-      additions={totalStats.additions}
-      deletions={totalStats.deletions}
-      diffStyle={diffStyle}
-      onDiffStyleChange={setDiffStyle}
-      disableBackground={disableBackground}
-      onBackgroundChange={setDisableBackground}
-    />
+    <div className="flex shrink-0 items-center gap-2">
+      {!embedded && (
+        <ZoomControl
+          scale={zoomScale}
+          fit={null}
+          onZoomIn={() => stepDiffZoom(1)}
+          onZoomOut={() => stepDiffZoom(-1)}
+          onFitWidth={fitDiffWidth}
+          onPreset={(percent) => setZoomScale(percent / 100)}
+          minScale={DIFF_ZOOM_MIN}
+          maxScale={DIFF_ZOOM_MAX}
+        />
+      )}
+      <DiffViewerControls
+        additions={totalStats.additions}
+        deletions={totalStats.deletions}
+        diffStyle={diffStyle}
+        onDiffStyleChange={setDiffStyle}
+        disableBackground={disableBackground}
+        onBackgroundChange={setDisableBackground}
+      />
+    </div>
   )
 
   // Ref callback to register each change element for scroll-to support
@@ -328,13 +371,16 @@ export function MultiDiffPreviewOverlay({
       className="bg-foreground-3"
     >
       {/* Stacked diffs — flow layout inside parent scroll container.
-          Hidden until all diffs are loaded + scroll position achieved (fade-in reveal). */}
+          Hidden until all diffs are loaded + scroll position achieved (fade-in reveal).
+          U9: the zoom wrapper sits OUTSIDE the diff cards. */}
       <div
+        ref={zoomWrapperRef}
         className={cn(
           "flex px-6 min-h-full",
           animateReveal && "transition-opacity duration-150"
         )}
-        style={{ opacity: contentVisible ? 1 : 0 }}
+        style={{ opacity: contentVisible ? 1 : 0, zoom: zoomScale }}
+        data-testid="overlay-zoom-wrapper"
       >
         <div className="m-auto" style={{ width: 'max-content', maxWidth: '100%', minWidth: 'min(850px, 100%)' }}>
           {/* Stacked diffs: each ShikiDiffViewer renders with pierre's native file header.

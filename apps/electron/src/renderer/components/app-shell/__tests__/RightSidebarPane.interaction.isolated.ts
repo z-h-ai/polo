@@ -18,7 +18,7 @@
  * `bun test ./apps/electron/src/renderer/components/app-shell/__tests__/RightSidebarPane.interaction.isolated.ts`
  */
 
-import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 
 if (typeof window === 'undefined') {
@@ -77,6 +77,18 @@ mock.module('motion/react', () => ({
   motion: motionProxy,
   useReducedMotion: () => true,
   AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
+  // POO-450 review (F1 补桩): the pane chain's REAL easing importers
+  // (ImageCardStack via the markdown face) link these named exports from the
+  // same module — bun's motion build lacks them, so stub them here (no
+  // assertion reads them).
+  animate: () => ({ stop: () => {} }),
+  easeIn: (t: number) => t,
+  easeOut: (t: number) => t,
+  easeInOut: (t: number) => t,
+  mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  wrap: (min: number, max: number, v: number) => min + ((((v - min) % (max - min)) + max - min) % (max - min)),
+  useMotionValue: (initial: number) => ({ get: () => initial, set: () => {}, on: () => () => {} }),
+  useTransform: () => ({ get: () => 0, set: () => {}, on: () => () => {} }),
 }))
 
 const toastError = mock((_msg: string, _opts?: unknown) => {})
@@ -107,20 +119,44 @@ mock.module('@polo-ai/ui', () => {
   // test uses, so the named imports resolve without loading the real barrel.
   const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
   const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  // POO-449 U2: the electron radix WRAPPERS (dropdown-menu/dialog/popover/
+  // context-menu) name-import this from the same barrel — link-time stub, the
+  // registration itself is covered by body-layer-families.isolated.tsx.
+  const useRegisterBodyLayer = () => {}
   const classifyFile = () => ({ canPreview: true, type: 'text' })
   // U3's FileTabContent imports this from the same barrel — link-time stub
   // only (same pattern as the office passthroughs; no test here exercises
   // the unpreviewable path).
   const isPreviewableFileName = () => true
+  const legacyOfficeKind = () => null // POO-449 (U10): the graph imports it (FileTabContent).
   return {
-    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, useRegisterBodyLayer,
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
     ImagePreviewOverlay: passthrough('div'),
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    // POO-450 review (F1 补桩): the FilePreviewPane lazy faces import the busy
+    // Spinner from the same barrel — link-time stub only.
+    Spinner: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
+    // POO-450 (U9): change-highlight helper stubs (the U5 viewer stubs above
+    // already cover PdfPagedViewer / ViewerStateKeyProvider).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the
+    // same barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     // POO-321 复查 (P2-6): FileTabContent → OfficeDocumentView imports these
     // two office components from the same barrel — without the named exports
     // the whole suite died at link time (`Export named 'OfficeTextVersion'
@@ -130,6 +166,7 @@ mock.module('@polo-ai/ui', () => {
     OfficeTextVersion: passthrough('div'),
     classifyFile,
     isPreviewableFileName,
+    legacyOfficeKind,
     usePlatform,
   }
 })
@@ -160,8 +197,12 @@ mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
 const paneCalls: Record<string, unknown[][]> = {
   embed: [], unembed: [], setEmbedBounds: [], setElementPicking: [], navigate: [],
   canvasEmbed: [], canvasUnembed: [], canvasHide: [], canvasDestroy: [], canvasReload: [], canvasFocus: [],
+  findInPage: [], stopFindInPage: [],
 }
 const areaCalls: Record<string, unknown[][]> = {}
+
+/** POO-449 U3: the ⌘F nudge subscribers (browserArea.onFindRequested). */
+const findNudgeSubscribers: Array<(payload: { workspaceId: string | null; sessionId: string }) => void> = []
 
 function capture(record: Record<string, unknown[][]>, name: string) {
   return async (...args: unknown[]) => {
@@ -190,6 +231,8 @@ Object.defineProperty(window, 'electronAPI', {
       goForward: capture(paneCalls, 'goForward'),
       reload: capture(paneCalls, 'reload'),
       stop: capture(paneCalls, 'stop'),
+      findInPage: capture(paneCalls, 'findInPage'),
+      stopFindInPage: capture(paneCalls, 'stopFindInPage'),
       onStateChanged: (_cb: unknown) => () => {},
       onRemoved: (_cb: unknown) => () => {},
       onElementPickerEvent: (_cb: unknown) => () => {},
@@ -229,9 +272,23 @@ Object.defineProperty(window, 'electronAPI', {
       onRemoved: (_cb: unknown) => () => {},
       onFlashTab: (_cb: unknown) => () => {},
       onControlChanged: (_cb: unknown) => () => {},
+      // POO-449 U3: the ⌘F nudge channel — captured so tests can fire it.
+      onFindRequested: (cb: (payload: { workspaceId: string | null; sessionId: string }) => void) => {
+        findNudgeSubscribers.push(cb)
+        return () => {
+          const index = findNudgeSubscribers.indexOf(cb)
+          if (index !== -1) findNudgeSubscribers.splice(index, 1)
+        }
+      },
+      onFocusAddressRequested: (_cb: unknown) => () => {},
     },
   },
 })
+
+/** Fire the Main-side ⌘F nudge for the area's conversation (U7 decision J). */
+function fireFindNudge(sessionId: string = SESSION) {
+  for (const subscriber of [...findNudgeSubscribers]) subscriber({ workspaceId: WS, sessionId })
+}
 
 const { render, cleanup, fireEvent, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
@@ -243,6 +300,7 @@ const {
   upsertAreaInfo,
 } = await import('@/atoms/browser-area')
 const { canvasPaneWidthAtomFamily, CANVAS_PANE_DEFAULT_RATIO } = await import('@/atoms/canvas-pane')
+const { viewerFindRequestAtomFamily } = await import('@/atoms/viewer-find')
 const { browserInstancesMapAtom } = await import('@/atoms/browser-pane')
 const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
 const { RightSidebarPane } = await import('../RightSidebarPane')
@@ -1099,6 +1157,87 @@ describe('POO-368 U2 — suspension channel', () => {
     await act(async () => {})
     expect(store.get(activeElementPickingAtom)).toBeNull()
     expect(paneCalls.setElementPicking).toContainEqual(['t1', false])
+    view.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-449 U3 (BUG-053): ⌘F is gated by the ACTIVE TAB KIND. Web tabs keep the
+// find bar (现状); a pptx file tab bumps the viewer-find nonce for the PPT
+// search panel (U6b subscribes it); pdf/code/canvas tabs have NO receiver —
+// the nudge must not summon a bar that can never match, and must never call
+// findInPage against a non-web tab.
+// ---------------------------------------------------------------------------
+describe('POO-449 U3 — ⌘F gating by active tab kind', () => {
+  beforeEach(() => {
+    paneCalls.findInPage = []
+    paneCalls.stopFindInPage = []
+  })
+
+  async function mountWithActive(tabs: TabSeed[], activeTabId: string) {
+    const store = createStore()
+    seedArea(store, tabs, { activeTabId })
+    for (const tab of tabs) {
+      if (tab.kind === undefined || tab.kind === 'web') seedInstance(store, tab.id)
+    }
+    const view = mountPane(store)
+    await act(async () => {})
+    return view
+  }
+
+  it('web tab: the nudge opens the find bar (现状 preserved) and the query searches the tab', async () => {
+    const view = await mountWithActive([{ id: 't1', title: 'Docs', url: 'https://example.com/docs' }], 't1')
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+
+    await act(async () => { fireFindNudge() })
+    expect(view.getByTestId('browser-area-find-bar')).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.change(view.getByTestId('browser-area-find-input'), { target: { value: 'polo' } })
+    })
+    expect(paneCalls.findInPage.map((args) => args[0])).toContain('t1')
+    view.unmount()
+  })
+
+  it('pdf file tab: the nudge is a no-op — no bar, no findInPage', async () => {
+    const view = await mountWithActive(
+      [{ id: 't-pdf', kind: 'file-html', title: 'guide.pdf', url: 'polo-file://local/tmp/guide.pdf' }],
+      't-pdf',
+    )
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+
+    fireFindNudge()
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+    expect(paneCalls.findInPage).toEqual([])
+    view.unmount()
+  })
+
+  it('pptx file tab: the nudge bumps the viewer-find nonce — no bar, no findInPage', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't-deck', kind: 'file-html', title: 'deck.pptx', url: 'polo-file://local/tmp/deck.pptx' }], { activeTabId: 't-deck' })
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+    expect(store.get(viewerFindRequestAtomFamily('t-deck'))).toBe(0)
+
+    fireFindNudge()
+    await act(async () => {})
+    expect(store.get(viewerFindRequestAtomFamily('t-deck'))).toBe(1)
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+    expect(paneCalls.findInPage).toEqual([])
+    view.unmount()
+  })
+
+  it('canvas tab: the nudge is a no-op', async () => {
+    const view = await mountWithActive(
+      [{ id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP }],
+      CANVAS_TAB_ID,
+    )
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+
+    fireFindNudge()
+    expect(view.queryByTestId('browser-area-find-bar')).toBeNull()
+    expect(paneCalls.findInPage).toEqual([])
     view.unmount()
   })
 })

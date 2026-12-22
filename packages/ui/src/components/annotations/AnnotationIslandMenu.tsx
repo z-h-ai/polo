@@ -8,6 +8,7 @@ import {
   type IslandTransitionConfig,
 } from '../ui'
 import { cn } from '../../lib/utils'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 import { clampIslandAnchorX, getDefaultIslandWidthEstimate } from './island-motion'
 import { useTranslation } from 'react-i18next'
 
@@ -81,6 +82,12 @@ export function AnnotationIslandMenu({
     const width = activeViewSize?.width ?? getDefaultIslandWidthEstimate()
     return clampIslandAnchorX(anchor.x, width)
   }, [anchor, activeViewSize])
+
+  // POO-449 U2: the island registers while its PORTAL BRANCH is mounted
+  // (anchor set + portal enabled); the owner's dismiss runs the existing
+  // cancel — the same close every in-menu path already uses. The consumer
+  // clears the anchor in response, unmounting the portal.
+  useRegisterBodyLayer(Boolean(anchor && usePortal), onCancel, 'AnnotationIslandMenu')
 
   if (!anchor) return null
 

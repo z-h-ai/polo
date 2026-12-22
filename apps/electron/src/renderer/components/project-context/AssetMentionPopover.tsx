@@ -2,6 +2,10 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { FileText } from 'lucide-react'
 import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import type { MentionInputElement } from '@/components/ui/mention-menu'
 import { ViewportPortal, useCloseOnViewportResize } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
@@ -374,6 +378,11 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose }:
   const listRef = React.useRef<HTMLDivElement | null>(null)
 
   const isOpen = state.isOpen
+
+  // POO-449 U2: the @-mention float (ViewportPortal body float) registers
+  // while open — the surface owner closes through the hook's own close
+  // (which also resets the composer-side trigger state).
+  useRegisterBodyLayer(isOpen, () => state.close(), 'AssetMentionPopover')
 
   // Click-outside closes the popover; the option rows pick on mousedown so the
   // same event completes the selection first (consensus X2).

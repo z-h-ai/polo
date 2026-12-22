@@ -43,6 +43,9 @@ const officeEvents: { previewProps: any[] } = { previewProps: [] }
 mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: passthrough('div'),
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
@@ -57,6 +60,22 @@ mock.module('@polo-ai/ui', () => {
     },
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    // POO-450 (U9): FilePreviewPane imports the shared change-highlight
+    // helpers from '@polo-ai/ui' — stubs (these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: (filePath: string) => {
       // The test double mirrors the REAL module's markdown / image branches
@@ -65,6 +84,11 @@ mock.module('@polo-ai/ui', () => {
       if (/\.md$/i.test(filePath)) return { type: 'markdown', canPreview: true }
       if (/\.(heic|heif|tiff|tif)$/i.test(filePath)) return { type: 'image', canPreview: true }
       return { type: null, canPreview: false }
+    },
+    // POO-449 (U10): the legacy converter dispatch — mirrors the real pure function.
+    legacyOfficeKind: (filePath: string) => {
+      const ext = filePath.slice(filePath.lastIndexOf('.') + 1).toLowerCase()
+      return ext === 'doc' || ext === 'xls' || ext === 'ppt' ? ext : null
     },
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     // The SHARED office entry (OfficeDocumentView) hosts these — the project

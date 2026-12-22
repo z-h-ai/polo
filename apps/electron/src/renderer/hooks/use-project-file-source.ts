@@ -42,10 +42,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { BrowserAreaOpenFileRef } from '@polo-ai/shared/protocol'
+import { classifyFile, legacyOfficeKind } from '@polo-ai/ui'
+import type { BrowserAreaOpenFileRef, PcEditLeaseDto } from '@polo-ai/shared/protocol'
 import type { BrowserAreaTabInfo } from '../../shared/types'
 import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
+import * as fileEditorRegistry from '../components/file-editor/fileEditorRegistry'
+import * as projectFileSync from '../components/file-editor/useProjectFileSync'
 
 /** The closed failure-reason set (D4). `signin` is the split-out admin
  * session-expired face (P3 review; POO-383: the copy rides the first-class
@@ -81,6 +84,11 @@ export interface ProjectFileSourceState {
    * marker came from the offline fallback or was reset) — the notice bar shows
    * 「没有权限 / 已删除」 for a definite verdict and the generic line otherwise. */
   recheckFailureReason: ProjectFileFailureReason | null
+  /** D6 (staging acceptance): the edit-lease marker the last successful
+   * recheck's detail read observed (null when the asset carried none) — the
+   * tab feeds it to the edit-lease controller (the 「XX 正在编辑」 banner's
+   * single state source). A FAILED recheck keeps the previous read. */
+  recheckEditLease: PcEditLeaseDto | null
   /** Re-runs the flow (the failure face's 重试). */
   retry: () => void
   /** The Radix confirm dialog element — the host renders it beside the content. */
@@ -115,6 +123,9 @@ const LAST_RECHECK_ENTRIES_MAX = 200
 
 const RECHECK_DEDUPE_MS = 60_000
 
+/** POO-450 (U13): the periodic recheck period — 60 秒周期复核. */
+export const RECHECK_PERIOD_MS = 60_000
+
 function stampRecheck(tabId: string, at: number): void {
   // Re-insertion refreshes nothing but the value (a plain Map keeps insertion
   // order), so the eviction below always drops the LONGEST-idle tab — good
@@ -143,6 +154,44 @@ function isUnboundProjectTab(tab: BrowserAreaTabInfo): boolean {
   return tab.file?.state === 'project' && tab.url.startsWith('polo-ref://')
 }
 
+/**
+ * R5 H1-b: can THIS tab's face host an editor mount (FileEditorMount)?
+ * ProjectFileViewer renders WITHOUT one exactly on these deterministic
+ * branches (ProjectFileViewer.tsx; each branch's non-editability):
+ *
+ * - html (.html/.htm) — the hardened sandbox iframe (只读预览) + the
+ *   view-only source mode CodeBlock; no editing surface exists;
+ * - legacy office (.doc/.xls/.ppt) — the 「转成新格式后打开」 convert face;
+ *   it only clones to a new format, the copy itself is not editable here;
+ * - unpreviewable (classifyFile answers cannot-preview, an unknown binary) —
+ *   the unified 无法预览 face with the OS exits only;
+ * - oversized (>100MB) — the tab's render gate never mounts the viewer at
+ *   all (the TooLargeFace).
+ *
+ * Every one of these faces is read-only ⇒ the copy cannot gain unpublished
+ * local bytes on them ⇒ the recheck's conservative dirty branch is EXEMPT
+ * there (the original first-recheck auto-rebind stays). Runtime-discovered
+ * forms (image transcode failure) and office/image/pdf faces WITH a mount
+ * are NOT exempt — 宁可少豁免不可错豁免. The tab's `sizeBytes` mirrors the
+ * download grant's (the same input the 100MB gate above judges).
+ */
+function projectFileFaceHasEditableEditor(tab: BrowserAreaTabInfo): boolean {
+  const path = tab.url
+  if (/\.html?$/i.test(path)) return false
+  if (legacyOfficeKind(path)) return false
+  if (typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES) return false
+  // R7 H1-b 修正: the NEW office formats (.docx/.xlsx/.pptx) mount the FULL
+  // editing face (ProjectFileViewer dispatches them through officePreviewKind
+  // into FileEditorMount + OfficeDocumentView) — but classifyFile does NOT
+  // know them (EXTERNAL_EXTENSIONS → cannot-preview). Judging them by
+  // classifyFile wrongly exempted the face and the first recheck silently
+  // auto-rebound OVER unpublished office bytes (探针 r7a). The predicate must
+  // agree with the viewer's dispatch: an office face is editable.
+  if (/\.(docx|xlsx|pptx)$/i.test(path)) return true
+  const classification = classifyFile(path)
+  return Boolean(classification.canPreview && classification.type)
+}
+
 export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProjectFileSourceOptions): ProjectFileSourceState {
   const { t } = useTranslation()
   const file = tab.file?.state === 'project' ? tab.file : null
@@ -157,6 +206,11 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   const [unverified, setUnverified] = useState(false)
   // P3 review: the failed recheck's own verdict (see the state interface).
   const [recheckFailureReason, setRecheckFailureReason] = useState<ProjectFileFailureReason | null>(null)
+  // D6 (staging acceptance): the lease marker the recheck's detail read saw —
+  // the hook already carries `includeEditLease` on every recheck; surfacing
+  // it lets the tab feed the edit-lease controller (the 「XX 正在编辑」
+  // banner's single state source). A failed recheck keeps the last read.
+  const [recheckEditLease, setRecheckEditLease] = useState<PcEditLeaseDto | null>(null)
 
   // The LIVE tab / session / workspace ride refs — the flow reads identity
   // through them so the callbacks stay stable across broadcasts.
@@ -235,13 +289,36 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     return 'unknown'
   }, [])
 
+  /** F-B: the downloaded copy's checksum for the bind stamp — the fetch
+   * answer carries no checksum, so describe reads the just-written bytes'
+   * rev (the same value the editor's load will adopt as lastWrittenRev).
+   * R4 G2 (H4): ONLY for a copy the server actually SERVED. A `reused: true`
+   * answer handed back the registered local copy WITHOUT any byte transfer —
+   * the trusted side's reuse judgment is the registered version alone, never
+   * a content hash (local-files.ts 红线⑥) — so describe here would read the
+   * LOCAL (possibly edited) bytes' rev and the stamp would certify
+   * unpublished bytes as server-confirmed. Such copies stay unstamped and
+   * take the recheck's conservative dirty branch (宁弹三选一不可静默覆盖).
+   * Best-effort: a failure simply leaves no stamp, and the conservative
+   * dirty branch covers the gap. */
+  const stampBoundCopyProvenance = useCallback(async (path: string, version: number): Promise<void> => {
+    try {
+      const described = await window.electronAPI?.fileEdit?.({ op: 'describe', path })
+      const rev = (described as { op?: string; result?: { rev?: unknown } } | undefined)?.result?.rev
+      if (typeof rev !== 'string' || rev.length === 0) return
+      projectFileSync.noteBoundCopyStamp(path, { checksum: rev, version })
+    } catch {
+      // Best-effort — the conservative dirty branch covers the gap.
+    }
+  }, [])
+
   /** Binds the fetched local copy: the marker URL becomes the path and the
    * viewer shows the content. `refVersion` rides unchanged (the LINK's
    * referenced version); `version` is the CURRENT one (D5: 绑定与命中调用传
    * 当前版本). P3 review (窄竞态): the call carries the caller's own `tabId`
    * — if Main already closed this tab, the answer is `tab-gone` and nothing
    * re-opens (关闭后不重开). */
-  const bindLocalCopy = useCallback(async (result: { path: string; version: number; unverified?: true }): Promise<void> => {
+  const bindLocalCopy = useCallback(async (result: { path: string; version: number; reused?: boolean; unverified?: true }): Promise<void> => {
     const sid = sessionIdRef.current
     const currentTab = tabRef.current
     const currentFile = currentTab.file
@@ -270,14 +347,34 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     setRecheckFailureReason(null)
     setFailureReason(null)
     setPhase('ready')
+    // P1-9 (UEE-18): the fresh copy REPLACED the bytes under any mounted
+    // editor face — bump the registry revision (no upload reason: these
+    // bytes came FROM the server) so the editor re-reads the disk and
+    // re-seeds; markdown/text now follow the new version instead of editing
+    // a stale face into the next conflict. Keyed by the COPY path (a first
+    // bind has no registry entry yet — the bump is a no-op there).
+    fileEditorRegistry.bumpContentRevision(result.path)
+    // F-B (P0-2 主路径落点): the server SERVED this download — stamp the
+    // sync entry with the copy's checksum so the recheck's 「首次复核+已落
+    // 戳+相等 → clean 自动换新」 main path is seeded. Copies bound WITHOUT a
+    // stamp (restored tabs, offline fallbacks, R4 G2 reused answers) take
+    // the conservative dirty branch instead. The fetch answer carries no
+    // checksum, so describe reads the just-downloaded bytes' rev (best-
+    // effort: a lost stamp costs a conservative three-option, never an
+    // overwrite; the ms-scale window cannot carry a user edit the server
+    // already holds).
+    if (result.unverified !== true && result.reused !== true) {
+      void stampBoundCopyProvenance(result.path, result.version)
+    }
     // A fresh bind needs no immediate recheck — stamp the dedup window.
     stampRecheck(currentTab.id, Date.now())
-  }, [refVersion])
+  }, [refVersion, stampBoundCopyProvenance])
 
   /** One fetch attempt + the confirm branch + the bind. `cancelCloses` is
    * true for the unbound flow (nothing shown yet — Q8-B closes the tab) and
-   * false for a recheck re-download (content stays). */
-  const runFetch = useCallback(async (options: { largeFileConfirmed?: boolean; cancelCloses: boolean }): Promise<void> => {
+   * false for a recheck re-download (content stays). `armedBy: 'recheck'`
+   * marks the U13 auto-rebind — its success flashes 「已更新」. */
+  const runFetch = useCallback(async (options: { largeFileConfirmed?: boolean; cancelCloses: boolean; armedBy?: 'initial' | 'recheck' }): Promise<void> => {
     const sid = sessionIdRef.current
     const currentWorkspace = workspaceIdRef.current
     const currentFile = tabRef.current.file
@@ -327,6 +424,11 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
         return
       }
       await bindLocalCopy(result)
+      // U13: the periodic recheck's clean auto-rebind flashes 「已更新」
+      // (10s badge; page/scroll ride the viewer-state bucket).
+      if (options.armedBy === 'recheck' && !disposedRef.current && seq === runSeqRef.current) {
+        projectFileSync.noteUpdatedFlash(tabRef.current.url)
+      }
     } catch (error) {
       if (disposedRef.current || seq !== runSeqRef.current) return
       const reason = await mapFailure(error)
@@ -343,10 +445,18 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
    * content and raises the unverified notice (D5). P3 review: the failure's
    * OWN reason rides along — a definite verdict (没有权限 / 已删除·回收站)
    * shows its copy in the notice slot, everything else keeps the generic
-   * 「未能确认版本」 line. */
+   * 「未能确认版本」 line.
+   *
+   * POO-450 (U13): the detail read carries `includeEditLease` (the U12
+   * header read refreshes on the same call) and feeds the sync controller
+   * the asset's revision/version/checksum (its publish CAS knowledge). A
+   * newer version NO LONGER overwrites blindly — with unwritten local edits
+   * it raises the assistant-version three-option instead (Q4-A); a CLEAN
+   * file auto-rebinds and flashes 「已更新」. */
   const runRecheck = useCallback(async (): Promise<void> => {
     const currentWorkspace = workspaceIdRef.current
-    const currentFile = tabRef.current.file
+    const currentTab = tabRef.current
+    const currentFile = currentTab.file
     if (!currentWorkspace || currentFile?.state !== 'project' || !currentFile.productSpaceId || !currentFile.projectId) return
     try {
       const detail = await window.electronAPI.pcGetAsset({
@@ -354,12 +464,72 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
         productSpaceId: currentFile.productSpaceId,
         projectId: currentFile.projectId,
         assetId: currentFile.assetId,
+        includeEditLease: true,
       })
       if (disposedRef.current) return
-      if (detail.asset.current.version === boundVersionRef.current) return
-      // A newer version exists — download it through the same machine (the
-      // dialog branch included; a cancel here keeps the shown content).
-      await runFetchRef.current({ cancelCloses: false })
+      const boundPath = currentTab.url
+      // R3 review fix: capture what the server confirmed to THIS copy BEFORE
+      // the noteServerAsset call below refreshes the knowledge —
+      // hasUnpublishedLocalWrite's never-published branch compares the local
+      // rev against THIS, not against the checksum this very read just
+      // learned (that comparison flagged every clean viewer copy as
+      // local-only bytes the moment anyone else published a newer version).
+      const confirmedServerChecksumBefore = projectFileSync.confirmedServerChecksumOf(boundPath)
+      const revision = typeof detail.asset.revision === 'number' ? detail.asset.revision : null
+      const serverVersion = detail.asset.current.version
+      const checksum = detail.asset.current.checksumSha256
+      // D6: the recheck's lease observation joins the same read (the hook
+      // carries includeEditLease since U12) — the tab feeds it to the lease
+      // controller below.
+      setRecheckEditLease(detail.asset?.editLease ?? null)
+      if (revision !== null) {
+        projectFileSync.noteServerAsset(boundPath, {
+          revision,
+          version: serverVersion,
+          checksumSha256: checksum,
+        })
+      }
+      // F-B redesign: the server's own answer is the ONLY publish-knowledge
+      // authority — a checksum equal to the registry's lastWrittenRev means
+      // the server NOW holds these bytes. The assistant's fire-and-forget
+      // publish and the startup journal retry both confirm through here
+      // (their outcomes never notify the renderer directly); the 判定 order
+      // is confirmedBefore → noteServerAsset → confirm → dirty.
+      if (typeof checksum === 'string' && checksum.length > 0) {
+        projectFileSync.confirmServerBytes(boundPath, checksum)
+      }
+      if (serverVersion === boundVersionRef.current) return
+      // A newer version exists — the dirty guard decides (U13 + P1-9):
+      // unwritten edits raise the three-option, and so does content that is
+      // written to disk but NOT yet published (the 30s debounce window, a
+      // failing publish, a pending journal entry) — a re-fetch would
+      // silently overwrite those bytes. Only a truly clean copy auto-rebinds.
+      // R5 H1-b: the face classification rides along — a host-less face
+      // (html/无法预览/旧 office/>100MB) is exempt from the conservative
+      // branch (维持原首复核换新). 图片与运行时形态不豁免：谓词只看扩展名，
+      // 看不到运行时形态——图片 face 与运行时才知道的形态（转码失败等）走
+      // 保守主分支，宁弹三选一不可静默覆盖（宁弹设计）；every other face
+      // stays conservative while the entry's provenance is unproven
+      // (R5 H1-a).
+      const dirty = fileEditorRegistry.hasUnwrittenChanges(
+        fileEditorRegistry.getWrittenBaseline(boundPath)?.content ?? null,
+        fileEditorRegistry.getPendingContent(boundPath),
+      ) || projectFileSync.hasUnpublishedLocalWrite(boundPath, confirmedServerChecksumBefore, {
+        hostFaceEditable: projectFileFaceHasEditableEditor(currentTab),
+      })
+      if (dirty) {
+        // A pending publish conflict/incoming decision owns the file — do
+        // not stack a second card on it.
+        const syncSnapshot = projectFileSync.getSnapshot(boundPath)
+        if (!syncSnapshot?.conflict && !syncSnapshot?.incoming) {
+          projectFileSync.noteIncomingVersion(boundPath, {
+            version: serverVersion,
+            ...(revision !== null ? { revision } : {}),
+          })
+        }
+        return
+      }
+      await runFetchRef.current({ cancelCloses: false, armedBy: 'recheck' })
     } catch (error) {
       if (disposedRef.current) return
       // 复查失败：内容保留 + 按原因的未确认版本提示 (D5 + P3 review).
@@ -389,6 +559,35 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     void runFetchRef.current({ cancelCloses: true })
   }, [assetId, bound, boundPath, tab.id])
 
+  // POO-450 (U13): the PERIODIC version recheck — Plan U13「60 秒周期复核」
+  // (before this there was only the mount/activate check). One interval per
+  // bound tab; the 60s dedup map keeps a remount from double-checking.
+  useEffect(() => {
+    if (!assetId || !bound) return
+    const timer = window.setInterval(() => {
+      const last = lastRecheckAt.get(tabRef.current.id)
+      if (last !== undefined && Date.now() - last < RECHECK_DEDUPE_MS) return
+      stampRecheck(tabRef.current.id, Date.now())
+      void runRecheckRef.current()
+    }, RECHECK_PERIOD_MS)
+    return () => { window.clearInterval(timer) }
+  }, [assetId, bound])
+
+  // U13: after a sync-card action resolves (merge published / theirs taken),
+  // the tab's bound version re-aligns through the standard recheck — the
+  // next pass answers the reused local copy and updates the version chip.
+  const [lastActionSeq, setLastActionSeq] = useState(0)
+  const syncSnapshot = projectFileSync.useProjectFileSyncState(bound ? boundPath : null)
+  useEffect(() => {
+    if (!bound) return
+    const entry = projectFileSync.actionSeqOf(boundPath)
+    if (entry > lastActionSeq) {
+      setLastActionSeq(entry)
+      lastRecheckAt.delete(tab.id)
+      void runRecheckRef.current()
+    }
+  }, [bound, boundPath, lastActionSeq, syncSnapshot, tab.id])
+
   // P3 review: the failure face's 重试 used to close the tab unconditionally
   // on cancel — but a retry only reaches the confirm dialog when the tab had
   // content to keep (a bound tab re-downloading a newer version). Cancel now
@@ -410,6 +609,7 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     versionNotice,
     unverified,
     recheckFailureReason,
+    recheckEditLease,
     retry,
     confirmElement,
   }

@@ -63,6 +63,11 @@ import {
 } from './handlers/task-events.ts';
 import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles, handleProjectContextGrep, handleProjectContextReadLines } from './handlers/project-context.ts';
 import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, UploadProjectFilesArgsSchema, ProjectContextGrepArgsSchema, ProjectContextReadLinesArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, UPLOAD_PROJECT_FILES_TOOL_NAME, PROJECT_CONTEXT_GREP_TOOL_NAME, PROJECT_CONTEXT_READ_LINES_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
+// POO-450 U6: the file-editor session tools — schemas + facade contract live
+// in the dependency-free file-edit-types.ts (shared protocol shapes are
+// mirrored there; see the module header for the drift rule).
+import { handleEditFileAt, handleOpenFileInSidebar } from './handlers/file-edit.ts';
+import { EditFileAtArgsSchema, OpenFileInSidebarArgsSchema, EDIT_FILE_AT_TOOL_NAME, OPEN_FILE_IN_SIDEBAR_TOOL_NAME, FILE_EDIT_AT_TOOL_NAME_SET } from './file-edit-types.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -118,6 +123,9 @@ export const CredentialPromptSchema = z.object({
 // Re-export the canonical request_user_input schema so consumers can import
 // everything tool-related from this module.
 export { RequestUserInputArgsSchema } from './question-types.ts';
+// POO-450 (U6): the file-editor tools' names/set re-exported alongside the
+// other tool constants (consumers import everything tool-related from here).
+export { EDIT_FILE_AT_TOOL_NAME, OPEN_FILE_IN_SIDEBAR_TOOL_NAME, FILE_EDIT_AT_TOOL_NAME_SET } from './file-edit-types.ts';
 
 // POO-349 U2b: re-export the load_tools schema + canonical name so consumers
 // can import everything tool-related from this module too.
@@ -1314,6 +1322,31 @@ Every returned line is prefixed with its 1-based line number (\`行123｜…\`),
 
 **Failure rules:** deployment is NEVER retried automatically — after a deploy starts, a failure is final. Report the failure honestly to the user with the exact error; do not re-call the tool on your own and do not claim a URL exists that was not returned.`,
 
+  edit_file_at: `Apply the user's point-and-say edits to the ONE file they pointed at in the sidebar, through the file editor's write pipeline (per-place change records, undo, courtesy queue and live view update are all handled for you).
+
+**The one-file rule (hard):** \`file\` MUST be exactly the file the user named in this turn (the <file_edit_target> reminder). Any other path is refused. NEVER modify that file with Write/Edit/Bash instead — those bypass the change records, the undo list and the live view update. If the tool reports an error, report it honestly; do not work around it with another tool.
+
+**Anchors — validate before write (every op is checked against the file BEFORE anything is written; a failed check skips only that place and is reported back):**
+- text: \`{ kind: 'text', line, col }\` (1-based) + \`find\` = the exact text at that place; the place may drift ±5 lines.
+- pptx: \`{ kind: 'pptx', slideIndex, shapeId }\` (+ optional paragraphIndex/rowIndex/cellIndex) + \`find\`.
+- docx: \`{ kind: 'docx', contextBefore?, contextAfter? }\` + \`find\` = the text to replace (paragraphs are located by text, never by index).
+- xlsx: \`{ kind: 'xlsx', sheetName, range }\` with \`set.value\` for literal values (formula cells are refused), or \`set.bold/fontSize/color\` for styling.
+- whole-file (rule edits): \`{ kind: 'whole-file' }\` + \`find\` (+ \`max\` ≤ 200) — the engine finds every occurrence and reports each one.
+
+**PDF:** never edited in place. Produce a new file (e.g. via Bash) with the requested content and open it with open_file_in_sidebar; the original stays untouched.
+
+**Extras:** \`note\` is shown to the user verbatim on the result card. \`needsReply: true\` marks the card as "answer the assistant" — the user's answer arrives as a normal message with the same target again. \`forkOnWrite: true\` writes the changes to a NEW file "<name> (assistant's version)" and opens it in the sidebar, leaving the original untouched.
+
+**Failure rules:** calls are NEVER retried automatically. A \`deferred\` result means someone else is editing the file — the edit is queued and will apply on its own (up to 2 hours); say so and do not retry or edit the file another way.`,
+
+  open_file_in_sidebar: `Open a file in the sidebar file area of the session (read-only action — it never writes anything).
+
+Use it to show the user a file they should look at: a PDF/text copy you produced from a PDF (PDF itself is never edited in place), a fork created with edit_file_at's forkOnWrite, or any session/workspace file relevant to your answer.
+
+**Path rules:** the path is the file's absolute path as it exists on disk.
+
+**Failure rules:** calls are NEVER retried automatically; report the failure honestly to the user.`,
+
 } as const;
 
 // ============================================================
@@ -1452,6 +1485,20 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // fail closed even if a stale registration still advertises them).
   { name: 'project_context_search', description: TOOL_DESCRIPTIONS.project_context_search, inputSchema: ProjectContextSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectContextSearch },
   { name: 'project_context_read', description: TOOL_DESCRIPTIONS.project_context_read, inputSchema: ProjectContextReadArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectContextRead },
+  // POO-450 U6: the file-editor session tools — registered ONLY for a turn
+  // armed by the session layer (see SessionToolFilterOptions.allowFileEditAt):
+  // safe mode NEVER sees them; ask mode only when the turn carries the
+  // user's named-file authorization; allow-all turns do; a managers-policy
+  // project hides them from non-admin members (rides the projectFilesWritable
+  // probe like the other project WRITE tools). safeMode 'allow' is the
+  // REGISTRATION-level classification only — the actual authorization (the
+  // per-turn named-file grant and the ask-mode external-location gate) is
+  // re-judged server-side inside the facade on every call, so a stale
+  // registration fails closed with `blocked`. edit_file_at writes ONLY
+  // through the U2 write pipeline (applyEdits dispatch); open_file_in_sidebar
+  // is read-only.
+  { name: 'edit_file_at', description: TOOL_DESCRIPTIONS.edit_file_at, inputSchema: EditFileAtArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: false, handler: handleEditFileAt },
+  { name: 'open_file_in_sidebar', description: TOOL_DESCRIPTIONS.open_file_in_sidebar, inputSchema: OpenFileInSidebarArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleOpenFileInSidebar },
   // POO-376: line-level grep + exact line-range read over the project's file
   // texts (conversion/caching fully behind the facade). Read-only lookups
   // like search/read — same visibility gate, available in safe mode, NOT
@@ -1566,6 +1613,19 @@ export interface SessionToolFilterOptions {
    */
   projectFilesWritable?: boolean;
   /**
+   * POO-450 (U6): only a turn the session layer ARMED for file editing
+   * exposes `edit_file_at` / `open_file_in_sidebar`. The session layer folds
+   * the per-turn matrix into this one flag: safe mode never arms; ask mode
+   * arms only when the send carries the user's named-file authorization;
+   * allow-all arms; a managers-policy project keeps non-admin members
+   * unarmed. Fail closed by default so every consumer that does not know the
+   * flag keeps its exact previous tool set — and a turn without the armed
+   * flag never sees the tools even in allow-all. The flag is VISIBILITY
+   * only: the facade re-judges the named-file grant and the location grant
+   * on every call.
+   */
+  allowFileEditAt?: boolean;
+  /**
    * POO-104 model-side component index (proposal §5.7): the enabled-component
    * catalog snapshot appended, one `type — one-line description` per entry, to
    * the render_ui tool description. Description-only — it never changes which
@@ -1619,6 +1679,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
+  const allowFileEditAt = options?.allowFileEditAt ?? false;
   const allowHostTools = options?.allowHostTools ?? false;
   const includeLoadTools = options?.includeLoadTools ?? false;
   const includeUseTool = options?.includeUseTool ?? false;
@@ -1663,6 +1724,13 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
       !projectFilesWritable
       && (def.name === UPLOAD_PROJECT_FILES_TOOL_NAME || def.name === 'project_context_suggest')
     ) {
+      return false;
+    }
+    // POO-450 (U6): the file-editor tools exist only on a turn the session
+    // layer armed (per-turn named-file authorization × permission mode ×
+    // project write policy — the whole matrix folds into the one flag at the
+    // eligibility boundary). Fail closed: no flag, no tools.
+    if (!allowFileEditAt && FILE_EDIT_AT_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {
@@ -1802,6 +1870,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowProjectContext?: boolean;
   /** POO-358: the project WRITE tools' per-turn gate (default true). */
   projectFilesWritable?: boolean;
+  /** POO-450 (U6): the file-editor tools' per-turn gate (default false). */
+  allowFileEditAt?: boolean;
   allowHostTools?: boolean;
   includeLoadTools?: boolean;
   includeUseTool?: boolean;
@@ -1816,6 +1886,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowGoalUpdate: opts?.allowGoalUpdate,
     allowProjectContext: opts?.allowProjectContext,
     projectFilesWritable: opts?.projectFilesWritable,
+    allowFileEditAt: opts?.allowFileEditAt,
     allowHostTools: opts?.allowHostTools,
     includeLoadTools: opts?.includeLoadTools,
     includeUseTool: opts?.includeUseTool,

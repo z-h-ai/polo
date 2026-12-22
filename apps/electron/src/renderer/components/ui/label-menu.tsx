@@ -2,6 +2,10 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import { Check, Plus } from 'lucide-react'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { cn } from '@/lib/utils'
 import { LabelIcon } from './label-icon'
 import {
@@ -103,6 +107,9 @@ export function InlineLabelMenu({
   const listRef = React.useRef<HTMLDivElement>(null)
   const { t } = useTranslation()
   const [selectedIndex, setSelectedIndex] = React.useState(0)
+  // POO-449 U2: the caret float portals to body (ViewportPortal) — the
+  // surface owner closes it through the host's own open contract.
+  useRegisterBodyLayer(open, () => onOpenChange(false), 'LabelMenu')
   const filteredItems = filterItems(items, filter)
   const filteredStates_ = filterSessionStatuses(states, filter, t)
 

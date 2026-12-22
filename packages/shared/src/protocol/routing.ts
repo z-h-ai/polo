@@ -47,6 +47,19 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // workspace's filesystem) and markitdown-js runs in the local runtime, so
   // this never proxies to a remote server.
   RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT,
+  // POO-450 (U2): the file editor's write surface. Writes target the USER's
+  // local files (session dir / workspace / project local copy / home) through
+  // the trusted-side write pipeline; the renderer never holds a transfer path.
+  // A remote workspace server can't resolve these paths, so they never proxy.
+  RPC_CHANNELS.file.WRITE_TEXT,
+  RPC_CHANNELS.file.EDIT,
+  // POO-449 (U10): the legacy Office (.doc/.xls/.ppt) → modern format
+  // converter. Same boundary as EXTRACT_DOCUMENT_TEXT: the path is the USER's
+  // local file and the converters (LibreOffice / textutil / SheetJS) run in
+  // the local runtime; products are written to THIS device's app-data
+  // directory (the handler, not the renderer, owns the output path), so it
+  // never proxies to a remote workspace server.
+  RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE,
   // file — draft hydration for user-attached paths. Paths in drafts.json were captured
   // via webUtils.getPathForFile in the renderer, so they point at the user's local machine
   // — even when the workspace itself lives on a remote server. Routing this REMOTE_ELIGIBLE
@@ -145,6 +158,12 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // under ~/Polo/项目文件/ through the trusted Admin session; the renderer
   // never supplies a path component, so it can never be workspace-routable.
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
+
+  // POO-450 U3 — the asset edit lease commands (acquire/renew/release). The
+  // lease state is per-device: it rides THIS device's trusted Admin session
+  // and the structured downgrade outcome drives THIS device's editor UI, so
+  // like the rest of the pc block it can never be workspace-routable.
+  RPC_CHANNELS.projectContext.EDIT_LEASE,
 
   // POO-332 — chat-side transfer controls (upload_project_files jobs). The
   // job table lives in THIS process's memory (chat-transfer-registry.ts) and

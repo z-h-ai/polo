@@ -44,6 +44,10 @@ export const PC_ERROR_CODES = [
   "pc_upload_failed",
   "pc_content_not_indexed",
   "pc_trash_expired",
+  // POL-403 edit lease: acquire/renew ran into ANOTHER member's still-valid
+  // marker (or a release was attempted on one). 409; details.editLease
+  // carries the current valid holder.
+  "pc_edit_lease_held",
   // Client-side transport codes (adjudication D7): an unreachable admin and
   // a signed-out member are distinct, actionable states.
   "pc_service_unavailable",

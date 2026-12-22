@@ -103,6 +103,14 @@ export const CHANNEL_MAP = {
   readFileBinary: invoke(RPC_CHANNELS.file.READ_BINARY),
   // POO-304 (D8): the Office preview's text version (the card's only new channel).
   extractDocumentText: invoke(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT),
+  // POO-450 (U2): the file editor's write pipeline (LOCAL_ONLY — local paths).
+  fileWriteText: invoke(RPC_CHANNELS.file.WRITE_TEXT),
+  fileEdit: invoke(RPC_CHANNELS.file.EDIT),
+  // POO-449 (U10): legacy Office (.doc/.xls/.ppt) → modern format conversion —
+  // the ONE new channel this card adds. LOCAL_ONLY (see routing.ts): the
+  // renderer supplies the source path only; the output path is decided
+  // trusted-side.
+  convertLegacyOffice: invoke(RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),
@@ -474,6 +482,10 @@ export const CHANNEL_MAP = {
   // POO-261 C6: fetch ONE file's current version into the on-device project
   // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
+  // POO-450 U3 (POL-403): the edit lease commands — the structured outcome
+  // rides the return value; invokeCoded keeps the exceptional pc_* throws
+  // (signin/validation) classable on the renderer side.
+  pcEditLease: invokeCoded(RPC_CHANNELS.projectContext.EDIT_LEASE),
 
   // POO-332: chat-side transfer controls (upload_project_files jobs) —
   // accept-and-return (`started`/`not_found`/`not_running`); the structured

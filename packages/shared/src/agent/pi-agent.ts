@@ -903,6 +903,11 @@ export class PiAgent extends BaseAgent {
   // project_context_suggest). Default true matches the base agent.
   private _lastRegisteredProjectFilesWritable: boolean = true;
 
+  // POO-450 (U6): last allowFileEditAt value sent to the subprocess — drift
+  // detection for the file-editor tools (edit_file_at / open_file_in_sidebar).
+  // Default false matches the base agent's fail-closed flag.
+  private _lastRegisteredAllowFileEditAt: boolean = false;
+
   // POO-349 U2b: last includeLoadTools value sent to the subprocess — drift
   // detection for the load_tools entry. Flips when the contextOnDemand switch
   // toggles or the model moves between an interceptor-supported API and an
@@ -1508,6 +1513,10 @@ export class PiAgent extends BaseAgent {
       // POO-358: the two project WRITE tools ride their own per-turn gate
       // (the shared capability probe; probe failure answers true).
       projectFilesWritable: this.projectFilesWritable,
+      // POO-450 (U6): the file-editor tools ride the per-turn armed flag —
+      // participates in the drift detection below (a turn with the user's
+      // named-file authorization must re-register the toolset).
+      allowFileEditAt: this.allowFileEditAt,
       // POO-286: process-level static — deliberately NOT a per-turn flag, so
       // it stays out of syncSessionToolRegistration's drift detection.
       allowHostTools: assistantHostToolsAvailable(),
@@ -1579,9 +1588,10 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowGoalUpdate = this.allowGoalUpdate;
     this._lastRegisteredAllowProjectContext = this.allowProjectContext;
     this._lastRegisteredProjectFilesWritable = this.projectFilesWritable;
+    this._lastRegisteredAllowFileEditAt = this.allowFileEditAt;
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool})`);
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool})`);
   }
 
   /**
@@ -1596,6 +1606,10 @@ export class PiAgent extends BaseAgent {
     const goalDrifted = this._lastRegisteredAllowGoalUpdate !== this.allowGoalUpdate;
     const pctxDrifted = this._lastRegisteredAllowProjectContext !== this.allowProjectContext;
     const pfwDrifted = this._lastRegisteredProjectFilesWritable !== this.projectFilesWritable;
+    // POO-450 (U6): the file-editor tools' armed flag drifts between an
+    // armed turn (named-file authorization carried / allow-all) and a bare
+    // turn — either direction must re-register so the toolset follows.
+    const fileEditDrifted = this._lastRegisteredAllowFileEditAt !== this.allowFileEditAt;
     // POO-349 U2b: the load_tools entry flips with the contextOnDemand switch
     // or with the current model's interceptor support (Google/Bedrock ↔
     // supported API) while the subprocess stays alive — a drift must
@@ -1604,7 +1618,7 @@ export class PiAgent extends BaseAgent {
     // switch (isUseToolDispatcherActive) — drift on EITHER entry re-registers.
     const includeLoadToolsDrifted = this._lastRegisteredIncludeLoadTools !== this.isOnDemandContextActive();
     const includeUseToolDrifted = this._lastRegisteredIncludeUseTool !== this.isUseToolDispatcherActive();
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !pfwDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}) — re-registering session tools`);
@@ -2980,6 +2994,9 @@ export class PiAgent extends BaseAgent {
       // the ctx, so a session that leaves the project fence stops resolving
       // immediately. Null factory = the handlers fail closed.
       getProjectContext: () => this.getProjectContext?.() ?? null,
+      // POO-450 (U6): same live factory forward for the file-edit facade —
+      // resolved at tool-call time, never cached.
+      getFileEditAt: () => this.getFileEditAt?.() ?? null,
       // POO-361 (rule 05): a rejected session-tool call lands in the
       // diagnostic log (and from there in the feedback diag-tail and the
       // polo-admin client-error mirror). `this._model` is the RUNTIME model —
@@ -3059,6 +3076,16 @@ export class PiAgent extends BaseAgent {
       if (toolName === 'update_app_data' && !this.allowGenerateApp) {
         return {
           content: 'update_app_data is not available in this session. Create a canvas app with generate_app first, or present the data as markdown, a datatable block, or a render_ui card instead.',
+          isError: true,
+        };
+      }
+      // POO-450 (U6): the file-editor tools exist only on a turn the session
+      // layer armed — a stale subprocess registration must not let an
+      // unarmed turn (safe mode, no named file) reach the facade. The facade
+      // re-judges the named-file grant per call regardless.
+      if ((toolName === 'edit_file_at' || toolName === 'open_file_in_sidebar') && !this.allowFileEditAt) {
+        return {
+          content: 'edit_file_at / open_file_in_sidebar are not available in this turn. File editing only exists on a turn where the user pointed at a file in the sidebar.',
           isError: true,
         };
       }
@@ -4162,6 +4189,8 @@ export class PiAgent extends BaseAgent {
           // POO-196: same live factory forward the Claude registration uses —
           // the facade resolves at tool-call time, never cached in the record.
           getProjectContext: () => this.getProjectContext?.() ?? null,
+          // POO-450 (U6): same live factory forward for the file-edit facade.
+          getFileEditAt: () => this.getFileEditAt?.() ?? null,
           queryFn: (request) => this.queryLlm(request),
         },
         ownerToken,

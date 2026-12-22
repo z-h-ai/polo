@@ -33,6 +33,8 @@ export type {
   StoredAttachment,
   ContentBadge,
   WebElementReference,
+  FileSelectionAnchor,
+  FileSelectionReference,
   AnnotationAuthor,
   AnnotationBody,
   AnnotationIntent,
