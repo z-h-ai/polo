@@ -54,9 +54,12 @@
  *  - Hook failures are isolated: every hooks.* call is try/caught
  *    ("observation must never break the request path", mirroring
  *    shared/src/credentials/invocation-credential-proxy.ts, whose rejection
- *    logs go through writeDiagEvent the same way — no environment gate).
- *    The failure is written to the diagnostic log as
- *    `turn_runtime_hook_failed`; the per-request issued/end logs the worker
+ *    logs go through writeDiagEvent the same way — NO environment gate).
+ *    The failure is written through the leaf bridge
+ *    shared/src/diagnostics/turn-runtime-diag.ts (diag.log where the diag
+ *    log is enabled; unconditional stderr in the worker, which cannot import
+ *    diag-log without dragging main-process-only native dependencies into
+ *    its single-file bundle); the per-request issued/end logs the worker
  *    adds in session-server keep their POLO_TURN_RUNTIME_DEBUG gate.
  *  - The resend loop only follows STRICT downgrades: a policy-returned next
  *    value >= the rejected one stops the ladder and surfaces the original
@@ -79,7 +82,7 @@ import type { AgentSession } from '@mariozechner/pi-coding-agent';
 import type { StreamFn } from '@mariozechner/pi-agent-core';
 import { OUTPUT_LIMITS } from './params.ts';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
-import { writeDiagEvent } from '../../../shared/src/diagnostics/diag-log';
+import { writeTurnRuntimeDiagEvent } from '../../../shared/src/diagnostics/turn-runtime-diag.ts';
 
 /** The registered per-request output limit for a model (plan Q1). */
 export function registeredOutputLimit(model: Model<Api>): number {
@@ -154,7 +157,12 @@ const AUTH_ERROR_PATTERNS = [
   /\b401\b/, /\b403\b/, /unauthorized/i, /invalid api key/i, /invalid_api_key/i,
   /authentication/i, /permission denied/i, /forbidden/i,
 ];
-const RATE_LIMIT_ERROR_PATTERNS = [
+/**
+ * Rate-limit / throttling shapes. Exported for the turn runtime's overflow
+ * judgment (plan Q3: the overflow word list never classifies a throttling
+ * error as context overflow).
+ */
+export const RATE_LIMIT_ERROR_PATTERNS = [
   /\b429\b/, /rate limit/i, /too many requests/i, /quota/i, /throttl/i,
 ];
 const OVERFLOW_EXCLUSION_PATTERNS: RegExp[] = getOverflowPatterns()
@@ -182,10 +190,10 @@ export function isMaxTokensRejection(errorMessage: string | undefined): boolean 
  * shared/src/credentials/invocation-credential-proxy.ts): a hook that throws
  * is a bug in the observer, never a reason to break the request, the stream
  * forwarding or a transparent resend. Recorded as a `turn_runtime_hook_failed`
- * diagnostic event (same channel as the credential proxy's rejection logs —
- * no environment gate; the diag writer is inert where the log is not enabled)
- * and dropped. Machine tokens only: the hook name plus a bounded scrubbed
- * summary, never event payloads.
+ * diagnostic event through the leaf bridge (diag.log where the diag log is
+ * enabled; unconditional stderr in the worker — see turn-runtime-diag.ts) and
+ * dropped. NO environment gate. Machine tokens only: the hook name plus a
+ * bounded scrubbed summary, never event payloads.
  */
 function callHook<K extends keyof OutputLimitHooks>(
   hooks: OutputLimitHooks,
@@ -198,7 +206,7 @@ function callHook<K extends keyof OutputLimitHooks>(
     hook(...args);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    writeDiagEvent({
+    writeTurnRuntimeDiagEvent({
       event: 'turn_runtime_hook_failed',
       hook: String(key),
       reason: message.length > 200 ? message.slice(0, 197) + '…' : message,

@@ -24,6 +24,7 @@ import { setAdminRequestObserver, type AdminRequestFailureObservation } from '..
 import { CLIENT_ERRORS_PATH, CLIENT_TIMINGS_PATH } from '../admin/types.ts';
 import { coerceDiagField, type DiagFieldValue } from './sanitize.ts';
 import { recordRecentAdminFailure } from './recent-failures.ts';
+import { setTurnRuntimeDiagWriter } from './turn-runtime-diag.ts';
 
 export const DIAG_LOG_MAX_FILE_BYTES = 2 * 1024 * 1024;
 /** Rotated files kept besides the live one: diag.log.1, diag.log.2 → ≤ 6 MB total. */
@@ -543,11 +544,15 @@ export function enableDiagLog(options: DiagLogOptions = {}): void {
   state.dropped = 0;
   state.enabled = true;
   setAdminRequestObserver(recordAdminRequestFailure);
+  // POO-479: route the turn runtime's leaf-bridge events into this log (see
+  // turn-runtime-diag.ts for why the worker cannot import this module).
+  setTurnRuntimeDiagWriter(event => writeDiagEvent({ event: 'turn_runtime_hook_failed', hook: event.hook, reason: event.reason }));
 }
 
 /** Turn the writer off, uninstall the observer and forget the configuration. */
 export function disableDiagLog(): void {
   setAdminRequestObserver(null);
+  setTurnRuntimeDiagWriter(null);
   state.enabled = false;
   state.filePath = DIAG_LOG_DEFAULT_PATH;
   state.markerPath = join(dirname(DIAG_LOG_DEFAULT_PATH), RUN_MARKER_FILE_NAME);

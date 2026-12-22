@@ -6,6 +6,8 @@
  * — the constants themselves stay hard-coded (unit 5 calibration adjusts them
  * here, with a comment, not at call sites).
  */
+export type TurnRuntimeParams = { -readonly [K in keyof typeof TURN_RUNTIME]: number };
+
 export const TURN_RUNTIME = {
   /** Watchdog: no first provider event this long after the request was issued ends the turn as no_response. */
   firstEventTimeoutMs: 30_000,
@@ -18,6 +20,30 @@ export const TURN_RUNTIME = {
   /** Deadline for one explicit compaction operation. */
   compactionDeadlineMs: 300_000,
 } as const;
+
+/**
+ * Test seam for the loopback wire tests (POO-479 unit 3): those tests run the
+ * REAL `session-server.ts` subprocess, and the 30s / 10min watchdogs cannot
+ * be waited out inside a test budget. The tests spawn the worker with
+ * `POLO_TURN_RUNTIME_PARAMS` (a JSON object of positive millisecond values);
+ * production never sets it, so the shipped defaults above stay the single
+ * source of truth. Invalid or out-of-vocabulary values are ignored.
+ */
+export function resolveTurnRuntimeParams(): TurnRuntimeParams {
+  const raw = process.env.POLO_TURN_RUNTIME_PARAMS;
+  if (!raw) return { ...TURN_RUNTIME };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const merged = { ...TURN_RUNTIME } as TurnRuntimeParams;
+    for (const key of Object.keys(TURN_RUNTIME) as Array<keyof typeof TURN_RUNTIME>) {
+      const value = parsed[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) merged[key] = value;
+    }
+    return merged;
+  } catch {
+    return { ...TURN_RUNTIME };
+  }
+}
 
 /**
  * POO-480 — per-turn continuation budgets. Each counter is independent;
