@@ -7,7 +7,7 @@
  * The review's leak: `memory.hasCommand(command)` and the session whitelist
  * (keyed by the FIRST WORD, `git`) fired BEFORE any rememberability check, so
  * a remembered plain `git push` silently auto-allowed `git push --force`.
- * Every probe row below clicks 「这次对话都允许」/「以后都不再问」 on the
+ * Every probe row below clicks 「这次对话都允许」/「始终允许」 on the
  * ordinary card of `first` and then asserts which `later` commands still ask.
  */
 import { describe, it, expect, afterAll } from 'bun:test';
@@ -182,7 +182,7 @@ describe('高-2: the session whitelist (first-word key) re-checks rememberabilit
 });
 
 describe('高-1 end-to-end: path-form wrappers never remember the wrapper word', () => {
-  it('clicking 以后都不再问 on a path-form card stores the REAL head class, and rm still asks', () => {
+  it('clicking 始终允许 on a path-form card stores the REAL head class, and rm still asks', () => {
     const S = makeSession('abs-proj');
     const info = S.card('/usr/bin/env rm -rf ./build');
     expect(info!.grant).toEqual({ session: false, project: false });

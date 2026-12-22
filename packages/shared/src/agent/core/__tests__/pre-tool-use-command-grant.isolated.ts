@@ -5,7 +5,7 @@
  * without the sudo strip, so the wrapper-command gaps never showed.
  *
  * Every row of the review probe table is pinned here: which remember
- * buttons the card offers (`grant`), what the 「以后都不再问」 would
+ * buttons the card offers (`grant`), what the 「始终允许」 would
  * remember (`rememberKey.pattern`) and whether the project level exists at
  * all (bound to the remembered-grant scope, review L10).
  */

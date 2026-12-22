@@ -622,6 +622,129 @@ describe('BrowserCDP', () => {
     })
   })
 
+  describe('readText (POO-478 read-only page text)', () => {
+    /** A snapshot mock that keeps ONE element ref (@e1) so the element read
+     *  path can resolve it through the refMap exactly like click/fill. */
+    function snapshotWc(overrides: { callFunctionOn?: (params: any) => any; evaluate?: (params: any) => any } = {}) {
+      return createMockWebContents(async (method, params) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [{
+              nodeId: 1,
+              backendDOMNodeId: 42,
+              role: { value: 'button' },
+              name: { value: '打开详情' },
+            }],
+          }
+        }
+        if (method === 'DOM.resolveNode') {
+          expect(params.backendNodeId).toBe(42)
+          return { object: { objectId: 'obj-1' } }
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          return overrides.callFunctionOn ? overrides.callFunctionOn(params) : { result: { value: '打开详情' } }
+        }
+        if (method === 'Runtime.evaluate') {
+          return overrides.evaluate ? overrides.evaluate(params) : { result: { value: '整页可见文字 body text' } }
+        }
+        return {}
+      })
+    }
+
+    it('whole page: reads document.body.innerText via Runtime.evaluate', async () => {
+      const wc = snapshotWc()
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '整页可见文字 body text', truncated: false, totalLength: 16 })
+      // The evaluate call must ask for the BODY innerText only — a getter,
+      // never a script the page can observe as an action.
+      const call = (wc.debugger.sendCommand as any).mock.calls.find((c: any[]) => c[0] === 'Runtime.evaluate')
+      expect(call[1].expression).toContain('document.body.innerText')
+      expect(call[1].returnByValue).toBe(true)
+    })
+
+    it('element: resolves the ref through the refMap and reads its innerText via Runtime.callFunctionOn', async () => {
+      const wc = snapshotWc({
+        callFunctionOn: params => {
+          expect(params.objectId).toBe('obj-1')
+          expect(params.functionDeclaration).toContain('innerText')
+          expect(params.returnByValue).toBe(true)
+          return { result: { value: '打开详情' } }
+        },
+      })
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.getAccessibilitySnapshot()
+      const result = await cdp.readText('@e1')
+      expect(result).toEqual({ text: '打开详情', truncated: false, totalLength: 4 })
+    })
+
+    it('truncates a page longer than the evaluate-output cap (6000) and reports the full length', async () => {
+      const wc = snapshotWc({ evaluate: async () => ({ result: { value: '长'.repeat(6123) } }) })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result.truncated).toBe(true)
+      expect(result.totalLength).toBe(6123)
+      expect(result.text.length).toBe(6000)
+      expect(result.text).toBe('长'.repeat(6000))
+    })
+
+    it('keeps a page exactly at the cap untruncated', async () => {
+      const wc = snapshotWc({ evaluate: async () => ({ result: { value: 'a'.repeat(6000) } }) })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result.truncated).toBe(false)
+      expect(result.totalLength).toBe(6000)
+    })
+
+    it('a stale ref fails with the expired-reference error (no dispatch attempted)', async () => {
+      const wc = snapshotWc()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.getAccessibilitySnapshot()
+      const err = await rejectionOf(cdp.readText('@e99'))
+      expect(err.message).toContain('Browser target reference expired')
+      // The refusal happened BEFORE any node resolution or page call.
+      const methods = (wc.debugger.sendCommand as any).mock.calls.map((c: any[]) => c[0])
+      expect(methods).not.toContain('DOM.resolveNode')
+    })
+
+    it('coerces a non-string page answer to the empty read', async () => {
+      const wc = snapshotWc({ evaluate: async () => ({ result: { value: null } }) })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '', truncated: false, totalLength: 0 })
+    })
+
+    it('a document mid-navigation (body not yet parsed) returns the notReady shape instead of a plain empty read', async () => {
+      const expressions: string[] = []
+      const wc = snapshotWc({
+        evaluate: async params => {
+          expressions.push(String(params.expression))
+          if (String(params.expression).includes('document.body.innerText')) return { result: { value: '' } }
+          return { result: { value: true } } // the '!document.body' probe: body IS missing
+        },
+      })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '', truncated: false, totalLength: 0, notReady: true })
+      // The body-presence probe ran only AFTER the empty read came back —
+      // non-empty reads never pay for it.
+      expect(expressions[0]).toContain('document.body.innerText')
+      expect(expressions[1]).toBe('!document.body')
+    })
+
+    it('a rendered page with a body but no visible text keeps the plain empty read (no notReady)', async () => {
+      const wc = snapshotWc({
+        evaluate: async params => {
+          if (String(params.expression).includes('document.body.innerText')) return { result: { value: '' } }
+          return { result: { value: false } } // the probe: body IS present
+        },
+      })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '', truncated: false, totalLength: 0 })
+    })
+  })
+
   describe('inspectAction display facts', () => {
     /** CDP mock covering the full inspectAction flow for a non-ref command
      *  (objectId comes from document.activeElement). The display probes are
@@ -937,6 +1060,34 @@ describe('BrowserCDP', () => {
       expect(probe.call(stub({ localName: 'button', tagName: 'input', value: '表单值' }))).toBe('')
     })
 
+    it('POO-404 rule 01 (review P2-2): an icon-only button is named from its svg title, svg aria-label or img alt', async () => {
+      // The three icon-button shapes: <button><svg><title>删除</title></svg>…,
+      // <button><svg aria-label="清空">… and <button><img alt="移除">. The
+      // label probe must return the subtree name so the word lists (删除 →
+      // destructive) and the authorization model's targetText see it.
+      const { wc, labelDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<button id="svg-title"><svg viewBox="0 0 24 24"><title>删除</title><use href="#trash"></use></svg></button>',
+        '<button id="svg-label"><svg aria-label="清空" viewBox="0 0 24 24"></svg></button>',
+        '<button id="img-alt"><img src="/i/trash.png" alt="移除"></button>',
+        // Direct text wins over the subtree fallback: a button with visible
+        // text keeps the existing probe result (its label reaches facts.name
+        // through innerText — the plain-button pin).
+        '<button id="with-text"><svg><title>删除</title></svg>展开</button>',
+        '<button id="empty">仅文字为空</button>',
+      ].join('')
+      const probe = evalProbe(labelDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('svg-title'))).toBe('删除')
+      expect(probe.call(q('svg-label'))).toBe('清空')
+      expect(probe.call(q('img-alt'))).toBe('移除')
+      expect(probe.call(q('with-text'))).toBe('')
+      expect(probe.call(q('empty'))).toBe('')
+    })
+
     /** Shared mock for the two-stage landing hit: DOM.getNodeForLocation
      *  answers from a queue of backendNodeIds, DOM.resolveNode maps
      *  backendNodeId→objectId, and Runtime.callFunctionOn runs the REAL
@@ -1038,6 +1189,426 @@ describe('BrowserCDP', () => {
       await expect(cdp.actionPointMatches('7', 5, 5)).resolves.toBe(true)
       expect(hitLookups()).toHaveLength(1)
       expect(hitLookups()[0].includeUserAgentShadowDOM).toBe(false)
+    })
+  })
+
+  describe('POO-477 classification clue probes (spec §5)', () => {
+    /** The clue probe ships as a functionDeclaration string through
+     *  Runtime.callFunctionOn. These helpers capture the REAL shipped string
+     *  from the CDP mock and execute it against happy-dom elements — the
+     *  tests exercise the actual probe source, not a copy. */
+    function captureClueProbe() {
+      let clueDeclaration = ''
+      let clueArguments: unknown[] = []
+      const coreFacts = {
+        connected: true, frameUrl: '', tag: 'button', role: '', name: '', href: '',
+        inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false,
+      }
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') return { result: { type: 'object', objectId: 'obj-target' } }
+          if (params?.expression === 'document.title') return { result: { type: 'string', value: 'T' } }
+          return {}
+        }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 7 } }
+        // The delegated-listener detection (fill/type/paste/select commands)
+        // walks ancestor objectIds — answer empty so the flow proceeds.
+        if (method === 'Runtime.getProperties') return { result: [] }
+        if (method === 'DOMDebugger.getEventListeners') return { listeners: [] }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('isCredentialTarget')) {
+            clueDeclaration = params.functionDeclaration
+            clueArguments = (params.arguments ?? []).map((a: any) => a.value)
+            return { result: { value: { isCredentialTarget: false, iconClueText: '', containerText: '', regionText: '' } } }
+          }
+          return { result: { value: coreFacts } }
+        }
+        return {}
+      })
+      return { wc, clueDeclaration: () => clueDeclaration, clueArguments: () => clueArguments }
+    }
+
+    /** Runs the shipped clue probe against a happy-dom element (`this`),
+     *  with the happy document injected as the closure `document`. */
+    const evalClueProbe = (declaration: string, win: any) =>
+      new Function('document', 'return (' + declaration + ')')(win.document) as (...args: unknown[]) => unknown
+
+    it('credential detection: password type, autofill tokens, credential words, label text, card-number wording', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['fill', 'value'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<input id="password" type="password">',
+        '<input id="otp" autocomplete="one-time-code">',
+        '<input id="cc" autocomplete="cc-number">',
+        '<input id="named" placeholder="请输入验证码">',
+        '<input id="named-en" aria-label="Card number">',
+        // Review P1-3①: <label> text joins the identity — label[for] and the
+        // wrapping label. The field name itself stays clean.
+        '<label for="code-field">验证码</label><input id="code-field" name="code">',
+        '<label><span>银行卡号</span><input id="bank-no" type="text"></label>',
+        '<label for="login-pw">登录密码</label><input id="login-pw" type="text">',
+        // Review P1-3②: loosened English card-number wording — separator and
+        // case insensitive (cardNumber, Card no., card-no…). Third-round
+        // review P3-1 adds the cc-num variant (ccnum) and Credit/Debit card
+        // annotations, plus grouped 16-19 digit values (spaces stripped).
+        '<input id="cardnum" name="cardNumber">',
+        '<input id="cardno-ph" placeholder="Card no.">',
+        '<input id="card-dash" name="card-number">',
+        '<input id="ccnum" name="ccnum">',
+        '<label for="credit-label">Credit Card</label><input id="credit-label" name="card">',
+        '<input id="debit-ph" placeholder="Debit card">',
+        '<input id="digits" inputmode="numeric" name="member-card" value="6222021234567890">',
+        '<input id="digits-spaced" inputmode="numeric" name="member-card" value="4111 1111 1111 1111">',
+        // Fourth-round review P3: hyphen-grouped spellings hit too (hyphens
+        // stripped after whitespace before the 16-19 digit match).
+        '<input id="digits-hyphen" inputmode="numeric" name="member-card" value="4111-1111-1111-1111">',
+        '<input id="digits-short" inputmode="numeric" name="member-card" value="12345">',
+        '<input id="digits-noname" inputmode="numeric" value="6222021234567890">',
+        // Fourth-round review P3: the cardHOLDER field is not a credential —
+        // the Credit/Debit card annotation gets a (?!\…holder) guard ("Credit
+        // cardholder" names the cardholder, not the card number).
+        '<input id="holder-credit" placeholder="Credit cardholder">',
+        '<label for="holder-for">Credit Card Holder</label><input id="holder-for" name="fullname">',
+        '<input id="holder-plain" name="cardholder">',
+        '<textarea id="note" placeholder="备注"></textarea>',
+        '<input id="plain" placeholder="搜索关键词">',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      // Probe arguments: (verb, targetLabelText) — the delegated-listener flag
+      // is gone (review P1-4: it no longer triggers container text).
+      expect(probe.call(q('password'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('otp'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('cc'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('named'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('named-en'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // label[for] and the wrapping label carry the credential words in.
+      expect(probe.call(q('code-field'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('bank-no'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('login-pw'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // Loosened card wording: name/placeholder spellings all hit.
+      expect(probe.call(q('cardnum'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('cardno-ph'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('card-dash'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // P3-1: the cc-num variant and Credit/Debit card annotations hit.
+      expect(probe.call(q('ccnum'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('credit-label'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      expect(probe.call(q('debit-ph'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // 16-19 consecutive digits + card-named numeric field → credential.
+      expect(probe.call(q('digits'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // P3-1: grouped digit spellings hit too (spaces stripped before the
+      // 16-19 digit match).
+      expect(probe.call(q('digits-spaced'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // Fourth-round P3: hyphen-grouped spellings hit as well (hyphens
+      // stripped after whitespace).
+      expect(probe.call(q('digits-hyphen'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // Fourth-round P3: the cardholder field is NOT a credential — the
+      // Credit/Debit card annotation no longer swallows "Credit cardholder"
+      // (number qualifiers still require number/no/num/#, so only this
+      // annotation branch needed the holder guard).
+      expect(probe.call(q('holder-credit'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('holder-for'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('holder-plain'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      // Too short → not the digits arm; the card qualifier wording does not
+      // hit 'member-card' either (no number/no/# qualifier).
+      expect(probe.call(q('digits-short'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      // 16 digits but no 卡/card naming → not the digits arm.
+      expect(probe.call(q('digits-noname'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('note'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('plain'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+    })
+
+    it('icon clues: class names, data-icon / icon-* attributes and svg-use hrefs join the text, bounded to 500', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['click', 'target'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<button id="trash" class="trash icon-btn"></button>',
+        '<button id="attr" data-icon="delete-forever"></button>',
+        '<svg id="svg" class="svg-icon"><use href="#trash-symbol"></use></svg>',
+        '<button id="clean" class="primary rounded">下一步</button>',
+        `<button id="huge" class="${'F'.repeat(600)}"></button>`,
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(probe.call(q('trash'), 'click', '')).toMatchObject({ iconClueText: 'trash icon-btn' })
+      expect(probe.call(q('attr'), 'click', '')).toMatchObject({ iconClueText: 'delete-forever' })
+      expect(probe.call(q('svg'), 'click', '')).toMatchObject({ iconClueText: 'svg-icon #trash-symbol' })
+      expect(probe.call(q('clean'), 'click', '')).toMatchObject({ iconClueText: 'primary rounded' })
+      const huge = probe.call(q('huge'), 'click', '') as { iconClueText: string }
+      expect(huge.iconClueText).toHaveLength(500)
+    })
+
+    it('containerText: ONLY a word-boundary confirm button reads its dialog (the onsubmit form branch is gone)', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['click', 'target'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<div role="dialog"><p>删除此账户后数据不可恢复</p><button id="ok" class="confirm">确定</button></div>',
+        '<button id="orphan-ok">确认</button>',
+        // P2-1: `ok` inside a word (Book now / Cookie settings) is NOT a
+        // confirm-type hit — the match needs the word boundary.
+        '<div role="dialog" id="book-dialog"><p>预订房间</p><button id="book">Book now</button></div>',
+        // Third-round review P1-B: the inline-onsubmit form-text branch was
+        // REMOVED — onsubmit fires on submit, not while typing, and the branch
+        // dyed clicks and ANY target inside the form (traditional sites got
+        // the same mis-ask the React narrowing fixed).
+        '<form id="payform" onsubmit="return false"><p>订单金额 100 元 支付</p><input id="amount" value="">'
+        + '<button id="go" type="submit">提交订单</button><a id="back-cart">返回购物车</a></form>',
+        // Delegated listeners (React) without onsubmit: no container text.
+        '<form id="reactform"><p>结算 提交订单</p><input id="amount2"></form>',
+        '<div id="wrap">自动保存备注内容<input id="autosave" onchange="save()"></div>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      // ④ confirm-type button (label text carries 确定/确认, word-boundary for
+      // ok/confirm) → dialog text (the dialog's innerText includes the
+      // button's own label).
+      expect(probe.call(q('ok'), 'click', '确定')).toMatchObject({ containerText: '删除此账户后数据不可恢复确定' })
+      // The confirm-type button OUTSIDE a dialog reads '' (only dialog text counts).
+      expect(probe.call(q('orphan-ok'), 'click', '确认')).toMatchObject({ containerText: '' })
+      // P2-1: `ok` embedded in a word no longer reads as confirm-type.
+      expect(probe.call(q('book'), 'click', 'Book now')).toMatchObject({ containerText: '' })
+      // P1-B: an onsubmit form's text NO LONGER dyes anything — not the
+      // submit button click, not a field fill, not an unrelated link inside
+      // the same form (「支付」 in the form text must not pop a funds card).
+      expect(probe.call(q('go'), 'click', '提交订单')).toMatchObject({ containerText: '' })
+      expect(probe.call(q('amount'), 'fill', '金额')).toMatchObject({ containerText: '' })
+      expect(probe.call(q('back-cart'), 'click', '返回购物车')).toMatchObject({ containerText: '' })
+      // A form WITHOUT onsubmit (React-style delegated listeners) never dyed
+      // the container text either — the checkout-address mis-ask stays gone.
+      expect(probe.call(q('amount2'), 'fill', '地址')).toMatchObject({ containerText: '' })
+      // An inline-mutation input outside any form → '' (no dialog).
+      expect(probe.call(q('autosave'), 'fill', '备注')).toMatchObject({ containerText: '' })
+    })
+
+    it('regionText: own text + the submit controls of the nearest form/dialog (P1-C); links and non-submit buttons stay out', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // Chat composer: placeholder alone was all the old probe saw — with
+        // the form's 「发送」 submit button joining, Enter recognizes outbound.
+        '<form id="chat"><textarea id="msg" placeholder="输入消息"></textarea>'
+        + '<button id="send" type="submit">发送</button>'
+        // A plain link and an explicit non-submit button never join.
+        + '<a id="draft-link">删除草稿</a><button id="draft-btn" type="button">删除草稿</button>'
+        + '<input id="publish-go" type="submit" value="发布"></form>',
+        // Rich-text editor + toolbar send button under ONE dialog (role=button
+        // submit-class control).
+        '<div role="dialog" id="composer-dialog"><div id="editor" contenteditable="true"></div>'
+        + '<span id="toolbar-send" role="button">发送</span></div>',
+        // No form/dialog around the editable → no submit labels at all.
+        '<div id="clean-chat"><p>删除草稿</p><textarea id="bare"></textarea></div>',
+        '<button id="elsewhere">打开详情</button>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      const focused = q('msg') as any
+      focused.focus()
+      expect(win.document.activeElement === focused || win.document.activeElement === win.document.body).toBe(true)
+      const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
+      // If happy-dom keeps focus on body the probe reads '' — the REAL page
+      // world always reports the focused element; assert at least no throw
+      // and, when focus sticks, the region carries own text + submit labels.
+      if (win.document.activeElement === focused) {
+        expect(keyed.regionText).toContain('输入消息')
+        // P1-C: the form's submit buttons join — the chat 「发送」 and the
+        // input[type=submit] value both dye the region (Enter → outbound).
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).toContain('发布')
+        // Plain links and explicit non-submit buttons NEVER join.
+        expect(keyed.regionText).not.toContain('删除草稿')
+      }
+      // Rich-text editor inside the dialog: the toolbar's [role=button] send
+      // control joins the (empty) own text → outbound words present.
+      const editor = q('editor') as any
+      editor.focus()
+      if (win.document.activeElement === editor) {
+        const editorKeyed = probe.call(editor, 'key', '', false) as { regionText: string }
+        expect(editorKeyed.regionText).toContain('发送')
+      }
+      // A bare editable with NO enclosing form/dialog reads '' even next to a
+      // 删除草稿 paragraph — the误染 regression stays closed.
+      const bare = q('bare') as any
+      bare.focus()
+      if (win.document.activeElement === bare) {
+        const bareKeyed = probe.call(bare, 'key', '', false) as { regionText: string }
+        expect(bareKeyed.regionText).toBe('')
+      }
+      // A non-key verb never carries region text.
+      expect(probe.call(q('elsewhere'), 'click', '', false)).toMatchObject({ regionText: '' })
+    })
+
+    it('regionText fourth round: submit labels LEAD (long draft keeps 发送), own text capped at 120; a/input role=button destructive controls stay out; explicit submit priority', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // ~480-char draft: own-text-first squeezed 「发送」 out of the 300-char
+        // window and Enter missed the outbound card. Submit labels now lead.
+        '<form id="long-chat"><textarea id="long-msg" placeholder="输入消息"></textarea>'
+        + '<button id="long-send" type="submit">发送</button></form>',
+        // NO explicit submit control in the form → role=button fallback runs.
+        // The fallback excludes links AND non-submit inputs: 删除草稿 stays out
+        // in BOTH its <a role=button> and <input type=button role=button>
+        // forms, while the [role=button] 发送 span still joins.
+        '<form id="role-form"><textarea id="role-msg" placeholder="输入消息"></textarea>'
+        + '<a id="draft-a" role="button">删除草稿</a>'
+        + '<input id="draft-input" type="button" role="button" value="删除草稿">'
+        + '<span id="role-send" role="button">发送</span></form>',
+        // Explicit submit priority: with a real submit button present the
+        // role=button control does NOT join even when it carries an outbound
+        // -looking label.
+        '<form id="mixed"><textarea id="mixed-msg" placeholder="输入消息"></textarea>'
+        + '<button id="mixed-send" type="submit">发送</button>'
+        + '<span id="mixed-destroy" role="button">清空全部</span></form>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      const long = q('long-msg') as any
+      long.value = '草'.repeat(480)
+      long.focus()
+      if (win.document.activeElement === long) {
+        const keyed = probe.call(long, 'key', '', false) as { regionText: string }
+        // The submit label LEADS — 「发送」 survives the 300-char window even
+        // with a 480-char draft (Enter → outbound card no longer missed).
+        expect(keyed.regionText.startsWith('发送')).toBe(true)
+        expect(keyed.regionText).toContain('发送')
+        // The own text is capped at 120 separately: 121 consecutive draft
+        // characters can never appear, and the whole region still fits.
+        expect(keyed.regionText).not.toContain('草'.repeat(121))
+        expect(keyed.regionText.length).toBeLessThanOrEqual(300)
+      }
+      const roleMsg = q('role-msg') as any
+      roleMsg.focus()
+      if (win.document.activeElement === roleMsg) {
+        const keyed = probe.call(roleMsg, 'key', '', false) as { regionText: string }
+        // Fallback (no explicit submit control): the role=button 发送 span
+        // joins, but 删除草稿 stays out in both its <a role=button> and
+        // <input type=button role=button> forms.
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('删除草稿')
+      }
+      const mixedMsg = q('mixed-msg') as any
+      mixedMsg.focus()
+      if (win.document.activeElement === mixedMsg) {
+        const keyed = probe.call(mixedMsg, 'key', '', false) as { regionText: string }
+        // Explicit submit controls take priority: only the real submit button
+        // joins; the role=button 「清空全部」 control does not dye the region.
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('清空全部')
+      }
+    })
+
+    it('regionText fallback round also excludes an explicit <button type="button" role="button"> (POO-477 final review P3-1)', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // No explicit submit control → the role=button fallback runs. The
+        // only role=button control is a BUTTON element with an EXPLICIT
+        // type="button" — non-submit by declaration, yet its 删除 label dyed
+        // the region and Enter asked a deletion card the explicit round
+        // would never have asked. A role=button span without the explicit
+        // type still joins (submit-class default unchanged).
+        '<form id="p31-form"><textarea id="p31-msg" placeholder="输入消息"></textarea>'
+        + '<button id="p31-draft" type="button" role="button">删除草稿</button>'
+        + '<span id="p31-send" role="button">发送</span></form>',
+        // Contrast: a default-typed <button role="button"> (submit-class by
+        // HTML default) keeps joining the fallback labels.
+        '<form id="p31-default"><textarea id="p31-msg2" placeholder="输入消息"></textarea>'
+        + '<button id="p31-submit" role="button">发送</button></form>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      const focused = q('p31-msg') as any
+      focused.focus()
+      if (win.document.activeElement === focused) {
+        const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('删除草稿')
+      }
+      const defaultMsg = q('p31-msg2') as any
+      defaultMsg.focus()
+      if (win.document.activeElement === defaultMsg) {
+        const keyed = probe.call(defaultMsg, 'key', '', false) as { regionText: string }
+        expect(keyed.regionText).toContain('发送')
+      }
+    })
+
+    it('regionText fallback round also excludes an explicit <button type="reset" role="button"> (关卡前小修: same口径 as the explicit round)', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // No explicit submit control → the role=button fallback runs (the
+        // reset button is a BUTTON but the explicit round already skips
+        // type=reset). Reset clears a form, it never submits — without the
+        // fallback-round skip its 清空 label dyed the key region and Enter
+        // asked a deletion card the explicit round would never have asked.
+        '<form id="reset-form"><textarea id="reset-msg" placeholder="输入消息"></textarea>'
+        + '<button id="reset-clear" type="reset" role="button">清空全部</button>'
+        + '<span id="reset-send" role="button">发送</span></form>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const focused = win.document.querySelector('#reset-msg') as any
+      focused.focus()
+      if (win.document.activeElement === focused) {
+        const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('清空全部')
+      }
+    })
+
+    it('inspectAction attaches only meaningful clue keys and tolerates a failing probe', async () => {
+      // Default route: the clue probe answer carries no meaningful value —
+      // the display block stays lean (pageTitle/targetLabel only).
+      const captured = captureClueProbe()
+      const cdp = new BrowserCDP(captured.wc as any)
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+      expect(facts.display).toEqual({ pageTitle: 'T', targetLabel: '' })
+      // The probe received the verb, the label/name text and the inline flag.
+      expect(captured.clueArguments()[0]).toBe('key')
+      // A transport failure in the clue probe must not fail the inspection.
+      let failClue = false
+      const wc2 = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') return { result: { type: 'object', objectId: 'obj-target' } }
+          if (params?.expression === 'document.title') return { result: { type: 'string', value: 'T' } }
+          return {}
+        }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 7 } }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('isCredentialTarget')) {
+            if (failClue) throw new Error('Debugger is not attached to this target')
+            return { result: { value: { isCredentialTarget: true, iconClueText: 'trash', containerText: '删除对话框', regionText: '' } } }
+          }
+          return { result: { value: { connected: true, frameUrl: '', tag: 'button', role: '', name: '', href: '', inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false } } }
+        }
+        return {}
+      })
+      const cdp2 = new BrowserCDP(wc2 as any)
+      const ok = await cdp2.inspectAction(['click', 'target'])
+      expect(ok.display).toEqual({ pageTitle: 'T', targetLabel: '', isCredentialTarget: true, iconClueText: 'trash', containerText: '删除对话框' })
+      failClue = true
+      const degraded = await cdp2.inspectAction(['click', 'target'])
+      expect(degraded.display).toEqual({ pageTitle: 'T', targetLabel: '' })
+      expect(degraded.incomplete).toBe(false)
     })
   })
 })

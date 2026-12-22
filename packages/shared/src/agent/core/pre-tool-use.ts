@@ -633,13 +633,13 @@ export type PreToolUseCheckResult =
       subject?: PermissionSubject;
       /**
        * POO-425: which remember buttons the card offers (「这次对话都允许」 /
-       * 「以后都不再问」). Absent = legacy request. `computer_search` /
+       * 「始终允许」). Absent = legacy request. `computer_search` /
        * `catastrophic_command` cards always carry `{ session: false,
        * project: false }` (allow-once / deny only).
        */
       grant?: PermissionGrantOptions;
       /**
-       * POO-425: what 「以后都不再问」 would remember when `grant.project` is
+       * POO-425: what 「始终允许」 would remember when `grant.project` is
        * true — the key the project-level store gets on that answer (written by
        * the agent unit, U6). No `createdAt` here; the store stamps the time.
        */
@@ -1742,7 +1742,7 @@ function wrapCommandForMacAdminPrompt(command: string): string {
  * POO-425 (design point i, review B1/M2/L10): the grant buttons + project
  * remember key of an ask-mode ordinary card.
  *
- * - `file_write` → 「以后都不再问」 remembers THE FILE (`file` grant);
+ * - `file_write` → 「始终允许」 remembers THE FILE (`file` grant);
  *   「这次对话都允许」 stays per-tool via the existing session whitelist
  *   (`canRemember` from the PermissionManager).
  * - `bash` → the REAL head word decides (shared `commandHead` parser): a
@@ -1921,7 +1921,7 @@ function shouldPromptBaseInAskMode(
       return null;
     }
     const filePath = (input.file_path as string) || (input.path as string) || (input.notebook_path as string) || 'unknown';
-    // POO-425: a remembered 「以后都不再问」 for this exact file no longer
+    // POO-425: a remembered 「始终允许」 for this exact file no longer
     // prompts (rule 06 — remembered grants count in ask mode too).
     if (memory?.hasFile(expandPath(filePath))) {
       onDebug?.(`Auto-allowing "${toolName}" (remembered project grant for ${filePath})`);

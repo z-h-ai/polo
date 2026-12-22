@@ -23,7 +23,7 @@ interface PermissionRequestProps {
  * - browser_action → BrowserActionPermissionRequest (unchanged)
  * - computer_search / catastrophic_command → 「允许一次 / 不允许」 only,
  *   never autofocus, never rememberable
- * - request.grant → 「允许一次」+ optional 「这次对话都允许」/「以后都不再问」
+ * - request.grant → 「允许一次」+ optional 「这次对话都允许」/「始终允许」
  *   + 「不允许」; the project answer carries `options.persistent`. A bash
  *   card with a grant speaks the localized `subject.bash` sentence; subjects
  *   with `parentDir` (shared parent roots) use the dedicated parent phrasing;
@@ -88,7 +88,7 @@ function appFolderName(app: { app: string; appId?: string }, translate: ReturnTy
 }
 
 /**
- * What 「以后都不再问」 would remember, phrased for the card's confirmation
+ * What 「始终允许」 would remember, phrased for the card's confirmation
  * line (spec rule 04). The key follows `grant.projectTarget.kind`.
  * `resolvedApp` overrides the app_folder target's pinned app name with the
  * subject-resolved UI-language name (review M5).

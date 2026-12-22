@@ -85,13 +85,37 @@ describe('POO-400 model guidance contract (five surfaces)', () => {
     expect(help).toContain('otherwise asks the user or returns guidance')
   })
 
-  test('doc and system prompt list the external confirmation-card commands and act conditions', () => {
-    expect(doc).toContain('`evaluate`, `drag`, `upload`')
-    expect(sys).toContain('evaluate, drag, upload')
+  test('doc and system prompt list the external confirmation rules and act conditions', () => {
+    // POO-477: the doc now documents the nine-item blacklist for FULL ACCESS —
+    // only the nine items ask on a real website, everything else executes
+    // cardless (user-facing wording: the internal ticket numbers are gone from
+    // the model-facing doc). POO-478: reading long content now has its
+    // read-only `read` command, so the "forthcoming" placeholder is gone —
+    // every surface points reading at `read` and keeps scripts as the
+    // fallback. The system prompt keeps the confirmation-card command list and
+    // states the drag rule per mode (not blacklisted: full access does not
+    // ask, ask/plan does).
+    expect(doc).toContain('nine-item blacklist')
+    expect(doc).toContain('ask EVERY time')
+    expect(doc).toContain('ONCE PER SITE')
+    expect(doc).toContain('read @e12')
+    expect(doc).toContain('never asks')
+    expect(doc).toContain('prefer it over `evaluate`')
+    expect(doc).not.toContain('forthcoming')
+    expect(doc).not.toContain('POO-')
+    expect(sys).toContain('evaluate')
+    expect(sys).toContain('browser_tool read [@eN]')
+    expect(sys).toContain('Dragging is not on the blacklist')
     for (const [name, text] of [['doc', doc], ['system prompt', sys]] as const) {
       expect(text, name).toContain('no dangerous word')
       expect(text, name).toContain('BOTH fast models agree')
     }
+    // The read-only read command reaches every command-reference surface
+    // (POO-478): the session tool-defs, the tool description and the runtime
+    // help — so a model on any of them learns to prefer `read` over scripts.
+    expect(defs).toContain('`read @e12`')
+    expect(BROWSER_TOOL_DESCRIPTION).toContain('`read @e12`')
+    expect(help).toContain('read [@eN]')
   })
 
   test('screenshot advice is conditioned on image support', () => {

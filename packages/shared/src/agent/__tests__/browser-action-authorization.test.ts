@@ -407,7 +407,12 @@ describe('permission mode frees loopback actions only',()=>{
 		expect(req.browserAction.card?.scope).toBe('turnAndSession')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
-	test('external kinds behave identically under allow-all and safe (table over pay/send/delete/save/unknown/ordinary + incomplete/drag/upload/navigate)',async()=>{
+	test('external kinds under allow-all vs safe (POO-477): blacklist-mirrored cases stay identical, model-governed cases diverge',async()=>{
+		// POO-477 (spec §1/§2; review P1-1): 完全访问=黑名单制，external 一律先咨询
+		// 模型。业务卡（pay/send/delete 完整要素）、黑名单项（upload/evaluate 无记
+		// 住授权、页面读不全）、missing facts 依旧两种档位都出卡；「认不出」与
+		// 「保存」（豁免运营词 → OTHER）由判定模型裁决 —— allow-all 放行（OTHER），
+		// safe/ask 照旧出卡。本机页四条 P3-B 事实不变。
 		const cases:[
 			string,
 			(f:ReturnType<typeof fixture>)=>void,
@@ -417,8 +422,6 @@ describe('permission mode frees loopback actions only',()=>{
 			['pay',f=>{f.facts.name='Pay';f.facts.formText='Pay order';f.facts.fields={orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'}},{asksCard:true}],
 			['send',f=>{f.facts.name='Send';f.facts.formText='Send';f.facts.fields={recipient:'Ann',content:'hello'}},{asksCard:true}],
 			['delete',f=>{f.facts.name='Delete';f.facts.formText='Delete item';f.facts.fields={objectId:'item-1'}},{asksCard:true}],
-			['save',f=>{f.facts.name='保存';f.facts.formText='Save draft';f.facts.fields={objectId:'draft-1'}},{asksCard:true}],
-			['unknown',f=>{f.facts.name='继续';f.facts.formText='';f.facts.fields={}},{asksCard:true}],
 			['ordinary',f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}},{dispatches:true}],
 			// review P3-B: the four facts whose behavior the review pinned —
 			// identical under allow-all and safe. incomplete stays unknown even
@@ -427,11 +430,8 @@ describe('permission mode frees loopback actions only',()=>{
 			['drag',f=>{makeLocal(f)},{error:'consequence unclear'},['drag','@e1','@e2']],
 			['upload',f=>{makeLocal(f)},{error:'consequence unclear'},['upload','@e2','/tmp/owned']],
 			['navigate',f=>{makeLocal(f)},{dispatches:true},['navigate','https://example.test/app']],
-			// POO-400: the same blocked actions on an EXTERNAL page (the default
-			// fixture URL) present the confirmation card instead of erroring —
-			// identical under allow-all and safe (rule 8: external pages never
-			// follow the permission mode).
-			['external drag',f=>{},{asksCard:true},['drag','@e1','@e2']],
+			// POO-477: black-list items keep asking in BOTH modes when nothing is
+			// remembered (spec §1 前六项+后三项；本卡外网卡仍 once，POO-472 才写记住).
 			['external upload',f=>{},{asksCard:true},['upload','@e2','/tmp/owned']],
 			['external evaluate',f=>{},{asksCard:true},['evaluate','document.title']],
 			['external incomplete',f=>{f.facts.incomplete=true},{asksCard:true}],
@@ -455,26 +455,71 @@ describe('permission mode frees loopback actions only',()=>{
 			if(c[2].error){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.error).toContain(c[2].error)}
 			if(c[2].dispatches){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.effects).toBe(1);expect(underAllowAll.error).toBe('none')}
 		}
+		// POO-477 model-governed divergence: an unrecognizable external action
+		// is OTHER for the model — allow-all executes it cardless (audit
+		// model:other:allow-all), safe/ask keep the confirmation card.
+		const unrecognizable=(x:ReturnType<typeof fixture>)=>{x.facts.name='继续';x.facts.formText='';x.facts.fields={}}
+		for(const [label,parts] of [['external drag',['drag','@e1','@e2']] as const,['external unknown click',['click','@e1']] as const]){
+			const f=fixture();f.setMode('allow-all');unrecognizable(f)
+			expect(await f.auth.perform([...parts],f.dispatch)).toBe(1)
+			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
+			const g=fixture();g.setMode('safe');unrecognizable(g)
+			const run=g.auth.perform([...parts],g.dispatch)
+			const req=await pending(g);expect(g.effects).toBe(0)
+			expect(req.browserAction.card?.variant).toBe('external')
+			g.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+		}
+		// Q7 (review P1-1): 「保存」完整要素在完全访问下不再出业务卡 —— 保存/提交是
+		// 豁免运营词，模型判 OTHER，完全访问黑名单制直接放行（审计 model:other:
+		// allow-all）；询问/计划档照旧出业务卡（business 卡面 + once）。
+		const saveArranger=(x:ReturnType<typeof fixture>)=>{x.facts.name='保存';x.facts.formText='Save draft';x.facts.fields={objectId:'draft-1'}}
+		{
+			const f=fixture();f.setMode('allow-all');saveArranger(f)
+			expect(await f.auth.perform(['click','@e1'],f.dispatch)).toBe(1)
+			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
+			const g=fixture();g.setMode('safe');saveArranger(g)
+			const run=g.auth.perform(['click','@e1'],g.dispatch)
+			const req=await pending(g);expect(g.effects).toBe(0)
+			expect(req.browserAction.card?.variant).toBe('business')
+			expect(req.browserAction.card?.scope).toBe('once')
+			expect(req.browserAction.card?.main).toEqual({key:'save',object:'draft-1'})
+			g.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+		}
 	})
-	test('lookalike and mixed-frame pages are never freed by allow-all',async()=>{
-		// external top-level with a loopback frame claim (review P1-1): the
-		// EXTERNAL card asks instead (POO-400 rule 2); allow-all never frees an
-		// external action (rule 8).
+	test('lookalike and mixed-frame pages follow the external model under allow-all; the loopback refusal stays',async()=>{
+		// POO-477 (spec §1/§7): the trust anchor stays the TOP-LEVEL origin. An
+		// external top-level page (loopback frame claim OR lookalike host) is
+		// governed by the black-list model — an unrecognizable clean click is
+		// OTHER and allow-all executes it cardless; under safe it still asks.
+		// The loopback top-level with an external frame keeps its conservative
+		// refusal (rule 1, unchanged).
 		const f=fixture();f.setMode('allow-all');f.facts.frameUrl='http://localhost:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
-		const runF=f.auth.perform(['click','@e1'],f.dispatch)
-		const reqF=await pending(f);expect(f.effects).toBe(0)
-		expect(reqF.browserAction.card?.variant).toBe('external')
-		f.abort.abort();await expect(runF).rejects.toThrow('denied or cancelled')
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
+		// same page under safe asks through the external card
+		const f2=fixture();f2.setMode('safe');f2.facts.frameUrl='http://localhost:5173/';f2.facts.name='计算';f2.facts.formText='';f2.facts.fields={};f2.facts.href=''
+		const run2=f2.auth.perform(['click','@e1'],f2.dispatch)
+		const req2=await pending(f2);expect(f2.effects).toBe(0)
+		expect(req2.browserAction.card?.variant).toBe('external')
+		f2.abort.abort();await expect(run2).rejects.toThrow('denied or cancelled')
 		// loopback top-level with an external frame (conservative refusal, rule 1)
 		const g=fixture();g.setMode('allow-all');makeLocal(g);g.facts.frameUrl='https://evil.example/'
 		await expect(g.auth.perform(['click','@e1'],g.dispatch)).rejects.toThrow('consequence unclear')
-		// lookalike host: external card, never freed
+		// lookalike host: external top-level → model-governed; allow-all frees a
+		// clean unrecognizable click, safe still asks
 		const h=fixture();h.setMode('allow-all');h.facts.url='http://127.0.0.1.evil.com/';h.facts.frameUrl='http://127.0.0.1:5173/';h.facts.name='计算';h.facts.formText='';h.facts.fields={};h.facts.href=''
-		const runH=h.auth.perform(['click','@e1'],h.dispatch)
-		const reqH=await pending(h);expect(h.effects).toBe(0)
-		expect(reqH.browserAction.card?.variant).toBe('external')
-		h.abort.abort();await expect(runH).rejects.toThrow('denied or cancelled')
-		expect(f.effects+g.effects+h.effects).toBe(0)
+		await h.auth.perform(['click','@e1'],h.dispatch)
+		expect(h.request).toBeUndefined();expect(h.effects).toBe(1)
+		expect((h.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
+		const h2=fixture();h2.setMode('safe');h2.facts.url='http://127.0.0.1.evil.com/';h2.facts.frameUrl='http://127.0.0.1:5173/';h2.facts.name='计算';h2.facts.formText='';h2.facts.fields={};h2.facts.href=''
+		const runH2=h2.auth.perform(['click','@e1'],h2.dispatch)
+		const reqH2=await pending(h2);expect(h2.effects).toBe(0)
+		expect(reqH2.browserAction.card?.variant).toBe('external')
+		h2.abort.abort();await expect(runH2).rejects.toThrow('denied or cancelled')
+		expect(f.effects+g.effects+h.effects).toBe(2)
 	})
 	test('a missing or unknown mode never frees an action',async()=>{
 		// installed callback returning undefined
@@ -1356,7 +1401,18 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
    f.abort.abort();await expect(run).rejects.toThrow('cancelled')
   }
  })
- test('an agreed navigation is never auto-executed; perform forces the card',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);const run=f.auth.perform(['navigate','https://example.test/help'],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.variant).toBe('external');expect(req.browserAction.card?.main).toEqual({key:'navigate',url:'https://example.test/help'});expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)})
+ test('an agreed navigation with a model-execute verdict dispatches cardless (fourth round: browse skips the forced card)',async()=>{
+  // Fourth-round review P3 REVERSAL of the old "perform forces the card" pin:
+  // when the MODEL executes (clean navigate → browse), act 'auto' no longer
+  // forces the card — otherwise every remembered-grant/browse allow would be
+  // re-asked. The navigation still never rides the AGREEMENT itself (verdict
+  // 'navigation', so the audit reason is model:browse, NOT two_model_agreement),
+  // and agreement:'confirm' keeps forcing the card (pinned below).
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  expect(await f.auth.perform(['navigate','https://example.test/help'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(0)
+  expect((f.audits.find(e=>(e as any).result==='dispatching')as any)?.reason).toBe('model:browse')})
  test('a dangerous agreed target shows the card and dispatches once allowed',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);f.facts.name='保存';f.facts.fields={};const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.main).toEqual({key:'click',target:'保存'});expect(f.audits).toMatchObject([{kind:'save',result:'confirmation_requested'}]);expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1);expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='confirmed')).toBe(true)})
  test('the managed switch and the automatic flag both gate the agreement',async()=>{
   // switch off + automatic: the retained policy error (compat rule)
@@ -1396,4 +1452,151 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
   expect((f.audits.filter(e=>(e as any).result==='dispatched').at(-1) as any)?.reason).toBe('two_model_agreement')})
+})
+
+// ---------------------------------------------------------------------------
+// POO-473 交付物 3（凭证打码）: a credential card (password/OTP target probe,
+// or a 16–19 digit input value) carries ●×8 wherever the fill value would
+// appear — card.main, card.command (technical details) and the legacy fields
+// command row. Presentation only: the digest is unchanged, so approving the
+// masked card still dispatches the REAL value.
+// ---------------------------------------------------------------------------
+const fieldOf473=(req:BrowserActionConfirmation,label:string)=>req.browserAction.fields.find(([l])=>l===label)?.[1]
+describe('Host browser authorization — POO-473 credential masking',()=>{
+	test('a credential-target fill card masks the value on the face, in the details and in the legacy fields',async()=>{
+		const f=fixture()
+		f.facts.display={isCredentialTarget:true}
+		f.facts.tag='input';f.facts.inputType='password';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['fill','@e4','p@ssw0rd-明文'],f.dispatch)
+		const req=await pending(f)
+		const card=req.browserAction.card!
+		expect(card.scope).toBe('once')
+		expect(card.main).toEqual({key:'fillUnnamed',value:'●●●●●●●●'})
+		expect(card.command).toBe('fill @e4 ●●●●●●●●')
+		expect(fieldOf473(req,'Command')).toBe('fill @e4 ●●●●●●●●')
+		// The plaintext appears NOWHERE in the presented card.
+		expect(JSON.stringify(req.browserAction)).not.toContain('p@ssw0rd')
+		// Approving the masked card dispatches the REAL value (digest untouched).
+		expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)
+	})
+	test('a grouped 16–19 digit card number masks like a credential',async()=>{
+		const f=fixture()
+		f.facts.display={isCredentialTarget:false}
+		f.facts.tag='input';f.facts.inputType='text';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['fill','@e5','4111 1111 1111 1111'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('fill @e5 ●●●●●●●●')
+		expect(JSON.stringify(req.browserAction)).not.toContain('4111')
+		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+	})
+	test('a plain fill card keeps its value verbatim (no over-masking)',async()=>{
+		const f=fixture()
+		f.facts.incomplete=true
+		f.facts.tag='input';f.facts.inputType='text';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['fill','@e6','hello world'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('fill @e6 hello world')
+		expect(req.browserAction.card!.main).toEqual({key:'fillUnnamed',value:'hello world'})
+		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+	})
+	test('a typed card number masks too (type verb)',async()=>{
+		const f=fixture()
+		f.facts.tag='input';f.facts.inputType='text';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['type','4111111111111111'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('type ●●●●●●●●')
+		expect(JSON.stringify(req.browserAction)).not.toContain('4111111111111111')
+		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+	})
+})
+
+// ---------------------------------------------------------------------------
+// POO-473 (spec §7 统一四键): the LOCAL preview page's 始终允许 answer —
+// persistent rides the same two gates (resolve() + the card's own offer) and
+// lands in the injected localSiteForeverGrant host; the stored grant then
+// covers every later CLEAN local action on the origin (dangerous-word
+// actions still ask), audited as forever_grant.
+// ---------------------------------------------------------------------------
+describe('Host browser authorization — POO-473 localSite forever level',()=>{
+	function localFixture(){
+		const base=fixture()
+		const localSiteGrants=new Set<string>()
+			// Prototype-delegate to the base fixture so its LIVE getters
+		// (abort/audits/effects/...) keep working through f; the delegate's own
+		// `request` property shadows the base's read-only getter and is what
+		// this auth's confirm writes (the base getter has no setter).
+		const f=Object.create(base) as ReturnType<typeof fixture>&{auth:BrowserActionAuthorization,localSiteGrants:Set<string>,request:BrowserActionConfirmation|undefined,settledCalls:Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown',reason:BrowserActionSettleReason}>}
+		const auth=new BrowserActionAuthorization({audit:event=>{base.audits.push(event)},scope:()=>({...base.scope}),assertCurrent:()=>{},facts:async()=>structuredClone(base.facts),policy:async()=>structuredClone(base.policy),userMessages:()=>base.users,confirm:r=>{f.request=r},signal:()=>base.abort.signal,settled:(requestId,phase,reason)=>{f.settledCalls.push({requestId,phase,reason})},permissionMode:()=>undefined,sessionGrant:{has:origin=>base.sessionGrants.has(origin),add:origin=>base.sessionGrants.add(origin)},localSiteForeverGrant:{has:origin=>localSiteGrants.has(origin),add:origin=>localSiteGrants.add(origin)},retryDelay:async()=>{}})
+		f.auth=auth
+		f.localSiteGrants=localSiteGrants
+		// JSC walks the prototype for plain assignment and hits the base's
+		// getter-only accessors — define own writable slots instead.
+		Object.defineProperty(f,'request',{value:undefined,writable:true,configurable:true})
+		Object.defineProperty(f,'settledCalls',{value:[] as Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown',reason:BrowserActionSettleReason}>,writable:true,configurable:true})
+		return f
+	}
+	test('a persistent answer on a clean local card writes the localSite grant and keeps the session grant',async()=>{
+		const f=localFixture();makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		// persistent rides the forever gate: accepted, both grants written.
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,persistent:true,actionDigest:req.actionDigest})).toBe(true)
+		await run;expect(f.effects).toBe(1)
+		expect(f.localSiteGrants.has('http://127.0.0.1:5173')).toBe(true)
+		expect(f.sessionGrants.has('http://127.0.0.1:5173')).toBe(true)
+		// The turn grant still covers later actions in the same turn.
+		f.facts.name='生成'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+	})
+	test('a bare persistent answer without alwaysAllow writes no remember tier (审查 P2 闸收紧)',async()=>{
+		const f=localFixture();makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		// persistent alone is consumed (same semantics as the website path's
+		// persistent-only answer) but the FOREVER write additionally demands
+		// alwaysAllow === true — nothing lands in either remember tier.
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,persistent:true,actionDigest:req.actionDigest})).toBe(true)
+		await run;expect(f.effects).toBe(1)
+		expect(f.localSiteGrants.size).toBe(0)
+		expect(f.sessionGrants.size).toBe(0)
+		// The per-turn grant still covers later actions of the same turn —
+		// the tightened gate only narrows the long-lived write.
+		f.facts.name='生成'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+	})
+	test('a persistent answer on an always-ask local card is rejected without writing',async()=>{
+		const f=localFixture();makeLocal(f);f.facts.name='提交'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,persistent:true,actionDigest:req.actionDigest})).toBe(false)
+		expect(f.localSiteGrants.size).toBe(0);expect(f.sessionGrants.size).toBe(0)
+		// unwind with a plain denial
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})).toBe(true)
+		await expect(run).rejects.toThrow('denied')
+	})
+	test('a stored localSite grant covers later clean actions without a card and audits forever_grant',async()=>{
+		const f=localFixture();makeLocal(f);f.localSiteGrants.add('http://127.0.0.1:5173')
+		f.users[0]!.text='全新的一轮消息'
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='forever_grant')).toBe(true)
+		expect(f.audits.some(e=>(e as any).result==='dispatched'&&(e as any).reason==='forever_grant')).toBe(true)
+	})
+	test('a stored localSite grant never covers a dangerous-word local action',async()=>{
+		const f=localFixture();makeLocal(f);f.localSiteGrants.add('http://127.0.0.1:5173');f.facts.name='提交'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f);expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('a localSite grant is keyed by the origin: another loopback origin still asks',async()=>{
+		const f=localFixture();makeLocal(f);f.localSiteGrants.add('http://127.0.0.1:5173')
+		const g=localFixture();makeLocal(g,'http://localhost:4173/');g.localSiteGrants.add('http://127.0.0.1:5173')
+		const run=g.auth.perform(['click','@e1'],g.dispatch)
+		await pending(g);expect(g.effects).toBe(0)
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
 })

@@ -7,8 +7,8 @@
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
 import { BrowserNavigationBlockedError } from '../browser-navigation-scheme'
 import { BrowserActionNotDispatched, isPageChangeRefusal } from '@polo-ai/shared/agent/browser-action-authorization'
 import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
@@ -2242,6 +2242,253 @@ describe('POO-378 U5: evaluate error surface and digest display', () => {
       '[BROWSER_PRE_DISPATCH] Unsupported authorized command; nothing was executed',
     ]) {
       expect(isPageChangeRefusal(message)).toBe(false)
+    }
+  })
+})
+
+describe('POO-477 (承接 POO-292 遗留一): evaluate pre-dispatch review', async () => {
+  // Lazy import: the electron mock above must be installed before this module
+  // loads (same pattern as the BrowserPaneManager import below).
+  const { assertEvaluateTargetUnchanged } = await import('../browser-pane-manager')
+  const coreFacts = (url = 'https://shop.example.com/', documentId = 'frame-1:load-1') => ({
+    documentId,
+    url,
+    frameUrl: url,
+    connected: true,
+    tag: 'body',
+    role: '',
+    name: '',
+    href: '',
+    inputType: '',
+    formText: '',
+    fields: {},
+    hasInlineMutation: false,
+    zoomFactor: 1,
+    targetId: '42',
+  })
+  /** Installs a cdp double. The real guard only runs the shared digest check
+   *  when the dispatched method calls beforeActionInput — evaluate never does
+   *  (its review is the top-frame identity instead), so this double runs the
+   *  dispatch directly, exactly like the production evaluate path. */
+  function installCdp(instance: any, top: { url: string; documentId: string } | null) {
+    ;(instance as any).cdp = {
+      topFrameIdentity: mock(async () => {
+        if (top === null) throw new Error('Page.getFrameTree failed')
+        return top
+      }),
+      evaluateExpression: mock(async (expression: string) => ({ ran: expression })),
+      withActionGuard: mock(async (_check: () => Promise<void>, dispatch: () => Promise<unknown>) => dispatch()),
+      beforeActionInput: mock(async () => {}),
+    }
+  }
+
+  it('assertEvaluateTargetUnchanged passes on identical identity and refuses on any change', () => {
+    const facts = coreFacts()
+    expect(() => assertEvaluateTargetUnchanged(facts, { url: facts.url, documentId: facts.documentId })).not.toThrow()
+    // A navigation before the dispatch → refused with the SAME verdict text
+    // the element verbs use (isPageChangeRefusal → page_or_policy_changed).
+    expect(() => assertEvaluateTargetUnchanged(facts, { url: 'https://other.example/', documentId: facts.documentId })).toThrow('Browser target changed; nothing was executed')
+    // A document swap (same URL, new loader) is a change too.
+    expect(() => assertEvaluateTargetUnchanged(facts, { url: facts.url, documentId: 'frame-1:load-2' })).toThrow(BrowserActionNotDispatched)
+    // A failed top-frame read refuses closed.
+    expect(() => assertEvaluateTargetUnchanged(facts, null)).toThrow('Browser target changed; nothing was executed')
+    expect(() => assertEvaluateTargetUnchanged(facts, undefined)).toThrow('Browser target changed; nothing was executed')
+  })
+
+  it('the authorized evaluate re-checks the top-level frame, then dispatches once', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('eval-review')
+    const instance = manager.getInstance('eval-review')! as any
+    try {
+      const facts = { ...coreFacts(), browserId: 'eval-review' }
+      installCdp(instance, { url: facts.url, documentId: facts.documentId })
+      const result = await manager.executeAuthorizedAction(
+        'eval-review',
+        ['evaluate', 'document.title'],
+        facts,
+        'evaluate',
+        ['document.title'],
+        'b'.repeat(36),
+        Date.now() + 60_000,
+      )
+      expect(result).toEqual({ ran: 'document.title' })
+      expect(instance.cdp.evaluateExpression).toHaveBeenCalledTimes(1)
+    } finally { manager.destroyAll() }
+  })
+
+  it('a page change between authorization and dispatch refuses the script before any input', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('eval-changed')
+    const instance = manager.getInstance('eval-changed')! as any
+    try {
+      const facts = { ...coreFacts(), browserId: 'eval-changed' }
+      installCdp(instance, { url: 'https://shop.example.com/checkout', documentId: 'frame-1:load-2' })
+      await expect(manager.executeAuthorizedAction(
+        'eval-changed',
+        ['evaluate', 'window.writes++'],
+        facts,
+        'evaluate',
+        ['window.writes++'],
+        'c'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+      // Nothing reached the page.
+      expect(instance.cdp.evaluateExpression).not.toHaveBeenCalled()
+      // A dead top-frame read refuses closed as well.
+      installCdp(instance, null)
+      await expect(manager.executeAuthorizedAction(
+        'eval-changed',
+        ['evaluate', 'window.writes++'],
+        facts,
+        'evaluate',
+        ['window.writes++'],
+        'd'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('Browser target changed')
+      expect(instance.cdp.evaluateExpression).not.toHaveBeenCalled()
+    } finally { manager.destroyAll() }
+  })
+})
+
+describe('POO-404 rule 13 (承接于 POO-477) + review P2-3: browser upload narrows the temp allowance to Polo staging prefixes', async () => {
+  const { browserUploadAllowedDirs, outsideBrowserUploadTmpStaging } = await import('../browser-pane-manager')
+  const { validateFilePath } = await import('@polo-ai/server-core/handlers')
+
+  it('the allowed dirs still carry the canonical tmpdir spelling (shared-validator input, unchanged)', async () => {
+    const canonicalTmp = realpathSync.native(tmpdir())
+    const dirs = browserUploadAllowedDirs(null)
+    expect(dirs).toContain(canonicalTmp)
+  })
+
+  it('a REAL staged file under a Polo staging prefix passes; a non-Polo tmpdir path refuses', async () => {
+    // Review P2-3: the browser upload consumes Polo's OWN temp staging shapes
+    // only (chat transfer / zip batch / transcode / genui staging). An
+    // arbitrary app's file under the OS temp directory is no longer uploadable.
+    const canonicalTmp = realpathSync.native(tmpdir())
+    const staged = mkdtempSync(join(tmpdir(), 'polo-transcode-'))
+    const foreign = mkdtempSync(join(tmpdir(), 'foreign-app-'))
+    try {
+      const stagedFile = join(staged, 'out.jpg')
+      writeFileSync(stagedFile, 'jpeg-bytes')
+      // The prefix guard answers by REAL path (macOS /var → /private/var).
+      expect(outsideBrowserUploadTmpStaging(realpathSync.native(stagedFile))).toBe(false)
+      // The shared validator accepts it through the canonical tmpdir spelling…
+      await expect(validateFilePath(stagedFile, browserUploadAllowedDirs(null))).resolves.toContain('out.jpg')
+      // …and a non-Polo temp path refuses.
+      const foreignFile = join(foreign, 'other-app.dat')
+      writeFileSync(foreignFile, 'x')
+      expect(outsideBrowserUploadTmpStaging(realpathSync.native(foreignFile))).toBe(true)
+      // Every listed staging prefix passes the guard (dir-shaped and the
+      // clipboard FILE shape alike); tmpdir-root and other Polo-ish-but-
+      // unlisted names do not.
+      for (const prefix of ['polo-ai-transfer-x', join('polo-pc-upload-staging', 'batch'), 'polo-myapps-x']) {
+        expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, prefix, 'file.bin'))).toBe(false)
+      }
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-aipboard-1730000000000.png'))).toBe(false)
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'random-download.bin'))).toBe(true)
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-unknown-1', 'f'))).toBe(true)
+      // The two subprocess PRIVATE HOMEs stay OUTSIDE the allowance on
+      // purpose: the host-LLM home is config/credential-bearing, and the
+      // app-SDK session dir (polo-app-pi-sess-, third-round review P2-6) has
+      // HOME/TMPDIR/sessionPath all pointing into it — it holds another
+      // session's conversation records, never an upload source.
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-host-llm-x', '.config', 'cfg.json'))).toBe(true)
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-app-pi-sess-x', 'session.json'))).toBe(true)
+      // Paths OUTSIDE the temp directory are not this guard's concern (home/
+      // workspace handling stays with the shared validator).
+      expect(outsideBrowserUploadTmpStaging(join(homedir(), 'docs', 'report.txt'))).toBe(false)
+      // The sensitive-file list still wins INSIDE a staging prefix.
+      const sensitive = join(staged, 'secrets.txt')
+      writeFileSync(sensitive, 'nope')
+      await expect(validateFilePath(sensitive, browserUploadAllowedDirs(null))).rejects.toThrow('sensitive')
+    } finally {
+      rmSync(staged, { recursive: true, force: true })
+      rmSync(foreign, { recursive: true, force: true })
+    }
+  })
+
+  it('resolveUploadPaths refuses a temp file outside the Polo staging prefixes before dispatch', async () => {
+    // End-to-end through the upload validation seam: the foreign temp file is
+    // refused with the shared wording (mapped to [BROWSER_PRE_DISPATCH] by the
+    // authorized-upload branch), the staged file passes validation.
+    const { BrowserPaneManager } = await import('../browser-pane-manager')
+    const manager = new BrowserPaneManager()
+    const staged = mkdtempSync(join(tmpdir(), 'polo-transcode-'))
+    const foreign = mkdtempSync(join(tmpdir(), 'foreign-app-'))
+    try {
+      manager.createInstance('p2-3-upload')
+      const instance = (manager as any).instances.get('p2-3-upload')
+      const coreFacts = {
+        connected: true, frameUrl: 'https://example.com/', url: 'https://example.com/', tag: 'input',
+        role: '', name: '', href: '', inputType: 'file', formText: '', fields: {},
+        hasInlineMutation: false, zoomFactor: 1, documentId: 'doc:1',
+      }
+      const setFiles = mock(async () => ({}))
+      ;(instance as any).cdp = {
+        inspectAction: mock(async () => coreFacts),
+        withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+        beforeActionInput: mock(async () => {}),
+        setFileInputFiles: setFiles,
+      }
+      writeFileSync(join(staged, 'attachment.pdf'), 'pdf')
+      const stagedFile = realpathSync.native(join(staged, 'attachment.pdf'))
+      writeFileSync(join(foreign, 'nope.txt'), 'x')
+      const foreignFile = realpathSync.native(join(foreign, 'nope.txt'))
+      await expect(manager.executeAuthorizedAction(
+        'p2-3-upload',
+        ['upload', '@e3', foreignFile],
+        { ...coreFacts, browserId: 'p2-3-upload' } as any,
+        'upload',
+        ['@e3', [foreignFile]],
+        'a'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('outside allowed directories')
+      expect((setFiles as any).mock.calls.length).toBe(0)
+      await manager.executeAuthorizedAction(
+        'p2-3-upload',
+        ['upload', '@e3', stagedFile],
+        { ...coreFacts, browserId: 'p2-3-upload' } as any,
+        'upload',
+        ['@e3', [stagedFile]],
+        'b'.repeat(36),
+        Date.now() + 60_000,
+      )
+      expect((setFiles as any).mock.calls.length).toBe(1)
+    } finally {
+      rmSync(staged, { recursive: true, force: true })
+      rmSync(foreign, { recursive: true, force: true })
+      manager.destroyAll?.()
+    }
+  })
+})
+
+describe('POO-478: readText passthrough', () => {
+  it('readText forwards to the instance CDP probe and returns its result', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('read-passthrough')
+    const instance = manager.getInstance('read-passthrough')! as any
+    try {
+      const calls: Array<string | undefined> = []
+      instance.cdp.readText = mock(async (ref?: string) => {
+        calls.push(ref)
+        return { text: ref ? 'element text' : 'whole page text', truncated: false, totalLength: 15 }
+      })
+      await expect(manager.readText('read-passthrough')).resolves.toEqual({ text: 'whole page text', truncated: false, totalLength: 15 })
+      await expect(manager.readText('read-passthrough', '@e3')).resolves.toEqual({ text: 'element text', truncated: false, totalLength: 15 })
+      expect(calls).toEqual([undefined, '@e3'])
+      // The read never dispatches native input — only the CDP probe runs.
+      expect(instance.pageView.webContents.executeJavaScript).not.toHaveBeenCalled()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
+  it('readText on an unknown/destroyed instance fails like the other methods', async () => {
+    const manager = new BrowserPaneManager()
+    try {
+      await expect(manager.readText('missing-instance')).rejects.toThrow()
+    } finally {
+      manager.destroyAll()
     }
   })
 })

@@ -387,6 +387,9 @@ export const CHANNEL_MAP = {
   // POO-425 U9: settings → 权限 →「已记住的授权」
   listRememberedGrants: invoke(RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS),
   deleteRememberedGrant: invoke(RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT),
+  // POO-474: the same section's「网站」group (website/localSite forever rows)
+  listWebsiteGrants: invoke(RPC_CHANNELS.permissions.LIST_WEBSITE_GRANTS),
+  deleteWebsiteGrant: invoke(RPC_CHANNELS.permissions.DELETE_WEBSITE_GRANT),
   getMcpTools: invoke(RPC_CHANNELS.sources.GET_MCP_TOOLS),
 
   // Session content search

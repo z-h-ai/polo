@@ -1,7 +1,7 @@
 /**
  * PermissionGrantsSettingsPage (POO-425)
  *
- * Polo-scope settings page showing the「以后都不再问」remembered grants, so
+ * Polo-scope settings page showing the「始终允许」remembered grants, so
  * users who cannot reach the assistant-scope permissions page (e.g. enterprise
  * committed spaces, where the account menu is the only settings entry) can
  * still revoke persisted grants. The body reuses the existing
