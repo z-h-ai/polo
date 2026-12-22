@@ -26,11 +26,14 @@
  *
  * Scope and handoff conventions (POO-479 review round):
  *  - Guarantee scope = openai-completions-compatible gateways (Polo managed
- *    models go through this). anthropic-messages' adaptive thinking raises a
- *    ladder value back up to base+budget on the wire (measured: 65536
- *    registered → 48384 on the wire), so it does NOT see the value sent
- *    here — raising is unit 7 territory and anthropic-messages is OUT of
- *    this card's scope.
+ *    models go through this). The registered value goes out VERBATIM on
+ *    anthropic-messages too (user-configured anthropic-messages endpoints
+ *    flow through this wrapper the same way), but with BUDGET-BASED
+ *    (non-adaptive) thinking every ladder rung is raised back up by the
+ *    stacked thinking budget on the wire (measured, 65536 registered:
+ *    32000 → 48384, 16384 → 32768, 8192 → 24576), so the ladder is
+ *    imprecise on that API and `onLimitChange` records the NOMINAL values.
+ *    Adaptive-thinking models are unaffected. Raising is unit 7 territory.
  *  - Production gateway rejection = EMPTY-BODY 400 (openai-node surfaces it
  *    as "400 status code (no body)"). The SDK's isContextOverflow matches
  *    that shape via its Cerebras pattern, so OVERFLOW_EXCLUSION_PATTERNS
@@ -38,15 +41,23 @@
  *    max_tokens rejection, not a context overflow.
  *  - When the ladder is exhausted the ORIGINAL error surfaces, and in
  *    production that error IS overflow-shaped ("400 status code (no body)").
- *    Handoff convention (unit 3 implements the logic; this module only
- *    documents it): before judging overflow, check limitDowngrades > 0 —
- *    a turn that already downgraded must NOT go through compaction.
+ *    Overflow verdict (FINAL, POO-479 review round — unit 3 implements the
+ *    logic; this module only documents it): TRUE overflow requires BOTH the
+ *    error message matching the SDK overflow word list AND the context
+ *    actually nearing the window (`contextTokens > contextWindow -
+ *    reserveTokens`, the SAME formula as the pre-send check).
+ *    `limitDowngrades > 0` with usage NOT near the window → an output-limit
+ *    rejection: surface the original error, do NOT compact. Usage near the
+ *    window → true overflow: compact and resend.
  *  - Under outputLimit='sdk_default' any raise is skipped, only reminders
  *    remain (unit 7 convention).
  *  - Hook failures are isolated: every hooks.* call is try/caught
  *    ("observation must never break the request path", mirroring
- *    shared/src/credentials/invocation-credential-proxy.ts) and logged at
- *    debug level only (POLO_TURN_RUNTIME_DEBUG=1).
+ *    shared/src/credentials/invocation-credential-proxy.ts, whose rejection
+ *    logs go through writeDiagEvent the same way — no environment gate).
+ *    The failure is written to the diagnostic log as
+ *    `turn_runtime_hook_failed`; the per-request issued/end logs the worker
+ *    adds in session-server keep their POLO_TURN_RUNTIME_DEBUG gate.
  *  - The resend loop only follows STRICT downgrades: a policy-returned next
  *    value >= the rejected one stops the ladder and surfaces the original
  *    error (guards unit 7 extensions against an infinite resend loop).
@@ -68,6 +79,7 @@ import type { AgentSession } from '@mariozechner/pi-coding-agent';
 import type { StreamFn } from '@mariozechner/pi-agent-core';
 import { OUTPUT_LIMITS } from './params.ts';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
+import { writeDiagEvent } from '../../../shared/src/diagnostics/diag-log';
 
 /** The registered per-request output limit for a model (plan Q1). */
 export function registeredOutputLimit(model: Model<Api>): number {
@@ -166,20 +178,14 @@ export function isMaxTokensRejection(errorMessage: string | undefined): boolean 
 }
 
 /**
- * Debug-only stderr logging. Quiet by default — enabled with
- * POLO_TURN_RUNTIME_DEBUG=1 (the session server's per-request output-limit
- * logs share this gate, see session-server.ts installPoloOutputLimit).
- */
-function outputLimitDebug(message: string): void {
-  if (process.env.POLO_TURN_RUNTIME_DEBUG !== '1') return;
-  process.stderr.write(`[output-limit] ${message}\n`);
-}
-
-/**
  * Hook isolation ("observation must never break the request path", mirroring
  * shared/src/credentials/invocation-credential-proxy.ts): a hook that throws
  * is a bug in the observer, never a reason to break the request, the stream
- * forwarding or a transparent resend. Logged at debug level and dropped.
+ * forwarding or a transparent resend. Recorded as a `turn_runtime_hook_failed`
+ * diagnostic event (same channel as the credential proxy's rejection logs —
+ * no environment gate; the diag writer is inert where the log is not enabled)
+ * and dropped. Machine tokens only: the hook name plus a bounded scrubbed
+ * summary, never event payloads.
  */
 function callHook<K extends keyof OutputLimitHooks>(
   hooks: OutputLimitHooks,
@@ -191,7 +197,12 @@ function callHook<K extends keyof OutputLimitHooks>(
   try {
     hook(...args);
   } catch (error) {
-    outputLimitDebug(`hook ${String(key)} threw (ignored): ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : String(error);
+    writeDiagEvent({
+      event: 'turn_runtime_hook_failed',
+      hook: String(key),
+      reason: message.length > 200 ? message.slice(0, 197) + '…' : message,
+    });
   }
 }
 

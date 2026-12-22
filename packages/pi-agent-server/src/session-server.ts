@@ -350,9 +350,11 @@ function debugLog(message: string): void {
 }
 
 /**
- * POO-479 review: the output-limit hooks fire on EVERY model request, so
- * their logs are gated behind POLO_TURN_RUNTIME_DEBUG=1 (the output-limit
- * module's hook-failure log shares this gate). Default run: quiet stderr.
+ * POO-479 review: the per-request output-limit logs (issued / end / limit
+ * change) are debug-only and gated behind POLO_TURN_RUNTIME_DEBUG=1, so the
+ * default run keeps stderr quiet. Hook FAILURES are NOT gated here — the
+ * output-limit module records them as `turn_runtime_hook_failed` diagnostic
+ * events (see turn-runtime/output-limit.ts).
  */
 function turnRuntimeDebugLog(message: string): void {
   if (process.env.POLO_TURN_RUNTIME_DEBUG !== '1') return;

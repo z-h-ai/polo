@@ -191,6 +191,12 @@ const EVENT_FIELDS = {
   // custom_endpoint | bedrock | no_warm_child | fingerprint_mismatch |
   // handshake_failed. A true adoption carries no `reason` field at all.
   agent_warm_adopted: ['adopted', 'reason'],
+  // POO-479: a turn-runtime observer hook threw (the output-limit streamFn
+  // wrapper's hooks). A bug in the OBSERVER, never the request path — the
+  // hook name is a fixed machine token and `reason` the scrubbed error
+  // summary. Coalesces like the failure families below so one poisoning hook
+  // firing per stream delta cannot flood the diag tail.
+  turn_runtime_hook_failed: ['hook', 'reason', 'suppressedCount'],
 } as const;
 
 /**
@@ -371,6 +377,11 @@ export const COALESCE_KEY_FIELDS = {
   // the tail). The counts are the signature: a different (accepted,
   // rejected) split keeps its own bucket.
   timing_upload_rejected: ['accepted', 'rejected'],
+  // POO-479: one signature per (hook, reason) — a hook throwing on every
+  // event of a long stream folds into one bucket instead of flooding the log;
+  // a different hook, or a different failure of the same hook, keeps its own
+  // bucket.
+  turn_runtime_hook_failed: ['hook', 'reason'],
 } as const;
 
 /**

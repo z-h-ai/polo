@@ -429,7 +429,14 @@ describe('POO-479 output-limit policy — direct unit tests (no HTTP)', () => {
     let nextAttempt = 0
     const receivedOptions: Array<SimpleStreamOptions | undefined> = []
     const inner: StreamFn = (_model, _context, options) => {
-      const events = params.attempts[Math.min(nextAttempt, params.attempts.length - 1)]!
+      // The script is EXHAUSTIVE: a wrapper that asks for more attempts than
+      // scripted is looping (e.g. a broken strict-downgrade guard) — fail
+      // loudly instead of replaying the last event group forever (which would
+      // hang the runner instead of going red).
+      if (nextAttempt >= params.attempts.length) {
+        throw new Error(`stub: attempt ${nextAttempt + 1} exceeds the ${params.attempts.length} scripted attempt(s)`)
+      }
+      const events = params.attempts[nextAttempt]!
       nextAttempt++
       receivedOptions.push(options)
       const stream = createAssistantMessageEventStream()

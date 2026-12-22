@@ -50,11 +50,15 @@ export const OUTPUT_LIMITS = {
    * EMPTY-BODY 400 — openai-node surfaces it as "400 status code (no body)".
    * The SDK's isContextOverflow matches that shape via its Cerebras pattern,
    * which the exclusion table in turn-runtime/output-limit.ts filters out.
-   * Handoff risk for unit 3: when the ladder is exhausted the surfaced error
-   * IS overflow-shaped, so judge overflow only after checking
-   * limitDowngrades > 0 — a turn that already downgraded must NOT go through
-   * compaction (logic lives in unit 3; documented here and in
-   * output-limit.ts's header).
+   *
+   * Overflow verdict (FINAL, POO-479 review round): TRUE overflow = the error
+   * message matches the SDK overflow word list AND the context occupancy is
+   * nearing the window (`contextTokens > contextWindow - reserveTokens`, the
+   * SAME formula as the pre-send check). `limitDowngrades > 0` with usage NOT
+   * near the window → an output-limit rejection: the original error surfaces
+   * verbatim and NO compaction runs. Usage near the window → true overflow:
+   * compact and resend (implemented in unit 3's turn runtime; documented here
+   * and in output-limit.ts's header).
    */
   downgradeLadder: [32_000, 16_384, 8_192],
   /**
@@ -63,3 +67,20 @@ export const OUTPUT_LIMITS = {
    */
   thinkingRaiseLadder: [131_072, 262_144],
 } as const;
+
+/**
+ * Unit 5 pre-production calibration checklist — results are recorded HERE and
+ * in the test fixtures (plan §4 unit 5):
+ *  1. Probe the gateway's rejection text for an explicit 1048576 cap
+ *     (`scripts/probe/length-probe.ts` `cap-accept`) and pin the fixture to
+ *     that exact shape.
+ *  2. Measure the p95 of request-issue → first stream event with thinking ON
+ *     (probe logs show first content arriving only at the END of the total
+ *     latency — 71s / 114s). If the healthy path can exceed
+ *     `firstEventTimeoutMs`, raise the constant HERE before the release;
+ *     the 30s default must not kill healthy long generations.
+ *  3. Probe what shape the gateway returns for a TRUE context overflow
+ *     (needed to keep the overflow verdict's word list honest — the
+ *     downgrade ladder's empty-body 400 shape must stay distinguishable
+ *     from it).
+ */
