@@ -172,12 +172,14 @@ dmg:
   icon: resources/icon.icns
   iconSize: 80
   title: "Polo AI"
-  # POO-485 双击自动安装版式：图标落在背景光晕圆心 (270,152)，无拖拽软链；
+  # POO-485 双击自动安装版式：图标落在背景光环圆心 (269.5,144)，无拖拽软链；
   # 安装标记由 scripts/dmg-auto-install-marker.cjs 在打包后注入 DMG 根。
-  # 回退开关：构建 env POLO_DMG_AUTO_INSTALL=0 时产物不带标记（回到拖拽版）。
+  # 回退开关：构建 env POLO_DMG_AUTO_INSTALL=0 时 scripts/electron-dist.ts 改用
+  # 旧拖拽版式（resources/dmg-background-drag.tiff + /Applications 软链）打包，
+  # marker 注入同开关跳过——同一开关同时切标记与版式（PKG-D03）。
   contents:
     - x: 270
-      y: 152
+      y: 144
   window:
     width: 540
     height: 380

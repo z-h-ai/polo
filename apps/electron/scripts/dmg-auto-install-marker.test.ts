@@ -24,13 +24,24 @@ type HdiutilResult = { status: number; stderr?: string; stdout?: string }
  * mountpoint (read-only attach receives the union of files written to earlier
  * read-write mounts, standing in for the volume content), detach unmounts.
  */
-function createFakeHdiutil(options: { failFirstConvert?: boolean; simulateMountedContent?: boolean } = {}) {
-  const { failFirstConvert = false, simulateMountedContent = true } = options
+function createFakeHdiutil(options: {
+  failFirstConvert?: boolean
+  simulateMountedContent?: boolean
+  failCleanDetach?: boolean
+  failForceDetach?: boolean
+} = {}) {
+  const {
+    failFirstConvert = false,
+    simulateMountedContent = true,
+    failCleanDetach = false,
+    failForceDetach = false,
+  } = options
   const calls: string[] = []
   const mounted: string[] = []
   let convertCount = 0
   const run = (command: string, args: string[]): HdiutilResult => {
     calls.push([command, ...args].join(' '))
+    if (command === 'sleep') return { status: 0 }
     if (command !== 'hdiutil') return { status: 1, stderr: 'unexpected command' }
     if (args[0] === 'convert') {
       convertCount += 1
@@ -49,12 +60,20 @@ function createFakeHdiutil(options: { failFirstConvert?: boolean; simulateMounte
       } else {
         mounted.push(mountpoint)
       }
-      return { status: 0 }
+      return {
+        status: 0,
+        stdout: '<plist><dict><key>system-entities</key><array><dict>'
+          + '<key>dev-entry</key><string>/dev/disk4s1</string>'
+          + '</dict></array></dict></plist>',
+      }
     }
     if (args[0] === 'detach') {
       // Unmounting does not erase the volume content; keep the snapshot so a
       // later read-only attach can still see files written earlier.
-      return { status: 0 }
+      if (args.includes('-force')) {
+        return failForceDetach ? { status: 1, stderr: 'hdiutil: detach failed' } : { status: 0 }
+      }
+      return failCleanDetach ? { status: 1, stderr: 'hdiutil: detach failed - resource busy' } : { status: 0 }
     }
     return { status: 0 }
   }
@@ -73,7 +92,7 @@ function removeFixture(dmgPath: string): void {
 }
 
 describe('DMG auto-install marker injection', () => {
-  it('writes the marker via UDRW repack and verifies on a read-only mount', () => {
+  it('writes the marker via UDRW repack, zlib-9 UDZO, verifies on a read-only mount, then replaces', () => {
     const dmgPath = createFixtureDmg()
     const fake = createFakeHdiutil()
 
@@ -85,9 +104,57 @@ describe('DMG auto-install marker injection', () => {
     ])
     expect(fake.calls[0]).toContain('-format UDRW')
     expect(fake.calls[3]).toContain('-format UDZO')
+    // zlib-level 9 keeps the repacked image byte-comparable to
+    // electron-builder's own UDZO output.
+    expect(fake.calls[3]).toContain('-imagekey zlib-level=9')
+    // The read-only self-verification mounts the STAGED repacked image, not
+    // the artifact path — a failing verification must not touch the original.
     expect(fake.calls[4]).toContain('-readonly')
-    expect(fake.calls[4]).toContain(dmgPath)
+    expect(fake.calls[4]).toContain('.marker-udzo.dmg -readonly')
     expect(readFileSync(dmgPath, 'utf8')).toBe('simulated image')
+    removeFixture(dmgPath)
+  })
+
+  it('leaves the original DMG byte-identical when self-verification fails', () => {
+    const dmgPath = createFixtureDmg()
+    const fake = createFakeHdiutil({ simulateMountedContent: false })
+
+    expect(() => marker.writeDmgAutoInstallMarker(dmgPath, { run: fake.run }))
+      .toThrow('self-verification failed')
+
+    // The repacked image never replaced the original artifact.
+    expect(readFileSync(dmgPath, 'utf8')).toBe('fixture dmg')
+    removeFixture(dmgPath)
+  })
+
+  it('retries detach, falls back to -force, and continues on forced success', () => {
+    const dmgPath = createFixtureDmg()
+    const fake = createFakeHdiutil({ failCleanDetach: true })
+    const warnings: string[] = []
+    const originalWarn = console.warn
+    console.warn = (message: string) => warnings.push(String(message))
+    try {
+      expect(marker.writeDmgAutoInstallMarker(dmgPath, { run: fake.run })).toBe(true)
+    } finally {
+      console.warn = originalWarn
+    }
+
+    const detachCalls = fake.calls.filter((call) => call.startsWith('hdiutil detach'))
+    const cleanAttempts = detachCalls.filter((call) => !call.includes('-force'))
+    const forcedAttempts = detachCalls.filter((call) => call.includes('-force'))
+    expect(cleanAttempts.length).toBe(6) // 3 attempts x 2 detach points
+    expect(forcedAttempts.length).toBe(2) // one fallback per detach point
+    expect(fake.calls.filter((call) => call === 'sleep 1.5').length).toBe(4)
+    expect(warnings.join('\n')).toContain('needed -force')
+    expect(readFileSync(dmgPath, 'utf8')).toBe('simulated image')
+    removeFixture(dmgPath)
+  })
+
+  it('fails loudly when even the forced detach cannot unwind', () => {
+    const dmgPath = createFixtureDmg()
+    const fake = createFakeHdiutil({ failCleanDetach: true, failForceDetach: true })
+    expect(() => marker.writeDmgAutoInstallMarker(dmgPath, { run: fake.run }))
+      .toThrow('after 3 attempts and a forced detach')
     removeFixture(dmgPath)
   })
 

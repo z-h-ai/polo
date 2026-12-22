@@ -7,9 +7,13 @@ const { spawnSync } = require('child_process');
 //
 // electron-builder cannot add files to the DMG root, so the marker is written
 // by repacking the finished image: convert to UDRW -> attach at a temporary
-// mountpoint -> write the marker -> detach -> convert back to UDZO (under a
-// staging name, then moved over the original) -> read-only self-verification
-// -> cleanup. Fails the build loudly on any step, never silently.
+// mountpoint -> write the marker -> detach -> convert back to UDZO with
+// zlib-level 9 (byte-compatible with electron-builder's own compression)
+// -> read-only self-verification of the repacked image in the STAGING
+// directory (marker present with expected content, no Applications link
+// left over) -> only after verification succeeds is the repacked image
+// renamed over the original artifact path, so a failed verification never
+// destroys the built DMG. Fails the build loudly on any step, never silently.
 //
 // Ordering contract (PKG-D05): this MUST run before the outer-DMG
 // notarization in afterAllArtifactBuild.cjs. Repacking rewrites the image and
@@ -25,6 +29,13 @@ const MARKER_CONTENT = 'polo-dmg-auto-install-v1\n';
 const DMG_EXTENSION = '.dmg';
 const HDIUTIL_TIMEOUT = 5 * 60_000;
 
+// hdiutil detach fails while the volume is busy (Finder/Spotlight touching
+// it): retry, then force-detach. A successful forced detach only warns — the
+// final read-only self-verification still guards the artifact; only when even
+// the forced detach fails does the build fail.
+const DETACH_ATTEMPTS = 3;
+const DETACH_RETRY_DELAY_SECONDS = '1.5';
+
 // Falls back to the drag-to-install DMG when explicitly disabled; repack a
 // build with POLO_DMG_AUTO_INSTALL=0 to ship a marker-less installer.
 const MARKER_DISABLE_ENV = 'POLO_DMG_AUTO_INSTALL';
@@ -39,28 +50,47 @@ function runHdiutil(run, args, description) {
         + (output ? `:\n${output}` : ''),
     );
   }
+  return result;
 }
 
-// hdiutil detach can fail while the volume is still busy (Finder/Spotlight
-// touching it). Force-detach best-effort before surfacing the failure so the
-// staging cleanup below is not blocked by a stuck mount.
-function detachVolume(run, mountDir, description) {
-  try {
-    runHdiutil(run, ['detach', mountDir, '-quiet'], description);
-  } catch (error) {
-    const forced = run('hdiutil', ['detach', mountDir, '-force', '-quiet'], { encoding: 'utf8', timeout: HDIUTIL_TIMEOUT });
-    if (forced.error || forced.status !== 0) {
-      console.warn(`DMG auto-install marker: volume still mounted at ${mountDir}; macOS temp cleanup will remove it.`);
-    }
-    throw error;
-  }
+// `hdiutil attach -plist` reports the attached device on stdout (note: -quiet
+// suppresses the plist too, so attaches must not pass -quiet); detaching by
+// device entry in the finally block is the reliable unwind even when the
+// mountpoint directory path is already unreadable.
+function extractDeviceEntry(attachOutput) {
+  const match = /<key>dev-entry<\/key>\s*<string>([^<]+)<\/string>/.exec(attachOutput || '');
+  return match ? match[1] : null;
 }
 
-function bestEffortForceDetach(run, mountDir) {
-  const forced = run('hdiutil', ['detach', mountDir, '-force', '-quiet'], { encoding: 'utf8', timeout: HDIUTIL_TIMEOUT });
+function bestEffortForceDetach(run, detachTarget) {
+  const forced = run('hdiutil', ['detach', detachTarget, '-force', '-quiet'], { encoding: 'utf8', timeout: HDIUTIL_TIMEOUT });
   if (forced.error || forced.status !== 0) {
-    console.warn(`DMG auto-install marker: volume still mounted at ${mountDir}; macOS temp cleanup will remove it.`);
+    console.warn(`DMG auto-install marker: volume still attached (${detachTarget}); macOS temp cleanup will remove it.`);
   }
+}
+
+function detachVolume(run, detachTarget, description) {
+  let lastFailure;
+  for (let attempt = 1; attempt <= DETACH_ATTEMPTS; attempt += 1) {
+    try {
+      runHdiutil(run, ['detach', detachTarget, '-quiet'], description);
+      return;
+    } catch (error) {
+      lastFailure = error;
+      if (attempt < DETACH_ATTEMPTS) {
+        const sleepResult = run('sleep', [DETACH_RETRY_DELAY_SECONDS], { encoding: 'utf8', timeout: 60_000 });
+        if (sleepResult.error) throw sleepResult.error;
+      }
+    }
+  }
+  const forced = run('hdiutil', ['detach', detachTarget, '-force', '-quiet'], { encoding: 'utf8', timeout: HDIUTIL_TIMEOUT });
+  if (forced.error || forced.status !== 0) {
+    throw new Error(
+      `DMG auto-install marker: hdiutil detach failed while ${description} `
+      + `after ${DETACH_ATTEMPTS} attempts and a forced detach (${lastFailure.message})`,
+    );
+  }
+  console.warn(`DMG auto-install marker: detach of ${detachTarget} needed -force while ${description}; continuing (final self-verification still applies).`);
 }
 
 function lstatExists(target) {
@@ -89,40 +119,47 @@ function writeDmgAutoInstallMarker(dmgPath, { env = process.env, run = spawnSync
     return false;
   }
 
-  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polo-dmg-marker-'));
+  // Staging happens beside the artifact: rename back must not cross volumes
+  // (EXDEV) when os.tmpdir() lives on another disk than the release dir.
+  const stagingDir = fs.mkdtempSync(path.join(path.dirname(dmgPath), `${basename}.polo-dmg-marker-`));
   const mountDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polo-dmg-mount-'));
   const verifyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polo-dmg-verify-'));
   const stem = basename.slice(0, -DMG_EXTENSION.length);
   const readWriteDmg = path.join(stagingDir, `${stem}.marker-rw.dmg`);
   const repackedDmg = path.join(stagingDir, `${stem}.marker-udzo.dmg`);
 
-  // Mount flags track whether a volume may still be attached when unwinding,
-  // so the finally block can force-detach instead of leaving mounts behind.
-  let attachedDir = null;
+  // Attached-device flags track whether a volume may still be attached when
+  // unwinding, so the finally block can force-detach (by device entry when it
+  // was captured, else by mountpoint) instead of leaving mounts behind.
+  let attachedDevice = null;
+  let attachedMountDir = null;
   try {
     console.log(`Writing DMG auto-install marker into ${basename}`);
     runHdiutil(run, ['convert', dmgPath, '-format', 'UDRW', '-o', readWriteDmg], 'converting to read-write');
-    runHdiutil(run, ['attach', readWriteDmg, '-mountpoint', mountDir, '-nobrowse', '-quiet'], 'attaching read-write copy');
-    attachedDir = mountDir;
+    const attachResult = runHdiutil(run, ['attach', readWriteDmg, '-plist', '-mountpoint', mountDir, '-nobrowse'], 'attaching read-write copy');
+    attachedDevice = extractDeviceEntry(attachResult.stdout);
+    attachedMountDir = mountDir;
     try {
       fs.writeFileSync(path.join(mountDir, MARKER_FILE_NAME), MARKER_CONTENT, { encoding: 'utf8' });
     } catch (error) {
       throw new Error(`DMG auto-install marker: failed to write ${MARKER_FILE_NAME} into mounted ${basename}: ${error.message}`);
     }
-    detachVolume(run, mountDir, 'detaching read-write copy');
-    attachedDir = null;
+    detachVolume(run, attachedDevice || mountDir, 'detaching read-write copy');
+    attachedDevice = null;
+    attachedMountDir = null;
 
     // hdiutil convert cannot overwrite its input, so recompress under a
-    // staging name and move over the original artifact path.
-    runHdiutil(run, ['convert', readWriteDmg, '-format', 'UDZO', '-o', repackedDmg], 'recompressing to UDZO');
-    fs.renameSync(repackedDmg, dmgPath);
-    console.log(`Repacked DMG with auto-install marker: ${basename}`);
+    // staging name. zlib-level 9 matches the compression electron-builder
+    // itself applies to UDZO DMGs.
+    runHdiutil(run, ['convert', readWriteDmg, '-format', 'UDZO', '-imagekey', 'zlib-level=9', '-o', repackedDmg], 'recompressing to UDZO');
 
-    // Self-verify the shipped artifact on a read-only mount: marker present
-    // with the expected content, and no Applications link left over from the
-    // old drag-to-install layout (PKG-D02).
-    runHdiutil(run, ['attach', dmgPath, '-readonly', '-mountpoint', verifyDir, '-nobrowse', '-quiet'], 'attaching repacked DMG for verification');
-    attachedDir = verifyDir;
+    // Self-verify the REPACKED image on a read-only mount BEFORE it replaces
+    // the original: marker present with the expected content, and no
+    // Applications link left over from the old drag-to-install layout
+    // (PKG-D02). Only a verified image is renamed over the artifact path.
+    const verifyResult = runHdiutil(run, ['attach', repackedDmg, '-readonly', '-plist', '-mountpoint', verifyDir, '-nobrowse'], 'attaching repacked DMG for verification');
+    attachedDevice = extractDeviceEntry(verifyResult.stdout);
+    attachedMountDir = verifyDir;
     const markerPath = path.join(verifyDir, MARKER_FILE_NAME);
     let markerContent;
     try {
@@ -136,13 +173,22 @@ function writeDmgAutoInstallMarker(dmgPath, { env = process.env, run = spawnSync
     if (lstatExists(path.join(verifyDir, 'Applications'))) {
       throw new Error(`DMG auto-install marker self-verification failed: ${basename} still contains an Applications entry; remove the dmg.contents link in electron-builder.yml`);
     }
-    detachVolume(run, verifyDir, 'detaching verification mount');
-    attachedDir = null;
-    console.log(`DMG auto-install marker verified: ${basename}`);
+    detachVolume(run, attachedDevice || verifyDir, 'detaching verification mount');
+    attachedDevice = null;
+    attachedMountDir = null;
+
+    fs.renameSync(repackedDmg, dmgPath);
+    console.log(`Repacked DMG with auto-install marker (verified before replace): ${basename}`);
     return true;
   } finally {
-    if (attachedDir) bestEffortForceDetach(run, attachedDir);
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    if (attachedDevice) bestEffortForceDetach(run, attachedDevice);
+    else if (attachedMountDir) bestEffortForceDetach(run, attachedMountDir);
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch (error) {
+      // Never mask the original failure with a staging cleanup error.
+      console.warn(`DMG auto-install marker: failed to remove staging dir ${stagingDir}: ${error.message}`);
+    }
     for (const tempDir of [mountDir, verifyDir]) {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true });

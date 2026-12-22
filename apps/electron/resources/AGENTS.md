@@ -34,7 +34,8 @@ These files are used by electron-builder or the app directly, not synced to user
 |------|---------|
 | `icon.*` | App icons (icns, ico, png, svg) |
 | `Assets.car` | macOS compiled asset catalog |
-| `dmg-background.*` | DMG installer background |
+| `dmg-background.tiff` | DMG installer background (double-click auto-install layout, POO-485) |
+| `dmg-background-drag.tiff` | DMG installer background for the drag-to-install fallback (`POLO_DMG_AUTO_INSTALL=0`, byte-identical to the v0.87.1 release artwork; selected by `scripts/electron-dist.ts`) |
 | `polo-ai-logos/` | Branding assets |
 | `source.png` | Default source icon |
 | `generate-icons.sh` | Icon generation script |
