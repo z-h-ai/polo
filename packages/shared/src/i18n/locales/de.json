@@ -4327,7 +4327,6 @@
   "topbar.notifications.readAll": "Alle als gelesen markieren",
   "topbar.notifications.stop": "Stoppen",
   "topbar.notifications.stoppingLabel": "Wird gestoppt",
-  "topbar.notifications.viewAllSessions": "Alle Sitzungen anzeigen",
   "topbar.tabs.ariaLabel": "App-Tabs",
   "topbar.tabs.close": "{{title}} schließen",
   "transport.authFailed": "Authentifizierung fehlgeschlagen. POLO_AI_SERVER_TOKEN überprüfen.",

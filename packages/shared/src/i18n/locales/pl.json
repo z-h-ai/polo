@@ -4347,7 +4347,6 @@
   "topbar.notifications.readAll": "Oznacz wszystkie jako przeczytane",
   "topbar.notifications.stop": "Zatrzymaj",
   "topbar.notifications.stoppingLabel": "Zatrzymywanie",
-  "topbar.notifications.viewAllSessions": "Pokaż wszystkie sesje",
   "topbar.tabs.ariaLabel": "Karty aplikacji",
   "topbar.tabs.close": "Zamknij {{title}}",
   "transport.authFailed": "Uwierzytelnienie nie powiodło się. Sprawdź POLO_AI_SERVER_TOKEN.",

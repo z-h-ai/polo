@@ -4327,7 +4327,6 @@
   "topbar.notifications.readAll": "すべて既読にする",
   "topbar.notifications.stop": "停止",
   "topbar.notifications.stoppingLabel": "停止中",
-  "topbar.notifications.viewAllSessions": "すべてのセッションを表示",
   "topbar.tabs.ariaLabel": "アプリタブ",
   "topbar.tabs.close": "{{title}} を閉じる",
   "transport.authFailed": "認証に失敗しました。POLO_AI_SERVER_TOKENを確認してください。",

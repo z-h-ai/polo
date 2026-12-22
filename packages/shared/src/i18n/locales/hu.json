@@ -4327,7 +4327,6 @@
   "topbar.notifications.readAll": "Összes megjelölése olvasottként",
   "topbar.notifications.stop": "Leállítás",
   "topbar.notifications.stoppingLabel": "Leállítás alatt",
-  "topbar.notifications.viewAllSessions": "Összes munkamenet megtekintése",
   "topbar.tabs.ariaLabel": "Alkalmazásfülek",
   "topbar.tabs.close": "{{title}} bezárása",
   "transport.authFailed": "Hitelesítés sikertelen. Ellenőrizd a POLO_AI_SERVER_TOKEN értékét.",

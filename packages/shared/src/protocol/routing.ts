@@ -685,6 +685,11 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.GET,
   RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY,
   RPC_CHANNELS.sessions.MARK_ALL_READ,
+  // POO-467: the bell panel — same routing family as the unread summary it
+  // extends (account+space aggregate, its push, and the seen-ledger write).
+  RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER,
+  RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED,
+  RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN,
   RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED,
   RPC_CHANNELS.sessions.CREATE,
   // POO-438: the warm assistant subprocess must be pre-spawned on the SAME
