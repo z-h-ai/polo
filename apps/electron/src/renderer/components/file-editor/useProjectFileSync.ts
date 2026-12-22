@@ -872,6 +872,16 @@ export function flushAllProjectFileSyncs(): Promise<void> {
   for (const [realPath, entry] of entries) {
     if (!entry.project) continue
     if (entry.conflict || entry.incoming) continue
+    // R5 H3 (S1): assistant-owned entries SKIP the pagehide flush entirely —
+    // 「助手编辑后 60s 内退出」的条目正是 assistantOwned。The trusted upload
+    // is in flight (or already journaled) and the renderer's knowledge
+    // (knownRevision) is stale; the probe-less flush would CAS with that
+    // stale expectedRevision → conflict against our OWN published bytes → a
+    // poisoned journal entry that fake-conflicts every launch afterwards.
+    // The bytes are already durable (journal + trusted 启动补传), so nothing
+    // is lost by skipping. Unlike publishNow/scheduleSelfSavePublish this
+    // path must NOT flip the flag — it is not a user write.
+    if (entry.assistantOwned) continue
     fileEditorRegistry.engineTimerClear(entry.timers.debounce)
     entry.timers.debounce = null
     promises.push(publishEntry(realPath, 'self-save', { force: true, probe: false }).catch(() => { /* the journal keeps it */ }))

@@ -686,6 +686,44 @@ describe('POO-450 U13: 退出冲洗 (pagehide flush)', () => {
     expect(calls.pcGetAsset).toBe(0)
     expect(calls.syncPending.length).toBe(1)
   })
+
+  it('R5 H3 (S1): 助手编辑已落地（server@41 持有）、渲染器知识未刷新 → flush 对 assistantOwned 条目零 syncPending（journal 不入陈旧条目）', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // The trusted side wrote v2 and published it (the server now holds REV2
+    // @41) — the renderer's knowledge still says @40/REV1 (the 60s recheck
+    // has not run yet). The applied event marks the entry assistantOwned.
+    diskContent = 'v2\n'
+    diskRev = REV2
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-s1',
+      path: PATH,
+      status: 'applied',
+      rev: REV2,
+      changes: [],
+    })
+    serverChecksumAnswer = REV2 // the trusted upload landed
+    // Quit within the 60s window: the probe-less pagehide flush runs.
+    await flushAllProjectFileSyncs()
+    // Pre-fix this enqueued a stale-CAS syncPending (expectedRevision 40) →
+    // conflict against our own published bytes → the journal entry poisons
+    // and every launch fake-conflicts. Now the entry is skipped entirely.
+    expect(calls.pcGetAsset).toBe(0)
+    expect(calls.syncPending.length).toBe(0)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    // Non-assistant entries (real unpublished self-save bytes) still ride the
+    // probe-less flush — skipping costs nothing there, so the gate stays off.
+    diskContent = 'v3-user\n'
+    diskRev = REV3
+    scheduleSelfSavePublish(PATH) // a user settle — ownership flips back
+    await flushAllProjectFileSyncs()
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
 })
 
 describe('POO-450 U13: the tab recheck knowledge flows in', () => {
