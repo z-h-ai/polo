@@ -55,8 +55,9 @@ describe('SessionManager notification center (POO-467)', () => {
     needsKind?: 'permission' | 'question' | 'credential'
     needsSummary?: string
     lastFresh?: { kind: 'done' | 'failed'; summary: string; messageId?: string; at: number }
-    pendingQuestion?: Record<string, unknown>
-    pendingAuthRequest?: Record<string, unknown>
+    // Stamped via `as never` in the tests — only identity matters here.
+    pendingQuestion?: unknown
+    pendingAuthRequest?: unknown
     messages?: Array<Partial<Message>>
     name?: string
   }): ManagedRecord {
@@ -86,8 +87,8 @@ describe('SessionManager notification center (POO-467)', () => {
       managed.needsSummary = input.needsSummary
     }
     if (input.lastFresh) managed.lastFresh = input.lastFresh
-    if (input.pendingQuestion) managed.pendingQuestion = input.pendingQuestion
-    if (input.pendingAuthRequest) managed.pendingAuthRequest = input.pendingAuthRequest
+    if (input.pendingQuestion) managed.pendingQuestion = input.pendingQuestion as never
+    if (input.pendingAuthRequest) managed.pendingAuthRequest = input.pendingAuthRequest as never
     sessionsOf(sm).set(input.id, managed)
     return managed
   }

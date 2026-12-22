@@ -40,6 +40,8 @@ import {
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
+// POO-467: the bell deep link's transient focus target (stripped off the route).
+import { pendingFocusMessageAtom } from '@/atoms/notification-focus'
 import { useSession } from '@/hooks/useSession'
 import {
   parseRoute,
@@ -1505,11 +1507,31 @@ export function NavigationProvider({
         return
       }
 
+      // POO-467 (B4): the bell's deep link carries the event's message as a
+      // TRANSIENT query param (`allSessions/session/<id>?focusMessage=<mid>`).
+      // Strip it into the focus atom BEFORE parsing — the compound parser has
+      // no query support and would mangle the session id. The chat page picks
+      // the target up (expand + scroll) and clears it once consumed; the
+      // persisted panel route stays clean.
+      let routeForParse: string = route
+      const queryIndex = route.indexOf('?')
+      if (queryIndex > -1) {
+        const focusParams = new URLSearchParams(route.slice(queryIndex + 1))
+        const focusMessageId = focusParams.get('focusMessage')
+        if (focusMessageId) {
+          const focusSession = /\/session\/([^/?]+)/.exec(route.slice(0, queryIndex))
+          if (focusSession?.[1]) {
+            store.set(pendingFocusMessageAtom, { sessionId: focusSession[1], messageId: focusMessageId })
+          }
+        }
+        routeForParse = route.slice(0, queryIndex)
+      }
+
       // Parse route to NavigationState. Bare `settings` produces `subpage: null` —
       // navigator-only view in compact mode, App-page fallback on desktop. We
       // intentionally do NOT auto-redirect to the last-visited subpage; doing so
       // would defeat the compact-mode drill-in UX.
-      const newNavState = parseRouteToNavigationState(route)
+      const newNavState = parseRouteToNavigationState(routeForParse)
 
       // POO-205 C4 (F): a session focus in an enterprise space must land in
       // the session's OWN project tab (open it if needed). A project that is

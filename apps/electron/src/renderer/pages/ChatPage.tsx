@@ -63,6 +63,8 @@ import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { peekProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
+// POO-467 (B4): the bell deep link's transient focus target.
+import { pendingFocusMessageAtom } from '@/atoms/notification-focus'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
 import { getSessionTitle } from '@/utils/session'
 import { useShareSessionConfirm } from '@/hooks/useSessionConfirmDialogs'
@@ -285,6 +287,16 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.id, isWindowFocused, isFocusedPanel, onSetActiveViewingSession])
+
+  // POO-467 (B4): the bell deep link — `?focusMessage=` on the route lands
+  // here for THIS session, then rides into the transcript as a one-shot
+  // scroll+expand target (cleared once consumed).
+  const pendingFocusMessage = useAtomValue(pendingFocusMessageAtom)
+  const setPendingFocusMessage = useSetAtom(pendingFocusMessageAtom)
+  const focusMessageId = pendingFocusMessage?.sessionId === sessionId ? pendingFocusMessage.messageId : null
+  const handleFocusMessageHandled = React.useCallback(() => {
+    setPendingFocusMessage(null)
+  }, [setPendingFocusMessage])
 
   // Get pending permission and credential for this session
   const pendingPermission = usePendingPermission(sessionId)
@@ -1737,6 +1749,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
             <ChatDisplay
               ref={chatDisplayRef}
               session={session}
+              focusMessageId={focusMessageId}
+              onFocusMessageHandled={handleFocusMessageHandled}
               onSendMessage={handleComposerSendMessage}
               submitGate={submitGate}
               gateNotice={gateNotice}

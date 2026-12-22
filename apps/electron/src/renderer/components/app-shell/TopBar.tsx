@@ -33,7 +33,7 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
 import { useInsertionEffect, useMemo, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { Bell, ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, RefreshCw, Settings, UserRound, X } from "lucide-react"
+import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, RefreshCw, Settings, UserRound, X } from "lucide-react"
 import { useAtomValue } from "jotai"
 import { sessionMetaMapAtom } from "@/atoms/sessions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
@@ -47,20 +47,18 @@ import { isMac, isWebUI } from "@/lib/platform"
 import { requestNewMainWindow } from "@/lib/new-window-request"
 import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
-import { getSessionTitle } from "@/utils/session"
 import { ChevronRight } from "lucide-react"
 import {
   DropdownMenu,
   DropdownMenuTrigger,
-  StyledDropdownMenuItem,
-  StyledDropdownMenuSeparator,
 } from "@/components/ui/styled-dropdown"
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
 import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
-import { projectScopedUnreadSessions } from "./unread-scope"
+import { NotificationBell } from "./NotificationBell"
+import type { NotificationCenterItem } from "@polo-ai/shared/protocol"
 import poloAppIcon from "../../../../resources/icon.png"
 
 /**
@@ -69,7 +67,6 @@ import poloAppIcon from "../../../../resources/icon.png"
  * header, focus mode on the chat header next to share/close. The decorative
  * POO-117 brand mark went with them, so the corner is the Home tab.
  */
-const MAX_NOTIFICATION_ITEMS = 6
 
 function TabIcon({ tab }: { tab: TabInstance }) {
   const isPaymentCenter = tab.id === PAYMENT_CENTER_TAB_ID
@@ -344,22 +341,6 @@ export function TopBar() {
 
   const sessionMetas = useMemo(() => Array.from(sessionMetaMap.values()), [sessionMetaMap])
 
-  // POO-205 C9 (R12): while a PROJECT tab is active the notifications are
-  // PROJECT-SCOPED — the bell dot and the list count only that project's
-  // unread conversations (the workbench lives inside one project at a time;
-  // its sessions' unread never leaks across projects). Every other tab —
-  // Home, the personal Polo tab, webapps — keeps the workspace-wide list.
-  // The active tab comes from the TabShell context (the same source the
-  // strip renders from).
-  const activeProjectTabProjectId = activeTab.type === 'project'
-    ? activeTab.project?.projectId ?? null
-    : null
-  const unreadSessions = useMemo(
-    () => projectScopedUnreadSessions(sessionMetas, activeProjectTabProjectId),
-    [sessionMetas, activeProjectTabProjectId],
-  )
-  const visibleUnreadSessions = unreadSessions.slice(0, MAX_NOTIFICATION_ITEMS)
-
   const user = appShell?.currentAdminUser ?? null
   const userLabel = user?.displayName || user?.username || ""
   const userInitial = userLabel.trim().charAt(0)
@@ -379,14 +360,11 @@ export function TopBar() {
   const stripTabs = openTabs
   const openPoloTab = openTabs.find((tab) => tab.type === "polo")
 
-  const openSessionFromNotification = (sessionId: string) => {
-    // POO-205 C4 (R4/F): in an enterprise space a notification click focuses
-    // the session's OWN project tab when it is already open (the session's
-    // meta.projectId). Opening a closed tab, the getSessions fallback and the
-    // not-visible-project toast all live in NavigationContext's
-    // session-focus handling — this click just routes through the global
-    // navigate event (the bar lives above NavigationProvider).
-    const meta = sessionMetaMap.get(sessionId)
+  // POO-467: the bell row click — same project-tab focus contract as the old
+  // notification list (POO-205 C4 R4/F), plus the event deep link: a fresh
+  // row carries its message id so the conversation opens AT the event.
+  const openSessionFromBell = (item: NotificationCenterItem) => {
+    const meta = sessionMetaMap.get(item.sessionId)
     const projectId = meta?.projectId ?? null
     const projectTab = projectId
       ? openTabs.find((tab) => tab.type === "project" && tab.project?.projectId === projectId)
@@ -396,15 +374,12 @@ export function TopBar() {
     } else if (!projectId && openPoloTab) {
       activateTab(openPoloTab.id)
     }
-    navigate(routes.view.allSessions(sessionId))
+    navigate(routes.view.allSessions(item.sessionId, item.messageId ? { focusMessage: item.messageId } : undefined))
   }
 
-  // Overflow entry for the capped notification list: the sessions navigator
-  // lives in the Polo tab, so bring it forward when it's already open (same
-  // tab-focus contract as openSessionFromNotification).
-  const openAllSessionsFromNotifications = () => {
-    if (openPoloTab) activateTab(openPoloTab.id)
-    navigate(routes.view.allSessions())
+  // 正在进行 row's 停止 — the existing cancel command (V1-B: hover-revealed).
+  const stopSessionFromBell = (item: NotificationCenterItem) => {
+    window.electronAPI.cancelProcessing(item.sessionId, false).catch(() => {})
   }
 
   return (
@@ -567,58 +542,10 @@ export function TopBar() {
       <div className="pointer-events-auto flex flex-none items-center gap-[8px] max-md:gap-1">
         <CurrentProductSpaceLabel />
 
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              data-testid="topbar-notifications"
-              aria-label={t("topbar.notifications.label")}
-              className="titlebar-no-drag relative grid size-[32px] place-items-center rounded-lg text-foreground/50 outline-none hover:bg-foreground/5 client-material-fg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring client-material-fg-muted"
-            >
-              <Bell className="size-4" strokeWidth={1.7} />
-              {unreadSessions.length > 0 && (
-                <span className="absolute right-[6px] top-[6px] size-[5px] rounded-full border border-background bg-workbench-info" />
-              )}
-            </button>
-          </DropdownMenuTrigger>
-          <WorkbenchMenuContent className="w-[min(294px,calc(100vw-24px))]" align="end" minWidth="min-w-0">
-            {visibleUnreadSessions.length === 0 ? (
-              <div className="px-2 py-1.5 text-[14px] text-muted-foreground">
-                {t("topbar.notifications.empty")}
-              </div>
-            ) : (
-              <>
-                {visibleUnreadSessions.map((meta) => (
-                  <StyledDropdownMenuItem
-                    key={meta.id}
-                    onClick={() => openSessionFromNotification(meta.id)}
-                  >
-                    <span className="min-w-0 flex-1 truncate">{getSessionTitle(meta)}</span>
-                    {visibleUnreadSessions.length > 1 && (
-                      <ChevronRight className="h-3 w-3 text-muted-foreground" />
-                    )}
-                  </StyledDropdownMenuItem>
-                ))}
-                {/* Only when the list was actually truncated — nothing to
-                    "see more" when every unread item is already shown. */}
-                {unreadSessions.length > visibleUnreadSessions.length && (
-                  <>
-                    <StyledDropdownMenuSeparator />
-                    <StyledDropdownMenuItem
-                      data-testid="topbar-notifications-view-all"
-                      onClick={openAllSessionsFromNotifications}
-                    >
-                      <span className="min-w-0 flex-1 text-muted-foreground">
-                        {t("topbar.notifications.viewAllSessions")}
-                      </span>
-                      <ChevronRight className="h-3 w-3 text-muted-foreground" />
-                    </StyledDropdownMenuItem>
-                  </>
-                )}
-              </>
-            )}
-          </WorkbenchMenuContent>
-        </DropdownMenu>
+        {/* POO-467: the redesigned bell — count badge (red while 等你处理)
+            and the four-group panel. The tab-focus + navigation contract lives
+            in the handlers above. */}
+        <NotificationBell onOpenSession={openSessionFromBell} onStopSession={stopSessionFromBell} />
 
         <DropdownMenu
           onOpenChange={(open) => {

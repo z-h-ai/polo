@@ -96,9 +96,14 @@ export const routes = {
   // View Routes - Compound sidebar/navigator/details routes
   // ============================================
   view: {
-    /** All sessions view (sessions navigator, allSessions filter) */
-    allSessions: (sessionId?: string) =>
-      sessionId ? `allSessions/session/${sessionId}` as const : 'allSessions' as const,
+    /** All sessions view (sessions navigator, allSessions filter).
+     *  POO-467: `params.focusMessage` deep links straight to the event's
+     *  message (bell row click) — carried as a transient query param the
+     *  navigate handler strips into the focus atom. */
+    allSessions: (sessionId?: string, params?: { focusMessage?: string }) =>
+      sessionId
+        ? `allSessions/session/${sessionId}${toQueryString(params ? { focusMessage: params.focusMessage } : undefined)}` as const
+        : 'allSessions' as const,
 
     /** Flagged view (sessions navigator, flagged filter) */
     flagged: (sessionId?: string) =>

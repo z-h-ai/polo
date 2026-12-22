@@ -202,6 +202,17 @@ function getTurnKey(turn: Turn): string {
 interface ChatDisplayProps {
   session: Session | null
   onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
+  /**
+   * POO-467 (B4): the bell deep link's target message. When set (and the
+   * transcript is ready), the display expands the reverse pagination until
+   * the message's turn is visible and scrolls it to center — the same
+   * mechanics as scrollToFollowUpTurn, generalized to ANY turn type (the
+   * bell may target an error row or a user-visible event, not just an
+   * assistant response). `onFocusMessageHandled` fires once consumed (or
+   * given up on) so the caller can clear the one-shot target.
+   */
+  focusMessageId?: string | null
+  onFocusMessageHandled?: () => void
   /** POO-366: the click opts (`relativeToSession` / `rawPath`) ride through to the area opener. */
   onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
@@ -608,6 +619,8 @@ function ScrollOnMount({
  */
 export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>(function ChatDisplay({
   session,
+  focusMessageId,
+  onFocusMessageHandled,
   onSendMessage,
   onOpenFile,
   onOpenUrl,
@@ -2092,6 +2105,67 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     })
     return map
   }, [allTurns])
+
+  // POO-467 (B4): the deep-link map covers EVERY turn type — a bell event may
+  // target the transcript's error row (「没跑成」) as well as an assistant
+  // response (「做完了」). First turn wins for duplicate ids.
+  const focusTurnIndexByMessageId = useMemo(() => {
+    const map = new Map<string, number>()
+    allTurns.forEach((turn, index) => {
+      if (turn.type === 'assistant') {
+        const messageId = turn.response?.messageId
+        if (messageId && !map.has(messageId)) map.set(messageId, index)
+        return
+      }
+      const messageId = turn.message?.id
+      if (messageId && !map.has(messageId)) map.set(messageId, index)
+    })
+    return map
+  }, [allTurns])
+
+  // The deep-link scroll: expand the reverse pagination until the target turn
+  // is visible, then scroll it to center (same mechanics as
+  // scrollToFollowUpTurn). Consumes the one-shot target exactly once — a
+  // target that never materializes (message pruned, foreign session) gives up
+  // quietly after a bounded number of transcript rebuilds.
+  const focusGiveUpRef = React.useRef(0)
+  useEffect(() => {
+    if (!focusMessageId || !session || messagesLoading) return
+    const turnIndex = focusTurnIndexByMessageId.get(focusMessageId)
+    if (turnIndex == null) {
+      focusGiveUpRef.current += 1
+      if (focusGiveUpRef.current > 20) {
+        focusGiveUpRef.current = 0
+        onFocusMessageHandled?.()
+      }
+      return
+    }
+    focusGiveUpRef.current = 0
+    const { allTurns: turns, visibleTurnCount: visible } = { allTurns, visibleTurnCount }
+    const ensureVisibleCount = turns.length - turnIndex
+    const scrollToTurn = () => {
+      const targetTurn = turns[turnIndex]
+      if (!targetTurn) return false
+      const container = turnRefs.current.get(getTurnKey(targetTurn))
+      if (!container) return false
+      container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      return true
+    }
+    if (ensureVisibleCount > visible) {
+      setVisibleTurnCount(ensureVisibleCount)
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!scrollToTurn()) setTimeout(scrollToTurn, 80)
+        })
+      })
+    } else if (!scrollToTurn()) {
+      requestAnimationFrame(() => {
+        scrollToTurn()
+      })
+    }
+    onFocusMessageHandled?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMessageId, session?.id, messagesLoading, focusTurnIndexByMessageId])
 
   // POO-421 B2: the follow-up click targets (turn index map, turn list,
   // visible count) are rebuilt per streamed text delta (`allTurns` recomputes
