@@ -7760,8 +7760,18 @@ export class SessionManager implements ISessionManager {
    * every live agent runtime so no PiAgent subprocess survives into process
    * teardown. Best-effort with a hard total deadline — quit never hangs on
    * disposal; whatever does not settle in time is left to process exit.
+   *
+   * CLI-authority-governed runtimes (cli-one-shot profile) stand down here:
+   * their session lifecycle belongs to the CLI execution authority, whose
+   * `shutdown()` revokes itself BEFORE `cleanup()` runs — disposing a
+   * CLI-owned session's subprocess at that point re-enters the authority's
+   * guarded callbacks (subprocess-exit debug path) and throws
+   * CLI_EXECUTION_OWNER_REVOKED, turning every headless CLI shutdown into
+   * exit 1. The CLI runtime keeps its own dev-era shutdown semantics
+   * (cancelAllProcessing + flushAllSessions; the OS reaps the subprocess).
    */
   private async disposeAllAgentRuntimesOnQuit(): Promise<void> {
+    if (this.cliAuthority) return
     const live = [...this.sessions.values()].filter(m => m.agent)
     if (live.length === 0) return
     sessionLog.info(`Quit disposal: disposing ${live.length} agent runtime(s)`)
