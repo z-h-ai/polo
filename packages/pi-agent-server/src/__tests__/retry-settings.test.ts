@@ -29,9 +29,10 @@ const PROBE_MODEL = {
  * Real-SDK fixture in the PRODUCTION shape: NO resourceLoader, so
  * createAgentSession builds its own DefaultResourceLoader and reload()s the
  * settings manager BEFORE the session exists (the exact step that used to
- * wipe applyOverrides). `after` mirrors what PiAgent.spawnSubprocess does on
- * every spawn (set_auto_compaction) and what queryLlm does for ephemeral
- * sessions (setModel).
+ * wipe applyOverrides). `after` drives the two setter paths: queryLlm's
+ * setModel (still production, ephemeral sessions) and the compaction setter
+ * (set_auto_compaction left the production spawn sequence in POO-479 unit 2
+ * — kept here as a defensive check of the setter-driven save path).
  */
 async function createRealSession(after: 'none' | 'compaction' | 'setModel') {
   const root = mkdtempSync(join(tmpdir(), 'pi-retry-real-'))
@@ -108,7 +109,8 @@ describe('POO-439 model-call retry convergence', () => {
     const manager = createPoloRetrySettingsManager(cwd, agentDir)
     // Both paths that recomputed the old merged view out from under the
     // policy: an explicit reload (createAgentSession does one internally) and
-    // a setter that saves (Polo sends set_auto_compaction on every spawn).
+    // a setter that saves (set_auto_compaction used to ride every spawn;
+    // POO-479 unit 2 removed it, but any setter-driven save must stay safe).
     return (async () => {
       await manager.reload()
       expect(manager.getRetrySettings()).toEqual({ enabled: false, maxRetries: 2, baseDelayMs: 500 })

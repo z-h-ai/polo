@@ -23,6 +23,33 @@
  * never becomes a message event, so the agent loop sees one continuous stream
  * and the user-visible turn is unaffected (plan §1, event-stream push queues
  * when nobody consumes).
+ *
+ * Scope and handoff conventions (POO-479 review round):
+ *  - Guarantee scope = openai-completions-compatible gateways (Polo managed
+ *    models go through this). anthropic-messages' adaptive thinking raises a
+ *    ladder value back up to base+budget on the wire (measured: 65536
+ *    registered → 48384 on the wire), so it does NOT see the value sent
+ *    here — raising is unit 7 territory and anthropic-messages is OUT of
+ *    this card's scope.
+ *  - Production gateway rejection = EMPTY-BODY 400 (openai-node surfaces it
+ *    as "400 status code (no body)"). The SDK's isContextOverflow matches
+ *    that shape via its Cerebras pattern, so OVERFLOW_EXCLUSION_PATTERNS
+ *    below filters that pattern out — for OUR gateway the same shape is the
+ *    max_tokens rejection, not a context overflow.
+ *  - When the ladder is exhausted the ORIGINAL error surfaces, and in
+ *    production that error IS overflow-shaped ("400 status code (no body)").
+ *    Handoff convention (unit 3 implements the logic; this module only
+ *    documents it): before judging overflow, check limitDowngrades > 0 —
+ *    a turn that already downgraded must NOT go through compaction.
+ *  - Under outputLimit='sdk_default' any raise is skipped, only reminders
+ *    remain (unit 7 convention).
+ *  - Hook failures are isolated: every hooks.* call is try/caught
+ *    ("observation must never break the request path", mirroring
+ *    shared/src/credentials/invocation-credential-proxy.ts) and logged at
+ *    debug level only (POLO_TURN_RUNTIME_DEBUG=1).
+ *  - The resend loop only follows STRICT downgrades: a policy-returned next
+ *    value >= the rejected one stops the ladder and surfaces the original
+ *    error (guards unit 7 extensions against an infinite resend loop).
  */
 import {
   createAssistantMessageEventStream,
@@ -100,10 +127,13 @@ export interface OutputLimitHooks {
  * Gateway 400 classification (plan Q1 / risk #6).
  *
  * openai-node formats HTTP failures as `<status> <message>` (APIError.makeMessage),
- * so the status can be parsed off the leading digits; the observed gateway
- * rejection is `400 http 400: ` / `400 status code (no body)`. A message
- * qualifies for the downgrade ladder when it carries a 400 status, is not
- * overflow-shaped (pi-ai OVERFLOW_PATTERNS minus the Cerebras
+ * so the status can be parsed off the leading digits. The production gateway
+ * rejection is an EMPTY-BODY 400, which openai-node surfaces as
+ * `400 status code (no body)` (the `http 400: ` text once seen in probe logs
+ * was the probe script's own log prefix, not gateway content — the JSON-body
+ * fixture in output-limit.loopback.test.ts keeps that shape covered anyway).
+ * A message qualifies for the downgrade ladder when it carries a 400 status,
+ * is not overflow-shaped (pi-ai OVERFLOW_PATTERNS minus the Cerebras
  * `4xx ... (no body)` pattern — an empty-body 400 from OUR gateway is the
  * max_tokens rejection, not a context overflow), and is not auth/rate-limit
  * shaped (those are retried or surfaced verbatim, never "fixed" silently).
@@ -133,6 +163,36 @@ export function isMaxTokensRejection(errorMessage: string | undefined): boolean 
   const isAuth = AUTH_ERROR_PATTERNS.some(p => p.test(errorMessage));
   const isRateLimit = RATE_LIMIT_ERROR_PATTERNS.some(p => p.test(errorMessage));
   return !isAuth && !isRateLimit;
+}
+
+/**
+ * Debug-only stderr logging. Quiet by default — enabled with
+ * POLO_TURN_RUNTIME_DEBUG=1 (the session server's per-request output-limit
+ * logs share this gate, see session-server.ts installPoloOutputLimit).
+ */
+function outputLimitDebug(message: string): void {
+  if (process.env.POLO_TURN_RUNTIME_DEBUG !== '1') return;
+  process.stderr.write(`[output-limit] ${message}\n`);
+}
+
+/**
+ * Hook isolation ("observation must never break the request path", mirroring
+ * shared/src/credentials/invocation-credential-proxy.ts): a hook that throws
+ * is a bug in the observer, never a reason to break the request, the stream
+ * forwarding or a transparent resend. Logged at debug level and dropped.
+ */
+function callHook<K extends keyof OutputLimitHooks>(
+  hooks: OutputLimitHooks,
+  key: K,
+  ...args: Parameters<NonNullable<OutputLimitHooks[K]>>
+): void {
+  const hook = hooks[key] as ((...hookArgs: unknown[]) => void) | undefined;
+  if (!hook) return;
+  try {
+    hook(...args);
+  } catch (error) {
+    outputLimitDebug(`hook ${String(key)} threw (ignored): ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 const INSTALLED = new WeakSet<object>();
@@ -179,7 +239,7 @@ async function runWithExplicitOutputLimit(
   const outer = createAssistantMessageEventStream();
 
   const issueRequest = (maxTokens: number | undefined) => {
-    hooks.onRequestIssued?.({ model: model.id, maxTokens });
+    callHook(hooks, 'onRequestIssued', { model: model.id, maxTokens });
     return innerStreamFn(
       model,
       context,
@@ -200,7 +260,7 @@ async function runWithExplicitOutputLimit(
           break;
         }
         sawContent = true;
-        hooks.onProviderEvent?.(event);
+        callHook(hooks, 'onProviderEvent', event);
         outer.push(event);
       }
 
@@ -208,7 +268,7 @@ async function runWithExplicitOutputLimit(
         // Defensive: the SDK always ends with a terminal event. One that
         // didn't must still terminate the turn — a bare end() would leave the
         // agent loop hanging on stream.result().
-        hooks.onRequestEnd?.({ model: model.id, maxTokens: requested, outcome: 'no_terminal' });
+        callHook(hooks, 'onRequestEnd', { model: model.id, maxTokens: requested, outcome: 'no_terminal' });
         forwardedTerminal = true;
         outer.push(errorEventFor(new Error('POO-479: provider stream ended without a terminal event'), model));
         return;
@@ -223,9 +283,13 @@ async function runWithExplicitOutputLimit(
 
       if (rejectedMaxTokens !== undefined) {
         const next = policy.onRejected(model, rejectedMaxTokens);
-        if (next !== null) {
-          hooks.onRequestEnd?.({ model: model.id, maxTokens: rejectedMaxTokens, outcome: 'error' });
-          hooks.onLimitChange?.({ kind: 'downgrade', from: rejectedMaxTokens, to: next, model: model.id });
+        // Explicit upper bound on the resend loop: only a STRICT downgrade is
+        // followed. A policy that answers with the same value — or with a
+        // raise (unit 7 territory) — must not loop the request; the ladder
+        // stops here and the ORIGINAL error surfaces unchanged.
+        if (next !== null && next < rejectedMaxTokens) {
+          callHook(hooks, 'onRequestEnd', { model: model.id, maxTokens: rejectedMaxTokens, outcome: 'error' });
+          callHook(hooks, 'onLimitChange', { kind: 'downgrade', from: rejectedMaxTokens, to: next, model: model.id });
           requested = next;
           try {
             stream = await issueRequest(requested);
@@ -234,7 +298,7 @@ async function runWithExplicitOutputLimit(
             // A resend failing at the streamFn level (auth/connectivity):
             // surface it as the terminal error event, mirroring the
             // stream-level error shape the providers themselves push.
-            hooks.onRequestEnd?.({ model: model.id, maxTokens: requested, outcome: 'error' });
+            callHook(hooks, 'onRequestEnd', { model: model.id, maxTokens: requested, outcome: 'error' });
             forwardedTerminal = true;
             outer.push(errorEventFor(error, model));
             return;
@@ -242,14 +306,14 @@ async function runWithExplicitOutputLimit(
         }
       }
 
-      hooks.onRequestEnd?.({
+      callHook(hooks, 'onRequestEnd', {
         model: model.id,
         maxTokens: requested,
         outcome: terminal.type === 'done'
           ? (terminal.message.stopReason === 'aborted' ? 'aborted' : 'done')
           : 'error',
       });
-      hooks.onProviderEvent?.(terminal);
+      callHook(hooks, 'onProviderEvent', terminal);
       forwardedTerminal = true;
       outer.push(terminal);
       return;

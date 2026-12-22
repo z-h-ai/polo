@@ -350,6 +350,16 @@ function debugLog(message: string): void {
 }
 
 /**
+ * POO-479 review: the output-limit hooks fire on EVERY model request, so
+ * their logs are gated behind POLO_TURN_RUNTIME_DEBUG=1 (the output-limit
+ * module's hook-failure log shares this gate). Default run: quiet stderr.
+ */
+function turnRuntimeDebugLog(message: string): void {
+  if (process.env.POLO_TURN_RUNTIME_DEBUG !== '1') return;
+  debugLog(message);
+}
+
+/**
  * POO-479 unit 1: every model request on BOTH session kinds (main + ephemeral)
  * explicitly sends the registered output limit instead of the SDK's
  * min(registered, 32000) hard cap, with the transparent downgrade ladder
@@ -360,13 +370,13 @@ function debugLog(message: string): void {
 function installPoloOutputLimit(session: AgentSession): void {
   installOutputLimitStream(session, createOutputLimitPolicy(), {
     onRequestIssued: ({ model, maxTokens }) => {
-      debugLog(`[output-limit] request issued: model=${model} maxTokens=${maxTokens ?? 'sdk_default'}`);
+      turnRuntimeDebugLog(`[output-limit] request issued: model=${model} maxTokens=${maxTokens ?? 'sdk_default'}`);
     },
     onRequestEnd: ({ model, maxTokens, outcome }) => {
-      debugLog(`[output-limit] request end: model=${model} maxTokens=${maxTokens ?? 'sdk_default'} outcome=${outcome}`);
+      turnRuntimeDebugLog(`[output-limit] request end: model=${model} maxTokens=${maxTokens ?? 'sdk_default'} outcome=${outcome}`);
     },
     onLimitChange: ({ kind, from, to, model }) => {
-      debugLog(`[output-limit] ${kind}: model=${model} ${from} -> ${to}`);
+      turnRuntimeDebugLog(`[output-limit] ${kind}: model=${model} ${from} -> ${to}`);
     },
   });
 }
@@ -756,7 +766,9 @@ async function ensureSession(): Promise<AgentSession> {
   // POO-435 (review R3): watch the session's PUBLIC event stream for
   // compaction lifecycle events and pin the compaction summary to thinking
   // off (see handleCompactionThinkingPin). This subscription lives for the
-  // whole session — auto-compaction can fire inside any prompt turn.
+  // whole session — it fires whenever a compaction runs (manual /compact;
+  // since POO-479 unit 2 engine auto-compaction is pinned OFF, so it can no
+  // longer fire inside a prompt turn).
   if (unsubscribeCompactionPin) {
     unsubscribeCompactionPin();
   }

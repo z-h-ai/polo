@@ -3518,14 +3518,6 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
-   * POO-479 unit 2: `requestSetAutoCompaction` is GONE. The engine's
-   * auto-compaction is pinned OFF on the worker's settings manager
-   * (pi-agent-server/src/retry-policy.ts); the main process no longer pushes
-   * `set_auto_compaction` on spawn (or ever). Manual `/compact` keeps using
-   * `requestCompact` above.
-   */
-
-  /**
    * Ask subprocess to refresh runtime-affecting custom endpoint config in-place.
    */
   private async requestRuntimeConfigUpdate(update: BackendRuntimeUpdate): Promise<boolean> {

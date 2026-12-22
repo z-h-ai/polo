@@ -97,8 +97,10 @@ async function createSession(
     cwd, agentDir, authStorage, modelRegistry, tools: [], noTools: 'all',
     sessionManager: PiSessionManager.inMemory(cwd), settingsManager, model,
   } as never)
-  // Production sequence: PiAgent.spawnSubprocess sends set_auto_compaction on
-  // every spawn (main session); queryLlm additionally setModel (ephemeral).
+  // POO-479 unit 2: set_auto_compaction has LEFT the production spawn
+  // sequence (engine auto-compaction is pinned OFF on the settings manager);
+  // only queryLlm's setModel remains. The 'compaction' variant stays as a
+  // defensive check of the setter-driven save path.
   if (after === 'compaction') session.setAutoCompactionEnabled(true)
   if (after === 'setModel') await session.setModel(model)
   return {

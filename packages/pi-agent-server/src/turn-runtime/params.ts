@@ -45,6 +45,16 @@ export const OUTPUT_LIMITS = {
    * (non-overflow / non-auth / non-rate-limit) the request is resent at the
    * first ladder value strictly below the rejected one. Rejected at the last
    * rung → the original error surfaces.
+   *
+   * Production gateway rejection shape (POO-479 probe, plan unit 5): a bare
+   * EMPTY-BODY 400 — openai-node surfaces it as "400 status code (no body)".
+   * The SDK's isContextOverflow matches that shape via its Cerebras pattern,
+   * which the exclusion table in turn-runtime/output-limit.ts filters out.
+   * Handoff risk for unit 3: when the ladder is exhausted the surfaced error
+   * IS overflow-shaped, so judge overflow only after checking
+   * limitDowngrades > 0 — a turn that already downgraded must NOT go through
+   * compaction (logic lives in unit 3; documented here and in
+   * output-limit.ts's header).
    */
   downgradeLadder: [32_000, 16_384, 8_192],
   /**
