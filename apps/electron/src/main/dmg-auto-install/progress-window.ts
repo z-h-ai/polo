@@ -8,7 +8,8 @@
  * 规格（plan.md「进度窗与文案」）：约 340×140、frameless、不可缩放、
  * alwaysOnTop、显示但不抢焦点；中央两行 = 标题「正在安装 Polo AI」+ 阶段
  * 副标题；白/深色随系统（CSS prefers-color-scheme）。交接期间给应用设极简
- * 菜单（关于/隐藏/退出，本地化）。app.exit 前由交接编排器先调 close()。
+ * 菜单（关于/隐藏，本地化；复审修复后无「退出」项）。app.exit 前由交接
+ * 编排器先调 close()。
  *
  * 交接期间禁止退出（审查 P2-14）：窗口 closable:false（用户不可点关）；
  * app 层的 before-quit 拦截在编排器（index.ts）里做。did-finish-load 后会把
@@ -78,12 +79,16 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;')
 }
 
-/** 极简应用菜单（关于/隐藏/退出）。失败只影响菜单外观，不抛出。 */
+/**
+ * 极简应用菜单（关于/隐藏）。复审修复：移除「退出」项 —— 交接期退出路径
+ * 收窄（退出被 before-quit 守卫吞掉、系统关停的取舍见 index.ts
+ * blockQuitDuringHandoff 注释），菜单里再放一个必然无效的「退出」只会误导。
+ * 失败只影响菜单外观，不抛出。menuQuit 文案保留在 locale（键集合稳定）。
+ */
 function applyMinimalMenu(copy: InstallCopy): void {
   const menu = Menu.buildFromTemplate([
     { role: 'about', label: copy.menuAbout },
     { role: 'hide', label: copy.menuHide },
-    { role: 'quit', label: copy.menuQuit },
   ])
   Menu.setApplicationMenu(menu)
 }

@@ -93,6 +93,27 @@ export function markerPathForBundle(bundlePath: string): string {
   return join(dirname(bundlePath), MARKER_FILE_NAME)
 }
 
+/**
+ * 聚焦候选解析（POO-484 复审修复）：knownPath 优先，其次按 bundle 名依次探测
+ * 各 Applications 目录（`join(dir, name)` —— 必须拼到 bundle 级，目录本身永远
+ * 存在，直接探测目录会 `open -a /Applications` 打开 Finder 而不是 Polo）。
+ * 返回第一个存在的完整路径；全都不存在返回 null（调用方静默放弃）。
+ * pathExists 可注入（单测）；默认 existsSync。
+ */
+export function resolveInstalledCopyPath(input: {
+  knownPath?: string | null
+  bundleName: string
+  directories: readonly string[]
+  pathExists?: (path: string) => boolean
+}): string | null {
+  const pathExists = input.pathExists ?? existsSync
+  const candidates = [
+    input.knownPath || null,
+    ...input.directories.map(dir => join(dir, input.bundleName)),
+  ].filter((path): path is string => typeof path === 'string')
+  return candidates.find(path => pathExists(path)) ?? null
+}
+
 export function hasInstallMarker(bundlePath: string): boolean {
   return existsSync(markerPathForBundle(bundlePath))
 }

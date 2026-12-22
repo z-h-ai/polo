@@ -34,7 +34,9 @@ export interface PrivilegedInstallPaths {
 /**
  * 提权分支的整段安装脚本（facts.md §4 的原子装：ditto → 剥 quarantine →
  * 校验 → backup swap（失败回滚）→ 删 backup）。停旧实例不需要 root，
- * 留在主进程做；脚本里只做文件系统操作。
+ * 留在主进程做；脚本里只做文件系统操作。EXIT trap 兜底清理暂存（复审
+ * 修复）：osascript 以 root 退出时暂存目录不会以 root 属主残留在
+ * /Applications。
  */
 export function buildPrivilegedInstallScript(paths: PrivilegedInstallPaths): string {
   const src = posixShellQuoted(paths.sourceAppPath)
@@ -47,6 +49,10 @@ export function buildPrivilegedInstallScript(paths: PrivilegedInstallPaths): str
     `STAGE=${stage}`,
     `TARGET=${target}`,
     `BACKUP=${backup}`,
+    // 复审修复：中途任一步失败（ditto 半路断、校验不过、swap 失败）都会以
+    // root 身份退出 —— EXIT trap 兜底清暂存，防 root 属主的暂存目录累积在
+    // /Applications。成功路径末尾 trap - EXIT（暂存已 rename 成目标）。
+    `trap 'rm -rf "$STAGE"' EXIT`,
     'rm -rf "$STAGE"',
     '/usr/bin/ditto --rsrc "$SRC" "$STAGE"',
     '/usr/bin/xattr -dr com.apple.quarantine "$STAGE" >/dev/null 2>&1 || true',
@@ -55,6 +61,7 @@ export function buildPrivilegedInstallScript(paths: PrivilegedInstallPaths): str
     'if [ -e "$TARGET" ]; then mv "$TARGET" "$BACKUP"; fi',
     'if mv "$STAGE" "$TARGET"; then',
     '  rm -rf "$BACKUP"',
+    '  trap - EXIT',
     'else',
     '  rm -rf "$STAGE"',
     '  if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET"; fi',

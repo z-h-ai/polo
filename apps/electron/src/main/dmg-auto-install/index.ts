@@ -21,7 +21,6 @@
 import { app, dialog } from 'electron'
 import { execFile as nodeExecFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import * as Sentry from '@sentry/electron/main'
@@ -37,6 +36,7 @@ import {
 import {
   inspectLaunchContext,
   needsStartupHandoff as contextNeedsStartupHandoff,
+  resolveInstalledCopyPath,
   shouldPromptReadOnlyMove,
   type LaunchContextInput,
   type ResolvedLaunchContext,
@@ -48,6 +48,7 @@ import {
   type InstallLockResult,
 } from './process-lock'
 import {
+  detachedSpawnOptions,
   installBundle,
   launchInstalledBundle,
   spawnDeferredEject,
@@ -158,8 +159,9 @@ function createInstallRuntime(): InstallRuntime {
         },
       )
     }),
-    spawnDetached: (file, args) => {
-      spawn(file, args, { detached: true, stdio: 'ignore' }).unref()
+    spawnDetached: (file, args, env) => {
+      // 复审修复：env 必须透传（直启兜底 spawn 用清洗后的环境）。
+      spawn(file, args, detachedSpawnOptions(env)).unref()
     },
     signalPid: (pid, signal) => {
       try {
@@ -202,15 +204,18 @@ function installedBundleName(context: ResolvedLaunchContext | null): string {
  * 聚焦已装副本（`open -a`）：并发锁拿不到 / 交接后抢不到单实例锁时，把
  * 已装的 Polo 拉到前台（DMG-A09 的「第二实例聚焦退出」）。knownPath 非空且
  * 存在时优先用它（锁记录的 handed_off installedPath）；否则按 bundle 名在
- * 系统/用户 Applications 目录里找。尽力而为，不抛。
+ * 系统/用户 Applications 目录里找（候选解析见 context.resolveInstalledCopyPath，
+ * 复审修复：探测 bundle 级路径而非目录本身）。尽力而为，不抛。
  */
 export function focusInstalledCopyIfKnown(knownPath?: string): void {
   try {
     const name = installedBundleName(inspectLaunchContext(launchContextInput()))
     const { systemAppsDir, userAppsDir } = installTargetDirs()
-    const candidate = [knownPath, systemAppsDir, userAppsDir]
-      .filter((path): path is string => typeof path === 'string')
-      .find(path => existsSync(path))
+    const candidate = resolveInstalledCopyPath({
+      knownPath: knownPath ?? null,
+      bundleName: name,
+      directories: [systemAppsDir, userAppsDir],
+    })
     if (!candidate) return
     spawn('/usr/bin/open', ['-a', candidate], { detached: true, stdio: 'ignore' }).unref()
   } catch (error) {
@@ -225,8 +230,19 @@ export function focusInstalledCopyIfKnown(knownPath?: string): void {
  * before-quit 一律 preventDefault，交接收尾自身走 app.exit(0)（绕过
  * before-quit，不受影响）；用户在失败对话框选「仍打开」等 continue 路径
  * 结束交接时移除守卫，正常启动与正常退出不受影响。
- * 真机覆盖点（无编排层测试基建）：交接中 Cmd+Q / 菜单退出被吞；交接完成
- * 后 Cmd+Q 正常生效；SIGTERM 4s 兜底仍能强退（main index.ts）。
+ *
+ * 系统关停的取舍（复审修复）：Electron 没有可靠手段区分「用户 Cmd+Q」与
+ * 「macOS 注销/重启/关机触发的 quit」—— before-quit 的 event 无 source/
+ * isTrusted 可用，`session-end` 事件是 Windows 专属（本特性仅 mac，规格
+ * Q6），因此守卫对系统关停的 quit 一样 preventDefault。配套豁口：
+ * - 交接期极简菜单已移除「退出」项（progress-window.applyMinimalMenu），
+ *   主动退出路径收窄到 Cmd+Q（被本守卫吞掉）；
+ * - 系统关停在 Apple Event 之后最终会发 SIGTERM，main index.ts 的
+ *   SIGTERM 处理器走 app.quit() 清理链 + 4s 兜底强退 / 二次 SIGTERM 立即
+ *   app.exit(0)，关停最多被交接拖住约 4 秒，不会永久卡死。
+ * 真机覆盖点（无编排层测试基建）：交接中 Cmd+Q 被吞、菜单无「退出」项；
+ * 交接完成后再试正常生效；**注销/重启时交接是否被守卫卡住（应在数秒内随
+ * SIGTERM 兜底退出，安装不中断则更优）**；SIGTERM 4s 兜底仍能强退。
  */
 let handoffInProgress = false
 let handoffQuitGuardInstalled = false

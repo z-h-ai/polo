@@ -10,11 +10,13 @@
  * - 抢到 → phase=installing，安装；
  * - 持有者存活且 phase=installing → 后来者只安静退出（**不** `open -a`
  *   拉起旧副本，避免打断正在进行的交接）；
+ * - 持有者存活且 phase=handed_off → 返回 held（带 installedPath）：调用方
+ *   聚焦已装副本后退出（交接即将收尾，不重装也不打断）；
  * - 持有者已死但 phase=handed_off、installedPath 仍在、距 at 未过冷却窗
  *   （30s）→ 返回 recent_handoff：调用方聚焦 installedPath 后退出，
  *   **不清锁重装**；
  * - 超过冷却窗 / installedPath 消失 / phase=installing 且持有者死 → 原子
- *   认领（link 快照校验内容未变后移除原名，两个实例同时判陈旧只有一方
+ *   认领（rename 把锁名原子移走后校验内容，两个实例同时判陈旧只有一方
  *   成功）后重抢，走重装；
  * - 空/损坏锁（pid 不可解析）：mtime 超过 10s 才认领；10s 内视为短暂
  *   held 只退出 —— 绝不永久静默退出。
@@ -29,6 +31,7 @@ import {
   linkSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -182,25 +185,31 @@ function claimPathFor(lockPath: string): string {
 }
 
 /**
- * 原子认领陈旧锁（POO-484 审查 P2-10）：`judgedRaw` 是判陈旧时读到的原文。
- * 先 link 出同内容快照（原文件被并发替换/删除则 link 或内容校验失败），
- * 校验快照原文与判定时一致后，再移除原文件名 —— 两个实例同时判陈旧，
- * 只有读到同一份内容的一方认领成功，另一方要么 link 失败要么校验失败按
- * held 处理。认领残留的快照文件总是被清掉。
+ * 原子认领陈旧锁（POO-484 审查 P2-10，复审修复改 rename）：`judgedRaw` 是
+ * 判陈旧时读到的原文。用 renameSync 把锁名**原子**移到本实例专属快照名 ——
+ * 与并发对手的胜负在 rename 一步定（输家拿到 ENOENT 直接返回 false），旧
+ * 实现 link→校验→unlink 三步之间无互斥，两个实例可能都走到 unlink（后者
+ * ENOENT 穿出，被编排层吞成「无锁并发」）。rename 成功后读快照校验：
+ * - 内容与判定一致 → 认领成立（原锁已被移走，调用方随后写自己的新锁）；
+ * - 不一致（判定后锁被继任者重写，rename 误移走了新锁）→ linkSync 尽力
+ *   放回原名并返回 false，绝不让新锁消失。
+ * 放回/清理全部 try/catch best-effort；残留快照总被清掉。
  */
 export function claimStaleInstallLock(lockPath: string, judgedRaw: string): boolean {
   const snapshot = claimPathFor(lockPath)
   try {
-    linkSync(lockPath, snapshot)
+    renameSync(lockPath, snapshot)
   } catch {
-    return false // 原文件已消失（被并发认领）→ 认领失败
+    return false // 锁名已消失（被并发对手 rename 走）→ 认领失败，不抛
   }
   try {
     if (readLockRaw(snapshot) !== judgedRaw) {
-      // 内容已变（原锁被继任者重写）→ 放弃认领，绝不动新锁。
+      // 内容与判定不一致：移走的是继任者的新锁 → 尽力放回原名，放弃认领。
+      try {
+        linkSync(snapshot, lockPath)
+      } catch { /* 原名已被第三方占用/放不回去：无副作用，快照在 finally 清理 */ }
       return false
     }
-    unlinkSync(lockPath)
     return true
   } finally {
     try {
@@ -209,7 +218,7 @@ export function claimStaleInstallLock(lockPath: string, judgedRaw: string): bool
   }
 }
 
-/** 锁文件 mtime 距 now 的毫秒数；读不到按 0（最老，可认领）。 */
+/** 锁文件 mtime 距 now 的毫秒数；读不到按 Infinity（最老，视为可认领）。 */
 function lockFileAgeMs(lockPath: string, now: () => number): number {
   try {
     return Math.max(0, now() - statSync(lockPath).mtimeMs)
@@ -287,6 +296,12 @@ export function acquireInstallLock(options: InstallLockOptions = {}): InstallLoc
     && now() - contents.at < HANDOFF_FOCUS_COOLDOWN_MS
   ) {
     return { status: 'recent_handoff', path: lockPath, holderPid: contents.pid, installedPath: contents.installedPath }
+  }
+
+  // 锁消失竞态（复审修复）：EEXIST 与读锁之间锁被释放（原文读不到且文件已
+  // 不在）→ 直接重试一次写；被并发对手抢先写回则落到下面的裁决，不抛。
+  if (judgedRaw === null && !existsSync(lockPath) && tryWrite()) {
+    return acquired()
   }
 
   // pid 不可解析（空/损坏锁）：mtime 年轻 → 短暂 held 只退出（绝不永久静默）；

@@ -131,6 +131,20 @@ export function cleanedLaunchEnvironment(baseEnv: NodeJS.ProcessEnv): NodeJS.Pro
 }
 
 /**
+ * detached spawn 的选项组装（复审修复：真实适配器曾把 env 丢掉，直启兜底
+ * spawn 落地时带着交接痕迹环境）。env 非空才放进 options；纯函数供单测，
+ * 真实 child_process.spawn 调用点（main/dmg-auto-install/index.ts 适配器）
+ * 的行为在真机覆盖（无 electron 的单测基建）。
+ */
+export function detachedSpawnOptions(env?: NodeJS.ProcessEnv): {
+  detached: boolean
+  stdio: 'ignore'
+  env?: NodeJS.ProcessEnv
+} {
+  return { detached: true, stdio: 'ignore', ...(env ? { env } : {}) }
+}
+
+/**
  * ps 输出 → 需要停掉的 pid 列表：命令行恰好等于目标 bundle 路径、或以
  * `目标路径 + '/'` 为前缀（排除自身；`X.app copy.app` 这类只共享前缀文本的
  * 目录绝不能误杀，POO-484 审查 P2-5）。DMG 副本自身的前缀是卷路径，永远不会
