@@ -836,6 +836,50 @@ describe('navigate / key / evaluate / upload / scroll 分类细则', () => {
   });
 });
 
+describe('第三轮（最终）审查确认的三条补测（折入接线卡 POO-477 首项）', () => {
+  it('① keyName 裸空格字符 \' \'（keydown 原生 key 值）按激活键进词链：+ 支付目标 → funds', () => {
+    // 现状门 /^(Enter|Return|Space| )$/i 把裸空格当 Space（空格会激活聚焦的按钮）；
+    // isActivationKey 对 trim 后为空的键名按 `key === ' '` 识别，等价覆盖。
+    const d = decide(base({ verb: 'key', keyName: ' ', targetText: '支付' }));
+    expect(d.kind).toBe('card');
+    expect(d.tier).toBe('always-ask');
+    expect(d.blacklistItem).toMatchObject({ item: 'funds', matchedWord: '支付', matchedList: 'funds' });
+    // 对照：裸空格 + 区域文字同样进词链（与 Enter 同待遇）。
+    expect(decide(base({ verb: 'key', keyName: ' ', regionText: '发送' })).blacklistItem)
+      .toMatchObject({ item: 'outbound', matchedWord: '发送' });
+  });
+
+  it('② verb select + tag 空串（识别失败）→ OTHER：询问档出卡、完全访问按非黑名单放行', () => {
+    // P1-3：select 落在非 select 元素（含空串）上是调用方识别失败，按「认不出」归 OTHER。
+    const ask = decide(base({ mode: 'ask', verb: 'select', targetText: '选项', tag: '' }));
+    expect(ask.kind).toBe('card');
+    expect(ask.reasonKey).toBe('other');
+    expect(ask.blacklistItem).toBeNull();
+    expect(ask.cardOptions).toEqual(['allow-once', 'deny']);
+    const allowAll = decide(base({ verb: 'select', targetText: '选项', tag: '' }));
+    expect(allowAll.kind).toBe('execute');
+    expect(allowAll.reasonKey).toBe('other:allow-all');
+    // 对照：tag='select' 才是干净输入 → 浏览。
+    expect(decide(base({ mode: 'ask', verb: 'select', targetText: '选项', tag: 'select' })).reasonKey).toBe('browse');
+  });
+
+  it('③ formText 外发支：运营词表去掉 发送/send 后，formText 含「回复」仍按外发命中 → ask 档出 OTHER 卡', () => {
+    // formTextHits 未过滤地查全部词表（含 OUTBOUND_WORDS 与任何已配置运营词）——
+    // 去掉运营表里的 发送/send 不会漏掉「回复」：外发支独立命中。
+    const clean = { verb: 'click', targetText: '下一页', tag: 'a', href: 'https://example.com/page/2' } as const;
+    const ask = decide(base({ mode: 'ask', ...clean, opsWords: [], formText: '回复这条评论' }));
+    expect(ask.kind).toBe('card');
+    expect(ask.reasonKey).toBe('other');
+    expect(ask.blacklistItem).toBeNull();
+    // 完全访问档 formText 完全不参与 → 浏览放行。
+    const allowAll = decide(base({ ...clean, opsWords: [], formText: '回复这条评论' }));
+    expect(allowAll.kind).toBe('execute');
+    expect(allowAll.reasonKey).toBe('browse');
+    // 对照：formText 无任何命中 → ask 档也浏览放行（保持询问档与现状等价的边界）。
+    expect(decide(base({ mode: 'ask', ...clean, opsWords: [], formText: '正文无关键词' })).reasonKey).toBe('browse');
+  });
+});
+
 describe('分类规则优先级顺序（先到先得）', () => {
   it('local > 未知动词 > incomplete > credential(输入动词+key) > 词表文本（funds > destructive > ops > outbound）', () => {
     expect(decide(base({ pageType: 'local', factsIncomplete: true, isCredentialTarget: true, targetText: '支付' })).tier).toBe('local-passthrough');
