@@ -12,7 +12,6 @@ export function AdminKickedStep({ onRelogin }: AdminKickedStepProps) {
   return (
     <section
       className="w-full max-w-96 rounded-2xl border border-border bg-surface p-7 text-center"
-      style={{ WebkitBackdropFilter: "blur(24px)" }}
       aria-label={t("onboarding.adminKicked.ariaLabel")}
     >
       <div className="mx-auto flex size-14 items-center justify-center rounded-2xl bg-foreground-2 text-foreground">
