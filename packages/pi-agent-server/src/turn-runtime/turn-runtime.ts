@@ -51,11 +51,41 @@
  * classification ends the turn as `incomplete` with the classification in
  * `polo_turn_end.reasons` (autoContinue flag preset, path arrives in unit 6/7).
  *
+ * POO-480 unit 6 — the continuation path + the forwarding MERGE layer:
+ * a `length` stop WITH body text recovers via
+ * `session.sendCustomMessage(<hidden reminder>, { triggerTurn: true })`
+ * (a `custom_message` entry, display:false — never a user message, never a
+ * user bubble; plan §3), ≤ `CONTINUATION_LIMITS.textContinuations` times.
+ * The main process must see ONE reply per turn, so the merge layer:
+ *  - holds a run-final `length`+text assistant message_end PROACTIVELY (a
+ *    continuation candidate — with autoContinue:false or an exhausted budget
+ *    it is released verbatim at finalize, the unit 3 presentation unchanged),
+ *  - once a continuation commits, holds every assistant message_end + turn_end
+ *    of the continuation runs (their text accumulates in the merge buffer),
+ *    suppresses the continuation runs' agent_start/turn_start and the reminder
+ *    message events, so the adapter's `messageSubTurnId` stays ONE id across
+ *    all segments (plan §8 最易做错 #2),
+ *  - releases exactly ONE merged message_end at finalize — content = every
+ *    segment's text concatenated (plan: 正文＝各段相加), usage via mergeUsage
+ *    (input/cacheRead/cacheWrite/totalTokens from the LAST segment, output and
+ *    cost summed — plan §7 ruling ④), `sdkMessageId` from the last segment —
+ *    followed by its pi_turn_anchor and the LAST held turn_end (the adapter's
+ *    per-turn resets must still run before the next turn), all BEFORE
+ *    polo_turn_end → agent_end (the order contract).
+ *  - an abort mid-continuation flushes the merged text the same way
+ *    (outcome=aborted — the baseline「停止保留已写内容」), swallowing the rest.
+ *
+ * `polo_turn_status{phase:'continuing', reason, attempt}` goes out on the
+ * FIRST continuation of the turn, whatever its kind (plan §3).
+ *
  * Rollback flags (shared/src/turn-runtime-flags.ts): `overflowRecovery:false`
  * = an overflow-shaped error goes straight down the existing error path (no
  * compaction, no resend); `watchdogs:false` = no first-event / stream-idle /
  * post-compaction timers (the compaction OPERATION keeps its own
- * runCompactionWithDeadline deadline — bounded waits are not a watchdog).
+ * runCompactionWithDeadline deadline — bounded waits are not a watchdog);
+ * `autoContinue:false` = unit 3 behaviour (judge + intercept + record, never
+ * continue — the truncated-tool interception of unit 7 is safety behaviour
+ * and NOT gated by this flag).
  */
 import type { AgentSession, AgentSessionEvent } from '@mariozechner/pi-coding-agent';
 import { getOverflowPatterns } from '@mariozechner/pi-ai';
@@ -67,7 +97,7 @@ import {
   isOverflowShaped,
   isTrueOverflow,
   judgeStep,
-  outcomeFor,
+  resolveStepAction,
   reasonFor,
   type AssistantSnapshot,
   type TurnAutoCounters,
@@ -79,6 +109,7 @@ import {
   realTurnClock,
   zeroAutoCounters,
 } from './turn-state-machine.ts';
+import { CONTINUE_REMINDER_TEXT, TURN_REMINDER_CUSTOM_TYPE } from './reminders.ts';
 import {
   dropTrailingErrorAssistant,
   overflowProximity,
@@ -87,6 +118,61 @@ import {
   type SerializedCompactions,
 } from './compaction.ts';
 import { createPiPromptEventDrain } from '../prompt-turn-context.ts';
+
+// ---------------------------------------------------------------------------
+// mergeUsage (plan §3, restored by POO-480 unit 6 per §7 ruling ④ — unit 3
+// removed it because single-segment turns have nothing to merge). One merged
+// reply's usage: input / cacheRead / cacheWrite / totalTokens from the LAST
+// segment (the context actually billed there), output tokens and the cost
+// fields summed across every segment (each continuation request billed its
+// own output).
+// ---------------------------------------------------------------------------
+
+/** Structural shape of the pi-ai assistant usage (no SDK types needed). */
+export interface MergedUsage {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  totalTokens?: number;
+  cost?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    total?: number;
+  };
+}
+
+export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefined {
+  if (usages.length === 0) return undefined;
+  const last = usages[usages.length - 1]!;
+  const sumCost = (pick: (cost: NonNullable<MergedUsage['cost']>) => number | undefined): number | undefined => {
+    let total: number | undefined;
+    for (const usage of usages) {
+      const value = usage.cost ? pick(usage.cost) : undefined;
+      if (typeof value !== 'number') continue;
+      total = (total ?? 0) + value;
+    }
+    return total;
+  };
+  return {
+    input: last.input ?? 0,
+    cacheRead: last.cacheRead ?? 0,
+    cacheWrite: last.cacheWrite ?? 0,
+    totalTokens: last.totalTokens ?? 0,
+    output: usages.reduce((acc, usage) => acc + (typeof usage.output === 'number' ? usage.output : 0), 0),
+    ...(usages.some(usage => usage.cost) ? {
+      cost: {
+        input: sumCost(cost => cost.input),
+        output: sumCost(cost => cost.output),
+        cacheRead: sumCost(cost => cost.cacheRead),
+        cacheWrite: sumCost(cost => cost.cacheWrite),
+        total: sumCost(cost => cost.total),
+      },
+    } : {}),
+  };
+}
 
 export interface TurnRuntimeDeps {
   session: AgentSession;
@@ -187,12 +273,176 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   /** Watchdog halt's secondary deadline (review I1) — cleared by finalize. */
   let haltBailHandle: unknown;
 
+  // ---------------------------------------------------------------------------
+  // POO-480 unit 6 — the forwarding MERGE layer (see the header). States:
+  //  - pendingSegment: a run-final `length`+text assistant message_end held
+  //    PROACTIVELY (a continuation candidate). Released verbatim-equivalent at
+  //    finalize when no continuation follows; consumed into the buffer when
+  //    one commits. pendingTurnEnd is the run-final turn_end that followed it.
+  //  - mergeBuffer + merging: a TEXT continuation committed — every assistant
+  //    message_end of the continuation runs is captured here (text/usage/id),
+  //    every turn_end held (only the LAST one is ever forwarded — the
+  //    intermediate ones must not reset the adapter's messageSubTurnId).
+  //  - inRecovery: ANY continuation committed (text/thinking/empty) — the
+  //    continuation runs' agent_start/turn_start and the reminder's custom
+  //    message events are suppressed from the main process for the rest of
+  //    the turn.
+  // ---------------------------------------------------------------------------
+  interface MergedSegment {
+    text: string;
+    stopReason: string;
+    usage: MergedUsage | undefined;
+    sdkMessageId: string | undefined;
+    rawMessage: Record<string, unknown>;
+  }
+  let pendingSegment: { event: AgentSessionEvent; message: Record<string, unknown> } | null = null;
+  let pendingTurnEnd: AgentSessionEvent | null = null;
+  let mergeBuffer: MergedSegment[] = [];
+  let heldTurnEnds: AgentSessionEvent[] = [];
+  let merging = false;
+  let inRecovery = false;
+  /** plan §3: `continuing` is emitted on the FIRST continuation of the turn only. */
+  let continuingSignaled = false;
+
   const debug = (message: string): void => deps.debug(`[turn ${deps.turnId}] ${message}`);
 
   /** Every assistant produced after this moment is THIS turn's (B1). */
   function reanchorJudgmentBaseline(): void {
     judgmentBaseline = deps.session.agent.state.messages.length;
     debug(`judgment baseline re-anchored at ${judgmentBaseline}`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Merge-layer helpers (unit 6).
+  // ---------------------------------------------------------------------------
+
+  /** Text content of a Pi assistant message — the SAME join the main-process adapter applies. */
+  function extractMessageText(message: Record<string, unknown>): string {
+    const content = Array.isArray(message.content) ? message.content as Array<{ type?: string; text?: unknown }> : [];
+    return content
+      .filter(block => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
+      .map(block => block.text as string)
+      .join('');
+  }
+
+  function hasToolCallBlock(message: Record<string, unknown>): boolean {
+    const content = Array.isArray(message.content) ? message.content as Array<{ type?: string }> : [];
+    return content.some(block => block?.type === 'toolCall');
+  }
+
+  function captureSegment(event: AgentSessionEvent, message: Record<string, unknown>): void {
+    const shaped = message as { stopReason?: string; usage?: MergedUsage; id?: string };
+    mergeBuffer.push({
+      text: extractMessageText(message),
+      stopReason: shaped.stopReason ?? 'stop',
+      usage: shaped.usage,
+      sdkMessageId: shaped.id,
+      rawMessage: message,
+    });
+  }
+
+  /** The adapter's per-turn state must reset before the NEXT turn — forward only the LAST held turn_end. */
+  function releaseHeldTurnEnds(): void {
+    const last = heldTurnEnds.pop();
+    heldTurnEnds = [];
+    if (last) deps.forwardEvent(last);
+  }
+
+  /**
+   * Release the merged reply: ONE message_end whose text is every segment's
+   * concatenation and whose usage is mergeUsage's, + its pi_turn_anchor (the
+   * plain path emits one per assistant message_end from handleSessionEvent —
+   * the runtime owns it here because these events bypass that path), + the
+   * last held turn_end. All BEFORE polo_turn_end (the order contract).
+   */
+  function releaseMergedReply(): void {
+    if (pendingSegment) {
+      captureSegment(pendingSegment.event, pendingSegment.message);
+      pendingSegment = null;
+      pendingTurnEnd = null;
+    }
+    if (mergeBuffer.length === 0) return;
+    const last = mergeBuffer[mergeBuffer.length - 1]!;
+    const text = mergeBuffer.map(segment => segment.text).join('');
+    const usage = mergeUsage(mergeBuffer.map(segment => segment.usage).filter((value): value is MergedUsage => !!value));
+    const message = {
+      ...last.rawMessage,
+      content: [{ type: 'text', text }],
+      ...(usage ? { usage } : {}),
+    };
+    debug(`releasing merged reply: ${mergeBuffer.length} segment(s), ${text.length} chars, stopReason=${last.stopReason}`);
+    deps.forwardEvent({
+      type: 'message_end',
+      ...(last.sdkMessageId ? { sdkMessageId: last.sdkMessageId } : {}),
+      message,
+    } as unknown as AgentSessionEvent);
+    // The plain path attaches the anchor right after each assistant message_end
+    // (session-server handleSessionEvent). The leaf is settled — every segment
+    // was appended by the SDK before the judgment drain completed.
+    if (last.sdkMessageId) {
+      try {
+        const leaf = (deps.session as unknown as { sessionManager?: { getLeafId?: () => string | undefined } }).sessionManager?.getLeafId?.();
+        if (leaf) {
+          deps.forwardEvent({ type: 'pi_turn_anchor', sdkMessageId: last.sdkMessageId, sdkTurnAnchor: leaf } as unknown as AgentSessionEvent);
+        }
+      } catch (error) {
+        debug(`pi_turn_anchor after the merged reply failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (pendingTurnEnd) {
+      deps.forwardEvent(pendingTurnEnd);
+      pendingTurnEnd = null;
+    }
+    releaseHeldTurnEnds();
+    // The merged-segment count on polo_turn_end.auto (diag): only a real
+    // merge (>1) reports; single-segment turns stay 0 like plain turns.
+    if (mergeBuffer.length > 1) counters.segments = mergeBuffer.length;
+    mergeBuffer = [];
+    merging = false;
+  }
+
+  /** plan §3: `{phase:'continuing', reason, attempt}` — first continuation of the turn only. */
+  function signalContinuing(reason: TurnReason, attempt: number): void {
+    if (continuingSignaled) return;
+    continuingSignaled = true;
+    debug(`continuing (first): reason=${reason} attempt=${attempt}`);
+    deps.emitEvent({ type: 'polo_turn_status', phase: 'continuing', reason, attempt });
+  }
+
+  /**
+   * One continuation step (plan §4 units 6/7): counter → continuing status →
+   * merge-layer transition (text) / raise (thinking) → the hidden reminder
+   * through `sendCustomMessage({triggerTurn:true})`. The reminder request and
+   * its run happen INSIDE the await; the loop then drains and re-judges.
+   */
+  async function performRecovery(recovery: 'text', verdictReason: TurnReason): Promise<void> {
+    // A user abort that landed during the judgment drain must not start a new
+    // reminder request (same guard as runCompactionStep).
+    if (checkAborted()) return;
+    counters.continuations += 1;
+    // Consume the proactively held segment; from here the continuation runs'
+    // assistant message_ends/turn_ends are captured for the merge.
+    if (pendingSegment) {
+      captureSegment(pendingSegment.event, pendingSegment.message);
+      pendingSegment = null;
+      pendingTurnEnd = null;
+    }
+    merging = true;
+    inRecovery = true;
+    signalContinuing(verdictReason, counters.continuations);
+    try {
+      await deps.session.sendCustomMessage({
+        customType: TURN_REMINDER_CUSTOM_TYPE,
+        content: CONTINUE_REMINDER_TEXT,
+        display: false,
+        details: { kind: 'continue' },
+      }, { triggerTurn: true });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      debug(`continuation sendCustomMessage failed: ${message}`);
+      deps.emitError(message, 'prompt_error');
+      finalize('error');
+    }
   }
 
   // POO-479 review B2: the rollback flag removes the three WATCHDOG timers
@@ -257,9 +507,17 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     });
   }
 
-  /** The single exit: polo_turn_end FIRST, then the one final agent_end. */
+  /** The single exit: merged reply (+ held error) FIRST, then polo_turn_end, then the one final agent_end. */
   function finalize(outcome: TurnOutcome): void {
     if (finalized) return;
+    // POO-480 unit 6: release the merge layer BEFORE the terminal — one
+    // message_end with every segment's concatenated text (+ anchor + last
+    // turn_end). This covers every exit: a completed continuation chain (the
+    // merged full reply), an exhausted budget (the truncated segments so
+    // far), an abort mid-continuation (停止保留已写内容 — outcome=aborted
+    // arrives on polo_turn_end right after), and an error turn (the content
+    // finalizes, then the red card below).
+    releaseMergedReply();
     // A held overflow error message_end still here at finalize time means the
     // recovery did NOT complete (compaction failed, continue failed, abort,
     // watchdog halt, or the finalized rule said no recovery): release it
@@ -392,11 +650,6 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         heldAgentEnd = event;
         return false;
       }
-      // POO-479 unit 4 review: hold an overflow-shaped ERROR message_end
-      // until the recovery verdict is known (see heldOverflowError). Held
-      // events produce no adapter output — in particular NO text_complete —
-      // and no pi_turn_anchor, matching the order contract. Released before
-      // the terminal unless the recovery succeeds (then never forwarded).
       if (event.type === 'message_end') {
         const msg = (event as { message?: { role?: string; stopReason?: string; errorMessage?: string } }).message;
         if (msg?.role === 'assistant'
@@ -405,6 +658,53 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
           heldOverflowError = event;
           return false;
         }
+        // POO-480 unit 6 — the merge layer (see the header for the states).
+        if (msg?.role === 'assistant') {
+          if (merging) {
+            captureSegment(event, msg as Record<string, unknown>);
+            return false;
+          }
+          if (TURN_RUNTIME_FLAGS.autoContinue
+            && msg.stopReason === 'length') {
+            const shaped = msg as unknown as Record<string, unknown>;
+            // A run-final `length` reply WITH body text and NO tool calls: the
+            // continuation candidate. Held proactively — a continuation that
+            // commits consumes it into the merge buffer, a turn that ends
+            // here releases it (verbatim-equivalent) at finalize.
+            if (extractMessageText(shaped).length > 0 && !hasToolCallBlock(shaped)) {
+              pendingSegment = { event, message: shaped };
+              return false;
+            }
+          }
+        } else if (inRecovery && msg?.role === 'custom') {
+          // The hidden reminder's message events never reach the main process
+          // (it persists as a display:false custom_message entry SDK-side).
+          return false;
+        }
+      }
+      if (inRecovery
+        && (event.type === 'agent_start' || event.type === 'turn_start'
+          || (event.type === 'message_start'
+            && (event as { message?: { role?: string } }).message?.role === 'custom'))) {
+        // Continuation runs are not new turns: suppress their lifecycle
+        // boundaries and the reminder's message_start so the main process
+        // sees ONE turn (plan §4 unit 6). The reminder's message_end custom
+        // branch is handled above.
+        return false;
+      }
+      if (merging && event.type === 'turn_end') {
+        // Every turn boundary of the continuation runs is held; only the LAST
+        // one is forwarded at finalize (the adapter's per-turn resets must run
+        // before the next turn, but never mid-merge — that would rotate the
+        // adapter's messageSubTurnId and split the reply).
+        heldTurnEnds.push(event);
+        return false;
+      }
+      if (pendingSegment && event.type === 'turn_end') {
+        // The run-final turn_end that followed the held segment: held so the
+        // adapter's messageSubTurnId survives until the merge decision.
+        pendingTurnEnd = event;
+        return false;
       }
       return true;
     },
@@ -459,9 +759,9 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         if (checkHalted()) return;
 
         // --- loop: drain → judge → (recovering) → drain — the user message
-        // is NEVER re-sent here; the recovery path continues the transcript
-        // with agent.continue() (plan §4: 循环＝判定；终止则退出；
-        // recovering 执行动作；drain). ---
+        // is NEVER re-sent here; recovery continues the transcript in-place:
+        // overflow via agent.continue() (unit 3), truncated replies via the
+        // hidden-reminder sendCustomMessage path (POO-480 units 6/7). ---
         for (;;) {
           await drainTurnEvents();
           if (checkHalted()) return;
@@ -542,7 +842,19 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             debug('overflow-shaped error without recovery (flag/budget/proximity) — surfacing as a plain error');
           }
 
-          finalize(outcomeFor(verdict));
+          // --- POO-480 units 6/7: the continuation table (plan §3 每步判定).
+          // The overflow rows above already ran; everything else resolves
+          // here — recover (reminder/raise/merge) or the terminal. ---
+          const step = resolveStepAction(verdict, {
+            autoContinue: TURN_RUNTIME_FLAGS.autoContinue,
+            continuations: counters.continuations,
+          });
+          if (step.kind === 'recover') {
+            await performRecovery(step.recovery, reason ?? 'output_limit_text');
+            if (checkHalted()) return; // the recovery itself failed and finalized
+            continue; // drain + judge the continuation run
+          }
+          finalize(step.outcome);
           return;
         }
       } catch (error) {

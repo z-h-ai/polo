@@ -379,7 +379,15 @@ export class PiEventAdapter extends BaseEventAdapter {
         const textContent = this.extractTextFromMessage(event.message);
         // Pi SDK stopReason: 'toolUse' means the model will call tools next (intermediate commentary),
         // 'stop'/'end_turn' means final response. Same logic as Claude's stop_reason === 'tool_use'.
-        const isIntermediate = msg.stopReason === 'toolUse';
+        // POO-480 unit 6: a `length` stop whose message also carries tool calls
+        // is the SAME shape — the SDK executes those tools and the run
+        // continues, so the body text is commentary, not the turn's final
+        // reply. Marking it intermediate keeps hasEmittedFinalText open for
+        // the real final segment (worker-side continuations merge into one).
+        const hasToolCallBlock = Array.isArray((event.message as { content?: unknown } | undefined)?.content)
+          && ((event.message as { content?: unknown }).content as Array<{ type?: string }>).some(block => block?.type === 'toolCall');
+        const isIntermediate = msg.stopReason === 'toolUse'
+          || (msg.stopReason === 'length' && hasToolCallBlock);
         if (textContent && (isIntermediate || !this.hasEmittedFinalText)) {
           if (!isIntermediate) this.hasEmittedFinalText = true;
 

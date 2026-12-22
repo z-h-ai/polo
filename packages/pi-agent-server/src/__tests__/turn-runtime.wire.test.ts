@@ -46,7 +46,7 @@
  * are asserted in turn-state-machine.test.ts.
  */
 import { expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -90,6 +90,7 @@ const overflowResponse = () => new Response(
   { status: 400, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } },
 )
 
+
 /** A response that never produces data (holds the request open). */
 function heldResponse(): Response {
   return new Response(new ReadableStream({ start() { /* hold until aborted */ } }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -128,6 +129,8 @@ interface WireIo {
   waitForToolRequest: (turnId: string) => Promise<string>
   captured: () => Captured[]
   outbound: Outbound[]
+  /** The fixture's sessionPath — for SDK session-file (JSONL) assertions. */
+  sessionPath: string
 }
 
 async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promise<void>): Promise<void> {
@@ -246,6 +249,7 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
     },
     captured: () => captured,
     outbound,
+    sessionPath,
   }
 
   try {
@@ -784,5 +788,137 @@ test('W15 (I2) a queued turn aborted BEFORE admission still ends exactly once: a
     // A completed normally through the runtime.
     const endA = io.outbound.filter(m => m.canonicalTurnId === a && m.event?.type === 'polo_turn_end').at(-1)!.event
     expect(endA.outcome).toBe('completed')
+  })
+}, 120_000)
+
+// ---------------------------------------------------------------------------
+// POO-480 unit 6 — the continuation path over the real worker (TC-AUTO-01/02/
+// 03 worker side): one reply per turn (merged message_end), the hidden
+// reminder as a display:false custom_message, `continuing` once per turn,
+// the ≤3 budget → incomplete, and the mid-continuation abort flush.
+// ---------------------------------------------------------------------------
+
+const REMINDER_TEXT_CONTINUES = 'Resume writing directly from the exact point where it stopped'
+
+/** The SDK session JSONL files under the fixture's sessionPath. */
+function sessionJsonlLines(sessionPath: string): any[] {
+  const dir = join(sessionPath, '.pi-sessions')
+  const lines: any[] = []
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith('.jsonl')) continue
+    for (const line of readFileSync(join(dir, file), 'utf8').split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try { lines.push(JSON.parse(trimmed)) } catch { /* torn line */ }
+    }
+  }
+  return lines
+}
+
+test('W16 length → hidden reminder → stop: ONE merged message_end, one continuing status, custom_message in the session file, no user message events', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      if (streamingRequests === 1) return new Response(sseStop('part one of the reply. ', 150, 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      return new Response(sseStop('part two of the reply.', 180), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const before = io.captured().length
+    const turn = await io.promptTurn('truncated then continued')
+    // 主进程侧只收到一个 message_end（正文拼接完整）、恰好一个 agent_end。
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    const assistantEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
+    expect(assistantEnds).toHaveLength(1)
+    const mergedEnd = assistantEnds[0]!.event
+    const mergedText = (mergedEnd.message.content as Array<{ type: string; text: string }>).filter(b => b.type === 'text').map(b => b.text).join('')
+    expect(mergedText).toBe('part one of the reply. part two of the reply.')
+    expect(mergedEnd.message.stopReason).toBe('stop')
+    // usage merged: input/cacheRead/cacheWrite/totalTokens 取末段，output 相加。
+    expect(mergedEnd.message.usage).toMatchObject({ input: 176, output: 8 })
+    expect(turnEvents.filter(m => m.event?.type === 'agent_end')).toHaveLength(1)
+    // continuing 恰好一次（plan §3），然后终态 completed + 计数。
+    const continuing = turnEvents.filter(m => m.event?.type === 'polo_turn_status' && m.event.phase === 'continuing')
+    expect(continuing).toHaveLength(1)
+    expect(continuing[0]!.event).toMatchObject({ reason: 'output_limit_text', attempt: 1 })
+    expectTurnContract(turn.turnId, turn.events, 'completed', { continuations: 1, segments: 2 })
+    // 没有任何提醒相关的 user 消息事件被转发（提醒走 custom_message，
+    // display:false）；user 事件只有本回合自己的初始 prompt。
+    const messageEvents = turnEvents.filter(m => m.event?.type === 'message_start' || m.event?.type === 'message_end')
+    expect(messageEvents.filter(m => m.event.message?.role === 'user')).toHaveLength(2)
+    expect(messageEvents.filter(m => m.event.message?.role === 'user' && JSON.stringify(m.event.message.content).includes(REMINDER_TEXT_CONTINUES))).toHaveLength(0)
+    expect(messageEvents.filter(m => m.event.message?.role === 'custom')).toHaveLength(0)
+    // 上游两次流式请求；第二次请求把提醒转成了 user 消息（含 system-reminder 原文）。
+    const captured = io.captured().slice(before)
+    const replies = captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+    expect(replies).toHaveLength(2)
+    const secondRequestMessages = replies[1]!.body.messages as Array<{ role: string; content: unknown }>
+    const lastMessage = secondRequestMessages.at(-1)!
+    expect(lastMessage.role).toBe('user')
+    expect(JSON.stringify(lastMessage.content)).toContain(REMINDER_TEXT_CONTINUES)
+    // SDK 会话文件：提醒是 custom_message 且 display:false、customType/details.kind 固定；
+    // 没有 user 消息条目携带提醒文本（它不是用户消息）。
+    const entries = sessionJsonlLines(io.sessionPath)
+    const reminders = entries.filter(entry => entry.type === 'custom_message')
+    expect(reminders).toHaveLength(1)
+    expect(reminders[0]).toMatchObject({
+      customType: 'polo.turn-reminder',
+      display: false,
+      details: { kind: 'continue' },
+    })
+    expect(JSON.stringify(reminders[0]!.content)).toContain(REMINDER_TEXT_CONTINUES)
+    const userEntries = entries.filter(entry => entry.type === 'message' && entry.message?.role === 'user')
+    expect(userEntries.some(entry => JSON.stringify(entry.message.content).includes(REMINDER_TEXT_CONTINUES))).toBe(false)
+  })
+}, 120_000)
+
+test('W17 three continuations still length → terminal incomplete, 4 upstream requests, full text preserved', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      return new Response(sseStop(`segment ${streamingRequests} `, 150, 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const turn = await io.promptTurn('never finishes')
+    const end = expectTurnContract(turn.turnId, turn.events, 'incomplete', { continuations: 3, segments: 4 })
+    expect(end.reasons).toContain('output_limit_text')
+    expect(streamingRequests).toBe(4)
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    const assistantEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
+    expect(assistantEnds).toHaveLength(1)
+    const mergedText = (assistantEnds[0]!.event.message.content as Array<{ type: string; text: string }>).map(b => b.text).join('')
+    expect(mergedText).toBe('segment 1 segment 2 segment 3 segment 4 ')
+    expect(assistantEnds[0]!.event.message.stopReason).toBe('length')
+  })
+}, 120_000)
+
+test('W19 abort mid-continuation: the merged text is flushed (outcome=aborted), the held request dies, no further upstream requests', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      if (streamingRequests === 1) return new Response(sseStop('kept part ', 150, 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      return oneDeltaThenHold('streaming tail')
+    },
+  }, async io => {
+    const started = io.startTurn('abort during continuation')
+    await io.waitFor(() => streamingRequests >= 2)
+    await new Promise(resolve => setTimeout(resolve, 400)) // let the delta stream in
+    io.send({ type: 'abort', canonicalTurnId: started.turnId })
+    const { events } = await started.done
+    const end = expectTurnContract(started.turnId, events, 'aborted', { continuations: 1, segments: 2 })
+    expect(end.reasons).toContain('output_limit_text')
+    // 已流出内容保留：一个 message_end，正文＝第一段 + 被中止段的已流出部分。
+    const turnEvents = events.filter(m => m.type === 'event' && m.canonicalTurnId === started.turnId)
+    const assistantEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
+    expect(assistantEnds).toHaveLength(1)
+    const mergedText = (assistantEnds[0]!.event.message.content as Array<{ type: string; text: string }>).map(b => b.text).join('')
+    expect(mergedText.startsWith('kept part ')).toBe(true)
+    expect(mergedText).toContain('streaming tail')
+    expect(streamingRequests).toBe(2) // 无后续段请求
   })
 }, 120_000)

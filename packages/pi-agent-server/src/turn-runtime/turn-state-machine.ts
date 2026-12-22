@@ -10,10 +10,11 @@
  *  1. The per-step verdict table (plan §3 每步判定) — one final assistant
  *     message in, one verdict out. The nine rows are the contract; the
  *     worker's turn loop maps a verdict to recovery actions or a terminal.
- *     Unit 3 implements NO continuation retries: every `length` classification
- *     ends the turn as `incomplete` (reasons only), and `empty` ends as
- *     `empty_response` — the continuation paths are unit 6/7 (autoContinue
- *     flag is preset in shared/src/turn-runtime-flags.ts but not wired here).
+ *     POO-479 unit 3 shipped WITHOUT continuation retries (every `length`
+ *     classification ended `incomplete` via outcomeFor); POO-480 unit 6/7 add
+ *     the continuation DECISION as resolveStepAction — the runtime performs
+ *     the recoveries (reminder/raise/merge), outcomeFor stays the rollback
+ *     (autoContinue:false) mapping.
  *  2. The watchdogs (plan Q6) — armed/cleared from the streamFn wrapper's
  *     hooks, so a watchdog only runs while a model request is actually in
  *     flight (tool execution has no request in flight and never arms one).
@@ -186,6 +187,43 @@ export function outcomeFor(verdict: StepVerdict): TurnOutcome {
     case 'aborted':
       return 'aborted';
   }
+}
+
+// ---------------------------------------------------------------------------
+// POO-480 unit 6 — the per-step CONTINUATION decision (plan §3 每步判定).
+// Pure: the runtime maps `recover` to the actual reminder / merge actions;
+// `terminal` carries the outcome directly. Unit 7 extends this table with the
+// thinking-only and empty-recovery rows (升档/定向提醒 ≤2、空回复重试 1 次).
+// ---------------------------------------------------------------------------
+
+export type StepRecovery = 'text';
+
+export type StepAction =
+  | { kind: 'recover'; recovery: StepRecovery }
+  | { kind: 'terminal'; outcome: TurnOutcome };
+
+export interface StepActionContext {
+  /** `autoContinue:false` = judge + record only, never continue (unit 3 behaviour). */
+  autoContinue: boolean;
+  continuations: number;
+  limits?: Pick<typeof CONTINUATION_LIMITS, 'textContinuations'>;
+}
+
+/**
+ * `length_text` → 续写 ≤3 (independent counter; plan §4 unit 6); the budget
+ * exhausted — or `autoContinue:false` — ends the turn `incomplete` with the
+ * classification on `polo_turn_end.reasons`. Every other verdict keeps its
+ * unit 3 terminal mapping (the tool-truncation interception of unit 7 is
+ * safety behaviour handled LIVE at tool-execution time, not here).
+ */
+export function resolveStepAction(verdict: StepVerdict, context: StepActionContext): StepAction {
+  const limits = context.limits ?? CONTINUATION_LIMITS;
+  if (verdict.kind === 'length_text'
+    && context.autoContinue
+    && context.continuations < limits.textContinuations) {
+    return { kind: 'recover', recovery: 'text' };
+  }
+  return { kind: 'terminal', outcome: outcomeFor(verdict) };
 }
 
 /**
