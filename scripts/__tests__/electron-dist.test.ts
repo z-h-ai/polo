@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import {
   applyDragFallbackDmgConfig,
   runElectronDist,
@@ -144,26 +145,28 @@ describe('drag-to-install DMG fallback layout (POO-485)', () => {
     const electronDir = mkdtempSync(join(tmpdir(), 'polo-electron-dist-test-'))
     // Use the real repository config so the test proves Bun.YAML can parse
     // and re-serialize the actual electron-builder.yml for electron-builder.
+    const baseConfigPath = join(electronDir, 'electron-builder.yml')
     copyFileSync(
       resolve(import.meta.dir, '..', '..', 'apps', 'electron', 'electron-builder.yml'),
-      join(electronDir, 'electron-builder.yml'),
+      baseConfigPath,
     )
     try {
       const fallbackPath = await writeDragFallbackBuilderConfig(electronDir)
       expect(fallbackPath.startsWith(electronDir)).toBe(true)
 
+      // Full deep equality through electron-builder's own parser: every key —
+      // dmg.contents/background AND everything outside the dmg section — must
+      // survive the serialize->parse round trip exactly as assembled by
+      // applyDragFallbackDmgConfig over what the function itself parsed.
+      const expectedConfig = applyDragFallbackDmgConfig(
+        Bun.YAML.parse(readFileSync(baseConfigPath, 'utf8')) as Record<string, unknown>,
+      )
       const parsed = jsYaml.load(readFileSync(fallbackPath, 'utf8'))
-      expect(parsed.dmg).toMatchObject({
-        artifactName: 'Polo-AI-${arch}.dmg',
-        icon: 'resources/icon.icns',
-        iconSize: 80,
-        title: 'Polo AI',
-        window: { width: 540, height: 380 },
-        background: 'resources/dmg-background-drag.tiff',
-        contents: DRAG_FALLBACK_CONTENTS,
-      })
-      expect(parsed.mac).toMatchObject({ notarize: true, artifactName: 'Polo-AI-${arch}.${ext}' })
-      expect(parsed.appId).toBe('com.poloai.app')
+      // P1 regression anchor: Bun.YAML.stringify corrupted `©` (U+00A9) into a
+      // literal `\P`, which js-yaml 4.1.1 reads back as U+2029 — that value
+      // would land verbatim in the packaged Info.plist copyright string.
+      expect(parsed.copyright).toBe('Copyright © 2026 Polo AI')
+      expect(isDeepStrictEqual(parsed, expectedConfig)).toBe(true)
     } finally {
       rmSync(electronDir, { recursive: true, force: true })
     }

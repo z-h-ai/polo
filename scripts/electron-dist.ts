@@ -2,7 +2,8 @@
 
 import { rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { parseArgs } from 'node:util'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { dump, load } from 'js-yaml'
 import {
   preparePlatformRuntime,
   stagePlatformRuntimeHelpers,
@@ -72,7 +73,24 @@ export async function writeDragFallbackBuilderConfig(electronDir: string): Promi
     (await Bun.YAML.parse(await Bun.file(baseConfigPath).text())) as Record<string, unknown>,
   )
   const fallbackConfigPath = resolve(electronDir, `.electron-builder-drag-fallback-${process.pid}.yml`)
-  await Bun.write(fallbackConfigPath, Bun.YAML.stringify(config))
+  // Serialize with the repo's js-yaml — the same library electron-builder uses
+  // to read configs. Bun.YAML.stringify escapes U+00A9 (©) as the literal `\P`,
+  // which js-yaml 4.1.1 parses back as U+2029: the packaged Info.plist would
+  // carry `Copyright <U+2029> 2026 Polo AI` instead of
+  // `copyright: Copyright © 2026 Polo AI` from electron-builder.yml.
+  // Options match finalize-electron-update-manifest.ts (no folding, no anchors).
+  const serialized = dump(config, { lineWidth: -1, noRefs: true })
+  // Round-trip guard: what electron-builder will read back must deep-equal the
+  // config assembled here — checked BEFORE writing, so a lossy serialization
+  // fails the build instead of shipping a silently altered fallback layout.
+  if (!isDeepStrictEqual(load(serialized), config)) {
+    throw new Error(
+      `Drag-fallback builder config for ${baseConfigPath} does not survive a `
+      + `js-yaml round trip; refusing to write a config that would package a `
+      + `different layout than the assembled one`,
+    )
+  }
+  await Bun.write(fallbackConfigPath, serialized)
   console.log(
     `${DRAG_FALLBACK_ENV}=0: packaging the drag-to-install DMG layout via ${fallbackConfigPath}`,
   )

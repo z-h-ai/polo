@@ -4,6 +4,14 @@ packages/
 release/
 node_modules/@anthropic-ai/
 
+# POO-485: transient drag-fallback builder config written by
+# scripts/electron-dist.ts when POLO_DMG_AUTO_INSTALL=0. It MUST live beside
+# electron-builder.yml (relative resource paths inside the config resolve
+# against the config file's own directory, so it cannot be relocated to the
+# already-ignored release/); it is removed in a finally block, but a process
+# killed between write and cleanup would leave it behind and dirty git status.
+.electron-builder-drag-fallback-*.yml
+
 # Platform-specific uv binaries (downloaded during build)
 resources/bin/darwin-arm64/
 resources/bin/darwin-x64/

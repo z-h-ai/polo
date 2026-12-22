@@ -65,7 +65,9 @@ function extractDeviceEntry(attachOutput) {
 function bestEffortForceDetach(run, detachTarget) {
   const forced = run('hdiutil', ['detach', detachTarget, '-force', '-quiet'], { encoding: 'utf8', timeout: HDIUTIL_TIMEOUT });
   if (forced.error || forced.status !== 0) {
-    console.warn(`DMG auto-install marker: volume still attached (${detachTarget}); macOS temp cleanup will remove it.`);
+    // A still-attached volume is NOT picked up by macOS temp cleanup; it stays
+    // mounted until detached manually or the machine reboots.
+    console.warn(`DMG auto-install marker: volume still attached (${detachTarget}) after a forced detach; it remains mounted until detached manually (hdiutil detach ${detachTarget} -force) or the machine reboots.`);
   }
 }
 
@@ -102,6 +104,30 @@ function lstatExists(target) {
   }
 }
 
+// Staging lives beside the artifact (release/), NOT in os.tmpdir(), so a
+// process killed between staging creation and the finally-block cleanup leaves
+// a full-size UDRW copy there that macOS temp cleanup will never remove.
+// Sweep same-prefix leftovers from earlier runs before staging a new copy;
+// failures only warn — stale copies do not affect the correctness of this run.
+function removeStaleStagingDirs(dmgDir, prefix) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dmgDir);
+  } catch {
+    return; // artifact dir unreadable — the mkdtemp below fails loudly anyway
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix)) continue;
+    const stalePath = path.join(dmgDir, entry);
+    try {
+      fs.rmSync(stalePath, { recursive: true, force: true });
+      console.log(`Removed stale DMG marker staging dir: ${entry}`);
+    } catch (error) {
+      console.warn(`DMG auto-install marker: failed to remove stale staging dir ${stalePath}: ${error.message}`);
+    }
+  }
+}
+
 /**
  * Repack `dmgPath` with the auto-install marker in its root. Returns true
  * when the marker was written, false when the run was skipped (disabled via
@@ -121,7 +147,9 @@ function writeDmgAutoInstallMarker(dmgPath, { env = process.env, run = spawnSync
 
   // Staging happens beside the artifact: rename back must not cross volumes
   // (EXDEV) when os.tmpdir() lives on another disk than the release dir.
-  const stagingDir = fs.mkdtempSync(path.join(path.dirname(dmgPath), `${basename}.polo-dmg-marker-`));
+  const stagingPrefix = `${basename}.polo-dmg-marker-`;
+  removeStaleStagingDirs(path.dirname(dmgPath), stagingPrefix);
+  const stagingDir = fs.mkdtempSync(path.join(path.dirname(dmgPath), stagingPrefix));
   const mountDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polo-dmg-mount-'));
   const verifyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polo-dmg-verify-'));
   const stem = basename.slice(0, -DMG_EXTENSION.length);
