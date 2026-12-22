@@ -113,17 +113,17 @@ export function MarkdownPdfBlock({ code, className, onCreateRegionAnnotation: _o
   const [isFullscreen, setIsFullscreen] = React.useState(false)
 
   // Content cache: src path → loaded Uint8Array (master copy, never passed to react-pdf directly)
-  const [contentCache, setContentCache] = React.useState<Record<string, Uint8Array>>({})
+  const contentCache = React.useRef<Record<string, Uint8Array>>({})
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
   const activeItem = items[activeIndex]
-  const activePdfData = activeItem ? contentCache[activeItem.src] : undefined
+  const activePdfData = activeItem ? contentCache.current[activeItem.src] : undefined
 
   // Load active item's content when it changes
   React.useEffect(() => {
     if (!activeItem?.src || !onReadFileBinary) return
-    if (contentCache[activeItem.src]) {
+    if (contentCache.current[activeItem.src]) {
       setError(null)
       return
     }
@@ -132,18 +132,18 @@ export function MarkdownPdfBlock({ code, className, onCreateRegionAnnotation: _o
     onReadFileBinary(activeItem.src)
       .then((data) => {
         // Store a copy — react-pdf transfers ArrayBuffers to workers, detaching the original
-        setContentCache((prev) => ({ ...prev, [activeItem.src]: new Uint8Array(data) }))
+        contentCache.current = { ...contentCache.current, [activeItem.src]: new Uint8Array(data) }
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Failed to read PDF file')
       })
       .finally(() => setLoading(false))
-  }, [activeItem?.src, onReadFileBinary, contentCache])
+  }, [activeItem?.src, onReadFileBinary])
 
   // Stable file objects per item (ref ensures Documents don't remount on re-render).
   // Each Document gets its own Uint8Array copy since react-pdf transfers the ArrayBuffer.
   const fileObjsRef = React.useRef<Record<string, { data: Uint8Array }>>({})
-  for (const [src, data] of Object.entries(contentCache)) {
+  for (const [src, data] of Object.entries(contentCache.current)) {
     if (!fileObjsRef.current[src]) {
       fileObjsRef.current[src] = { data: new Uint8Array(data) }
     }
@@ -153,10 +153,10 @@ export function MarkdownPdfBlock({ code, className, onCreateRegionAnnotation: _o
 
   // Fullscreen overlay: always provide a fresh copy (the overlay's Document will also transfer it)
   const loadPdfData = React.useCallback(async (path: string) => {
-    if (contentCache[path]) return new Uint8Array(contentCache[path])
+    if (contentCache.current[path]) return new Uint8Array(contentCache.current[path])
     if (!onReadFileBinary) throw new Error('Cannot load PDF')
     return onReadFileBinary(path)
-  }, [contentCache, onReadFileBinary])
+  }, [onReadFileBinary])
 
   const hasMultiple = items.length > 1
 

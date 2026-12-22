@@ -31,6 +31,7 @@ import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
 import { FileEditorMount, localPreviewFormat } from '@/components/file-editor/FileEditorMount'
 import type { FileEditorMountOptions } from '@/components/file-editor/useFileEditor'
 import { UnsupportedFileNotice } from './UnsupportedFileNotice'
+import { loadPdfDataViaApi } from '@/lib/electron-file-loaders'
 import { LegacyOfficeConvertFace } from './LegacyOfficeConvertFace'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 
@@ -265,7 +266,7 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, 
           onClose={onClose}
           onRetry={() => setReloadToken((token) => token + 1)}
           loadDataUrl={guardedLoadDataUrl}
-          loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
+          loadPdfData={loadPdfDataViaApi}
           isDark={isDark}
           headerBadgeTitle={headerBadgeTitle}
         />

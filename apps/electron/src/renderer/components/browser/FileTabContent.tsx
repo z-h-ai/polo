@@ -38,6 +38,7 @@ import { useAtomValue, useSetAtom } from 'jotai'
 import { Code } from 'lucide-react'
 import { toast } from 'sonner'
 import { CodeBlock, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, ViewerStateKeyProvider } from '@polo-ai/ui'
+import { loadPdfDataViaApi } from '@/lib/electron-file-loaders'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useOptionalTheme } from '@/context/ThemeContext'
@@ -81,17 +82,6 @@ export interface FileTabContentProps {
    */
   workspaceId?: string | null
 }
-
-/**
- * POO-449 review (user-reported flicker): an INLINE loader arrow gives the
- * viewer a NEW function identity on every parent render; the PDF viewer's
- * load effect lists it as a dependency, so every re-render (version-notice
- * state, tab-strip updates, typing in the tab header) cleared the bytes and
- * re-read them — the PDF visibly flashed/reloaded. `window.electronAPI` is
- * read at CALL time, so a module-level arrow is safe and its identity never
- * changes.
- */
-const loadPdfDataViaApi = (loadPath: string) => window.electronAPI.readFileBinary(loadPath)
 
 export function FileTabContent({
   tab,
