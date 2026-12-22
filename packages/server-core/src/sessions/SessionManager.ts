@@ -10773,10 +10773,12 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Failed to persist needs-attention state for session ${managed.id}:`, error)
     }
     this.emitNotificationCenterChanged()
-    // POO-468: durable ⇒ remind. The question paths PRE-STAMP (their commit
-    // carries the fields), so their setNeedsAttention call no-ops here — the
-    // shared handoff tail fires the reminder instead (exactly one fire per
-    // committed event either way).
+    // POO-468: remind AFTER the persist attempt — the fire sits past the
+    // try/catch above, so a FAILED durable write still reminds (the stamp is
+    // best-effort; the reminder does not depend on it). The question paths
+    // PRE-STAMP (their commit carries the fields), so their setNeedsAttention
+    // call no-ops here — the shared handoff tail fires the reminder instead
+    // (exactly one fire per committed event either way).
     this.fireReminderEvent(managed, kind, summary)
   }
 
@@ -14381,6 +14383,11 @@ export class SessionManager implements ISessionManager {
           ? this.buildDoneFresh(managed, currentFinalMessageId!)
           : this.buildFailedFresh(managed)
         const becameUnread = !managed.hasUnread
+        // Review m5 (POO-468): the reminder fires on the unread TRANSITION
+        // only — a session that is ALREADY unread (the user never came back)
+        // and completes again just refreshes its lastFresh row / badge. One
+        // conversation = one live reminder (「同一对话算 1 件」).
+        const freshAppeared = !managed.lastFresh
         const freshChanged = managed.lastFresh?.messageId !== fresh.messageId
           || managed.lastFresh?.kind !== fresh.kind
           || managed.lastFresh?.at !== fresh.at
@@ -14408,10 +14415,14 @@ export class SessionManager implements ISessionManager {
           this.emitUnreadSummaryChanged()
           // POO-467: the bell aggregate changed (new fresh row).
           this.emitNotificationCenterChanged()
-          // POO-468: a NEW fresh event the user was not looking at — report
-          // the reminder fact ('done' or 'failed'); the host decides whether
-          // it becomes a system notification, a nudge, or just the badge.
-          this.fireReminderEvent(managed, fresh.kind, fresh.summary, fresh.messageId)
+          // POO-468 (review m5): report the reminder fact ('done' or
+          // 'failed') on the TRANSITION only — fresh 从无到有 or the session
+          // became unread. A repeat completion over an already-unread session
+          // stays on the badge; the host decides what a fired fact becomes
+          // (system notification, nudge, or just the badge).
+          if (becameUnread || freshAppeared) {
+            this.fireReminderEvent(managed, fresh.kind, fresh.summary, fresh.messageId)
+          }
         }
       }
     }

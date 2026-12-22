@@ -215,6 +215,40 @@ describe('SessionManager reminder events (POO-468)', () => {
     expect(done.hasUnread).toBe(true)
   })
 
+  // Review m5 (POO-468): a repeat completion over an ALREADY-unread session
+  // refreshes the lastFresh row / badge but fires no second reminder — one
+  // conversation = one live reminder (「同一对话算 1 件」).
+  it('consecutive completions while still unread fire exactly ONE reminder (review m5)', async () => {
+    const repeat = seed({ id: 'rem-repeat', name: '连做会话', hasUnread: false, isProcessing: false })
+    repeat.messages = [
+      { id: 'rem-repeat-u', role: 'user', content: '写周报', timestamp: Date.now() },
+      { id: 'rem-repeat-a1', role: 'assistant', content: '第一版好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    await (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'complete'): Promise<void>
+    }).onProcessingStopped('rem-repeat', 'complete')
+
+    expect(reminderEvents.length).toBe(1)
+    expect(reminderEvents[0]!.kind).toBe('done')
+    expect((reminderEvents[0]!.summary as string)).toContain('第一版')
+    expect(repeat.hasUnread).toBe(true)
+
+    // Second completion, still nobody watching: the fresh row advances…
+    repeat.messages = [
+      ...repeat.messages,
+      { id: 'rem-repeat-u2', role: 'user', content: '再改一版', timestamp: Date.now() },
+      { id: 'rem-repeat-a2', role: 'assistant', content: '第二版好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    await (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'complete'): Promise<void>
+    }).onProcessingStopped('rem-repeat', 'complete')
+
+    // …but NO second reminder fires — the badge/lastFresh carry the update.
+    expect(reminderEvents.length).toBe(1)
+    expect(repeat.hasUnread).toBe(true)
+    expect(repeat.lastFresh?.messageId).toBe('rem-repeat-a2')
+  })
+
   it('a failed turn reports 没跑成 (kind=failed), not 有新回复 — NT-CHNL-06', async () => {
     const failed = seed({ id: 'rem-failed', name: '失败会话', hasUnread: false, isProcessing: false })
     failed.messages = [
