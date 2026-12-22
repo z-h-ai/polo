@@ -23,13 +23,34 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, Loader2 } from 'lucide-react'
-import { CodeBlock, classifyFile } from '@polo-ai/ui'
+import { CodeBlock, classifyFile, legacyOfficeKind, ViewerStateKeyProvider } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
+import { FileEditorMount, localPreviewFormat } from '@/components/file-editor/FileEditorMount'
+import type { FileEditorMountOptions } from '@/components/file-editor/useFileEditor'
+import type { EditLeaseState } from '@/components/file-editor/useEditLease'
+import type { PcEditLeaseDto } from '@polo-ai/shared/protocol'
 import { UnsupportedFileNotice } from './UnsupportedFileNotice'
+import { loadPdfDataViaApi } from '@/lib/electron-file-loaders'
+import { LegacyOfficeConvertFace } from './LegacyOfficeConvertFace'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
+
+/** POO-450 (U8): the mount-enriching inputs the callers know better than the
+ * viewer — the project identity, the policy/plan-mode policy fields and the
+ * workspace for the lease scope + no-session creation.
+ * D6 (staging acceptance): the tab recheck's observed lease read (into the
+ * lease controller) and the lease state publisher (out, for the tab's
+ * 「XX 正在编辑」 banner) ride the same input. */
+export interface ProjectFileViewerFileEditorInput {
+  project?: { productSpaceId: string; projectId: string; assetId: string }
+  projectPolicy?: FileEditorMountOptions['projectPolicy']
+  planMode?: boolean
+  workspaceId?: string | null
+  observedEditLease?: PcEditLeaseDto | null
+  onLeaseStateChange?: (state: EditLeaseState) => void
+}
 
 export interface ProjectFileViewerProps {
   /** The local copy's absolute path. */
@@ -43,9 +64,23 @@ export interface ProjectFileViewerProps {
    * project xlsx over the library's 25 MiB attempted the render first), the
    * OVERLAY the download grant's. */
   sizeBytes?: number | null
+  /**
+   * POO-449 U6b: the hosting tab's id — feeds the ⌘F nudge channel of the
+   * pptx viewer (absent on the no-session overlay, which has no tab).
+   */
+  tabId?: string
+  /** POO-450 (U8): the 指着说 mount inputs — absent = the host still mounts
+   * (with the identity it can derive) and the capability matrix decides. */
+  fileEditor?: ProjectFileViewerFileEditorInput
+  /**
+   * POO-449 review P1-2 ②-2 (UEV-15): the sidebar host's embedded header
+   * mode — the OFFICE branch threads it to OfficeDocumentView. The no-session
+   * overlay host omits it.
+   */
+  embedded?: boolean
 }
 
-export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, fileEditor, embedded }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -105,14 +140,68 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
   // FP-09: the header badge carries the NAME only — never the cache path.
   const headerBadgeTitle = path.replaceAll('\\', '/').split('/').pop() ?? path
 
+  // POO-449 (编排者改动): the viewer-state bucket moved UP from FilePreviewPane
+  // — this viewer names it per BOUND FILE (`project-file:<绑定键 path>`; the
+  // bound local copy path is stable per asset, so the tab and the no-session
+  // overlay share one bucket). FilePreviewPane no longer carries its own
+  // provider. The wrap covers the office viewer AND the FilePreviewPane
+  // family alike.
+  const viewerStateKey = `project-file:${path}`
+
+  // POO-450 (U8): the 指着说 mount options — the bound copy's identity plus
+  // whatever the caller enriched (policy fields / plan mode / workspace).
+  // D6: the recheck's observed lease read feeds the lease controller, the
+  // controller's state publishes back for the tab banner.
+  const fileEditorOptions: FileEditorMountOptions = {
+    realPath: path,
+    fileName: path.replaceAll('\\', '/').split('/').pop() ?? path,
+    format: officeKind ?? localPreviewFormat(path),
+    ...(fileEditor?.project ? { project: fileEditor.project } : {}),
+    ...(fileEditor?.projectPolicy ? { projectPolicy: fileEditor.projectPolicy } : {}),
+    ...(fileEditor?.planMode ? { planMode: true } : {}),
+    ...(tabId ? { tabId } : {}),
+    ...(fileEditor?.observedEditLease !== undefined ? { observedEditLease: fileEditor.observedEditLease } : {}),
+    ...(fileEditor?.onLeaseStateChange ? { onLeaseStateChange: fileEditor.onLeaseStateChange } : {}),
+  }
+
   // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with
   // the full fallback chain (the 100 MB render gate lives with the tab/overlay
   // callers; this viewer never mounts over it). The caller's size snapshot is
   // forwarded so the entry can judge the xlsx LIBRARY cap pre-read.
+  // POO-450 (U8): the FileEditorMount wraps BOTH viewer branches — the
+  // adapters inside the office/text viewers are opt-in (no capability ⇒ zero
+  // DOM, UEE-33).
   if (officeKind) {
-    return <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} onClose={onClose} />
+    return (
+      <FileEditorMount options={fileEditorOptions} sessionId={sessionId} workspaceId={fileEditor?.workspaceId}>
+        <ViewerStateKeyProvider stateKey={viewerStateKey}>
+          <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} tabId={tabId} embedded={embedded} onClose={onClose} />
+        </ViewerStateKeyProvider>
+      </FileEditorMount>
+    )
   }
   if (unpreviewable) {
+    // POO-449 (U10): a LEGACY Office copy (.doc/.xls/.ppt) gets the
+    // 「转成新格式后打开」 face — the local copy is ALREADY on disk here (the
+    // viewer only mounts over bound paths), so the conversion converts the
+    // copy; the OS exits keep it reachable either way. The product opens as
+    // a new area tab and this viewer's close runs after it.
+    if (legacyOfficeKind(path)) {
+      return (
+        <LegacyOfficeConvertFace
+          path={path}
+          sessionId={sessionId}
+          testIdPrefix="project-file-viewer-legacy"
+          onOpenProduct={(newPath) => {
+            if (!sessionId) return
+            void window.electronAPI?.browserArea?.openFile?.({ sessionId, path: newPath })?.catch((error: unknown) => {
+              console.error('Legacy product open rejected:', error)
+            })
+            onClose()
+          }}
+        />
+      )
+    }
     // POO-368 rule 10 (D): the unified 「无法预览」 face — same title/body and
     // primary exit as every other face. The copy is ALREADY on disk here (the
     // viewer only mounts over bound paths), so there is no download action to
@@ -180,15 +269,19 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
     )
   }
   return (
-    <FilePreviewPane
-      key={path}
-      state={state}
-      onClose={onClose}
-      onRetry={() => setReloadToken((token) => token + 1)}
-      loadDataUrl={guardedLoadDataUrl}
-      loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
-      isDark={isDark}
-      headerBadgeTitle={headerBadgeTitle}
-    />
+    <FileEditorMount options={fileEditorOptions} sessionId={sessionId} workspaceId={fileEditor?.workspaceId}>
+      <ViewerStateKeyProvider stateKey={viewerStateKey}>
+        <FilePreviewPane
+          key={path}
+          state={state}
+          onClose={onClose}
+          onRetry={() => setReloadToken((token) => token + 1)}
+          loadDataUrl={guardedLoadDataUrl}
+          loadPdfData={loadPdfDataViaApi}
+          isDark={isDark}
+          headerBadgeTitle={headerBadgeTitle}
+        />
+      </ViewerStateKeyProvider>
+    </FileEditorMount>
   )
 }

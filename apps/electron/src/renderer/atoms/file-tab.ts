@@ -17,3 +17,11 @@ import { atomFamily } from 'jotai/utils'
 
 /** View-source overlay shown instead of the native document (per file tab; default off). */
 export const fileTabSourceModeAtomFamily = atomFamily((tabId: string) => atom(false))
+
+/**
+ * POO-450 (U11): the file area's history-versions panel (local/session file
+ * tabs only — the 「⋯」 menu's last item flips this per-tab entry; the content
+ * slot reads it and overlays the panel INSIDE the file area DOM, never a body
+ * portal). Same lifecycle discipline as the source-mode family above.
+ */
+export const fileTabHistoryPanelAtomFamily = atomFamily((tabId: string) => atom(false))

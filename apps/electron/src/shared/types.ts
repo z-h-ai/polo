@@ -879,6 +879,17 @@ export interface ElectronAPI {
    * text through the client's bounded markitdown-js converter. Statuses map
    * onto the fallback chain; a raw converter error never crosses the wire. */
   extractDocumentText(path: string): Promise<import('@polo-ai/shared/utils').ExtractDocumentTextResult>
+  /** POO-450 (U2): the file editor's write pipeline — the renderer's single
+   * write entry. Structured result unions; expected refusals never throw. */
+  fileWriteText(input: import('@polo-ai/shared/protocol').FileWriteTextInput): Promise<import('@polo-ai/shared/protocol').FileWriteTextResult>
+  /** POO-450 (U2): describe / read / applyEdits / history / writeGrant / changeSets / syncPending. */
+  fileEdit(request: import('@polo-ai/shared/protocol').FileEditRequest): Promise<import('@polo-ai/shared/protocol').FileEditResponse>
+  /** POO-449 (U10): convert a legacy Office document (.doc/.xls/.ppt) to its
+   * modern format so the viewers can open it. The renderer supplies the
+   * LOCAL source path ONLY — the output file's name and directory are
+   * decided trusted-side (the app's data dir), and the source file is never
+   * modified. Closed status set; a raw converter error never crosses. */
+  convertLegacyOffice(path: string): Promise<import('@polo-ai/shared/utils').ConvertLegacyOfficeResult>
   openFileDialog(): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).
@@ -1699,6 +1710,10 @@ export interface ElectronAPI {
   pcGetSummary(input: import('@polo-ai/shared/protocol').PcGetSummaryInput): Promise<import('@polo-ai/shared/protocol').PcSummaryResponse>
   pcListAssets(input: import('@polo-ai/shared/protocol').PcListAssetsInput): Promise<import('@polo-ai/shared/protocol').PcAssetListResponse>
   pcGetAsset(input: import('@polo-ai/shared/protocol').PcGetAssetInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
+  // POO-450 U3 (POL-403): the edit lease commands answer the STRUCTURED
+  // outcome (held / held-by-other / unavailable / forbidden / released) —
+  // downgrades ride the return value, never a throw with details.
+  pcEditLease(input: import('@polo-ai/shared/protocol').PcEditLeaseInput): Promise<import('@polo-ai/shared/protocol').PcEditLeaseResult>
   pcUploadFile(input: import('@polo-ai/shared/protocol').PcUploadFileInput): Promise<import('@polo-ai/shared/protocol').PcCompleteUploadResponse>
   // POO-385: the upload engine — ONE streamed size+sha256 pass in the MAIN
   // process (the renderer never whole-reads a file to hash it), a cancel for

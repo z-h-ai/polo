@@ -133,8 +133,11 @@ function tabFixture(partial: Record<string, unknown>): Record<string, unknown> {
   }
 }
 
+let lastRowStore: { get: (atom: unknown) => unknown; set: (atom: unknown, value: unknown) => void } | null = null
+
 function renderRow(tab: Record<string, unknown> | null, extraProps: Record<string, unknown> = {}) {
   const store = createStore()
+  lastRowStore = store as unknown as { get: (atom: unknown) => unknown; set: (atom: unknown, value: unknown) => void }
   return render(createElement(
     Provider as unknown as (props: Record<string, unknown>) => React.ReactElement,
     { store },
@@ -274,15 +277,22 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     })
   })
 
-  it('a LOCAL file: the OS trio only (copy path included)', async () => {
+  it('a LOCAL file: the OS trio then POO-450 U11 历史版本 (copy path included)', async () => {
     const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
     await openMenuWithPointerClick(view)
-    await waitFor(() => expect(openMenuLabels()).toHaveLength(3))
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
     expect(openMenuLabels()).toEqual([
       label('browserArea.file.openWithDefaultApp'),
       label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
       label('browserArea.file.copyPath'),
+      label('fileEditor.history.title'),
     ])
+    // The item flips the per-tab history-panel atom (the content slot owns the
+    // panel itself); a PROJECT tab never gains the item (裁决 3).
+    const { fileTabHistoryPanelAtomFamily } = await import('@/atoms/file-tab')
+    expect(lastRowStore?.get(fileTabHistoryPanelAtomFamily('tab-1'))).toBe(false)
+    await act(async () => { fireEvent.click(screen.getByText(label('fileEditor.history.title'))) })
+    expect(lastRowStore?.get(fileTabHistoryPanelAtomFamily('tab-1'))).toBe(true)
   })
 
   it('an UNBOUND project file: only 在文件页中显示 (no local copy to act on yet)', async () => {
@@ -495,12 +505,14 @@ describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', (
     setSaveToProjectBridge(fakeBridge({}, uploads))
     const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
     await openMenuWithPointerClick(view)
-    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
+    // POO-450 (U11): 「历史版本」 rides at the very end after the OS trio.
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(5))
     expect(openMenuLabels()).toEqual([
       label('projectContext.saveToProject.entryMenu'),
       label('browserArea.file.openWithDefaultApp'),
       label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
       label('browserArea.file.copyPath'),
+      label('fileEditor.history.title'),
     ])
     await act(async () => {
       fireEvent.click(screen.getByTestId('browser-area-file-menu-upload-to-project'))
@@ -515,6 +527,7 @@ describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', (
       file: { state: 'project', assetId: 'as-1', version: 3, refVersion: 1 },
     }))
     await openMenuWithPointerClick(view)
+    // POO-450 (裁决 3): project tabs also never gain 历史版本 — no local history.
     await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
     expect(openMenuLabels()).toEqual([
       label('browserArea.file.showInFilesPage'),
@@ -522,6 +535,7 @@ describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', (
       label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
       label('browserArea.file.copyPath'),
     ])
+    expect(openMenuLabels()).not.toContain(label('fileEditor.history.title'))
   })
 
   it('uploading locks the item: spinner face and the click is a guarded no-op', async () => {
@@ -531,7 +545,7 @@ describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', (
     }, uploads))
     const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
     await openMenuWithPointerClick(view)
-    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(5))
     const item = screen.getByTestId('browser-area-file-menu-upload-to-project')
     // The spinner replaces the upload glyph while the file is in flight…
     expect(item.querySelector('.animate-spin')).not.toBeNull()

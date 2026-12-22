@@ -100,6 +100,17 @@ mock.module('motion/react', () => ({
   motion: motionProxy,
   useReducedMotion: () => true,
   AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
+  // POO-450 review (R4 同类补桩, same as 3642ed181): the pane graph's REAL
+  // easing importers link these named exports from the same module — bun's
+  // motion build lacks them, so stub them here (no assertion reads them).
+  animate: () => ({ stop: () => {} }),
+  easeIn: (t: number) => t,
+  easeOut: (t: number) => t,
+  easeInOut: (t: number) => t,
+  mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  wrap: (min: number, max: number, v: number) => min + ((((v - min) % (max - min)) + max - min) % (max - min)),
+  useMotionValue: (initial: number) => ({ get: () => initial, set: () => {}, on: () => () => {} }),
+  useTransform: () => ({ get: () => 0, set: () => {}, on: () => () => {} }),
 }))
 
 mock.module('sonner', () => ({
@@ -137,11 +148,21 @@ mock.module('@polo-ai/ui', () => {
     getFileTypeLabel: () => 'File',
     CodeBlock: NullComponent,
     Markdown: NullComponent,
+    // POO-450 (U9): change-highlight helper stubs (PdfPagedViewer /
+    // ViewerStateKeyProvider are stubbed in the overlay block above).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     FullscreenOverlayBaseHeader: NullComponent,
     CodePreviewOverlay: NullComponent,
     ImagePreviewOverlay: NullComponent,
     JSONPreviewOverlay: NullComponent,
     PDFPreviewOverlay: NullComponent,
+    // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+    PdfPagedViewer: NullComponent,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     MultiDiffPreviewOverlay: NullComponent,
     TerminalPreviewOverlay: NullComponent,
     GenericOverlay: NullComponent,
@@ -154,6 +175,7 @@ mock.module('@polo-ai/ui', () => {
     // POO-368 rule 10: FileTabContent names this barrel export too; this
     // suite never renders the file face, so the same no-preview stub stance.
     isPreviewableFileName: () => false,
+    legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     detectLanguage: () => 'text',
     detectLanguageFromPath: () => 'text',
     parseReadResult: () => null,
@@ -162,6 +184,11 @@ mock.module('@polo-ai/ui', () => {
     parseGlobResult: () => null,
     extractOverlayData: () => null,
     extractOverlayCards: () => [],
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
   }
 })
 

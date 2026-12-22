@@ -11,6 +11,8 @@ import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredA
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
+import { fileSelectionDraftRefsAtomFamily, fileSelectionDraftTargetAtomFamily } from '@/atoms/file-selection-draft'
+import type { FileEditSendParams } from '@/components/file-editor/build-instruction'
 // POO-368 FIX4 P1-1: the project-context list caches (files/trash + facts)
 // are account-scoped surfaces — torn down with the rest of the account exit.
 import { resetProjectContextListCaches } from '@/components/project-context/useProjectFacts'
@@ -2909,7 +2911,7 @@ export default function App() {
     return lease
   }, [])
 
-  const handleSendMessage = useCallback(async (sessionId: string, message: string, attachments?: FileAttachment[], skillSlugs?: string[], externalBadges?: ContentBadge[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+  const handleSendMessage = useCallback(async (sessionId: string, message: string, attachments?: FileAttachment[], skillSlugs?: string[], externalBadges?: ContentBadge[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileEditSend?: FileEditSendParams) => {
     // Journey #8: the optimistic bubble's id, hoisted so the catch block can
     // strip exactly that bubble (the send's server receipt is unknown — the
     // failed attempt must not linger as a half-confirmed message).
@@ -3081,6 +3083,13 @@ export default function App() {
         badges: badges.length > 0 ? badges : undefined,
         isPending: true,  // Optimistic - will be confirmed by backend
         isQueued: sendingMidStream,
+        // D2 (staging acceptance): the 指着说 reference snapshots ride the
+        // optimistic bubble too — the confirm merge below re-stamps the
+        // authoritative copy, but until it lands the chips must render (the
+        // message card reads this field).
+        ...(fileEditSend?.fileSelectionReferences && fileEditSend.fileSelectionReferences.length > 0
+          ? { fileSelectionReferences: fileEditSend.fileSelectionReferences }
+          : {}),
       }
       optimisticUserMessageId = userMessage.id
 
@@ -3161,6 +3170,13 @@ export default function App() {
             snippet: null,
           }))
           : undefined,
+        // POO-450 (U7): the point-and-say file-edit target and the captured
+        // selection reference snapshots ride the send chain; SessionManager
+        // consumes both (reminder block / persisted snapshots) in U6.
+        ...(fileEditSend?.fileEdit ? { fileEdit: fileEditSend.fileEdit } : {}),
+        ...(fileEditSend?.fileSelectionReferences && fileEditSend.fileSelectionReferences.length > 0
+          ? { fileSelectionReferences: fileEditSend.fileSelectionReferences }
+          : {}),
         optimisticMessageId: userMessage.id,
         invocationSource: 'desktop',
         // POO-134: an armed 目标模式 send declares the Goal start intent. The
@@ -3178,6 +3194,14 @@ export default function App() {
       }
       if (projectAssetRefs && projectAssetRefs.length > 0) {
         store.set(projectAssetDraftRefsAtomFamily(sessionId), [])
+      }
+      // POO-450 (U7): the file-selection draft queue clears with the send,
+      // same as the element/project-asset queues above.
+      if (fileEditSend?.fileSelectionReferences && fileEditSend.fileSelectionReferences.length > 0) {
+        store.set(fileSelectionDraftRefsAtomFamily(sessionId), [])
+        // U8: the composer handoff's file-edit target rides the same send —
+        // clear it with the refs.
+        store.set(fileSelectionDraftTargetAtomFamily(sessionId), null)
       }
     } catch (error) {
       console.error('Failed to send message:', error)

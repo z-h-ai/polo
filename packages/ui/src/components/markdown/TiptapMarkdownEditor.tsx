@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useEditor, EditorContent } from '@tiptap/react'
+import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import Placeholder from '@tiptap/extension-placeholder'
 import TaskList from '@tiptap/extension-task-list'
@@ -22,6 +23,58 @@ import './tiptap-editor.css'
 import './extensions/animated-task-item.css'
 
 export type MarkdownEngine = 'legacy' | 'official'
+
+/**
+ * POO-450 (U10): the parse/serialize-relevant node set — the editing editor
+ * (below) and the guard's headless editor (`createMarkdownGuardEditor`) MUST
+ * share it verbatim: a guard that parses with different nodes produces wrong
+ * verdicts, and the file surface then either writes content it cannot store
+ * or refuses files it could have edited. UI-only extensions (placeholder,
+ * slash menu, file handler…) deliberately stay out.
+ */
+export function markdownCoreNodes() {
+  return [
+    StarterKit.configure({
+      codeBlock: false,
+      heading: { levels: [1, 2, 3] },
+    }),
+    TaskList,
+    TaskItem.configure({
+      nested: true,
+    }),
+    tiptapCodeBlock.configure({
+      themes: { light: 'github-light', dark: 'github-dark' },
+    }),
+    MermaidBlock,
+    LatexBlock,
+    Image.configure({
+      inline: false,
+      allowBase64: true,
+    }),
+  ]
+}
+
+/** The legacy-engine markdown extension with the editor's exact options. */
+function legacyMarkdownExtension() {
+  return LegacyMarkdown.configure({
+    html: false,
+    transformPastedText: true,
+    transformCopiedText: true,
+  })
+}
+
+/**
+ * POO-450 (U10): a headless editor with the SAME parse/serialize surface as
+ * the legacy-mode editing editor (the file editor's default engine) — the
+ * markdown round-trip guard parses and serializes candidate content through
+ * it (markdown-editability.ts). No DOM required until ProseMirror parses.
+ */
+export function createMarkdownGuardEditor(initialContent?: string) {
+  return new Editor({
+    extensions: [...markdownCoreNodes(), legacyMarkdownExtension()],
+    ...(initialContent !== undefined ? { content: initialContent } : {}),
+  })
+}
 
 
 function getLegacyMarkdown(editor: { storage: { markdown?: { getMarkdown?: () => string } } }): string {
@@ -117,6 +170,135 @@ export function extractMermaidSource(text: string): string | null {
   return looksLikeMermaidSource(trimmed) ? trimmed : null
 }
 
+/** POO-450 (U10): serialized markdown of the current document (per engine). */
+export function serializeEditorMarkdown(
+  editor: { getMarkdown?: () => string; storage: { markdown?: { getMarkdown?: () => string } } },
+  useOfficial: boolean,
+): string {
+  return useOfficial
+    ? postprocessMarkdownFromOfficial(getOfficialMarkdown(editor as { getMarkdown?: () => string }))
+    : getLegacyMarkdown(editor as { storage: { markdown?: { getMarkdown?: () => string } } })
+}
+
+/** POO-450 (U10): 1-based line (top-level block index) + col (text offset). */
+export function lineColFromSelection(state: {
+  doc: { resolve(pos: number): { index(depth: number): number; parentOffset: number } }
+  selection: { from: number }
+}): { line: number; col: number } {
+  try {
+    const $pos = state.doc.resolve(state.selection.from)
+    return { line: $pos.index(0) + 1, col: $pos.parentOffset + 1 }
+  } catch {
+    return { line: 1, col: 1 }
+  }
+}
+
+/** Structural ProseMirror node slice for the flatten walk. */
+interface PmLikeNode {
+  isText: boolean
+  isLeaf: boolean
+  isBlock: boolean
+  text: string | null
+  content: { size: number }
+  textBetween(from: number, to: number, blockSeparator?: string, leafText?: string): string
+  forEach(cb: (child: PmLikeNode, offset: number, index: number) => void): void
+}
+
+type MinimalEditor = {
+  state: {
+    doc: PmLikeNode
+    selection: { from: number; to: number }
+  }
+  chain(): {
+    insertContentAt(range: { from: number; to: number }, value: string): { run(): boolean }
+  }
+}
+
+/**
+ * Rebuild the document text EXACTLY as `doc.textBetween(0, size, '\n', '')`
+ * does (same `separated` discipline: a block separator is emitted before a
+ * block only when the previous visited node was not a block) while recording
+ * the ProseMirror position of every character. Separator characters map to
+ * the position before the following block; leaf nodes (images, hard breaks)
+ * contribute nothing (leafText '') but still unseparate, matching the engine.
+ */
+function flattenDocText(doc: PmLikeNode): { text: string; positions: number[] } {
+  let text = ''
+  const positions: number[] = []
+  let separated = true
+  const visit = (node: PmLikeNode, nodePos: number): void => {
+    node.forEach((child, offset) => {
+      const childPos = nodePos + offset + 1
+      if (child.isText) {
+        const value = child.text ?? ''
+        for (let i = 0; i < value.length; i++) {
+          text += value.charAt(i)
+          positions.push(childPos + i)
+        }
+        separated = false
+      } else if (child.isLeaf) {
+        separated = false
+      } else if (child.isBlock) {
+        if (!separated) {
+          text += '\n'
+          positions.push(childPos - 1)
+        }
+        separated = true
+        visit(child, childPos)
+      }
+    })
+  }
+  visit(doc, 0)
+  return { text, positions }
+}
+
+/**
+ * POO-450 (U10): ONE-transaction text replacement (mechanism 5's editor-side
+ * seam). `find` is located in the '\n'-joined document text — searched first
+ * within a drift window around the 1-based `line`/`col` anchor, then
+ * globally — and the mapped ProseMirror range is replaced with `set.text` in
+ * a single (⌘Z-able) transaction. Returns false — document untouched — when
+ * the target cannot be found or does not map to a text range.
+ */
+function applyMarkdownTextChange(
+  editor: MinimalEditor,
+  input: { find: string; set: { text: string }; line?: number; col?: number },
+  useOfficial: boolean,
+): boolean {
+  void useOfficial
+  const { doc } = editor.state
+  const size = doc.content.size
+  if (size === 0 || !input.find) return false
+  const { text: docText, positions } = flattenDocText(doc)
+  if (docText.length !== positions.length) return false
+  if (!docText.includes(input.find)) return false
+
+  let searchStart = 0
+  if (typeof input.line === 'number' && input.line > 0) {
+    const lines = docText.split('\n')
+    const lineIdx = Math.min(input.line - 1, lines.length - 1)
+    let anchor = 0
+    for (let i = 0; i < lineIdx; i++) anchor += (lines[i]?.length ?? 0) + 1
+    anchor += Math.max(0, (input.col ?? 1) - 1)
+    // Drift window (±200 chars ≈ a line of slack): anchor-first matching;
+    // falls through to the global search when the anchor has moved.
+    const windowStart = Math.max(0, anchor - 200)
+    const local = docText.slice(windowStart, anchor + input.find.length + 200).indexOf(input.find)
+    if (local >= 0) searchStart = windowStart + local
+  }
+  const at = docText.indexOf(input.find, searchStart)
+  const index = at >= 0 ? at : docText.indexOf(input.find)
+  if (index < 0) return false
+  const endIndex = index + input.find.length
+  if (endIndex > positions.length) return false
+  const from = positions[index]
+  const last = positions[endIndex - 1]
+  if (from === undefined || last === undefined) return false
+  const to = last + 1
+  if (!(to > from)) return false
+  return editor.chain().insertContentAt({ from, to }, input.set.text).run()
+}
+
 async function readFileAsDataUrl(file: File): Promise<string> {
   return await new Promise((resolve, reject) => {
     const reader = new FileReader()
@@ -209,18 +391,73 @@ export interface TiptapMarkdownEditorProps {
    * - `official`: @tiptap/markdown + mathematics extension
    */
   markdownEngine?: MarkdownEngine
+  /**
+   * POO-450 (U10): fired whenever the editor selection moves. `line`/`col`
+   * are 1-based; `line` counts top-level blocks, `col` is the text offset
+   * inside the containing text parent; `text` is the selected plain text
+   * (empty string when the selection is collapsed).
+   */
+  onSelectionUpdate?: (info: { line: number; col: number; text: string }) => void
+  /**
+   * POO-450 (U10): Escape is never consumed by the editor — the event keeps
+   * ProseMirror's default handling and the surface (file editor) blurs focus
+   * itself. Called when Escape is pressed while the editor has focus.
+   */
+  onEscape?: () => void
 }
 
-export function TiptapMarkdownEditor({
-  content,
-  onUpdate,
-  placeholder = 'Write something...',
-  className,
-  editable = true,
-  markdownEngine = 'legacy',
-}: TiptapMarkdownEditorProps) {
+/**
+ * POO-450 (U10): the imperative handle the file editor surface drives. All
+ * methods are null-safe no-ops once the editor is destroyed. The legacy
+ * props (content/onUpdate/…) stay untouched so existing playground mounts
+ * behave exactly as before.
+ */
+export interface TiptapMarkdownEditorHandle {
+  /** The current serialized markdown (the same string onUpdate receives). */
+  getMarkdown(): string
+  /** Replace the whole document with `text` (parsed as markdown, ONE transaction → ⌘Z-able). */
+  setMarkdown(text: string): void
+  /**
+   * Apply ONE text replacement as a single transaction: the first occurrence
+   * of `find` (searched near the `line`/`col` 1-based anchor first, then
+   * globally in the '\n'-joined document text) becomes `set.text`.
+   * Returns false (document untouched) when the target text is not found.
+   */
+  applyTextChange(input: { find: string; set: { text: string }; line?: number; col?: number }): boolean
+  focus(): void
+  blur(): void
+  /** The editor's own history — ⌘Z inside the editor stays editor-local. */
+  undo(): boolean
+  canUndo(): boolean
+  /** Select a ProseMirror position range (reveal/selection flows). */
+  selectRange(from: number, to?: number): void
+  /** Format-strip actions (POO-450 裁决 1: bold + heading level only). */
+  toggleBold(): boolean
+  setHeadingLevel(level: 1 | 2 | 3 | 0): boolean
+  isBoldActive(): boolean
+  /** 0 = body text (not a heading). */
+  activeHeadingLevel(): 0 | 1 | 2 | 3
+  /** Selection→anchor helper for the file editor surface. */
+  lineCol(): { line: number; col: number }
+}
+
+export const TiptapMarkdownEditor = React.forwardRef<TiptapMarkdownEditorHandle, TiptapMarkdownEditorProps>(
+  function TiptapMarkdownEditor({
+    content,
+    onUpdate,
+    placeholder = 'Write something...',
+    className,
+    editable = true,
+    markdownEngine = 'legacy',
+    onSelectionUpdate,
+    onEscape,
+  }, ref) {
   const onUpdateRef = React.useRef(onUpdate)
   onUpdateRef.current = onUpdate
+  const onSelectionUpdateRef = React.useRef(onSelectionUpdate)
+  onSelectionUpdateRef.current = onSelectionUpdate
+  const onEscapeRef = React.useRef(onEscape)
+  onEscapeRef.current = onEscape
 
   // Ref for the editor instance — used by the Mathematics onClick callback
   // which is created at extension-configure time (before useEditor returns).
@@ -230,24 +467,8 @@ export function TiptapMarkdownEditor({
 
   const extensions = React.useMemo(() => {
     const base = [
-      StarterKit.configure({
-        codeBlock: false,
-        heading: { levels: [1, 2, 3] },
-      }),
-      TaskList,
-      TaskItem.configure({
-        nested: true,
-      }),
-      tiptapCodeBlock.configure({
-        themes: { light: 'github-light', dark: 'github-dark' },
-      }),
-      MermaidBlock,
-      LatexBlock,
+      ...markdownCoreNodes(),
       Placeholder.configure({ placeholder }),
-      Image.configure({
-        inline: false,
-        allowBase64: true,
-      }),
       FileHandler.configure({
         onPaste: async (editor, files) => {
           if (!editable || files.length === 0) return
@@ -288,14 +509,7 @@ export function TiptapMarkdownEditor({
       ]
     }
 
-    return [
-      ...base,
-      LegacyMarkdown.configure({
-        html: false,
-        transformPastedText: true,
-        transformCopiedText: true,
-      }),
-    ]
+    return [...base, legacyMarkdownExtension()]
   }, [placeholder, useOfficialMarkdown])
 
   const initialContent = useOfficialMarkdown
@@ -310,6 +524,14 @@ export function TiptapMarkdownEditor({
     editorProps: {
       attributes: {
         class: 'tiptap-prose outline-none',
+      },
+      // POO-450 (U10): Escape is reported and NEVER consumed (return false) —
+      // the file editor surface blurs focus on it (退出编辑，不关宿主); ⌘Z
+      // keeps the editor's own history (the U9 file-level capture already
+      // steps aside for contentEditable targets).
+      handleKeyDown: (_view, event) => {
+        if (event.key === 'Escape') onEscapeRef.current?.()
+        return false
       },
       handlePaste: (_view, event) => {
         if (!editable) return false
@@ -350,7 +572,97 @@ export function TiptapMarkdownEditor({
         : getLegacyMarkdown(editor as { storage: { markdown?: { getMarkdown?: () => string } } })
       onUpdateRef.current?.(md)
     },
+    onSelectionUpdate: ({ editor }) => {
+      const handler = onSelectionUpdateRef.current
+      if (!handler) return
+      const { state } = editor
+      const { line, col } = lineColFromSelection(state)
+      const { from, to } = state.selection
+      const text = from === to
+        ? ''
+        : state.doc.textBetween(from, to, '\n', '')
+      handler({ line, col, text })
+    },
   }, [useOfficialMarkdown, extensions])
+
+  // POO-450 (U10): the imperative handle. The editor instance swaps when the
+  // engine/extensions memo changes; useImperativeHandle re-runs with it.
+  React.useImperativeHandle(ref, () => {
+    const live = (): ReturnType<typeof useEditor> | null => (editor && !editor.isDestroyed ? editor : null)
+    return {
+      getMarkdown(): string {
+        const e = live()
+        if (!e) return ''
+        return serializeEditorMarkdown(e as unknown as Parameters<typeof serializeEditorMarkdown>[0], useOfficialMarkdown)
+      },
+      setMarkdown(text: string): void {
+        const e = live()
+        if (!e) return
+        if (useOfficialMarkdown) {
+          e.commands.setContent(preprocessMarkdownForOfficial(text), { contentType: 'markdown' } as never)
+        } else {
+          e.commands.setContent(text)
+        }
+      },
+      applyTextChange(input: { find: string; set: { text: string }; line?: number; col?: number }): boolean {
+        const e = live()
+        if (!e) return false
+        return applyMarkdownTextChange(e as unknown as MinimalEditor, input, useOfficialMarkdown)
+      },
+      focus(): void {
+        live()?.commands.focus()
+      },
+      blur(): void {
+        const e = live()
+        if (!e) return
+        e.view.dom.blur()
+      },
+      undo(): boolean {
+        const e = live()
+        return e ? e.chain().focus().undo().run() : false
+      },
+      canUndo(): boolean {
+        const e = live()
+        return e ? e.can().undo() : false
+      },
+      selectRange(from: number, to?: number): void {
+        const e = live()
+        if (!e) return
+        if (to === undefined) {
+          e.chain().setTextSelection(from).run()
+        } else {
+          e.chain().setTextSelection({ from, to }).run()
+        }
+      },
+      toggleBold(): boolean {
+        const e = live()
+        return e ? e.chain().focus().toggleBold().run() : false
+      },
+      setHeadingLevel(level: 1 | 2 | 3 | 0): boolean {
+        const e = live()
+        if (!e) return false
+        return level === 0
+          ? e.chain().focus().setNode('paragraph').run()
+          : e.chain().focus().setNode('heading', { level }).run()
+      },
+      isBoldActive(): boolean {
+        const e = live()
+        return e ? e.isActive('bold') : false
+      },
+      activeHeadingLevel(): 0 | 1 | 2 | 3 {
+        const e = live()
+        if (!e) return 0
+        for (const level of [1, 2, 3] as const) {
+          if (e.isActive('heading', { level })) return level
+        }
+        return 0
+      },
+      lineCol(): { line: number; col: number } {
+        const e = live()
+        return e ? lineColFromSelection(e.state as unknown as Parameters<typeof lineColFromSelection>[0]) : { line: 1, col: 1 }
+      },
+    }
+  }, [editor, useOfficialMarkdown])
 
   // Keep editorRef in sync for the Mathematics onClick callback
   editorRef.current = editor
@@ -402,4 +714,4 @@ export function TiptapMarkdownEditor({
       {editor && editable && <TiptapBubbleMenus editor={editor} />}
     </div>
   )
-}
+})

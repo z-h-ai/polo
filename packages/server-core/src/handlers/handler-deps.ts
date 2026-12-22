@@ -63,6 +63,13 @@ export interface HandlerDeps<
    */
   managedSkillsRoot?: string
   /**
+   * POO-449 (U10): the legacy Office converter's product directory
+   * (`legacy-office-converted/` under the desktop's userData dir). Headless
+   * hosts and tests fall back to CONFIG_DIR. The renderer never names this
+   * directory — products land here and nowhere else.
+   */
+  legacyOfficeConvertedRoot?: string
+  /**
    * Host-owned session-ending hook invoked inside the trusted transition lock.
    * It must synchronously fence new and in-flight lifecycle result commits,
    * then return the promise for slow stop/cancel cleanup. The promise is awaited

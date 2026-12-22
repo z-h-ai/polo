@@ -121,6 +121,20 @@ export const RPC_CHANNELS = {
     // (validateFilePath → 100 MB cap → 20 s timeout → 2 M char cap). The only
     // NEW channel this card adds; runs LOCAL (local files, local converter).
     EXTRACT_DOCUMENT_TEXT: 'file:extract-document-text',
+    // POO-450 (U2): the right-sidebar file editor's write surface. BOTH are
+    // LOCAL_ONLY and funnel every write (self-save / AI edit / undo / restore
+    // / merge) through one trusted-side pipeline — per-file lock, rev check,
+    // local history, grant gate. Structured result unions, never throws with
+    // details (the context bridge strips them).
+    WRITE_TEXT: 'file:writeText',
+    EDIT: 'file:edit',
+    // POO-449 (U10 / UEV-12): legacy Office → modern format CONVERSION. The
+    // renderer hands over a LOCAL absolute source path ONLY — the output path,
+    // file name and directory are decided by the trusted server-core handler
+    // (products land under the app's userData `legacy-office-converted/`),
+    // so this is not a general renderer-write channel. Runs LOCAL (local
+    // files, local converters).
+    CONVERT_LEGACY_OFFICE: 'file:convert-legacy-office',
     OPEN_DIALOG: 'file:openDialog',
     READ_ATTACHMENT: 'file:readAttachment',
     READ_USER_ATTACHMENT: 'file:readUserAttachment',
@@ -586,6 +600,12 @@ export const RPC_CHANNELS = {
     // project folder (Agent `original:true` reads and the 「下载到本机」 menu
     // action share this channel). LOCAL_ONLY like the rest of the pc block.
     FETCH_PROJECT_FILE: 'pc:fetchProjectFile',
+    // POO-450 U3 (POL-403): the asset edit lease ("正在编辑" marker) — acquire
+    // / renew / release ride the device's trusted Admin session like every pc
+    // channel. The structured outcome (held / held-by-other / unavailable /
+    // forbidden / released) carries the backend's downgrade so the renderer
+    // never branches on HTTP codes. LOCAL_ONLY like the rest of the pc block.
+    EDIT_LEASE: 'pc:editLease',
   },
   // Enterprise Project Skills (POO-253): team-collaborative skills scoped to a
   // Project plus per-account personal enablement switches and chat draft events.

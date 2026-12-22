@@ -28,6 +28,19 @@ import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tool
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
+// POO-450 (U6): the file-editor session tools — per-turn named-file grant,
+// the tool facade, the file-edit target reminder builder and the courtesy
+// queue (deferred edits) runner.
+import {
+  buildFileEditTargetReminder,
+  createFileEditAtToolFacade,
+  clearFileEditTurnGrant,
+  registerFileEditTurnGrant,
+  runDeferredFileEditRetry,
+} from './file-edit-grant'
+import { startDeferredFileEditQueue } from '../file-edit/deferred-queue'
+import { changeSetByToolUseId } from '../file-edit/change-set-store'
+import { pcEditLease } from '../project-context/service'
 // POO-365: the session's own local project dir resolver (own territory for
 // the access-scope guard) and the session-lived folder memory type.
 // POO-375 (D2): the first-assignment notifier backfills RUNNING agents whose
@@ -101,7 +114,7 @@ import {
 import { matchSkillRead, type SkillReadTarget } from '@polo-ai/shared/agent/skill-read-match'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
-import { existsSync, unlinkSync } from 'fs'
+import { existsSync, realpathSync, unlinkSync } from 'fs'
 import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
@@ -867,6 +880,13 @@ async function getBrowserToolIconDataUrl(): Promise<string | undefined> {
   return browserToolIconDataUrlCache ?? undefined
 }
 
+/** POO-450 (U6): the fabricated RequestContext for the file-edit tool's
+ * server-side calls (project publish / edit lease), mirroring the
+ * project-context facade's pattern. */
+function facadeFileEditRequestContext(workspaceId: string): { clientId: string; workspaceId: string; webContentsId: number | null } {
+  return { clientId: 'session-tool-file-edit', workspaceId, webContentsId: null }
+}
+
 async function resolveToolDisplayMeta(
   toolName: string,
   toolInput: Record<string, unknown> | undefined,
@@ -1029,6 +1049,11 @@ async function resolveToolDisplayMeta(
     'NotebookEdit': 'Edit Notebook',
     'KillShell': 'Kill Shell',
     'TaskOutput': 'Task Output',
+    // POO-450 (U6): the file-editor session tools (same strings as the
+    // shared toolNames mirror — the prefixed MCP names resolve base-name
+    // entries there, these cover the bare Claude-adapter names).
+    'edit_file_at': 'Editing File',
+    'open_file_in_sidebar': 'Opening File',
   }
 
   const nativeDisplayName = nativeToolNames[toolName]
@@ -1477,6 +1502,9 @@ interface ManagedSession {
   /** POO-358: whether THIS turn carries the project context tools at all
    * (the write note only makes sense then). Runtime-only. */
   turnAllowProjectContext?: boolean
+  /** POO-450 (U6): THIS turn's file-editor tools verdict — consumed by the
+   * file-edit target reminder variant decision. Runtime-only. */
+  turnAllowFileEditAt?: boolean
   /** POO-293: this turn's skill directory index (project + space skills of
    *  the session's project), written by the canonicalSkills.load callback so
    *  the tool_start handler can tag skill reads. Runtime-only — never
@@ -1752,6 +1780,43 @@ export function computeProjectContextEligibility(
 ): boolean {
   if (!sessionProductSpaceId || sessionProductSpaceId !== activeProductSpaceId) return false
   return computeRequestUserInputEligibility(invocationSource, hidden, isMini, origin)
+}
+
+/**
+ * POO-450 (U6): per-turn eligibility for the file-editor session tools
+ * (`edit_file_at` / `open_file_in_sidebar`) — the WHOLE visibility matrix
+ * folds into this one pure verdict (interface B):
+ *
+ * - the same desktop/hidden/mini matrix as the other interactive-surface
+ *   tools — the file editor (selection, sidebar, result cards) is a desktop
+ *   surface; messaging/automation/headless/internal turns fail closed;
+ * - `safe` (plan) mode NEVER arms — plan mode does not write files;
+ * - `ask` mode arms ONLY when the send carries the user's named-file
+ *   authorization (`SendMessageOptions.fileEdit.target` — the user pointed
+ *   at a file in the sidebar);
+ * - `allow-all` arms;
+ * - a managers-policy project keeps non-admin members unarmed (the shared
+ *   per-project write probe rides in like the other project WRITE tools).
+ *
+ * VISIBILITY only: the facade re-judges the named-file grant and the
+ * location grant on every call.
+ */
+export function computeFileEditAtEligibility(params: {
+  invocationSource: InvocationSource | undefined
+  hidden: boolean | undefined
+  isMini: boolean | undefined
+  origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined
+  permissionMode: PermissionMode
+  /** The send carries `SendMessageOptions.fileEdit` (the named file). */
+  turnCarriesFileEditTarget: boolean
+  /** THIS turn's project write-probe verdict (probe failure reads writable). */
+  projectFilesWritable: boolean
+}): boolean {
+  if (!computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)) return false
+  if (params.permissionMode === 'safe') return false
+  if (params.permissionMode === 'ask' && !params.turnCarriesFileEditTarget) return false
+  if (!params.projectFilesWritable) return false
+  return true
 }
 
 /**
@@ -3733,6 +3798,137 @@ export class SessionManager implements ISessionManager {
    * tools fail closed everywhere.
    */
   private projectContextFacadeDeps: HandlerDeps<ISessionManager> | null = null
+  /**
+   * POO-450 (U6): the courtesy-queue retry loop is started lazily by the
+   * first facade construction and lives for the process (module-level
+   * timer inside deferred-queue). The runner closes over THIS manager.
+   */
+  private deferredFileEditQueueStarted = false
+
+  /**
+   * POO-450 (U6, mechanism 6) + review P1-6: the shared edit-lease acquire
+   * used by BOTH the live tool facade and the courtesy-queue retry —
+   * held-by-other → the caller waits; unavailable/forbidden DEGRADES to
+   * proceeding (UEE-34 — a lease we cannot see never blocks editing).
+   */
+  private async acquireProjectEditLeaseFor(
+    workspaceId: string,
+    project: { productSpaceId: string; projectId: string; assetId: string },
+  ): Promise<{ status: 'held' } | { status: 'held-by-other'; holderName?: string } | { status: 'proceed-anyway' }> {
+    const deps = this.projectContextFacadeDeps
+    if (!deps) return { status: 'proceed-anyway' }
+    try {
+      const result = await pcEditLease(deps, facadeFileEditRequestContext(workspaceId), {
+        workspaceId,
+        productSpaceId: project.productSpaceId,
+        projectId: project.projectId,
+        assetId: project.assetId,
+        op: 'acquire',
+      }) as { status?: string; lease?: unknown } | undefined
+      if (result?.status === 'held') return { status: 'held' }
+      if (result?.status === 'held-by-other') {
+        const lease = result.lease as { holderDisplayName?: unknown; holderDeviceName?: unknown } | null | undefined
+        const holderName = typeof lease?.holderDisplayName === 'string' && lease.holderDisplayName.length > 0
+          ? lease.holderDisplayName
+          : typeof lease?.holderDeviceName === 'string' && lease.holderDeviceName.length > 0
+            ? lease.holderDeviceName
+            : undefined
+        return { status: 'held-by-other', ...(holderName !== undefined ? { holderName } : {}) }
+      }
+      return { status: 'proceed-anyway' }
+    } catch {
+      return { status: 'proceed-anyway' }
+    }
+  }
+
+  /**
+   * POO-450 (U6, mechanism 6): start the 60s retry loop for deferred
+   * (courtesy) file edits — idempotent. The retry re-runs the U4/U2
+   * dispatcher WITHOUT a baseRev (拉最新 revision 后重跑); the queue owns
+   * the 2h patience and the appliedAfterWait / lease-timeout emissions.
+   * Review P1-6: the retry now ALSO re-acquires the lease (held-by-other
+   * keeps waiting), re-checks safe mode + the managers-policy verdict, and
+   * resolves the session's project local dir like the live path.
+   */
+  private ensureDeferredFileEditQueueStarted(): void {
+    if (this.deferredFileEditQueueStarted) return
+    this.deferredFileEditQueueStarted = true
+    startDeferredFileEditQueue({
+      retry: async (entry) => {
+        const managed = this.sessions.get(entry.sessionId)
+        if (!managed) {
+          // The asking session is gone — nothing to apply into, nothing to
+          // answer on: drop quietly (the conversation record already holds
+          // the assistant's deferred answer).
+          return { status: 'failed', reason: 'session-gone' }
+        }
+        let projectLocalDir: string | undefined
+        try {
+          projectLocalDir = (await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)) ?? undefined
+        } catch {
+          projectLocalDir = undefined
+        }
+        return await runDeferredFileEditRetry({
+          deps: this.projectContextFacadeDeps!,
+          pipelineContext: {
+            workspaceId: entry.workspaceId,
+            sessionDir: this.sessionDirFor(managed),
+            ...(managed.workingDirectory ? { workingDirectory: managed.workingDirectory } : {}),
+            sessionPermissionMode: managed.permissionMode ?? 'allow-all',
+            sessionId: managed.id,
+            ...(projectLocalDir !== undefined ? { projectLocalDir } : {}),
+          },
+          requestContext: facadeFileEditRequestContext(entry.workspaceId),
+          entry,
+          acquireEditLease: ({ productSpaceId, projectId, assetId }) =>
+            this.acquireProjectEditLeaseFor(entry.workspaceId, { productSpaceId, projectId, assetId }),
+          projectFilesWritable: managed.turnProjectFilesWritable !== false,
+          // R5 H4 (G4-b): the retry's fire-and-forget publish reports its
+          // settled outcome back to the renderer as a pure receipt (status
+          // 'applied' reused, no card payload) — same transient-channel
+          // discipline as the queue's own emit below (sessions may already
+          // be gone; address by the QUEUED workspace id).
+          emitPublishReceipt: (receipt) => {
+            this.sendEvent({
+              type: 'file_edit_result',
+              sessionId: entry.sessionId,
+              toolUseId: receipt.toolUseId,
+              path: receipt.path,
+              status: 'applied',
+              publishOutcome: receipt.publishOutcome,
+              // R7 H4: the published bytes' checksum — the renderer's receipt
+              // gate (writtenRev === publishedChecksumSha256).
+              ...(receipt.publishedChecksumSha256 ? { publishedChecksumSha256: receipt.publishedChecksumSha256 } : {}),
+            }, entry.workspaceId)
+          },
+          logger: {
+            warn: (...args: unknown[]) => this.projectContextFacadeDeps!.platform.logger.warn?.(...args),
+            error: (...args: unknown[]) => this.projectContextFacadeDeps!.platform.logger.error?.(...args),
+          },
+        })
+      },
+      emit: (entry, outcome) => {
+        // The queue emits for sessions that may already be gone; address by
+        // the QUEUED workspace id (the event sink fans out per workspace).
+        this.sendEvent({
+          type: 'file_edit_result',
+          sessionId: entry.sessionId,
+          toolUseId: entry.toolUseId,
+          path: entry.realPath,
+          status: outcome.status,
+          ...(outcome.status === 'blocked' || outcome.status === 'failed' ? { reason: outcome.reason } : {}),
+          ...(outcome.status === 'applied' || outcome.status === 'partial' || outcome.status === 'nothing-to-do'
+            ? { changes: outcome.changes, notDone: outcome.notDone, rev: outcome.rev }
+            : {}),
+          ...(outcome.status === 'deferred' ? { heldBy: outcome.heldBy } : {}),
+          ...(entry.note !== undefined ? { note: entry.note } : {}),
+          ...(entry.needsReply !== undefined ? { needsReply: entry.needsReply } : {}),
+          ...(outcome.appliedAfterWait ? { appliedAfterWait: true } : {}),
+          ...(('forkedPath' in outcome && outcome.forkedPath !== undefined) ? { forkedPath: outcome.forkedPath } : {}),
+        }, entry.workspaceId)
+      },
+    })
+  }
 
   setEventSink(sink: EventSink): void {
     this.eventSink = sink
@@ -8652,6 +8848,59 @@ export class SessionManager implements ISessionManager {
               }),
           }
           : {}),
+        // POO-450 (U6): the file-edit facade factory + the two transient
+        // event seams (file_edit_result / open_file_in_sidebar). Same
+        // live-session guard and workspace addressing as the POO-332 seams —
+        // both events are TRANSIENT (never persisted, never in the tab
+        // protocol whitelist). The whole U6 SessionManager wiring is THIS
+        // BLOCK plus the eligibility/grant/reminder/turn-stamp sites.
+        ...(this.projectContextFacadeDeps
+          ? {
+            getFileEditAt: (): import('@polo-ai/session-tools-core').FileEditAtFacade | null => {
+              // Start the courtesy-queue retry loop once (idempotent).
+              this.ensureDeferredFileEditQueueStarted()
+              return createFileEditAtToolFacade({
+                deps: this.projectContextFacadeDeps!,
+                sessionId: managed.id,
+                workspaceId: managed.workspace.id,
+                resolveTurnContext: () => ({
+                  ...(managed.workingDirectory ? { workingDirectory: managed.workingDirectory } : {}),
+                  sessionDir: this.sessionDirFor(managed),
+                  permissionMode: managed.permissionMode ?? 'allow-all',
+                  projectFilesWritable: managed.turnProjectFilesWritable !== false,
+                  turnGeneration: managed.processingGeneration,
+                }),
+                // POO-450 review P0: the session's own project local copy
+                // dir is OWN TERRITORY for the write scope — without it the
+                // pipeline refused every project-file edit outright.
+                resolveProjectLocalDir: () => resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId),
+                emitFileEditEvent: (event) => {
+                  if (this.sessions.get(managed.id) !== managed) return
+                  this.sendEvent({
+                    type: 'file_edit_result',
+                    sessionId: managed.id,
+                    ...event,
+                  }, managed.workspace.id)
+                },
+                emitOpenFileInSidebar: (event) => {
+                  if (this.sessions.get(managed.id) !== managed) return
+                  this.sendEvent({
+                    type: 'open_file_in_sidebar',
+                    sessionId: managed.id,
+                    ...event,
+                  }, managed.workspace.id)
+                },
+                // POO-450 (U6, mechanism 6): the edit-lease acquire for
+                // project files rides the U3 client. held-by-other → the
+                // tool answers `deferred(heldBy)` and the courtesy queue
+                // takes over; unavailable/forbidden DEGRADES to proceeding
+                // (UEE-34 — a lease we cannot see never blocks editing).
+                acquireEditLease: ({ productSpaceId, projectId, assetId }) =>
+                  this.acquireProjectEditLeaseFor(managed.workspace.id, { productSpaceId, projectId, assetId }),
+              })
+            },
+          }
+          : {}),
         getRecoveryMessages,
         getBranchFallbackMessages,
         getBranchSeedMessages,
@@ -11980,6 +12229,9 @@ export class SessionManager implements ISessionManager {
         badges: options?.badges,
         // POO-135: picked web element snapshots, same first-persistence rule.
         elementReferences: options?.elementReferences,
+        // POO-450 (U6): file-selection reference snapshots, persisted verbatim
+        // (point-in-time; the file-edit target reminder is NOT persisted).
+        fileSelectionReferences: options?.fileSelectionReferences,
         ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
       }
       managed.messages.push(userMessage)
@@ -12694,6 +12946,9 @@ export class SessionManager implements ISessionManager {
             badges: options?.badges,  // Include content badges (sources, skills with embedded icons)
             // POO-135: picked web element snapshots (queue replays included).
             elementReferences: options?.elementReferences,
+            // POO-450 (U6): file-selection reference snapshots, persisted
+            // verbatim (point-in-time; the reminder block never persists).
+            fileSelectionReferences: options?.fileSelectionReferences,
             ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
           managed.messages.push(userMessage)
@@ -13166,10 +13421,49 @@ export class SessionManager implements ISessionManager {
       if (agent.projectFilesWritable !== projectFilesWritableNow) {
         agent.projectFilesWritable = projectFilesWritableNow
       }
-      // The effectiveMessage assembly point reads THIS turn's verdict from
-      // the managed session (different closure, same turn).
-      managed.turnProjectFilesWritable = projectFilesWritableNow
-      managed.turnAllowProjectContext = allowProjectContextNow
+      // POO-450 (U6): the file-editor tools' per-turn verdict — the whole
+      // matrix (mode × named-file authorization × project write policy)
+      // folds into one flag, computed with the projectFilesWritable probe
+      // verdict from just above. A send carrying `fileEdit` ALSO registers
+      // the per-turn named-file grant (realpath + project identity, bound to
+      // THIS turn's generation); the answer to a needsReply card re-carries
+      // the same target and re-registers (续上). A turn without a target
+      // clears any stale grant.
+      const fileEditSend = options?.fileEdit
+      const allowFileEditAtNow = computeFileEditAtEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        origin: managed.origin,
+        permissionMode: managed.permissionMode ?? 'allow-all',
+        turnCarriesFileEditTarget: fileEditSend !== undefined,
+        projectFilesWritable: projectFilesWritableNow,
+      })
+      if (agent.allowFileEditAt !== allowFileEditAtNow) {
+        agent.allowFileEditAt = allowFileEditAtNow
+      }
+      managed.turnAllowFileEditAt = allowFileEditAtNow
+      if (fileEditSend) {
+        if (allowFileEditAtNow) {
+          let namedRealPath = fileEditSend.target.path
+          try {
+            namedRealPath = realpathSync.native(fileEditSend.target.path)
+          } catch {
+            // Missing file: keep the raw path — the facade's named-file
+            // check answers `not_the_named_file` (or the pipeline refuses
+            // `missing`), never a silent pass.
+          }
+          registerFileEditTurnGrant(managed.id, {
+            realPath: namedRealPath,
+            ...(fileEditSend.target.project ? { project: fileEditSend.target.project } : {}),
+            turnGeneration: managed.processingGeneration,
+            ...(fileEditSend.forkOnWrite ? { forkOnWrite: true } : {}),
+          })
+          sessionLog.info(`FILE_EDIT_TARGET registered for session ${sessionId} (generation ${managed.processingGeneration})`)
+        }
+      } else {
+        clearFileEditTurnGrant(managed.id)
+      }
 
       // Always set all sources for context (even if none are enabled), including built-ins
       // POO-205 C7b (P1-5): an enterprise session gets an EMPTY context list —
@@ -13319,6 +13613,25 @@ export class SessionManager implements ISessionManager {
       if (projectWriteNotice) {
         effectiveMessage = `${effectiveMessage}\n\n${projectWriteNotice}`
         sessionLog.info('PC_WRITE_RESTRICTED_NOTICE injected')
+      }
+
+      // POO-450 (U6, interface C): the one-shot file-edit target reminder
+      // block — the target file, the selected position (JSON), the selected
+      // text and the four rules (the plan-mode variant in safe mode). It is
+      // NEVER persisted: the user message record carries only
+      // `fileSelectionReferences`; this block rides the model input only and
+      // a test pins that (the message record has no file-edit target).
+      const fileEditSendOptions = options?.fileEdit
+      if (fileEditSendOptions) {
+        const permissionModeNow = managed.permissionMode ?? 'allow-all'
+        const fileEditReminder = buildFileEditTargetReminder({
+          target: fileEditSendOptions.target,
+          ...(fileEditSendOptions.forkOnWrite ? { forkOnWrite: true } : {}),
+          ...(options?.fileSelectionReferences ? { fileSelectionReferences: options.fileSelectionReferences } : {}),
+          permissionMode: permissionModeNow,
+        })
+        effectiveMessage = `${effectiveMessage}\n\n${fileEditReminder}`
+        sessionLog.info(`FILE_EDIT_TARGET_INJECT bytes=${Buffer.byteLength(fileEditReminder, 'utf-8')} planMode=${permissionModeNow === 'safe'}`)
       }
 
       const messageBackendContext = resolveBackendContext({
@@ -18824,6 +19137,15 @@ export class SessionManager implements ISessionManager {
         // POO-379 also infers the compact host-tool failure JSON shape.
         const inferredError = inferToolResultError(event.isError, storedResult)
 
+        // POO-450 (U6): the tool row's 处数 — the applied-change count rides
+        // the toolDisplayMeta once the result lands (the change-set store is
+        // the authority; a deferred/blocked call recorded nothing).
+        let fileEditCount: number | undefined
+        if (toolName === 'edit_file_at') {
+          const changeSet = changeSetByToolUseId(event.toolUseId)
+          if (changeSet && changeSet.records.length > 0) fileEditCount = changeSet.records.length
+        }
+
         // Update existing tool message (created on tool_start) instead of creating new one
         const existingToolMsg = managed.messages.find(m => m.toolUseId === event.toolUseId)
         // Track if already completed to avoid sending duplicate events
@@ -18839,6 +19161,16 @@ export class SessionManager implements ISessionManager {
           existingToolMsg.toolResult = storedResult
           existingToolMsg.toolStatus = inferredError ? 'error' : 'completed'
           existingToolMsg.isError = inferredError
+          // POO-450 (U6): the 处数 field (renderer reads it when it lands the
+          // tool row; TurnCard rendering itself is unchanged).
+          if (fileEditCount !== undefined) {
+            existingToolMsg.toolDisplayMeta = {
+              ...(existingToolMsg.toolDisplayMeta ?? {}),
+              displayName: existingToolMsg.toolDisplayMeta?.displayName ?? 'Editing File',
+              category: 'native',
+              fileEditCount,
+            }
+          }
           // If message doesn't have parent set, use event's parentToolUseId
           if (!existingToolMsg.parentToolUseId && event.parentToolUseId) {
             existingToolMsg.parentToolUseId = event.parentToolUseId
@@ -18866,7 +19198,9 @@ export class SessionManager implements ISessionManager {
             toolUseId: event.toolUseId,
             toolResult: storedResult,
             toolStatus: inferredError ? 'error' : 'completed',
-            toolDisplayMeta: fallbackToolDisplayMeta,
+            toolDisplayMeta: fallbackToolDisplayMeta
+              ? { ...fallbackToolDisplayMeta, ...(fileEditCount !== undefined ? { fileEditCount } : {}) }
+              : (fileEditCount !== undefined ? { displayName: 'Editing File', category: 'native', fileEditCount } : undefined),
             parentToolUseId,
             isError: inferredError,
           }

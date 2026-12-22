@@ -25,6 +25,9 @@ export function FabNewChat({ onClick, className }: FabNewChatProps) {
   return createPortal(
     <button
       type="button"
+      // POO-449 U1: the FAB is a BY-DESIGN body-level portal (compact-layout
+      // only) — the audit's permanent allowlist, not a registry layer.
+      data-body-layer-persistent="true"
       onClick={onClick}
       aria-label={t("menu.newChat")}
       className={cn(

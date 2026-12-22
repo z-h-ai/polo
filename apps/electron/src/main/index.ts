@@ -1196,7 +1196,7 @@ app.whenReady().then(async () => {
               pairingMode: 'qr',
             },
           })
-          return {
+          return (fileEditPublishDeps = {
             desktopManagedCli: true,
             sessionManager: sm,
             sessionStorage: sm.sessionStorage,
@@ -1204,6 +1204,10 @@ app.whenReady().then(async () => {
             // POO-106 S1: managed-skill enablement lives under the desktop
             // userData dir, scoped per account × local workspace.
             managedSkillsRoot: join(app.getPath('userData'), 'managed-skills'),
+            // POO-449 (U10): legacy Office conversion products land under the
+            // desktop's userData dir — never beside the source file, so user
+            // and project folders stay unpolluted.
+            legacyOfficeConvertedRoot: join(app.getPath('userData'), 'legacy-office-converted'),
             windowManager: windowManager ?? undefined,
             browserPaneManager: browserPaneManager ?? undefined,
             browserAreaManager: browserAreaManager ?? undefined,
@@ -1315,7 +1319,7 @@ app.whenReady().then(async () => {
               if (result.canceled || !result.filePath) return null
               return result.filePath
             },
-          }
+          })
         },
         // Headless: register only core handlers (no GUI handlers for browser, settings, etc.)
         // GUI: register all handlers (core + GUI)
@@ -1869,6 +1873,11 @@ app.on('window-all-closed', () => {
 
 const beforeQuitCleanup = new BeforeQuitCleanupCoordinator()
 
+// POO-450 (U13): the handler deps the before-quit journal drain runs with —
+// captured when createHandlerDeps builds them (the only place they exist
+// before the RPC server takes ownership). Null until bootstrap completes.
+let fileEditPublishDeps: HandlerDeps | null = null
+
 /**
  * POO-469 B1: rebuild the main window from the saved window state (last
  * focused workspace, else the first one). Shared by the macOS 'activate'
@@ -1975,6 +1984,24 @@ app.on('before-quit', (event) => {
   const attempt = beforeQuitCleanup.begin(event, async () => {
     // Ensure Cmd+Q/app quit bypasses layered window close interception (Cmd+W behavior).
     windowManager?.setAppQuitting(true)
+
+    // POO-450 (U13 退出冲洗): drain the pending-upload journal — bounded at
+    // 3s. The renderers' pagehide flush enqueues (and may finish) their own
+    // publishes; this covers journaled entries (network-failed uploads, a
+    // quit that cut a renderer flush short). Never cancels the quit — the
+    // journal's 启动补传 retries whatever is left.
+    if (fileEditPublishDeps) {
+      try {
+        const { flushPendingUploadsBeforeQuit } = await import('@polo-ai/server-core/file-edit/project-sync')
+        const drained = await flushPendingUploadsBeforeQuit({
+          deps: fileEditPublishDeps,
+          ctx: { clientId: 'main-before-quit', workspaceId: null, webContentsId: null },
+        }, 3_000)
+        mainLog.info('[file-edit] before-quit journal drain', drained)
+      } catch (error) {
+        mainLog.warn('[file-edit] before-quit journal drain failed:', error)
+      }
+    }
 
     if (windowManager) {
       const windows = windowManager.getWindowStates()

@@ -23,17 +23,63 @@
  * straight to the text version (rule: 大 Excel 直接文字版).
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   XlsxViewer,
   setWasmSource,
   useXlsxViewerController,
+  type XlsxCellStyleContext,
   type XlsxViewerController,
 } from '@extend-ai/react-xlsx'
 import wasmUrl from '@extend-ai/react-xlsx/duke_sheets_wasm_bg.wasm?url'
 import { installLinkGuard, safeDocumentLink } from './office-link-guard'
+import { truncateFileSelectionText, useOptionalFileEditorViewerContext } from '../file-editor'
 import { cn } from '../../lib/utils'
 import type { OfficeContentProps } from './OfficePreview'
+
+/** The selection text cap in CELLS (plan 机制 2: text = 各格显示值 ≤50 格). */
+const XLSX_SELECTION_MAX_CELLS = 50
+
+/* ── POO-450 U9: the assistant-change highlight (mechanism 6) ──────────────
+ * The canvas grid exposes no per-cell DOM — the marks go through the viewer's
+ * `getCellStyle` (pale yellow on the changed cells of the ACTIVE sheet) and
+ * the reveal rides the controller's `setActiveTabIndex + selectRange` (plan
+ * 机制 2's jump recipe). Canvas styles cannot transition — when the shared
+ * fade-out starts the marks drop at once (the card itself still fades). */
+
+/** A1 / A1:C5 → 0-based cell range; null on garbage. */
+export function parseXlsxRangeText(rangeText: string): { start: { row: number; col: number }; end: { row: number; col: number } } | null {
+  const match = /^\$?([A-Z]{1,3})\$?(\d{1,7})(?::\$?([A-Z]{1,3})\$?(\d{1,7}))?$/i.exec(rangeText.trim())
+  if (!match) return null
+  const columnOf = (letters: string): number => {
+    let col = 0
+    for (const char of letters.toUpperCase()) col = col * 26 + (char.charCodeAt(0) - 64)
+    return col - 1
+  }
+  const startCol = columnOf(match[1]!)
+  const startRow = Number(match[2]) - 1
+  const endCol = match[3] ? columnOf(match[3]) : startCol
+  const endRow = match[4] ? Number(match[4]) - 1 : startRow
+  if (startRow < 0 || startCol < 0 || endRow < startRow || endCol < startCol) return null
+  return { start: { row: startRow, col: startCol }, end: { row: endRow, col: endCol } }
+}
+
+/** The cell keys (row:col) a highlight batch marks on the given sheet. */
+export function xlsxHighlightCellKeys(
+  records: readonly import('@polo-ai/shared/protocol').FileEditChangeRecord[],
+  sheetName: string,
+): Set<string> {
+  const keys = new Set<string>()
+  for (const record of records) {
+    if (record.anchor.kind !== 'xlsx' || record.anchor.sheetName !== sheetName) continue
+    const range = parseXlsxRangeText(record.anchor.range)
+    if (!range) continue
+    for (let row = range.start.row; row <= range.end.row; row++) {
+      for (let col = range.start.col; col <= range.end.col; col++) keys.add(`${row}:${col}`)
+    }
+  }
+  return keys
+}
 
 let engineReady: Promise<void> | null = null
 
@@ -143,6 +189,17 @@ function XlsxDocumentView({ bytes, fileName, isDark, onOpenLink, onReady, onFail
   callbacks.current = { onOpenLink, onReady, onFailed }
   const readyRef = useRef(false)
 
+  // ── POO-450 U8: the selection adapter (opt-in) ──────────────────────────
+  // The library has no onSelectionChange callback — the adapter WATCHES
+  // `selectedRangeAddress` / `activeTabIndex` / `revision` through effects
+  // and reduces the parsed `selection` range to a FileSelection (text =
+  // each cell's display value, ≤50 cells). Without a FileEditorHost above
+  // this stays inert — zero extra DOM (UEE-33).
+  const editorContext = useOptionalFileEditorViewerContext()
+  const selectionEnabled = !!editorContext && editorContext.selectionAllowed
+  const editorContextRef = useRef(editorContext)
+  editorContextRef.current = editorContext
+
   // U4 review (P0): the buffer identity MUST be stable across renders —
   // react-xlsx's load effect keys on `file`, so a fresh ArrayBuffer per
   // render re-ran the effect forever (699 Workers in 4 s, never ready, no
@@ -182,6 +239,101 @@ function XlsxDocumentView({ bytes, fileName, isDark, onOpenLink, onReady, onFail
     return root ? installLinkGuard(root, (url) => callbacks.current.onOpenLink(url)) : undefined
   }, [])
 
+  // ── POO-450 U8: watch the controller's selection (mechanism 2) ──────────
+  // Deselecting the grid (null) clears the live selection — 无选区、无输入框.
+  // The canvas exposes no per-cell DOM, so the anchor hint is the grid
+  // element itself; the card clamps into the file area.
+  useEffect(() => {
+    const editor = editorContextRef.current
+    if (!selectionEnabled || !editor) return
+    const range = controller.selection
+    if (!range || !controller.selectedRangeAddress) {
+      editor.clearSelection()
+      return
+    }
+    const sheetName = controller.activeTab?.name ?? controller.tabs[controller.activeTabIndex]?.name ?? ''
+    const cells: string[] = []
+    const total = (range.end.row - range.start.row + 1) * (range.end.col - range.start.col + 1)
+    const cap = Math.min(XLSX_SELECTION_MAX_CELLS, total)
+    outer: for (let row = range.start.row; row <= range.end.row; row++) {
+      for (let col = range.start.col; col <= range.end.col; col++) {
+        const display = controller.getCellDisplayValue({ row, col })
+        cells.push(display)
+        if (cells.length >= cap) break outer
+      }
+    }
+    const clipped = truncateFileSelectionText(cells.join('\n'))
+    // Re-render loop guard: a controller identity change with the SAME
+    // selection (this effect's own setSelection re-renders the viewer) must
+    // not re-emit and bump the selection version forever.
+    const previous = editor.currentSelection
+    if (
+      previous
+      && previous.format === 'xlsx'
+      && previous.anchor.kind === 'xlsx'
+      && previous.anchor.range === controller.selectedRangeAddress
+      && previous.anchor.sheetName === sheetName
+      && previous.text === clipped.text
+      && !clipped.truncated === !previous.truncated
+    ) return
+    editor.setSelection({
+      realPath: editor.realPath,
+      fileName: editor.fileName,
+      format: 'xlsx',
+      anchor: { kind: 'xlsx', sheetName, range: controller.selectedRangeAddress },
+      text: clipped.text,
+      truncated: clipped.truncated,
+      locate: { sheet: sheetName, range: controller.selectedRangeAddress },
+    }, { element: rootRef.current?.querySelector('canvas') ?? rootRef.current, rect: null })
+    // The library mutates `selection` in place on interactions; watching the
+    // address + revision + tab re-runs this reduction.
+  }, [controller, selectionEnabled])
+
+  // Adapter teardown — the file fell back / swapped / unmounted.
+  useEffect(() => {
+    if (!selectionEnabled) return
+    return () => { editorContextRef.current?.clearSelection() }
+  }, [selectionEnabled])
+
+  // ── POO-450 U9: the assistant-change highlight + reveal ─────────────────
+  const changeHighlight = editorContext?.changeHighlight ?? null
+  const [highlightKeys, setHighlightKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const activeSheetName = controller.activeTab?.name ?? controller.tabs[controller.activeTabIndex]?.name ?? ''
+
+  useEffect(() => {
+    if (!changeHighlight || changeHighlight.records.length === 0 || changeHighlight.fading) {
+      setHighlightKeys((current) => (current.size === 0 ? current : new Set()))
+      return
+    }
+    const keys = xlsxHighlightCellKeys(changeHighlight.records, activeSheetName)
+    setHighlightKeys((current) => {
+      if (current.size === keys.size && [...keys].every((key) => current.has(key))) return current
+      return keys
+    })
+  }, [changeHighlight, activeSheetName])
+
+  // Reveal: switch to the record's sheet and select its range.
+  const revealedRef = useRef<string>('')
+  useEffect(() => {
+    if (!changeHighlight || changeHighlight.records.length === 0) return
+    const active = changeHighlight.records[changeHighlight.activeIndex]
+    if (!active || active.anchor.kind !== 'xlsx') return
+    const signature = `${changeHighlight.seq}:${changeHighlight.activeIndex}:${active.id}`
+    if (revealedRef.current === signature) return
+    revealedRef.current = signature
+    const target = active.anchor
+    const tabIndex = controller.tabs.findIndex((tab) => tab.name === target.sheetName)
+    if (tabIndex >= 0 && tabIndex !== controller.activeTabIndex) controller.setActiveTabIndex(tabIndex)
+    const range = parseXlsxRangeText(target.range)
+    if (range) controller.selectRange(range)
+  }, [changeHighlight, controller])
+
+  const getCellStyle = useCallback((context: XlsxCellStyleContext) => {
+    if (highlightKeys.size === 0) return null
+    if (!highlightKeys.has(`${context.cell.row}:${context.cell.col}`)) return null
+    return { backgroundColor: 'rgba(250, 204, 21, 0.35)' }
+  }, [highlightKeys])
+
   const handleOpenLink = (href: string) => {
     const safe = safeDocumentLink(href)
     if (!safe) return
@@ -204,6 +356,7 @@ function XlsxDocumentView({ bytes, fileName, isDark, onOpenLink, onReady, onFail
           rounded={false}
           showDefaultToolbar={false}
           toolbar={(toolbarController: XlsxViewerController) => <SheetTabs controller={toolbarController} />}
+          getCellStyle={getCellStyle}
           onOpenLink={handleOpenLink}
           loadingState={
             <div

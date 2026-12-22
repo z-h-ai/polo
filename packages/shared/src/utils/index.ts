@@ -5,6 +5,7 @@ export * from './files.ts';
 // itself is not part of the `export *` barrel).
 export { formatBytes } from './format-bytes.ts';
 export * from './markdown-link-target.ts';
+export * from './merge-three-way.ts';
 export * from './open-url.ts';
 export * from './url-safety.ts';
 export * from './cli-icon-resolver.ts';

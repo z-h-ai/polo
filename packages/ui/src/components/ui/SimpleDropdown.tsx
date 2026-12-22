@@ -2,6 +2,7 @@ import * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as ReactDOM from 'react-dom'
 import { cn } from '../../lib/utils'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 
 /**
  * SimpleDropdown - A lightweight dropdown menu without external dependencies
@@ -225,6 +226,12 @@ export function SimpleDropdown({
   const handleClose = useCallback(() => {
     setIsOpenWithCallback(false)
   }, [setIsOpenWithCallback])
+
+  // POO-449 U1: the open menu is ONE owner-dismissable body layer — when the
+  // polo surface deactivates, the owner closes it through this registration
+  // (the same handleClose the click-outside/Esc paths run). Outside the polo
+  // scope provider this is a null-scope registration the owner never touches.
+  useRegisterBodyLayer(isOpen, handleClose, 'SimpleDropdown')
 
   /** The trigger element the keyboard opened the menu from (focus returns there on Esc). */
   const focusTrigger = useCallback(() => {

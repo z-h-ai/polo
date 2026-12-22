@@ -276,6 +276,14 @@ export interface CoreBackendConfig {
    */
   getProjectContext?: () => import('@polo-ai/session-tools-core').ProjectContextFacade | null;
 
+  /**
+   * POO-450 (U6): per-call re-authorized file-edit facade factory, injected
+   * by the session layer (same discipline as getProjectContext — server-core
+   * owns the judgments; shared backends only see this factory). Null/absent =
+   * the edit_file_at / open_file_in_sidebar handlers fail closed.
+   */
+  getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
+
   /** Workspace configuration */
   workspace: Workspace;
 
@@ -923,6 +931,15 @@ export interface AgentBackend {
    * probe-failure path answers true (the admin re-judges every call).
    */
   projectFilesWritable: boolean;
+
+  /**
+   * POO-450 (U6): per-turn capability flag — whether this turn may use the
+   * file-editor session tools (`edit_file_at` / `open_file_in_sidebar`).
+   * The SessionManager folds the whole visibility matrix (permission mode ×
+   * named-file authorization × project write policy) into this one flag at
+   * the eligibility boundary; the facade re-judges the grant per call.
+   */
+  allowFileEditAt: boolean;
 
   /**
    * Agent-native LLM query (also the call_llm transport). POO-134 uses it with

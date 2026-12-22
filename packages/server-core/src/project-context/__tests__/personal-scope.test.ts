@@ -291,14 +291,17 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
       // POO-332 chatTransfer 控制通道：sessionId + 不透明 id（ChatTransferControlInputSchema）。
       [RPC_CHANNELS.chatTransfer.CANCEL]: { sessionId: 'sess-x', transferId: 'trf-1' },
       [RPC_CHANNELS.chatTransfer.RETRY]: { sessionId: 'sess-x', transferId: 'trf-1' },
+      // POO-450 U3：编辑租约命令（acquire / renew / release 共用一条通道）。
+      [RPC_CHANNELS.projectContext.EDIT_LEASE]: { assetId: 'asset-1', op: 'acquire' },
     }
 
     // POO-332（2026-12-11）把 chatTransfer 的 cancel / retry 两个控制通道挂进本模块
     // （外加应用提问链路的 upload_confirm / file_conflict 两个提问通道），钉数随之
     // 34 → 36；POO-385（2026-12-15）把上传引擎的 prepare / cancel 两个通道挂进本
-    // 模块，钉数随之 36 → 38。钉数的作用就是逼着改动 consciously 更新（本次连载
+    // 模块，钉数随之 36 → 38；POO-450 U3（2026-12-21）把编辑租约 pc:editLease 挂进
+    // 本模块，钉数随之 38 → 39。钉数的作用就是逼着改动 consciously 更新（本次连载
     // 荷样例一并补齐）。
-    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(38)
+    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(39)
     for (const channel of PROJECT_CONTEXT_HANDLED_CHANNELS) {
       expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
     }

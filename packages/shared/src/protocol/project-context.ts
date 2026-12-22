@@ -10,6 +10,7 @@ import {
   PcCapabilitiesResponseSchema,
   PcCreateEntryInputSchema,
   PcDeleteEntryInputSchema,
+  PcEditLeaseDtoSchema,
   PcEntryRevisionInputSchema,
   PcReadPageResponseSchema,
   PcReadResponseSchema,
@@ -119,8 +120,60 @@ export type PcListAssetsInput = z.output<typeof PcListAssetsInputSchema>
 
 export const PcGetAssetInputSchema = PcIpcAssetScopeSchema.extend({
   assetId: PcAssetIdSchema,
+  /**
+   * POO-450 U3 (POL-403): `true` rides the admin's optional `includeEditLease`
+   * query parameter — the response asset gains its `editLease` key (present
+   * only when the parameter rode the request; null = no valid marker). Without
+   * the key the frozen old shape is requested key-for-key (PEL-08).
+   */
+  includeEditLease: z.literal(true).optional(),
 }).strict()
 export type PcGetAssetInput = z.output<typeof PcGetAssetInputSchema>
+
+/* ------------------------------------------------------------------ */
+/* POO-450 U3 — the asset edit lease ("正在编辑") channel               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * POO-450 U3 (POL-403): acquire / renew / release the asset's edit lease.
+ * The op picks the admin command; the outcome rides the STRUCTURED result
+ * below — never a throw with details (the Electron context bridge strips
+ * them), so the renderer can always branch on the downgrade without touching
+ * HTTP codes.
+ */
+export const PcEditLeaseInputSchema = PcIpcAssetScopeSchema.extend({
+  assetId: PcAssetIdSchema,
+  op: z.enum(['acquire', 'renew', 'release']),
+}).strict()
+export type PcEditLeaseInput = z.output<typeof PcEditLeaseInputSchema>
+
+/**
+ * POO-450 U3 (POL-403) — the edit lease outcome (Plan interface E). The lease
+ * DTO is the GENERATED contract's `PcEditLeaseDtoSchema` (re-exported above):
+ * `lease` is null when a valid holder blocked the call but the 409 annex was
+ * missing or off-contract (the renderer then shows a generic "someone is
+ * editing"). `unavailable` means the backend lease feature cannot be reached
+ * at all — the renderer must keep editing allowed (UEE-34) and reuse its last
+ * known state. `release` answers `{ released }` (idempotent false when
+ * nothing of ours was held).
+ */
+export const PcEditLeaseResultSchema = z.union([
+  z.object({
+    status: z.literal('held'),
+    lease: PcEditLeaseDtoSchema.nullable(),
+  }).strict(),
+  z.object({
+    status: z.literal('held-by-other'),
+    lease: PcEditLeaseDtoSchema.nullable(),
+  }).strict(),
+  z.object({
+    status: z.literal('unavailable'),
+    reason: z.enum(['not-deployed', 'feature-disabled', 'network']),
+  }).strict(),
+  z.object({ status: z.literal('forbidden') }).strict(),
+  z.object({ released: z.boolean() }).strict(),
+])
+export type PcEditLeaseResult = z.output<typeof PcEditLeaseResultSchema>
 
 /**
  * The single upload RPC (the renderer never holds a transfer URL): the
@@ -154,6 +207,14 @@ export const PcUploadFileInputSchema = z.object({
    * legacy single-RPC shape with no progress and no cancel (unchanged).
    */
   uploadToken: z.string().min(8).max(128).optional(),
+  /**
+   * POO-450 (U5): the bytes come from the project's registered local copy
+   * edited IN PLACE — the service advances that record's version instead of
+   * re-registering the copy (a re-register answers `same_file` and leaves
+   * the record stale). Optional request parameter per the contract header;
+   * old servers reject it, so callers must tolerate that failure.
+   */
+  editedInPlace: z.literal(true).optional(),
 }).strict()
 export type PcUploadFileInput = z.output<typeof PcUploadFileInputSchema>
 

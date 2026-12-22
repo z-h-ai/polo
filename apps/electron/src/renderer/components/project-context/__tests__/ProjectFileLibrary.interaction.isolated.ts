@@ -62,6 +62,21 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: ({ children }: { children?: unknown }) => children ?? null,
+    // U9/F1 stub completion: FilePreviewPane's barrel imports the shared
+    // change-highlight helpers (no-op here — these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     // POO-328: FactDetailPanel (merged into this graph) pulls SourceNoticeIcon,
     // whose tooltip primitives come from the same barrel — inert stand-ins.
     Tooltip: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
@@ -74,9 +89,14 @@ mock.module('@polo-ai/ui', async () => {
     ImagePreviewOverlay: () => null,
     JSONPreviewOverlay: () => null,
     PDFPreviewOverlay: () => null,
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: () => null,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
     // POO-304 (U4 修复批 P1-8): the SHARED office entry (OfficeDocumentView,
     // reached through ProjectFileViewer) hosts these — inert stubs satisfy the
     // imports; this file never opens an office tab.

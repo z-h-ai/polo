@@ -25,6 +25,12 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
 
   // Documentation tools
   'SearchPoloAi': 'Search Documentation',
+
+  // POO-450 U6: file-editor session tools (the `mcp__session__` prefixed
+  // proxy names resolve through the MCP base-name branch above; the bare
+  // names are the canonical registry names used by the Claude adapter).
+  'edit_file_at': 'Editing File',
+  'open_file_in_sidebar': 'Opening File',
 };
 
 /**

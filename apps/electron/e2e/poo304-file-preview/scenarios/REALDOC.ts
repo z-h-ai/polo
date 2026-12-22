@@ -40,11 +40,13 @@
  *   setWidthRatio 路径的原子宽度变化，断言 ResizeObserver 触发后帧宽跟随
  *   新面板宽度重算）。pptxScrollDiag 保留并补充首帧/容器几何。
  *   POO-321 复查修复轮新增：
- *   - P1 缩放契约（真机断言）：驱动头部真实缩放按钮（title 里的 locale 无关
- *     ⌘ 快捷键定位）——缩小到 ~57% 帧视觉宽 ≈ 576×percent（±10）且小于面板
- *     宽、无横向溢出；重置后放大到 ≥240% 帧视觉宽 ≈ 576×percent（±30）且
- *     scrollWidth > clientWidth；重置回 ≈576（±4）。修前 zoom 会被自观察的
- *     ResizeObserver 重算抵消（57% 帧反而 602px、245% 反而 485px）。
+ *   - P1 缩放契约（真机断言）：驱动头部真实缩放按钮（POO-449 U6b 后为合并式
+ *     ZoomControl 的稳定 testid：viewer-zoom-out / viewer-zoom-in /
+ *     viewer-zoom-menu-toggle，重置 = 菜单点 viewer-zoom-preset-100）——缩小
+ *     到 ~57% 帧视觉宽 ≈ 576×percent（±10）且小于面板宽、无横向溢出；重置后
+ *     放大到 ≥240% 帧视觉宽 ≈ 576×percent（±30）且 scrollWidth > clientWidth；
+ *     重置回 ≈576（±4）。修前 zoom 会被自观察的 ResizeObserver 重算抵消
+ *     （57% 帧反而 602px、245% 反而 485px）。
  *   - 懒渲染物化齐全（11/11 帧真实渲染，判据 = 帧 host 内有渲染产物；
  *     修前 `childElementCount > 0` 恒真）升级为真断言。
  *   - OFFSZ-01/03 读数前有界等待帧宽收敛到期望几何（根 clientWidth − 32
@@ -588,24 +590,32 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
         // 100% 帧 576px → 缩到 57% 帧反而 602px、放到 245% 帧反而 485px（无法
         // 放大看细节）；修后契约：− 到 ~57% 帧视觉宽 ≈ 576×0.57（±10）且小于
         // 面板宽、无横向溢出；重置后 + 到 ~245% 帧视觉宽 ≈ 576×scale（±30）
-        // 且横向溢出（scrollWidth > clientWidth）；重置回 576。按钮无 testid，
-        // 七种语言的 title 都带 locale 无关的 ⌘ 快捷键后缀（overlay.zoomOut =
-        // 「… (⌘−)」/ zoomIn (⌘+) / zoomReset (⌘0)），据此定位；百分位读数从
-        // ZoomDropdown 的「N%」按钮文本取，期望值随真实 scale 计算。
+        // 且横向溢出（scrollWidth > clientWidth）；重置回 576。
+        // POO-449 (U6b)：头部换成合并式 ZoomControl——按钮/中键/预设都有稳定
+        // testid（viewer-zoom-out / viewer-zoom-menu-toggle / viewer-zoom-in /
+        // viewer-zoom-preset-<p>），定位不再依赖 title 文案；重置 = 打开菜单点
+        // 100% 预设；百分位读数从中键「N%」文本取，期望值随真实 scale 计算。
         pptxZoomProbe = await hostJs<Record<string, unknown> | null>(`(async () => {
           const preview = document.querySelector('[data-testid="office-preview"]')
           const scroller = document.querySelector('[data-testid="office-preview-scroll"]')
-          const byShortcut = (token) => [...(preview?.querySelectorAll('button[title]') ?? [])]
-            .find((b) => (b.getAttribute('title') ?? '').includes(token))
-          const zoomOut = byShortcut('⌘−')
-          const zoomIn = byShortcut('⌘+')
-          const zoomReset = byShortcut('⌘0')
+          const byTestId = (id) => preview?.querySelector('[data-testid="' + id + '"]') ?? null
+          const zoomOut = byTestId('viewer-zoom-out')
+          const zoomIn = byTestId('viewer-zoom-in')
+          const menuToggle = byTestId('viewer-zoom-menu-toggle')
           const frame = document.querySelector('[data-testid="office-pptx-content"] .polo-pptx-frame')
           const percent = () => {
-            const label = [...(preview?.querySelectorAll('button') ?? [])]
-              .map((b) => (b.textContent ?? '').trim())
-              .find((t) => /^\\d+%$/.test(t))
-            return label ? Number(label.replace('%', '')) : null
+            const label = menuToggle ? (menuToggle.textContent ?? '').trim() : ''
+            return /^\\d+%$/.test(label) ? Number(label.replace('%', '')) : null
+          }
+          const clickPreset100 = async () => {
+            if (!menuToggle) return false
+            menuToggle.click()
+            await new Promise((r) => setTimeout(r, 120))
+            const preset = byTestId('viewer-zoom-preset-100')
+            if (!preset) return false
+            preset.click()
+            await new Promise((r) => setTimeout(r, 120))
+            return true
           }
           const snap = () => ({
             percent: percent(),
@@ -613,8 +623,8 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
             scrollerClientWidth: scroller ? scroller.clientWidth : null,
             scrollerScrollWidth: scroller ? scroller.scrollWidth : null,
           })
-          if (!zoomOut || !zoomIn || !zoomReset || !frame) {
-            return { present: false, zoomOut: Boolean(zoomOut), zoomIn: Boolean(zoomIn), zoomReset: Boolean(zoomReset) }
+          if (!zoomOut || !zoomIn || !menuToggle || !frame) {
+            return { present: false, zoomOut: Boolean(zoomOut), zoomIn: Boolean(zoomIn), menuToggle: Boolean(menuToggle) }
           }
           const click = async (b) => { b.click(); await new Promise((r) => setTimeout(r, 120)) }
           const steps = {}
@@ -622,7 +632,7 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
           for (let i = 0; i < 3; i++) await click(zoomOut)
           await new Promise((r) => setTimeout(r, 300))
           steps.out = snap()
-          await click(zoomReset)
+          await clickPreset100()
           await new Promise((r) => setTimeout(r, 300))
           steps.reset1 = snap()
           for (let i = 0; i < 8; i++) {
@@ -632,7 +642,7 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
           }
           await new Promise((r) => setTimeout(r, 300))
           steps.in = snap()
-          await click(zoomReset)
+          await clickPreset100()
           await new Promise((r) => setTimeout(r, 300))
           steps.reset2 = snap()
           return { present: true, steps }

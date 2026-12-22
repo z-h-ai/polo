@@ -37,11 +37,12 @@ import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { Code } from 'lucide-react'
 import { toast } from 'sonner'
-import { CodeBlock, classifyFile, isPreviewableFileName, usePlatform } from '@polo-ai/ui'
+import { CodeBlock, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, ViewerStateKeyProvider } from '@polo-ai/ui'
+import { loadPdfDataViaApi } from '@/lib/electron-file-loaders'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useOptionalTheme } from '@/context/ThemeContext'
-import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
+import { fileTabHistoryPanelAtomFamily, fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { cn } from '@/lib/utils'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
@@ -50,10 +51,13 @@ import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
 import { FileOsActionButtons } from './FileOsActionButtons'
 import { UnsupportedFileNotice } from './UnsupportedFileNotice'
+import { LegacyOfficeConvertFace } from './LegacyOfficeConvertFace'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 import { ProjectFileTabContent } from './ProjectFileTabContent'
 import { FactEntryTabContent } from './FactEntryTabContent'
+import { HistoryVersionsPanel } from '../file-editor/HistoryVersionsPanel'
+import { FileEditorMount, localPreviewFormat } from '../file-editor/FileEditorMount'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
 
@@ -100,6 +104,15 @@ export function FileTabContent({
   // pcFetchProjectFile fetch the row menu uses.
   const fileState = tab.file?.state
   const unpreviewableProjectFile = fileState === 'project' && !isPreviewableFileName(tab.title)
+  // POO-450 (U11): the ⋯ menu's 「历史版本」 item flips this per-tab atom; the
+  // panel overlays INSIDE the file area DOM (never a body portal) and the
+  // rendered-document slot withdraws its native embed while it is up.
+  const historyOpen = useAtomValue(fileTabHistoryPanelAtomFamily(tab.id))
+  const setHistoryOpen = useSetAtom(fileTabHistoryPanelAtomFamily(tab.id))
+  // POO-449 (U10): a not-previewable PROJECT file whose name is a LEGACY
+  // Office format gets the conversion choreography (fetch the local copy
+  // first, then convert) instead of the plain explanation page.
+  const legacyProjectFile = unpreviewableProjectFile && !!legacyOfficeKind(tab.title)
   return (
     <div
       data-testid="browser-area-content-file"
@@ -119,22 +132,27 @@ export function FileTabContent({
       className="relative flex min-h-0 flex-1 flex-col bg-background"
     >
       <div className="min-h-0 flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
-        {unpreviewableProjectFile
-          ? <UnsupportedProjectPreviewFace tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
-          : fileState === 'missing'
+        {legacyProjectFile
+          ? <ProjectLegacyOfficeFace tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+          : unpreviewableProjectFile
+            ? <UnsupportedProjectPreviewFace tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+            : fileState === 'missing'
             ? <MissingFileFace tab={tab} sessionId={sessionId} />
             : fileState === 'source-only'
               ? <SourceOnlyFace tab={tab} />
-              : fileState === 'project'
-                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+                : fileState === 'project'
+                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} embedded={host === 'sidebar'} />
                 : fileState === 'entry'
                   ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
                   : isFileTabUnboundReference(tab.url)
                     ? <ReferencePendingFace tab={tab} />
                     : tab.url.startsWith('polo-file://')
                       ? <FileDocSlot tab={tab} />
-                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
+                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} workspaceId={workspaceId} embedded={host === 'sidebar'} />}
       </div>
+      {historyOpen && (
+        <HistoryVersionsPanel tab={tab} onClose={() => setHistoryOpen(false)} />
+      )}
     </div>
   )
 }
@@ -246,6 +264,128 @@ function UnsupportedProjectPreviewFace({ tab, sessionId, workspaceId }: {
 }
 
 /**
+ * POO-449 (U10): the not-previewable PROJECT file's LEGACY Office variant —
+ * the same conversion choreography as the local tab's face, with the source
+ * resolved on demand: after the user confirms the ask, the wrapper runs the
+ * production pcFetchProjectFile fetch (the >50 MB dialog included — the same
+ * choreography UnsupportedProjectPreviewFace's open-external uses) and hands
+ * the fetched ABSOLUTE copy to `file:convert-legacy-office`. Until a copy
+ * exists there is nothing local to open/reveal, so the OS exits stay hidden
+ * (the 「下载到本机」 exit below keeps the file reachable without converting).
+ */
+function ProjectLegacyOfficeFace({ tab, sessionId, workspaceId }: {
+  tab: BrowserAreaTabInfo
+  sessionId?: string
+  workspaceId?: string | null
+}) {
+  const { t } = useTranslation()
+  const platform = usePlatform()
+  const { requestConfirm, confirmElement } = useConfirmDialog()
+  const file = tab.file?.state === 'project' ? tab.file : null
+  const canFetch = !!workspaceId && !!file?.productSpaceId && !!file.projectId
+  const legacyExt = legacyOfficeKind(tab.title)
+
+  // The source resolver the face calls AFTER the confirm — the fetch (with
+  // the oversized grant) and the ABSOLUTE local copy it produced.
+  const resolveSourcePath = useCallback(async () => {
+    const productSpaceId = file?.productSpaceId
+    const projectId = file?.projectId
+    if (!workspaceId || !productSpaceId || !projectId) throw new Error('project reference incomplete')
+    const fetch = (largeFileConfirmed: boolean) => window.electronAPI?.pcFetchProjectFile?.({
+      workspaceId,
+      productSpaceId,
+      projectId,
+      ...(sessionId ? { sessionId } : {}),
+      assetId: file.assetId,
+      ...(largeFileConfirmed ? { largeFileConfirmed: true } : {}),
+    })
+    const first = await fetch(false)
+    if (!first) throw new Error('fetch returned nothing')
+    let result = first
+    if ('needsConfirm' in result) {
+      const confirmed = await requestConfirm({
+        testId: 'browser-area-file-open-large-confirm',
+        title: t('browserArea.file.largeTitle', { size: Math.ceil(result.sizeBytes / 1_000_000) }),
+        description: t('browserArea.file.largeBody'),
+        confirmLabel: t('browserArea.file.legacy.convertAction'),
+        destructive: false,
+      })
+      if (!confirmed) throw new Error('large-file confirmation declined')
+      const retry = await fetch(true)
+      if (!retry || 'needsConfirm' in retry) throw new Error('unexpected needsConfirm after confirmation')
+      result = retry
+    }
+    return result.path
+  }, [workspaceId, file, sessionId, requestConfirm, t])
+
+  // The 「下载到本机」 exit is NOT duplicated here: the conversion IS the
+  // path for a legacy project file, and the plain explanation page (rule 10)
+  // remains one dispatch away for everything else.
+  if (!file || !legacyExt) return null
+  return (
+    <>
+      <LegacyOfficeConvertFace
+        // Review P2-3: keyed on the path — the tab being retargeted IN PLACE
+        // to another file must not inherit the old face's phase (or open the
+        // old product on an in-flight conversion landing).
+        key={tab.url}
+        path={tab.url}
+        sourceExt={legacyExt}
+        osPath={null}
+        resolveSourcePath={canFetch ? resolveSourcePath : undefined}
+        sessionId={sessionId}
+        closeTabId={tab.id}
+        testIdPrefix="browser-area-file-project-legacy"
+        // Review P2-2: the rule-10 exits stay reachable on every resting
+        // state (no local copy is needed to offer them) — the SAME
+        // open-external / fetch-to-local choreography the plain unsupported
+        // project face uses.
+        projectExits={canFetch ? {
+          onOpen: async () => {
+            try {
+              platform.onOpenFileExternal?.(await resolveSourcePath())
+            } catch (error) {
+              toast.error(t('projectContext.errors.localFileFailed'))
+              console.error('Open-external from the legacy convert face failed:', error)
+            }
+          },
+          onDownload: () => {
+            // Destructure first — TS does not carry the optional-chain
+            // narrowing into the closure (the plain unsupported face's same
+            // comment).
+            const productSpaceId = file?.productSpaceId
+            const projectId = file?.projectId
+            if (!workspaceId || !productSpaceId || !projectId) return
+            void window.electronAPI?.pcFetchProjectFile?.({
+              workspaceId,
+              productSpaceId,
+              projectId,
+              ...(sessionId ? { sessionId } : {}),
+              assetId: file.assetId,
+              // The explicit 「下载到本机」 click IS the size confirmation.
+              largeFileConfirmed: true,
+            })?.then((result) => {
+              if (!('needsConfirm' in result)) {
+                toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+                  action: {
+                    label: t('projectContext.toast.reveal'),
+                    onClick: () => void window.electronAPI.showInFolder(result.path),
+                  },
+                })
+              }
+            }).catch((error: unknown) => {
+              toast.error(t('projectContext.errors.localFileFailed'))
+              console.error('Fetch-to-local from the legacy convert face failed:', error)
+            })
+          },
+        } : undefined}
+      />
+      {confirmElement}
+    </>
+  )
+}
+
+/**
  * POO-304 (D4): the built-in viewer slot plus the reference status chrome —
  * a `recovered` tab shows the dismissible 「已打开：…」 notice above the
  * regular viewer content (the recovered file itself renders normally).
@@ -256,8 +396,12 @@ function UnsupportedProjectPreviewFace({ tab, sessionId, workspaceId }: {
  * face BEFORE any viewer/office dispatch reads the file; the recovered
  * notice's cleanup logic is untouched (a recovered REAL file is gated the
  * same way, beneath its notice).
+ *
+ * POO-450 (U8): the viewer rides inside a FileEditorMount — the local tab's
+ * 指着说 surface (office selection adapters + mini input, both opt-in: no
+ * capability ⇒ zero DOM, UEE-33).
  */
-function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
+function FileViewerWithStatusSlot({ tab, sessionId, workspaceId, embedded }: { tab: BrowserAreaTabInfo; sessionId?: string; workspaceId?: string | null; embedded?: boolean }) {
   const recovered = tab.file?.state === 'recovered'
   const path = fileTabPathFromUrl(tab.url)
   const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
@@ -278,6 +422,11 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
           kind={kind}
           sizeBytes={tab.sizeBytes}
           sessionId={sessionId}
+          // POO-449 U6b: the tab's ⌘F nudge channel keys on the tab id.
+          tabId={tab.id}
+          // Review P1-2 (UEV-15): the sidebar host drops the traffic-light
+          // spacer (the popout window keeps it).
+          embedded={embedded}
           onClose={() => {
             // The viewer header's close maps to closing the TAB (the strip ×
             // does the same); without the area's conversation it cannot act.
@@ -285,12 +434,35 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
             void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
           }} />
       : <FileViewerSlot tab={tab} sessionId={sessionId} />
-  if (!recovered) return viewer
+  // POO-449 (编排者改动): the viewer-state bucket moved UP from FilePreviewPane
+  // — this slot names it per TAB so the same file opened in two different
+  // tabs keeps independent page/zoom buckets (`file-tab:<tabId>:<path>`;
+  // FilePreviewPane no longer carries its own provider). The wrap covers the
+  // office viewer AND the FilePreviewPane family alike.
+  const keyedViewer = (
+    <ViewerStateKeyProvider stateKey={`file-tab:${tab.id}:${path}`}>
+      {viewer}
+    </ViewerStateKeyProvider>
+  )
+  // POO-450 (U8): the editor mount wraps BOTH office and FilePreviewPane
+  // viewers; an unpreviewable face (oversized) still mounts the host but the
+  // capability matrix answers 「other」 — the cards render nothing.
+  const editorFormat = kind ?? localPreviewFormat(path)
+  const mountedViewer = (
+    <FileEditorMount
+      options={{ realPath: path, fileName: path.replaceAll('\\', '/').split('/').pop() ?? path, format: editorFormat }}
+      sessionId={sessionId}
+      workspaceId={workspaceId}
+    >
+      {keyedViewer}
+    </FileEditorMount>
+  )
+  if (!recovered) return mountedViewer
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
       <RecoveredNotice path={tab.url} />
       <div className="min-h-0 flex-1">
-        {viewer}
+        {mountedViewer}
       </div>
     </div>
   )
@@ -331,6 +503,10 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
   const slotRef = useRef<HTMLDivElement | null>(null)
   const sourceMode = useAtomValue(fileTabSourceModeAtomFamily(tab.id))
   const setSourceMode = useSetAtom(fileTabSourceModeAtomFamily(tab.id))
+  // POO-450 (U11): the history panel overlays this slot too — the native view
+  // withdraws while EITHER overlay is up (same POO-198 layering discipline).
+  const historyOpen = useAtomValue(fileTabHistoryPanelAtomFamily(tab.id))
+  const overlayUp = sourceMode || historyOpen
 
   // Embed + bounds reporting for THIS tab — same contract and same
   // partial-zero-size park guard as the web slot (decision A: a report with a
@@ -348,7 +524,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
     const api = window.electronAPI?.browserPane
     if (!api?.embed || !slot) return
 
-    if (sourceMode) {
+    if (overlayUp) {
       void api.unembed?.(tab.id).catch(() => {})
       return
     }
@@ -401,7 +577,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
       // overlay takes over.
       void api.unembed?.(tab.id).catch(() => {})
     }
-  }, [tab.id, sourceMode])
+  }, [tab.id, overlayUp])
 
   return (
     <div className="relative flex h-full min-h-0 w-full flex-col">
@@ -410,7 +586,7 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
         data-testid="browser-area-file-doc-slot"
         data-embed-tab-id={tab.id}
         data-native-surface="true"
-        className={cn('flex-1 bg-white', sourceMode && 'invisible')}
+        className={cn('flex-1 bg-white', overlayUp && 'invisible')}
       >
         {/* the native pageView composites over this div while embedded */}
       </div>
@@ -544,6 +720,22 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
   }, [sessionId, tab.id])
 
   if (unpreviewable) {
+    // POO-449 (U10): a LEGACY Office file (.doc/.xls/.ppt) gets the
+    // 「转成新格式后打开」 face — the source is on disk, so the OS exits stay
+    // available around the conversion flow.
+    if (legacyOfficeKind(path)) {
+      return (
+        <LegacyOfficeConvertFace
+          // Review P2-3: keyed on the path — an in-place retarget of this
+          // slot must not inherit the old face's phase or product-open.
+          key={path}
+          path={path}
+          sessionId={sessionId}
+          closeTabId={tab.id}
+          testIdPrefix="browser-area-file-legacy"
+        />
+      )
+    }
     // POO-368 rule 10 (D): the unified 「无法预览」 face — the legacy single
     // line + OS actions pair is gone; the copy is already local here, so the
     // reveal exit stays the second action (no download channel to name).
@@ -566,7 +758,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
       onClose={closeTab}
       onRetry={() => setReloadToken((token) => token + 1)}
       loadDataUrl={guardedLoadDataUrl}
-      loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
+      loadPdfData={loadPdfDataViaApi}
       isDark={isDark}
     />
   )

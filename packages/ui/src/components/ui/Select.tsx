@@ -2,8 +2,46 @@ import * as React from "react"
 import * as SelectPrimitive from "@radix-ui/react-select"
 import { Check, ChevronDown, ChevronUp } from "lucide-react"
 import { cn } from "../../lib/utils"
+import { useRegisterBodyLayer } from "../../context/body-layer-scope"
 
-const Select = SelectPrimitive.Root
+/**
+ * POO-449 U2 + review P1-1: the ROOT alias is a function wrapper so EVERY
+ * usage registers its one body layer into the nearest scope. Controlled
+ * callers keep their exact contract (the owner's dismiss runs
+ * `onOpenChange(false)`, the same call a user Esc produces). Uncontrolled
+ * callers — all current ones — are covered by an OPEN MIRROR the wrapper
+ * keeps from `onOpenChange` (Radix Select.Root supports a controlled `open`);
+ * the owner's dismiss mirrors false AND remounts the root via a key nonce, so
+ * the open portal unmounts in the same commit. Normal interactions never
+ * touch the nonce — outside-click / Esc / item-select behavior is unchanged.
+ */
+function Select(props: React.ComponentProps<typeof SelectPrimitive.Root>) {
+  const { open, onOpenChange, ...rest } = props
+  const [mirrorOpen, setMirrorOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  const isControlled = open !== undefined
+  const isOpen = isControlled ? open === true : mirrorOpen
+  useRegisterBodyLayer(isOpen, () => {
+    if (isControlled) {
+      onOpenChange?.(false)
+    } else {
+      setMirrorOpen(false)
+      setCloseNonce((nonce) => nonce + 1)
+    }
+  }, 'Select')
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    if (!isControlled) setMirrorOpen(next)
+    onOpenChange?.(next)
+  }, [isControlled, onOpenChange])
+  return (
+    <SelectPrimitive.Root
+      key={closeNonce}
+      open={isControlled ? open : mirrorOpen}
+      onOpenChange={handleOpenChange}
+      {...rest}
+    />
+  )
+}
 
 const SelectGroup = SelectPrimitive.Group
 

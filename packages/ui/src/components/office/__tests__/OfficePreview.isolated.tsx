@@ -118,6 +118,11 @@ mock.module('@aiden0z/pptx-renderer/browser', () => ({
   parseZipLazyMedia: async () => ({ files: [] }),
   buildPresentation: () => ({ width: 720, height: 405, slides: [{ id: 'slide-1' }] }),
   materializeSlideNodes: () => {},
+  // POO-449 U6a: the view API imports the search surface from the same module.
+  searchPresentation: () => [],
+  // POO-450 U8/U9: the selection adapter + the change highlight import the
+  // text-index surface from the same module (unused by these tests).
+  buildTextIndex: () => [],
   renderSlide: () => {
     const element = document.createElement('div')
     element.dataset.testid = 'pptx-slide-stub'
@@ -174,19 +179,21 @@ describe('OfficePreview', () => {
     // Windows drive paths alike.
     expect(text).not.toContain('/Users/')
     expect(text).not.toMatch(/[A-Za-z]:[\\/]/)
-    // The only title'd chrome is the zoom / fit-width / close cluster.
+    // The only title'd chrome is the merged zoom control (POO-449 U6b: the
+    // − / N% / + cluster; fit-width lives INSIDE its menu — no title'd button
+    // anymore) and the header close.
     const titles = [...container.querySelectorAll('button[title]')].map((button) => button.getAttribute('title'))
-    for (const expected of ['overlay.zoomOut', 'overlay.zoomIn', 'overlay.zoomPresets', 'overlay.zoomReset', 'overlay.fitWidth', 'common.closeEsc']) {
+    for (const expected of ['viewer.zoomOut', 'viewer.zoomIn', 'viewer.zoomOptions', 'common.closeEsc']) {
       expect(titles).toContain(expected)
     }
     for (const title of titles) {
-      expect(title === 'common.closeEsc' || title.startsWith('overlay.')).toBe(true)
+      expect(title === 'common.closeEsc' || title.startsWith('viewer.') || title.startsWith('overlay.')).toBe(true)
     }
   })
 
   it('the right side has working zoom controls, fit-width and close', async () => {
     const closeCalls: number[] = []
-    const { container, getByTestId, getByTitle } = render(
+    const { container, getByTestId, getByTitle, queryByTestId } = render(
       React.createElement(OfficePreview, baseProps({ kind: 'pptx', onClose: () => closeCalls.push(1) })),
     )
     await waitFor(() => expect(getByTestId('office-pptx-content')).toBeTruthy())
@@ -209,12 +216,16 @@ describe('OfficePreview', () => {
       return element as HTMLElement
     })
     expect(slide.textContent).toContain('第 1 张幻灯片')
-    // Zoom in via the + control — the percent readout updates (ZoomControls).
-    fireEvent.click(getByTitle('overlay.zoomIn'))
+    // Zoom in via the merged ZoomControl's + (POO-449 U6b) — the percent
+    // readout updates in the middle button.
+    fireEvent.click(getByTitle('viewer.zoomIn'))
     expect(container.textContent ?? '').toContain('120%')
-    // 适合宽度 exists and stays clickable (widths are 0 in happy-dom → no-op).
-    fireEvent.click(getByTitle('overlay.fitWidth'))
-    expect(getByTitle('overlay.fitWidth')).toBeTruthy()
+    // 适合宽度 lives in the ZoomControl's menu now: open it and fire the item
+    // (widths are 0 in happy-dom → the fit itself is a no-op); the menu
+    // closes after the item fires.
+    fireEvent.click(getByTitle('viewer.zoomOptions'))
+    fireEvent.click(getByTestId('viewer-zoom-fit-width'))
+    expect(queryByTestId('viewer-zoom-fit-width')).toBeNull()
     // Close rides the header's own button.
     fireEvent.click(getByTitle('common.closeEsc'))
     expect(closeCalls).toEqual([1])
@@ -273,6 +284,106 @@ describe('OfficePreview 内滚结构', () => {
     expect(content.className).toContain('w-fit')
     expect(content.className).toContain('min-w-full')
     expect(content.className).not.toContain('h-full')
+  })
+})
+
+// ── review P1-2 (UEV-15): the narrow-pane header ────────────────────────────
+//
+// The sidebar pane's floor is 240px (right-pane-layout.ts). At that width the
+// header must keep every remaining control clickable and the close button
+// inside the pane. Collapse order (plan §U4, adapted): `embedded` drops the
+// traffic-light spacer AND (PreviewHeader) protects the right side's content
+// width (min-w-fit); below 340px the thumbs/search toggles come out and the
+// zoom middle goes compact (bare N%, ≈56px); the page-nav label truncates
+// under flex pressure.
+//
+// happy-dom does no layout — the GEOMETRY side is the repo's rect-model
+// convention (BrowserAreaTabStrip.layout): constant intrinsic widths from the
+// class names, coupled to the mounted DOM facts. The REAL rect assertion at
+// 240px runs in the poo449 e2e harness (UEV-15, real Chromium layout).
+describe('OfficePreview 窄栏头部 (review P1-2)', () => {
+  it('240px pptx: toggles come out, the zoom middle goes compact, and the shrink-0 content still fits the line', async () => {
+    const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'pptx', embedded: true })))
+    await waitFor(() => expect(rendered.getByTestId('office-pptx-content')).toBeTruthy())
+    // Feed the root observer a 240px pane (the sidebar floor).
+    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+      configurable: true,
+      get: () => 240,
+    })
+    fireResize()
+
+    // Collapse tier: the thumbs/search toggles are GONE (page nav + zoom +
+    // close remain), and the zoom middle really narrows (bare N%, ≈56px).
+    await waitFor(() => expect(rendered.queryByTestId('office-thumbs-toggle')).toBeNull())
+    expect(rendered.queryByTestId('office-search-toggle')).toBeNull()
+    expect(rendered.getByTestId('office-page-indicator')).toBeTruthy()
+    const middle = rendered.getByTestId('viewer-zoom-menu-toggle')
+    expect(middle.className).toContain('min-w-[56px]')
+    expect(middle.className).not.toContain('min-w-[84px]')
+    // The close button is still mounted.
+    const close = rendered.getByTitle('common.closeEsc')
+
+    // Rect model (the convention BrowserAreaTabStrip.layout uses): intrinsic
+    // widths from the class names, coupled to the mounted facts above.
+    const zoomCompact = 28 + 1 + 56 + 1 + 28 // − / N% / + with the compact middle
+    const closeButton = 28 // p-1.5 ×2 + 16px icon
+    const rightSide = zoomCompact + 8 + closeButton // gap-2 between zoom and close
+    const pageNavFloor = 8 + 24 + 24 // capsule px-1 + two w-6 arrows (label truncates to 0)
+    const line = 240 - 24 // PreviewHeader px-3
+    // The shrink-0 content must fit the 240px line — this is what keeps the
+    // close button's rect non-zero and inside the container in real layout.
+    expect(rightSide + pageNavFloor).toBeLessThanOrEqual(line)
+    // And the close button lives inside the preview root (DOM containment —
+    // the e2e UEV-15 scenario asserts the real rect at this width).
+    expect(rendered.getByTestId('office-preview').contains(close)).toBe(true)
+  })
+
+  it('240px docx: embedded header fits with room to spare; the close button stays mounted', async () => {
+    const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'docx', embedded: true })))
+    await waitFor(() => expect(rendered.getByTestId('office-docx-content')).toBeTruthy())
+    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+      configurable: true,
+      get: () => 240,
+    })
+    fireResize()
+    await waitFor(() => {
+      const middle = rendered.getByTestId('viewer-zoom-menu-toggle')
+      expect(middle.className).toContain('min-w-[56px]')
+    })
+    const close = rendered.getByTitle('common.closeEsc')
+    expect(rendered.getByTestId('office-preview').contains(close)).toBe(true)
+    // Rect model: no center content at all — the compact right side alone
+    // fits the line with 66px to spare.
+    const zoomCompact = 28 + 1 + 56 + 1 + 28
+    expect(zoomCompact + 8 + 28).toBeLessThanOrEqual(240 - 24)
+  })
+
+  it('embedded drops the traffic-light spacer (right side min-w-fit); popout keeps the symmetric default', async () => {
+    const sidebar = render(React.createElement(OfficePreview, baseProps({ kind: 'docx', embedded: true })))
+    await waitFor(() => expect(sidebar.getByTestId('office-docx-content')).toBeTruthy())
+    // PreviewHeader's right side switches to the content-width minimum.
+    const headerEl = sidebar.getByTestId('office-preview').firstElementChild as HTMLElement
+    expect(headerEl.lastElementChild!.className).toContain('min-w-fit')
+    sidebar.unmount()
+
+    const popout = render(React.createElement(OfficePreview, baseProps({ kind: 'docx' })))
+    await waitFor(() => expect(popout.getByTestId('office-docx-content')).toBeTruthy())
+    const popoutHeader = popout.getByTestId('office-preview').firstElementChild as HTMLElement
+    expect(popoutHeader.lastElementChild!.className).toContain('min-w-[70px]')
+    expect(popoutHeader.lastElementChild!.className).not.toContain('min-w-fit')
+  })
+
+  it('above the narrow threshold the toggles stay and the zoom middle keeps its width', async () => {
+    const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'pptx', embedded: true })))
+    await waitFor(() => expect(rendered.getByTestId('office-pptx-content')).toBeTruthy())
+    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+      configurable: true,
+      get: () => 420,
+    })
+    fireResize()
+    await waitFor(() => expect(rendered.getByTestId('office-thumbs-toggle')).toBeTruthy())
+    expect(rendered.getByTestId('office-search-toggle')).toBeTruthy()
+    expect(rendered.getByTestId('viewer-zoom-menu-toggle').className).toContain('min-w-[84px]')
   })
 })
 
