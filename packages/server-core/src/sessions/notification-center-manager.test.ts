@@ -370,7 +370,7 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
   } as never)
 
   const pendingMap = () => (sm as unknown as {
-    pendingPermissionRequests: Map<string, { sessionId: string; type?: string }>
+    pendingPermissionRequests: Map<string, { sessionId: string; type?: string; browserScope?: unknown }>
   }).pendingPermissionRequests
 
   const bellSnapshots = () => bellEvents.filter(e => e.channel === RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED)
