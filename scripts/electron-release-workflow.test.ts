@@ -98,9 +98,21 @@ describe("Electron release workflow boundaries", () => {
     // Recovery re-proves the same invariant against the input recover_commit.
     expect(recovery).toContain('release-lane-check.ts check \\\n            --tag "$RELEASE_TAG"');
     expect(recovery).toContain('--commit "$RELEASE_COMMIT"');
+    // The anchors must be there for the ordering below to mean anything, and
+    // the gate needs the checkout (git) and bun the same way preflight does.
+    for (const anchor of [
+      "Validate immutable Draft recovery target",
+      "Download and strictly validate existing Draft assets",
+      "actions/checkout@v4",
+      "oven-sh/setup-bun@v2",
+    ]) {
+      expect(recovery.indexOf(anchor)).toBeGreaterThan(-1);
+    }
     expect(recoveryLaneCheck).toBeGreaterThan(
       recovery.indexOf("Validate immutable Draft recovery target"),
     );
+    expect(recoveryLaneCheck).toBeGreaterThan(recovery.indexOf("oven-sh/setup-bun@v2"));
+    expect(recoveryLaneCheck).toBeGreaterThan(recovery.indexOf("actions/checkout@v4"));
     expect(recoveryLaneCheck).toBeLessThan(
       recovery.indexOf("Download and strictly validate existing Draft assets"),
     );

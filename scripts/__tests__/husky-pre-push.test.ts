@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
 
@@ -12,39 +14,39 @@ const hookPath = join(repoRoot, '.husky', 'pre-push')
 const LOCAL_SHA = '1111111111111111111111111111111111111111'
 const REMOTE_SHA = '0000000000000000000000000000000000000000'
 
+const VERSION_TAG_PUSH = `refs/tags/v1.2.3 ${LOCAL_SHA} refs/tags/v1.2.3 ${REMOTE_SHA}\n`
+
 function runHook(
   stdin: string,
-  laneMarker?: string,
+  options: { laneMarker?: string; cwd?: string } = {},
 ): { status: number; stderr: string } {
   const env: Record<string, string> = { PATH: process.env.PATH ?? '' }
-  if (laneMarker !== undefined) {
-    env.GIT_FLOW_RELEASE_LANE = laneMarker
+  if (options.laneMarker !== undefined) {
+    env.GIT_FLOW_RELEASE_LANE = options.laneMarker
   }
   const result = spawnSync('sh', ['-e', hookPath], {
     input: stdin,
     env,
     encoding: 'utf8',
+    cwd: options.cwd ?? repoRoot,
   })
   return { status: result.status ?? -1, stderr: result.stderr }
 }
 
 describe('husky pre-push release lane gate', () => {
   it('allows pushing a v* tag when GIT_FLOW_RELEASE_LANE=1 (issuer marker)', () => {
-    const result = runHook(
-      `refs/heads/main ${LOCAL_SHA} refs/tags/v1.2.3 ${REMOTE_SHA}\n`,
-      '1',
-    )
+    const result = runHook(VERSION_TAG_PUSH, { laneMarker: '1' })
     expect(result.status).toBe(0)
   })
 
   it('rejects a manually pushed v* tag and points at the issuer commands', () => {
-    const result = runHook(
-      `refs/tags/v1.2.3 ${LOCAL_SHA} refs/tags/v1.2.3 ${REMOTE_SHA}\n`,
-    )
+    const result = runHook(VERSION_TAG_PUSH)
     expect(result.status).toBe(1)
-    expect(result.stderr).toContain('refs/tags/v1.2.3')
+    expect(result.stderr).toContain('拒绝推送 refs/tags/v1.2.3')
     expect(result.stderr).toContain('git-flow-release-finish "<发布说明>"')
     expect(result.stderr).toContain('git-flow-release-finish --status')
+    // Only the tag was in this push: nothing else needs re-pushing.
+    expect(result.stderr).not.toContain('整个 push 已取消')
   })
 
   it('rejects the peeled ^{} line of an annotated v* tag', () => {
@@ -54,10 +56,59 @@ describe('husky pre-push release lane gate', () => {
     expect(result.status).toBe(1)
   })
 
-  it('allows pushing a normal branch without the issuer marker', () => {
+  it('rejects deleting a remote v* tag and says why', () => {
     const result = runHook(
-      `refs/heads/main ${LOCAL_SHA} refs/heads/main ${REMOTE_SHA}\n`,
+      `refs/tags/v1.2.3 ${REMOTE_SHA} refs/tags/v1.2.3 ${REMOTE_SHA}\n`,
+    )
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('拒绝删除远端 refs/tags/v1.2.3')
+    expect(result.stderr).toContain('git-flow-release-finish --abandon')
+    expect(result.stderr).not.toContain('只能由发号器推送')
+  })
+
+  it('says that the whole push was cancelled when a tag rides with branches', () => {
+    const result = runHook(
+      `refs/heads/dev ${LOCAL_SHA} refs/heads/dev ${REMOTE_SHA}\n${VERSION_TAG_PUSH}`,
+    )
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('整个 push 已取消')
+  })
+
+  it('only lets the exact issuer marker value through', () => {
+    for (const marker of ['true', '0', '']) {
+      expect(runHook(VERSION_TAG_PUSH, { laneMarker: marker }).status).toBe(1)
+    }
+  })
+
+  it('allows branches and non-version tags without the issuer marker', () => {
+    const result = runHook(
+      [
+        `refs/heads/main ${LOCAL_SHA} refs/heads/main ${REMOTE_SHA}\n`,
+        `refs/heads/release/pre-v1.2.3 ${LOCAL_SHA} refs/heads/release/pre-v1.2.3 ${REMOTE_SHA}\n`,
+        `refs/tags/shared-v1.0.0 ${LOCAL_SHA} refs/tags/shared-v1.0.0 ${REMOTE_SHA}\n`,
+        `refs/tags/verify ${LOCAL_SHA} refs/tags/verify ${REMOTE_SHA}\n`,
+        `refs/tags/vx ${LOCAL_SHA} refs/tags/vx ${REMOTE_SHA}\n`,
+      ].join(''),
     )
     expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+  })
+
+  it('steps aside when the repository switch is off, and stays on when it is unreadable', () => {
+    // The hook reads the switch from the worktree it is pushing from.
+    const repo = mkdtempSync(join(tmpdir(), 'polo-lane-hook-'))
+    const config = join(repo, '.release-lane.json')
+    try {
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0)
+      writeFileSync(config, JSON.stringify({ version: 1, enabled: false }))
+      expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(0)
+      writeFileSync(config, JSON.stringify({ version: 1, enabled: true }))
+      expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(1)
+      // A switch that cannot be read must not open the gate.
+      writeFileSync(config, '{ "enabled": ')
+      expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(1)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   })
 })
