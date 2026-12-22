@@ -209,6 +209,7 @@ function mountHarness(input: {
       // fallback paths stay exercisable).
       ...(input.browserArea
         ? {
+pcGetAsset: async () => ({ asset: { name: '会议纪要.md', current: { version: 2 } } }),
             browserArea: {
               openFile: async (rpc: Record<string, unknown>) => {
                 harness.openFileCalls.push(rpc)
@@ -689,7 +690,7 @@ describe('POO-455 right-pane opener (LIB-SAVE-03: 存完再点在对话右侧栏
     toastCalls.length = 0
   })
 
-  it('the controller registers an opener that rides browserArea.openFile with the session + scope ref', () => {
+  it('the controller registers an opener that rides browserArea.openFile with the session + scope ref', async () => {
     const harness = mountHarness({ projectId: 'pj-side-open', browserArea: true })
     expect(harness.openFileCalls).toEqual([])
     let routed = false
@@ -697,18 +698,22 @@ describe('POO-455 right-pane opener (LIB-SAVE-03: 存完再点在对话右侧栏
       routed = openProjectAssetInSidebar('asset-9')
     })
     expect(routed).toBe(true)
-    // The exact ref shape of the library row's channel (null version =
-    // latest; the owning scope ids ride along).
+    // The opener resolves the asset FIRST (name + current version — the
+    // library row's POO-304 shape: title + version line in the tab), then
+    // rides browserArea.openFile with the owning scope ids.
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
     expect(harness.openFileCalls).toEqual([
       {
         sessionId: 's-1',
         ref: {
           type: 'project-file',
           id: 'asset-9',
-          version: null,
+          version: 2,
+          refVersion: 2,
           productSpaceId: 'ps-1',
           projectId: 'pj-side-open',
         },
+        title: '会议纪要.md',
       },
     ])
   })
@@ -737,16 +742,19 @@ describe('POO-455 right-pane opener (LIB-SAVE-03: 存完再点在对话右侧栏
     const successToast = toastCalls.find((call) => call.method === 'success')
     expect(successToast?.action).toBeTruthy()
     await act(async () => { successToast?.action?.onClick() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
     expect(harness.openFileCalls).toEqual([
       {
         sessionId: 's-1',
         ref: {
           type: 'project-file',
           id: 'up-1',
-          version: null,
+          version: 2,
+          refVersion: 2,
           productSpaceId: 'ps-1',
           projectId: 'pj-toast-side',
         },
+        title: '会议纪要.md',
       },
     ])
     // The conversation itself never jumps (POO-327).

@@ -550,18 +550,36 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
     if (!currentScope) return false
     const browserArea = window.electronAPI?.browserArea
     if (!browserArea?.openFile) return false
-    void browserArea.openFile({
-      sessionId: sessionIdRef.current,
-      ref: {
-        type: 'project-file',
-        id: assetId,
-        version: null,
-        productSpaceId: currentScope.productSpaceId,
-        projectId: currentScope.projectId,
-      },
-    }).catch((error: unknown) => {
-      console.error('[saveToProject] failed to open the project file in the right pane:', error)
-    })
+    // E2E fix (POO-455): mirror the library row's POO-304 preview call —
+    // the tab TITLE and the version line need the asset's name and CURRENT
+    // version; a bare ref opened a uuid-titled tab with no version and no
+    // preview resolution.
+    void (async () => {
+      try {
+        const result = await window.electronAPI.pcGetAsset({
+          workspaceId: currentScope.workspaceId,
+          productSpaceId: currentScope.productSpaceId,
+          projectId: currentScope.projectId,
+          assetId,
+        })
+        const asset = result.asset
+        const version = asset?.current?.version ?? null
+        await browserArea.openFile({
+          sessionId: sessionIdRef.current,
+          ref: {
+            type: 'project-file',
+            id: assetId,
+            version,
+            refVersion: version,
+            productSpaceId: currentScope.productSpaceId,
+            projectId: currentScope.projectId,
+          },
+          ...(asset?.name ? { title: asset.name } : {}),
+        })
+      } catch (error: unknown) {
+        console.error('[saveToProject] failed to open the project file in the right pane:', error)
+      }
+    })()
     return true
   }, [])
 
