@@ -77,6 +77,18 @@ mock.module('motion/react', () => ({
   motion: motionProxy,
   useReducedMotion: () => true,
   AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
+  // POO-450 review (F1 补桩): the pane chain's REAL easing importers
+  // (ImageCardStack via the markdown face) link these named exports from the
+  // same module — bun's motion build lacks them, so stub them here (no
+  // assertion reads them).
+  animate: () => ({ stop: () => {} }),
+  easeIn: (t: number) => t,
+  easeOut: (t: number) => t,
+  easeInOut: (t: number) => t,
+  mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  wrap: (min: number, max: number, v: number) => min + ((((v - min) % (max - min)) + max - min) % (max - min)),
+  useMotionValue: (initial: number) => ({ get: () => initial, set: () => {}, on: () => () => {} }),
+  useTransform: () => ({ get: () => 0, set: () => {}, on: () => () => {} }),
 }))
 
 const toastError = mock((_msg: string, _opts?: unknown) => {})
@@ -128,6 +140,9 @@ mock.module('@polo-ai/ui', () => {
     // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
     // viewer and the viewer-state provider from '@polo-ai/ui'.
     PdfPagedViewer: passthrough('div'),
+    // POO-450 review (F1 补桩): the FilePreviewPane lazy faces import the busy
+    // Spinner from the same barrel — link-time stub only.
+    Spinner: passthrough('div'),
     ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     // POO-450 (U9): change-highlight helper stubs (the U5 viewer stubs above

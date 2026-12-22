@@ -118,6 +118,9 @@ mock.module('@polo-ai/ui', () => {
   const PDFPreviewOverlay = () => createElement('div', null, 'PDF PREVIEW')
   // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
   const PdfPagedViewer = () => createElement('div', null, 'PDF PAGED')
+  // POO-450 review (F1 补桩): the FilePreviewPane lazy faces import the busy
+  // Spinner from the same barrel — link-time stub only (no assertion reads it).
+  const Spinner = ({ className }: any) => createElement('div', { className }, '')
   const ViewerStateKeyProvider = ({ children }: any) => children ?? null
   const Markdown = ({ children }: any) => createElement('div', null, children ?? null)
   // POO-450 (U9): the real FilePreviewPane imports the shared
@@ -151,7 +154,7 @@ mock.module('@polo-ai/ui', () => {
   const isPreviewableFileName = () => true
   // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
   const legacyOfficeKind = () => null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange }
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, Spinner, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange }
 })
 
 const toastCalls: Record<string, string | undefined> = {}
