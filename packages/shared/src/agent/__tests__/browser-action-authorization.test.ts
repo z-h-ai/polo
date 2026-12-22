@@ -1509,3 +1509,77 @@ describe('Host browser authorization — POO-473 credential masking',()=>{
 		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
 	})
 })
+
+// ---------------------------------------------------------------------------
+// POO-473 (spec §7 统一四键): the LOCAL preview page's 始终允许 answer —
+// persistent rides the same two gates (resolve() + the card's own offer) and
+// lands in the injected localSiteForeverGrant host; the stored grant then
+// covers every later CLEAN local action on the origin (dangerous-word
+// actions still ask), audited as forever_grant.
+// ---------------------------------------------------------------------------
+describe('Host browser authorization — POO-473 localSite forever level',()=>{
+	function localFixture(){
+		const base=fixture()
+		const localSiteGrants=new Set<string>()
+			// Prototype-delegate to the base fixture so its LIVE getters
+		// (abort/audits/effects/...) keep working through f; the delegate's own
+		// `request` property shadows the base's read-only getter and is what
+		// this auth's confirm writes (the base getter has no setter).
+		const f=Object.create(base) as ReturnType<typeof fixture>&{auth:BrowserActionAuthorization,localSiteGrants:Set<string>,request:BrowserActionConfirmation|undefined,settledCalls:Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown',reason:BrowserActionSettleReason}>}
+		const auth=new BrowserActionAuthorization({audit:event=>{base.audits.push(event)},scope:()=>({...base.scope}),assertCurrent:()=>{},facts:async()=>structuredClone(base.facts),policy:async()=>structuredClone(base.policy),userMessages:()=>base.users,confirm:r=>{f.request=r},signal:()=>base.abort.signal,settled:(requestId,phase,reason)=>{f.settledCalls.push({requestId,phase,reason})},permissionMode:()=>undefined,sessionGrant:{has:origin=>base.sessionGrants.has(origin),add:origin=>base.sessionGrants.add(origin)},localSiteForeverGrant:{has:origin=>localSiteGrants.has(origin),add:origin=>localSiteGrants.add(origin)},retryDelay:async()=>{}})
+		f.auth=auth
+		f.localSiteGrants=localSiteGrants
+		// JSC walks the prototype for plain assignment and hits the base's
+		// getter-only accessors — define own writable slots instead.
+		Object.defineProperty(f,'request',{value:undefined,writable:true,configurable:true})
+		Object.defineProperty(f,'settledCalls',{value:[] as Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown',reason:BrowserActionSettleReason}>,writable:true,configurable:true})
+		return f
+	}
+	test('a persistent answer on a clean local card writes the localSite grant and keeps the session grant',async()=>{
+		const f=localFixture();makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		// persistent rides the forever gate: accepted, both grants written.
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,persistent:true,actionDigest:req.actionDigest})).toBe(true)
+		await run;expect(f.effects).toBe(1)
+		expect(f.localSiteGrants.has('http://127.0.0.1:5173')).toBe(true)
+		expect(f.sessionGrants.has('http://127.0.0.1:5173')).toBe(true)
+		// The turn grant still covers later actions in the same turn.
+		f.facts.name='生成'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+	})
+	test('a persistent answer on an always-ask local card is rejected without writing',async()=>{
+		const f=localFixture();makeLocal(f);f.facts.name='提交'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,persistent:true,actionDigest:req.actionDigest})).toBe(false)
+		expect(f.localSiteGrants.size).toBe(0);expect(f.sessionGrants.size).toBe(0)
+		// unwind with a plain denial
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})).toBe(true)
+		await expect(run).rejects.toThrow('denied')
+	})
+	test('a stored localSite grant covers later clean actions without a card and audits forever_grant',async()=>{
+		const f=localFixture();makeLocal(f);f.localSiteGrants.add('http://127.0.0.1:5173')
+		f.users[0]!.text='全新的一轮消息'
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='forever_grant')).toBe(true)
+		expect(f.audits.some(e=>(e as any).result==='dispatched'&&(e as any).reason==='forever_grant')).toBe(true)
+	})
+	test('a stored localSite grant never covers a dangerous-word local action',async()=>{
+		const f=localFixture();makeLocal(f);f.localSiteGrants.add('http://127.0.0.1:5173');f.facts.name='提交'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f);expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('a localSite grant is keyed by the origin: another loopback origin still asks',async()=>{
+		const f=localFixture();makeLocal(f);f.localSiteGrants.add('http://127.0.0.1:5173')
+		const g=localFixture();makeLocal(g,'http://localhost:4173/');g.localSiteGrants.add('http://127.0.0.1:5173')
+		const run=g.auth.perform(['click','@e1'],g.dispatch)
+		await pending(g);expect(g.effects).toBe(0)
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+})

@@ -629,7 +629,9 @@ export class BrowserActionAuthorization {
          *  grant; resolve() rejects alwaysAllow on every other card. */
         offersSessionGrant: boolean;
         /** POO-472 (GRANT-02): only the recordable four-key cards offer
-         *  「始终允许」; resolve() rejects persistent on every other card. */
+         *  「始终允许」; POO-473 (spec §7) adds the clean local card (spec §7
+         *  统一四键, long-lived localSite grant) — resolve() rejects persistent
+         *  on every other card (always-ask, once, two-key). */
         offersForeverGrant: boolean;
     }>();
     private cancellationGeneration = 0;
@@ -693,6 +695,15 @@ export class BrowserActionAuthorization {
         // RECORDABLE_ITEMS, origin http(s)); a rejection surfaces to the audit
         // trail via the failed card's regular flow and the grant never lies.
         websiteForeverGrant?: { add(origin: string, category: WebsiteGrantCategory): void };
+        // POO-473 (spec §7 统一四键): the LOCAL preview page's FOREVER level
+        // (「始终允许」) — the persistent remembered-grants store's `localSite`
+        // kind, keyed 账号+loopback origin (no category dimension: it covers
+        // every clean local action on the origin). Read fresh on every clean
+        // local action (with the wiring's unattended guard) and written right
+        // after a persistent approval on a card that offered it (resolve()
+        // rejects persistent everywhere else). A rejection surfaces through
+        // the wiring's error logging and the grant never lies.
+        localSiteForeverGrant?: { has(origin: string): boolean; add(origin: string): void };
         // Pacing for the bounded pre-dispatch re-authorization retries; tests inject an immediate no-op.
         retryDelay?: (ms: number) => void | Promise<void>;
     }) { }
@@ -965,7 +976,13 @@ export class BrowserActionAuthorization {
         // granted top-level origin across turns; dangerous-word actions are
         // never covered (rule 12).
         const sessionGranted = kind === 'local' && !localAlwaysConfirm && localOrigin !== null && (this.deps.sessionGrant?.has(localOrigin) ?? false);
-        const covered = modeFree || turnGrant || sessionGranted;
+        // POO-473 (spec §7): the same coverage question for the persistent
+        // localSite level (本机预览页的「始终允许」). Same guard shape as the
+        // session grant — dangerous-word actions (localAlwaysConfirm) are
+        // never covered, and the wiring-side host answers false for
+        // unattended turns (记住的授权无人值守不认).
+        const localForeverGranted = kind === 'local' && !localAlwaysConfirm && localOrigin !== null && (this.deps.localSiteForeverGrant?.has(localOrigin) ?? false);
+        const covered = modeFree || turnGrant || sessionGranted || localForeverGranted;
         // POO-400 rules 3/4/6: two-model agreement auto-execution, re-derived
         // by THIS authorization core on external pages. Every condition must
         // hold: external page, act asked 'auto' with the runtime's automatic
@@ -1051,7 +1068,7 @@ export class BrowserActionAuthorization {
         // model:grant:forever) at the tail — every EXTERNAL action is ruled by
         // the model first (review P1-1), and none of the earlier sources can
         // cover an external action (they all require kind 'local').
-        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:other:allow-all' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;
+        const grantReason: 'permission_mode' | 'forever_grant' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:other:allow-all' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : localForeverGranted ? 'forever_grant' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;
         const digest = browserActionDigest({ scope, parts, facts: digestFacts(facts), userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
         // A dangerous 'local' action never dedupes across occurrences — each click
@@ -1097,7 +1114,7 @@ export class BrowserActionAuthorization {
             // originalAuthority survives the model card on complete business
             // facts (POO-113, audited as original_authority — third-round
             // review P2-5).
-            if (!agreementAuto && (agreementForcedCard || (kind !== 'ordinary' && !externalModelAuto) || externalModelCard) && !turnGrant && !modeFree && !sessionGranted && !originalAuthorityApplies) {
+            if (!agreementAuto && (agreementForcedCard || (kind !== 'ordinary' && !externalModelAuto) || externalModelCard) && !turnGrant && !modeFree && !sessionGranted && !localForeverGranted && !originalAuthorityApplies) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();
@@ -1116,7 +1133,10 @@ export class BrowserActionAuthorization {
                         digest,
                         resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); },
                         offersSessionGrant: (kind === 'local' && !localAlwaysConfirm) || recordableCard,
-                        offersForeverGrant: recordableCard,
+                        // POO-473: a clean local card offers the FOREVER level
+                        // too (the localSite grant); always-ask local cards
+                        // never do.
+                        offersForeverGrant: recordableCard || (kind === 'local' && !localAlwaysConfirm),
                     });
                     try {
                         // POO-473 交付物 3（打码）：只有呈现层拿到打码后的 parts ——
@@ -1162,6 +1182,14 @@ export class BrowserActionAuthorization {
                     this.localGrants.set(loopbackPageOrigin(facts.url)!, { scopeKey, userSource });
                     if (decision.alwaysAllow === true)
                         this.deps.sessionGrant?.add(loopbackPageOrigin(facts.url)!);
+                    // POO-473 (spec §7 统一四键): the local page's 「始终允许」
+                    // answer lands in the persistent remembered-grants store
+                    // (kind 'localSite', 账号+loopback origin) through the
+                    // injected host. resolve() only accepted persistent on a
+                    // card that offered it (clean local), so an always-ask card
+                    // can never reach this line.
+                    if (decision.persistent === true)
+                        this.deps.localSiteForeverGrant?.add(loopbackPageOrigin(facts.url)!);
                 }
                 else if (recordableCard && decision.alwaysAllow === true) {
                     // POO-472（spec §4 三档有效期）：真实网站可记卡的记住授权在

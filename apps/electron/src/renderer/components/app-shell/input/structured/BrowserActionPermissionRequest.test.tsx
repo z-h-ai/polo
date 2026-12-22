@@ -116,7 +116,7 @@ afterEach(() => {
 })
 
 describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12)', () => {
-  it('local card renders title, main sentence, fact row, a collapsed details toggle, three buttons and the scope note', () => {
+  it('local card renders title, main sentence, fact row, a collapsed details toggle, four unified buttons and the scope note', () => {
     const { container } = renderCard(makeRequest('card-local-1', localCard()))
 
     expect(screen.getByText('助手想在网页上执行一个操作，等你允许')).toBeDefined()
@@ -131,11 +131,13 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     const toggle = detailsToggle()
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByText('click 「许个愿」')).toBeNull()
-    // Rules 10/11: three buttons on a turnAndSession card + scope note
-    expect(screen.getByText('允许')).toBeDefined()
+    // POO-473 交付物 5: the unified four-key set on the local preview card
+    // (允许一次=本轮, 这次对话都允许=本会话, 始终允许=长期 localSite 档).
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('这次对话都允许')).toBeDefined()
     expect(screen.getByText('始终允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
-    expect(screen.getByText('“允许”本轮有效，“始终允许”本会话内不再询问这个页面')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
+    expect(screen.getByText('「允许一次」只管本轮；「这次对话都允许」本会话内不再询问这个页面；「始终允许」长期有效，可在 设置 → 权限 收回')).toBeDefined()
   })
 
   it('a dangerous local card renders two buttons and the always-ask note', () => {
@@ -262,7 +264,7 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     expect(container.querySelector('span.line-clamp-2')?.textContent).toBe(value72)
   })
 
-  it('allow sends digest and phase; always-allow sends alwaysAllow true; deny sends false', async () => {
+  it('the local four-key card routes once / session / persistent / deny over the same channels', async () => {
     const user = userEvent.setup({ document: window.document })
     const { harness } = renderCard(makeRequest('card-buttons-6', localCard()))
 
@@ -270,15 +272,22 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
       await user.click(allowButton())
     })
     await act(async () => {
+      await user.click(screen.getByText('这次对话都允许'))
+    })
+    await act(async () => {
       await user.click(screen.getByText('始终允许'))
     })
     await act(async () => {
-      await user.click(screen.getByText('拒绝'))
+      await user.click(screen.getByText('不允许'))
     })
 
+    // POO-473 交付物 5: 允许一次 = plain allow (this turn), 这次对话都允许 =
+    // session grant, 始终允许 = persistent (the long-lived localSite grant),
+    // 不允许 = deny. Same channels as the rememberable website card.
     expect(harness.responses).toEqual([
       { type: 'permission', allowed: true, alwaysAllow: false, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
       { type: 'permission', allowed: true, alwaysAllow: true, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: true, alwaysAllow: true, options: { persistent: true }, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
       { type: 'permission', allowed: false, alwaysAllow: false, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
     ])
   })

@@ -6,7 +6,7 @@ import {SessionManager} from '../SessionManager'
 import {BrowserActionAuthorization,browserActionDigest,type BrowserActionConfirmation,type BrowserActionScope} from '@polo-ai/shared/agent/browser-action-authorization'
 import {defaultBrowserPolicy} from '@polo-ai/shared/admin/browser-policy-contract'
 import {createRememberedGrantsStore} from '@polo-ai/shared/agent/core/remembered-grants-store'
-import {requiresInteractiveConfirmation} from '../browser-local-grants'
+import {createLocalSiteForeverGrantHost, requiresInteractiveConfirmation} from '../browser-local-grants'
 const scope={accountId:'a',productSpaceId:'p',sessionId:'s',generation:1}
 function fixture(){const manager=new SessionManager() as any;let native=0,legacy=0;const id='browser-action-owned';manager.pendingPermissionRequests.set(id,{sessionId:'s',type:'browser_action',browserScope:scope,actionDigest:'original'});manager.browserActionAuthorizations.set('s',{resolve:(requestId:string,actualScope:unknown,decision:unknown)=>{expect(requestId).toBe(id);expect(actualScope).toEqual(scope);expect(decision).toEqual({allowed:true,alwaysAllow:false,actionDigest:'original'});native++;return true}});manager.sessions.set('s',{agent:{respondToPermission(){legacy++}}});return{manager,id,get native(){return native},get legacy(){return legacy}}}
 for(const [description,sessionId,digest,alwaysAllow,extra]of [ ['cross-session','other','original',false,{}],['wrong-digest','s','bad',false,{}],['broad-grant','s','original',true,{}],['remember-window','s','original',false,{rememberForMinutes:10}] ]as const)test('browser confirmation RPC rejects '+description+' without consuming the original',()=>{const f=fixture();expect(f.manager.respondToPermission(sessionId,f.id,true,alwaysAllow,{browserActionDigest:digest,...extra})).toBe(false);expect(f.manager.pendingPermissionRequests.has(f.id)).toBe(true);expect(f.native).toBe(0);expect(f.legacy).toBe(0)})
@@ -55,10 +55,13 @@ function wiredFixture(targetName: string, turnSource: string | undefined = 'desk
 		userMessages: () => [{ id: 'user', text: '点测一下本机页面' }],
 		confirm: r => {
 			if (requiresInteractiveConfirmation(turnSource, hidden)) throw new Error('Browser action requires an interactive user confirmation')
-			// POO-472: the pending metadata carries BOTH offered remember levels,
-			// read from the card scope exactly like the production wiring does.
+			// POO-472/473: the pending metadata carries BOTH offered remember
+			// levels, read from the card scope exactly like the production
+			// wiring does — the clean local 'turnAndSession' card offers the
+			// FOREVER level too since POO-473 (its 始终允许 writes the
+			// persistent localSite grant); 'alwaysAsk' and 'once' offer neither.
 			const cardScope = r.browserAction.card?.scope
-			manager.pendingPermissionRequests.set(r.requestId, { sessionId: 's', type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: cardScope === 'turnAndSession' || cardScope === 'rememberable', offersForeverGrant: cardScope === 'rememberable' })
+			manager.pendingPermissionRequests.set(r.requestId, { sessionId: 's', type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: cardScope === 'turnAndSession' || cardScope === 'rememberable', offersForeverGrant: cardScope === 'turnAndSession' || cardScope === 'rememberable' })
 			confirmed = r
 		},
 		sessionGrant: {
@@ -73,10 +76,19 @@ function wiredFixture(targetName: string, turnSource: string | undefined = 'desk
 		websiteForeverGrant: {
 			add: (origin: string, category: 'outbound' | 'script' | 'upload') => store.addWebsiteGrant('a', origin, category),
 		},
+		// POO-473 (spec §7): the local preview page's FOREVER level — the same
+		// production host factory over the same temp store (account 'a', the
+		// unattended guard mirrors the confirm guard above).
+		localSiteForeverGrant: createLocalSiteForeverGrantHost({
+			sessionId: 's',
+			accountId: () => 'a',
+			attended: () => !requiresInteractiveConfirmation(turnSource, hidden),
+			store,
+		}),
 	})
 	manager.browserActionAuthorizations.set('s', auth)
 	return {
-		manager, auth, store,
+		manager, auth, store, dir,
 		get confirmed() { return confirmed },
 		dispose() { rmSync(dir, { recursive: true, force: true }) },
 	}
@@ -224,4 +236,45 @@ test('a persistent response on a once external card is rejected without consumin
 		expect(f.manager.respondToPermission('s', card.requestId, true, false, { browserActionDigest: card.actionDigest })).toBe(true)
 		expect(await run).toBe(1)
 	} finally { f.dispose() }
+})
+
+// ---------------------------------------------------------------------------
+// POO-473 (spec §7 统一四键): the LOCAL preview page card's long-lived
+// 「始终允许」 — the persistent response rides the same two gates into the
+// remembered-grants store's `localSite` kind (账号+origin, no category), and
+// the stored grant is readable by a FRESH store instance over the same file
+// (跨重启). The always-ask (运营词) local card keeps refusing every remember
+// response without being consumed.
+// ---------------------------------------------------------------------------
+test('the clean local card routes 始终允许 into the localSite store; the grant survives a fresh store instance', async () => {
+	const f = wiredFixture('计算')
+	try {
+		const run = f.auth.perform(['click', '@e1'], async () => 1)
+		const card = await waitForCard(f)
+		expect(card.browserAction.card?.scope).toBe('turnAndSession')
+		expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest, persistent: true })).toBe(true)
+		expect(await run).toBe(1)
+		// The localSite grant landed in the persistent store...
+		expect(f.store.hasLocalSiteGrant('a', 'http://127.0.0.1:5173')).toBe(true)
+		// ...and is readable from a fresh store instance over the same file
+		// (the 跨重启 guarantee; settings-page revoke uses the same paths).
+		const reopened = createRememberedGrantsStore({ filePath: join(f.dir, 'remembered-grants.json') })
+		expect(reopened.hasLocalSiteGrant('a', 'http://127.0.0.1:5173')).toBe(true)
+		expect(reopened.listWebsiteGrants('a')).toEqual([expect.objectContaining({ origin: 'http://127.0.0.1:5173' })])
+		expect(f.manager.pendingPermissionRequests.has(card.requestId)).toBe(false)
+	} finally { f.dispose() }
+})
+test('the always-ask (运营词) local card still rejects persistent without being consumed', async () => {
+	const d = wiredFixture('提交')
+	try {
+		const dRun = d.auth.perform(['click', '@e1'], async () => 2)
+		const dCard = await waitForCard(d)
+		expect(dCard.browserAction.card?.scope).toBe('alwaysAsk')
+		expect(d.manager.respondToPermission('s', dCard.requestId, true, true, { browserActionDigest: dCard.actionDigest, persistent: true })).toBe(false)
+		expect(d.manager.pendingPermissionRequests.has(dCard.requestId)).toBe(true)
+		expect(d.store.hasLocalSiteGrant('a', 'http://127.0.0.1:5173')).toBe(false)
+		// unwind: the plain allow still works (two-key semantics unchanged).
+		expect(d.manager.respondToPermission('s', dCard.requestId, true, false, { browserActionDigest: dCard.actionDigest })).toBe(true)
+		expect(await dRun).toBe(2)
+	} finally { d.dispose() }
 })

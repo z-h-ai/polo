@@ -1814,7 +1814,7 @@ export const chatComponents: ComponentEntry[] = [
       },
       {
         name: 'Browser Action Card (Local)',
-        description: 'POO-378 local page card: one-sentence main, fact row, collapsed details, three buttons (allow / always allow / deny)',
+        description: 'POO-473 local page card: the unified four-key set (允许一次 / 这次对话都允许 / 始终允许 / 不允许); 始终允许 answers with options.persistent (the localSite grant)',
         props: {
           inputMode: 'browser_permission_local',
           showFollowUps: false,
@@ -1822,7 +1822,7 @@ export const chatComponents: ComponentEntry[] = [
       },
       {
         name: 'Browser Action Card (Dangerous Word)',
-        description: 'POO-378 dangerous-word local card: two buttons (allow / deny) and the always-ask scope note',
+        description: 'POO-378 dangerous-word local card (POO-473): two keys 允许一次 / 不允许 and the always-ask scope note — no remember entry',
         props: {
           inputMode: 'browser_permission_dangerous',
           showFollowUps: false,

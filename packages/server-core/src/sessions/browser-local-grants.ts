@@ -166,6 +166,47 @@ export function createWebsiteGrantHints(deps: {
 }
 
 /**
+ * POO-473 (spec §7 统一四键): the LOCAL preview page's FOREVER level host —
+ * the persistent remembered-grants store's `localSite` kind, keyed
+ * 账号+loopback origin (no category dimension: it covers every clean
+ * local-page action on the origin; dangerous-word actions re-ask because the
+ * authorization core never consults any grant for them).
+ *
+ * Same guard pattern as `createWebsiteGrantHints` (GRANT-06 无人值守 + spec
+ * §4: 无人值守不认记住的授权): a turn with no interactive user present NEVER
+ * consults the store (`has` answers false), and an unavailable trusted
+ * account answers false — every failure direction is 「无授权」.
+ * `add` validates through the store (account + http(s) origin) and THROWS on
+ * rejection so the wiring's error logging records it — a grant is never
+ * reported as written when it was not.
+ */
+export function createLocalSiteForeverGrantHost(deps: {
+  sessionId: string
+  /** The trusted account, resolved fresh per call; a throw answers false. */
+  accountId: () => string
+  /** Whether an interactive user is present (false = unattended). */
+  attended: () => boolean
+  store: Pick<RememberedGrantsStore, 'hasLocalSiteGrant' | 'addLocalSiteGrant'>
+}): { has(origin: string): boolean; add(origin: string): void } {
+  return {
+    has(origin: string): boolean {
+      if (!deps.attended()) return false
+      if (origin === '') return false
+      let accountId: string
+      try {
+        accountId = deps.accountId()
+      } catch {
+        return false
+      }
+      return deps.store.hasLocalSiteGrant(accountId, origin)
+    },
+    add(origin: string): void {
+      deps.store.addLocalSiteGrant(deps.accountId(), origin)
+    },
+  }
+}
+
+/**
  * POO-378 rules 16/17: why a presented card was settled, mapped to the
  * post-hoc conversation-flow notice key. Aborted and native-refused cards
  * carry no notice (`null`) — the renderer retires the card and the tool

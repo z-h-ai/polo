@@ -87,8 +87,14 @@ function isValidRememberedGrant(value: unknown): value is RememberedGrant {
   // POO-472: a `website` entry additionally carries a legal action category
   // and its pattern must BE an http(s) origin — a hand-edited or truncated
   // file drops such entries instead of silently honoring them.
+  // POO-473: a `localSite` entry is origin-shaped the same way (the loopback
+  // preview page's origin) but carries NO category — it covers every clean
+  // local-page action on that origin.
   if (candidate.kind === 'website') {
     if (asWebsiteGrantCategory(candidate.category) === null) return false;
+    if (websiteGrantOriginPattern(candidate.pattern) === null) return false;
+  } else if (candidate.kind === 'localSite') {
+    if (candidate.category !== undefined) return false;
     if (websiteGrantOriginPattern(candidate.pattern) === null) return false;
   } else if (candidate.category !== undefined) {
     return false;
@@ -206,6 +212,11 @@ function assertValidGrantInput(grant: RememberedGrantInput): void {
   if (grant.kind === 'website') {
     throw new Error('Website grants must be written through addWebsiteGrant');
   }
+  // POO-473: same isolation for `localSite` — the dedicated addLocalSiteGrant()
+  // validates the origin before the write.
+  if (grant.kind === 'localSite') {
+    throw new Error('Local-site grants must be written through addLocalSiteGrant');
+  }
   if (typeof grant.pattern !== 'string' || grant.pattern === '' || grant.pattern.length > PATTERN_MAX_LENGTH) {
     throw new Error(`Invalid remembered grant pattern: empty or longer than ${PATTERN_MAX_LENGTH} characters`);
   }
@@ -226,8 +237,12 @@ export interface RemoveGrantKey {
 export interface WebsiteGrantRecord {
   /** The site's http(s) origin (the persisted pattern). */
   origin: string;
-  /** The remembered action category (`outbound` / `script` / `upload`). */
-  category: WebsiteGrantCategory;
+  /**
+   * The remembered action category (`outbound` / `script` / `upload`).
+   * POO-473: `undefined` on a `localSite` record — that grant covers EVERY
+   * clean local-page action on the origin (no category dimension).
+   */
+  category?: WebsiteGrantCategory;
   /** Display text fixed at write time (the origin). */
   label: string;
   createdAt: number;
@@ -272,6 +287,22 @@ export interface RememberedGrantsStore {
   removeWebsiteGrant(accountId: string, origin: string, category: WebsiteGrantCategory): { removed: boolean };
   /** All website grants of one account (settings page 「网站」分组, POO-474). */
   listWebsiteGrants(accountId: string): WebsiteGrantRecord[];
+  /**
+   * POO-473: a `localSite` grant covers every CLEAN local-page action on this
+   * loopback preview origin (账号+origin, no category dimension — the local
+   * card's 始终允许 answer writes here; dangerous-word actions are never
+   * covered, the authorization core keeps its own guard). Exact origin match, same
+   * http(s) origin validation as website grants.
+   */
+  hasLocalSiteGrant(accountId: string, origin: string): boolean;
+  /**
+   * Upsert on `(accountId, origin)`; re-granting only refreshes `createdAt`.
+   * Validates before the write transaction: the origin must be http(s) —
+   * anything else is rejected with an error.
+   */
+  addLocalSiteGrant(accountId: string, origin: string): RememberedGrant;
+  /** Remove one local-site grant (settings-page revoke); `{ removed: false }` when absent. */
+  removeLocalSiteGrant(accountId: string, origin: string): { removed: boolean };
   /** Remove one grant; `{ removed: false }` when it does not exist. */
   remove(scope: RememberedGrantScope, key: RemoveGrantKey): { removed: boolean };
   /** All groups in the file (every project/workspace, for the settings page). */
@@ -505,10 +536,83 @@ export function createRememberedGrantsStore(options: CreateRememberedGrantsStore
       if (!entry) return [];
       const records: WebsiteGrantRecord[] = [];
       for (const grant of entry.grants) {
+        // POO-473: `localSite` records ride the same account scope tuple and
+        // the same settings-page listing (category-less rows).
+        if (grant.kind === 'localSite') {
+          if (websiteGrantOriginPattern(grant.pattern) === null) continue;
+          records.push({ origin: grant.pattern, label: grant.label, createdAt: grant.createdAt });
+          continue;
+        }
         if (grant.kind !== 'website' || grant.category === undefined) continue;
         records.push({ origin: grant.pattern, category: grant.category, label: grant.label, createdAt: grant.createdAt });
       }
       return records;
+    },
+
+    // ----------------------------------------------------------
+    // POO-473: localSite grants (本机预览页的长期档, spec §7 统一四键).
+    // Same account scope tuple, same transaction lock, same upsert semantics
+    // and origin validation as website grants — the record just carries no
+    // action category: the grant covers every CLEAN local-page action on the
+    // origin (dangerous-word actions re-ask; enforced by the authorization
+    // core's own localAlwaysConfirm guard, never by the store).
+    // ----------------------------------------------------------
+
+    hasLocalSiteGrant(accountId, origin) {
+      const pattern = websiteGrantOriginPattern(origin);
+      if (pattern === null) return false;
+      const entry = readCached().get(websiteScopeKeyOf(accountId));
+      if (!entry) return false;
+      return entry.grants.some((grant) => grant.kind === 'localSite' && grant.pattern === pattern);
+    },
+
+    addLocalSiteGrant(accountId, origin) {
+      if (typeof accountId !== 'string' || accountId === '') {
+        throw new Error('Invalid local-site grant account: expected a non-empty string');
+      }
+      const pattern = websiteGrantOriginPattern(origin);
+      if (pattern === null) {
+        throw new Error(`Invalid local-site grant origin: ${String(origin)} is not an http(s) origin`);
+      }
+      const scopeKey = websiteScopeKeyOf(accountId);
+      return transact(scopes => {
+        let entry = scopes.get(scopeKey);
+        if (!entry) {
+          entry = { label: accountId, grants: [] };
+          scopes.set(scopeKey, entry);
+        }
+        const createdAt = now();
+        const existing = entry.grants.find(
+          (candidate) => candidate.kind === 'localSite' && candidate.pattern === pattern,
+        );
+        let stored: RememberedGrant;
+        if (existing) {
+          // Upsert: only createdAt refreshes; the label stays as first written.
+          existing.createdAt = createdAt;
+          stored = existing;
+        } else {
+          stored = { kind: 'localSite', pattern, label: pattern, createdAt };
+          entry.grants.push(stored);
+        }
+        return { changed: true, result: stored };
+      });
+    },
+
+    removeLocalSiteGrant(accountId, origin) {
+      const pattern = websiteGrantOriginPattern(origin);
+      if (pattern === null) return { removed: false };
+      const scopeKey = websiteScopeKeyOf(accountId);
+      return transact<{ removed: boolean }>(scopes => {
+        const entry = scopes.get(scopeKey);
+        if (!entry) return { changed: false, result: { removed: false } };
+        const target = entry.grants.find(
+          (candidate) => candidate.kind === 'localSite' && candidate.pattern === pattern,
+        );
+        if (!target) return { changed: false, result: { removed: false } };
+        entry.grants = entry.grants.filter((candidate) => candidate !== target);
+        if (entry.grants.length === 0) scopes.delete(scopeKey);
+        return { changed: true, result: { removed: true } };
+      });
     },
 
     remove(scope, key) {
@@ -517,6 +621,12 @@ export function createRememberedGrantsStore(options: CreateRememberedGrantsStore
       // origin. The dedicated removeWebsiteGrant() is the only removal path.
       if (key.kind === 'website') {
         throw new Error('Website grants must be removed through removeWebsiteGrant');
+      }
+      // POO-473: same isolation for `localSite` (the generic scope path cannot
+      // even address the account tuple; the dedicated removeLocalSiteGrant()
+      // is the only removal path).
+      if (key.kind === 'localSite') {
+        throw new Error('Local-site grants must be removed through removeLocalSiteGrant');
       }
       const scopeKey = scopeKeyOf(scope);
       return transact<{ removed: boolean }>(scopes => {

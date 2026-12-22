@@ -29,7 +29,8 @@ export type RememberedGrantKind =
   | 'file'
   | 'command_prefix'
   | 'mcp_tool'
-  | 'website';
+  | 'website'
+  | 'localSite';
 
 export const REMEMBERED_GRANT_KINDS: readonly RememberedGrantKind[] = [
   'app_folder',
@@ -38,6 +39,7 @@ export const REMEMBERED_GRANT_KINDS: readonly RememberedGrantKind[] = [
   'command_prefix',
   'mcp_tool',
   'website',
+  'localSite',
 ];
 
 /**
@@ -63,7 +65,8 @@ export function asWebsiteGrantCategory(value: unknown): WebsiteGrantCategory | n
  *   absolute file path; `mcp_tool` → tool name; `command_prefix` → first word
  *   (or first two words for multi-subcommand tools), or the WHOLE command with
  *   `match: 'exact'` for multi-segment commands; `website` (POO-472) → the
- *   site's http(s) ORIGIN (the trusted top-level origin).
+ *   site's http(s) ORIGIN (the trusted top-level origin); `localSite`
+ *   (POO-473) → the loopback preview page's http(s) ORIGIN.
  * - `label`: human-readable text fixed at write time (card / settings display).
  * - `match`: `'prefix'` (default) = pattern is a class key matched by
  *   equality; `'exact'` = only the identical full command matches. `website`

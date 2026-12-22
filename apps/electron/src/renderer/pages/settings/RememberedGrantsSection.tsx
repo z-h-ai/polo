@@ -33,6 +33,10 @@ const KIND_LABEL_KEYS: Record<RememberedGrantKind, string> = {
   command_prefix: 'settings.permissions.rememberedGrants.kindCommand',
   mcp_tool: 'settings.permissions.rememberedGrants.kindMcpTool',
   website: 'settings.permissions.rememberedGrants.kindWebsite',
+  // POO-473: the 本机预览页 grant kind — like `website`, listed only from
+  // POO-474's 网站分组 (the key exists for type exhaustiveness and 474's
+  // rendering; the store already persists and lists the records).
+  localSite: 'settings.permissions.rememberedGrants.kindLocalSite',
 }
 
 export default function RememberedGrantsSection() {

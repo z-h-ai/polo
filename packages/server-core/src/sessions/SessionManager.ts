@@ -18,7 +18,7 @@ import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
 // POO-378 U6: session-scoped "always allow" grants + the pure wiring helpers
 // (settled-reason notice, unattended guard, permission-mode resolution).
-import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
+import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createLocalSiteForeverGrantHost, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
 // POO-472: the persistent FOREVER level of the remembered website grants
 // (「始终允许」) — the same store the project/workspace settings use.
 import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
@@ -8874,6 +8874,17 @@ export class SessionManager implements ISessionManager {
               }
             },
           },
+          // POO-473 (spec §7 统一四键): the local preview page's 「始终允许」
+          // (long-lived) — the persistent remembered-grants store's localSite
+          // kind, 账号+loopback origin, no category. Reads honor the unattended
+          // guard (记住的授权无人值守不认); a rejected write is logged and the
+          // grant never lies.
+          localSiteForeverGrant: createLocalSiteForeverGrantHost({
+            sessionId: sid,
+            accountId: () => browserScope().accountId,
+            attended: () => !requiresInteractiveConfirmation(managed.activeTurnSource, managed.hidden),
+            store: rememberedGrantsStore,
+          }),
           // POO-472 (GRANT-06 无人值守 + spec §4 查询): the real hints —
           // 有人在场才查库（无人值守回合返回空 grant，记住的授权不放行），
           // 会话级查 browserAuthorizationGrants、forever 级查持久库，实现
@@ -8893,11 +8904,14 @@ export class SessionManager implements ISessionManager {
             presentations.set(request.requestId, request)
             // POO-472: the remember levels a card offered travel with the
             // pending metadata — 'rememberable' (recordable four-key card)
-            // offers both remember levels, 'turnAndSession' (clean local)
-            // keeps offering the session level only; 前六项/once/two-key
-            // cards offer neither and the response gates reject accordingly.
+            // offers both remember levels. POO-473 (spec §7 统一四键): the
+            // clean local card ('turnAndSession') now offers them too — its
+            // 「始终允许」 writes the persistent localSite grant; the
+            // always-ask local card ('alwaysAsk', 运营词) and the 前六项/
+            // once/two-key cards still offer neither and the response gates
+            // reject accordingly.
             const cardScope = request.browserAction.card?.scope
-            this.pendingPermissionRequests.set(request.requestId, {sessionId:sid,type:'browser_action',browserScope:request.scope,actionDigest:request.actionDigest,offersSessionGrant:cardScope==='turnAndSession'||cardScope==='rememberable',offersForeverGrant:cardScope==='rememberable'})
+            this.pendingPermissionRequests.set(request.requestId, {sessionId:sid,type:'browser_action',browserScope:request.scope,actionDigest:request.actionDigest,offersSessionGrant:cardScope==='turnAndSession'||cardScope==='rememberable',offersForeverGrant:cardScope==='turnAndSession'||cardScope==='rememberable'})
             this.sendEvent({type:'permission_request',sessionId:sid,request:{requestId:request.requestId,sessionId:sid,toolName:'browser_tool',type:'browser_action',description:request.description,browserAction:request.browserAction}},managed.workspace.id)
           },
           settled: (requestId, phase, reason) => {
@@ -14245,16 +14259,18 @@ export class SessionManager implements ISessionManager {
     const browserMeta = this.pendingPermissionRequests.get(requestId)
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
       // POO-472 (GRANT-02 两道闸之一): a `persistent` response is honored
-      // ONLY on a card that offered the FOREVER level (recordable scope
-      // 'rememberable'); rememberForMinutes stays rejected outright for
+      // ONLY on a card that offered the FOREVER level — recordable scope
+      // 'rememberable', and since POO-473 (spec §7 统一四键) also the clean
+      // local 'turnAndSession' card (its 「始终允许」 writes the persistent
+      // localSite grant); rememberForMinutes stays rejected outright for
       // browser actions. `alwaysAllow` passes only for an APPROVAL on a card
       // that offered the session level (clean local 'turnAndSession' or
       // recordable 'rememberable'). The authorization's resolve() re-checks
       // both offered flags against ITS pending entry — double gate; deny,
       // 前六项, once and two-key cards keep the outright rejection. The
       // grants themselves are written by the shared layer after resolve
-      // accepts (deps.websiteSessionGrant / deps.websiteForeverGrant) — the
-      // host does NOT write them here.
+      // accepts (deps.websiteSessionGrant / deps.websiteForeverGrant /
+      // deps.localSiteForeverGrant) — the host does NOT write them here.
       if (!browserMeta || browserMeta.sessionId !== sessionId || !browserMeta.browserScope
         || options?.rememberForMinutes !== undefined
         || (options?.persistent === true && browserMeta.offersForeverGrant !== true)

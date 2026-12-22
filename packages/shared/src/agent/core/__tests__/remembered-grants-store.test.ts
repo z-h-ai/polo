@@ -241,6 +241,91 @@ describe('remembered grants store', () => {
       ).toThrow(/removeWebsiteGrant/);
       expect(store.listWebsiteGrants(SCOPE.productSpaceId)).toEqual([]);
     });
+
+    it('routes localSite grants to the dedicated paths too (POO-473)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'localSite', pattern: 'http://127.0.0.1:8080', label: 'x' } as never),
+      ).toThrow(/addLocalSiteGrant/);
+      expect(() =>
+        store.remove(SCOPE, { kind: 'localSite', pattern: 'http://127.0.0.1:8080' }),
+      ).toThrow(/removeLocalSiteGrant/);
+      expect(store.listWebsiteGrants(SCOPE.productSpaceId)).toEqual([]);
+    });
+  });
+
+  // ------------------------------------------------------------
+  // POO-473: the 本机预览页 long-lived level — 账号 + loopback origin, no
+  // category dimension (covers every clean local action on the origin).
+  // ------------------------------------------------------------
+  describe('localSite grants (POO-473)', () => {
+    const ACCOUNT = 'account-a';
+    const LOOPBACK = 'http://127.0.0.1:8080';
+
+    it('keeps the record across a fresh store instance and matches the exact origin (跨重启)', () => {
+      const writer = createRememberedGrantsStore({ filePath });
+      writer.addLocalSiteGrant(ACCOUNT, LOOPBACK);
+
+      // "Restart": a brand-new instance over the same file.
+      const reader = createRememberedGrantsStore({ filePath });
+      expect(reader.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(true);
+      // A full page URL of the same loopback origin normalizes to the origin.
+      expect(reader.hasLocalSiteGrant(ACCOUNT, LOOPBACK + '/preview')).toBe(true);
+      // Another loopback origin (different port / host) still asks.
+      expect(reader.hasLocalSiteGrant(ACCOUNT, 'http://127.0.0.1:5173')).toBe(false);
+      expect(reader.hasLocalSiteGrant(ACCOUNT, 'http://localhost:8080')).toBe(false);
+      // Another account never inherits the grant.
+      expect(reader.hasLocalSiteGrant('account-b', LOOPBACK)).toBe(false);
+    });
+
+    it('rejects invalid writes and never stores a half grant (fail-safe direction: 问)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() => store.addLocalSiteGrant('', LOOPBACK)).toThrow(/account/);
+      expect(() => store.addLocalSiteGrant(ACCOUNT, 'file:///etc/passwd')).toThrow(/http\(s\) origin/);
+      expect(() => store.addLocalSiteGrant(ACCOUNT, 'not a url')).toThrow();
+      expect(store.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(false);
+      expect(store.listWebsiteGrants(ACCOUNT)).toEqual([]);
+    });
+
+    it('lists localSite rows beside website rows (category-less) and revokes them', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.addWebsiteGrant(ACCOUNT, 'https://app.example.test', 'script');
+      store.addLocalSiteGrant(ACCOUNT, LOOPBACK);
+
+      const records = store.listWebsiteGrants(ACCOUNT);
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject({ origin: 'https://app.example.test', category: 'script' });
+      expect(records[1]).toMatchObject({ origin: LOOPBACK });
+      expect(records[1]?.category).toBeUndefined();
+
+      // The dedicated revoke path removes exactly the localSite record.
+      expect(store.removeLocalSiteGrant(ACCOUNT, LOOPBACK)).toEqual({ removed: true });
+      expect(store.removeLocalSiteGrant(ACCOUNT, LOOPBACK)).toEqual({ removed: false });
+      expect(store.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(false);
+      // The website record is untouched.
+      expect(store.hasWebsiteGrant(ACCOUNT, 'https://app.example.test', 'script')).toBe(true);
+    });
+
+    it('drops hand-edited localSite entries that break the shape (unknown category / bad origin)', () => {
+      const handEdited: unknown = {
+        version: 1,
+        scopes: {
+          [websiteScopeKeyOf(ACCOUNT)]: {
+            label: ACCOUNT,
+            grants: [
+              { kind: 'localSite', pattern: LOOPBACK, label: LOOPBACK, createdAt: 1000 },
+              { kind: 'localSite', pattern: 'file:///etc', label: 'x', createdAt: 1001 },
+              { kind: 'localSite', pattern: LOOPBACK, label: 'x', createdAt: 1002, category: 'script' },
+            ],
+          },
+        },
+      };
+      writeFileSync(filePath, JSON.stringify(handEdited), { mode: 0o600 });
+      const store = createRememberedGrantsStore({ filePath });
+      // Only the well-shaped entry survives validation.
+      expect(store.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(true);
+      expect(store.listWebsiteGrants(ACCOUNT)).toHaveLength(1);
+    });
   });
 
   // ------------------------------------------------------------
