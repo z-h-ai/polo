@@ -354,7 +354,8 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
         needsReply: entry.needsReply,
       })
     }
-    if (entry.project && result.changes.length > 0) {
+    // Review R4: never publish a fork clone as the ORIGINAL asset's version.
+    if (entry.project && !entry.forkOnWrite && result.changes.length > 0) {
       void publishProjectFileEdit({
         realPath: targetPath,
         productSpaceId: entry.project.productSpaceId,
@@ -726,7 +727,10 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
           })
         }
         // ⑦ immediate project publish for project files (ai-edit).
-        if (grant.project && result.changes.length > 0) {
+        // Review R4: a forkOnWrite clone is a NEW local file — publishing it
+        // as a new version of the ORIGINAL asset would replace the original
+        // (tool contract: "leaving the original untouched").
+        if (grant.project && forkedPath === undefined && result.changes.length > 0) {
           void publishProjectFileEdit({
             realPath: targetPath,
             productSpaceId: grant.project.productSpaceId,

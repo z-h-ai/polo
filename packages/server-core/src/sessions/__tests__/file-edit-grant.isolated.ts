@@ -641,6 +641,39 @@ describe('deferred retry re-checks (POO-450 review P1-6)', () => {
     expect(dispatchCalls).toHaveLength(0)
     fetchOutcome = 'ok'
   });
+
+  it('R4: a PROJECT-file fork never publishes as the ORIGINAL asset version', async () => {
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    trace.length = 0
+    fetchCalls.length = 0
+    publishCalls.length = 0
+    fetchOutcome = 'ok'
+    dispatchOutcome = {
+      status: 'applied',
+      rev: 'f'.repeat(64),
+      changes: [{ id: 'fk:1', anchor: { kind: 'text', line: 1, col: 1 }, before: '2026', after: '2027', op: 'replace-text', locate: { line: 1 } }],
+      notDone: [],
+    }
+    const file = realFile()
+    const before = readFileSync(file, 'utf-8')
+    const entry = retryEntry(file, {
+      project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as-1' },
+      forkOnWrite: true,
+    })
+    const outcome = await runDeferredFileEditRetry({ ...retryCtx(), entry } as never)
+    expect(outcome.status).toBe('applied')
+    // The edit landed on the CLONE…
+    expect(dispatchCalls[0]).toMatchObject({ path: entry.forkedPath })
+    // …and the ORIGINAL file's bytes were never touched by a publish —
+    // the clone is a NEW local file, not a new version of the original asset
+    // (review R4: the tool contract promises the original stays untouched).
+    expect(publishCalls).toHaveLength(0)
+    expect(readFileSync(file, 'utf-8')).toBe(before)
+    fetchOutcome = 'ok'
+  });
+
 });
 
 /* ------------------------------------------------------------------ */
