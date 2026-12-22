@@ -76,6 +76,11 @@ mock.module('@polo-ai/ui', () => ({
   ImagePreviewOverlay: () => createElement('div'),
   JSONPreviewOverlay: () => createElement('div'),
   PdfPagedViewer: () => createElement('div'),
+  // POO-450 review R6: the pane's lazy-face boundary reports through
+  // lib/error-reporting, which imports these two chunk helpers from the same
+  // barrel — link-time stubs only (no report fires in this suite).
+  loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+  pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
 }))
 
 const scrollCalls: Array<{ el: HTMLElement; options: unknown }> = []

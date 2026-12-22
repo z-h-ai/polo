@@ -1,4 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import type { ErrorInfo, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, ListTree, RotateCw } from 'lucide-react'
 import {
@@ -22,6 +23,7 @@ import { activeHeadingIndex, collectHeadings, type MarkdownHeading } from '@/com
 import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
 import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
 import { resolveDirectEditFace } from '@/components/file-editor/direct-edit-face'
+import { captureException, reactErrorBoundaryMechanism } from '../../lib/error-reporting'
 
 // F1 (POO-450 staging acceptance): both editing faces pulled the tiptap
 // chunk (~838KB) into the first-screen static closure (7,052,844B >
@@ -37,6 +39,45 @@ const MarkdownFileEditor = lazy(() =>
 const PlainTextFileEditor = lazy(() =>
   import('@/components/file-editor/PlainTextFileEditor').then((m) => ({ default: m.PlainTextFileEditor })),
 )
+
+// F1 review (R6): a lazy editing face that FAILS (chunk load error — React 18
+// caches the failed payload) must not climb to the root boundary and blank
+// the whole window into the crash page. Same relationship to
+// RootErrorBoundary as SettingsPageBoundary (POO-391): local to the pane, the
+// read-only face of the SAME content stays usable, and 「重试」 reloads the
+// window — remounting the lazy face re-throws the cached payload error, so a
+// whole-window reload is the only retry that can actually succeed.
+interface LazyFaceBoundaryProps {
+  children: ReactNode
+  /** The errorSource tag on the report (one boundary per face). */
+  errorSource: string
+  /** The pane-local read-only fallback body; receives the retry callback. */
+  fallback: (retry: () => void) => ReactNode
+}
+interface LazyFaceBoundaryState { error: Error | null }
+class LazyFaceBoundary extends Component<LazyFaceBoundaryProps, LazyFaceBoundaryState> {
+  state: LazyFaceBoundaryState = { error: null }
+
+  static getDerivedStateFromError(error: Error): LazyFaceBoundaryState {
+    return { error }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error(`[${this.props.errorSource}] lazy face failed:`, error)
+    captureException(error, {
+      mechanism: reactErrorBoundaryMechanism(),
+      tags: { errorSource: this.props.errorSource },
+      componentStack: info.componentStack,
+    })
+  }
+
+  private retry = () => { window.location.reload() }
+
+  render() {
+    if (this.state.error) return this.props.fallback(this.retry)
+    return this.props.children
+  }
+}
 
 export interface FilePreviewPaneProps {
   state: FilePreviewState
@@ -181,19 +222,36 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
   // overlay for the editing face (same autosave pipeline, U7 engine).
   if (directFace === 'plain-text' && text !== null && !state.error) {
     return (
-      <Suspense
-        fallback={
-          <div className="h-full flex items-center justify-center">
-            <Spinner className="text-lg text-muted-foreground" />
+      <LazyFaceBoundary
+        errorSource="file-preview-pane-plain-text"
+        fallback={(retry) => (
+          <div data-testid="file-preview-pane-plaintext-fallback" className="h-full flex flex-col">
+            <div className="flex-1 min-h-0 overflow-auto p-4">
+              <pre className="whitespace-pre-wrap break-words font-mono text-[12.5px] leading-5 text-foreground">{text}</pre>
+            </div>
+            <div className="flex items-center justify-center gap-2 border-t border-border px-4 py-2">
+              <span className="text-[11px] text-muted-foreground">{t('common.errorLoadingContent')}</span>
+              <button type="button" data-testid="file-preview-pane-face-retry" onClick={retry} title={t('common.retry')} className="p-1 rounded hover:bg-muted">
+                <RotateCw className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-        }
+        )}
       >
-        <PlainTextFileEditor
-          onClose={onClose}
-          filePath={state.filePath}
-          {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
-        />
-      </Suspense>
+        <Suspense
+          fallback={
+            <div className="h-full flex items-center justify-center">
+              <Spinner className="text-lg text-muted-foreground" />
+            </div>
+          }
+        >
+          <PlainTextFileEditor
+            onClose={onClose}
+            filePath={state.filePath}
+            {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
+          />
+        </Suspense>
+      </LazyFaceBoundary>
     )
   }
   if (text !== null && !state.error && code) return <CodePreviewOverlay {...common} content={text} language={state.type === 'code' ? state.language : 'plaintext'} mode="read" />
@@ -254,16 +312,35 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
           // lookups for both effects above.
           <div ref={markdownScrollRef} className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-2">
             {/* F1: the tiptap chunk resolves on first markdown mount; the
-                local Suspense keeps the loading state inside the pane body. */}
-            <Suspense
-              fallback={
-                <div className="h-full flex items-center justify-center">
-                  <Spinner className="text-lg text-muted-foreground" />
+                local Suspense keeps the loading state inside the pane body.
+                R6: a REFUSED load lands the read-only <Markdown> render of the
+                same content instead of the root crash page. */}
+            <LazyFaceBoundary
+              errorSource="file-preview-pane-markdown"
+              fallback={(retry) => (
+                <div data-testid="file-preview-pane-markdown-fallback" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <div className="flex-1 min-h-0 overflow-auto p-4">
+                    <Markdown mode="minimal">{text}</Markdown>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 border-t border-border px-4 py-2">
+                    <span className="text-[11px] text-muted-foreground">{t('common.errorLoadingContent')}</span>
+                    <button type="button" data-testid="file-preview-pane-face-retry" onClick={retry} title={t('common.retry')} className="p-1 rounded hover:bg-muted">
+                      <RotateCw className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
-              }
+              )}
             >
-              <MarkdownFileEditor />
-            </Suspense>
+              <Suspense
+                fallback={
+                  <div className="h-full flex items-center justify-center">
+                    <Spinner className="text-lg text-muted-foreground" />
+                  </div>
+                }
+              >
+                <MarkdownFileEditor />
+              </Suspense>
+            </LazyFaceBoundary>
           </div>
         ) : (
           <div ref={markdownScrollRef} className="flex-1 overflow-auto p-4"><Markdown mode="minimal">{text}</Markdown></div>
