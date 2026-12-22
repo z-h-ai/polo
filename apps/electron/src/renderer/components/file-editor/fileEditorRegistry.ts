@@ -558,6 +558,14 @@ export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type
   // self-save fails its CAS check and lands in the three-option conflict
   // (UEE-20), never silently overwriting the assistant's applied bytes.
   const clean = !hasUnwrittenChanges(entry.lastWrittenContent, entry.pendingContent)
+  // D7 review (false-card 变种): a FORKED write's event still names the file
+  // the user asked on (`path`) while its `rev` belongs to the FORK file —
+  // adopting it here wrote the fork's rev into the ORIGINAL's lastWrittenRev,
+  // and the original's next self-save CAS-checked against a rev it never
+  // held. Skip the baseline adoption for cross-path fork events (the fork's
+  // own entry seeds its own baseline from disk when its tab opens; the
+  // original's notice card / badge machinery below stays untouched).
+  const forkEventForOtherPath = typeof event.forkedPath === 'string' && event.forkedPath !== event.path
   const patch: Partial<FileEditorEntry> = {
     queuedEvents: queued,
     // ANY settled event answers the round — the no-result timer stops. A
@@ -571,7 +579,7 @@ export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type
           lastUploadReason: 'ai-edit' as const,
         }
       : {}),
-    ...(changedContent && typeof event.rev === 'string' && clean
+    ...(changedContent && !forkEventForOtherPath && typeof event.rev === 'string' && clean
       ? { lastWrittenRev: event.rev, initialRev: event.rev }
       : {}),
   }

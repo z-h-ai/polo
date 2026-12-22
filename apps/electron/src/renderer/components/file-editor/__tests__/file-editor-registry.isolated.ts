@@ -307,6 +307,29 @@ describe('POO-450 review B: stale-overwrite guard + queue consumption + session 
     expect(registry.getSnapshot(PATH)?.quietBadgeCount).toBe(1)
   })
 
+  it('D7 review: a FORKED event names the original path but must NOT adopt the fork rev into its baseline', () => {
+    const FORK_PATH = '/tmp/session/notes（助手的版本）.md'
+    registry.markLoaded(PATH, { content: 'v1', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+
+    // The forked applied event: `path` = the file the user asked on, `rev` =
+    // the FORK's post-write checksum, `forkedPath` = the fork.
+    registry.queueFileEditResult(appliedEvent({ forkedPath: FORK_PATH, rev: 'f'.repeat(64) }))
+
+    // Pre-fix: the fork's rev landed in the ORIGINAL's lastWrittenRev and its
+    // next self-save CAS-checked against a rev it never held (false conflict).
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe('a'.repeat(64))
+    expect(registry.getWriteMeta(PATH).baseRev).toBe('a'.repeat(64))
+    // The notice machinery still landed on the original (U9 rule 3 consumes
+    // the queued fork event for the 「已另出一份新文件」 card).
+    expect(registry.getSnapshot(PATH)?.queuedEvents).toHaveLength(1)
+    expect(registry.getSnapshot(PATH)?.quietBadgeCount).toBe(1)
+
+    // A same-path event (no fork) still adopts its rev — the guard is scoped
+    // to cross-path fork events only.
+    registry.queueFileEditResult(appliedEvent({ rev: 'b'.repeat(64) }))
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe('b'.repeat(64))
+  })
+
   it('P2: consumed events clear — a remount does not replay old result cards', () => {
     registry.queueOpenFileRequest({ type: 'open_file_in_sidebar', sessionId: 's1', path: PATH })
     registry.queueFileEditResult(appliedEvent())
