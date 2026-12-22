@@ -21,13 +21,18 @@ import { SettingsSection, SettingsCard } from '@/components/settings'
 import { Button } from '@/components/ui/button'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 
-/** Key strings only — resolved via t() inside render (no module-level i18n). */
+/** Key strings only — resolved via t() inside render (no module-level i18n).
+ *  POO-472: the `website` kind is listed only from POO-474 (the store's
+ *  project/workspace `list()` never returns website scopes today, so the
+ *  label is unreachable until then — the key exists for type exhaustiveness
+ *  and 474's 网站分组 reuses it). */
 const KIND_LABEL_KEYS: Record<RememberedGrantKind, string> = {
   app_folder: 'settings.permissions.rememberedGrants.kindAppFolder',
   project_files: 'settings.permissions.rememberedGrants.kindProjectFiles',
   file: 'settings.permissions.rememberedGrants.kindFile',
   command_prefix: 'settings.permissions.rememberedGrants.kindCommand',
   mcp_tool: 'settings.permissions.rememberedGrants.kindMcpTool',
+  website: 'settings.permissions.rememberedGrants.kindWebsite',
 }
 
 export default function RememberedGrantsSection() {

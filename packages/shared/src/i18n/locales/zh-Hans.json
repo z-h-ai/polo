@@ -3708,6 +3708,7 @@
   "settings.permissions.rememberedGrants.kindFile": "文件",
   "settings.permissions.rememberedGrants.kindMcpTool": "工具",
   "settings.permissions.rememberedGrants.kindProjectFiles": "别的项目",
+  "settings.permissions.rememberedGrants.kindWebsite": "网站",
   "settings.permissions.rememberedGrants.loadFailed": "已记住的授权加载失败。",
   "settings.permissions.rememberedGrants.title": "已记住的授权",
   "settings.permissions.title": "权限",

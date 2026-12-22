@@ -1,7 +1,11 @@
 import {expect,test} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {SessionManager} from '../SessionManager'
 import {BrowserActionAuthorization,browserActionDigest,type BrowserActionConfirmation,type BrowserActionScope} from '@polo-ai/shared/agent/browser-action-authorization'
 import {defaultBrowserPolicy} from '@polo-ai/shared/admin/browser-policy-contract'
+import {createRememberedGrantsStore} from '@polo-ai/shared/agent/core/remembered-grants-store'
 import {requiresInteractiveConfirmation} from '../browser-local-grants'
 const scope={accountId:'a',productSpaceId:'p',sessionId:'s',generation:1}
 function fixture(){const manager=new SessionManager() as any;let native=0,legacy=0;const id='browser-action-owned';manager.pendingPermissionRequests.set(id,{sessionId:'s',type:'browser_action',browserScope:scope,actionDigest:'original'});manager.browserActionAuthorizations.set('s',{resolve:(requestId:string,actualScope:unknown,decision:unknown)=>{expect(requestId).toBe(id);expect(actualScope).toEqual(scope);expect(decision).toEqual({allowed:true,alwaysAllow:false,actionDigest:'original'});native++;return true}});manager.sessions.set('s',{agent:{respondToPermission(){legacy++}}});return{manager,id,get native(){return native},get legacy(){return legacy}}}
@@ -41,6 +45,8 @@ function wiredFixture(targetName: string, turnSource: string | undefined = 'desk
 	const localScope: BrowserActionScope = { accountId: 'a', productSpaceId: '11111111-1111-4111-8111-111111111111', sessionId: 's', generation: 1 }
 	const policy = { productSpaceId: localScope.productSpaceId, configVersion: '1', policy: defaultBrowserPolicy(), policyDigest: '' }; policy.policyDigest = browserActionDigest(policy.policy)
 	let confirmed: BrowserActionConfirmation | undefined
+	const dir = mkdtempSync(join(tmpdir(), 'poo472-respond-'))
+	const store = createRememberedGrantsStore({ filePath: join(dir, 'remembered-grants.json') })
 	const auth = new BrowserActionAuthorization({
 		scope: () => ({ ...localScope }),
 		assertCurrent: () => {},
@@ -49,16 +55,31 @@ function wiredFixture(targetName: string, turnSource: string | undefined = 'desk
 		userMessages: () => [{ id: 'user', text: '点测一下本机页面' }],
 		confirm: r => {
 			if (requiresInteractiveConfirmation(turnSource, hidden)) throw new Error('Browser action requires an interactive user confirmation')
-			manager.pendingPermissionRequests.set(r.requestId, { sessionId: 's', type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: r.browserAction.card?.scope === 'turnAndSession' })
+			// POO-472: the pending metadata carries BOTH offered remember levels,
+			// read from the card scope exactly like the production wiring does.
+			const cardScope = r.browserAction.card?.scope
+			manager.pendingPermissionRequests.set(r.requestId, { sessionId: 's', type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: cardScope === 'turnAndSession' || cardScope === 'rememberable', offersForeverGrant: cardScope === 'rememberable' })
 			confirmed = r
 		},
 		sessionGrant: {
 			has: (origin: string) => manager.browserLocalSessionGrants.has('s', origin),
 			add: (origin: string) => manager.browserLocalSessionGrants.add('s', origin),
 		},
+		// POO-472: the real-website remember levels — the SESSION level into the
+		// SessionManager's in-memory host, the FOREVER level into a temp store.
+		websiteSessionGrant: {
+			add: (origin: string, category: 'outbound' | 'script' | 'upload') => manager.browserAuthorizationGrants.add('s', 'a', origin, category),
+		},
+		websiteForeverGrant: {
+			add: (origin: string, category: 'outbound' | 'script' | 'upload') => store.addWebsiteGrant('a', origin, category),
+		},
 	})
 	manager.browserActionAuthorizations.set('s', auth)
-	return { manager, auth, get confirmed() { return confirmed } }
+	return {
+		manager, auth, store,
+		get confirmed() { return confirmed },
+		dispose() { rmSync(dir, { recursive: true, force: true }) },
+	}
 }
 const waitForCard = async (fixture: ReturnType<typeof wiredFixture>) => { for (let i = 0; i < 50 && !fixture.confirmed; i++) await new Promise(r => setTimeout(r, 1)); return fixture.confirmed! }
 test('always-allow reaches the Host grant only for a card that offered it', async () => {
@@ -137,4 +158,70 @@ test('an unattended session refuses an external blocked action without a pending
 	await expect(run).rejects.toThrow('Browser action denied or cancelled before dispatch')
 	expect(f.manager.pendingPermissionRequests.size).toBe(0)
 	expect(f.manager.browserLocalSessionGrants.has('s', EXTERNAL_ORIGIN)).toBe(false)
+})
+
+// ---------------------------------------------------------------------------
+// POO-472 (AUTHZ-GRANT-01/02): the rememberable recordable card routes
+// 「这次对话都允许」(alwaysAllow) and 「始终允许」(persistent) through the
+// production respondToPermission into the session host / the persistent
+// store; 前六项 and once cards reject every remember response without being
+// consumed (GRANT-02).
+// ---------------------------------------------------------------------------
+test('a recordable rememberable card routes the session response into the browser authorization grants', async () => {
+	const f = wiredFixture('发布', 'desktop', false, EXTERNAL_ORIGIN + '/')
+	try {
+		const run = f.auth.perform(['click', '@e1'], async () => 1)
+		const card = await waitForCard(f)
+		expect(card.browserAction.card?.variant).toBe('external')
+		expect(card.browserAction.card?.scope).toBe('rememberable')
+		expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest })).toBe(true)
+		expect(await run).toBe(1)
+		// The SESSION level landed in the SessionManager's in-memory host,
+		// keyed by account+origin+category; the FOREVER store was not touched.
+		expect(f.manager.browserAuthorizationGrants.has('s', 'a', EXTERNAL_ORIGIN, 'outbound')).toBe(true)
+		expect(f.store.hasWebsiteGrant('a', EXTERNAL_ORIGIN, 'outbound')).toBe(false)
+		expect(f.manager.pendingPermissionRequests.has(card.requestId)).toBe(false)
+	} finally { f.dispose() }
+})
+test('a recordable rememberable card routes the persistent response into the remembered-grants store', async () => {
+	const f = wiredFixture('发布', 'desktop', false, EXTERNAL_ORIGIN + '/')
+	try {
+		const run = f.auth.perform(['click', '@e1'], async () => 1)
+		const card = await waitForCard(f)
+		expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest, persistent: true })).toBe(true)
+		expect(await run).toBe(1)
+		// The FOREVER level landed in the store; the session host was not written.
+		expect(f.store.hasWebsiteGrant('a', EXTERNAL_ORIGIN, 'outbound')).toBe(true)
+		expect(f.manager.browserAuthorizationGrants.has('s', 'a', EXTERNAL_ORIGIN, 'outbound')).toBe(false)
+	} finally { f.dispose() }
+})
+test('an always-ask funds card (前六项) rejects every remember response without being consumed', async () => {
+	const f = wiredFixture('立即充值', 'desktop', false, EXTERNAL_ORIGIN + '/')
+	try {
+		const run = f.auth.perform(['click', '@e1'], async () => 1)
+		const card = await waitForCard(f)
+		expect(card.browserAction.card?.scope).toBe('once')
+		expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest })).toBe(false)
+		expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest, persistent: true })).toBe(false)
+		expect(f.manager.pendingPermissionRequests.has(card.requestId)).toBe(true)
+		expect(f.store.hasWebsiteGrant('a', EXTERNAL_ORIGIN, 'outbound')).toBe(false)
+		expect(f.manager.browserAuthorizationGrants.has('s', 'a', EXTERNAL_ORIGIN, 'outbound')).toBe(false)
+		// unwind with a plain denial (nothing dispatched either way)
+		expect(f.manager.respondToPermission('s', card.requestId, false, false, { browserActionDigest: card.actionDigest })).toBe(true)
+		await expect(run).rejects.toThrow('denied')
+	} finally { f.dispose() }
+})
+test('a persistent response on a once external card is rejected without consuming it', async () => {
+	const f = wiredFixture('收起产品面板', 'desktop', false, EXTERNAL_ORIGIN + '/')
+	try {
+		const run = f.auth.perform(['click', '@e1'], async () => 1)
+		const card = await waitForCard(f)
+		expect(card.browserAction.card?.scope).toBe('once')
+		expect(f.manager.respondToPermission('s', card.requestId, true, true, { browserActionDigest: card.actionDigest, persistent: true })).toBe(false)
+		expect(f.manager.pendingPermissionRequests.has(card.requestId)).toBe(true)
+		expect(f.store.hasWebsiteGrant('a', EXTERNAL_ORIGIN, 'outbound')).toBe(false)
+		// unwind: the plain allow still works.
+		expect(f.manager.respondToPermission('s', card.requestId, true, false, { browserActionDigest: card.actionDigest })).toBe(true)
+		expect(await run).toBe(1)
+	} finally { f.dispose() }
 })

@@ -15,6 +15,10 @@ import { agreementBlock } from './browser-agreement-policy.ts';
 // the external card otherwise. Loopback pages never reach it (spec §7 keeps
 // the local rules).
 import { decideBrowserAuthorization, type BrowserAuthSignal, type BrowserAuthVerb, type BrowserAuthzDecision } from './browser-authorization-model.ts';
+// POO-472: the remembered-grant dimension types. The recordable action
+// categories and the http(s) origin pattern come from the shared
+// remembered-grants library — one definition, no drift.
+import { asWebsiteGrantCategory, websiteGrantOriginPattern, type WebsiteGrantCategory } from './core/remembered-grants.ts';
 import type { PermissionMode } from './mode-types';
 import type { BrowserActionCard, BrowserActionMain } from '@polo-ai/core/types';
 export interface BrowserActionFacts {
@@ -135,6 +139,12 @@ export interface BrowserActionDispatchLease {
 export interface BrowserActionDecision {
     allowed: boolean;
     alwaysAllow?: boolean;
+    /** POO-472 (spec §4): 「始终允许」 for a recordable website action — the
+     *  FOREVER level of the remembered-grants store. Honored only when the
+     *  card actually offered it (recordable four-key cards); hosts that
+     *  predate the field never send it and everything degrades to the
+     *  `alwaysAllow` session level. */
+    persistent?: boolean;
     actionDigest: string;
     /** POO-378: who produced this decision. An explicit user denial is named as
      *  such in the error; timeout, abort and broker cancel stay neutral. */
@@ -428,8 +438,11 @@ function externalCardFactRows(facts: BrowserActionFacts, main: BrowserActionMain
 }
 /** POO-400 rule 8/9: the external card — plain-language main sentence, fact
  *  rows, the FULL original command in the details, `once` scope only (no
- *  session grant is ever offered or written for an external page). */
-function externalCard(facts: BrowserActionFacts, parts: string[]): BrowserActionCard {
+ *  session grant is ever offered or written for an external page).
+ *  POO-472: a RECORDABLE action's external card carries `rememberable`
+ *  instead — the four-key card (允许一次 / 这次对话都允许 / 始终允许 /
+ *  不允许); the first six black-list items never see the flag. */
+function externalCard(facts: BrowserActionFacts, parts: string[], recordableCard: boolean): BrowserActionCard {
     const main = externalCardMain(parts, facts);
     return {
         variant: 'external',
@@ -437,7 +450,7 @@ function externalCard(facts: BrowserActionFacts, parts: string[]): BrowserAction
         facts: externalCardFactRows(facts, main, externalElementText(parts, facts)),
         // Rule 9: the details view shows the FULL original command, untruncated.
         command: parts.join(' '),
-        scope: 'once',
+        scope: recordableCard ? 'rememberable' : 'once',
     };
 }
 /** POO-378 rule 7/18: the fact rows. Local pages show site (host:port), title
@@ -481,11 +494,11 @@ function cardFactRows(kind: Kind, facts: BrowserActionFacts, main: BrowserAction
     rows.push({ key: 'domain', value: new URL(facts.url).hostname });
     return rows;
 }
-function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], localAlwaysConfirm: boolean, externalCardPath: boolean): BrowserActionCard | undefined {
+function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], localAlwaysConfirm: boolean, externalCardPath: boolean, recordableCard = false): BrowserActionCard | undefined {
     // POO-400: the external card path always presents the new 'external'
     // variant; a business action with COMPLETE facts keeps its business card.
     if (externalCardPath)
-        return externalCard(facts, parts);
+        return externalCard(facts, parts, recordableCard);
     // ordinary/unknown kinds never reach a confirmation card.
     if (kind !== 'local' && kind !== 'pay' && kind !== 'send' && kind !== 'delete' && kind !== 'save')
         return undefined;
@@ -497,10 +510,13 @@ function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], 
         // Rule 9: the details view shows the FULL original command, untruncated.
         command: parts.join(' '),
         ...(kind !== 'local' && facts.display?.targetLabel ? { targetLabel: facts.display.targetLabel } : {}),
-        scope: kind === 'local' ? localAlwaysConfirm ? 'alwaysAsk' : 'turnAndSession' : 'once',
+        // POO-472: a recordable action's card (external OR complete business
+        // face — the 发送 business card is outbound, recordable) offers the
+        // remember levels; every other card stays once (two keys).
+        scope: kind === 'local' ? localAlwaysConfirm ? 'alwaysAsk' : 'turnAndSession' : recordableCard ? 'rememberable' : 'once',
     };
 }
-function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[], localAlwaysConfirm = false, externalCardPath = false): BrowserActionPresentation {
+function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[], localAlwaysConfirm = false, externalCardPath = false, recordableCard = false): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
     const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
     // The card anchors on the browser-side top-level origin (the trust anchor,
@@ -540,7 +556,7 @@ function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, par
             fields.push(['说明', i18n.t(localAlwaysConfirm ? 'browserAuthorization.localAlwaysConfirmNote' : 'browserAuthorization.localGrantNote')]);
         }
     }
-    const card = structuredCard(kind, facts, parts, localAlwaysConfirm, externalCardPath);
+    const card = structuredCard(kind, facts, parts, localAlwaysConfirm, externalCardPath, recordableCard);
     return {
         phase: 'awaiting_authorization',
         fields,
@@ -592,6 +608,9 @@ export class BrowserActionAuthorization {
         /** POO-378 rule 10/12: only a clean local card offers the session
          *  grant; resolve() rejects alwaysAllow on every other card. */
         offersSessionGrant: boolean;
+        /** POO-472 (GRANT-02): only the recordable four-key cards offer
+         *  「始终允许」; resolve() rejects persistent on every other card. */
+        offersForeverGrant: boolean;
     }>();
     private cancellationGeneration = 0;
     private dispatches = new Set<AbortController>();
@@ -629,12 +648,31 @@ export class BrowserActionAuthorization {
         sessionGrant?: { has(origin: string): boolean; add(origin: string): void };
         // POO-477: remembered-grant signals for the external-page model
         // decision (spec §4 — the 账号+网站+类别 query). POO-472 wires the real
-        // remembered-grants store; while it is absent the default is SAFE both
-        // ways: grant stays {session:false, forever:false} (nothing rides a
-        // grant that does not exist) and deniedThisTurn falls back to THIS
-        // core's own turn-denial list (deniedCommands, keyed by the same
-        // verb+target+argument denial key the agreement uses).
-        authzSignalHints?: () => { grant: { session: boolean; forever: boolean }; deniedThisTurn: boolean };
+        // remembered-grants store: the callback now RECEIVES the query
+        // dimensions (the page's trusted top-level http(s) origin — '' when
+        // facts.url carries none, fail-safe — plus the recordable categories
+        // this action could classify into) and answers for BOTH host levels.
+        // While the callback is absent the default stays SAFE both ways:
+        // grant stays {session:false, forever:false} (nothing rides a grant
+        // that does not exist) and deniedThisTurn keeps THIS core's own
+        // turn-denial list. When it IS present, `deniedThisTurn` ORs into the
+        // core's list: the spec keeps 本回合明确拒绝 > 记住的授权, and the
+        // wiring hosts no denial list of its own — the core's
+        // deniedCommands (same verb+target+argument key as the agreement)
+        // stays authoritative either way.
+        authzSignalHints?: (request: { origin: string; categories: readonly WebsiteGrantCategory[] }) => { grant: { session: boolean; forever: boolean }; deniedThisTurn: boolean };
+        // POO-472: the SESSION level (「这次对话都允许」) host for real website
+        // grants — written by THIS core right after a recordable card approval
+        // that offered the level, keyed (origin, category) by the card's own
+        // black-list item. Per-session in-memory state lives on the wiring
+        // side (BrowserAuthorizationGrants); the FOREVER level goes through
+        // websiteForeverGrant into the persistent remembered-grants store.
+        websiteSessionGrant?: { add(origin: string, category: WebsiteGrantCategory): void };
+        // POO-472: the FOREVER level (「始终允许」) write path — the injected
+        // persistent store validates again on write (category ∈
+        // RECORDABLE_ITEMS, origin http(s)); a rejection surfaces to the audit
+        // trail via the failed card's regular flow and the grant never lies.
+        websiteForeverGrant?: { add(origin: string, category: WebsiteGrantCategory): void };
         // Pacing for the bounded pre-dispatch re-authorization retries; tests inject an immediate no-op.
         retryDelay?: (ms: number) => void | Promise<void>;
     }) { }
@@ -662,7 +700,11 @@ export class BrowserActionAuthorization {
         // POO-378 rule 10/12: alwaysAllow is only accepted on a card that
         // offered the session grant (clean local cards). Business cards and
         // dangerous-word local cards never offer it.
-        if (!pending || pending.scope !== browserActionDigest(scope) || pending.digest !== decision.actionDigest || (decision.alwaysAllow === true && !pending.offersSessionGrant))
+        // POO-472 (GRANT-02): persistent is only accepted on a card that
+        // offered the FOREVER level (the recordable four-key cards) — a
+        // forged 「始终允许」 on an always-ask / once / two-key card is
+        // rejected without consuming it.
+        if (!pending || pending.scope !== browserActionDigest(scope) || pending.digest !== decision.actionDigest || (decision.alwaysAllow === true && !pending.offersSessionGrant) || (decision.persistent === true && !pending.offersForeverGrant))
             return false;
         try {
             this.deps.assertCurrent(scope);
@@ -793,9 +835,28 @@ export class BrowserActionAuthorization {
             : verb === 'type' || verb === 'paste' ? typedInputText(parts)
                 : verb === 'select' ? selectInputValue(parts)
                     : '';
+        // ------------------------------------------------------------------
+        // POO-472（spec §4 记住维度 = 账号 + 网站 + 动作类别）：把这次动作可能
+        // 归入的可记类别算出来交给 hints 查询。类别与模型的分类面一致：
+        //   - evaluate → 任意脚本（匹配文本恒空，外发词不可能命中）；
+        //   - navigate / scroll → 无（导航跳过外发词、滚动是浏览——模型的
+        //     grant 分支根本不可达，传空即可）；
+        //   - upload → 外发词或上传（匹配文本只有控件标签，两者都可达——
+        //     「发送附件」标签按外发出卡，仍属同一张网站的授权查询）；
+        //   - 其余动词 → 外发词（可记命中只有 outbound）。
+        // origin 取受信的顶层页面 http(s) origin（与卡面/本机授权同一锚点）；
+        // facts.url 解析不出 http(s) origin 时传 ''——库端校验按「无授权」
+        // 兜底，绝不朝放行方向出错。
+        // ------------------------------------------------------------------
+        const websiteGrantCategories: readonly WebsiteGrantCategory[] = verb === 'evaluate' ? ['script']
+            : verb === 'navigate' || verb === 'scroll' ? []
+                : verb === 'upload' ? ['outbound', 'upload']
+                    : ['outbound'];
+        const websiteGrantOrigin = websiteGrantOriginPattern(facts.url) ?? '';
+        const websiteGrantRequest = { origin: websiteGrantOrigin, categories: websiteGrantCategories };
         const externalModelDecision: BrowserAuthzDecision | null = external
             ? (() => {
-                const authzHints = this.deps.authzSignalHints?.();
+                const authzHints = this.deps.authzSignalHints?.(websiteGrantRequest);
                 const signal: BrowserAuthSignal = {
                     pageType: 'external',
                     mode: mode === 'allow-all' ? 'allow-all' : mode === 'safe' ? 'safe' : 'ask',
@@ -814,7 +875,11 @@ export class BrowserActionAuthorization {
                     factsIncomplete: facts.incomplete === true,
                     opsWords: policy.policy.dangerousWords,
                     grant: authzHints?.grant ?? { session: false, forever: false },
-                    deniedThisTurn: authzHints ? authzHints.deniedThisTurn : this.deniedCommands.has(denialKey),
+                    // POO-472：真实接线不自带拒绝清单 —— hints 的 deniedThisTurn 与
+                    // 本核心的回合拒绝清单取 OR，spec §4「本回合明确拒绝 > 记住的
+                    // 授权」在两条来源下都成立（477 缺省接缝的替换语义随之消亡，
+                    // 由 wiring 用例钉住）。
+                    deniedThisTurn: (authzHints?.deniedThisTurn ?? false) || this.deniedCommands.has(denialKey),
                     tag: facts.tag,
                     href: facts.href,
                     hasInlineMutation: facts.hasInlineMutation,
@@ -828,6 +893,16 @@ export class BrowserActionAuthorization {
             : null;
         const externalModelAuto = externalModelDecision?.kind === 'execute';
         const externalModelCard = externalModelDecision?.kind === 'card';
+        // POO-472（GRANT-02 第一道闸）：卡上提供过哪些档位由模型自己的
+        // cardOptions 说——只有可记四键卡（tier recordable、黑名单命中项为
+        // 后三类、cardOptions 同时含 allow-session/allow-forever）提供记住；
+        // 前六项/未知动词/本回合拒绝过的两键卡与既有 once 卡一样什么档位都
+        // 不提供。resolve() 与会话管理层以本标记为唯一依据。
+        const recordableCard = externalModelCard
+            && externalModelDecision!.tier === 'recordable'
+            && externalModelDecision!.blacklistItem !== null
+            && externalModelDecision!.cardOptions.includes('allow-session')
+            && externalModelDecision!.cardOptions.includes('allow-forever');
         // 审计理由映射（审查 P3-①）：统一按 `model:${reasonKey}` 组合 —— 模型放行
         // 的三个来源（浏览 / 完全访问非黑名单 / 记住的授权）各占一个 grantReason
         // 值，词序与模型的 reasonKey 逐字一致。
@@ -1003,9 +1078,15 @@ export class BrowserActionAuthorization {
                     const timer = setTimeout(() => { expired = true; this.active.delete(requestId!); resolve({ allowed: false, actionDigest: digest, reason: 'timeout' }); }, 120000);
                     const abort = () => { expired = true; this.active.delete(requestId!); clearTimeout(timer); resolve({ allowed: false, actionDigest: digest, reason: 'aborted' }); };
                     signal?.addEventListener('abort', abort, { once: true });
-                    this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); }, offersSessionGrant: kind === 'local' && !localAlwaysConfirm });
+                    this.active.set(requestId!, {
+                        scope: browserActionDigest(scope),
+                        digest,
+                        resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); },
+                        offersSessionGrant: (kind === 'local' && !localAlwaysConfirm) || recordableCard,
+                        offersForeverGrant: recordableCard,
+                    });
                     try {
-                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm, externalCardPath) });
+                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm, externalCardPath, recordableCard) });
                     }
                     catch (e) {
                         abort();
@@ -1046,6 +1127,22 @@ export class BrowserActionAuthorization {
                     this.localGrants.set(loopbackPageOrigin(facts.url)!, { scopeKey, userSource });
                     if (decision.alwaysAllow === true)
                         this.deps.sessionGrant?.add(loopbackPageOrigin(facts.url)!);
+                }
+                else if (recordableCard && decision.alwaysAllow === true) {
+                    // POO-472（spec §4 三档有效期）：真实网站可记卡的记住授权在
+                    // 派发前落位 —— 「这次对话都允许」进会话宿主（websiteSession-
+                    // Grant，会话结束即清）；「始终允许」经注入的持久库写入
+                    // （websiteForeverGrant，跨重启免问）。类别用这张卡自己的
+                    // 黑名单命中项（记住维度 = 账号+网站+类别），origin 是上面
+                    // 算出的受信顶层 origin；库端写入前再校验一次，非法即拒收。
+                    // 未提供记住档位的卡（once/alwaysAsk/两键）到不了这里。
+                    const category = asWebsiteGrantCategory(externalModelDecision!.blacklistItem!.item);
+                    if (category !== null && websiteGrantOrigin !== '') {
+                        if (decision.persistent === true)
+                            this.deps.websiteForeverGrant?.add(websiteGrantOrigin, category);
+                        else
+                            this.deps.websiteSessionGrant?.add(websiteGrantOrigin, category);
+                    }
                 }
             }
             // The session browser rebuilds its window between turns; the desktop

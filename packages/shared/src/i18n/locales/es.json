@@ -3708,6 +3708,7 @@
   "settings.permissions.rememberedGrants.kindFile": "Archivo",
   "settings.permissions.rememberedGrants.kindMcpTool": "Herramienta",
   "settings.permissions.rememberedGrants.kindProjectFiles": "Otro proyecto",
+  "settings.permissions.rememberedGrants.kindWebsite": "Sitio web",
   "settings.permissions.rememberedGrants.loadFailed": "No se pudieron cargar los permisos recordados.",
   "settings.permissions.rememberedGrants.title": "Permisos recordados",
   "settings.permissions.title": "Permisos",

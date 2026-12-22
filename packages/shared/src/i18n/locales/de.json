@@ -3708,6 +3708,7 @@
   "settings.permissions.rememberedGrants.kindFile": "Datei",
   "settings.permissions.rememberedGrants.kindMcpTool": "Tool",
   "settings.permissions.rememberedGrants.kindProjectFiles": "Anderes Projekt",
+  "settings.permissions.rememberedGrants.kindWebsite": "Website",
   "settings.permissions.rememberedGrants.loadFailed": "Gemerkte Berechtigungen konnten nicht geladen werden.",
   "settings.permissions.rememberedGrants.title": "Gemerkte Berechtigungen",
   "settings.permissions.title": "Berechtigungen",

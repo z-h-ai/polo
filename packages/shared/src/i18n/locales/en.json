@@ -3708,6 +3708,7 @@
   "settings.permissions.rememberedGrants.kindFile": "File",
   "settings.permissions.rememberedGrants.kindMcpTool": "Tool",
   "settings.permissions.rememberedGrants.kindProjectFiles": "Another project",
+  "settings.permissions.rememberedGrants.kindWebsite": "Website",
   "settings.permissions.rememberedGrants.loadFailed": "Couldn’t load remembered grants.",
   "settings.permissions.rememberedGrants.title": "Remembered grants",
   "settings.permissions.title": "Permissions",

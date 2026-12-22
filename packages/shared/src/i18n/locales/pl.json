@@ -3726,6 +3726,7 @@
   "settings.permissions.rememberedGrants.kindFile": "Plik",
   "settings.permissions.rememberedGrants.kindMcpTool": "Narzędzie",
   "settings.permissions.rememberedGrants.kindProjectFiles": "Inny projekt",
+  "settings.permissions.rememberedGrants.kindWebsite": "Witryna",
   "settings.permissions.rememberedGrants.loadFailed": "Nie udało się wczytać zapamiętanych uprawnień.",
   "settings.permissions.rememberedGrants.title": "Zapamiętane uprawnienia",
   "settings.permissions.title": "Uprawnienia",

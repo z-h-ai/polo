@@ -13,9 +13,13 @@
  *   - 本机 loopback 页面不进模型：照旧走 modeFree / local 卡 / consequence-unclear。
  */
 import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { BrowserActionAuthorization, browserActionDigest, type BrowserActionConfirmation, type BrowserActionFacts, type BrowserActionScope } from '../browser-action-authorization'
 import type { PermissionMode } from '../mode-types'
 import { defaultBrowserPolicy } from '../../admin/browser-policy-contract'
+import { createRememberedGrantsStore, type RememberedGrantsStore } from '../core/remembered-grants-store'
 import { setupI18n } from '../../i18n/index.ts'
 setupI18n()
 
@@ -342,7 +346,7 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:other:allow-all' })
 	})
 
-	test('「发送」完整要素出可记卡语义：业务卡面仍 once，判定与审计按模型（outbound 可记项）', async () => {
+	test('「发送」完整要素出可记卡语义：业务卡面 rememberable（四键），判定与审计按模型（outbound 可记项）', async () => {
 		const f = wiringFixture({ mode: 'allow-all' })
 		f.setFacts(f2 => {
 			f2.name = '发送'; f2.formText = '发送'; f2.fields = { recipient: 'Ann', content: 'hello' }
@@ -351,9 +355,10 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		const run = f.auth.perform(['click', '@e1'], f.dispatch)
 		const req = await pending(f)
 		expect(f.effects).toBe(0)
-		// 业务要素齐全 → 业务卡面；scope 仍是 once（记住授权的写入与卡面按钮扩展在 POO-472）。
+		// 业务要素齐全 → 业务卡面；POO-472：outbound 属可记类别 → 四键卡
+		// scope 'rememberable'（477 时预告的卡面按钮扩展在此落地）。
 		expect(req.browserAction.card?.variant).toBe('business')
-		expect(req.browserAction.card?.scope).toBe('once')
+		expect(req.browserAction.card?.scope).toBe('rememberable')
 		expect(req.browserAction.card?.main).toEqual({ key: 'send', recipient: 'Ann' })
 		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:outbound', blacklistItem: 'outbound', matchedWord: '发送', matchedList: 'outbound' })
 		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
@@ -593,5 +598,208 @@ describe('POO-477 审查修复 第四轮 P3：模型放行不触发 act auto 强
 		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'grant:forever', blacklistItem: 'script' })
 		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
 		await expect(run).rejects.toThrow('denied')
+	})
+})
+
+// ---------------------------------------------------------------------------
+// POO-472：记住的授权并入现有机制 —— 真存储驱动的 hints、可记四键卡
+// （scope 'rememberable'）与记住档位写入、GRANT-02 伪造回应拒收、
+// 本回合拒绝恒压记住的授权（deniedThisTurn 的 OR 语义）。
+// ---------------------------------------------------------------------------
+describe('POO-472 记住的授权：真存储 hints、四键卡与档位写入', () => {
+	const ACCOUNT = 'account-a'
+	const ORIGIN = 'https://app.example.test'
+
+	/** 真库 + 会话级集合的 hints/写入夹具：与 SessionManager 接线同一查询
+	 *  形态（会话级查内存宿主、forever 级查持久库），写入经核心的
+	 *  websiteSessionGrant / websiteForeverGrant 接缝落位。 */
+	function grantFixture(options: { mode?: PermissionMode | undefined } = {}) {
+		let scope: BrowserActionScope = { accountId: ACCOUNT, productSpaceId: sid, sessionId: 's', generation: 1 }
+		const facts: BrowserActionFacts = {
+			browserId: 'b', documentId: 'd', url: ORIGIN + '/', frameUrl: ORIGIN + '/',
+			connected: true, tag: 'button', role: 'button', name: '收起产品面板', href: '', inputType: '',
+			formText: '', fields: {}, hasInlineMutation: false,
+			display: { pageTitle: '面板', targetLabel: '收起产品面板' },
+		}
+		const policy = { productSpaceId: sid, configVersion: '1', policy: defaultBrowserPolicy(), policyDigest: '' }
+		policy.policyDigest = browserActionDigest(policy.policy)
+		const dir = mkdtempSync(join(tmpdir(), 'poo472-wiring-'))
+		let store: RememberedGrantsStore = createRememberedGrantsStore({ filePath: join(dir, 'remembered-grants.json') })
+		const sessionHost = new Set<string>() // `${origin}|${category}`
+		const writes = { session: 0, forever: 0 }
+		const hintQueries: Array<{ origin: string; categories: readonly string[] }> = []
+		let request: BrowserActionConfirmation | undefined
+		let effects = 0
+		const audits: Array<Record<string, unknown>> = []
+		const auth = new BrowserActionAuthorization({
+			audit: event => { audits.push(event as unknown as Record<string, unknown>) },
+			scope: () => ({ ...scope }), assertCurrent: () => {},
+			facts: async () => structuredClone(facts), policy: async () => structuredClone(policy),
+			userMessages: () => [{ id: 'user', text: '查看面板' }],
+			confirm: r => { request = r },
+			permissionMode: () => options.mode,
+			authzSignalHints: req => {
+				hintQueries.push({ origin: req.origin, categories: [...req.categories] })
+				const grant = { session: false, forever: false }
+				for (const category of req.categories) {
+					if (req.origin !== '' && sessionHost.has(req.origin + '|' + category)) grant.session = true
+					if (req.origin !== '' && store.hasWebsiteGrant(ACCOUNT, req.origin, category)) grant.forever = true
+				}
+				return { grant, deniedThisTurn: false }
+			},
+			websiteSessionGrant: { add: (origin, category) => { writes.session++; sessionHost.add(origin + '|' + category) } },
+			websiteForeverGrant: { add: (origin, category) => { writes.forever++; store.addWebsiteGrant(ACCOUNT, origin, category) } },
+			retryDelay: async () => {},
+		})
+		return {
+			auth, scope, facts, audits, writes, hintQueries,
+			get request() { return request }, get effects() { return effects },
+			setTarget(name: string) { facts.name = name; facts.display = { pageTitle: '面板', targetLabel: name } },
+			/** 重启模拟：同一文件上的全新 store 实例（冷缓存）。 */
+			restartStore() { store = createRememberedGrantsStore({ filePath: join(dir, 'remembered-grants.json') }) },
+			storeHas: (origin: string, category: 'outbound' | 'script' | 'upload') => store.hasWebsiteGrant(ACCOUNT, origin, category),
+			sessionHas: (origin: string, category: 'outbound' | 'script' | 'upload') => sessionHost.has(origin + '|' + category),
+			arrangeSessionGrant: (origin: string, category: 'outbound' | 'script' | 'upload') => sessionHost.add(origin + '|' + category),
+			clearRequest() { request = undefined },
+			dispatch: async () => ++effects,
+			dispose() { rmSync(dir, { recursive: true, force: true }) },
+		}
+	}
+	async function pendingOf(f: ReturnType<typeof grantFixture>) {
+		for (let i = 0; i < 50 && !f.request; i++) await new Promise(r => setTimeout(r, 1))
+		expect(f.request).toBeDefined()
+		return f.request!
+	}
+	function auditOf(f: ReturnType<typeof grantFixture>, result: string): Record<string, unknown> {
+		const event = f.audits.find(e => e.result === result)
+		expect(event, `audit ${result} must exist`).toBeDefined()
+		return event!
+	}
+	/** 多次派发后的最新一条审计（dispatching/dispatched 每次动作都追加）。 */
+	function lastAuditOf(f: ReturnType<typeof grantFixture>, result: string): Record<string, unknown> {
+		const event = [...f.audits].reverse().find(e => e.result === result)
+		expect(event, `audit ${result} must exist`).toBeDefined()
+		return event!
+	}
+
+	test('三档之一 允许一次：不落库（无任何写入，AUTHZ-GRANT-01）', async () => {
+		const f = grantFixture({ mode: 'allow-all' })
+		try {
+			const run = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const req = await pendingOf(f)
+			expect(req.browserAction.card?.variant).toBe('external')
+			expect(req.browserAction.card?.scope).toBe('rememberable')
+			f.auth.resolve(req.requestId, f.scope, { allowed: true, actionDigest: req.actionDigest })
+			expect(await run).toBe(1)
+			expect(f.writes).toMatchObject({ session: 0, forever: 0 })
+			expect(f.sessionHas(ORIGIN, 'script')).toBe(false)
+			expect(f.storeHas(ORIGIN, 'script')).toBe(false)
+		} finally { f.dispose() }
+	})
+
+	test('三档之二 这次对话都允许：会话级写入、本会话免问（AUTHZ-GRANT-01 session 档，审计 model:grant:session）', async () => {
+		const f = grantFixture({ mode: 'allow-all' })
+		try {
+			const run = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const req = await pendingOf(f)
+			// hints 收到的查询维度：evaluate → script 类别、顶层受信 origin。
+			expect(f.hintQueries).toEqual([{ origin: ORIGIN, categories: ['script'] }])
+			f.auth.resolve(req.requestId, f.scope, { allowed: true, alwaysAllow: true, actionDigest: req.actionDigest })
+			expect(await run).toBe(1)
+			// 会话级落位（内存宿主），持久库未动。
+			expect(f.writes).toMatchObject({ session: 1, forever: 0 })
+			expect(f.sessionHas(ORIGIN, 'script')).toBe(true)
+			expect(f.storeHas(ORIGIN, 'script')).toBe(false)
+			// 本会话的后续同类动作免问直接派发。
+			f.clearRequest()
+			expect(await f.auth.perform(['evaluate', 'window.writes++'], f.dispatch)).toBe(2)
+			expect(f.request).toBeUndefined()
+			expect(lastAuditOf(f, 'dispatching')).toMatchObject({ reason: 'model:grant:session', reasonKey: 'grant:session', blacklistItem: 'script' })
+		} finally { f.dispose() }
+	})
+
+	test('三档之三 始终允许：真库写入、跨「重启」（新 store 实例）仍免问（AUTHZ-GRANT-01 forever 档，审计 model:grant:forever）', async () => {
+		const f = grantFixture({ mode: 'ask' })
+		try {
+			const run = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const req = await pendingOf(f)
+			f.auth.resolve(req.requestId, f.scope, { allowed: true, alwaysAllow: true, persistent: true, actionDigest: req.actionDigest })
+			expect(await run).toBe(1)
+			// forever 档只写持久库，会话级未动。
+			expect(f.writes).toMatchObject({ session: 0, forever: 1 })
+			expect(f.storeHas(ORIGIN, 'script')).toBe(true)
+			expect(f.sessionHas(ORIGIN, 'script')).toBe(false)
+			f.clearRequest()
+			expect(await f.auth.perform(['evaluate', 'window.writes++'], f.dispatch)).toBe(2)
+			expect(f.request).toBeUndefined()
+			expect(lastAuditOf(f, 'dispatching')).toMatchObject({ reason: 'model:grant:forever', reasonKey: 'grant:forever' })
+			// 重启模拟：同一文件上的全新实例（内存宿主仍空）——forever 免问。
+			f.restartStore()
+			f.clearRequest()
+			expect(await f.auth.perform(['evaluate', 'window.writes++'], f.dispatch)).toBe(3)
+			expect(f.request).toBeUndefined()
+			expect(lastAuditOf(f, 'dispatching')).toMatchObject({ reason: 'model:grant:forever' })
+		} finally { f.dispose() }
+	})
+
+	test('GRANT-02 伪造档位被拒：前六项资金卡与拒绝后的两键卡上 alwaysAllow/persistent 一律拒收、不消费', async () => {
+		const f = grantFixture({ mode: 'allow-all' })
+		try {
+			// 前六项（资金）：卡面没有记住档位。
+			f.setTarget('立即充值')
+			const funds = f.auth.perform(['click', '@e1'], f.dispatch)
+			const fundsCard = await pendingOf(f)
+			expect(fundsCard.browserAction.card?.scope).toBe('once')
+			expect(f.auth.resolve(fundsCard.requestId, f.scope, { allowed: true, alwaysAllow: true, actionDigest: fundsCard.actionDigest })).toBe(false)
+			expect(f.auth.resolve(fundsCard.requestId, f.scope, { allowed: true, alwaysAllow: true, persistent: true, actionDigest: fundsCard.actionDigest })).toBe(false)
+			expect(f.request).toBe(fundsCard)
+			expect(f.writes).toMatchObject({ session: 0, forever: 0 })
+			f.auth.resolve(fundsCard.requestId, f.scope, { allowed: false, actionDigest: fundsCard.actionDigest })
+			await expect(funds).rejects.toThrow('denied')
+			// 可记动作被本回合拒绝后压成两键卡：记住档位同样不再提供。
+			f.clearRequest()
+			f.setTarget('收起产品面板')
+			const first = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const firstCard = await pendingOf(f)
+			expect(firstCard.browserAction.card?.scope).toBe('rememberable')
+			f.auth.resolve(firstCard.requestId, f.scope, { allowed: false, actionDigest: firstCard.actionDigest })
+			await expect(first).rejects.toThrow('denied')
+			f.clearRequest()
+			const second = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const secondCard = await pendingOf(f)
+			expect(secondCard.browserAction.card?.scope).toBe('once')
+			expect(f.auth.resolve(secondCard.requestId, f.scope, { allowed: true, alwaysAllow: true, actionDigest: secondCard.actionDigest })).toBe(false)
+			expect(f.auth.resolve(secondCard.requestId, f.scope, { allowed: true, alwaysAllow: true, persistent: true, actionDigest: secondCard.actionDigest })).toBe(false)
+			expect(f.request).toBe(secondCard)
+			f.auth.resolve(secondCard.requestId, f.scope, { allowed: true, actionDigest: secondCard.actionDigest })
+			expect(await second).toBe(1)
+			expect(f.writes).toMatchObject({ session: 0, forever: 0 })
+		} finally { f.dispose() }
+	})
+
+	test('本回合明确拒绝 > 记住的授权（拒绝恒压）：会话内写入记住后同回合仍出卡（OR 语义）', async () => {
+		const f = grantFixture({ mode: 'allow-all' })
+		try {
+			// 先拒绝一次（回合拒绝清单记下该命令）。
+			const denied = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const card1 = await pendingOf(f)
+			f.auth.resolve(card1.requestId, f.scope, { allowed: false, actionDigest: card1.actionDigest })
+			await expect(denied).rejects.toThrow('denied')
+			// 布置：记住档位在本回合内写入会话宿主（与卡面批准走的是同一个
+			// 宿主 —— 「先记住、后拒绝」的同回合序列）。
+			f.arrangeSessionGrant(ORIGIN, 'script')
+			expect(f.sessionHas(ORIGIN, 'script')).toBe(true)
+			f.clearRequest()
+			// 同一回合再来：记住的授权存在，但拒绝恒压 → 仍出卡（两键）。
+			const run2 = f.auth.perform(['evaluate', 'document.title'], f.dispatch)
+			const card2 = await pendingOf(f)
+			expect(card2.requestId).not.toBe(card1.requestId)
+			expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:script', blacklistItem: 'script' })
+			// 两键卡上伪造记住档位被拒（GRANT-02），拒绝按钮照常工作。
+			expect(f.auth.resolve(card2.requestId, f.scope, { allowed: true, alwaysAllow: true, actionDigest: card2.actionDigest })).toBe(false)
+			f.auth.resolve(card2.requestId, f.scope, { allowed: false, actionDigest: card2.actionDigest })
+			await expect(run2).rejects.toThrow('denied')
+			expect(f.effects).toBe(0)
+		} finally { f.dispose() }
 	})
 })

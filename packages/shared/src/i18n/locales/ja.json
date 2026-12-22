@@ -3708,6 +3708,7 @@
   "settings.permissions.rememberedGrants.kindFile": "ファイル",
   "settings.permissions.rememberedGrants.kindMcpTool": "ツール",
   "settings.permissions.rememberedGrants.kindProjectFiles": "別のプロジェクト",
+  "settings.permissions.rememberedGrants.kindWebsite": "Webサイト",
   "settings.permissions.rememberedGrants.loadFailed": "保存した許可を読み込めませんでした。",
   "settings.permissions.rememberedGrants.title": "保存した許可",
   "settings.permissions.title": "権限",

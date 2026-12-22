@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   BrowserAuthorizationGrants,
   BrowserLocalSessionGrants,
+  createWebsiteGrantHints,
   requiresInteractiveConfirmation,
   resolveBrowserPermissionMode,
   settleReasonNoticeKey,
@@ -9,6 +13,7 @@ import {
 } from '../browser-local-grants'
 import type { BrowserActionSettleReason } from '@polo-ai/shared/agent/browser-action-authorization'
 import type { WebsiteGrantCategory } from '@polo-ai/shared/agent/core/remembered-grants'
+import { createRememberedGrantsStore, type RememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
 
 const ORIGIN = 'http://127.0.0.1:5173'
 const OTHER_ORIGIN = 'http://localhost:3000'
@@ -117,4 +122,66 @@ test('the session level of a type-checked category compiles from the shared cate
   const grants = new BrowserAuthorizationGrants()
   for (const category of categories) grants.add('s', 'a', SITE, category)
   expect(categories.every((category) => grants.has('s', 'a', SITE, category))).toBe(true)
+})
+
+// ---------------------------------------------------------------------------
+// POO-472: the real authzSignalHints factory — GRANT-06 无人值守不认记住的
+// 授权（有人在场才查库），双层级联查询（会话宿主 + 持久库），一切守卫
+// 朝「无授权」兜底。
+// ---------------------------------------------------------------------------
+function hintsFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'poo472-hints-'))
+  const store: RememberedGrantsStore = createRememberedGrantsStore({ filePath: join(dir, 'remembered-grants.json') })
+  const host = new BrowserAuthorizationGrants()
+  host.add('s1', 'a1', SITE, 'script')
+  store.addWebsiteGrant('a1', SITE, 'outbound')
+  return {
+    store, host,
+    dispose() { rmSync(dir, { recursive: true, force: true }) },
+  }
+}
+
+test('an unattended turn answers the empty grant even with remembered grants present (AUTHZ-GRANT-06)', () => {
+  const { store, host } = hintsFixture()
+  const hints = createWebsiteGrantHints({
+    sessionId: 's1',
+    accountId: () => 'a1',
+    attended: () => false,
+    sessionHost: host,
+    store,
+  })
+  // Remembered (session script + forever outbound) — but nobody is present.
+  expect(hints({ origin: SITE, categories: ['script', 'outbound'] })).toEqual({ grant: { session: false, forever: false }, deniedThisTurn: false })
+})
+
+test('an attended turn queries both levels and keeps deniedThisTurn false for the core list', () => {
+  const { store, host } = hintsFixture()
+  const hints = createWebsiteGrantHints({
+    sessionId: 's1',
+    accountId: () => 'a1',
+    attended: () => true,
+    sessionHost: host,
+    store,
+  })
+  expect(hints({ origin: SITE, categories: ['script', 'outbound'] })).toEqual({ grant: { session: true, forever: true }, deniedThisTurn: false })
+  // Per-category: only the outbound query sees the store record.
+  expect(hints({ origin: SITE, categories: ['outbound'] }).grant).toEqual({ session: false, forever: true })
+  // Another session or account: nothing.
+  const other = createWebsiteGrantHints({ sessionId: 's2', accountId: () => 'a2', attended: () => true, sessionHost: host, store })
+  expect(other({ origin: SITE, categories: ['script', 'outbound'] }).grant).toEqual({ session: false, forever: false })
+})
+
+test('an empty origin, an empty category set or an unavailable account answer empty (fail-safe)', () => {
+  const { store, host } = hintsFixture()
+  const hints = createWebsiteGrantHints({
+    sessionId: 's1',
+    accountId: () => { throw new Error('trusted scope unavailable') },
+    attended: () => true,
+    sessionHost: host,
+    store,
+  })
+  expect(hints({ origin: SITE, categories: ['script'] }).grant).toEqual({ session: false, forever: false })
+  const withAccount = createWebsiteGrantHints({ sessionId: 's1', accountId: () => 'a1', attended: () => true, sessionHost: host, store })
+  expect(withAccount({ origin: '', categories: ['script'] }).grant).toEqual({ session: false, forever: false })
+  expect(withAccount({ origin: SITE, categories: [] }).grant).toEqual({ session: false, forever: false })
 })

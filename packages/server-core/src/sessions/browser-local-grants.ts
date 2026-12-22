@@ -15,6 +15,7 @@
 import { getPermissionMode, type PermissionMode } from '@polo-ai/shared/agent/mode-manager'
 import type { BrowserActionSettleReason } from '@polo-ai/shared/agent/browser-action-authorization'
 import type { WebsiteGrantCategory } from '@polo-ai/shared/agent/core/remembered-grants'
+import type { RememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
 
 /**
  * Session-scoped "always allow" grants (POO-378 rule 10): per session a set
@@ -105,6 +106,63 @@ export class BrowserAuthorizationGrants {
 export function websiteGrantLevel(sessionHosted: boolean, foreverStored: boolean): 'session' | 'forever' | null {
   if (sessionHosted) return 'session'
   return foreverStored ? 'forever' : null
+}
+
+/** What the authorization core's `deps.authzSignalHints` callback answers. */
+export interface WebsiteGrantHint {
+  grant: { session: boolean; forever: boolean }
+  deniedThisTurn: boolean
+}
+
+/** The per-action query the authorization core hands its hints callback. */
+export interface WebsiteGrantQuery {
+  /** The page's trusted top-level http(s) origin; '' when facts.url carries none. */
+  origin: string
+  /** The recordable categories this action could classify into. */
+  categories: readonly WebsiteGrantCategory[]
+}
+
+/**
+ * POO-472: the REAL `authzSignalHints` implementation for the SessionManager
+ * browser wiring — the 账号+网站+类别 query against BOTH grant levels: the
+ * per-session in-memory host (「这次对话都允许」) and the persistent
+ * remembered-grants store (「始终允许」). Guards (all fail-safe toward 「无
+ * 授权」, never toward 「放行」):
+ * - GRANT-06 无人值守: an unattended turn (non-desktop source or hidden
+ *   window) NEVER consults the hosts — a remembered grant must not free an
+ *   action with nobody present; the card path then fails through the
+ *   existing interactive-confirmation guard with its reason.
+ * - an empty origin, an empty category set, or an unavailable trusted
+ *   account answer the empty grant.
+ * `deniedThisTurn` is always false here: the authorization core ORs this
+ * value with its own per-turn denial list, which stays authoritative.
+ */
+export function createWebsiteGrantHints(deps: {
+  sessionId: string
+  /** The trusted account, resolved fresh per query; a throw answers empty. */
+  accountId: () => string
+  /** Whether an interactive user is present (false = unattended). */
+  attended: () => boolean
+  sessionHost: BrowserAuthorizationGrants
+  store: Pick<RememberedGrantsStore, 'hasWebsiteGrant'>
+}): (request: WebsiteGrantQuery) => WebsiteGrantHint {
+  return request => {
+    const empty: WebsiteGrantHint = { grant: { session: false, forever: false }, deniedThisTurn: false }
+    if (!deps.attended()) return empty
+    if (request.origin === '' || request.categories.length === 0) return empty
+    let accountId: string
+    try {
+      accountId = deps.accountId()
+    } catch {
+      return empty
+    }
+    const grant = { session: false, forever: false }
+    for (const category of request.categories) {
+      if (deps.sessionHost.has(deps.sessionId, accountId, request.origin, category)) grant.session = true
+      if (deps.store.hasWebsiteGrant(accountId, request.origin, category)) grant.forever = true
+    }
+    return { grant, deniedThisTurn: false }
+  }
 }
 
 /**

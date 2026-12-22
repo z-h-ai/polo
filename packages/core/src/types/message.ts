@@ -709,8 +709,16 @@ export interface BrowserActionCard {
   command: string;
   /** Business card "technical details": the target element's display label. */
   targetLabel?: string;
-  /** Which buttons the card offers (rules 10/12/19). */
-  scope: 'turnAndSession' | 'alwaysAsk' | 'once';
+  /**
+   * Which buttons the card offers (rules 10/12/19).
+   * POO-472 (spec §4 记住的授权): `rememberable` = the four-key card for a
+   * recordable real-website action (允许一次 / 这次对话都允许 / 始终允许 /
+   * 不允许). The black-list first six items never produce it (前六项永不产生
+   * 任何记录). Old renderers that predate the value treat it like `once`
+   * (two buttons, no remember) — safe by construction; the remember buttons
+   * ship with POO-473.
+   */
+  scope: 'turnAndSession' | 'alwaysAsk' | 'once' | 'rememberable';
 }
 
 /**

@@ -3708,6 +3708,7 @@
   "settings.permissions.rememberedGrants.kindFile": "Fájl",
   "settings.permissions.rememberedGrants.kindMcpTool": "Eszköz",
   "settings.permissions.rememberedGrants.kindProjectFiles": "Másik projekt",
+  "settings.permissions.rememberedGrants.kindWebsite": "Webhely",
   "settings.permissions.rememberedGrants.loadFailed": "A megjegyzett engedélyek betöltése nem sikerült.",
   "settings.permissions.rememberedGrants.title": "Megjegyzett engedélyek",
   "settings.permissions.title": "Engedélyek",
