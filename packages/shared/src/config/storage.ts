@@ -111,7 +111,7 @@ export interface StoredConfig {
   sendMessageKey?: 'enter' | 'cmd-enter';  // Key to send messages (default: 'enter')
   spellCheck?: boolean;  // Enable spell check in input (default: false)
   // Power settings
-  keepAwakeWhileRunning?: boolean;  // Prevent screen sleep while sessions are running (default: false)
+  keepAwakeWhileRunning?: boolean;  // POO-469: prevent system sleep while sessions run, display may turn off (default: true)
   // Tool metadata
   richToolDescriptions?: boolean;  // Add intent/action metadata to all tool calls (default: true)
   // Tools
@@ -237,7 +237,10 @@ export const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     autoCapitalisation: false,
     sendMessageKey: 'enter',
     spellCheck: false,
-    keepAwakeWhileRunning: false,
+    // POO-469: keep the machine awake while tasks run (display may still
+    // sleep — 'prevent-app-suspension' tier). Ships ON; Settings → General
+    // keeps a switch to turn it off, and「恢复默认设置」restores ON.
+    keepAwakeWhileRunning: true,
     richToolDescriptions: true,
     extendedPromptCache: false,
     // POO-346 / POO-351 / POO-354: stable prefix enabled by default since
@@ -645,8 +648,8 @@ export function setSpellCheck(enabled: boolean): void {
 }
 
 /**
- * Get whether screen should stay awake while sessions are running.
- * Defaults to false if not set.
+ * Get whether the machine should stay awake while sessions are running.
+ * Defaults to true if not set (POO-469; the display may still sleep).
  */
 export function getKeepAwakeWhileRunning(): boolean {
   const config = loadStoredConfig();
@@ -658,7 +661,8 @@ export function getKeepAwakeWhileRunning(): boolean {
 }
 
 /**
- * Set whether screen should stay awake while sessions are running.
+ * Set whether the machine should stay awake while sessions are running
+ * (POO-469: prevent-app-suspension tier — the display may still turn off).
  */
 export function setKeepAwakeWhileRunning(enabled: boolean): void {
   updateStoredConfig(config => {

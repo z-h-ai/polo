@@ -378,6 +378,10 @@ export interface Message {
   turnId?: string;
   // Status type for special status messages (e.g., compacting)
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted';
+  // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
+  // quitting the app (marker pushed on the next launch) — the transcript
+  // renders a 「让它接着做」 affordance for it instead of the plain resend one.
+  interruptReason?: 'app-quit';
   // Info level for info messages (determines icon/color)
   infoLevel?: 'info' | 'warning' | 'error' | 'success';
   // Error-specific fields (for typed errors with diagnostics)

@@ -1,9 +1,10 @@
 /**
- * Power Manager - Prevents screen sleep while sessions are running
+ * Power Manager - Prevents system sleep while sessions are running
  *
- * Uses Electron's powerSaveBlocker API to prevent the display from sleeping
- * when the "Keep screen awake" setting is enabled and at least one session
- * is actively processing.
+ * Uses Electron's powerSaveBlocker API to prevent the SYSTEM from sleeping
+ * (POO-469: 'prevent-app-suspension' tier — the display may still turn off)
+ * when the keep-awake setting is enabled and at least one session is actively
+ * processing.
  */
 
 import { powerSaveBlocker } from 'electron'
@@ -38,8 +39,9 @@ function updatePowerState(): void {
   const shouldBlock = settingEnabled && activeSessionCount > 0
 
   if (shouldBlock && powerBlockerId === null) {
-    // Start blocking display sleep
-    powerBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+    // POO-469: block system sleep (app suspension) — the display may still
+    // turn off, the running tasks must not.
+    powerBlockerId = powerSaveBlocker.start('prevent-app-suspension')
     mainLog.info('[power] Started power save blocker', { blockerId: powerBlockerId, activeSessionCount })
   } else if (!shouldBlock && powerBlockerId !== null) {
     // Stop blocking

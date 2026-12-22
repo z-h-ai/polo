@@ -3,14 +3,17 @@
  *
  * Mocks the electron boundary and covers: single-flight presentation (a repeated cancelled quit
  * never stacks a second dialog), the retry path re-entering quit, the
- * continue path staying a no-op, the slot clearing after an answer, and the
- * electron message-box response mapping (including Escape → cancelId).
+ * continue path staying quit-free (POO-469 m1: onContinue fires only there —
+ * the retry path keeps the quit-confirm marker), the slot clearing after an
+ * answer, and the electron message-box response mapping (including Escape →
+ * cancelId).
  */
 
 import { describe, it, expect, mock, beforeEach } from 'bun:test'
 
 const dialogCalls: Array<{ options: any; ownerWindow: any }> = []
 let nextDialogResponse = 0
+let nextDialogError: Error | null = null
 const quitCalls = mock(() => {})
 
 mock.module('electron', () => ({
@@ -24,6 +27,7 @@ mock.module('electron', () => ({
       const ownerWindow = maybeOptions ? ownerOrOptions : null
       const options = maybeOptions ?? ownerOrOptions
       dialogCalls.push({ options, ownerWindow })
+      if (nextDialogError) throw nextDialogError
       return { response: nextDialogResponse }
     }),
   },
@@ -119,6 +123,7 @@ describe('handleQuitCancellation', () => {
     logger.info.mockClear()
     logger.error.mockClear()
     nextDialogResponse = 0
+    nextDialogError = null
   })
 
   it('retry re-enters quit instead of bypassing the guarded cleanup', async () => {
@@ -160,6 +165,45 @@ describe('handleQuitCancellation', () => {
 
     await Bun.sleep(0)
     expect(onRetry).toHaveBeenCalledTimes(1)
+    expect(quitCalls).not.toHaveBeenCalled()
+  })
+
+  it('POO-469 m1: onContinue fires only on 「继续使用」, never on the retry path', async () => {
+    const onContinue = mock(() => {})
+
+    // 「继续使用」: the user is back in control — the host resets its
+    // quit-confirmation marker here so the NEXT quit confirms again.
+    nextDialogResponse = 1
+    handleQuitCancellation('local-app-runtime', logger, undefined, onContinue)
+    await Bun.sleep(0)
+    expect(onContinue).toHaveBeenCalledTimes(1)
+    expect(quitCalls).not.toHaveBeenCalled()
+
+    // 「重试退出」: the user already confirmed this quit — the marker must
+    // survive so the re-entered quit does not pop the confirmation again.
+    logger.error.mockClear()
+    nextDialogResponse = 0
+    handleQuitCancellation('cli-managed-broker', logger, undefined, onContinue)
+    await Bun.sleep(0)
+    expect(onContinue).toHaveBeenCalledTimes(1)
+    expect(quitCalls).toHaveBeenCalledTimes(1)
+  })
+
+  it('POO-469 review minor-2: a dialog REJECTION falls back to 「继续使用」 semantics (onContinue fires, no quit)', async () => {
+    const onContinue = mock(() => {})
+    nextDialogError = new Error('message box exploded')
+
+    handleQuitCancellation('local-app-runtime', logger, undefined, onContinue)
+
+    await Bun.sleep(0)
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('Quit-cancelled dialog failed'),
+      nextDialogError,
+    )
+    // The app must end up fully interactive — same as an explicit「继续使用」:
+    // the host resets its quit-confirmation marker here, and the quit is NOT
+    // re-entered.
+    expect(onContinue).toHaveBeenCalledTimes(1)
     expect(quitCalls).not.toHaveBeenCalled()
   })
 })

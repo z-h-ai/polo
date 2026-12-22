@@ -110,7 +110,9 @@ export function registerSettingsGuiHandlers(server: RpcServer, _deps: HandlerDep
 
       // 3. Remaining main-process side effects.
       const { setKeepAwakeSetting } = await import('../power-manager')
-      setKeepAwakeSetting(false)
+      // POO-469: keep-awake ships ON (prevent-app-suspension tier) — restoring
+      // defaults returns to that default, not to off.
+      setKeepAwakeSetting(true)
 
       const { updateConfiguredProxySettings } = await import('../network-proxy')
       // The default (off) proxy state: disabled with no endpoints. The storage

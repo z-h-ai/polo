@@ -370,7 +370,8 @@ export default function AppSettingsPage() {
       }
 
       // This page's own rows land on their defaults too.
-      setKeepAwakeEnabled(false)
+      // POO-469: keep-awake default is ON — the toggle reflects that.
+      setKeepAwakeEnabled(true)
       setLaunchAtLoginState(false)
       proxyFormDraft = null
       setProxyForm(EMPTY_PROXY_FORM)
