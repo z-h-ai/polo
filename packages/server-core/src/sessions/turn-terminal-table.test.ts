@@ -168,6 +168,23 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     ]
   }
 
+  /** A final (non-intermediate) text_complete — the turn's written body. */
+  function textComplete(text: string): Record<string, unknown> {
+    return { type: 'text_complete', text, isIntermediate: false, turnId: 't-tail' }
+  }
+
+  /** A fake agent whose chat() records the effectiveMessage it was handed. */
+  function makeRecordingFakeAgent(yields: Array<Record<string, unknown>>, chatMessages: string[]): FakeAgent {
+    const agent: Record<string, unknown> = {
+      ...makeFakeAgent([]),
+      chat: async function* (message: string) {
+        chatMessages.push(String(message))
+        for (const event of yields) yield event
+      },
+    }
+    return agent as unknown as FakeAgent
+  }
+
   async function singleSubmittedRecord(): Promise<Record<string, unknown>> {
     await flushTimingQueue()
     expect(submitted).toHaveLength(1)
@@ -185,8 +202,10 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
 
   // --- the COMPLETE route ---
 
-  it('completed: complete route, end_turn timing, no note, diag outcome', async () => {
+  it('completed: complete route, end_turn timing, no note, diag outcome, stale hand-off cleared', async () => {
     const managed = buildSession('term-completed', { goalBound: true })
+    // A stale hand-off from an earlier stop must NOT survive a clean turn.
+    ;(managed as unknown as { lastSystemStop?: unknown }).lastSystemStop = { outcome: 'stalled', tail: 'stale' }
     ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('completed', [
       { type: 'text_complete', text: 'done', isIntermediate: false, turnId: 't1' },
     ]))
@@ -204,6 +223,8 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect((managed as unknown as { lastTurnFailure?: unknown }).lastTurnFailure).toBeUndefined()
     expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
     expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'completed' })
+    // POO-480 unit 8: completed clears the hand-off.
+    expect((managed as unknown as { lastSystemStop?: unknown }).lastSystemStop).toBeUndefined()
   }, 20_000)
 
   it('aborted (user stop): the interrupt route owns the exit', async () => {
@@ -259,9 +280,11 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'error' })
   }, 20_000)
 
-  it('incomplete: complete route with the turn_incomplete note and output_limit timing', async () => {
-    const managed = buildSession('term-incomplete', { goalBound: true })
-    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('incomplete'))
+  it('incomplete: complete route with the turn_incomplete note and output_limit timing (ordinary session parks the hand-off)', async () => {
+    const managed = buildSession('term-incomplete')
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('incomplete', [
+      textComplete('a partial reply that stopped mid-sentence, and its tail is here'),
+    ]))
 
     await sm.sendMessage('term-incomplete', 'hello', undefined, undefined, { invocationSource: 'desktop' })
     const record = await singleSubmittedRecord()
@@ -269,9 +292,31 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
 
     expect(record.stopReason).toBe('output_limit')
     expect(noteOf(managed)).toMatchObject({ statusType: 'turn_incomplete' })
-    expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
     expect((managed as unknown as { lastTurnFailure?: unknown }).lastTurnFailure).toBeUndefined()
     expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'incomplete' })
+    // POO-480 unit 8: the stop is parked for the NEXT send, tail = the turn's
+    // final assistant text (≤200 chars).
+    expect((managed as unknown as { lastSystemStop?: { outcome: string; tail?: string } }).lastSystemStop)
+      .toEqual({ outcome: 'incomplete', tail: 'a partial reply that stopped mid-sentence, and its tail is here' })
+  }, 20_000)
+
+  it('incomplete under a RUNNING goal (ruling ⑧): NO「先停了」note — the goal auto-continues and the hand-off rides its prompt', async () => {
+    const managed = buildSession('term-incomplete-goal', { goalBound: true })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('incomplete', [
+      textComplete('partial under goal'),
+    ]))
+
+    await sm.sendMessage('term-incomplete-goal', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await singleSubmittedRecord()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // Ruling ⑧: goal mode auto-continues — the note is NOT rendered…
+    expect(noteOf(managed)).toBeUndefined()
+    // …the goal continuation decision still fired (complete route)…
+    expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
+    // …and the hand-off is parked for the continuation prompt to carry.
+    expect((managed as unknown as { lastSystemStop?: { outcome: string; tail?: string } }).lastSystemStop)
+      .toEqual({ outcome: 'incomplete', tail: 'partial under goal' })
   }, 20_000)
 
   it('thinking_only: complete route with the turn_incomplete note and thinking_only timing', async () => {
@@ -283,12 +328,17 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     await new Promise(resolve => setTimeout(resolve, 20))
 
     expect(record.stopReason).toBe('thinking_only')
+    // Ruling ⑧ covers incomplete/empty_response only — the thinking_only note
+    // still renders in goal mode.
     expect(noteOf(managed)).toMatchObject({ statusType: 'turn_incomplete' })
     expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
+    // Parked without a tail (no written point to resume).
+    expect((managed as unknown as { lastSystemStop?: { outcome: string; tail?: string } }).lastSystemStop)
+      .toEqual({ outcome: 'thinking_only' })
   }, 20_000)
 
-  it('empty_response: complete route with the no_response note and empty_response timing', async () => {
-    const managed = buildSession('term-empty', { goalBound: true })
+  it('empty_response: complete route with the no_response note and empty_response timing (ordinary session)', async () => {
+    const managed = buildSession('term-empty')
     ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('empty_response'))
 
     await sm.sendMessage('term-empty', 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -297,8 +347,23 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
 
     expect(record.stopReason).toBe('empty_response')
     expect(noteOf(managed)).toMatchObject({ statusType: 'no_response' })
-    expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
     expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'empty_response' })
+    expect((managed as unknown as { lastSystemStop?: { outcome: string } }).lastSystemStop)
+      .toEqual({ outcome: 'empty_response' })
+  }, 20_000)
+
+  it('empty_response under a RUNNING goal (ruling ⑧): NO「先停了」note, goal continuation fires', async () => {
+    const managed = buildSession('term-empty-goal', { goalBound: true })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('empty_response'))
+
+    await sm.sendMessage('term-empty-goal', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await singleSubmittedRecord()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(noteOf(managed)).toBeUndefined()
+    expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
+    expect((managed as unknown as { lastSystemStop?: { outcome: string } }).lastSystemStop)
+      .toEqual({ outcome: 'empty_response' })
   }, 20_000)
 
   // --- the ERROR route ---
@@ -321,6 +386,10 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     // The matching stop note is on the transcript with its machine statusType.
     const expectedStatusType = outcome === 'stalled' ? 'turn_stalled' : outcome === 'no_response' ? 'no_response' : 'compaction_failed'
     expect(noteOf(managed)).toMatchObject({ statusType: expectedStatusType })
+    // POO-480 unit 8: the stop is parked for the NEXT send (no tail — these
+    // rows resume from the visible conversation).
+    expect((managed as unknown as { lastSystemStop?: { outcome: string } }).lastSystemStop)
+      .toEqual({ outcome })
   }, 20_000)
 
   it('the error terminal without an error event still closes through the COMPLETE route (ruling ⑥, adapter-degraded outcome)', async () => {
@@ -337,6 +406,80 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
 
     expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
     expect((managed as unknown as { lastTurnFailure?: unknown }).lastTurnFailure).toBeUndefined()
+  }, 20_000)
+
+  it('POO-480 unit 8 (TC-AUTO-08): the parked stop rides the NEXT send as a HIDDEN reminder — once, never a user bubble', async () => {
+    const managed = buildSession('term-reminder') as unknown as {
+      agent?: unknown
+      messages: Array<{ role: string; content: string; statusType?: string }>
+      lastSystemStop?: { outcome: string; tail?: string } | undefined
+    }
+    const chatMessages: string[] = []
+    const INCOMPLETE_YIELDS = yieldsFor('incomplete', [textComplete('a truncated reply whose tail matters')])
+    const COMPLETED_YIELDS = yieldsFor('completed', [textComplete('the continuation answer')])
+
+    // Turn 1 ends incomplete — the stop is parked with the tail.
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(INCOMPLETE_YIELDS, chatMessages)
+    await sm.sendMessage('term-reminder', 'please write the report', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(managed.lastSystemStop).toEqual({ outcome: 'incomplete', tail: 'a truncated reply whose tail matters' })
+
+    // Turn 2 — the user's「回一句」: the hidden reminder rides the SDK message…
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(COMPLETED_YIELDS, chatMessages)
+    await sm.sendMessage('term-reminder', 'ok go on', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(chatMessages).toHaveLength(2)
+    expect(chatMessages[1]).toContain('<system-reminder>Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap.')
+    expect(chatMessages[1]).toContain('Break the remaining work into smaller pieces and write them one at a time.')
+    expect(chatMessages[1]).toContain('It ended with: "a truncated reply whose tail matters"')
+    expect(chatMessages[1]).toContain("The user's new message follows; if it changes the task, follow it and skip whatever no longer applies.")
+    // …is NOT part of the stored user bubble…
+    const storedUser = managed.messages.filter(m => m.role === 'user').at(-1)
+    expect(storedUser).toBeDefined()
+    expect(storedUser!.content).toBe('ok go on')
+    // …and the slot was consumed (one-shot): the third send carries nothing.
+    expect(managed.lastSystemStop).toBeUndefined()
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(yieldsFor('completed'), chatMessages)
+    await sm.sendMessage('term-reminder', 'one more thing', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(chatMessages[2]).not.toContain('<system-reminder>')
+  }, 20_000)
+
+  it('POO-480 unit 8 (TC-AUTO-09): stopped mid-auto-processing keeps the parked「aborted」terminal clean — the next send is ordinary', async () => {
+    const managed = buildSession('term-stop-keep') as unknown as {
+      agent?: unknown
+      messages: Array<{ role: string; content: string }>
+      lastSystemStop?: { outcome: string } | undefined
+    }
+    const chatMessages: string[] = []
+    // The user aborts mid-auto-continue: stopRequested flips before complete
+    // (the aborted terminal), nothing is parked, nothing cleared into a stop.
+    const yields: Array<Record<string, unknown>> = [
+      textComplete('kept content'),
+      { type: 'turn_outcome', outcome: 'aborted', auto: AUTO, reasons: [] },
+      { type: 'complete' },
+    ]
+    const agent: Record<string, unknown> = {
+      ...makeRecordingFakeAgent(yields, chatMessages),
+    }
+    ;(agent as { chat: (message: string) => AsyncGenerator<unknown> }).chat = async function* (message: string) {
+      chatMessages.push(String(message))
+      for (const event of yields) {
+        if (event.type === 'complete') (managed as unknown as { stopRequested: boolean }).stopRequested = true
+        yield event
+      }
+    }
+    ;(managed as unknown as { agent?: unknown }).agent = agent
+
+    await sm.sendMessage('term-stop-keep', 'start', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // aborted → no hand-off parked (and any stale one cleared).
+    expect(managed.lastSystemStop).toBeUndefined()
+    // 下一条正常: no stop reminder on the next send.
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(yieldsFor('completed'), chatMessages)
+    await sm.sendMessage('term-stop-keep', 'next', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(chatMessages[1]).not.toContain('<system-reminder>')
   }, 20_000)
 
   it('login expiry: attemptAuthRetry resends through a rebuilt agent, the retry completes through the goal continuation (pipeline intact under ruling ⑥)', async () => {

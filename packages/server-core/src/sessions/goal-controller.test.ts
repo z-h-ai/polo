@@ -413,6 +413,26 @@ describe('prompts and projection', () => {
     expect(prompt).toContain('[x] t1: Draft')
     expect(prompt).toContain('goal_update')
     expect(prompt).toContain('NEVER claim completion yourself')
+    // Without a parked stop the hand-off block is absent.
+    expect(prompt).not.toContain('The previous round ended early')
+  })
+
+  it('the continuation prompt carries the parked lastStop (POO-480 unit 8): why the previous round stopped and where it ended', () => {
+    const goal = makeGoal()
+    const withTail = buildGoalContinuationPrompt(goal, [], [], {
+      outcome: 'incomplete',
+      tail: '...and the remaining sections are',
+    })
+    expect(withTail).toContain('The previous round ended early')
+    expect(withTail).toContain('it hit the output limit before finishing')
+    expect(withTail).toContain('The previous reply ended with: "...and the remaining sections are"')
+    expect(withTail).toContain('do not restart from scratch')
+    // No tail → no "ended with" line (stalled/no_response/compaction_failed,
+    // thinking_only and empty_response carry no tail).
+    const withoutTail = buildGoalContinuationPrompt(goal, [], [], { outcome: 'stalled' })
+    expect(withoutTail).toContain('The previous round ended early')
+    expect(withoutTail).toContain('it stalled without producing a response')
+    expect(withoutTail).not.toContain('The previous reply ended with:')
   })
 
   it('the verification prompt carries objective, criteria, material and JSON contract', () => {
@@ -2102,11 +2122,24 @@ describe('ICR-2: the rejected verdict of round N is injected into round N+1', ()
     await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))
     expect(managed.goal?.verification?.status).toBe('not_satisfied')
 
+    // POO-480 unit 8: the parked stop hand-off rides the goal continuation
+    // prompt and is consumed (one-shot) with it.
+    ;(managed as { lastSystemStop?: unknown }).lastSystemStop = {
+      outcome: 'incomplete',
+      tail: '...end of the truncated reply',
+    }
+
     await controller.continueGoal(managed, 'automatic')
     expect(state.continuations).toHaveLength(1)
     const prompt = state.continuations[0]!
     expect(prompt).toContain('Previous independent verification of this goal did NOT pass')
     expect(prompt).toContain('the summary section is missing')
+    // The hand-off made it into the continuation prompt…
+    expect(prompt).toContain('The previous round ended early')
+    expect(prompt).toContain('it hit the output limit before finishing')
+    expect(prompt).toContain('...end of the truncated reply')
+    // …and the slot was consumed with the send.
+    expect((managed as { lastSystemStop?: unknown }).lastSystemStop).toBeUndefined()
     // The binding identity is the SERVER's, and the prompt is not a user turn.
     expect(prompt).toContain(`goal_id="${goal.id}"`)
     expect(prompt).toContain('This is not a new user message')

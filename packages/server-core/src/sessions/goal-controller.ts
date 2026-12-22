@@ -337,6 +337,29 @@ export function buildGoalProjection(
 }
 
 /**
+ * POO-480 unit 8 — the「回一句接着做」hand-off record. Parked on the managed
+ * session by a stop-explaining worker terminal (plan §3 终态表) and consumed
+ * ONCE by the next send: ordinary user sends inject it as a hidden
+ * `<system-reminder>` (SessionManager), goal continuations carry it inside
+ * their prompt (buildGoalContinuationPrompt). Runtime-only — never persisted.
+ */
+export interface LastSystemStop {
+  outcome: 'incomplete' | 'thinking_only' | 'empty_response' | 'stalled' | 'no_response' | 'compaction_failed'
+  /** Last ≤200 chars of the turn's final assistant text, when it wrote any. */
+  tail?: string
+}
+
+/** The human phrase per parked outcome for the goal continuation prompt. */
+const LAST_STOP_SUMMARY: Record<LastSystemStop['outcome'], string> = {
+  incomplete: 'it hit the output limit before finishing',
+  thinking_only: 'it spent its whole output allowance on reasoning and produced no answer',
+  empty_response: 'it produced an empty reply',
+  stalled: 'it stalled without producing a response',
+  no_response: 'it never produced a response',
+  compaction_failed: 'the conversation tidy-up failed before the reply could be sent',
+}
+
+/**
  * The continuation prompt injected for an internal Goal continuation turn.
  * Clearly framed as an internal continuation (never a fabricated user reply),
  * carrying the original objective, supplements, criteria and the live todo list.
@@ -346,11 +369,16 @@ export function buildGoalProjection(
  * legitimate way a pure-text deliverable becomes citable evidence: the agent
  * cannot enumerate messages itself, so the server hands it the real ids plus a
  * bounded excerpt of what it wrote. No other messages are exposed.
+ *
+ * `lastStop` (POO-480 unit 8) carries the previous round's stop outcome and
+ * where its reply ended, so a goal round that stopped early resumes from the
+ * exact point instead of starting over.
  */
 export function buildGoalContinuationPrompt(
   record: GoalRecord,
   supplementTexts: string[],
   producedMessages: ReadonlyArray<{ messageId: string; excerpt: string }> = [],
+  lastStop?: LastSystemStop,
 ): string {
   const lines: string[] = []
   lines.push(`<goal_continuation goal_id="${record.id}" run_generation="${record.runGeneration}">`)
@@ -375,6 +403,13 @@ export function buildGoalContinuationPrompt(
       const mark = todo.status === 'completed' ? '[x]' : todo.status === 'in_progress' ? '[~]' : '[ ]'
       lines.push(`- ${mark} ${todo.id}: ${todo.label}`)
     }
+  }
+  // POO-480 unit 8: the previous round's stop — the goal auto-continues, so
+  // the「上一轮停在哪、为什么」hand-off rides THIS prompt instead of the
+  // user-send hidden reminder (plan §7 ruling ⑧).
+  if (lastStop) {
+    lines.push('')
+    lines.push(`The previous round ended early — ${LAST_STOP_SUMMARY[lastStop.outcome]}. Resume the task from what is already visible in the conversation — do not restart from scratch.${lastStop.tail ? ` The previous reply ended with: "${lastStop.tail}"` : ''} Break the remaining work into smaller pieces and write them one at a time.`)
   }
   // ICR-2: the LAST independent verification of THIS goal rejected the
   // candidate — the per-criterion reasons are injected here so the next round
@@ -2170,7 +2205,7 @@ export class GoalController {
    * continuation happened without counting message words or generations.
    */
   async continueGoal(
-    managed: { id: string; goal?: GoalRecord },
+    managed: { id: string; goal?: GoalRecord; lastSystemStop?: LastSystemStop },
     source: 'automatic' | 'manual-resume' = 'automatic',
   ): Promise<void> {
     const goal = managed.goal
@@ -2190,7 +2225,13 @@ export class GoalController {
       .map(id => messages.find(m => m.id === id))
       .filter((m): m is { id: string; role: string; isIntermediate?: boolean; content: string; timestamp: number } => !!m)
       .map(m => ({ messageId: m.id, excerpt: m.content.slice(0, GOAL_CONTINUATION_PRODUCED_EXCERPT_CHARS) }))
-    await this.host.sendInternalContinuation(managed.id, buildGoalContinuationPrompt(goal, supplements, producedMessages), {
+    // POO-480 unit 8: the「回一句接着做」hand-off rides the goal continuation
+    // prompt for goal rounds (ruling ⑧ — the user-send hidden reminder is
+    // suppressed on this internal path). Consumed here: one-shot, so a later
+    // user send cannot re-deliver the same stale stop.
+    const lastStop = managed.lastSystemStop
+    if (lastStop) managed.lastSystemStop = undefined
+    await this.host.sendInternalContinuation(managed.id, buildGoalContinuationPrompt(goal, supplements, producedMessages, lastStop), {
       source,
       goalId: goal.id,
       runGeneration: goal.runGeneration,
