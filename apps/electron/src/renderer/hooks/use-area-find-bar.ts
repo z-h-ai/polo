@@ -63,30 +63,6 @@ export function useAreaFindBar(activeTab: ActiveTab): AreaFindBar {
     // 'none': the nudge has no receiver on this tab kind.
   }, [store])
 
-  // UEV-11 (POO-449 staging gap): the HOST window has no ⌘F capture source —
-  // Main's before-input-event only intercepts for the BPM guest + carrier
-  // windows, so ⌘F in the area host did nothing on web/pptx tabs. The capture
-  // lives HERE (both area hosts run the hook). The routing above decides
-  // web → bar / pptx → viewer search nonce / other → ignore; typing ⌘F inside
-  // an editable target (the composer, an editor face) is not a find intent.
-  // The carrier's Main side preventDefaults its own ⌘F, so its renderer never
-  // sees the key — no double-trigger.
-  const handleFindRequestedRef = useRef(handleFindRequested)
-  handleFindRequestedRef.current = handleFindRequested
-  useEffect(() => {
-    const usesMetaKey = process.platform === 'darwin'
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'f' && event.key !== 'F') return
-      if (event.shiftKey || event.altKey) return
-      if (usesMetaKey ? !event.metaKey : !event.ctrlKey) return
-      const target = event.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
-      handleFindRequestedRef.current()
-    }
-    document.addEventListener('keydown', onKeyDown, true)
-    return () => document.removeEventListener('keydown', onKeyDown, true)
-  }, [])
-
   // U7 ⌘F: run the search on the ACTIVE WEB tab as the query changes; closing
   // stops the search and clears the highlights (Spec D12: Esc closes). A tab
   // switch re-runs this — a non-web active tab disarms the search.
