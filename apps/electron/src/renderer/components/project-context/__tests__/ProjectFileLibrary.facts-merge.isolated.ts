@@ -355,115 +355,108 @@ beforeEach(async () => {
 })
 afterEach(cleanup)
 
-describe('ProjectFileLibrary × 类型筛选落请求（POO-328 D3 矩阵）', () => {
-  it('全部：文件请求不带 factSource、事实请求 kind=entries，混排列表文件行与条目行同列', async () => {
+describe('ProjectFileLibrary × 类型筛选落请求（POO-456 两视图矩阵）', () => {
+  it('资料（默认）：文件请求不带 factSource、事实 hook 不发请求，列表只有文件行；切「事实」只发事实请求且只有条目行（不混排）', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
 
     await screen.findByTestId('pc-asset-row-f-new')
     expect(screen.getByTestId('pc-asset-row-f-old')).toBeTruthy()
-    expect(screen.getByTestId('pc-fact-row-entry-e-new')).toBeTruthy()
     expect(harness.listAssetsCalls.at(-1)).toMatchObject({ workspaceId: 'ws-merge', view: 'active' })
     expect(harness.listAssetsCalls.at(-1)?.factSource).toBeUndefined()
-    expect(harness.listFactsCalls.at(-1)).toMatchObject({ view: 'active', kind: 'entries', limit: 50 })
+    // POO-456 收一层: the default 资料 view does not need entries — the
+    // facts hook stays idle (no requests at all).
+    expect(harness.listFactsCalls).toHaveLength(0)
+    // 不混排: files only, newest first.
+    expect(rowIds()).toEqual(['pc-asset-row-f-new', 'pc-asset-row-f-old'])
 
-    // D4 水位线: neither source paginates here → ALL rows show, newest first.
-    expect(rowIds()).toEqual([
-      'pc-fact-row-entry-e-new',
-      'pc-asset-row-f-new',
-      'pc-fact-row-entry-e-mid',
-      'pc-asset-row-f-old',
-      'pc-fact-row-entry-e-old',
-    ])
+    // 事实: one facts request (kind entries); the list flips to entries ONLY.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await waitFor(() => expect(harness.listFactsCalls.at(-1)).toMatchObject({ view: 'active', kind: 'entries', limit: 50 }))
+    await screen.findByTestId('pc-fact-row-entry-e-new')
+    expect(screen.getByTestId('pc-fact-row-entry-e-mid')).toBeTruthy()
+    expect(screen.getByTestId('pc-fact-row-entry-e-old')).toBeTruthy()
+    expect(screen.queryByTestId('pc-asset-row-f-new')).toBeNull()
+    expect(rowIds()).toEqual(['pc-fact-row-entry-e-new', 'pc-fact-row-entry-e-mid', 'pc-fact-row-entry-e-old'])
   })
 
-  it('文件：事实 hook 停用（不再发请求）；「仅看事实源」开关：开=factSource=true、关=回原 kind（POO-368 规则 07）', async () => {
+  it('「仅看事实源」菜单项：开=factSource=true 文件视图、关=回资料（POO-368 规则 07 的线参数原样）', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
-    const factsCallsAtAll = harness.listFactsCalls.length
-    const assetsCallsAtAll = harness.listAssetsCalls.length
+    // POO-456: the default 资料 view never asks the facts hook.
+    expect(harness.listFactsCalls).toHaveLength(0)
 
-    // 文件: no new assets request (the params do not change) and the facts
-    // hook goes idle — no further facts requests ever.
-    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
-    const callsAfterFiles = harness.listFactsCalls.length
-    await act(async () => { await sleep(60) })
-    expect(harness.listAssetsCalls.length).toBe(assetsCallsAtAll)
-    expect(harness.listFactsCalls.length).toBe(callsAfterFiles)
-    expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
+    // POO-368 rule 07: the retired 事实源文件 chip rides the SAME wire param
+    // — POO-456 moves the entry into the 「更多」 menu (copy unchanged).
+    const toggle = screen.getByTestId('pll-more-factsource')
+    expect(toggle.textContent).toContain(i18n.t('projectContext.library.factSourceOnly'))
 
-    // POO-368 rule 07: the retired 事实源文件 chip is gone; the second-level
-    // toggle rides the SAME wire param. aria-label = the visible copy, the
-    // long hint lives in the Tooltip (never a title attribute).
-    expect(screen.queryByTestId('pc-kind-filter-factsource')).toBeNull()
-    const toggle = screen.getByTestId('pc-filter-factsonly')
-    expect(toggle.getAttribute('aria-label')).toBe(i18n.t('projectContext.library.factSourceOnly'))
-    expect(toggle.getAttribute('title')).toBeNull()
-    expect(toggle.getAttribute('aria-pressed')).toBe('false')
-    expect(document.body.textContent).toContain(i18n.t('projectContext.library.factSourceOnlyHint'))
-
-    fireEvent.click(screen.getByTestId('pc-filter-factsonly'))
+    fireEvent.click(toggle)
     await waitFor(() => expect(harness.listAssetsCalls.at(-1)).toMatchObject({ factSource: 'true' }))
-    expect((screen.getByTestId('pc-filter-factsonly') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('true')
     // The fixture has no confirmed files — the files-only face is the filtered empty one.
     await waitFor(() => expect(screen.getByTestId('pc-empty-filtered')).toBeTruthy())
-    expect(harness.listFactsCalls.length).toBe(callsAfterFiles)
-    expect(factsCallsAtAll).toBeGreaterThan(0)
+    expect(harness.listFactsCalls).toHaveLength(0)
 
-    // OFF returns to the kind chosen BEFORE the toggle went on (文件 here) —
-    // the factSource wire param clears and the plain files view returns.
-    fireEvent.click(screen.getByTestId('pc-filter-factsonly'))
+    // OFF returns to 资料 — the factSource wire param clears and the plain
+    // files view returns.
+    fireEvent.click(screen.getByTestId('pll-more-factsource'))
     await waitFor(() => expect(harness.listAssetsCalls.at(-1)?.factSource).toBeUndefined())
-    expect((screen.getByTestId('pc-filter-factsonly') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('false')
-    expect(screen.getByTestId('pc-kind-filter-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pll-kind-files').getAttribute('aria-pressed')).toBe('true')
+    await screen.findByTestId('pc-asset-row-f-new')
     expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
   })
 
-  it('「仅看事实源」开关在事实视图与已归档视图隐藏（POO-368 规则 07）', async () => {
+  it('「仅看事实源」菜单项在事实视图同样可达；已归档视图收起整个 chip 行（POO-368 规则 07 + POO-456）', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
-    await screen.findByTestId('pc-fact-row-entry-e-new')
-    expect(screen.getByTestId('pc-filter-factsonly')).toBeTruthy()
+    await screen.findByTestId('pc-asset-row-f-new')
+    expect(screen.getByTestId('pll-more-factsource')).toBeTruthy()
 
-    // 事实 view: the toggle (and the status chips) disappear.
-    fireEvent.click(screen.getByTestId('pc-kind-filter-facts'))
+    // 事实 view: the chip pair flips (the menu item stays reachable).
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-new')).toBeTruthy())
+    expect(screen.getByTestId('pll-more-factsource')).toBeTruthy()
     expect(screen.queryByTestId('pc-filter-factsonly')).toBeNull()
-    expect(screen.queryByTestId('pc-status-filter-available')).toBeNull()
 
-    // Back to 全部, then the archived view hides the whole filter row.
-    fireEvent.click(screen.getByTestId('pc-kind-filter-all'))
-    await screen.findByTestId('pc-filter-factsonly')
-    fireEvent.click(screen.getByTestId('pc-facts-view-archived'))
+    // Clicking it from the facts view lands on the factSource FILES view.
+    fireEvent.click(screen.getByTestId('pll-more-factsource'))
+    await waitFor(() => expect(harness.listAssetsCalls.at(-1)).toMatchObject({ factSource: 'true' }))
+    expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
+
+    // The archived view (reached from the 「更多」 menu) swaps the chip row
+    // for the production bar with only the pressed 已归档 toggle.
+    fireEvent.click(screen.getByTestId('pll-more-archived'))
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-arch')).toBeTruthy())
+    expect(screen.queryByTestId('pll-kind-row')).toBeNull()
     expect(screen.queryByTestId('pc-filter-factsonly')).toBeNull()
+    expect(screen.getByTestId('pc-facts-view-archived').getAttribute('aria-pressed')).toBe('true')
   })
 
-  it('事实：只发事实请求；状态筛选只进文件请求，选了状态时「全部」下没有条目', async () => {
+  it('事实：只发事实请求；状态收窄只进文件请求（「更多」菜单），事实视图不挂状态', async () => {
     const harness = makeHarness({
       assets: [assetFixture({ id: 'f-fail', updatedAt: at(2), current: { version: 1, sizeBytes: 10, mime: 'text/html', checksumSha256: null, createdAt: at(10), createdById: 'user-a', processing: 'failed', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] })],
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-fail')
 
-    fireEvent.click(screen.getByTestId('pc-kind-filter-facts'))
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await waitFor(() => expect(harness.listFactsCalls.at(-1)).toMatchObject({ kind: 'entries' }))
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-new')).toBeTruthy())
     const factsCalls = harness.listFactsCalls.length
     const assetsCalls = harness.listAssetsCalls.length
-    // The status chips are hidden under 事实.
+    // The status chips are hidden under 事实 (the whole chip row is the
+    // 资料|事实 pair now).
     expect(screen.queryByTestId('pc-status-filter-failed')).toBeNull()
     await act(async () => { await sleep(60) })
     expect(harness.listFactsCalls.length).toBe(factsCalls)
     expect(harness.listAssetsCalls.length).toBe(assetsCalls)
 
-    // Back to 全部: chips return unselected; a status chip narrows the FILES
-    // request only — the facts hook goes idle (no entries under a status).
-    fireEvent.click(screen.getByTestId('pc-kind-filter-all'))
-    await screen.findByTestId('pc-status-filter-failed')
-    expect((screen.getByTestId('pc-status-filter-failed') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('false')
-    fireEvent.click(screen.getByTestId('pc-status-filter-failed'))
+    // Back to 资料: a 「更多」 status narrow re-keys the FILES request only —
+    // the facts hook goes idle (no entries under a status).
+    fireEvent.click(screen.getByTestId('pll-kind-files'))
+    await screen.findByTestId('pc-asset-row-f-fail')
+    fireEvent.click(screen.getByTestId('pll-more-failed'))
     await waitFor(() => expect(harness.listAssetsCalls.at(-1)).toMatchObject({ processing: 'failed' }))
     await waitFor(() => expect(screen.getByTestId('pc-asset-row-f-fail')).toBeTruthy())
     expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
@@ -471,11 +464,15 @@ describe('ProjectFileLibrary × 类型筛选落请求（POO-328 D3 矩阵）', (
   })
 })
 
-describe('ProjectFileLibrary × 搜索与混排（POO-328 D4/D5）', () => {
-  it('一个搜索框同时写进两个 hook（各自防抖落 wire）', async () => {
+describe('ProjectFileLibrary × 搜索与各视图加载更多（POO-328 D5 + POO-456 两视图）', () => {
+  it('一个搜索框同时写进两个 hook（各自防抖落 wire），事实视图只显示条目行', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
+    // POO-456: search feeds both hooks from the 事实 view (the facts hook is
+    // active there; the assets hook stays enabled for the flip-back).
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-new')
     const assetsBase = harness.listAssetsCalls.length
     const factsBase = harness.listFactsCalls.length
 
@@ -486,39 +483,32 @@ describe('ProjectFileLibrary × 搜索与混排（POO-328 D4/D5）', () => {
     await act(async () => { await sleep(400) })
     expect(harness.listAssetsCalls.at(-1)).toMatchObject({ q: '验收' })
     expect(harness.listFactsCalls.at(-1)).toMatchObject({ q: '验收' })
-    // The entry whose title carries the word survives the fixture's q filter.
+    // The entry whose title carries the word survives the fixture's q filter
+    // — and the list stays entries-only (不混排).
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-mid')).toBeTruthy())
     expect(screen.queryByTestId('pc-asset-row-f-new')).toBeNull()
     expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
   })
 
-  it('水位线混排：两边都有下一页时全部已加载行都显示；加载更多给两边各取一页', async () => {
+  it('资料视图：加载更多续取文件页（cursor 透传；事实 hook 保持停用）', async () => {
     const harness = makeHarness({ assetsCursor: 'cursor-a', entriesCursor: 'cursor-f' })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
+    expect(screen.getByTestId('pc-asset-row-f-old')).toBeTruthy()
 
-    // Both sources paginate → the watermark is the older last row (hour 9 of
-    // the files) → no loaded row is older than it, everything shows and
-    // 加载更多 is visible.
-    expect(rowIds()).toEqual([
-      'pc-fact-row-entry-e-new',
-      'pc-asset-row-f-new',
-      'pc-fact-row-entry-e-mid',
-      'pc-asset-row-f-old',
-      'pc-fact-row-entry-e-old',
-      'pc-load-more',
-    ])
+    // Files only, newest first, and 加载更多 rides the assets wire alone.
+    expect(rowIds()).toEqual(['pc-asset-row-f-new', 'pc-asset-row-f-old', 'pc-load-more'])
     const assetsCalls = harness.listAssetsCalls.length
     const factsCalls = harness.listFactsCalls.length
 
     fireEvent.click(screen.getByTestId('pc-load-more'))
     await waitFor(() => expect(harness.listAssetsCalls.length).toBe(assetsCalls + 1))
-    await waitFor(() => expect(harness.listFactsCalls.length).toBe(factsCalls + 1))
     expect(harness.listAssetsCalls.at(-1)?.cursor).toBe('cursor-a')
-    expect(harness.listFactsCalls.at(-1)?.cursor).toBe('cursor-f')
+    await act(async () => { await sleep(60) })
+    expect(harness.listFactsCalls.length).toBe(factsCalls)
   })
 
-  it('只有条目还有下一页：早于条目水位线的文件被扣住，加载更多续在底下', async () => {
+  it('事实视图：加载更多续取条目页（cursor 透传；文件请求不跟）', async () => {
     const harness = makeHarness({
       assets: [assetFixture({ id: 'f-new', updatedAt: at(2) }), assetFixture({ id: 'f-deep', updatedAt: at(15) })],
       entriesCursor: 'cursor-f',
@@ -526,16 +516,19 @@ describe('ProjectFileLibrary × 搜索与混排（POO-328 D4/D5）', () => {
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
 
-    // Entries bottom out at hour 12 (and more may exist below) → the file at
-    // hour 15 stays hidden until the entries' next page lands.
-    expect(rowIds()).toEqual([
-      'pc-fact-row-entry-e-new',
-      'pc-asset-row-f-new',
-      'pc-fact-row-entry-e-mid',
-      'pc-fact-row-entry-e-old',
-      'pc-load-more',
-    ])
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await screen.findByTestId('pc-fact-row-entry-e-new')
+    // Entries only, newest first, and 加载更多 rides the facts wire alone.
+    expect(rowIds()).toEqual(['pc-fact-row-entry-e-new', 'pc-fact-row-entry-e-mid', 'pc-fact-row-entry-e-old', 'pc-load-more'])
     expect(screen.getByTestId('pc-load-more')).toBeTruthy()
+    const factsCalls = harness.listFactsCalls.length
+    const assetsCalls = harness.listAssetsCalls.length
+
+    fireEvent.click(screen.getByTestId('pc-load-more'))
+    await waitFor(() => expect(harness.listFactsCalls.length).toBe(factsCalls + 1))
+    expect(harness.listFactsCalls.at(-1)?.cursor).toBe('cursor-f')
+    await act(async () => { await sleep(60) })
+    expect(harness.listAssetsCalls.length).toBe(assetsCalls)
   })
 })
 
@@ -543,6 +536,8 @@ describe('ProjectFileLibrary × 条目详情（POO-328 D8/D9）', () => {
   it('宽屏：点条目打开 380px 详情列，正文与留痕由 pcGetEntry 补齐；列表列带 min-w-0', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-new')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-new'))
@@ -565,6 +560,8 @@ describe('ProjectFileLibrary × 条目详情（POO-328 D8/D9）', () => {
   it('紧凑态：详情层盖住列表，返回后列表恢复', async () => {
     const harness = makeHarness()
     renderLibrary(harness, { isCompactMode: true })
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-new')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-new'))
@@ -577,13 +574,19 @@ describe('ProjectFileLibrary × 条目详情（POO-328 D8/D9）', () => {
     expect(screen.queryByTestId('pc-facts-detail-overlay')).toBeNull()
   })
 
-  it('新建事实：工具栏进详情列创建态，保存走 pcCreateEntry 并打开新详情', async () => {
+  it('新建事实：「更多」菜单进详情列创建态，保存走 pcCreateEntry 并打开新详情', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
+    // Run from the 事实 view so the post-save re-read lands on the wire and
+    // the created row is visible beside the detail (the old toolbar path's
+    // semantics).
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-new')
     const factsCalls = harness.listFactsCalls.length
 
-    fireEvent.click(screen.getByTestId('pc-facts-new'))
+    // POO-456: 新建事实 lives in the 「更多」 menu (the toolbar keeps only
+    // 搜索/上传/更多).
+    fireEvent.click(screen.getByTestId('pll-more-new-fact'))
     await waitFor(() => expect(screen.getByTestId('pc-entry-editor')).toBeTruthy())
     expect(screen.getByTestId('pc-entry-editor-heading').textContent).toContain('新建事实')
 
@@ -602,6 +605,8 @@ describe('ProjectFileLibrary × 行内快捷操作（POO-261 C4 迁移）', () =
   it('行菜单归档直达 wire + toast + 重读；删除有确认', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-new')
     const factsCalls = harness.listFactsCalls.length
 
@@ -622,18 +627,20 @@ describe('ProjectFileLibrary × 行内快捷操作（POO-261 C4 迁移）', () =
 })
 
 describe('ProjectFileLibrary × 已归档与回收站（POO-328 D6/D7）', () => {
-  it('已归档开关：view 落 archived、类型与状态筛选隐藏、详情里可取消归档', async () => {
+  it('已归档（「更多」入口）：view 落 archived、chip 行收起、详情里可取消归档', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
-    await screen.findByTestId('pc-fact-row-entry-e-new')
+    await screen.findByTestId('pc-asset-row-f-new')
 
-    fireEvent.click(screen.getByTestId('pc-facts-view-archived'))
+    // POO-456: the archived view is reached from the 「更多」 menu.
+    fireEvent.click(screen.getByTestId('pll-more-archived'))
     await waitFor(() => expect(harness.listFactsCalls.at(-1)).toMatchObject({ view: 'archived' }))
     expect(harness.listFactsCalls.at(-1)?.kind).toBeUndefined()
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-arch')).toBeTruthy())
-    // D6: type and status filters disappear while the toggle is on.
-    expect(screen.queryByTestId('pc-kind-filter-all')).toBeNull()
-    expect(screen.queryByTestId('pc-status-filter-available')).toBeNull()
+    // D6 + POO-456: the chip row is gone; the production bar keeps only the
+    // pressed 已归档 toggle as the way out.
+    expect(screen.queryByTestId('pll-kind-row')).toBeNull()
+    expect(screen.queryByTestId('pc-filter-row')).toBeTruthy()
     expect(screen.getByTestId('pc-facts-view-archived').getAttribute('aria-pressed')).toBe('true')
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-arch'))
@@ -642,18 +649,20 @@ describe('ProjectFileLibrary × 已归档与回收站（POO-328 D6/D7）', () =>
     await waitFor(() => expect(harness.unarchiveCalls.length).toBe(1))
     expect(harness.unarchiveCalls[0]).toMatchObject({ entryId: 'e-arch' })
 
-    // Off again → the default list returns with the filter row restored.
+    // Off again → the 资料 view returns with the chip pair restored (the
+    // facts hook goes idle there — no re-read to wait for).
     fireEvent.click(screen.getByTestId('pc-facts-view-archived'))
-    await waitFor(() => expect(harness.listFactsCalls.at(-1)).toMatchObject({ view: 'active', kind: 'entries' }))
-    await screen.findByTestId('pc-kind-filter-all')
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-f-new')).toBeTruthy())
+    expect(screen.getByTestId('pll-kind-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull()
   })
 
-  it('回收站：工具栏单入口 + 「文件 | 事实」切换，事实页能恢复（无手动彻底删除）', async () => {
+  it('回收站：「更多」单入口 + 「文件 | 事实」切换，事实页能恢复（无手动彻底删除）', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
 
-    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    fireEvent.click(screen.getByTestId('pll-more-trash'))
     await waitFor(() => expect(screen.getByTestId('pc-library-trash')).toBeTruthy())
     // Default = 文件 (the assets trash view).
     expect(screen.getByTestId('pc-trash-kind-files').getAttribute('aria-pressed')).toBe('true')
@@ -678,7 +687,7 @@ describe('ProjectFileLibrary × 已归档与回收站（POO-328 D6/D7）', () =>
     await waitFor(() => expect(harness.restoreEntryCalls.length).toBe(1))
     expect(harness.restoreEntryCalls[0]).toMatchObject({ entryId: 'e-trash' })
 
-    // 「← 返回」 goes back to the merged list.
+    // 「← 返回」 goes back to the library list (资料 view).
     fireEvent.click(screen.getByTestId('pc-facts-trash-back'))
     await waitFor(() => expect(screen.getByTestId('pc-library')).toBeTruthy())
     expect(screen.queryByTestId('pc-library-trash')).toBeNull()
@@ -686,13 +695,21 @@ describe('ProjectFileLibrary × 已归档与回收站（POO-328 D6/D7）', () =>
 })
 
 describe('ProjectFileLibrary × 请求失败（PFMERGE-15）', () => {
-  it('事实请求失败：可重试错误条出现，文件行照常；重试后条目恢复', async () => {
+  it('事实请求失败：错误条只挂在需要事实的视图上；重试后条目恢复，资料视图不受牵连', async () => {
     const harness = makeHarness({ listFactsFailuresLeft: 1 })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
 
-    await waitFor(() => expect(screen.getByTestId('pc-facts-error')).toBeTruthy())
+    // POO-456: the 资料 view does not need entries — the facts hook stays
+    // idle and NO facts error face hangs over the file list.
+    await act(async () => { await sleep(60) })
+    expect(screen.queryByTestId('pc-facts-error')).toBeNull()
     expect(screen.getByTestId('pc-asset-row-f-new')).toBeTruthy()
+
+    // Switching to 事实 needs the entries read — the mapped retryable error
+    // bar appears instead of rows.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-error')).toBeTruthy())
     expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
 
     fireEvent.click(screen.getByTestId('pc-facts-error-retry'))
@@ -706,10 +723,12 @@ describe('ProjectFileLibrary × 「参考了」跳转（POO-328 D10）', () => {
     const harness = makeHarness()
     const consumed: string[] = []
     const view = renderLibrary(harness)
+    // POO-456: fact rows render in their own 事实 view now.
+    fireEvent.click(screen.getByTestId('pll-kind-facts'))
     await screen.findByTestId('pc-fact-row-entry-e-new')
 
     // Narrow the page first: archived view (target NOT visible).
-    fireEvent.click(screen.getByTestId('pc-facts-view-archived'))
+    fireEvent.click(screen.getByTestId('pll-more-archived'))
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-arch')).toBeTruthy())
 
     view.rerender(libraryElement(harness, { initialEntryId: { id: 'e-new' }, onInitialEntryConsumed: () => consumed.push('e-new') }))

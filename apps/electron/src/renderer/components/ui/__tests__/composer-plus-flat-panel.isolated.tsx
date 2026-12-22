@@ -117,7 +117,7 @@ describe('「+」扁平面板 — 分组与行', () => {
     expect(headers[1]!.textContent).toBe('技能')
     expect(headers[2]!.textContent).toBe('常用提示词')
     expect(screen.getByTestId('composer-plus-upload').textContent).toContain('上传文件')
-    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用项目文件')
+    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用资料')
     expect(screen.getByTestId('flat-footer')).toBeTruthy()
   })
 
@@ -357,7 +357,7 @@ describe('紧凑抽屉 — 单视图同一分组列表（规则 18）', () => {
   it('one view carries the add rows, the skill rows AND the prompt rows', () => {
     renderPlusDrawer()
     expect(screen.getByTestId('composer-plus-upload').textContent).toContain('上传文件')
-    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用项目文件')
+    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用资料')
     expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
     expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
     expect(screen.getByTestId('skill-picker-add')).toBeTruthy()

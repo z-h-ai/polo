@@ -184,7 +184,7 @@ describe('/ 面板 — 内置分组不变', () => {
   it('the always-on @ hint line is GONE: the flat footer shows only without a filter word', () => {
     renderPanel({ withCard: true, composerWidth: 600 })
     // The new footer is the shared flat-footer — the old hint row is gone.
-    expect(screen.getByTestId('flat-footer').textContent).toContain('项目文件')
+    expect(screen.getByTestId('flat-footer').textContent).toContain('资料')
     cleanup()
     document.body.innerHTML = ''
     renderPanel({ withCard: true, composerWidth: 600, filter: '整' })

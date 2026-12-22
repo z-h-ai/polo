@@ -1,21 +1,27 @@
 /**
- * POO-367 unit 2/3 — the response footer's「保存到项目文件」entry (Q1-A) and
- * the turn-file collection behind it.
+ * POO-367 unit 2/3 — the response footer's save entry (Q1-A face) and the
+ * turn-file collection behind it. POO-455: the entry stays the quiet text
+ * button (Q2-A); the save flow is ONE-CLICK DIRECT (Q3-B) and the saved face
+ * keeps the quiet text colour (Q6-A).
  *
  * Covered here, walking the REAL user path (HappyDOM + testing-library, like
  * file-link-context-menu.test.tsx):
  * - the pure turn-file collection: completed Write/Edit tool results +
  *   ```markdown-preview block sources, deduped; plain referenced links and
  *   failed/running writes never collected;
- * - context gating: no SaveToProjectContext → the button renders NOTHING
- *   (personal / non-project sessions);
+ * - context gating (LIB-SAVE-05's entry half): no SaveToProjectContext →
+ *   the button renders NOTHING (the read-only member gate itself lives on
+ *   the provider side and hides the context entirely);
  * - click wiring through a MOCK controller: 0 files → beginTextSave with the
- *   reply text and the turn originKey; 1 file → uploadFile(path, file:<path>);
+ *   reply text and the turn originKey (the controller saves DIRECTLY under
+ *   its derived name — no naming dialog; asserted in the electron
+ *   useProjectFileUpload.isolated.ts); 1 file → uploadFile(path, file:<path>);
  * - multiple files → a light file list opens above the button and each row
  *   uploads its own file (no「全部上传」row);
- * - the green migration (Q6-B): partially uploaded → normal entry; every
- *   file done → green ✓ 已上传 and the click lands on the files view via
- *   onViewAsset (no re-upload).
+ * - the saved migration (POO-455 Q6-A): partially uploaded → normal entry;
+ *   every file done → ✓ 已存入 face in the SAME muted colour (never green)
+ *   and the click routes through onViewAsset, which the host adapter turns
+ *   into the right-pane open (no re-upload).
  *
  * Run per-file:
  * `bun test ./packages/ui/src/components/chat/__tests__/save-to-project-entry.test.tsx`
@@ -46,8 +52,8 @@ async function makeI18n() {
     resources: {
       'zh-Hans': {
         translation: {
-          'projectContext.saveToProject.entryTurn': '保存到项目文件',
-          'projectContext.saveToProject.uploaded': '已上传',
+          'projectContext.saveToProject.entryTurn': '保存到资料库',
+          'projectContext.saveToProject.uploaded': '已存入项目资料库',
         },
       },
     },
@@ -169,19 +175,22 @@ describe('turnSaveToProjectFiles — the footer collection (POO-367 Q1-A)', () =
   })
 })
 
-describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q1-A/Q6-B)', () => {
-  it('renders NOTHING without the SaveToProjectContext (个人会话门控)', async () => {
+describe('SaveToProjectTurnButton — gating, wiring, saved migration (POO-367 Q1-A + POO-455 Q2-A/Q3-B/Q6-A)', () => {
+  it('renders NOTHING without the SaveToProjectContext (个人会话/只读成员门控 — LIB-SAVE-05 的入口半边)', async () => {
     await renderButton([], '纯文本', null)
     expect(screen.queryByTestId('save-to-project-turn-entry')).toBeNull()
   })
 
-  it('0 files: the click opens the naming dialog with the reply text and the turn originKey', async () => {
+  it('0 files: the click hands the reply text to the controller — DIRECT save (no naming dialog anywhere)', async () => {
     const controller = makeMockController()
     await renderButton([], '# 部署方案\n\n正文', controller, 'msg-1')
     await act(async () => {
       fireEvent.click(screen.getByTestId('save-to-project-turn-entry'))
     })
     expect(controller.uploads).toEqual([])
+    // POO-455 (Q3-B): the controller turns this into the derived-name direct
+    // save (electron useProjectFileUpload.isolated.ts asserts no dialog +
+    // the derived name). The button layer stays a thin hand-over.
     expect(controller.textSaves).toEqual([
       { textContent: '# 部署方案\n\n正文', suggestedName: undefined, originKey: 'turn:msg-1' },
     ])
@@ -225,7 +234,7 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
     await renderButton(['/tmp/a.md', '/tmp/b.md'], '正文', controller, 'msg-4')
     const entry = screen.getByTestId('save-to-project-turn-entry')
     expect(entry.getAttribute('data-state')).toBe('idle')
-    expect(entry.textContent).not.toContain('已上传')
+    expect(entry.textContent).not.toContain('已存入项目资料库')
     // The list marks the landed row with a ✓ (row-level state).
     await act(async () => {
       fireEvent.pointerDown(entry, { button: 0, pointerId: 1 })
@@ -235,20 +244,25 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
     const rows = await act(async () => screen.getAllByTestId('save-to-project-turn-file-row'))
     expect(rows[0]!.querySelector('.text-success')).not.toBeNull()
     expect(rows[1]!.querySelector('.text-success')).toBeNull()
-    // Clicking the DONE row navigates instead of re-uploading (P2-3).
+    // Clicking the DONE row opens the file instead of re-uploading (P2-3;
+    // the host adapter routes it to the right pane — POO-455).
     await act(async () => { fireEvent.click(rows[0]!) })
     expect(controller.viewAssetIds).toEqual(['asset-a'])
     expect(controller.uploads).toEqual([])
   })
 
-  it('every file done: green ✓ 已上传 and the click lands on the files view (no re-upload)', async () => {
+  it('LIB-SAVE-01: every file done → the ✓ saved face KEEPS the quiet text colour (never green) and the click routes onward (no re-upload)', async () => {
     const controller = makeMockController()
     controller.setStatus('turn:msg-5:file:/tmp/a.md', { phase: 'done', name: 'a.md', assetId: 'asset-a', mode: 'create' })
     controller.setStatus('turn:msg-5:file:/tmp/b.md', { phase: 'done', name: 'b.md', assetId: 'asset-b', mode: 'create' })
     await renderButton(['/tmp/a.md', '/tmp/b.md'], '正文', controller, 'msg-5')
     const entry = screen.getByTestId('save-to-project-turn-entry')
     expect(entry.getAttribute('data-state')).toBe('uploaded')
-    expect(entry.textContent).toContain('已上传')
+    expect(entry.textContent).toContain('已存入项目资料库')
+    // Q6-A: the saved face keeps the muted text colour of the sibling small
+    // buttons — only the ✓ and the words change, never green.
+    expect(entry.className).toContain('text-muted-foreground')
+    expect(entry.className).not.toContain('text-success')
     await act(async () => {
       fireEvent.click(entry)
     })
@@ -256,12 +270,15 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
     expect(controller.uploads).toEqual([])
   })
 
-  it('a done TEXT save turns the text-only entry green via the turn originKey', async () => {
+  it('LIB-SAVE-02 (face): a done TEXT save shows the same quiet saved face via the turn originKey', async () => {
     const controller = makeMockController()
     controller.setStatus('turn:msg-6', { phase: 'done', name: '方案.md', assetId: 'asset-text', mode: 'create' })
     await renderButton([], '纯文本回复', controller, 'msg-6')
     const entry = screen.getByTestId('save-to-project-turn-entry')
     expect(entry.getAttribute('data-state')).toBe('uploaded')
+    expect(entry.textContent).toContain('已存入项目资料库')
+    expect(entry.className).toContain('text-muted-foreground')
+    expect(entry.className).not.toContain('text-success')
     await act(async () => {
       fireEvent.click(entry)
     })

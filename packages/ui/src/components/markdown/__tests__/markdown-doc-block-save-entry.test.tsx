@@ -7,8 +7,9 @@
  * - context gating: no SaveToProjectContext / no blockId → no entry;
  * - click wiring through a MOCK controller: the ACTIVE preview item's file
  *   uploads with the `block:<id>` originKey;
- * - green migration: uploading → locked spinner state; done → green ✓ and
- *   the click lands on the files view via onViewAsset (no re-upload).
+ * - green migration: uploading → locked spinner state; done → the ✓ face and
+ *   the click routes through onViewAsset (no re-upload; POO-455: the host
+ *   adapter opens the conversation right pane).
  *
  * Run per-file:
  * `bun test ./packages/ui/src/components/markdown/__tests__/markdown-doc-block-save-entry.test.tsx`
@@ -182,19 +183,22 @@ describe('MarkdownDocBlock save entry (POO-367 Q2-C)', () => {
     expect(controller.uploads).toEqual([])
   })
 
-  it('done: green ✓ face, VISIBLE without hover (P2-5), and the click lands on the files view', async () => {
+  it('done: ✓ face, VISIBLE without hover (P2-5), and the click routes onward through onViewAsset (POO-455: the host opens the right pane)', async () => {
     const controller = makeMockController()
     controller.setStatus('block:blk-doc-4', { phase: 'done', name: '方案.md', assetId: 'asset-9', mode: 'create' })
     await renderDocBlock({ code: SINGLE_SRC, blockId: 'blk-doc-4', controller })
     const entry = screen.getByTestId('save-to-project-block-entry')
     expect(entry.getAttribute('data-state')).toBe('uploaded')
     expect(entry.className).toContain('text-success')
-    // P2-5: the green face persists — the idle hover-fade classes are gone.
+    // P2-5: the ✓ face persists — the idle hover-fade classes are gone.
     expect(entry.className).toContain('opacity-100')
     expect(entry.className).not.toContain('opacity-0')
     await act(async () => {
       fireEvent.click(entry)
     })
+    // At THIS layer the click hands the asset to the host adapter; the
+    // real routing (right-pane first, files-view fallback — POO-455
+    // LIB-SAVE-03) is pinned in save-to-project-entry-actions.isolated.ts.
     expect(controller.viewAssetIds).toEqual(['asset-9'])
     expect(controller.uploads).toEqual([])
   })
