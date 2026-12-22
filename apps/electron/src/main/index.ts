@@ -2019,10 +2019,10 @@ process.on('unhandledRejection', (reason, promise) => {
 // 立即死，清理链完全没机会跑。4 秒兜底：清理链卡住（比如某个 before-quit
 // 异步步骤悬挂）时强制退出；timer unref，正常退出不受它影响。
 // 复审修复：第二次 SIGTERM 立即快退（reason=sigterm_repeat）—— 安装器停旧
-// 的 SIGTERM/SIGKILL 链与系统关停都可能再补一刀，此时清理链没跑完也别等，
-// 快退日志带 reason 字段便于事后区分强退原因。
+// 对每个 pid 只发一次 SIGTERM（8 秒后升级 SIGKILL），重复 SIGTERM 只可能来
+// 自系统关停等外部来源；此时清理链没跑完也别等，快退日志带 reason 字段便
+// 于事后区分强退原因。
 let sigtermCount = 0
-let sigtermForceExitTimer: NodeJS.Timeout | null = null
 process.on('SIGTERM', () => {
   sigtermCount += 1
   if (sigtermCount >= 2) {
@@ -2031,13 +2031,12 @@ process.on('SIGTERM', () => {
     return
   }
   mainLog.info('SIGTERM received, quitting gracefully')
-  sigtermForceExitTimer = setTimeout(() => {
+  setTimeout(() => {
     mainLog.warn('SIGTERM graceful quit did not settle within 4s, forcing exit', {
       reason: 'sigterm_grace_timeout',
     })
     app.exit(0)
-  }, 4000)
-  sigtermForceExitTimer.unref()
+  }, 4000).unref()
   app.quit()
 })
 

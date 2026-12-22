@@ -236,13 +236,15 @@ export function focusInstalledCopyIfKnown(knownPath?: string): void {
  * isTrusted 可用，`session-end` 事件是 Windows 专属（本特性仅 mac，规格
  * Q6），因此守卫对系统关停的 quit 一样 preventDefault。配套豁口：
  * - 交接期极简菜单已移除「退出」项（progress-window.applyMinimalMenu），
- *   主动退出路径收窄到 Cmd+Q（被本守卫吞掉）；
+ *   剩余主动退出路径收窄到 Cmd+Q、Dock 退出、菜单/系统事件触发的 quit
+ *   （before-quit 都会经过本守卫被吞掉，交接结束后再放行）；
  * - 系统关停在 Apple Event 之后最终会发 SIGTERM，main index.ts 的
  *   SIGTERM 处理器走 app.quit() 清理链 + 4s 兜底强退 / 二次 SIGTERM 立即
  *   app.exit(0)，关停最多被交接拖住约 4 秒，不会永久卡死。
- * 真机覆盖点（无编排层测试基建）：交接中 Cmd+Q 被吞、菜单无「退出」项；
- * 交接完成后再试正常生效；**注销/重启时交接是否被守卫卡住（应在数秒内随
- * SIGTERM 兜底退出，安装不中断则更优）**；SIGTERM 4s 兜底仍能强退。
+ * 真机覆盖点（无编排层测试基建，逐项分别验证）：交接中 Cmd+Q 被吞、Dock
+ * 退出被吞、菜单无「退出」项；交接完成后再试各路径正常生效；**注销/重启
+ * 时交接是否被守卫卡住（应在数秒内随 SIGTERM 兜底退出，安装不中断则更
+ * 优）**；SIGTERM 4s 兜底仍能强退。
  */
 let handoffInProgress = false
 let handoffQuitGuardInstalled = false

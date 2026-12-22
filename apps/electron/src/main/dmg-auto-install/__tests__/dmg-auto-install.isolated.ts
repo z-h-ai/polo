@@ -62,6 +62,7 @@ import {
 import {
   acquireInstallLock,
   claimStaleInstallLock,
+  CLAIM_MUTEX_STALE_AFTER_MS,
   CORRUPT_LOCK_STALE_AFTER_MS,
   HANDOFF_FOCUS_COOLDOWN_MS,
   installLockPathFor,
@@ -705,6 +706,19 @@ describe('context：聚焦候选解析 resolveInstalledCopyPath（复审修复 P
     })
     expect(result).toBeNull()
   })
+
+  it('knownPath 无、系统目录无、用户目录有 → 按目录顺序回落到用户目录 bundle（真实 existsSync）', () => {
+    // 回落顺序覆盖点：系统目录（第一顺位）没有候选 bundle 时，必须继续探测
+    // 用户目录而不是放弃 —— 提权取消降级 ~/Applications 的聚焦走这条路径。
+    const userBundle = join(root, 'UserApps', 'Polo AI.app')
+    mkdirSync(userBundle, { recursive: true })
+    const result = resolveInstalledCopyPath({
+      knownPath: null,
+      bundleName: 'Polo AI.app',
+      directories: [join(root, 'Apps'), join(root, 'UserApps')],
+    })
+    expect(result).toBe(userBundle)
+  })
 })
 
 // ── process-lock ─────────────────────────────────────────────────────────────
@@ -883,27 +897,28 @@ describe('process-lock：acquire / 活持有者 / 陈旧清理（DMG-A09 的单�
     const judged = readFileSync(lockPath, 'utf8')
     expect(claimStaleInstallLock(lockPath, judged)).toBe(true)
     expect(existsSync(lockPath)).toBe(false)
-    expect(readdirSync(root).filter(name => name.includes('.claim-'))).toEqual([])
-    // 串行交错：模拟「另一方已把锁名 rename 走」之后本方迟到认领 —— rename
-    // 拿不到锁名，返回 false 且绝不抛 ENOENT（旧实现会穿出被编排层吞掉）。
+    expect(readdirSync(root).filter(name => name.includes('.claim'))).toEqual([])
+    // 串行交错：模拟「另一方已把锁名 rename 走」之后本方迟到认领 —— 互斥量
+    // 下的内容复核发现锁名与判定不一致（已消失），不动锁名返回 false，绝不抛。
     expect(claimStaleInstallLock(lockPath, judged)).toBe(false)
     expect(existsSync(lockPath)).toBe(false)
   })
 
-  it('claimStaleInstallLock：判定后内容已被继任者重写 → rename 后校验发现不一致，新锁放回原样（串行交错模拟）', () => {
+  it('claimStaleInstallLock：判定后内容已被继任者重写 → 互斥量下复核不一致，不动锁名放弃（串行交错模拟）', () => {
     const lockPath = installLockPathFor('Polo AI', root)
     // 实例 B 判定陈旧时读到的原文。
     const judgedRaw = JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 1 })
     // 实例 A 先一步认领并写了自己的新锁。
     const freshRaw = JSON.stringify({ pid: 999, phase: 'installing', installedPath: null, at: 2 })
     writeFileSync(lockPath, freshRaw)
-    // B 拿着旧的 judgedRaw 来认领：rename 移走的是 A 的新锁，内容校验发现
-    // 与判定不一致 → 尽力放回原名并放弃，绝不让新锁消失。
+    // B 拿着旧的 judgedRaw 来认领：mkdir 互斥量成功，但锁名内容复核发现与
+    // 判定不一致（名下已是 A 的新锁）→ 不动锁名直接放弃，新锁原样保留
+    // （点验收口前的实现会把新锁 rename 进快照再「放回」，窗口里可能毁锁）。
     expect(claimStaleInstallLock(lockPath, judgedRaw)).toBe(false)
     expect(readFileSync(lockPath, 'utf8')).toBe(freshRaw)
     expect(readLockContents(lockPath)).toMatchObject({ pid: 999 })
-    // 快照无残留。
-    expect(readdirSync(root).filter(name => name.includes('.claim-'))).toEqual([])
+    // 快照与互斥量无残留。
+    expect(readdirSync(root).filter(name => name.includes('.claim'))).toEqual([])
   })
 
   it('claimStaleInstallLock：判定后锁名已被并发对手 rename 走 → 本方 false 不抛异常（串行交错模拟）', () => {
@@ -912,7 +927,35 @@ describe('process-lock：acquire / 活持有者 / 陈旧清理（DMG-A09 的单�
     expect(() => claimStaleInstallLock(lockPath, JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 1 }))).not.toThrow()
     expect(claimStaleInstallLock(lockPath, JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 1 }))).toBe(false)
     expect(existsSync(lockPath)).toBe(false)
-    expect(readdirSync(root).filter(name => name.includes('.claim-'))).toEqual([])
+    expect(readdirSync(root).filter(name => name.includes('.claim'))).toEqual([])
+  })
+
+  it('claimStaleInstallLock：认领互斥量被他人新鲜持有 → false 不动锁名，别人的互斥量原样保留', () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    const mutex = `${lockPath}.claiming`
+    const freshRaw = JSON.stringify({ pid: 999, phase: 'installing', installedPath: null, at: 1 })
+    writeFileSync(lockPath, freshRaw)
+    mkdirSync(mutex) // 模拟另一实例正在认领（mtime 年轻）
+    const judgedRaw = JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 0 })
+    expect(claimStaleInstallLock(lockPath, judgedRaw)).toBe(false)
+    // 锁未被触碰；别人的新鲜互斥量不能删（删了互斥就失效，等于没修竞态）。
+    expect(readFileSync(lockPath, 'utf8')).toBe(freshRaw)
+    expect(existsSync(mutex)).toBe(true)
+  })
+
+  it(`claimStaleInstallLock：互斥量 mtime 超过 ${CLAIM_MUTEX_STALE_AFTER_MS}ms 视为崩溃遗留 → 清掉重抢成功且无残留`, () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    const mutex = `${lockPath}.claiming`
+    mkdirSync(mutex)
+    const stale = new Date(Date.now() - CLAIM_MUTEX_STALE_AFTER_MS - 1_000)
+    utimesSync(mutex, stale, stale)
+    writeFileSync(lockPath, JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 1 }))
+    const judgedRaw = readFileSync(lockPath, 'utf8')
+    // 崩溃遗留的互斥量若不清理，后续所有实例都会在这里认领失败、永久静默
+    // 退出 —— 陈旧清理是修法的必备半边。
+    expect(claimStaleInstallLock(lockPath, judgedRaw)).toBe(true)
+    expect(existsSync(lockPath)).toBe(false) // 陈旧锁已被 rename 走（认领成立）
+    expect(readdirSync(root).filter(name => name.includes('.claim'))).toEqual([])
   })
 
   it('acquireInstallLock 串行交错：对手完整认领并写新锁后，迟到方 → held 不产生双 acquired', () => {

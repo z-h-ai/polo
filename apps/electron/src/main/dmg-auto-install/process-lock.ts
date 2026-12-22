@@ -16,8 +16,8 @@
  *   （30s）→ 返回 recent_handoff：调用方聚焦 installedPath 后退出，
  *   **不清锁重装**；
  * - 超过冷却窗 / installedPath 消失 / phase=installing 且持有者死 → 原子
- *   认领（rename 把锁名原子移走后校验内容，两个实例同时判陈旧只有一方
- *   成功）后重抢，走重装；
+ *   认领（mkdir 互斥量串行化认领段，复核内容一致后 rename 把锁名原子移走，
+ *   两个实例同时判陈旧只有一方成功）后重抢，走重装；
  * - 空/损坏锁（pid 不可解析）：mtime 超过 10s 才认领；10s 内视为短暂
  *   held 只退出 —— 绝不永久静默退出。
  *
@@ -28,11 +28,12 @@
 import {
   closeSync,
   existsSync,
-  linkSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   rmSync,
+  rmdirSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -61,6 +62,8 @@ export type InstallLockPhase = 'installing' | 'handed_off'
 export const HANDOFF_FOCUS_COOLDOWN_MS = 30_000
 /** pid 不可解析的锁文件：mtime 超过该时长才认领；之内视为短暂 held（只退出）。 */
 export const CORRUPT_LOCK_STALE_AFTER_MS = 10_000
+/** 认领互斥量 mtime 超过该时长视为持有者崩溃遗留，可清掉重抢；之内视为有人正在认领。 */
+export const CLAIM_MUTEX_STALE_AFTER_MS = 5_000
 
 interface InstallLockRecord {
   pid: number
@@ -185,36 +188,66 @@ function claimPathFor(lockPath: string): string {
 }
 
 /**
- * 原子认领陈旧锁（POO-484 审查 P2-10，复审修复改 rename）：`judgedRaw` 是
- * 判陈旧时读到的原文。用 renameSync 把锁名**原子**移到本实例专属快照名 ——
- * 与并发对手的胜负在 rename 一步定（输家拿到 ENOENT 直接返回 false），旧
- * 实现 link→校验→unlink 三步之间无互斥，两个实例可能都走到 unlink（后者
- * ENOENT 穿出，被编排层吞成「无锁并发」）。rename 成功后读快照校验：
- * - 内容与判定一致 → 认领成立（原锁已被移走，调用方随后写自己的新锁）；
- * - 不一致（判定后锁被继任者重写，rename 误移走了新锁）→ linkSync 尽力
- *   放回原名并返回 false，绝不让新锁消失。
- * 放回/清理全部 try/catch best-effort；残留快照总被清掉。
+ * 原子认领陈旧锁（POO-484 审查 P2-10；复审修复改 rename，点验收口再加
+ * mkdir 互斥量）：`judgedRaw` 是判陈旧时读到的原文。认领段用
+ * `${lockPath}.claiming` 目录做互斥量串行化 —— 单靠 rename 的胜负判定仍有
+ * 锁名空窗：rename 移走陈旧锁到校验之间，第三方实例的 O_EXCL 首写可以落进
+ * 窗口成为新持有者，随后迟到认领方 rename 会把继任者的新锁误移进自己的快
+ * 照，校验发现不一致后「放回」撞上认领方刚写的新锁 EEXIST 被吞、finally
+ * 删快照，继任者的活锁内容随之消失，出现双 acquired（点验者实测 3 实例
+ * 90 轮 1 次、4 实例 80 轮 4 次）。流程：
+ * - mkdir 互斥量独占；已有人持有时看 mtime：超过 CLAIM_MUTEX_STALE_AFTER_MS
+ *   视为持有者崩溃遗留 → 清掉重试一次 mkdir（陈旧清理不能省：否则一次崩溃
+ *   就让后续所有实例在这里认领失败、永久静默退出）；仍拿不到 → return
+ *   false（落到 held 语义，不抛）。
+ * - 互斥量在手：先复核锁名内容仍与判定一致 —— 不一致（名下已是继任者的新
+ *   锁，或锁名已消失）→ 不动锁名直接 return false；一致 → renameSync 把
+ *   锁名原子移到本实例专属快照名（两个实例同时判陈旧只有一方成功；ENOENT
+ *   = 锁名已被并发对手移走，return false）。校验在 rename 之前、互斥量保
+ *   护之下完成，锁名在校验前不让出，无需放回。
+ * - finally 释放快照与互斥量，全部 try/catch best-effort。
  */
 export function claimStaleInstallLock(lockPath: string, judgedRaw: string): boolean {
+  const mutex = `${lockPath}.claiming`
   const snapshot = claimPathFor(lockPath)
+  let holdingMutex = false
   try {
-    renameSync(lockPath, snapshot)
-  } catch {
-    return false // 锁名已消失（被并发对手 rename 走）→ 认领失败，不抛
-  }
-  try {
-    if (readLockRaw(snapshot) !== judgedRaw) {
-      // 内容与判定不一致：移走的是继任者的新锁 → 尽力放回原名，放弃认领。
+    try {
+      mkdirSync(mutex)
+      holdingMutex = true
+    } catch {
+      // mkdir 失败 = 互斥量已被占：mtime 超过阈值视为崩溃遗留，清掉重试一次。
       try {
-        linkSync(snapshot, lockPath)
-      } catch { /* 原名已被第三方占用/放不回去：无副作用，快照在 finally 清理 */ }
+        const mutexAgeMs = Math.max(0, Date.now() - statSync(mutex).mtimeMs)
+        if (mutexAgeMs >= CLAIM_MUTEX_STALE_AFTER_MS) {
+          rmSync(mutex, { force: true, recursive: true })
+          mkdirSync(mutex)
+          holdingMutex = true
+        }
+      } catch {
+        return false // 并发对手抢先清理/重建，或 stat 失败：认领失败，不抛
+      }
+      if (!holdingMutex) return false // 互斥量年轻：有人正在认领，落到 held 语义
+    }
+    if (readLockRaw(lockPath) !== judgedRaw) {
+      // 名下已是继任者的新锁（或锁名已消失）→ 不动锁名，放弃认领。
       return false
+    }
+    try {
+      renameSync(lockPath, snapshot)
+    } catch {
+      return false // 锁名已消失（被并发对手 rename 走）→ 认领失败，不抛
     }
     return true
   } finally {
     try {
       unlinkSync(snapshot)
     } catch { /* 快照清理：名字唯一且无人再读，失败无副作用 */ }
+    if (holdingMutex) {
+      try {
+        rmdirSync(mutex)
+      } catch { /* 互斥量释放失败由陈旧清理兜底，不影响认领结果 */ }
+    }
   }
 }
 
