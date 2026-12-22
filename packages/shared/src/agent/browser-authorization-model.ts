@@ -24,8 +24,8 @@
  *
  * 本模块只做纯判定，输入加工归调用方（POO-477 接线卡）：
  *   - 无障碍名算全（按钮值/alt/SVG 标题）、凭证识别、按键名与按键区域文字、
- *     目标标签与链接地址（tag/href）、图标线索与容器文字，都由调用方按 spec §5
- *     的线索规则加工后传入；
+ *     目标标签与链接地址（tag/href）、图标线索、容器文字与整块表单文字（formText），
+ *     都由调用方按 spec §5 的线索规则加工后传入；
  *   - pageType==='local'（本机预览页）不走本模型，调用方沿用现有规则
  *     （spec §7 不改，POO-378 定案）；
  *   - evaluate 的脚本正文绝不参与词表匹配 —— 本模块在动词层面强制该不变量：
@@ -117,11 +117,13 @@ export interface BrowserAuthSignal {
   /** navigate 的目标地址文本。 */
   destinationText: string;
   /** key 按键所在区域文字（聊天输入区/表单区），由调用方取（spec §5 规则 5）；
-   *  仅 keyName 为回车/Return 时并入统一匹配文本（P1-1/P2-3），其余按键不查区域。 */
+   *  仅激活键（回车/Return/空格，见 keyName）并入统一匹配文本（P1-1/P2-3/第二轮 P1），其余按键不查区域。 */
   regionText: string;
-  /** 按键名（key 动词时调用方必传，如 'Enter'、'a'、'Escape'；P2-3）。
-   *  仅 Enter/Return（大小写不敏感）按回车处理，其余按键一律 OTHER。 */
-  keyName?: string;
+  /** 按键名（key 动词必传，如 'Enter'、'Space'、'a'、'Escape'；非 key 动词传空串 ——
+   *  第二轮裁决改必填：漏传朝放行方向出错，必须编译期挡住）。
+   *  归一化（trim+小写；裸空格字符 ' ' 按现状门视为 Space）后 ∈ {enter, return, space}
+   *  才按激活键进词链（空格会激活聚焦的按钮和链接），其余按键一律 OTHER（P2-3/第二轮 P1）。 */
+  keyName: string;
   /** 密码框/验证码/银行卡号栏，由调用方按 spec §5 规则 1 识别；
    *  只对 fill/type/select/paste/key 生效（P3-14：click 密码框、密码框聚焦时 navigate 不因凭证出卡）。 */
   isCredentialTarget: boolean;
@@ -134,17 +136,25 @@ export interface BrowserAuthSignal {
   grant: { session: boolean; forever: boolean };
   /** 本回合用户明确拒绝过同类动作 —— 记住的授权与 OTHER 免问通道对此都不放行（spec §4/P2-5）。 */
   deniedThisTurn: boolean;
-  /** 目标元素标签名（小写，如 'a'、'select'、'div'；由调用方传入）。
-   *  a 标签 + http 链接按浏览读取放行；select 落在非 select 元素上归 OTHER（P1-3）。 */
-  tag?: string;
-  /** 链接目标地址（必须由调用方并入线索：图标链接的 /checkout、/delete/123 靠它命中 —— P1-3）。 */
-  href?: string;
+  /** 目标元素标签名（小写，如 'a'、'select'、'div'；无标签信息时传空串 —— 第二轮裁决改必填，
+   *  漏传朝放行方向出错，必须编译期挡住）。a 标签 + http 链接按浏览读取放行；
+   *  select 落在非 select 元素（含空串，即识别失败）上归 OTHER（P1-3）。 */
+  tag: string;
+  /** 链接目标地址（无链接传空串 —— 第二轮裁决改必填；必须由调用方并入线索：
+   *  图标链接的 /checkout、/delete/123 靠它命中 —— P1-3；浏览词匹配文本也含 href —— 第二轮 P2）。 */
+  href: string;
   /** 内联可变提交控件标记（输入即提交的按钮/输入框）：fill/type/select/paste 落在其上
-   *  不算干净输入 → OTHER（P1-3）。 */
-  hasInlineMutation?: boolean;
+   *  不算干净输入 → OTHER（P1-3）；无内联提交时必传 false —— 第二轮裁决改必填，
+   *  漏传朝放行方向出错，必须编译期挡住。 */
+  hasInlineMutation: boolean;
+  /** 整块表单文字（由调用方从页面事实取 —— 第二轮裁决新增必填）：不参与主匹配文本，
+   *  单独记 formTextHit —— 询问/计划档且无其他强制命中时按 OTHER 出卡（保持询问档与现状等价），
+   *  完全访问档完全不参与（在结算表单填收货地址不因表单含「提交订单」被问；容器范围裁决方案 A）。 */
+  formText: string;
   /** 图标线索（样式名/图标名，如 'trash' 垃圾桶），由调用方从 class/图标名提取（P2-4）。 */
   iconClueText?: string;
-  /** 所在对话框/表单区域文字（如「立即支付」），由调用方提取（P2-4）。 */
+  /** 确认类按钮的对话框文字 / 自动提交控件所在区域文字（spec §5 规则 4/5，如「立即支付」，P2-4）。
+   *  第二轮裁决收紧填写范围：整块表单文字不再放这里，改填必填的 formText（方案 A）。 */
   containerText?: string;
   /** 目标 role（如 'tab'，标签页点击按浏览读取放行）。 */
   role?: string;
@@ -156,7 +166,8 @@ export type CardOption = 'allow-once' | 'allow-session' | 'allow-forever' | 'den
 /** 单个黑名单命中（审计用；reasonKey 为纯 string 常量，不做 i18n）。 */
 export interface BlacklistHit {
   readonly item: BlacklistItem;
-  /** 恒为 `blacklist:${item}`（如 'blacklist:funds'）；与判定结果的顶层 reasonKey 一致。 */
+  /** 恒为 `blacklist:${item}`（如 'blacklist:funds'）；顶层 reasonKey 只在无授权出卡时与之一致 ——
+   *  记住的授权放行时顶层为 grant:session/grant:forever（第二轮裁决改为准确表述，审计以本字段为准）。 */
   readonly reasonKey: string;
   /** 命中词；凭证/页面读不全/脚本/上传这类无词命中为 null。 */
   readonly matchedWord: string | null;
@@ -185,6 +196,7 @@ export type AuthzReasonKey =
   | 'browse'
   | 'other'
   | 'other:allow-all'
+  | 'unknown-verb'
   | 'local-passthrough';
 
 // ---------------------------------------------------------------------------
@@ -246,7 +258,7 @@ type Classification =
   | { readonly kind: 'local-passthrough' }
   | { readonly kind: 'unrecognized-verb' }
   | { readonly kind: 'blacklist'; readonly hit: BlacklistHit; readonly recordable: boolean }
-  | { readonly kind: 'browse' }
+  | { readonly kind: 'browse'; readonly formTextHit: boolean }
   | { readonly kind: 'other' };
 
 const blacklisted = (item: BlacklistItem, recordable: boolean, matchedWord: string | null = null, matchedList: WordListName | null = null): Classification =>
@@ -261,8 +273,19 @@ const KNOWN_VERBS: readonly string[] = [
 /** 凭证检查只对输入类动词与按键生效（P3-14；click/navigate 不再因凭证出卡）。 */
 const CREDENTIAL_VERBS: readonly string[] = ['fill', 'type', 'select', 'paste', 'key'];
 
-/** 回车/Return（大小写不敏感）才把区域文字并入匹配（P2-3）。 */
-const ENTER_KEY_PATTERN = /^(enter|return)$/;
+/** 激活键集合：回车/Return/空格（大小写不敏感）—— 与现状门
+ *  browser-action-authorization.ts 的 /^(Enter|Return|Space| )$/i 等价：空格会激活
+ *  聚焦的按钮和链接，因此空格与回车一样进词链，其余按键一律 OTHER（P2-3/第二轮 P1）。 */
+const ACTIVATION_KEY_PATTERN = /^(enter|return|space)$/;
+
+/** keyName 归一化（trim+小写）后是否激活键；裸空格字符 ' '（keydown 事件的原生 key 值）
+ *  按现状门视为 Space。 */
+function isActivationKey(keyName: string): boolean {
+  const trimmed = keyName.trim();
+  if (trimmed === '')
+    return keyName === ' ';
+  return ACTIVATION_KEY_PATTERN.test(trimmed.toLowerCase());
+}
 
 /**
  * 匹配文本按动词组合（P1-3 定案）：
@@ -270,7 +293,8 @@ const ENTER_KEY_PATTERN = /^(enter|return)$/;
  *   - navigate → destinationText（导航作用于目的地，不是当前焦点/表单）；
  *   - upload / drag → 仅 targetText（控件标签；文件路径/文件名在 inputValue，不参与 —— P2-6）；
  *   - 其余 → targetText + href + inputValue + containerText + iconClueText
- *     （key 另加 regionText，且只有回车会走到这里，非回车已提前归 OTHER）。
+ *     （key 另加 regionText，且只有激活键回车/空格会走到这里，其余按键已提前归 OTHER
+ *     —— 第二轮 P1）。formText 不在此列：整块表单文字单独记 formTextHit（容器裁决方案 A）。
  */
 function matchingText(verb: string, signal: BrowserAuthSignal): string {
   if (verb === 'evaluate' || verb === 'scroll')
@@ -283,6 +307,28 @@ function matchingText(verb: string, signal: BrowserAuthSignal): string {
   if (verb === 'key')
     parts.push(signal.regionText);
   return parts.join(' ');
+}
+
+/**
+ * formText 参与命中的动词集（容器范围裁决方案 A，第二轮）：与 containerText 的参与范围
+ * 一致，即 matchingText 的「其余」分支 —— 导航只看目的地、上传/拖拽只看控件标签、
+ * 脚本与滚动的匹配文本为空（询问档与现状等价）。
+ */
+const FORMTEXT_VERBS: readonly string[] = ['click', 'click-at', 'back', 'forward', 'fill', 'type', 'paste', 'select', 'key'];
+
+/**
+ * formText（整块表单文字）命中检查：未过滤地查全部词表 —— 资金/删除/强制运营/外发/
+ * 任何已配置运营词（含例外词）。分类层与档位无关地记录结果，是否出卡由判定层决定
+ * （完全访问档 formText 完全不参与，见 decideBrowserAuthorization）。
+ */
+function formTextHits(verb: string, signal: BrowserAuthSignal): boolean {
+  if (!FORMTEXT_VERBS.includes(verb))
+    return false;
+  return hitsAny(signal.formText, FUNDS_WORDS) !== null
+    || hitsAny(signal.formText, DESTRUCTIVE_WORDS) !== null
+    || firstEnforcedOpsWord(signal.formText, signal.opsWords) !== null
+    || hitsAny(signal.formText, OUTBOUND_WORDS) !== null
+    || signal.opsWords.some(word => hitsConfiguredWord(signal.formText, word));
 }
 
 /** 不可记的命中词检查链：资金 → 删除 → 运营词（非例外且非重叠）。 */
@@ -310,12 +356,13 @@ function isBrowse(signal: BrowserAuthSignal, verb: string): boolean {
   if (verb === 'navigate')
     return signal.destinationText.trim() !== '';
   if (verb === 'click' || verb === 'click-at') {
-    if (hitsAny(signal.targetText, ORDINARY_BROWSE_WORDS) !== null)
+    // 浏览词匹配文本含 href（第二轮 P2 裁决）：mailto:help@… 这类链接地址里的浏览词也认得。
+    if (hitsAny(`${signal.targetText} ${signal.href}`, ORDINARY_BROWSE_WORDS) !== null)
       return true;
     if (signal.role === 'tab')
       return true;
     // a 标签且 href 以 http 开头且无任何命中：明确的打开链接 → 浏览（P1-3）。
-    if (signal.tag === 'a' && (signal.href ?? '').startsWith('http'))
+    if (signal.tag === 'a' && signal.href.startsWith('http'))
       return true;
     return false;
   }
@@ -324,10 +371,10 @@ function isBrowse(signal: BrowserAuthSignal, verb: string): boolean {
     return true;
   if (verb === 'fill' || verb === 'type' || verb === 'select' || verb === 'paste') {
     // 落在内联可变提交控件（输入即提交）上的输入不算干净输入 → OTHER（P1-3）。
-    if (signal.hasInlineMutation === true)
+    if (signal.hasInlineMutation)
       return false;
-    // select 落在非 select 元素上是调用方识别失败，按「认不出」→ OTHER（P1-3）。
-    if (verb === 'select' && signal.tag !== undefined && signal.tag !== 'select')
+    // select 落在非 select 元素上（含空串）是调用方识别失败，按「认不出」→ OTHER（P1-3）。
+    if (verb === 'select' && signal.tag !== 'select')
       return false;
     return true;
   }
@@ -340,20 +387,24 @@ function classify(signal: BrowserAuthSignal): Classification {
   // 1. 本机预览页：调用方走旧规则，本模块不判（spec §7，POO-378）。
   if (signal.pageType === 'local')
     return { kind: 'local-passthrough' };
-  // 2. 封闭枚举外的未知动词：按 ALWAYS_ASK 式两键卡兜底，宁多弹卡不猜（P2-8）。
+  // 2. 封闭枚举外的未知动词：按 ALWAYS_ASK 式两键卡兜底，宁多弹卡不猜
+  //    （P2-8；reasonKey 单列 unknown-verb —— 第二轮裁决）。
   if (!KNOWN_VERBS.includes(verb))
     return { kind: 'unrecognized-verb' };
   // 3. 页面读不全：每次问（spec §1）。
   if (signal.factsIncomplete)
     return blacklisted('incomplete', false);
-  // 4. 凭证目标（密码框/验证码/银行卡号栏）：每次问，但只对输入类动词与按键生效
-  //    （P3-14：点击密码框、密码框聚焦时导航不在此出卡 —— 导航作用于目的地）。
+  // 4. key 按键门（先于凭证检查 —— 第二轮裁决）：激活键 = 归一化后 ∈ {enter, return, space}
+  //    （空格会激活聚焦的按钮和链接，与现状门等价）；非激活键不触发任何动作，区域文字
+  //    不参与匹配，不查词表直接按「认不出」归 OTHER（P2-3）—— 密码框里的 Tab/Escape
+  //    也不再因凭证出卡。
+  if (verb === 'key' && !isActivationKey(signal.keyName))
+    return { kind: 'other' };
+  // 5. 凭证目标（密码框/验证码/银行卡号栏）：每次问，但只对输入类动词与激活键生效
+  //    （P3-14：点击密码框、密码框聚焦时导航不在此出卡 —— 导航作用于目的地；
+  //    第二轮：非激活键已被上面的按键门提前归 OTHER）。
   if (signal.isCredentialTarget && CREDENTIAL_VERBS.includes(verb))
     return blacklisted('credential', false);
-  // 5. key 且非回车/Return：非提交键不触发任何动作，区域文字不参与匹配，
-  //    不查词表直接按「认不出」归 OTHER（P2-3）。
-  if (verb === 'key' && !ENTER_KEY_PATTERN.test(signal.keyName?.trim().toLowerCase() ?? ''))
-    return { kind: 'other' };
   // 6. 匹配文本按动词组合（见 matchingText）；key 回车的区域文字已并入同一文本（P1-1）。
   const text = matchingText(verb, signal);
   // 7. 不可记词链：资金 → 删除 → 运营强制词（先到先得）。navigate 命中记为
@@ -364,10 +415,14 @@ function classify(signal: BrowserAuthSignal): Classification {
       return blacklisted('dangerousUrl', false, mandatory.word, mandatory.list);
     return blacklisted(mandatory.item, false, mandatory.word, mandatory.list);
   }
-  // 8. 外发词 → 可记（navigate 到 /send 也按外发处理，不再当干净导航 —— P1-2）。
-  const outbound = hitsAny(text, OUTBOUND_WORDS);
-  if (outbound !== null)
-    return blacklisted('outbound', true, outbound, 'outbound');
+  // 8. 外发词 → 可记。第二轮裁决：navigate 跳过外发词 —— 网址项只对 资金/删除/强制运营词
+  //    出卡（dangerousUrl），/send、/compose/post、/reply?id=1 在完全访问下不问；
+  //    询问档由第 11 步 anyConfiguredOpsHit 兜住（默认运营表含 发送/send）。
+  if (verb !== 'navigate') {
+    const outbound = hitsAny(text, OUTBOUND_WORDS);
+    if (outbound !== null)
+      return blacklisted('outbound', true, outbound, 'outbound');
+  }
   // 9. 任意脚本：每站一次，可记（脚本正文已保证不参与匹配；
   //    凭证标记对 evaluate 不生效 —— 脚本属于任意脚本类，P3-14 裁决）。
   if (verb === 'evaluate')
@@ -381,8 +436,9 @@ function classify(signal: BrowserAuthSignal): Classification {
   if (anyConfiguredOpsHit)
     return { kind: 'other' };
   // 12. 浏览读取：scroll、翻页、普通点击/干净输入，所有档位都不问。
+  //     formTextHit 与档位无关地随分类记录，是否出卡由判定层按档位决定（方案 A）。
   if (isBrowse(signal, verb))
-    return { kind: 'browse' };
+    return { kind: 'browse', formTextHit: formTextHits(verb, signal) };
   // 13. 其余一切（无可读文字的按钮、拖拽、认不出的操作…）→ OTHER。
   return { kind: 'other' };
 }
@@ -399,11 +455,18 @@ export function decideBrowserAuthorization(signal: BrowserAuthSignal): BrowserAu
   const classified = classify(signal);
   if (classified.kind === 'local-passthrough')
     return { kind: 'passthrough', tier: 'local-passthrough', blacklistItem: null, reasonKey: 'local-passthrough', cardOptions: [] };
-  // 未知动词：ALWAYS_ASK 式两键卡，任何档位都问（宁多弹卡，P2-8）。
+  // 未知动词：ALWAYS_ASK 式两键卡，任何档位都问（宁多弹卡，P2-8；reasonKey 单列
+  // unknown-verb —— 第二轮裁决，便于审计区分「认不出」与「动词不认识」）。
   if (classified.kind === 'unrecognized-verb')
-    return { kind: 'card', tier: 'other', blacklistItem: null, reasonKey: 'other', cardOptions: ['allow-once', 'deny'] };
-  if (classified.kind === 'browse')
+    return { kind: 'card', tier: 'other', blacklistItem: null, reasonKey: 'unknown-verb', cardOptions: ['allow-once', 'deny'] };
+  if (classified.kind === 'browse') {
+    // 容器范围裁决方案 A：询问/计划档下表单整体文字命中任何词表（未过滤）时按
+    // 「认不出」出 OTHER 卡 —— 保持询问档与现状等价；完全访问档 formText 完全不参与，
+    // 浏览放行（在结算表单填收货地址不因表单含「提交订单」被问）。
+    if (classified.formTextHit && signal.mode !== 'allow-all')
+      return { kind: 'card', tier: 'other', blacklistItem: null, reasonKey: 'other', cardOptions: ['allow-once', 'deny'] };
     return { kind: 'execute', tier: 'browse', blacklistItem: null, reasonKey: 'browse', cardOptions: [] };
+  }
   if (classified.kind === 'other') {
     // 完全访问=黑名单制：不在黑名单上的（含一切认不出的操作）一律不问（spec §1）——
     // 但本回合明确拒绝过同类动作时不放行，压成两键卡（拒绝恒压，P2-5）。

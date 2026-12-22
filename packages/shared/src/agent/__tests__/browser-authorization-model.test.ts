@@ -13,7 +13,12 @@
  *     P2-4 图标线索与容器文字、P2-5 拒绝压 OTHER、P2-6 上传/拖拽只看控件标签、
  *     P2-7 运营词无边界子串、P2-8 未知动词兜底出卡；
  *   - P3 顺手修：凭证按动词门控（evaluate 不受凭证打断）、scroll 匹配文本强制为空、
- *     空白运营词跳过、session+forever 同时为真的矩阵缺口。
+ *     空白运营词跳过、session+forever 同时为真的矩阵缺口；
+ *   - 第二轮审查修复：按键门键集补 Space（激活键 = enter/return/space）、navigate 跳过
+ *     外发词（网址项只对 资金/删除/强制运营词 出卡）、安全事实改必填（keyName/tag/href/
+ *     hasInlineMutation + 新增 formText）、formText 容器范围裁决方案 A（询问/计划档出卡、
+ *     完全访问档不参与）、浏览词匹配含 href、凭证检查让位于按键门、未知动词
+ *     reasonKey 单列 unknown-verb。
  *
  * 权威规则：~/reports/2026-12-22-browser-authz-full-access/spec.md（第二版，12-22 定案）。
  */
@@ -94,6 +99,10 @@ const base = (overrides: Partial<BrowserAuthSignal> = {}): BrowserAuthSignal => 
   opsWords: DEFAULT_BROWSER_DANGEROUS_WORDS,
   grant: { session: false, forever: false },
   deniedThisTurn: false,
+  tag: '',
+  href: '',
+  hasInlineMutation: false,
+  formText: '',
   ...overrides,
 });
 
@@ -257,8 +266,11 @@ describe('运营词重叠规则（spec §6，关键边界）', () => {
     expect(decide(base({ targetText: 'Exportable' })).blacklistItem).toBeNull();
   });
 
-  it('P3-15 空白/纯空白运营词跳过（空串不再命中一切）', () => {
-    expect(decide(base({ targetText: '随便什么文字', opsWords: [''] })).reasonKey).toBe('other:allow-all');
+  it('P3-15 空白/纯空白运营词跳过（第二轮补钉为能抓回归的形态：空串不再命中一切）', () => {
+    // 「下一页」本是浏览词：若空串按子串命中一切，anyConfiguredOpsHit 会把它压成 OTHER。
+    expect(decide(base({ targetText: '下一页', opsWords: [''] })).reasonKey).toBe('browse');
+    // scroll 的匹配文本为空：若空串命中空文本，询问档会出 OTHER 卡而不是放行。
+    expect(decide(base({ mode: 'ask', verb: 'scroll', opsWords: [''] })).reasonKey).toBe('browse');
     const d = decide(base({ targetText: '置顶', opsWords: ['  ', '置顶'] }));
     expect(d.blacklistItem).toMatchObject({ item: 'ops', matchedWord: '置顶' });
   });
@@ -463,14 +475,21 @@ describe('P1-2 例外词/被豁免运营词命中 → other（不再 browse）',
     expect(allowAll.reasonKey).toBe('other:allow-all');
   });
 
-  it('navigate 到 /send：外发命中 → 可记出卡（ask 与 allow-all 都出卡）', () => {
+  it('第二轮裁决：navigate 跳过外发词 —— /send 在完全访问下不问，询问档由运营表兜住出 OTHER 卡', () => {
+    // 裁决：网址项只对 资金/删除/强制运营词 出卡（dangerousUrl），外发词不参与网址匹配。
+    const allowAll = decide(base({ verb: 'navigate', destinationText: 'https://mail.example.com/send' }));
+    expect(allowAll.kind).toBe('execute');
+    expect(allowAll.blacklistItem).toBeNull();
+    expect(allowAll.reasonKey).toBe('other:allow-all');
+    // 询问档：默认运营表含 发送/send → anyConfiguredOpsHit 兜住 → OTHER 出卡。
     const ask = decide(base({ mode: 'ask', verb: 'navigate', destinationText: 'https://mail.example.com/send' }));
     expect(ask.kind).toBe('card');
-    expect(ask.tier).toBe('recordable');
-    expect(ask.blacklistItem).toMatchObject({ item: 'outbound', matchedWord: 'send' });
-    const allowAll = decide(base({ verb: 'navigate', destinationText: 'https://mail.example.com/send' }));
-    expect(allowAll.kind).toBe('card');
-    expect(allowAll.cardOptions).toEqual(['allow-once', 'allow-session', 'allow-forever', 'deny']);
+    expect(ask.reasonKey).toBe('other');
+    expect(ask.cardOptions).toEqual(['allow-once', 'deny']);
+    // 同裁决：/compose/post、/reply?id=1 在完全访问下也不问（post/reply 不在默认运营表，
+    // 无任何命中 → 认得出是浏览读取，直接 browse 放行）。
+    expect(decide(base({ verb: 'navigate', destinationText: 'https://cms.example.com/compose/post' })).reasonKey).toBe('browse');
+    expect(decide(base({ verb: 'navigate', destinationText: 'https://forum.example.com/reply?id=1' })).reasonKey).toBe('browse');
   });
 
   it('被豁免的运营词命中压住 BROWSE（本会浏览的干净输入带「保存」→ OTHER）', () => {
@@ -532,7 +551,7 @@ describe('P1-3 信号线索与按动词匹配文本', () => {
   });
 });
 
-describe('P2-3 keyName 按键门（仅回车/Return 查区域）', () => {
+describe('P2-3 keyName 按键门（激活键=回车/Return/Space 查区域；第二轮 P1 补 Space）', () => {
   it('聊天区（区域含「发送消息」）按 a → other；按 Enter → outbound', () => {
     const plainKey = decide(base({ verb: 'key', keyName: 'a', regionText: '聊天输入区，发送消息' }));
     expect(plainKey.kind).toBe('execute');
@@ -575,6 +594,138 @@ describe('P2-4 图标线索与容器文字（含裁决新增 trash）', () => {
   });
 });
 
+describe('第二轮 P1：按键门键集补 Space（激活键 = enter/return/space，与现状门等价）', () => {
+  it('key Space + 焦点元素「支付」→ funds（每次问，带任何授权不放行）', () => {
+    const d = decide(base({ verb: 'key', keyName: 'Space', targetText: '支付' }));
+    expect(d.kind).toBe('card');
+    expect(d.tier).toBe('always-ask');
+    expect(d.blacklistItem).toMatchObject({ item: 'funds', matchedWord: '支付', matchedList: 'funds' });
+    for (const grant of GRANTS) {
+      const remembered = decide(base({ verb: 'key', keyName: 'Space', targetText: '支付', grant }));
+      expect(remembered.kind).toBe('card');
+      expect(remembered.tier).toBe('always-ask');
+    }
+  });
+
+  it('key Space + 区域含「发送」→ outbound（可记，记住的授权放行）', () => {
+    const d = decide(base({ verb: 'key', keyName: 'Space', regionText: '发送' }));
+    expect(d.kind).toBe('card');
+    expect(d.tier).toBe('recordable');
+    expect(d.blacklistItem).toMatchObject({ item: 'outbound', matchedWord: '发送', matchedList: 'outbound' });
+    expect(decide(base({ verb: 'key', keyName: 'Space', regionText: '发送', grant: { session: true, forever: false } })).reasonKey)
+      .toBe('grant:session');
+  });
+
+  it('key Space 无命中文字 → 认不出：询问档出卡（与回车同待遇）', () => {
+    const allowAll = decide(base({ verb: 'key', keyName: 'Space', targetText: '下一步按钮' }));
+    expect(allowAll.kind).toBe('execute');
+    expect(allowAll.reasonKey).toBe('other:allow-all');
+    const ask = decide(base({ mode: 'ask', verb: 'key', keyName: 'Space', targetText: '下一步按钮' }));
+    expect(ask.kind).toBe('card');
+    expect(ask.reasonKey).toBe('other');
+    expect(ask.cardOptions).toEqual(['allow-once', 'deny']);
+  });
+
+  it('key Tab + 焦点「支付」→ other（非激活键不问词链；allow-all 放行、ask 出 OTHER 卡）', () => {
+    const d = decide(base({ verb: 'key', keyName: 'Tab', targetText: '支付' }));
+    expect(d.kind).toBe('execute');
+    expect(d.reasonKey).toBe('other:allow-all');
+    expect(d.blacklistItem).toBeNull();
+    const ask = decide(base({ mode: 'ask', verb: 'key', keyName: 'Tab', targetText: '支付' }));
+    expect(ask.kind).toBe('card');
+    expect(ask.reasonKey).toBe('other');
+  });
+});
+
+describe('第二轮 P2：凭证与按键门顺序（按键门先于凭证检查）', () => {
+  it('密码框里按 Tab/Escape → other（按键门先拦，不再因凭证出卡）', () => {
+    const tab = decide(base({ verb: 'key', keyName: 'Tab', isCredentialTarget: true, regionText: '登录密码' }));
+    expect(tab.kind).toBe('execute');
+    expect(tab.reasonKey).toBe('other:allow-all');
+    expect(tab.blacklistItem).toBeNull();
+    const escape = decide(base({ mode: 'ask', verb: 'key', keyName: 'Escape', isCredentialTarget: true, regionText: '登录密码' }));
+    expect(escape.kind).toBe('card');
+    expect(escape.reasonKey).toBe('other');
+    expect(escape.blacklistItem).toBeNull();
+  });
+
+  it('凭证栏按 Enter/Space（激活键）→ 仍 credential 每次问，任何授权不放行', () => {
+    const enter = decide(base({ verb: 'key', keyName: 'Enter', isCredentialTarget: true, regionText: '登录密码' }));
+    expect(enter.kind).toBe('card');
+    expect(enter.tier).toBe('always-ask');
+    expect(enter.blacklistItem).toMatchObject({ item: 'credential', reasonKey: 'blacklist:credential' });
+    const space = decide(base({ verb: 'key', keyName: 'Space', isCredentialTarget: true }));
+    expect(space.tier).toBe('always-ask');
+    expect(space.blacklistItem).toMatchObject({ item: 'credential' });
+    const remembered = decide(base({ verb: 'key', keyName: 'Enter', isCredentialTarget: true, grant: { session: true, forever: true } }));
+    expect(remembered.kind).toBe('card');
+    expect(remembered.tier).toBe('always-ask');
+  });
+});
+
+describe('第二轮 P2：formText 整块表单文字（容器范围裁决方案 A）', () => {
+  const cleanFill = { verb: 'fill', targetText: '收货地址', inputValue: '北京市海淀区' } as const;
+
+  it('ask 档 fill 干净输入 + formText 含「提交订单」→ OTHER 卡（保持询问档与现状等价）', () => {
+    const d = decide(base({ mode: 'ask', ...cleanFill, formText: '收货信息 提交订单' }));
+    expect(d.kind).toBe('card');
+    expect(d.reasonKey).toBe('other');
+    expect(d.blacklistItem).toBeNull();
+    expect(d.cardOptions).toEqual(['allow-once', 'deny']);
+  });
+
+  it('allow-all 同输入 → browse 放行（formText 完全不参与：填收货地址不因表单含「提交订单」被问）', () => {
+    const d = decide(base({ ...cleanFill, formText: '收货信息 提交订单' }));
+    expect(d.kind).toBe('execute');
+    expect(d.reasonKey).toBe('browse');
+    expect(d.blacklistItem).toBeNull();
+  });
+
+  it('allow-all fill + formText 含「支付」→ 放行（输入类动作按非黑名单放行——不是资金）', () => {
+    const d = decide(base({ verb: 'fill', targetText: '收货地址', inputValue: '北京市海淀区', formText: '支付方式：货到付款' }));
+    expect(d.kind).toBe('execute');
+    expect(d.reasonKey).toBe('browse');
+    expect(d.blacklistItem).toBeNull();
+  });
+
+  it('formText 含运营词「置顶」（未过滤，任何已配置运营词都算）→ ask 出 OTHER 卡', () => {
+    const d = decide(base({ mode: 'ask', ...cleanFill, opsWords: [...DEFAULT_BROWSER_DANGEROUS_WORDS, '置顶'], formText: '置顶该商品' }));
+    expect(d.kind).toBe('card');
+    expect(d.reasonKey).toBe('other');
+    expect(d.blacklistItem).toBeNull();
+  });
+
+  it('a 标签浏览词 + formText 含例外词「保存」→ ask 出 OTHER 卡（钉住命中检查在 BROWSE 之前的顺序）', () => {
+    const ask = decide(base({ mode: 'ask', targetText: '下一页', tag: 'a', href: 'https://example.com/page/2', formText: '保存并继续' }));
+    expect(ask.kind).toBe('card');
+    expect(ask.reasonKey).toBe('other');
+    expect(ask.blacklistItem).toBeNull();
+    // 对照：完全访问档同输入 formText 不参与 → browse 放行。
+    expect(decide(base({ targetText: '下一页', tag: 'a', href: 'https://example.com/page/2', formText: '保存并继续' })).reasonKey).toBe('browse');
+  });
+
+  it('formText 对导航不参与：ask 干净目的地 + 表单含「支付」仍 browse（导航只看目的地，与现状等价）', () => {
+    const d = decide(base({ mode: 'ask', verb: 'navigate', destinationText: 'https://example.com/docs', formText: '请先支付' }));
+    expect(d.kind).toBe('execute');
+    expect(d.reasonKey).toBe('browse');
+  });
+});
+
+describe('第二轮 P2：浏览词匹配含 href', () => {
+  it('a 标签 + mailto 地址里的浏览词（help）→ browse（匹配文本 = targetText + href；ask 不出卡）', () => {
+    const d = decide(base({ mode: 'ask', targetText: '联系我们', tag: 'a', href: 'mailto:help@example.com' }));
+    expect(d.kind).toBe('execute');
+    expect(d.reasonKey).toBe('browse');
+    expect(d.blacklistItem).toBeNull();
+  });
+
+  it('对照：mailto 地址无任何浏览词 → 认不出归 OTHER（mailto 不是 http 链接，不适用 a 标签规则）', () => {
+    const d = decide(base({ targetText: '联系我们', tag: 'a', href: 'mailto:contact@example.com' }));
+    expect(d.kind).toBe('execute');
+    expect(d.reasonKey).toBe('other:allow-all');
+  });
+});
+
 describe('P2-5 拒绝恒压 OTHER（allow-all 也不再放行）', () => {
   it('drag + deniedThisTurn + allow-all → card 两键', () => {
     const d = decide(base({ verb: 'drag', deniedThisTurn: true }));
@@ -606,7 +757,8 @@ describe('P2-8 动词封闭枚举与未知动词兜底', () => {
       const d = decide({ ...base({ mode }), verb: 'eval' } as unknown as BrowserAuthSignal);
       expect(d.kind).toBe('card');
       expect(d.blacklistItem).toBeNull();
-      expect(d.reasonKey).toBe('other');
+      // 第二轮裁决：reasonKey 单列 unknown-verb，便于审计区分「认不出」与「动词不认识」。
+      expect(d.reasonKey).toBe('unknown-verb');
       expect(d.cardOptions).toEqual(['allow-once', 'deny']);
     }
   });
