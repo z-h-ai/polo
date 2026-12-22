@@ -795,4 +795,68 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
       jest.useRealTimers()
     }
   })
+
+  // --- BUG-2 (POO-467/468 E2E): a real failed turn reaches the bell ---
+  // typed_error / plain error END the generator naturally (no complete event,
+  // no thrown exception), so the send's finally block settles the turn with
+  // onProcessingStopped('interrupted') while stopRequested is still false.
+  // That shape is 「没跑成」— unread + lastFresh(kind=failed, error copy) —
+  // NOT the user's own stop.
+
+  it('BUG-2: an interrupted settlement WITHOUT a stop request whose transcript ends on the error row marks unread + failed fresh (real failure, not user stop)', async () => {
+    const managed = seed({ id: 'nt-crash-failed', hasUnread: false, isProcessing: true })
+    ;(sm as unknown as { persistSession(m: ManagedRecord): void }).persistSession(managed)
+    await (sm as unknown as { flushSession(id: string): Promise<void> }).flushSession(managed.id)
+    // The transcript the worker-crash path leaves behind: the error event's
+    // role:'error' row is the LAST row (processEvent pushed it before the
+    // generator died without a complete event).
+    managed.messages = [
+      { id: 'nt-crash-u', role: 'user', content: '跑一下', timestamp: Date.now() },
+      { id: 'nt-crash-e', role: 'error', content: '会话后端已退出: session_worker_exited', timestamp: Date.now() },
+    ] as Message[]
+    // NO stop request armed — nobody asked to stop; the backend just died.
+    managed.stopRequested = false
+
+    await (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'interrupted'): Promise<void>
+    }).onProcessingStopped('nt-crash-failed', 'interrupted')
+
+    expect(managed.isProcessing).toBe(false)
+    expect(managed.hasUnread).toBe(true)
+    expect(managed.lastFresh).toMatchObject({
+      kind: 'failed',
+      messageId: 'nt-crash-e',
+    })
+    expect(managed.lastFresh?.summary).toContain('session_worker_exited')
+    const snapshot = snap()
+    expect(snapshot.fresh.map(f => f.sessionId)).toEqual(['nt-crash-failed'])
+    expect(snapshot.fresh[0]!.kind).toBe('failed')
+    // Badge counts the failed row (neutral, no needs flag).
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 1, hasNeeds: false })
+    // The bell aggregate push went out.
+    expect(bellSnapshots().length).toBeGreaterThan(0)
+  })
+
+  it('BUG-2: an interrupted settlement WITH the stop request armed stays silent even over an error row (user stop wins)', async () => {
+    const managed = seed({ id: 'nt-stop-over-error', hasUnread: false, isProcessing: true })
+    ;(sm as unknown as { persistSession(m: ManagedRecord): void }).persistSession(managed)
+    await (sm as unknown as { flushSession(id: string): Promise<void> }).flushSession(managed.id)
+    managed.messages = [
+      { id: 'nt-stop-u', role: 'user', content: '跑一下', timestamp: Date.now() },
+      { id: 'nt-stop-e', role: 'error', content: 'API 超时', timestamp: Date.now() },
+    ] as Message[]
+    // The user DID stop this turn (cancelProcessing armed the request; the
+    // 5s fallback included) — interrupted stays the user's own stop, no
+    // 「没跑成」 row, no unread.
+    managed.stopRequested = true
+
+    await (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'interrupted'): Promise<void>
+    }).onProcessingStopped('nt-stop-over-error', 'interrupted')
+
+    expect(managed.hasUnread).toBe(false)
+    expect(managed.lastFresh).toBeUndefined()
+    const snapshot = snap()
+    expect(snapshot.fresh).toHaveLength(0)
+  })
 })

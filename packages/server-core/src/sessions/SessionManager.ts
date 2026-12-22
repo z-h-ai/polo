@@ -14296,6 +14296,11 @@ export class SessionManager implements ISessionManager {
     sessionLog.info(`Processing stopped for session ${sessionId}: ${reason}`)
 
     // 1. Cleanup state
+    // POO-467 E2E BUG-2: captured BEFORE the reset below — an interrupted
+    // settlement only means "the user stopped this turn" when the stop
+    // request was still armed (cancelProcessing arms it, including the 5s
+    // fallback; the typed_error death path leaves it false).
+    const wasStopRequested = managed.stopRequested
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
     // POO-439 fallback timing: a turn that never streamed any text still gets
@@ -14365,7 +14370,18 @@ export class SessionManager implements ISessionManager {
     // assistant message (both unchanged).
     const lastTranscriptMessage = managed.messages[managed.messages.length - 1]
     const turnEndedInErrorEvent = reason === 'complete' && lastTranscriptMessage?.role === 'error'
-    const turnFailed = reason === 'error' || reason === 'timeout' || turnEndedInErrorEvent
+    // POO-467 E2E BUG-2: an interrupted settlement WITHOUT the user's stop
+    // request whose transcript ends on the error event's role:'error' row is
+    // a real failure, not a user stop — typed_error / plain error END the
+    // generator naturally (no complete event, no thrown exception), so the
+    // send's finally block is the only place the turn settles and it calls
+    // this with 'interrupted' while stopRequested is still false. The user's
+    // own stop always has the request armed (wasStopRequested above, 5s
+    // fallback included) and stays non-unread.
+    const interruptedTurnFailed = reason === 'interrupted'
+      && !wasStopRequested
+      && lastTranscriptMessage?.role === 'error'
+    const turnFailed = reason === 'error' || reason === 'timeout' || turnEndedInErrorEvent || interruptedTurnFailed
     const turnDone = reason === 'complete' && !turnEndedInErrorEvent && didReceiveNewFinalMessage
 
     if (turnDone || turnFailed) {

@@ -266,6 +266,45 @@ describe('SessionManager reminder events (POO-468)', () => {
     expect(failedEvent!.summary).toContain('超时')
   })
 
+  // BUG-2 (POO-467/468 E2E): the REAL failure shape — typed_error / plain
+  // error end the generator without a complete event and without throwing,
+  // so the turn settles through the finally block with 'interrupted' and
+  // stopRequested still false. It must fire the same 没跑成 fact.
+  it('a worker-crash turn (interrupted settle, no stop request, trailing error row) fires the failed fact too', async () => {
+    const crashed = seed({ id: 'rem-crashed', name: '崩溃会话', hasUnread: false, isProcessing: false })
+    crashed.messages = [
+      { id: 'rem-crashed-u', role: 'user', content: '跑一下', timestamp: Date.now() },
+      { id: 'rem-crashed-e', role: 'error', content: '会话后端已退出：session_worker_exited', timestamp: Date.now() },
+    ] as Message[]
+
+    await (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'interrupted'): Promise<void>
+    }).onProcessingStopped('rem-crashed', 'interrupted')
+
+    const crashedEvent = reminderEvents.find(e => e.sessionId === crashed.id)
+    expect(crashedEvent).toBeDefined()
+    expect(crashedEvent!.kind).toBe('failed')
+    expect(crashedEvent!.messageId).toBe('rem-crashed-e')
+    expect(crashedEvent!.summary).toContain('session_worker_exited')
+    expect(crashed.hasUnread).toBe(true)
+  })
+
+  it('the user\'s own interrupted stop never fires a fact — even over an error row (BUG-2 counterpart)', async () => {
+    const stopped = seed({ id: 'rem-stopped', name: '停止会话', hasUnread: false, isProcessing: false })
+    stopped.messages = [
+      { id: 'rem-stopped-u', role: 'user', content: '跑一下', timestamp: Date.now() },
+      { id: 'rem-stopped-e', role: 'error', content: 'API 超时', timestamp: Date.now() },
+    ] as Message[]
+    stopped.stopRequested = true
+
+    await (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'interrupted'): Promise<void>
+    }).onProcessingStopped('rem-stopped', 'interrupted')
+
+    expect(reminderEvents.length).toBe(0)
+    expect(stopped.hasUnread).toBe(false)
+  })
+
   it('a turn the user watched settles silently — no reminder fact at all', async () => {
     const watched = seed({ id: 'rem-watched', hasUnread: false, isProcessing: false })
     watched.messages = [
