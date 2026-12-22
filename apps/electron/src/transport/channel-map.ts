@@ -29,6 +29,12 @@ export const CHANNEL_MAP = {
   getSessions: invoke(RPC_CHANNELS.sessions.GET),
   getUnreadSummary: invoke(RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY),
   markAllSessionsRead: invoke(RPC_CHANNELS.sessions.MARK_ALL_READ),
+  // POO-467: bell panel aggregate + seen-ledger write.
+  getNotificationCenter: invoke(RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER),
+  markNotificationsSeen: invoke(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN),
+  // POO-468: the renderer's display-name registry for the reminder decider
+  // (system-notification titles = project names, Q9B).
+  registerDisplayNames: invoke(RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES),
   getSessionMessages: invoke(RPC_CHANNELS.sessions.GET_MESSAGES),
   createSession: invoke(RPC_CHANNELS.sessions.CREATE),
   // POO-438: fire-and-forget prewarm of ONE managed-desktop assistant
@@ -67,6 +73,8 @@ export const CHANNEL_MAP = {
   // Event listeners
   onSessionEvent: listener(RPC_CHANNELS.sessions.EVENT),
   onUnreadSummaryChanged: listener(RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED),
+  // POO-467: bell aggregate push.
+  onNotificationCenterChanged: listener(RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED),
 
   // Transport reliability
   onReconnected: listener('__transport:reconnected'),
@@ -103,6 +111,14 @@ export const CHANNEL_MAP = {
   readFileBinary: invoke(RPC_CHANNELS.file.READ_BINARY),
   // POO-304 (D8): the Office preview's text version (the card's only new channel).
   extractDocumentText: invoke(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT),
+  // POO-450 (U2): the file editor's write pipeline (LOCAL_ONLY — local paths).
+  fileWriteText: invoke(RPC_CHANNELS.file.WRITE_TEXT),
+  fileEdit: invoke(RPC_CHANNELS.file.EDIT),
+  // POO-449 (U10): legacy Office (.doc/.xls/.ppt) → modern format conversion —
+  // the ONE new channel this card adds. LOCAL_ONLY (see routing.ts): the
+  // renderer supplies the source path only; the output path is decided
+  // trusted-side.
+  convertLegacyOffice: invoke(RPC_CHANNELS.file.CONVERT_LEGACY_OFFICE),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),
@@ -477,6 +493,10 @@ export const CHANNEL_MAP = {
   // POO-261 C6: fetch ONE file's current version into the on-device project
   // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
+  // POO-450 U3 (POL-403): the edit lease commands — the structured outcome
+  // rides the return value; invokeCoded keeps the exceptional pc_* throws
+  // (signin/validation) classable on the renderer side.
+  pcEditLease: invokeCoded(RPC_CHANNELS.projectContext.EDIT_LEASE),
 
   // POO-332: chat-side transfer controls (upload_project_files jobs) —
   // accept-and-return (`started`/`not_found`/`not_running`); the structured
@@ -674,6 +694,8 @@ export const CHANNEL_MAP = {
   getWindowFocusState: invoke(RPC_CHANNELS.window.GET_FOCUS_STATE),
   onWindowFocusChange: listener(RPC_CHANNELS.window.FOCUS_STATE),
   onNotificationNavigate: listener(RPC_CHANNELS.notification.NAVIGATE),
+  // POO-468: the in-app 轻提示 push (main → renderer, focused Polo).
+  onNotificationNudge: listener(RPC_CHANNELS.notification.NUDGE),
 
   // Git
   getGitBranch: invoke(RPC_CHANNELS.git.GET_BRANCH),

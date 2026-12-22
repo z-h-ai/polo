@@ -53,7 +53,7 @@ import {
   SettingsToggle,
   SettingsInput,
 } from '@/components/settings'
-import { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom, workspacePermissionDefaultsRefresherAtom } from '@/atoms/app-settings'
+import { inputSettingsAtom, uiZoomLevelAtom, workspacePermissionDefaultsRefresherAtom } from '@/atoms/app-settings'
 import { settingsLeaveGuardAtom, settingsTabDrilledAtom, type SettingsLeaveIntent } from '@/atoms/settings-navigation'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useOptionalTabShell } from '@/context/TabShellContext'
@@ -156,7 +156,9 @@ export default function AppSettingsPage() {
   // Restore defaults
   const [isResettingDefaults, setIsResettingDefaults] = useState(false)
 
-  const setNotificationsEnabledInStore = useSetAtom(notificationsEnabledAtom)
+  // POO-468 review m7: no notifications atom — the desktop-notifications
+  // master switch lives in the shared config and is read at send time by the
+  // main process; a renderer mirror would be write-only residue.
   const setInputSettingsInStore = useSetAtom(inputSettingsAtom)
   const setUiZoomLevelInStore = useSetAtom(uiZoomLevelAtom)
   const setLeaveGuard = useSetAtom(settingsLeaveGuardAtom)
@@ -370,7 +372,8 @@ export default function AppSettingsPage() {
       }
 
       // This page's own rows land on their defaults too.
-      setKeepAwakeEnabled(false)
+      // POO-469: keep-awake default is ON — the toggle reflects that.
+      setKeepAwakeEnabled(true)
       setLaunchAtLoginState(false)
       proxyFormDraft = null
       setProxyForm(EMPTY_PROXY_FORM)
@@ -393,12 +396,11 @@ export default function AppSettingsPage() {
       // land on the shipped defaults (review-C M3).
       proxyFormDraft = null
       await loadSettings()
-      setNotificationsEnabledInStore(true)
       setInputSettingsInStore({ autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
       setUiZoomLevelInStore(null)
       setIsResettingDefaults(false)
     }
-  }, [appShell, loadSettings, requestConfirm, setThemePreferences, setInputSettingsInStore, setNotificationsEnabledInStore, setUiZoomLevelInStore, store, t])
+  }, [appShell, loadSettings, requestConfirm, setThemePreferences, setInputSettingsInStore, setUiZoomLevelInStore, store, t])
 
   return (
     <div className="h-full flex flex-col">

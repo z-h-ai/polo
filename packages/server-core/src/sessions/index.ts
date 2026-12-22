@@ -1,4 +1,4 @@
-export { SessionManager, setSessionPlatform, setSessionRuntimeHooks, sanitizeForTitle, AGENT_FLAGS } from './SessionManager'
+export { SessionManager, setSessionPlatform, setSessionRuntimeHooks, sanitizeForTitle, AGENT_FLAGS, type SessionReminderEvent } from './SessionManager'
 
 export { startTurnTiming, startSdkTurnTiming, TurnTimingTracker, type TurnTimingExitKind } from './turn-timing'
 

@@ -2,11 +2,21 @@ import * as React from "react"
 import { Drawer as DrawerPrimitive } from "vaul"
 
 import { cn } from "../../lib/utils"
+import { useRegisterBodyLayer } from "../../context/body-layer-scope"
 
+/**
+ * POO-449 U2: the vaul ROOT registers its one body layer for CONTROLLED
+ * usages (`open === true`) — the owner's dismiss runs `onOpenChange(false)`,
+ * the same call a user Esc/swipe produces. Uncontrolled usages register
+ * nothing, exactly as before.
+ */
 function Drawer({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DrawerPrimitive.Root>) {
-  return <DrawerPrimitive.Root data-slot="drawer" {...props} />
+  useRegisterBodyLayer(open === true, () => onOpenChange?.(false), "Drawer")
+  return <DrawerPrimitive.Root data-slot="drawer" open={open} onOpenChange={onOpenChange} {...props} />
 }
 
 function DrawerTrigger({

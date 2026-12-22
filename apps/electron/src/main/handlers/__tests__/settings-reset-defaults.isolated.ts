@@ -6,9 +6,9 @@
  * Proven contracts:
  * - the fixed reset key set is DELETED from the stored config (never-set
    semantics); keys outside the set are preserved verbatim;
- * - the main-process side effects run in order with their default (off)
- *   arguments: keep-awake off, proxy off, login item off (skipped on
- *   unsupported platforms), UI zoom reset;
+ * - the main-process side effects run in order with their default
+ *   arguments: keep-awake ON (POO-469 default), proxy off, login item off
+ *   (skipped on unsupported platforms), UI zoom reset;
  * - the freshest input triple is pushed on `input:changed` `{ to: 'all' }`
  *   (same channel/payload as U3's write handlers) — in `finally`, so even a
  *   failing run delivers it (review-C M3);
@@ -180,10 +180,12 @@ describe('settings:resetDefaults', () => {
     expect(storedConfig.tabBrowser).toEqual({ installedApps: [] })
   })
 
-  it('runs every main-process side effect with its default (off) value', async () => {
+  it('runs every main-process side effect with its default value', async () => {
     await callReset()
 
-    expect(keepAwakeCalls).toEqual([false])
+    // POO-469: keep-awake ships ON (prevent-app-suspension tier) — restore
+    // defaults returns to that default. Proxy and login item still default off.
+    expect(keepAwakeCalls).toEqual([true])
     expect(proxyCalls).toEqual([{ enabled: false }])
     expect(loginItem.setCalls).toEqual([false])
     expect(zoomResets.count).toBe(1)
@@ -208,7 +210,7 @@ describe('settings:resetDefaults', () => {
     await callReset()
 
     expect(loginItem.setCalls).toEqual([])
-    expect(keepAwakeCalls).toEqual([false])
+    expect(keepAwakeCalls).toEqual([true])
     expect(zoomResets.count).toBe(1)
   })
 

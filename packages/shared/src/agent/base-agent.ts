@@ -431,6 +431,18 @@ export abstract class BaseAgent implements AgentBackend {
    */
   projectFilesWritable = true;
   /**
+   * POO-450 (U6): per-turn capability flag — whether this turn may use the
+   * file-editor session tools (`edit_file_at` / `open_file_in_sidebar`). The
+   * SessionManager folds the whole per-turn matrix into this one flag at the
+   * eligibility boundary: safe mode never arms; ask mode arms only when the
+   * send carries the user's named-file authorization; allow-all arms; a
+   * managers-policy project keeps non-admin members unarmed. Default false
+   * (fail closed) — every consumer that does not know the flag keeps its
+   * exact previous tool set. Visibility only: the facade re-judges the
+   * named-file grant and the location grant per call.
+   */
+  allowFileEditAt = false;
+  /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns
    * the HandlerDeps; shared backends only see this factory and never import
@@ -438,6 +450,13 @@ export abstract class BaseAgent implements AgentBackend {
    * the handlers fail closed.
    */
   protected readonly getProjectContext: (() => import('@polo-ai/session-tools-core').ProjectContextFacade | null) | null;
+  /**
+   * POO-450 (U6): host-injected per-call re-authorized file-edit facade
+   * factory (from {@link BackendConfig.getFileEditAt}). Same fail-closed
+   * discipline as {@link getProjectContext}: shared backends only see the
+   * factory; null/absent = the file-editor handlers fail closed.
+   */
+  protected readonly getFileEditAt: (() => import('@polo-ai/session-tools-core').FileEditAtFacade | null) | null;
   /**
    * The processing generation of the turn whose events this agent is
    * currently processing. Injected by the SessionManager at every turn start
@@ -704,6 +723,9 @@ export abstract class BaseAgent implements AgentBackend {
     // POO-196: the facade factory is host-injected construction input — the
     // backend never constructs one itself (fail closed when absent).
     this.getProjectContext = config.getProjectContext ?? null;
+    // POO-450 (U6): the file-edit facade factory — same host-injected,
+    // fail-closed discipline as getProjectContext.
+    this.getFileEditAt = config.getFileEditAt ?? null;
 
     // Initialize core modules
     // PermissionManager: handles permission evaluation, mode management, and command whitelisting

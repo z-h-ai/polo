@@ -20,6 +20,10 @@ import { ViewportPortal } from './viewport-portal'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
 import { usePlatform } from '@polo-ai/ui'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { toast } from 'sonner'
 import type { ContentBadge, Session, CreateSessionOptions } from '../../../shared/types'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
@@ -873,6 +877,9 @@ export function EditPopover({
       setInternalOpen(value)
     }
   }
+  // POO-449 U2: the popover (ViewportPortal body float) registers while open
+  // — the surface owner closes it through this component's own setOpen.
+  useRegisterBodyLayer(open, () => setOpen(false), 'EditPopover')
 
   // Use App context for session management (same code path as main chat)
   const { onCreateSession, onCreateEditPopoverSession, onSendMessage, onRespondToPermission, onRespondToCredential, onRespondToQuestion, onGetEditPopoverPendingQuestion } = useAppShellContext()

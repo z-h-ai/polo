@@ -11,6 +11,8 @@ import { RPC_CHANNELS } from './channels'
 import type {
   SessionEvent,
   UnreadSummary,
+  NotificationCenterSnapshot,
+  NotificationNudgePayload,
   UpdateInfo,
   BrowserInstanceInfo,
   BrowserAreaInfo,
@@ -34,6 +36,8 @@ export interface BroadcastEventMap {
   // Session events (workspace-scoped via broadcastToWorkspace)
   [RPC_CHANNELS.sessions.EVENT]: [event: SessionEvent]
   [RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED]: [summary: UnreadSummary]
+  // POO-467: bell panel aggregate push (badge count/red state + panel data).
+  [RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED]: [snapshot: NotificationCenterSnapshot]
   [RPC_CHANNELS.sessions.FILES_CHANGED]: [sessionId: string]
 
   // Domain change broadcasts (global via broadcastToAll)
@@ -67,8 +71,10 @@ export interface BroadcastEventMap {
   // input-settings write; payload = the renderer's inputSettingsAtom shape)
   [RPC_CHANNELS.input.CHANGED]: [settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }]
 
-  // Badge broadcasts (global)
-  [RPC_CHANNELS.badge.DRAW]: [data: { count: number; iconDataUrl: string }]
+  // Badge broadcasts (global). POO-467: `accent` marks WHY the badge shows —
+  // 'needs' (waiting on the user, red) vs 'neutral' (new activity, quiet).
+  // Absent = legacy red-only renderer behavior (Windows/Linux keep count-only).
+  [RPC_CHANNELS.badge.DRAW]: [data: { count: number; iconDataUrl: string; accent?: 'needs' | 'neutral' }]
   [RPC_CHANNELS.badge.DRAW_WINDOWS]: [data: { count: number }]
 
   // Window events (per-window)
@@ -106,8 +112,13 @@ export interface BroadcastEventMap {
   // POO-265 U8: a file open fell back to the sandbox viewer (no file tab).
   [RPC_CHANNELS.browserArea.FILE_FALLBACK]: [payload: BrowserAreaFileFallbackPayload]
 
-  // Navigation events (per-window)
-  [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string }]
+  // Navigation events (per-window). POO-468: `messageId` rides the click of
+  // a fresh-event notification — the renderer deep links straight to the
+  // event (same focusMessage contract as the bell row click).
+  [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string; messageId?: string }]
+  // POO-468: the in-app 轻提示 (N6-A) shown while a Polo window has focus —
+  // 等你处理／没跑成 only (N5-B; 做完了 updates the badge and nothing else).
+  [RPC_CHANNELS.notification.NUDGE]: [payload: NotificationNudgePayload]
   [RPC_CHANNELS.deeplink.NAVIGATE]: [navigation: DeepLinkNavigation]
 
   // Copilot device code event

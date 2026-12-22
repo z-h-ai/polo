@@ -77,11 +77,24 @@ export const quitCancelPrompts = new QuitCancelPromptCoordinator()
  * dispatch the user's choice. "retry" re-enters app.quit() which re-runs the
  * guarded cleanup — exit is still only allowed once shutdown succeeds; this
  * deliberately adds NO force-quit path that bypasses cleanup.
+ *
+ * POO-469 m1: `onContinue` fires only on the「继续使用」('continue') choice —
+ * the user is back in control with the app alive, so the host resets its
+ * quit-confirmation marker there and the NEXT quit confirms again. The
+ *「重试退出」('retry') path does NOT reset: the user already confirmed that
+ * quit, and the re-entered app.quit() must not pop the confirmation dialog a
+ * second time.
+ *
+ * POO-469 review minor-2: a dialog that REJECTS (message box itself failed)
+ * falls back to the same「继续使用」semantics — the app must end up fully
+ * interactive with the confirmation marker reset, never stuck half-quitting
+ * behind a broken dialog.
  */
 export function handleQuitCancellation(
   reason: QuitCancelReason,
   logger: LocalAppQuitGuardLogger,
   onRetry: () => void = () => app.quit(),
+  onContinue: () => void = () => {},
 ): void {
   const action = quitCancelPrompts.present(reason, { showPrompt: showQuitCancelledDialog })
   if (!action) {
@@ -94,8 +107,12 @@ export function handleQuitCancellation(
       onRetry()
     } else {
       logger.info(`User chose to keep using the app after cancelled quit (${reason})`)
+      onContinue()
     }
   }).catch((error) => {
     logger.error('Quit-cancelled dialog failed:', error)
+    // Same「继续使用」semantics as an explicit 'continue' choice: hand
+    // control back to the user (reset the quit-confirmation marker).
+    onContinue()
   })
 }

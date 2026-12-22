@@ -111,6 +111,9 @@ const deps = {
       { id: sessionId, workspaceId: workspaceOne.id, productSpaceId: skillsBoundarySpace, accountId: trustedBoundaryAccountId, isProcessing: false },
       { id: secondSessionId, workspaceId: workspaceOne.id, productSpaceId: skillsBoundarySpace, accountId: trustedBoundaryAccountId, isProcessing: false },
     ],
+    // Token ownership model: the registration is shell-owned and always
+    // takes effect (void) — the generation/epoch fences of main's
+    // per-workspace single binding are superseded by the per-token CAS.
     setActiveViewingSession() {},
   },
   oauthFlowStore: {},

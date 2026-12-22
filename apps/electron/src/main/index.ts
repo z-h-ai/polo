@@ -93,6 +93,8 @@ import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGues
 import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
 import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
+import { consumeInterruptedSessions, recordInterruptedSessions, writeLastFreshNotifications } from './interrupted-sessions'
+import { interceptQuitForRunningSessions, markQuitAutoConfirmed, resetQuitConfirmation, shouldRecreateWindowAfterQuitCancel } from './quit-confirm'
 import {
   addWorkspace,
   getWorkspaces,
@@ -584,6 +586,13 @@ function startNormalMain(): void {
         const win = windows[0].window
         if (win.isMinimized()) win.restore()
         win.focus()
+      } else {
+        // POO-469 B1: a cancelled quit-confirm can leave the app alive with
+        // zero windows (Windows/Linux last-window close was the trigger). A
+        // second launch attempt is the user asking for a visible app —
+        // rebuild the main window instead of silently doing nothing.
+        mainLog.info('[quit-confirm] second instance with no windows; recreating main window')
+        recreateMainWindowFromSavedState()
       }
     }
   })
@@ -1102,6 +1111,16 @@ app.whenReady().then(async () => {
             updateBadgeCount,
             onSessionStarted,
             onSessionStopped,
+            // POO-468: the reminder decider — the main process owns the
+            // viewing/focus/switch decision; the session layer only reports
+            // the FACT after its state is durable. Review n3: the rejected
+            // dynamic import (or a throw inside the decider) is logged here —
+            // an unhandled rejection must not be the only trace.
+            onReminderEvent: (event) => {
+              void import('./notification-decider')
+                .then(({ decideReminder }) => decideReminder(event))
+                .catch((error) => mainLog.warn('Reminder decider dispatch failed:', error))
+            },
             captureException: (error, context) => {
               Sentry.captureException(error instanceof Error ? error : new Error(String(error)), {
                 tags: {
@@ -1177,7 +1196,7 @@ app.whenReady().then(async () => {
               pairingMode: 'qr',
             },
           })
-          return {
+          return (fileEditPublishDeps = {
             desktopManagedCli: true,
             sessionManager: sm,
             sessionStorage: sm.sessionStorage,
@@ -1185,6 +1204,10 @@ app.whenReady().then(async () => {
             // POO-106 S1: managed-skill enablement lives under the desktop
             // userData dir, scoped per account × local workspace.
             managedSkillsRoot: join(app.getPath('userData'), 'managed-skills'),
+            // POO-449 (U10): legacy Office conversion products land under the
+            // desktop's userData dir — never beside the source file, so user
+            // and project folders stay unpolluted.
+            legacyOfficeConvertedRoot: join(app.getPath('userData'), 'legacy-office-converted'),
             windowManager: windowManager ?? undefined,
             browserPaneManager: browserPaneManager ?? undefined,
             browserAreaManager: browserAreaManager ?? undefined,
@@ -1296,7 +1319,7 @@ app.whenReady().then(async () => {
               if (result.canceled || !result.filePath) return null
               return result.filePath
             },
-          }
+          })
         },
         // Headless: register only core handlers (no GUI handlers for browser, settings, etc.)
         // GUI: register all handlers (core + GUI)
@@ -1304,7 +1327,35 @@ app.whenReady().then(async () => {
           ? (server, deps, serverCtx) => registerCoreRpcHandlers(server, deps, serverCtx)
           : registerAllRpcHandlers,
         setSessionEventSink: (sm, sink) => sm.setEventSink(getDeepLinkCallbackBridge().wrapEventSink(sink)),
-        initializeSessionManager: (sm) => sm.initialize(),
+        initializeSessionManager: async (sm) => {
+          await sm.initialize()
+          // POO-469: a previous confirmed quit (or update install) recorded the
+          // sessions it killed mid-turn — mark them now so the transcripts show
+          // 「上次这一轮没跑完：退出 Polo 时任务还在运行」 with a 「让它接着做」
+          // affordance. Consuming the record first makes the marker apply at
+          // most once; the returned metadata feeds the POO-467 bell seam.
+          // Never blocks startup — a failure here is logged and dropped.
+          try {
+            const interruptedRecords = consumeInterruptedSessions()
+            if (interruptedRecords.length > 0) {
+              const marked = await sm.markSessionsInterruptedByAppQuit(interruptedRecords)
+              writeLastFreshNotifications(marked.map(mark => ({
+                sessionId: mark.sessionId,
+                workspaceId: mark.workspaceId,
+                kind: 'failed' as const,
+                summary: mark.summary,
+                messageId: mark.messageId,
+                at: mark.at,
+              })))
+              mainLog.info('[interrupted-sessions] backfilled app-quit markers', {
+                recorded: interruptedRecords.length,
+                marked: marked.length,
+              })
+            }
+          } catch (error) {
+            mainLog.error('[interrupted-sessions] startup backfill failed:', error)
+          }
+        },
         initModelRefreshService: () => initModelRefreshService(async (slug: string) => {
           const { getCredentialManager } = await import('@polo-ai/shared/credentials')
           const manager = getCredentialManager()
@@ -1369,6 +1420,16 @@ app.whenReady().then(async () => {
           token: instance.token,
           tlsRejectUnauthorized: !tls,
         })
+      })
+
+      // POO-469 m3: macOS system shutdown/reboot fires before-quit with the
+      // tasks still up — the confirmation dialog must not block the OS power
+      // off (it may be unanswerable while the UI is going down). 'shutdown'
+      // lands BEFORE that before-quit pass: flipping the one-shot marker here
+      // lets the gate through without prompting.
+      powerMonitor.on('shutdown', () => {
+        markQuitAutoConfirmed()
+        mainLog.info('[quit-confirm] system shutdown detected; quit confirmation bypassed')
       })
 
       // -----------------------------------------------------------------------
@@ -1796,19 +1857,8 @@ app.whenReady().then(async () => {
 
   // macOS: Re-create window when dock icon is clicked
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0 && windowManager) {
-      // Open first workspace or last focused
-      const workspaces = getWorkspaces()
-      if (workspaces.length > 0) {
-        const savedState = loadWindowState()
-        const wsId = savedState?.lastFocusedWorkspaceId || workspaces[0].id
-        // Verify workspace still exists
-        if (workspaces.some(ws => ws.id === wsId)) {
-          windowManager.createWindow({ workspaceId: wsId })
-        } else {
-          windowManager.createWindow({ workspaceId: workspaces[0].id })
-        }
-      }
+    if (BrowserWindow.getAllWindows().length === 0) {
+      recreateMainWindowFromSavedState()
     }
   })
 })
@@ -1822,6 +1872,55 @@ app.on('window-all-closed', () => {
 })
 
 const beforeQuitCleanup = new BeforeQuitCleanupCoordinator()
+
+// POO-450 (U13): the handler deps the before-quit journal drain runs with —
+// captured when createHandlerDeps builds them (the only place they exist
+// before the RPC server takes ownership). Null until bootstrap completes.
+let fileEditPublishDeps: HandlerDeps | null = null
+
+/**
+ * POO-469 B1: rebuild the main window from the saved window state (last
+ * focused workspace, else the first one). Shared by the macOS 'activate'
+ * handler and the quit-confirm zero-window recovery: on Windows/Linux the
+ * last-window close IS the quit request, so a cancelled quit-confirm leaves
+ * zero windows — without a rebuild the app lingers as a headless zombie.
+ * No-op when the window manager is not ready or no workspace exists.
+ * Review minor-1: a headless runtime (POO_AI_HEADLESS) must never grow a GUI
+ * window — every caller ('activate', second-instance, quit-confirm recovery)
+ * funnels through here, so the guard lives at the top.
+ */
+function recreateMainWindowFromSavedState(): void {
+  if (process.env.POLO_AI_HEADLESS) return  // headless runtime never builds GUI windows
+  if (!windowManager) return
+  // Open first workspace or last focused
+  const workspaces = getWorkspaces()
+  if (workspaces.length === 0) return
+  const savedState = loadWindowState()
+  const wsId = savedState?.lastFocusedWorkspaceId || workspaces[0].id
+  // Verify workspace still exists
+  if (workspaces.some(ws => ws.id === wsId)) {
+    windowManager.createWindow({ workspaceId: wsId })
+  } else {
+    windowManager.createWindow({ workspaceId: workspaces[0].id })
+  }
+}
+
+/**
+ * POO-469 review minor-3: recover the zero-window state after a cancelled
+ * quit that leaves the app ALIVE — the quit-cancelled dialog's「继续使用」
+ * choice and the cleanup-chain failure catch both funnel here (the quit-confirm
+ * cancel branch already does the same via its deps). Windows/Linux treat the
+ * last-window close AS the quit request, so "confirmed quit → cleanup failed
+ * → keep using the app" leaves ZERO windows; without this rebuild the app
+ * lingers as a headless zombie. macOS deliberately runs windowless (dock
+ * 'activate' reopens), so it never rebuilds — same decision as the quit-confirm
+ * cancel branch (shouldRecreateWindowAfterQuitCancel).
+ */
+function recreateMainWindowAfterQuitCancelled(): void {
+  if (!shouldRecreateWindowAfterQuitCancel(process.platform, BrowserWindow.getAllWindows().length)) return
+  mainLog.info('[quit-confirm] app alive with zero windows after cancelled quit; recreating main window')
+  recreateMainWindowFromSavedState()
+}
 
 /**
  * Capture the current multi-window state and persist it to disk.
@@ -1854,6 +1953,24 @@ app.on('will-quit', () => {
 })
 app.on('before-quit', (event) => {
   if (beforeQuitCleanup.isExitAllowed()) return
+  // POO-469 (Q4A): quitting with tasks still running requires explicit
+  // confirmation listing the running count (cross-project — every quit path
+  // funnels through before-quit). Consumed events are prevented here; a
+  // confirmed quit re-enters app.quit() with the one-shot flag set, and an
+  // update install keeps electron-updater's own quit flow ungated.
+  if (interceptQuitForRunningSessions({
+    getRunningSessions: () => sessionManager?.getActiveSessionsInfo() ?? [],
+    isUpdateInProgress: isUpdating,
+    preventQuit: () => event.preventDefault(),
+    quitNow: () => app.quit(),
+    platform: process.platform,
+    getWindowCount: () => BrowserWindow.getAllWindows().length,
+    recreateMainWindow: () => recreateMainWindowFromSavedState(),
+    logger: {
+      info: message => mainLog.info(message),
+      error: (message, error) => mainLog.error(message, error),
+    },
+  })) return
   // POO-438: kill the prewarmed assistant subprocess on every quit path —
   // synchronous, cannot cancel the quit, and must run before the
   // sessionManager-less early return below.
@@ -1867,6 +1984,24 @@ app.on('before-quit', (event) => {
   const attempt = beforeQuitCleanup.begin(event, async () => {
     // Ensure Cmd+Q/app quit bypasses layered window close interception (Cmd+W behavior).
     windowManager?.setAppQuitting(true)
+
+    // POO-450 (U13 退出冲洗): drain the pending-upload journal — bounded at
+    // 3s. The renderers' pagehide flush enqueues (and may finish) their own
+    // publishes; this covers journaled entries (network-failed uploads, a
+    // quit that cut a renderer flush short). Never cancels the quit — the
+    // journal's 启动补传 retries whatever is left.
+    if (fileEditPublishDeps) {
+      try {
+        const { flushPendingUploadsBeforeQuit } = await import('@polo-ai/server-core/file-edit/project-sync')
+        const drained = await flushPendingUploadsBeforeQuit({
+          deps: fileEditPublishDeps,
+          ctx: { clientId: 'main-before-quit', workspaceId: null, webContentsId: null },
+        }, 3_000)
+        mainLog.info('[file-edit] before-quit journal drain', drained)
+      } catch (error) {
+        mainLog.warn('[file-edit] before-quit journal drain failed:', error)
+      }
+    }
 
     if (windowManager) {
       const windows = windowManager.getWindowStates()
@@ -1898,9 +2033,19 @@ app.on('before-quit', (event) => {
       if (!canQuit) {
         windowManager?.setAppQuitting(false)
         mainLog.error('Quit cancelled because local app runtimes were not fully stopped')
+        // POO-469 m1: the「重试退出」path keeps the quit-confirm one-shot flag
+        // (the user already confirmed THIS quit — the re-entered app.quit()
+        // must not pop the confirmation a second time). The flag resets only
+        // when the user picks「继续使用」below.
         handleQuitCancellation('local-app-runtime', {
           info: message => mainLog.info(message),
           error: (message, error) => mainLog.error(message, error),
+        }, undefined, () => {
+          resetQuitConfirmation()
+          // Review minor-3: the user is back in control — on Win/Linux the
+          // quit may have closed the last window; rebuild instead of leaving
+          // the app alive with zero windows.
+          recreateMainWindowAfterQuitCancelled()
         })
         return false
       }
@@ -1909,9 +2054,15 @@ app.on('before-quit', (event) => {
     if (!await shutdownCliManagedBrokers()) {
       windowManager?.setAppQuitting(false)
       mainLog.error('Quit cancelled because managed CLI runtimes were not fully stopped')
+      // POO-469 m1: see the local-app-runtime branch — keep the confirmation
+      // marker for the retry, reset it on「继续使用」.
       handleQuitCancellation('cli-managed-broker', {
         info: message => mainLog.info(message),
         error: (message, error) => mainLog.error(message, error),
+      }, undefined, () => {
+        resetQuitConfirmation()
+        // Review minor-3: see the local-app-runtime branch.
+        recreateMainWindowAfterQuitCancelled()
       })
       return false
     }
@@ -1928,6 +2079,20 @@ app.on('before-quit', (event) => {
 
     // Flush all pending session writes before quitting
     if (sessionManager) {
+      // POO-469: snapshot the sessions still processing at quit time BEFORE
+      // the flush tears everything down — the next launch turns them into
+      // 「上次没跑完」 markers (and POO-467 bell metadata). Unconfirmed quits
+      // never reach this cleanup; update installs intentionally record too
+      // (they kill running tasks just the same). Overwrites any stale record.
+      recordInterruptedSessions(
+        sessionManager.getActiveSessionsInfo()
+          .filter(info => info.status === 'processing')
+          .map(info => ({
+            sessionId: info.sessionId,
+            workspaceId: info.workspaceId,
+            at: Date.now(),
+          })),
+      )
       try {
         await sessionManager.flushAllSessions()
         mainLog.info('Flushed all pending session writes')
@@ -1997,6 +2162,14 @@ app.on('before-quit', (event) => {
     }
   }).catch((error) => {
     windowManager?.setAppQuitting(false)
+    // POO-469 m1/m5: the cleanup chain failed WITHOUT reaching the
+    // quit-cancelled dialog — no retry is in flight, so the next quit must
+    // confirm again (same「继续使用」semantics; the retry path above is the
+    // contrast case and keeps the marker).
+    resetQuitConfirmation()
+    // Review minor-3: same「继续使用」semantics — a Win/Linux quit in flight
+    // may have closed the last window; don't linger as a zero-window zombie.
+    recreateMainWindowAfterQuitCancelled()
     mainLog.error('Quit preparation failed:', error)
   })
 })
@@ -2031,6 +2204,9 @@ process.on('SIGTERM', () => {
     return
   }
   mainLog.info('SIGTERM received, quitting gracefully')
+  // POO-469：SIGTERM 是外部停机（DMG 安装器停旧实例/系统关停），无人应答确认框——
+  // 自动放行（一次性标记，被 gate 读取即消费），清理链照跑、被掐断会话照写记录。
+  markQuitAutoConfirmed()
   setTimeout(() => {
     mainLog.warn('SIGTERM graceful quit did not settle within 4s, forcing exit', {
       reason: 'sigterm_grace_timeout',

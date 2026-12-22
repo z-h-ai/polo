@@ -2,13 +2,34 @@ import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { XIcon } from "lucide-react"
 
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from "@polo-ai/ui/context"
 import { cn } from "@/lib/utils"
 import { useTranslation } from "react-i18next"
 
+/**
+ * POO-449 U2: the DIALOG family registers its one open body layer at the
+ * wrapper root — every controlled usage in the app (`open` + `onOpenChange`,
+ * no `defaultOpen` anywhere) becomes owner-dismissable without touching the
+ * call sites. Uncontrolled usages (`open === undefined`) cannot be closed
+ * externally and stay unregistered, same as before.
+ */
 function Dialog({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Root>) {
-  return <DialogPrimitive.Root data-slot="dialog" {...props} />
+  useRegisterBodyLayer(open === true, () => onOpenChange?.(false), "Dialog")
+  return (
+    <DialogPrimitive.Root
+      data-slot="dialog"
+      open={open}
+      onOpenChange={onOpenChange}
+      {...props}
+    />
+  )
 }
 
 function DialogTrigger({

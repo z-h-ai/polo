@@ -25,6 +25,7 @@
     "./ui/select": "./src/components/ui/Select.tsx",
     "./ui/option-select": "./src/components/ui/OptionSelect.tsx",
     "./ui/checkbox": "./src/components/ui/Checkbox.tsx",
+    "./file-editor": "./src/components/file-editor/index.ts",
     "./tiptap": "./src/tiptap.ts"
   },
   "dependencies": {
@@ -67,6 +68,7 @@
     "tailwind-merge": ">=2.0.0",
     "tailwindcss": ">=4.0.0",
     "react-pdf": ">=10.0.0",
+    "sonner": ">=2.0.0",
     "i18next": ">=26.0.0",
     "react-i18next": ">=17.0.0",
     "vaul": ">=1.0.0",
@@ -86,6 +88,9 @@
       "optional": true
     },
     "vaul": {
+      "optional": true
+    },
+    "sonner": {
       "optional": true
     }
   }

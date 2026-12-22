@@ -73,15 +73,34 @@ mock.module('@polo-ai/ui', async () => {
   const TooltipTrigger = ({ children }: { children?: unknown }) => children ?? null
   const TooltipContent = ({ children }: { children?: unknown }) => children ?? null
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: ({ children }: { children?: unknown }) => children ?? null,
+    // U9/F1 stub completion: FilePreviewPane's barrel imports the shared
+    // change-highlight helpers (no-op here — these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     CodeBlock: () => null,
     FullscreenOverlayBaseHeader: () => null,
     CodePreviewOverlay: () => null,
     ImagePreviewOverlay: () => null,
     JSONPreviewOverlay: () => null,
     PDFPreviewOverlay: () => null,
+    // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+    PdfPagedViewer: () => null,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     Tooltip,
     TooltipTrigger,

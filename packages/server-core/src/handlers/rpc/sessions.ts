@@ -224,6 +224,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET,
   RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY,
   RPC_CHANNELS.sessions.MARK_ALL_READ,
+  // POO-467: bell panel aggregate + seen-ledger write + push channel.
+  RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER,
+  RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN,
   RPC_CHANNELS.sessions.CREATE,
   // POO-438: best-effort prewarm of the managed-desktop assistant subprocess.
   RPC_CHANNELS.sessions.PREWARM_AGENT,
@@ -359,6 +362,56 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       accountId: summaryScopeToken.accountId,
       productSpaceId: summaryScopeToken.productSpaceId,
     })
+  })
+
+  // POO-467: the bell panel aggregate — needs / fresh / seen / running for
+  // the complete trusted scope. Same scope CAS discipline as the unread
+  // summary: an in-flight account transition discloses nothing.
+  server.handle(RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER, async () => {
+    const ncScopeToken = captureTrustedScopeToken()
+    try {
+      await sessionManager.waitForInit()
+    } catch (error) {
+      log.error('GET_NOTIFICATION_CENTER continuing after initialization failure:', error)
+    }
+    if (
+      !ncScopeToken
+      || isAccountTransitionInProgress()
+      || getAccountTransitionEpoch() !== ncScopeToken.transitionEpoch
+      || getTrustedAccountGeneration() !== ncScopeToken.accountGeneration
+      || getRuntimeFenceGeneration() !== ncScopeToken.fenceGeneration
+      || !getRuntimeActiveProductSpaceScope()
+    ) {
+      return { needs: [], fresh: [], seen: [], runningCount: 0 }
+    }
+    return sessionManager.getNotificationCenter({
+      accountId: ncScopeToken.accountId,
+      productSpaceId: ncScopeToken.productSpaceId,
+    })
+  })
+
+  // POO-467: mark sessions seen (panel eye rule / row click / 全部已读).
+  // POO-467 (m6 review): bound to the ACCOUNT+SPACE aggregate scope — the
+  // SAME fence the bell aggregate reads. The panel is all-workspace (one bell
+  // counts every project), so a workspace-narrowed write left rows from
+  // another window's workspace visible but unmarkable (可见但标不掉).
+  server.handle(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN, async (
+    ctx,
+    sessionIds: string[],
+  ) => {
+    if (!Array.isArray(sessionIds)) return { marked: [] }
+    const seenScopeToken = captureTrustedScopeToken()
+    if (
+      !seenScopeToken
+      || isAccountTransitionInProgress()
+      || getAccountTransitionEpoch() !== seenScopeToken.transitionEpoch
+      || getTrustedAccountGeneration() !== seenScopeToken.accountGeneration
+      || getRuntimeFenceGeneration() !== seenScopeToken.fenceGeneration
+      || !getRuntimeActiveProductSpaceScope()
+    ) {
+      return { marked: [] }
+    }
+    return sessionManager.markNotificationsSeen(sessionIds, seenScopeToken)
   })
 
   server.handle(RPC_CHANNELS.sessions.MARK_ALL_READ, async (ctx, workspaceId: string, options?: { projectId?: string }) => {
@@ -856,11 +909,18 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
             )
           }
           // This server-owned client binding is the authority used by
-          // session-scoped mutations such as Creator Skill installation.
+          // session-scoped mutations such as Creator Skill installation. In
+          // the token ownership model the registration always takes effect
+          // (the shell owns the token), so the binding follows it directly.
           bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
         }
         // Track which session user is actively viewing (shell-owned token
         // registration, for unread state machine + viewing-leave ownership).
+        // POO-467 merge note: main's generation/epoch fences were the CAS of
+        // its per-workspace single binding; the token model supersedes them —
+        // each view's registration carries its own fresh token and the CAS
+        // clear resolves per-token, so a stale set cannot resurrect a
+        // cleared binding (same-view events are ordered per client).
         return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, command.token)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
@@ -927,6 +987,13 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.goalResume(sessionId)
       case 'goalEnd':
         return sessionManager.goalEnd(sessionId)
+      // POO-467 (A5): `clearActiveViewing` never reaches this switch — the
+      // token-CAS early intercept above handles it BEFORE the session-scope
+      // assertion (P1-3: the session may legitimately have been deleted while
+      // its view stayed registered), which also narrows the command union here.
+      // The A5 clear semantics live in that intercept (per-token CAS — a newer
+      // binding is never clobbered, read-state only, safe offline) and in the
+      // server-side clearActiveViewingSessionFor.
       default: {
         const _exhaustive: never = command
         throw new Error(`Unknown session command: ${JSON.stringify(command)}`)

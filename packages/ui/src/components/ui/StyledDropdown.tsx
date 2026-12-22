@@ -15,6 +15,7 @@ import * as React from 'react'
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
 import { ChevronRightIcon } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 
 const SUPPORTED_HOVER_PREFIXES = ['bg-', 'text-', 'border-', 'ring-', 'opacity-']
 
@@ -47,8 +48,48 @@ export function mirrorHoverToOpenStateClasses(className?: string): string | unde
   return cn(...mirrored, className)
 }
 
-// Re-export raw primitives that need no styling
-const DropdownMenu = DropdownMenuPrimitive.Root
+/**
+ * Re-export raw primitives that need no styling.
+ *
+ * POO-449 U2 + review P1-1: the ROOT alias is a function wrapper so EVERY
+ * usage registers its one body layer into the nearest scope. Controlled
+ * callers keep their exact contract — the owner's dismiss runs
+ * `onOpenChange(false)`, the same call a user Esc produces. Uncontrolled
+ * callers (TurnCard, AcceptPlanDropdown,
+ * TableExportDropdown, MarkdownDatatableBlock, ItemNavigator) are covered by
+ * an OPEN MIRROR the wrapper keeps from `onOpenChange`; the owner's dismiss
+ * mirrors false AND remounts the root via a key nonce, so the open portal
+ * unmounts in the same commit (the FileLinkContextMenu pattern). Normal
+ * interactions never touch the nonce — outside-click / Esc / item-select
+ * behavior is unchanged.
+ */
+function DropdownMenu(props: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
+  const { open, onOpenChange, ...rest } = props
+  const [mirrorOpen, setMirrorOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  const isControlled = open !== undefined
+  const isOpen = isControlled ? open === true : mirrorOpen
+  useRegisterBodyLayer(isOpen, () => {
+    if (isControlled) {
+      onOpenChange?.(false)
+    } else {
+      setMirrorOpen(false)
+      setCloseNonce((nonce) => nonce + 1)
+    }
+  }, 'StyledDropdownMenu')
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    if (!isControlled) setMirrorOpen(next)
+    onOpenChange?.(next)
+  }, [isControlled, onOpenChange])
+  return (
+    <DropdownMenuPrimitive.Root
+      key={closeNonce}
+      open={isControlled ? open : mirrorOpen}
+      onOpenChange={handleOpenChange}
+      {...rest}
+    />
+  )
+}
 const DropdownMenuSub = DropdownMenuPrimitive.Sub
 
 interface DropdownMenuTriggerProps extends React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger> {

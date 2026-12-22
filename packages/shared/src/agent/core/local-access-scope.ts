@@ -2485,18 +2485,33 @@ function allowResult(): LocalAccessResult {
  * Classify a single path (as a non-recursive read/write target).
  * Relative paths are resolved against the context bases.
  */
+function classifySinglePathInner(path: string, ctx?: LocalAccessScopeContext): LocalAccessResult {
+  if (!path || typeof path !== 'string') return allowResult();
+  const bases = computeBases(ctx, []);
+  const target = classifyResolved(path, ctx, bases, { recursive: false, copyLike: false });
+  if (!target) return allowResult();
+  return aggregateTargets([target]);
+}
+
 export function classifySinglePath(path: string, ctx?: LocalAccessScopeContext): LocalAccessResult {
   try {
-    if (!path || typeof path !== 'string') return allowResult();
-    const bases = computeBases(ctx, []);
-    const target = classifyResolved(path, ctx, bases, { recursive: false, copyLike: false });
-    if (!target) return allowResult();
-    return aggregateTargets([target]);
+    return classifySinglePathInner(path, ctx);
   } catch (error) {
     debug('[LocalAccessScope] fail-open (single path):', error);
     ctx?.onDebug?.(`local-access-scope fail-open (single path): ${String(error)}`);
     return allowResult();
   }
+}
+
+/**
+ * POO-450 review P1-1: the WRITE-side entry. Identical classification to
+ * {@link classifySinglePath}, but an internal classifier error THROWS
+ * instead of answering the fail-open `allow` — the write scope guard
+ * (server-core write-scope.ts) catches it and answers `blocked`, so a
+ * broken classifier can never open a write path.
+ */
+export function classifySinglePathStrict(path: string, ctx?: LocalAccessScopeContext): LocalAccessResult {
+  return classifySinglePathInner(path, ctx);
 }
 
 /** Final-result severity (POO-425 H2② merging); personal folders rank lowest. */

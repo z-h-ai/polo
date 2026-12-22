@@ -162,6 +162,9 @@ const layout = await import('../../../../../../../packages/ui/src/lib/layout')
 // ChatDisplay pulls the composer's boundary in, so the mock must carry the
 // two helpers (real ones — LazyBoundary only depends on react/react-i18next/cn).
 const lazyBoundary = await import('../../../../../../../packages/ui/src/components/lazy/LazyBoundary')
+// v0.88.0 合并：第三例懒加载的 ProjectFileLibrary → ProjectFileViewer 从桶里
+// 引文件分类导出——桩缺了就在 case 内炸 SyntaxError（整桶替换的代价）。
+const fileClassification = await import('../../../../../../../packages/ui/src/lib/file-classification')
 
 mock.module('@polo-ai/ui', () => ({
   ...turnUtils,
@@ -169,6 +172,9 @@ mock.module('@polo-ai/ui', () => ({
   TurnCard: RealTurnCard,
   loadChunkWithFreshUrl: lazyBoundary.loadChunkWithFreshUrl,
   pickChunkExport: lazyBoundary.pickChunkExport,
+  classifyFile: fileClassification.classifyFile,
+  isPreviewableFileName: fileClassification.isPreviewableFileName,
+  legacyOfficeKind: fileClassification.legacyOfficeKind,
   UserMessageBubble: ({ content }: any) => h('div', null, content),
   asRecord: (v: any) => v && typeof v === 'object' ? v : undefined,
   Spinner: noop, parseReadResult: noop, parseBashResult: noop, parseGrepResult: noop,

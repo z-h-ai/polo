@@ -1,6 +1,6 @@
 // GENERATED FILE — do not edit by hand.
 // Source of truth: polo-admin `src/lib/project-context/contracts.ts`.
-// Contract: poo261-contract-r1 · source sha256: 1db69ce4ff68f713025547e23573e53927aa960ea3a40c662ac4b1f59bcd4278
+// Contract: poo261-contract-r1 · source sha256: 9dfadf3903f1b8dec649b1644fd0fb0e6b79b96cd41b93cc0c680ea63f6eee9a
 // Regenerate: `tsx scripts/export-project-context-contract.ts <this-file>` (polo-admin repo);
 // `--check` verifies no drift between the two repos.
 import { z } from 'zod'
@@ -63,6 +63,10 @@ export const PC_ERROR_CODES = [
   "pc_upload_failed",
   "pc_content_not_indexed",
   "pc_trash_expired",
+  // POL-403 edit lease: acquire/renew ran into ANOTHER member's still-valid
+  // marker (or a release was attempted on one). 409; details.editLease
+  // carries the current valid holder.
+  "pc_edit_lease_held",
   // Client-side transport codes (adjudication D7): an unreachable admin and
   // a signed-out member are distinct, actionable states.
   "pc_service_unavailable",
@@ -205,6 +209,15 @@ export const PC_DOWNLOAD_TTL_DEFAULT_SECONDS = 60;
 export const PC_DOWNLOAD_TTL_MAX_SECONDS = 300;
 /** Upload PUT grants: default 10 minutes (D3.1.6). */
 export const PC_UPLOAD_GRANT_TTL_SECONDS = 600;
+/** POL-403 edit lease: one "editing" marker stays valid this long after its
+ * last acquire/renew, then reads (and conflicts) as absent — a holder who
+ * walks away never locks the file permanently. Server-side validity is the
+ * single `expiresAt > now` comparison; this constant only sizes it. */
+export const PC_EDIT_LEASE_TTL_SECONDS = 300;
+/** POL-403 edit lease: the advised client renew cadence so an active editing
+ * session never lapses. Advisory only — the server enforces no rate limit
+ * and accepts a renew at any cadence. */
+export const PC_EDIT_LEASE_RENEW_INTERVAL_SECONDS = 30;
 
 /* ------------------------------------------------------------------ */
 /* Primitives                                                          */
@@ -320,6 +333,45 @@ export const PcVersionDtoSchema = z
   .strict();
 export type PcVersionDto = z.output<typeof PcVersionDtoSchema>;
 
+/* ------------------------------------------------------------------ */
+/* POL-403: the asset edit lease ("正在编辑" marker)                    */
+/* ------------------------------------------------------------------ */
+
+/** POL-403: who is editing one asset right now, on which device, until when.
+ * One asset holds at most ONE valid marker (the lease table's primary key IS
+ * the asset id); validity is the server-side `expiresAt > now` comparison.
+ * `holderDisplayName`/`holderDeviceName` resolve at read time and stay
+ * nullable — a removed account or a header-less client never breaks the
+ * shape. The device ID is audit-only and never rides the wire. */
+export const PcEditLeaseDtoSchema = z
+  .object({
+    holderUserId: z.string(),
+    holderDisplayName: z.string().nullable(),
+    holderDeviceName: z.string().max(160).nullable(),
+    acquiredAt: z.string(),
+    expiresAt: z.string(),
+  })
+  .strict();
+export type PcEditLeaseDto = z.output<typeof PcEditLeaseDtoSchema>;
+
+/** POL-403 acquire / renew answer. */
+export const PcEditLeaseResponseSchema = z
+  .object({
+    lease: PcEditLeaseDtoSchema,
+  })
+  .strict();
+export type PcEditLeaseResponse = z.output<typeof PcEditLeaseResponseSchema>;
+
+/** POL-403 release answer. Idempotent: releasing nothing (or an already
+ * expired marker) is a success with `released: false`, so a network retry
+ * gets the same shape. */
+export const PcEditLeaseReleaseResponseSchema = z
+  .object({
+    released: z.boolean(),
+  })
+  .strict();
+export type PcEditLeaseReleaseResponse = z.output<typeof PcEditLeaseReleaseResponseSchema>;
+
 export const PcAssetDtoSchema = z
   .object({
     id: z.string(),
@@ -348,6 +400,12 @@ export const PcAssetDtoSchema = z
     trashExpiresAt: z.string().nullable(),
     deletedById: z.string().nullable(),
     current: PcVersionDtoSchema,
+    /** POL-403: present ONLY when the request asked (`includeEditLease=true`)
+     * — the frozen old shape must stay byte-compatible (a v0.43.x-era strict
+     * parser rejects both a new key and an undefined-valued key, so servers
+     * omit the key entirely unless the parameter rode the request). Null =
+     * no valid marker (none, expired, or a non-active asset). */
+    editLease: PcEditLeaseDtoSchema.nullable().optional(),
   })
   .strict();
 export type PcAssetDto = z.output<typeof PcAssetDtoSchema>;
@@ -365,6 +423,10 @@ export const PcAssetListRequestQuerySchema = z
     /** Current-version content state filter, applied server-side before
      * pagination (see PC_LIST_PROCESSING_FILTERS). */
     processing: z.enum(PC_LIST_PROCESSING_FILTERS).optional(),
+    /** POL-403: `"true"` attaches each asset's edit lease (`editLease`, null
+     * when none is valid). Only the exact string `"true"` triggers — every
+     * other value and absence keep the frozen old shape key-for-key. */
+    includeEditLease: z.enum(["true", "false"]).optional(),
     q: z.string().max(PC_QUERY_MAX_CHARS).optional(),
     limit: z.coerce.number().int().min(1).max(PC_LIST_LIMIT_MAX).default(PC_LIST_LIMIT_DEFAULT),
     cursor: z.string().max(256).optional(),
@@ -968,6 +1030,9 @@ export const PcErrorEnvelopeSchema = z
         currentRevision: z.number().int().min(1).optional(),
         /** Present on pc_content_not_indexed / processing-bound failures. */
         processing: z.enum(PC_PROCESSING_STATES).optional(),
+        /** POL-403: present ONLY on pc_edit_lease_held — the current valid
+         * holder that blocked the acquire/renew/release. */
+        editLease: PcEditLeaseDtoSchema.optional(),
       })
       .strict()
       .optional(),

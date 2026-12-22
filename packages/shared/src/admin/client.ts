@@ -71,6 +71,9 @@ import {
   PcDeleteEntryInputSchema,
   PcDigestResponseSchema,
   PcDownloadResponseSchema,
+  PcEditLeaseDtoSchema,
+  PcEditLeaseReleaseResponseSchema,
+  PcEditLeaseResponseSchema,
   PcEntryMutationResponseSchema,
   PcEntryRevisionInputSchema,
   PcEntryVersionResponseSchema,
@@ -102,6 +105,9 @@ import {
   type PcDeleteEntryInput,
   type PcDigestResponse,
   type PcDownloadResponse,
+  type PcEditLeaseDto,
+  type PcEditLeaseReleaseResponse,
+  type PcEditLeaseResponse,
   type PcEntryMutationResponse,
   type PcEntryRevisionInput,
   type PcEntryVersionResponse,
@@ -1027,6 +1033,16 @@ function readAssistantPreparationRejection(value: unknown): AssistantPreparation
  */
 function readAssistantSettlementAcknowledgement(value: unknown): z.infer<typeof AdminAssistantSettlementResponseSchema> | undefined {
   const result = AdminAssistantSettlementResponseSchema.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
+/**
+ * POO-450 U3 (POL-403): validate the current valid holder a
+ * `pc_edit_lease_held` 409 names. Anything off-contract is dropped — the
+ * caller must never learn a foreign identity from an error body.
+ */
+function readEditLeaseHolder(value: unknown): PcEditLeaseDto | undefined {
+  const result = PcEditLeaseDtoSchema.safeParse(value);
   return result.success ? result.data : undefined;
 }
 
@@ -2732,18 +2748,77 @@ export class AdminClient {
     return this.readSuccessResponse(response, PcCompleteUploadResponseSchema);
   }
 
-  /** GET /api/project-context/{id}/assets/{assetId} — authoritative asset detail. */
+  /** GET /api/project-context/{id}/assets/{assetId} — authoritative asset detail.
+   * POO-450 U3 (POL-403): `options.includeEditLease` rides the optional query
+   * parameter that flips the admin to the `editLease`-augmented asset shape.
+   * Without it the request carries NO such parameter and the frozen old shape
+   * is untouched (PEL-08): the response schema is strict and accepts both
+   * (the key is absent on an old admin, present-or-null on a new one). */
   async getProjectContextAsset(
     accessToken: string,
     productSpaceId: string,
     projectId: string,
     assetId: string,
+    options?: { includeEditLease?: boolean },
   ): Promise<PcMutationResponse> {
+    const leaseQuery = options?.includeEditLease ? AdminClient.projectContextQuery({ includeEditLease: 'true' }) : '';
     const response = await this.request<unknown>(
-      this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}`, projectId),
+      this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}${leaseQuery}`, projectId),
       { method: 'GET', accessToken },
     );
     return this.readSuccessResponse(response, PcMutationResponseSchema);
+  }
+
+  /* POO-450 U3 (POL-403): the asset edit lease ("正在编辑" marker) commands.
+   * All three declare the device identity headers (POO-314 pair) so the
+   * admin's audit can name the device that holds / renewed / released the
+   * marker; the identity itself never rides the wire DTO. Responses parse
+   * through the GENERATED contract schemas — a 409 refusal surfaces as an
+   * AdminError whose `details.editLease` carries the valid holder. */
+
+  /** POST /api/project-context/{id}/assets/{assetId}/edit-lease — acquire the
+   * marker (same member on another device transfers + renews it). */
+  async acquireProjectContextEditLease(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    assetId: string,
+  ): Promise<PcEditLeaseResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}/edit-lease`, projectId),
+      { method: 'POST', accessToken, body: {}, headers: buildAdminDeviceIdentityHeaders() },
+    );
+    return this.readSuccessResponse(response, PcEditLeaseResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/assets/{assetId}/edit-lease/renew — extend
+   * the marker (an expired-or-missing one is re-acquired by the admin). */
+  async renewProjectContextEditLease(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    assetId: string,
+  ): Promise<PcEditLeaseResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}/edit-lease/renew`, projectId),
+      { method: 'POST', accessToken, body: {}, headers: buildAdminDeviceIdentityHeaders() },
+    );
+    return this.readSuccessResponse(response, PcEditLeaseResponseSchema);
+  }
+
+  /** DELETE /api/project-context/{id}/assets/{assetId}/edit-lease — release the
+   * marker; idempotent (`released: false` when nothing of ours was held). */
+  async releaseProjectContextEditLease(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    assetId: string,
+  ): Promise<PcEditLeaseReleaseResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}/edit-lease`, projectId),
+      { method: 'DELETE', accessToken, body: {}, headers: buildAdminDeviceIdentityHeaders() },
+    );
+    return this.readSuccessResponse(response, PcEditLeaseReleaseResponseSchema);
   }
 
   /** PATCH /api/project-context/{id}/assets/{assetId} — revision-guarded metadata mutation. */
@@ -4649,6 +4724,7 @@ export class AdminClient {
     window?: SupportReportRateLimitWindow;
     assistantPreparation?: AssistantPreparationRejection;
     assistantSettlement?: AssistantSettlementAcknowledgement;
+    editLease?: PcEditLeaseDto;
   } | undefined {
     if (!data || typeof data !== 'object') return undefined;
     const record = data as Record<string, unknown>;
@@ -4685,12 +4761,18 @@ export class AdminClient {
     const assistantSettlement = settlement === undefined
       ? undefined
       : readAssistantSettlementAcknowledgement(settlement);
-    if (retryAfter === undefined && window === undefined && assistantPreparation === undefined && assistantSettlement === undefined) return undefined;
+    // POO-450 U3 (POL-403): a 409 `pc_edit_lease_held` carries the CURRENT
+    // valid holder in `details.editLease`. Only an annex the contract defines
+    // is kept — an off-shape body is dropped, so the caller learns "someone
+    // holds this" without ever trusting a loose payload about WHO.
+    const editLease = readEditLeaseHolder(nested?.editLease);
+    if (retryAfter === undefined && window === undefined && assistantPreparation === undefined && assistantSettlement === undefined && editLease === undefined) return undefined;
     return {
       ...(retryAfter !== undefined ? { retryAfter } : {}),
       ...(window !== undefined ? { window } : {}),
       ...(assistantPreparation !== undefined ? { assistantPreparation } : {}),
       ...(assistantSettlement !== undefined ? { assistantSettlement } : {}),
+      ...(editLease !== undefined ? { editLease } : {}),
     };
   }
 

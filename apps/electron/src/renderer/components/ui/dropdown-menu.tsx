@@ -2,6 +2,10 @@ import * as React from "react"
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu"
 import { CheckIcon, ChevronRightIcon, CircleIcon } from "lucide-react"
 
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from "@polo-ai/ui/context"
 import { cn } from "@/lib/utils"
 
 const SUPPORTED_HOVER_PREFIXES = ["bg-", "text-", "border-", "ring-", "opacity-"]
@@ -27,10 +31,48 @@ function mirrorHoverToOpenStateClasses(className?: string): string | undefined {
   return cn(...mirrored, className)
 }
 
+/**
+ * POO-449 U2 + review P1-1: the DROPDOWN-MENU family registers at the wrapper
+ * root for BOTH usages. Controlled callers keep their exact contract (the
+ * owner's dismiss runs `onOpenChange(false)`, the same call a user Esc
+ * produces). Uncontrolled callers — the majority of the app — are covered by
+ * an OPEN MIRROR the wrapper itself keeps from `onOpenChange`; the owner's
+ * dismiss mirrors false AND remounts the root via a key nonce, so the open
+ * portal unmounts in the same commit (the FileLinkContextMenu pattern).
+ * Normal interactions never touch the nonce: they only flip the mirror, so
+ * outside-click / Esc / item-select behavior (including the exit animation)
+ * is unchanged.
+ */
 function DropdownMenu({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />
+  const [mirrorOpen, setMirrorOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  const isControlled = open !== undefined
+  const isOpen = isControlled ? open === true : mirrorOpen
+  useRegisterBodyLayer(isOpen, () => {
+    if (isControlled) {
+      onOpenChange?.(false)
+    } else {
+      setMirrorOpen(false)
+      setCloseNonce((nonce) => nonce + 1)
+    }
+  }, "DropdownMenu")
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    if (!isControlled) setMirrorOpen(next)
+    onOpenChange?.(next)
+  }, [isControlled, onOpenChange])
+  return (
+    <DropdownMenuPrimitive.Root
+      key={closeNonce}
+      data-slot="dropdown-menu"
+      open={isControlled ? open : mirrorOpen}
+      onOpenChange={handleOpenChange}
+      {...props}
+    />
+  )
 }
 
 function DropdownMenuPortal({

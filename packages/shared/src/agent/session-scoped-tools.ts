@@ -288,6 +288,14 @@ export interface SessionScopedToolsOptions {
    */
   projectFilesWritable?: boolean;
   /**
+   * POO-450 (U6): register edit_file_at / open_file_in_sidebar ONLY on a turn
+   * the session layer armed for file editing (safe mode never arms; ask mode
+   * only with the named-file authorization; managers-policy members never).
+   * Default false — fail closed. Participates in the cache key so an armed
+   * turn and a bare turn never share a toolset.
+   */
+  allowFileEditAt?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -324,6 +332,8 @@ export function getSessionScopedTools(
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
+  // POO-450 (U6): the file-editor tools' per-turn armed flag (cache key part).
+  const allowFileEditAt = options?.allowFileEditAt ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -333,7 +343,7 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -357,6 +367,10 @@ export function getSessionScopedTools(
       // the callback registry entry the backend registered/merged carries the
       // host-injected factory.
       getProjectContext: () => getSessionScopedToolCallbacks(sessionId)?.getProjectContext?.() ?? null,
+      // POO-450 (U6): same live factory read for the file-edit facade — the
+      // session layer injects it through the callback registry; null/absent
+      // fails the tools closed.
+      getFileEditAt: () => getSessionScopedToolCallbacks(sessionId)?.getFileEditAt?.() ?? null,
       onPlanSubmitted: (planPath: string) => {
         setLastPlanFilePath(sessionId, planPath);
         const callbacks = getSessionScopedToolCallbacks(sessionId);

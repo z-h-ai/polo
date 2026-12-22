@@ -77,6 +77,7 @@ import {
 } from "@polo-ai/ui"
 import { MemoizedAuthRequestCard } from "@/components/chat/AuthRequestCard"
 import { ElementReferenceChips } from "@/components/chat/ElementReferenceChips"
+import { FileSelectionReferenceChips } from "@/components/file-editor/FileSelectionReferenceChips"
 import { ProjectAssetChip } from "@/components/project-context/ProjectAssetChip"
 import { publishGuidedCreateInChat, publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
 import { useProjectCallableSkills } from "@/atoms/projectCallableSkills"
@@ -84,6 +85,7 @@ import { useProjectPrompts } from "@/atoms/projectPrompts"
 import { expandPromptInvocation } from "@/lib/project-prompts"
 import type { ProjectAssetMentionDraft } from "@/atoms/project-context"
 import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
+import type { FileSelectionReference } from "@polo-ai/shared/protocol"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
 import { ChatInputZone, type ChatInputStatusBanner, type StructuredInputState, type StructuredResponse, type PermissionResponse, type AdminApprovalResponse } from "./input"
 import type { RichTextInputHandle } from "@/components/ui/rich-text-input"
@@ -192,6 +194,16 @@ function readMessageProjectAssetRefs(message: Message): ProjectAssetReference[] 
   return (message as { projectAssetRefs?: ProjectAssetReference[] }).projectAssetRefs ?? []
 }
 
+/**
+ * POO-450 (U8): the persisted file-selection snapshots on a user message.
+ * Read structurally for the same reason as the project-asset refs above —
+ * the Message contract field lands with the shared layer, and this read is
+ * correct at runtime either way.
+ */
+function readMessageFileSelectionRefs(message: Message): FileSelectionReference[] {
+  return (message as { fileSelectionReferences?: FileSelectionReference[] }).fileSelectionReferences ?? []
+}
+
 function getTurnKey(turn: Turn): string {
   if (turn.type === 'user') return `user-${turn.message.id}`
   if (turn.type === 'system') return `system-${turn.message.id}`
@@ -201,7 +213,18 @@ function getTurnKey(turn: Turn): string {
 
 interface ChatDisplayProps {
   session: Session | null
-  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
+  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => void
+  /**
+   * POO-467 (B4): the bell deep link's target message. When set (and the
+   * transcript is ready), the display expands the reverse pagination until
+   * the message's turn is visible and scrolls it to center — the same
+   * mechanics as scrollToFollowUpTurn, generalized to ANY turn type (the
+   * bell may target an error row or a user-visible event, not just an
+   * assistant response). `onFocusMessageHandled` fires once consumed (or
+   * given up on) so the caller can clear the one-shot target.
+   */
+  focusMessageId?: string | null
+  onFocusMessageHandled?: () => void
   /** POO-366: the click opts (`relativeToSession` / `rawPath`) ride through to the area opener. */
   onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
@@ -263,6 +286,10 @@ interface ChatDisplayProps {
   elementReferencesValue?: WebElementReference[]
   /** Callback when a draft reference is removed (send clears the rest) */
   onElementReferencesChange?: (references: WebElementReference[]) => void
+  /** POO-450: file-selection reference snapshots queued for this session's composer */
+  fileSelectionRefsValue?: FileSelectionReference[]
+  /** Callback when a draft file-selection reference is removed (send clears the rest) */
+  onFileSelectionRefsChange?: (references: FileSelectionReference[]) => void
   /** POO-196: picked project-asset mentions queued for this session's composer */
   projectAssetRefsValue?: ProjectAssetMentionDraft[]
   /** Callback when a draft project-asset reference is removed (send clears the rest) */
@@ -608,6 +635,8 @@ function ScrollOnMount({
  */
 export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>(function ChatDisplay({
   session,
+  focusMessageId,
+  onFocusMessageHandled,
   onSendMessage,
   onOpenFile,
   onOpenUrl,
@@ -633,6 +662,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onAttachmentsChange,
   elementReferencesValue,
   onElementReferencesChange,
+  fileSelectionRefsValue,
+  onFileSelectionRefsChange,
   projectAssetRefsValue,
   onProjectAssetRefsChange,
   // Sources
@@ -1700,6 +1731,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       // against post-resize geometry instead of stale pre-resize values.
       settledScrollGeometryRef.current = { scrollHeight: viewport.scrollHeight, scrollTop: viewport.scrollTop }
       updateLatestShortcut()
+      // POO-467 E2E BUG-1: while a deep-link target is pending (waiting to
+      // appear or holding its landing), the viewport belongs to the focus
+      // intent — neither bottom-follow may fight it.
+      if (focusHoldRef.current) return
       // Unfocused panels: always scroll to bottom instantly (user isn't reading them)
       if (!isFocusedPanelRef.current) {
         messagesEndRef.current?.scrollIntoView({ behavior: 'instant' })
@@ -1711,6 +1746,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
       // Clear pending scroll and wait for layout to settle
       stickyBottomScrollGate?.schedule(() => {
+        // BUG-1: same deep-link ownership as the observer above (a follow
+        // scheduled before the focus intent armed must not fire past it).
+        if (focusHoldRef.current) return
         // Skip smooth scroll if we just did an instant scroll (session switch/lazy load)
         if (Date.now() < skipSmoothScrollUntilRef.current) return
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -1775,7 +1813,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // (it only contributes the id here, which does not change during streaming),
   // and the remaining deps are individually stable across text deltas, so the
   // inputProps memo below holds through a pure streaming storm.
-  const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => {
+  const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => {
     const session = composerSessionRef.current
     const hasBaseMessage = message.trim().length > 0
     const followUpSection = formatFollowUpSection(pendingFollowUpAnnotations, {
@@ -1797,7 +1835,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
     // Force stick-to-bottom when user sends a message
     isStickToBottomRef.current = true
-    onSendMessage(expandedMessage, attachments, skillSlugs, elementReferences, projectAssetRefs)
+    onSendMessage(expandedMessage, attachments, skillSlugs, elementReferences, projectAssetRefs, fileSelectionReferences)
 
     // Persist sent marker on follow-up annotations so TurnCard can distinguish
     // sent vs pending follow-ups. If user edits a follow-up later, TurnCard
@@ -2093,6 +2131,188 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     return map
   }, [allTurns])
 
+  // POO-467 (B4): the deep-link map covers EVERY turn type — a bell event may
+  // target the transcript's error row (「没跑成」) as well as an assistant
+  // response (「做完了」). First turn wins for duplicate ids.
+  const focusTurnIndexByMessageId = useMemo(() => {
+    const map = new Map<string, number>()
+    allTurns.forEach((turn, index) => {
+      if (turn.type === 'assistant') {
+        const messageId = turn.response?.messageId
+        if (messageId && !map.has(messageId)) map.set(messageId, index)
+        return
+      }
+      const messageId = turn.message?.id
+      if (messageId && !map.has(messageId)) map.set(messageId, index)
+    })
+    return map
+  }, [allTurns])
+
+  // The deep-link scroll: expand the reverse pagination until the target turn
+  // is visible, then scroll it to center (same mechanics as
+  // scrollToFollowUpTurn). The intent is consumed only when the landing has
+  // SURVIVED the surrounding layout churn (POO-467 E2E BUG-1): on a first
+  // open, the loading-spinner exit, async markdown growth and the default
+  // jump-to-latest all scroll the viewport AFTER the focus call ran, which
+  // used to strand the target out of view with the intent already consumed
+  // and nothing left to retry. So the run keeps the intent alive for a hold
+  // window — re-scrolling whenever the target is found out of view — and
+  // consumes exactly once the position held stable. A target that never
+  // materializes (message pruned, foreign session, or simply not rendered
+  // yet) is bounded purely by a time TTL (5 s): while the transcript is still
+  // filling in the run WAITS for the message instead of giving up on a
+  // rebuild count, whose rhythm differs on a first open.
+  const FOCUS_GIVE_UP_TTL_MS = 5000
+  const FOCUS_LANDING_HOLD_MS = 1000
+  // A smooth scrollIntoView is still animating for a few hundred ms — judge
+  // the landing only after the animation had time to settle, or every tick
+  // would re-scroll mid-flight.
+  const FOCUS_LANDING_SETTLE_MS = 450
+  const FOCUS_LANDING_TICK_MS = 200
+  const focusTargetSinceRef = React.useRef<{ id: string; at: number } | null>(null)
+  const focusGiveUpTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const focusLandingRef = React.useRef<{
+    id: string
+    startedAt: number
+    firstLandedAt: number | null
+    lastScrollAt: number
+    timer: ReturnType<typeof setTimeout> | null
+    cancelled: boolean
+  } | null>(null)
+  // True while a deep-link target is pending (waiting to appear, landing, or
+  // holding): the viewport belongs to the focus intent, and the default
+  // bottom-follow (unfocused instant follow and sticky-bottom follow) must
+  // not fight it until the intent is consumed or abandoned.
+  const focusHoldRef = React.useRef(false)
+  useEffect(() => {
+    if (!focusMessageId || !session || messagesLoading) return
+    const releaseHold = () => { focusHoldRef.current = false }
+    const consume = () => {
+      releaseHold()
+      if (focusLandingRef.current?.timer) clearTimeout(focusLandingRef.current.timer)
+      focusLandingRef.current = null
+      onFocusMessageHandled?.()
+    }
+    const turnIndex = focusTurnIndexByMessageId.get(focusMessageId)
+    if (turnIndex == null) {
+      // Target not rendered yet (transcript still loading in, visible window
+      // not expanded to it): keep WAITING — the give-up is time-bounded only.
+      if (focusTargetSinceRef.current?.id !== focusMessageId) {
+        focusTargetSinceRef.current = { id: focusMessageId, at: Date.now() }
+        if (focusGiveUpTimerRef.current) clearTimeout(focusGiveUpTimerRef.current)
+        const armedFor = focusMessageId
+        focusHoldRef.current = true
+        focusGiveUpTimerRef.current = setTimeout(() => {
+          focusGiveUpTimerRef.current = null
+          // Still the SAME unconsumed target after the TTL → abandon it (a
+          // newer target re-armed its own timer and is left alone).
+          if (focusTargetSinceRef.current?.id === armedFor) {
+            focusTargetSinceRef.current = null
+            if (focusLandingRef.current?.id === armedFor) {
+              if (focusLandingRef.current.timer) clearTimeout(focusLandingRef.current.timer)
+              focusLandingRef.current.cancelled = true
+            }
+            releaseHold()
+            onFocusMessageHandled?.()
+          }
+        }, FOCUS_GIVE_UP_TTL_MS)
+      } else if (Date.now() - focusTargetSinceRef.current.at > FOCUS_GIVE_UP_TTL_MS) {
+        focusTargetSinceRef.current = null
+        if (focusGiveUpTimerRef.current) {
+          clearTimeout(focusGiveUpTimerRef.current)
+          focusGiveUpTimerRef.current = null
+        }
+        releaseHold()
+        onFocusMessageHandled?.()
+        return
+      }
+      return
+    }
+    focusTargetSinceRef.current = null
+    if (focusGiveUpTimerRef.current) {
+      clearTimeout(focusGiveUpTimerRef.current)
+      focusGiveUpTimerRef.current = null
+    }
+    // One landing run per target id — the effect re-runs on every transcript
+    // recompute while the intent is armed, and the running loop must not be
+    // restarted (its timers are the hold's memory).
+    if (focusLandingRef.current?.id === focusMessageId) return
+    if (focusLandingRef.current) {
+      focusLandingRef.current.cancelled = true
+      if (focusLandingRef.current.timer) clearTimeout(focusLandingRef.current.timer)
+    }
+    focusHoldRef.current = true
+    const targetTurn = allTurns[turnIndex]
+    if (!targetTurn) return
+    const targetKey = getTurnKey(targetTurn)
+    const run: NonNullable<typeof focusLandingRef.current> = {
+      id: focusMessageId,
+      startedAt: Date.now(),
+      firstLandedAt: null,
+      lastScrollAt: Date.now(),
+      timer: null,
+      cancelled: false,
+    }
+    focusLandingRef.current = run
+
+    const tickLanding = () => {
+      if (run.cancelled || focusLandingRef.current !== run) return
+      const now = Date.now()
+      if (now - run.startedAt > FOCUS_GIVE_UP_TTL_MS) {
+        // TTL expired — abandon quietly; the default bottom behavior resumes.
+        consume()
+        return
+      }
+      const container = turnRefs.current.get(targetKey)
+      if (!container || !container.isConnected) {
+        run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+        return
+      }
+      // In view = the viewport's vertical center falls inside the target's
+      // rect (what block:'center' produces when it fits, and what「定位到那件
+      // 事」means when the turn is taller than the viewport). No measurable
+      // layout (height 0 — test DOM) counts as in view.
+      const viewport = scrollViewportRef.current
+      const vr = viewport?.getBoundingClientRect()
+      const tr = container.getBoundingClientRect()
+      const center = vr ? vr.top + vr.height / 2 : 0
+      const inView = !vr || vr.height === 0 || tr.height === 0
+        || (tr.top <= center && tr.bottom >= center)
+      if (!inView && now - run.lastScrollAt >= FOCUS_LANDING_SETTLE_MS) {
+        container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        run.lastScrollAt = now
+        if (run.firstLandedAt == null) run.firstLandedAt = now
+      }
+      if (run.firstLandedAt == null) {
+        run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+        return
+      }
+      if (now - run.lastScrollAt >= FOCUS_LANDING_HOLD_MS) {
+        // The landing held: consume exactly once.
+        consume()
+        return
+      }
+      run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+    }
+    // First landing scroll NOW — the pre-existing immediate behavior — then
+    // let the tick loop guard it against the layout churn.
+    const ensureVisibleCount = allTurns.length - turnIndex
+    if (ensureVisibleCount > visibleTurnCount) setVisibleTurnCount(ensureVisibleCount)
+    const container = turnRefs.current.get(targetKey)
+    if (container && container.isConnected) {
+      container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      run.firstLandedAt = Date.now()
+    }
+    run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMessageId, session?.id, messagesLoading, focusTurnIndexByMessageId])
+
+  // POO-467 (m2 review): the give-up timer must not outlive the transcript.
+  useEffect(() => () => {
+    if (focusGiveUpTimerRef.current) clearTimeout(focusGiveUpTimerRef.current)
+    if (focusLandingRef.current?.timer) clearTimeout(focusLandingRef.current.timer)
+  }, [])
+
   // POO-421 B2: the follow-up click targets (turn index map, turn list,
   // visible count) are rebuilt per streamed text delta (`allTurns` recomputes
   // from the growing messages array). Mirror them in a ref so both click
@@ -2208,6 +2428,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onAttachmentsChange,
     elementReferencesValue,
     onElementReferencesChange,
+    fileSelectionRefsValue,
+    onFileSelectionRefsChange,
     projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
     onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
     projectAssetMention,
@@ -2281,6 +2503,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onAttachmentsChange,
     elementReferencesValue,
     onElementReferencesChange,
+    fileSelectionRefsValue,
+    onFileSelectionRefsChange,
     isProjectSession,
     projectAssetRefsValue,
     onProjectAssetRefsChange,
@@ -3175,6 +3399,15 @@ function MessageBubble({
             <ElementReferenceChips mode="message" references={message.elementReferences} />
           </div>
         )}
+        {/* POO-450 (U8): point-in-time file-selection snapshots attached at
+            send time (指着说的引用卡 — message state, read-only). Read
+            structurally: the Message contract field lands with the shared
+            layer and older sessions simply carry none. */}
+        {readMessageFileSelectionRefs(message).length > 0 && (
+          <div className="flex justify-end">
+            <FileSelectionReferenceChips mode="message" references={readMessageFileSelectionRefs(message)} />
+          </div>
+        )}
       </div>
     )
   }
@@ -3277,6 +3510,12 @@ function MessageBubble({
     // only when the host wired onRetry AND no user message follows the marker
     // (stale markers mid-history stay inert).
     if (message.statusType === 'response_interrupted' && onRetry) {
+      // POO-469 (N8-A): a marker with interruptReason 'app-quit' was pushed by
+      // the restart backfill for a turn the app quit killed — the affordance
+      // reads 「让它接着做」 (continue last run) instead of the plain resend
+      // label. The retry action itself is unchanged: re-send the last user
+      // message, i.e. continue the interrupted run from that point.
+      const isAppQuitInterrupted = message.interruptReason === 'app-quit'
       return (
         <div className="flex items-center gap-2 px-3 py-1 text-[13px] select-none text-muted-foreground">
           <div className="w-3 h-3 flex items-center justify-center shrink-0">
@@ -3289,7 +3528,7 @@ function MessageBubble({
             data-testid="chat-interrupted-resend"
             className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            {t('chat.resendLastMessage')}
+            {t(isAppQuitInterrupted ? 'chat.continueLastRun' : 'chat.resendLastMessage')}
           </button>
         </div>
       )
@@ -3345,6 +3584,7 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     prev.workspaceId === next.workspaceId &&
     prev.message.elementReferences === next.message.elementReferences &&
     readMessageProjectAssetRefs(prev.message) === readMessageProjectAssetRefs(next.message) &&
+    readMessageFileSelectionRefs(prev.message) === readMessageFileSelectionRefs(next.message) &&
     prev.message.skillMentions === next.message.skillMentions &&
     prev.compactMode === next.compactMode &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&

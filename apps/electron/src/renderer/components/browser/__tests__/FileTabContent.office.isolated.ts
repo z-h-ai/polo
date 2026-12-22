@@ -45,6 +45,9 @@ mock.module('@polo-ai/ui', async () => {
   // POO-304 type table — the REAL pure module (no react-pdf in its graph).
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: passthrough('div'),
     // The real FilePreviewPane (unmocked) also imports these from '@polo-ai/ui'.
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
@@ -52,9 +55,27 @@ mock.module('@polo-ai/ui', async () => {
     ImagePreviewOverlay: passthrough('div'),
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
+    // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
+    // viewer and the viewer-state provider from '@polo-ai/ui'.
+    PdfPagedViewer: passthrough('div'),
+    // POO-450 (U9): FilePreviewPane imports the shared change-highlight
+    // helpers from '@polo-ai/ui' — stubs (these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
+    ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
     isPreviewableFileName: real.isPreviewableFileName,
+    // POO-449 (U10): the legacy converter dispatch keys on the same real pure module.
+    legacyOfficeKind: real.legacyOfficeKind,
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
     OfficePreview: (props: any) => {
       officeEvents.previewProps.push(props)

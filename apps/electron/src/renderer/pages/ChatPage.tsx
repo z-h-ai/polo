@@ -40,6 +40,8 @@ import { useOptionalTabShell } from '@/context/TabShellContext'
 import { ensureSessionMessagesLoadedAtom, forceSessionMessagesReloadAtom, loadedSessionsAtom, sendFailureAtomFamily, sessionMetaMapAtom } from '@/atoms/sessions'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
+import { fileSelectionDraftRefsAtomFamily, fileSelectionDraftTargetAtomFamily } from '@/atoms/file-selection-draft'
+import type { FileSelectionReference } from '@polo-ai/shared/protocol'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
@@ -63,6 +65,8 @@ import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { peekProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
+// POO-467 (B4): the bell deep link's transient focus target.
+import { pendingFocusMessageAtom } from '@/atoms/notification-focus'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
 import { getSessionTitle } from '@/utils/session'
 import { useShareSessionConfirm } from '@/hooks/useSessionConfirmDialogs'
@@ -256,6 +260,24 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // mounted 0x0 after "home") — both removed, along with the window-focus
   // tracking that only fed them. ChatPage may stay mounted here; the shell
   // decides who is "viewing".
+  //
+  // POO-467 (A5, merged from main): the "stopped looking" half of the report
+  // (BUG-032 fake unread) is carried by the SAME shell boundary — every view
+  // move off a session runs the token-CAS clear (clearActiveViewing with the
+  // registration's own token), and the main process hands the runtime back
+  // when a session loses its last viewing token. The focus-gated emitter is
+  // deliberately NOT restored: in the token ownership model viewing is
+  // "which view is displayed", independent of window/panel focus (失焦≠离开).
+
+  // POO-467 (B4): the bell deep link — `?focusMessage=` on the route lands
+  // here for THIS session, then rides into the transcript as a one-shot
+  // scroll+expand target (cleared once consumed).
+  const pendingFocusMessage = useAtomValue(pendingFocusMessageAtom)
+  const setPendingFocusMessage = useSetAtom(pendingFocusMessageAtom)
+  const focusMessageId = pendingFocusMessage?.sessionId === sessionId ? pendingFocusMessage.messageId : null
+  const handleFocusMessageHandled = React.useCallback(() => {
+    setPendingFocusMessage(null)
+  }, [setPendingFocusMessage])
 
   // Get pending permission and credential for this session
   const pendingPermission = usePendingPermission(sessionId)
@@ -358,6 +380,16 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   )
   const handleProjectAssetRefsChange = React.useCallback((refs: ProjectAssetMentionDraft[]) => {
     store.set(projectAssetDraftRefsAtomFamily(sessionId), refs)
+  }, [sessionId, store])
+
+  // POO-450 (U8): the per-session draft of captured file-selection references
+  // (the mini input's 点击主输入框带入引用 handoff lands here). The send's
+  // 8th parameter carries the handoff's file-edit target alongside.
+  const fileSelectionRefsValue = useAtomValue(
+    React.useMemo(() => fileSelectionDraftRefsAtomFamily(sessionId), [sessionId]),
+  )
+  const handleFileSelectionRefsChange = React.useCallback((refs: FileSelectionReference[]) => {
+    store.set(fileSelectionDraftRefsAtomFamily(sessionId), refs)
   }, [sessionId, store])
 
   // POO-196 (POO-261): the business tab strip (消息 / 文件 / 事实) exists only for a
@@ -595,6 +627,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     skillSlugs?: string[],
     elementReferences?: import('@polo-ai/core/types').WebElementReference[],
     projectAssetRefs?: ProjectAssetMentionDraft[],
+    fileSelectionReferences?: FileSelectionReference[],
   ) => {
     // D13.1 entry fence (BACKSTOP): the composer's submitGate is
     // the primary U11 gate and already refused before the draft
@@ -605,20 +638,32 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       toast.error(t('project.entry.scopeChanged'))
       return
     }
-    if (sessionId) {
-      // U11: an ACCEPTED send consumes this conversation's
-      // blocked-send notice marker — the guidance did its job.
-      clearSendNotice(sessionId)
-      // POO-358 review round 2 (M1 残留, rule 20): converge the
-      // project's capability answer at the turn boundary —
-      // fire-and-forget, and only a STALE/invalidated answer
-      // re-reads (a TTL-fresh one costs no wire call), so
-      // 「发送下一条消息即按新策略呈现」 without a forced
-      // per-send refresh.
-      if (projectScope) void convergeProjectCapabilities(projectScope)
-      onSendMessage(sessionId, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs)
-    }
-  }, [sessionId, clearSendNotice, projectScope, onSendMessage, t])
+      if (sessionId) {
+        // U11: an ACCEPTED send consumes this conversation's
+        // blocked-send notice marker — the guidance did its job.
+        clearSendNotice(sessionId)
+        // POO-358 review round 2 (M1 残留, rule 20): converge the
+        // project's capability answer at the turn boundary —
+        // fire-and-forget, and only a STALE/invalidated answer
+        // re-reads (a TTL-fresh one costs no wire call), so
+        // 「发送下一条消息即按新策略呈现」 without a forced
+        // per-send refresh.
+        if (projectScope) void convergeProjectCapabilities(projectScope)
+        // POO-450 (U8): a composer handoff of a file selection carries the
+        // file-edit target on the 8th parameter (the reference snapshots
+        // ride the 6th; App clears both drafts once the send lands).
+        const handoffTarget = fileSelectionReferences && fileSelectionReferences.length > 0
+          ? store.get(fileSelectionDraftTargetAtomFamily(sessionId))
+          : null
+        const fileEditSend = handoffTarget
+          ? {
+              fileEdit: { target: handoffTarget },
+              ...(fileSelectionReferences && fileSelectionReferences.length > 0 ? { fileSelectionReferences } : {}),
+            }
+          : undefined
+        onSendMessage(sessionId, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs, fileEditSend)
+      }
+  }, [sessionId, clearSendNotice, projectScope, onSendMessage, t, store])
   const handleComposerSourcesChange = React.useCallback((slugs: string[]) => {
     onSessionSourcesChange?.(sessionId, slugs)
   }, [onSessionSourcesChange, sessionId])
@@ -1708,6 +1753,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
             <ChatDisplay
               ref={chatDisplayRef}
               session={session}
+              focusMessageId={focusMessageId}
+              onFocusMessageHandled={handleFocusMessageHandled}
               onSendMessage={handleComposerSendMessage}
               submitGate={submitGate}
               gateNotice={gateNotice}
@@ -1730,6 +1777,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onAttachmentsChange={handleAttachmentsChange}
               elementReferencesValue={elementRefsValue}
               onElementReferencesChange={handleElementRefsChange}
+              fileSelectionRefsValue={fileSelectionRefsValue}
+              onFileSelectionRefsChange={handleFileSelectionRefsChange}
               projectAssetRefsValue={projectAssetRefsValue}
               onProjectAssetRefsChange={handleProjectAssetRefsChange}
               sources={enabledSources}

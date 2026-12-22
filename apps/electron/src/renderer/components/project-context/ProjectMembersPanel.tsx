@@ -22,6 +22,10 @@ import {
 } from '@/components/ui/client-workbench'
 import { productSpaceAvatarGlyph } from '@/lib/space-initial'
 import { cn } from '@/lib/utils'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import type { ProjectAssignableRole } from '@polo-ai/shared/protocol'
 import {
   drawerWidthFor,
@@ -132,6 +136,11 @@ export function ProjectMembersPanel({
   const { t } = useTranslation()
   const rootRef = useRef<HTMLDivElement | null>(null)
   const lastFocusKeyRef = useRef<string | null>(null)
+
+  // POO-449 U2: the DRAWER mode portals the panel to body (the push mode is
+  // an in-layout sibling and never leaves the surface) — register only that
+  // window; the surface owner closes through the panel's own onClose.
+  useRegisterBodyLayer(open && mode === 'drawer', () => onClose(), 'ProjectMembersPanelDrawer')
 
   const [page, setPage] = useState<PanelPage>('overview')
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())

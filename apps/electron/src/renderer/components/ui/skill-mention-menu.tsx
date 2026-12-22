@@ -33,6 +33,10 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { Plus } from 'lucide-react'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { cn } from '@/lib/utils'
 import {
   ViewportPortal,
@@ -323,6 +327,9 @@ export function InlineSkillMention({
   const menuRef = React.useRef<HTMLDivElement>(null)
   const listRef = React.useRef<HTMLDivElement>(null)
   const [panelPos, setPanelPos] = React.useState<{ left: number; bottom: number; width: number; listMax: number } | null>(null)
+  // POO-449 U2: the caret panel portals to body (ViewportPortal) — the
+  // surface owner closes it through the host's own open contract.
+  useRegisterBodyLayer(open, () => onOpenChange(false), 'SkillMentionMenu')
 
   // POO-414 review fix: fallback preload retry + recompute bump (see
   // useInlineSkillMention above).

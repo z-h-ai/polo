@@ -116,7 +116,25 @@ mock.module('@polo-ai/ui', () => {
   const ImagePreviewOverlay = () => createElement('div', null, 'IMAGE PREVIEW')
   const JSONPreviewOverlay = () => createElement('div', null, 'JSON PREVIEW')
   const PDFPreviewOverlay = () => createElement('div', null, 'PDF PREVIEW')
+  // POO-449 (U5): the real FilePreviewPane imports these from '@polo-ai/ui'.
+  const PdfPagedViewer = () => createElement('div', null, 'PDF PAGED')
+  // POO-450 review (F1 补桩): the FilePreviewPane lazy faces import the busy
+  // Spinner from the same barrel — link-time stub only (no assertion reads it).
+  const Spinner = ({ className }: any) => createElement('div', { className }, '')
+  const ViewerStateKeyProvider = ({ children }: any) => children ?? null
   const Markdown = ({ children }: any) => createElement('div', null, children ?? null)
+  // POO-450 (U9): the real FilePreviewPane imports the shared
+  // change-highlight helpers from '@polo-ai/ui' (this suite never marks text).
+  const applyChangeHighlights = () => {}
+  const clearChangeHighlights = () => {}
+  const ensureFileEditorHighlightStyles = () => {}
+  const findTextRange = () => null
+  const revealTextRange = () => {}
+  // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+  // lib/error-reporting, which imports these two chunk helpers from the same
+  // barrel — link-time stubs only (no report fires in this suite).
+  const loadChunkWithFreshUrl = (loader: () => Promise<unknown>) => loader()
+  const pickChunkExport = (module: Record<string, unknown>, name: string) => module[name]
   const classifyFile = (path: string) =>
     path.endsWith('.zip')
       ? { canPreview: false, type: null }
@@ -139,7 +157,9 @@ mock.module('@polo-ai/ui', () => {
   // .zip tab here still rides the classifier's own answer; no project file
   // tab is mounted in this suite).
   const isPreviewableFileName = () => true
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, usePlatform }
+  // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
+  const legacyOfficeKind = () => null
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, Spinner, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange, loadChunkWithFreshUrl, pickChunkExport }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

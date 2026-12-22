@@ -576,7 +576,13 @@ function registerProductionHandlers(
     },
   } satisfies RpcServer
   const deps = {
-    sessionManager: {} as HandlerDeps['sessionManager'],
+    // POO-467: the bell aggregate members joined ISessionManager — this
+    // fixture only exercises admin/local-app handlers, so they answer empty.
+    sessionManager: {
+      getNotificationCenter: () => ({ needs: [], fresh: [], seen: [], runningCount: 0 }),
+      markNotificationsSeen: async () => ({ marked: [] }),
+      clearActiveViewingSessionFor: () => {},
+    } as unknown as HandlerDeps['sessionManager'],
     oauthFlowStore: {} as HandlerDeps['oauthFlowStore'],
     platform: {
       appRootPath: root,

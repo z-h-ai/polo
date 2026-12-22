@@ -1,6 +1,11 @@
 /**
  * POO-205 C9 (R12): the notification scope of the workbench bar.
  *
+ * POO-467 retirement note: the POO-467 bell panel is ALL-project scoped
+ * (spec NT-BELL-11 — one bell counts every project), so this project filter
+ * lost its last production call site and is kept ONLY for its historical
+ * behavior (its unit tests stay green; the logic may be reused later).
+ *
  * While a PROJECT tab is active the notifications are PROJECT-SCOPED — the
  * bell dot and the list count only that project's unread conversations (the
  * workbench lives inside one project at a time; unread from other projects

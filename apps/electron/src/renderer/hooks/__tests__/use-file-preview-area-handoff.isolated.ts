@@ -68,6 +68,18 @@ mock.module('motion/react', () => ({
   motion: motionProxy,
   useReducedMotion: () => true,
   AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
+  // POO-450 review (R4 同类补桩): the graph's REAL easing importers
+  // (ImageCardStack via the markdown face chain) link these named exports
+  // from the same module — bun's motion build lacks them, so stub them here
+  // (no assertion reads them). Pre-existing red at HEAD, not branch-caused.
+  animate: () => ({ stop: () => {} }),
+  easeIn: (t: number) => t,
+  easeOut: (t: number) => t,
+  easeInOut: (t: number) => t,
+  mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  wrap: (min: number, max: number, v: number) => min + ((((v - min) % (max - min)) + max - min) % (max - min)),
+  useMotionValue: (initial: number) => ({ get: () => initial, set: () => {}, on: () => () => {} }),
+  useTransform: () => ({ get: () => 0, set: () => {}, on: () => () => {} }),
 }))
 
 mock.module('sonner', () => ({
@@ -99,6 +111,21 @@ mock.module('@polo-ai/ui', () => {
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
     CodeBlock: passthrough('pre'),
+    // POO-449 (U5) + POO-450 (U9): the real pane graph imports the paged PDF
+    // viewer, the viewer-state provider and the change-highlight helpers from
+    // '@polo-ai/ui' — inert stubs close the imports.
+    PdfPagedViewer: passthrough('div'),
+    ViewerStateKeyProvider: passthrough('div'),
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
     ImagePreviewOverlay: passthrough('div'),
@@ -115,6 +142,11 @@ mock.module('@polo-ai/ui', () => {
     FileTypeIcon: () => null,
     getFileTypeLabel: () => 'File',
     isPreviewableFileName: (fileName: string) => /\.(html?|md|txt|json|pdf|png|jpe?g|gif|webp|svg|docx|xlsx|pptx)$/i.test(fileName ?? ''),
+    // POO-449 (U10): FileTabContent's legacy dispatch reads this at import.
+    legacyOfficeKind: (filePath: string) => {
+      const ext = filePath.slice(filePath.lastIndexOf('.') + 1).toLowerCase()
+      return ext === 'doc' || ext === 'xls' || ext === 'ppt' ? ext : null
+    },
     OfficePreview: () => null,
     OfficeTextVersion: () => null,
     MultiDiffPreviewOverlay: () => null,

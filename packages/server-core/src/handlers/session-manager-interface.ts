@@ -26,6 +26,8 @@ import type {
   QuestionResolution,
   QuestionResolutionResult,
   GoalProjection,
+  NotificationCenterSnapshot,
+  MarkNotificationsSeenResult,
 } from '@polo-ai/shared/protocol'
 import type { SessionBundle, DispatchMode } from '@polo-ai/shared/sessions'
 import type { EventSink } from '../transport'
@@ -80,12 +82,40 @@ export interface ISessionManager {
     scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
     options?: { projectId?: string },
   ): Promise<void>
-  /** Shell-owned token registration (one token per chat view). */
+  /**
+   * Shell-owned token registration (one token per chat view; ownership model,
+   * 真机验证过的 leak-fix chain). Each registration carries a FRESH token so
+   * out-of-order shell events resolve independently — the CAS clear of the
+   * old token can never hurt the successor's binding.
+   */
   setActiveViewingSession(sessionId: string, workspaceId: string, token: string): void
-  /** Session-scoped token CAS: only clears when `token` is bound to `sessionId`. */
+  /**
+   * Session-scoped token CAS clear: only removes the binding when `token` is
+   * currently bound to `sessionId` in `workspaceId`.
+   * POO-467 (A5): the window/panel STOPPED looking at this session (view
+   * move-off, tab leave, teardown) — the missing half that made completed
+   * sessions ring the bell as fake unread (BUG-032). In the token ownership
+   * model the CAS is per-token: a newer binding (another view's token) is
+   * never clobbered by a stale clear.
+   */
   clearActiveViewingSession(token: string, sessionId: string, workspaceId: string): void
   /** Workspace-wide clear (workspace switch with no windows left behind). */
   clearWorkspaceActiveViewing(workspaceId: string): void
+  // POO-467: bell aggregate + seen ledger + stale-viewing clear.
+  getNotificationCenter(scope?: { productSpaceId: string; accountId: string } | null): NotificationCenterSnapshot
+  markNotificationsSeen(
+    sessionIds: string[],
+    // POO-467 (nit review): account + space only — the panel's mark is
+    // all-workspace (m6), so the scope carries no workspaceId.
+    scope?: { productSpaceId: string; accountId: string } | null,
+  ): Promise<MarkNotificationsSeenResult>
+  /**
+   * POO-467 (A5): server-side clear of EVERY viewing token bound to
+   * `sessionId` in `workspaceId` — read-state only, never touches tokens
+   * bound to other sessions (a newer binding is never clobbered). The
+   * token-ownership equivalent of main's per-workspace-binding clear.
+   */
+  clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void
 
   // ---------------------------------------------------------------------------
   // Session configuration

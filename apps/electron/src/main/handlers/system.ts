@@ -3,6 +3,7 @@ import { join } from 'path'
 import { homedir } from 'os'
 import { execSync } from 'child_process'
 import { RPC_CHANNELS, isValidPoloUuid } from '@polo-ai/shared/protocol'
+import type { SessionDisplayNameRegistry } from '@polo-ai/shared/protocol'
 import { getGitBashPath, setGitBashPath, clearGitBashPath } from '@polo-ai/shared/config'
 import { CredentialStorageError, getCredentialManager } from '@polo-ai/shared/credentials'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
@@ -55,6 +56,9 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.badge.SET_ICON,
   RPC_CHANNELS.window.GET_FOCUS_STATE,
   RPC_CHANNELS.notification.SHOW,
+  // POO-468: the renderer's display-name registry — the reminder decider's
+  // only project-name source (Q9B). Local-only, in-memory.
+  RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES,
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
   RPC_CHANNELS.notification.GET_SOUND_ENABLED,
@@ -484,6 +488,15 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.notification.SHOW, async (_ctx, title: string, body: string, workspaceId: string, sessionId: string) => {
     const { showNotification } = await import('../notifications')
     showNotification(title, body, workspaceId, sessionId)
+  })
+
+  // POO-468: the renderer's display-name registry (sessionId → project/session
+  // names) — the reminder decider's only project-name source (Q9B title).
+  // In-memory snapshot replace; survives window close by design. Field
+  // validation happens inside setSessionDisplayNames.
+  server.handle(RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES, async (_ctx, registry: SessionDisplayNameRegistry) => {
+    const { setSessionDisplayNames } = await import('../notification-decider')
+    setSessionDisplayNames(registry)
   })
 
   server.handle(RPC_CHANNELS.notification.GET_ENABLED, async () => {

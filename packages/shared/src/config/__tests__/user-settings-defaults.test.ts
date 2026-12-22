@@ -9,7 +9,9 @@
  *
  * Keys under test: notificationSoundEnabled, autoUpdateEnabled (both new,
  * default true), uiZoomLevel (deliberately ABSENT — never-written reads as
- * null), and autoCapitalisation (the single default-value change: true→false).
+ * null), autoCapitalisation (the single default-value change: true→false), and
+ * keepAwakeWhileRunning (POO-469: the single default-value change false→true —
+ * 「电源默认开」; the runtime read is pinned in keep-awake-default.test.ts).
  * If these drift, fresh installs and fallback paths disagree on what the
  * settings pages show before the user touches anything. Mirrors
  * permission-mode-default.test.ts.
@@ -28,6 +30,7 @@ const USER_SETTINGS_KEYS = [
   'autoUpdateEnabled',
   'uiZoomLevel',
   'autoCapitalisation',
+  'keepAwakeWhileRunning',
 ] as const;
 
 type UserSettingsDefaults = {
@@ -35,6 +38,7 @@ type UserSettingsDefaults = {
   autoUpdateEnabled?: boolean;
   uiZoomLevel?: number;
   autoCapitalisation?: boolean;
+  keepAwakeWhileRunning?: boolean;
 };
 
 describe('POO-391 user settings defaults (bundled file and fallback agree)', () => {
@@ -51,14 +55,18 @@ describe('POO-391 user settings defaults (bundled file and fallback agree)', () 
     expect(bundled.defaults.uiZoomLevel).toBeUndefined();
     // The single default-value change of POO-391 (Spec §4 rule 6).
     expect(bundled.defaults.autoCapitalisation).toBe(false);
+    // POO-469 (Q5): keep-awake ships ON (prevent-app-suspension tier).
+    expect(bundled.defaults.keepAwakeWhileRunning).toBe(true);
   });
 
-  it('FALLBACK_CONFIG_DEFAULTS mirrors the bundled file for the four keys', () => {
+  it('FALLBACK_CONFIG_DEFAULTS mirrors the bundled file for the five keys', () => {
     expect(fallback.notificationSoundEnabled).toBe(true);
     expect(fallback.autoUpdateEnabled).toBe(true);
     expect('uiZoomLevel' in fallback).toBe(false);
     expect(fallback.uiZoomLevel).toBeUndefined();
     expect(fallback.autoCapitalisation).toBe(false);
+    // POO-469 (Q5): keep-awake ships ON.
+    expect(fallback.keepAwakeWhileRunning).toBe(true);
     for (const key of USER_SETTINGS_KEYS) {
       expect(fallback[key]).toEqual(bundled.defaults[key]);
     }

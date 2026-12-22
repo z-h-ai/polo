@@ -3,6 +3,10 @@ import { useTranslation } from 'react-i18next'
 import { X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcAssetVersionHistoryItem } from '@polo-ai/shared/protocol'
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
 import { basenameOfPath, formatAssetBytes } from './asset-upload-prep'
@@ -65,6 +69,11 @@ export function AssetVersionsPopover({ scope, asset, onClose }: AssetVersionsPop
   const [versions, setVersions] = React.useState<PcAssetVersionHistoryItem[]>([])
   const [currentVersion, setCurrentVersion] = React.useState(0)
   const [downloadingVersion, setDownloadingVersion] = React.useState<number | null>(null)
+
+  // POO-449 U2: the overlay (ViewportPortal body float) registers for the
+  // whole mount window (asset non-null) — the surface owner closes through
+  // this component's own onClose.
+  useRegisterBodyLayer(asset !== null, onClose, 'AssetVersionsPopover')
 
   // One fetch per open (the overlay is cheap to re-open; no polling needed —
   // a new version arrives via the library refresh the row already re-syncs).

@@ -2,14 +2,16 @@ import { atom } from 'jotai'
 
 /**
  * POO-391 U0: window-level jotai mirrors of the cross-surface user settings.
- * Settings pages write them; chat input, notifications and the zoom surfaces
- * read them reactively. The write/hydrate wiring (config.json <-> atom) lands
- * with the per-page units (U2 通知 / U3 对话 / U4 界面大小); the defaults here
+ * Settings pages write them; chat input and the zoom surfaces read them
+ * reactively. The write/hydrate wiring (config.json <-> atom) lands
+ * with the per-page units (U3 对话 / U4 界面大小); the defaults here
  * mirror FALLBACK_CONFIG_DEFAULTS in @polo-ai/shared config/storage.ts.
+ *
+ * POO-468 review m7: there is NO notifications atom — the desktop-notifications
+ * master switch is read at send time from the shared config by the main
+ * process (its single notification exit); a renderer mirror would be
+ * write-only residue.
  */
-
-/** POO-391 U2: desktop notifications master switch (default on). */
-export const notificationsEnabledAtom = atom<boolean>(true)
 
 /** POO-391 U3: chat input behaviour. Defaults match the config defaults
  * (`autoCapitalisation` flipped to false by POO-391; spellCheck ships off). */

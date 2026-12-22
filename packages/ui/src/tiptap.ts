@@ -8,4 +8,11 @@
  * re-exports nothing from this module.
  */
 
-export { TiptapMarkdownEditor, type TiptapMarkdownEditorProps, type MarkdownEngine } from './components/markdown/TiptapMarkdownEditor'
+export {
+  TiptapMarkdownEditor,
+  type TiptapMarkdownEditorProps,
+  type TiptapMarkdownEditorHandle,
+  type MarkdownEngine,
+  markdownCoreNodes,
+  createMarkdownGuardEditor,
+} from './components/markdown/TiptapMarkdownEditor'

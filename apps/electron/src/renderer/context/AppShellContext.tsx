@@ -178,7 +178,7 @@ export interface AppShellContextType {
     workspaceId: string,
     options: import('@polo-ai/shared/protocol').CreateEditPopoverSessionOptions,
   ) => Promise<Session>
-  onSendMessage: (sessionId: string, message: string, attachments?: FileAttachment[], skillSlugs?: string[], badges?: import('@polo-ai/core').ContentBadge[], elementReferences?: import('@polo-ai/core/types').WebElementReference[], projectAssetRefs?: import('@/atoms/project-context').ProjectAssetMentionDraft[]) => void
+  onSendMessage: (sessionId: string, message: string, attachments?: FileAttachment[], skillSlugs?: string[], badges?: import('@polo-ai/core').ContentBadge[], elementReferences?: import('@polo-ai/core/types').WebElementReference[], projectAssetRefs?: import('@/atoms/project-context').ProjectAssetMentionDraft[], fileEditSend?: import('@/components/file-editor/build-instruction').FileEditSendParams) => void
   /**
    * Locate the Edit Popover session that still owns an active pending
    * question for the given workspace + popover owner (hidden session, not
@@ -200,7 +200,14 @@ export interface AppShellContextType {
    * gate — viewing is "which view is displayed", independent of focus.
    */
   onSetActiveViewingSession: (sessionId: string, token: string) => void
-  /** Viewing left: scoped token CAS clear + hands the runtime back. */
+  /**
+   * Viewing left: scoped token CAS clear + hands the runtime back.
+   * POO-467 (A5): the window/panel STOPPED looking at this session — chat
+   * page unmount, window blur, or the chat panel losing focus. Complements
+   * onSetActiveViewingSession: without the clear, a conversation left
+   * mid-reading stays "viewing" forever and its next completion never rings
+   * the bell (BUG-032 fake unread).
+   */
   onClearActiveViewingSession: (sessionId: string, token: string) => void
   onSessionStatusChange: (sessionId: string, state: SessionStatus) => void
   onDeleteSession: (sessionId: string, skipConfirmation?: boolean) => Promise<boolean>

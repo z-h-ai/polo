@@ -95,6 +95,14 @@ export interface SessionScopedToolCallbacks {
   getProjectContext?: () => import('@polo-ai/session-tools-core').ProjectContextFacade | null;
 
   /**
+   * POO-450 (U6): per-call re-authorized file-edit facade, registered by the
+   * agent backend from its host-injected factory. Read by the edit_file_at /
+   * open_file_in_sidebar handlers AT TOOL-CALL TIME (never cached at
+   * registration). Absent/null = the handlers fail closed.
+   */
+  getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
+
+  /**
    * Agent-native LLM query callback for call_llm tool (OAuth path).
    * Each agent backend sets this to its own queryLlm implementation.
    */

@@ -29,6 +29,12 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // POO-358: the project WRITE tools (upload_project_files /
     // project_context_suggest) ride their own per-turn gate (default true).
     projectFilesWritable: options?.projectFilesWritable,
+    // POO-450 (U6): the file-editor tools (edit_file_at /
+    // open_file_in_sidebar) ride their own per-turn gate — the session layer
+    // folds the whole visibility matrix (permission mode × named-file
+    // authorization × project write policy) into this one flag (default
+    // false, fail closed).
+    allowFileEditAt: options?.allowFileEditAt,
     // POO-286: main-assistant host tools (polo_image_generate /
     // polo_image_batch / polo_publish_airdrop) — pass-through of the
     // process-level visibility flag (default false, fail closed).

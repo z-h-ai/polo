@@ -2,6 +2,10 @@ import * as React from "react"
 import * as ContextMenuPrimitive from "@radix-ui/react-context-menu"
 import { CheckIcon, ChevronRightIcon, CircleIcon } from "lucide-react"
 
+// POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
+// in many component-test harnesses; the context module is pure React and
+// safe to load real everywhere (same discipline as the drawer shim).
+import { useRegisterBodyLayer } from "@polo-ai/ui/context"
 import { cn } from "@/lib/utils"
 
 // Context for keyboard shortcut registration and menu control
@@ -12,14 +16,39 @@ const ContextMenuShortcutContext = React.createContext<{
   close: () => void
 } | null>(null)
 
+/**
+ * POO-449 U2 + review P1-1: the CONTEXT-MENU family registers at the wrapper
+ * root. Radix's ContextMenu.Root is UNCONTROLLED-ONLY (the `open` prop exists
+ * on Sub, not Root), so the wrapper keeps a TRACKING MIRROR of Radix's
+ * onOpenChange notifications and registers with it — the previously-tracked
+ * optional `open` prop is accepted for API compatibility but the mirror (one
+ * source of truth, per root instance) drives registration. A forced close
+ * works by REMOUNTING the root — a key nonce unmounts the open portal in the
+ * same commit, exactly what a user Esc produces. Normal interactions never
+ * touch the nonce: outside-click / Esc / item-select behavior is unchanged.
+ */
 function ContextMenu({
+  open: _trackedOpen,
   onOpenChange,
   ...props
-}: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
+}: React.ComponentProps<typeof ContextMenuPrimitive.Root> & { open?: boolean }) {
+  void _trackedOpen
+  const [menuOpen, setMenuOpen] = React.useState(false)
+  const [closeNonce, setCloseNonce] = React.useState(0)
+  useRegisterBodyLayer(menuOpen, () => {
+    onOpenChange?.(false)
+    setMenuOpen(false)
+    setCloseNonce((nonce) => nonce + 1)
+  }, "ContextMenu")
+  const handleOpenChange = React.useCallback((next: boolean) => {
+    setMenuOpen(next)
+    onOpenChange?.(next)
+  }, [onOpenChange])
   return (
     <ContextMenuPrimitive.Root
+      key={closeNonce}
       data-slot="context-menu"
-      onOpenChange={onOpenChange}
+      onOpenChange={handleOpenChange}
       {...props}
     />
   )

@@ -19,12 +19,14 @@
     "./model-fetchers": "./src/model-fetchers/index.ts",
     "./domain": "./src/domain/index.ts",
     "./services": "./src/services/index.ts",
+    "./file-edit/project-sync": "./src/file-edit/project-sync.ts",
     "./handlers/rpc": "./src/handlers/rpc/index.ts",
     "./handlers/rpc/admin": "./src/handlers/rpc/admin.ts",
     "./handlers/rpc/auth": "./src/handlers/rpc/auth.ts",
     "./handlers/rpc/automations": "./src/handlers/rpc/automations.ts",
     "./handlers/rpc/client-active-session": "./src/handlers/rpc/client-active-session.ts",
     "./handlers/rpc/files": "./src/handlers/rpc/files.ts",
+    "./handlers/rpc/file-edit": "./src/handlers/rpc/file-edit.ts",
     "./handlers/rpc/project-context": "./src/handlers/rpc/project-context.ts",
     "./handlers/rpc/project-skills": "./src/handlers/rpc/project-skills.ts",
     "./handlers/rpc/project-prompts": "./src/handlers/rpc/project-prompts.ts",
@@ -74,7 +76,8 @@
     "jose": "^6.0.0",
     "ws": "^8.19.0",
     "sharp": "0.34.5",
-    "@mariozechner/pi-ai": "0.73.1"
+    "@mariozechner/pi-ai": "0.73.1",
+    "xlsx": "0.18.5"
   },
   "devDependencies": {
     "typescript": "^5.8.2",
