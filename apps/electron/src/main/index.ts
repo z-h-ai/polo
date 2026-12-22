@@ -93,6 +93,8 @@ import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGues
 import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
 import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
+import { consumeInterruptedSessions, recordInterruptedSessions, writeLastFreshNotifications } from './interrupted-sessions'
+import { interceptQuitForRunningSessions, resetQuitConfirmation } from './quit-confirm'
 import {
   addWorkspace,
   getWorkspaces,
@@ -1253,7 +1255,35 @@ app.whenReady().then(async () => {
           ? (server, deps, serverCtx) => registerCoreRpcHandlers(server, deps, serverCtx)
           : registerAllRpcHandlers,
         setSessionEventSink: (sm, sink) => sm.setEventSink(getDeepLinkCallbackBridge().wrapEventSink(sink)),
-        initializeSessionManager: (sm) => sm.initialize(),
+        initializeSessionManager: async (sm) => {
+          await sm.initialize()
+          // POO-469: a previous confirmed quit (or update install) recorded the
+          // sessions it killed mid-turn — mark them now so the transcripts show
+          // 「上次这一轮没跑完：退出 Polo 时任务还在运行」 with a 「让它接着做」
+          // affordance. Consuming the record first makes the marker apply at
+          // most once; the returned metadata feeds the POO-467 bell seam.
+          // Never blocks startup — a failure here is logged and dropped.
+          try {
+            const interruptedRecords = consumeInterruptedSessions()
+            if (interruptedRecords.length > 0) {
+              const marked = await sm.markSessionsInterruptedByAppQuit(interruptedRecords)
+              writeLastFreshNotifications(marked.map(mark => ({
+                sessionId: mark.sessionId,
+                workspaceId: mark.workspaceId,
+                kind: 'failed' as const,
+                summary: mark.summary,
+                messageId: mark.messageId,
+                at: mark.at,
+              })))
+              mainLog.info('[interrupted-sessions] backfilled app-quit markers', {
+                recorded: interruptedRecords.length,
+                marked: marked.length,
+              })
+            }
+          } catch (error) {
+            mainLog.error('[interrupted-sessions] startup backfill failed:', error)
+          }
+        },
         initModelRefreshService: () => initModelRefreshService(async (slug: string) => {
           const { getCredentialManager } = await import('@polo-ai/shared/credentials')
           const manager = getCredentialManager()
@@ -1803,6 +1833,21 @@ app.on('will-quit', () => {
 })
 app.on('before-quit', (event) => {
   if (beforeQuitCleanup.isExitAllowed()) return
+  // POO-469 (Q4A): quitting with tasks still running requires explicit
+  // confirmation listing the running count (cross-project — every quit path
+  // funnels through before-quit). Consumed events are prevented here; a
+  // confirmed quit re-enters app.quit() with the one-shot flag set, and an
+  // update install keeps electron-updater's own quit flow ungated.
+  if (interceptQuitForRunningSessions({
+    getRunningSessionCount: () => sessionManager?.getActiveSessionsInfo().length ?? 0,
+    isUpdateInProgress: isUpdating,
+    preventQuit: () => event.preventDefault(),
+    quitNow: () => app.quit(),
+    logger: {
+      info: message => mainLog.info(message),
+      error: (message, error) => mainLog.error(message, error),
+    },
+  })) return
   // POO-438: kill the prewarmed assistant subprocess on every quit path —
   // synchronous, cannot cancel the quit, and must run before the
   // sessionManager-less early return below.
@@ -1846,6 +1891,9 @@ app.on('before-quit', (event) => {
       )
       if (!canQuit) {
         windowManager?.setAppQuitting(false)
+        // POO-469: the quit did not happen — clear the quit-confirm one-shot
+        // flag so a later quit with running tasks confirms again.
+        resetQuitConfirmation()
         mainLog.error('Quit cancelled because local app runtimes were not fully stopped')
         handleQuitCancellation('local-app-runtime', {
           info: message => mainLog.info(message),
@@ -1857,6 +1905,9 @@ app.on('before-quit', (event) => {
 
     if (!await shutdownCliManagedBrokers()) {
       windowManager?.setAppQuitting(false)
+      // POO-469: the quit did not happen — clear the quit-confirm one-shot
+      // flag so a later quit with running tasks confirms again.
+      resetQuitConfirmation()
       mainLog.error('Quit cancelled because managed CLI runtimes were not fully stopped')
       handleQuitCancellation('cli-managed-broker', {
         info: message => mainLog.info(message),
@@ -1877,6 +1928,20 @@ app.on('before-quit', (event) => {
 
     // Flush all pending session writes before quitting
     if (sessionManager) {
+      // POO-469: snapshot the sessions still processing at quit time BEFORE
+      // the flush tears everything down — the next launch turns them into
+      // 「上次没跑完」 markers (and POO-467 bell metadata). Unconfirmed quits
+      // never reach this cleanup; update installs intentionally record too
+      // (they kill running tasks just the same). Overwrites any stale record.
+      recordInterruptedSessions(
+        sessionManager.getActiveSessionsInfo()
+          .filter(info => info.status === 'processing')
+          .map(info => ({
+            sessionId: info.sessionId,
+            workspaceId: info.workspaceId,
+            at: Date.now(),
+          })),
+      )
       try {
         await sessionManager.flushAllSessions()
         mainLog.info('Flushed all pending session writes')

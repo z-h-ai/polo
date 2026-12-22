@@ -3277,6 +3277,12 @@ function MessageBubble({
     // only when the host wired onRetry AND no user message follows the marker
     // (stale markers mid-history stay inert).
     if (message.statusType === 'response_interrupted' && onRetry) {
+      // POO-469 (N8-A): a marker with interruptReason 'app-quit' was pushed by
+      // the restart backfill for a turn the app quit killed — the affordance
+      // reads 「让它接着做」 (continue last run) instead of the plain resend
+      // label. The retry action itself is unchanged: re-send the last user
+      // message, i.e. continue the interrupted run from that point.
+      const isAppQuitInterrupted = message.interruptReason === 'app-quit'
       return (
         <div className="flex items-center gap-2 px-3 py-1 text-[13px] select-none text-muted-foreground">
           <div className="w-3 h-3 flex items-center justify-center shrink-0">
@@ -3289,7 +3295,7 @@ function MessageBubble({
             data-testid="chat-interrupted-resend"
             className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            {t('chat.resendLastMessage')}
+            {t(isAppQuitInterrupted ? 'chat.continueLastRun' : 'chat.resendLastMessage')}
           </button>
         </div>
       )

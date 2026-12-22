@@ -5434,6 +5434,91 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-469 — restart backfill for sessions the app quit killed mid-turn.
+   *
+   * For each recorded entry, append ONE `response_interrupted` info message
+   * with `interruptReason: 'app-quit'` (same message shape as the Stop-button
+   * marker in cancelProcessing, but with the app-quit reason so the transcript
+   * renders the 「让它接着做」 affordance). Sessions that vanished (workspace
+   * removed, session deleted) or whose history is unreadable are skipped.
+   *
+   * Deliberately does NOT touch the unread state machine — the bell「没跑成」
+   * consumption is POO-467's; the caller feeds the returned metadata (message
+   * id / timestamp / localized summary) into its own seam.
+   *
+   * Returns one entry per session that actually received a marker (idempotent:
+   * a session already carrying an app-quit marker is not marked twice).
+   */
+  async markSessionsInterruptedByAppQuit(
+    entries: ReadonlyArray<{ sessionId: string; workspaceId: string; at?: number }>,
+  ): Promise<Array<{ sessionId: string; workspaceId: string; messageId: string; at: number; summary: string }>> {
+    const marked: Array<{ sessionId: string; workspaceId: string; messageId: string; at: number; summary: string }> = []
+    for (const entry of entries) {
+      const managed = this.sessions.get(entry.sessionId)
+      if (!managed) {
+        sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: session no longer exists`)
+        continue
+      }
+      if (managed.workspace.id !== entry.workspaceId) {
+        sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: workspace mismatch (record is stale)`)
+        continue
+      }
+      try {
+        await this.ensureMessagesLoaded(managed)
+      } catch (error) {
+        sessionLog.error(`[interrupted-sessions] skip ${entry.sessionId}: history unreadable`, error)
+        continue
+      }
+      // X2: the jsonl exists but never loaded — appending a marker we cannot
+      // persist cleanly would lie in memory and could clobber the real
+      // history on the next persist. Skip.
+      if (managed.messagesLoadFailed) {
+        sessionLog.error(`[interrupted-sessions] skip ${entry.sessionId}: history unreadable (messagesLoadFailed)`)
+        continue
+      }
+      // Idempotency guard: a duplicated record (or a crash between mark and
+      // record-file delete) must never stack a second app-quit marker.
+      const alreadyMarked = managed.messages.some(
+        m => m.statusType === 'response_interrupted' && m.interruptReason === 'app-quit',
+      )
+      if (alreadyMarked) {
+        sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: app-quit marker already present`)
+        continue
+      }
+      const interruptedMessage: Message = {
+        id: generateMessageId(),
+        role: 'info',
+        // R-AT: localized — this content renders verbatim in the chat transcript
+        content: i18n.t('chat.appQuitInterrupted'),
+        timestamp: this.monotonic(),
+        // R-AT: typed marker — the transcript renders the「让它接着做」affordance
+        // on this marker (ChatDisplay info branch, app-quit reason), never on
+        // plain info rows.
+        statusType: 'response_interrupted',
+        interruptReason: 'app-quit',
+      }
+      managed.messages.push(interruptedMessage)
+      this.persistSession(managed)
+      try {
+        await this.flushSession(managed.id)
+      } catch (error) {
+        // The marker is already in memory; a failed flush lands in the next
+        // debounced persist — log and keep going so one bad session does not
+        // block marking the rest.
+        sessionLog.error(`[interrupted-sessions] flush after marking ${entry.sessionId} failed`, error)
+      }
+      marked.push({
+        sessionId: entry.sessionId,
+        workspaceId: entry.workspaceId,
+        messageId: interruptedMessage.id,
+        at: interruptedMessage.timestamp,
+        summary: interruptedMessage.content,
+      })
+    }
+    return marked
+  }
+
+  /**
    * Reload all sessions from disk.
    * Used after importing sessions to refresh the in-memory session list.
    */
