@@ -2951,7 +2951,7 @@
   "projectPrompts.draft.viewPrompt": "查看常用提示词",
   "projectPrompts.edit": "编辑",
   "projectPrompts.empty": "这个项目还没有常用提示词",
-  "projectPrompts.emptyBody": "把团队常用的提示词沉淀在这里，创建第一条吧。",
+  "projectPrompts.emptyBody": "把团队常用的提示词存到这里，创建第一条吧。",
   "projectPrompts.emptyCreate": "新建常用提示词",
   "projectPrompts.emptyTitle": "还没有常用提示词",
   "projectPrompts.error.countLimit": "常用提示词已达 {{limit}} 条上限，先删除或合并一些再试",
