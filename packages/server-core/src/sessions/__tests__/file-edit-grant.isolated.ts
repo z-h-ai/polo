@@ -810,7 +810,7 @@ describe('POO-450 R5 H4: publish receipts (live + deferred retry paths)', () => 
     })
   }
 
-  function h4RetryCtx() {
+  function h4RetryCtx(): Parameters<typeof runDeferredFileEditRetry>[0] extends infer T ? T : never {
     return {
       deps,
       pipelineContext: { workspaceId: 'w1', sessionDir: '/tmp/x', sessionPermissionMode: 'allow-all', sessionId: 's-retry' },
@@ -885,13 +885,13 @@ describe('POO-450 R5 H4: publish receipts (live + deferred retry paths)', () => 
     const file = h4RetryFile()
     const entry = h4RetryEntry(file)
     const receipts: Array<{ toolUseId: string; path: string; publishOutcome: string }> = []
-    const outcome = await runDeferredFileEditRetry({ ...h4RetryCtx(), entry, emitPublishReceipt: (receipt) => receipts.push(receipt) } as never)
+    const outcome = await runDeferredFileEditRetry({ ...h4RetryCtx(), entry, emitPublishReceipt: (receipt: { toolUseId: string; path: string; publishOutcome: 'published' | 'retry' | 'conflict' }) => receipts.push(receipt) } as never)
     expect(outcome.status).toBe('applied')
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(receipts).toEqual([{ toolUseId: 'fe-retry', path: realpathSync.native(file), publishOutcome: 'conflict' }])
     // The thrown publish maps to 'retry' through the same seam.
     publishOutcome = new Error('transport down')
-    await runDeferredFileEditRetry({ ...h4RetryCtx(), entry, emitPublishReceipt: (receipt) => receipts.push(receipt) } as never)
+    await runDeferredFileEditRetry({ ...h4RetryCtx(), entry, emitPublishReceipt: (receipt: { toolUseId: string; path: string; publishOutcome: 'published' | 'retry' | 'conflict' }) => receipts.push(receipt) } as never)
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(receipts[1]).toMatchObject({ toolUseId: 'fe-retry', publishOutcome: 'retry' })
     fetchOutcome = 'ok'
