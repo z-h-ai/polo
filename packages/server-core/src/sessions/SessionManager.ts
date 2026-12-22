@@ -3684,6 +3684,21 @@ export class SessionManager implements ISessionManager {
           acquireEditLease: ({ productSpaceId, projectId, assetId }) =>
             this.acquireProjectEditLeaseFor(entry.workspaceId, { productSpaceId, projectId, assetId }),
           projectFilesWritable: managed.turnProjectFilesWritable !== false,
+          // R5 H4 (G4-b): the retry's fire-and-forget publish reports its
+          // settled outcome back to the renderer as a pure receipt (status
+          // 'applied' reused, no card payload) — same transient-channel
+          // discipline as the queue's own emit below (sessions may already
+          // be gone; address by the QUEUED workspace id).
+          emitPublishReceipt: (receipt) => {
+            this.sendEvent({
+              type: 'file_edit_result',
+              sessionId: entry.sessionId,
+              toolUseId: receipt.toolUseId,
+              path: receipt.path,
+              status: 'applied',
+              publishOutcome: receipt.publishOutcome,
+            }, entry.workspaceId)
+          },
           logger: {
             warn: (...args: unknown[]) => this.projectContextFacadeDeps!.platform.logger.warn?.(...args),
             error: (...args: unknown[]) => this.projectContextFacadeDeps!.platform.logger.error?.(...args),

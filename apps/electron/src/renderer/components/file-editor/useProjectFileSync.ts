@@ -824,6 +824,58 @@ export function publishNow(realPath: string, reason: FileEditorUploadReason | 's
 }
 
 /* ------------------------------------------------------------------ */
+/* Trusted-publish receipts (R5 H4)                                    */
+/* ------------------------------------------------------------------ */
+
+/** The trusted side's fire-and-forget project publish, settled. */
+export type TrustedPublishOutcome = 'published' | 'retry' | 'conflict'
+
+/**
+ * R5 H4 (G4-b): the second-round P2-1 leftover — the trusted publish's
+ * outcome never reached the renderer (fire-and-forget; the journal kept
+ * failures invisible). The receipt (same file_edit_result channel, status
+ * reused 'applied', NO card payload) closes that signal gap. Card/queue
+ * semantics are untouched — this only advances the SYNC knowledge:
+ *
+ * - published → the server holds the assistant's bytes: advance the publish
+ *   knowledge like confirmServerBytes does (lastPublishedRev adopts the
+ *   registry's writtenRev on a CLEAN face — on a dirty face the writtenRev
+ *   is the user's, not what was published), clear a stale 「未同步」 phase
+ *   and clear the assistant ownership (the upload loop is closed).
+ * - retry | conflict → the bytes did NOT land: phase failed surfaces the
+ *   「未同步到项目 · 重试」 chip; the chip's retry walks the existing
+ *   syncPending semantics. A conflict receipt never STACKS a card over an
+ *   existing conflict/incoming decision (the existing three-option chain
+ *   owns the file; the journal conflict routing via 启动补传 stays the
+ *   card's source of truth).
+ */
+export function noteTrustedPublishReceipt(realPath: string, outcome: TrustedPublishOutcome): void {
+  const entry = entries.get(realPath)
+  if (!entry?.project) return
+  if (outcome === 'published') {
+    const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
+    const cleanFace = !fileEditorRegistry.hasUnwrittenChanges(
+      fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
+      fileEditorRegistry.getPendingContent(realPath),
+    )
+    patchEntry(realPath, {
+      ...(cleanFace && writtenRev !== null ? { lastPublishedRev: writtenRev } : {}),
+      phase: 'idle' as const,
+      lastError: null,
+      assistantOwned: false,
+      ...(cleanFace && entry.conflict ? { conflict: null } : {}),
+    })
+    return
+  }
+  // retry | conflict: the bytes are NOT on the server.
+  if (entry.conflict || entry.incoming) return // a decision owns the file — no stacking
+  patchEntry(realPath, {
+    phase: 'failed',
+    lastError: outcome === 'conflict' ? 'trusted-publish-conflict' : 'trusted-publish-retry',
+  })
+}
+
+/* ------------------------------------------------------------------ */
 /* Startup journal retry + pagehide flush                              */
 /* ------------------------------------------------------------------ */
 

@@ -475,7 +475,16 @@ export type SessionEvent =
   //   4. POO-450 review P2: `reason` rides blocked/failed events so the
   //      failure card can say WHY (非点名文件 / 需位置授权 / 仅管理员可改 /
   //      lease-timeout); applied/partial/deferred carry none.
-  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; reason?: string; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string }
+  //   5. POO-450 R5 H4 (G4-b): `publishOutcome` marks the fire-and-forget
+  //      PROJECT publish's settled outcome as a pure RECEIPT — it rides the
+  //      SAME event type (no new event, no channel-snapshot churn) with
+  //      status reused 'applied' and NO card payload (changes/notDone/note/
+  //      needsReply/points/rev all absent). The renderer intake treats a
+  //      receipt as sync-knowledge only: never queued, never re-opens the
+  //      result card, never clears the queue. Without it a trusted-side
+  //      publish failure was invisible to the renderer (phase stayed idle,
+  //      the 「未同步」 chip never appeared, retry only logged).
+  | { type: 'file_edit_result'; sessionId: string; toolUseId: string; path: string; status: 'applied' | 'partial' | 'nothing-to-do' | 'deferred' | 'blocked' | 'failed'; reason?: string; changes?: FileEditChangeRecord[]; notDone?: FileEditNotDone[]; note?: string; needsReply?: boolean; points?: { point: string; done: number; notDone: number }[]; rev?: string; heldBy?: string; appliedAfterWait?: boolean; forkedPath?: string; publishOutcome?: 'published' | 'retry' | 'conflict' }
   // POO-450 (interface D): the assistant asks the sidebar to open a file
   // (`open_file_in_sidebar`, and the forkOnWrite "另出一份" hand-off). The
   // renderer routes it to the existing `browserArea.openFile`. TRANSIENT UI

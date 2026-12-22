@@ -1295,3 +1295,123 @@ describe('POO-450 R5 H1: 保守分支只认 bind 落戳字段，incoming 守卫�
     expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
   })
 })
+
+/* ------------------------------------------------------------------ */
+/* POO-450 R5 H4: 发布结果回执——只推进 sync 知识，不碰结果面             */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合）', () => {
+  function dispatchReceipt(outcome: 'published' | 'retry' | 'conflict'): void {
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-h4',
+      path: PATH,
+      status: 'applied',
+      publishOutcome: outcome,
+    })
+  }
+
+  it('published 回执 → 推进 lastPublishedRev + 清 failed + 清 assistantOwned；结果面零触碰（不进队列、不出 changeSet、不 bump）', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    diskContent = 'v2\n'
+    diskRev = REV2
+    // The applied event (assistant-owned, publish knowledge NOT advanced).
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-h4a',
+      path: PATH,
+      status: 'applied',
+      rev: REV2,
+      changes: [],
+    })
+    const revisionAfterApply = registry.getSnapshot(PATH)?.contentRevision ?? 0
+    const queuedAfterApply = registry.getSnapshot(PATH)?.queuedEvents.length ?? 0
+    const setsAfterApply = registry.getSnapshot(PATH)?.changeSets.length ?? 0
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
+    // The trusted publish settles and its receipt arrives.
+    dispatchReceipt('published')
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+    // The result surface is untouched by the RECEIPT: nothing queued, no
+    // change set, no revision bump (the receipt is pure sync knowledge —
+    // the applied event's own card payload is counted in the baselines).
+    expect(registry.getSnapshot(PATH)?.queuedEvents.length).toBe(queuedAfterApply)
+    expect(registry.getSnapshot(PATH)?.changeSets.length).toBe(setsAfterApply)
+    expect(registry.getSnapshot(PATH)?.contentRevision).toBe(revisionAfterApply)
+    // The ownership cleared with the confirmation (no scheduleSelfSavePublish
+    // involved — the receipt alone did it): a later user write-settle then
+    // gets its detach flush probe + CAS round for the renderer's own bytes.
+    diskContent = 'v3-user\n'
+    diskRev = REV3
+    registry.markLoaded(PATH, { content: 'v3-user\n', rev: REV3, eol: 'lf', bom: false, describe: null })
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.pcGetAsset).toBe(1)
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('failed 相被 published 回执清除（对照 R4 G5-f 的 confirm 清 failed）', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    registry.markLoaded(PATH, { content: 'settled bytes\n', rev: REVJ, eol: 'lf', bom: false, describe: null })
+    syncPendingOutcome = 'retry'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    dispatchReceipt('published')
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(getSnapshot(PATH)?.lastError).toBeNull()
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  it('retry 回执 → phase failed（「未同步」chip 语义），重试入口走既有 syncPending；结果面零触碰', async () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    dispatchReceipt('retry')
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    expect(getSnapshot(PATH)?.lastError).toBe('trusted-publish-retry')
+    expect(registry.getSnapshot(PATH)?.queuedEvents.length).toBe(0)
+    // The chip's retry walks the existing renderer publish semantics.
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    syncPendingOutcome = 'published'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+  })
+
+  it('conflict 回执 → 无既有卡时只置 failed 不开卡；已有三选一卡时不重复弹（卡保持、队列不动）', async () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // No decision up: the receipt surfaces the failure WITHOUT stacking a
+    // card — the journal conflict routing (启动补传) stays the card's source.
+    dispatchReceipt('conflict')
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    expect(getSnapshot(PATH)?.lastError).toBe('trusted-publish-conflict')
+    // With a decision already up: no stacking, no change.
+    syncPendingOutcome = 'conflict'
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    const conflictBefore = getSnapshot(PATH)?.conflict
+    expect(conflictBefore).not.toBeNull()
+    dispatchReceipt('conflict')
+    expect(getSnapshot(PATH)?.conflict).toBe(conflictBefore)
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    expect(registry.getSnapshot(PATH)?.queuedEvents.length).toBe(0)
+  })
+
+  it('无 entry / 无 project 的回执安全 no-op（不创建 entry）', () => {
+    dispatchReceipt('published')
+    expect(getSnapshot(PATH)).toBeNull()
+    noteIncomingVersion(PATH, { version: 4 }) // project-less entry
+    dispatchReceipt('retry')
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+  })
+})

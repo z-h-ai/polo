@@ -35,6 +35,12 @@ export interface FileEditResultEvent {
   heldBy?: string
   appliedAfterWait?: boolean
   forkedPath?: string
+  /** R5 H4 (G4-b): the trusted-side fire-and-forget publish's settled
+   * outcome as a pure RECEIPT — status is reused 'applied' and NO card
+   * payload rides along (changes/notDone/note/needsReply/points/rev absent).
+   * The intake below advances ONLY the sync knowledge: never queued, never
+   * re-opens the result card, never clears the queue. */
+  publishOutcome?: 'published' | 'retry' | 'conflict'
 }
 
 /** Interface D: the assistant asks the sidebar to open a file. */
@@ -77,6 +83,13 @@ function openInSidebar(event: { sessionId?: string; path: string; title?: string
 /** Route one bridge event into the registry (pure apart from registry state). */
 export function dispatchFileEditorSessionEvent(event: FileEditorQueuedEvent): void {
   if (event.type === 'file_edit_result') {
+    // R5 H4 (G4-b): a publish receipt is NOT a result event — it carries no
+    // card payload and must not touch the result surface at all (不重开结果
+    // 卡、不清队列、不动 pending 语义). It only advances the sync knowledge.
+    if (event.publishOutcome) {
+      projectFileSync.noteTrustedPublishReceipt(event.path, event.publishOutcome)
+      return
+    }
     fileEditorRegistry.queueFileEditResult(event)
     // R5 H2 (S2): an applied/partial ai-edit's bytes are the TRUSTED side's
     // upload job — mark the sync entry assistant-owned so no renderer publish

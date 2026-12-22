@@ -219,6 +219,13 @@ export interface RunDeferredFileEditRetryInput {
   acquireEditLease?: AcquireEditLeaseHook
   /** Review P1-6: THIS turn's managers-policy verdict, re-checked. */
   projectFilesWritable?: boolean
+  /**
+   * R5 H4 (G4-b): the deferred retry's fire-and-forget publish reports its
+   * settled outcome through this seam (the same pure receipt the live path
+   * emits — status 'applied' reused, no card payload). Absent = the retry
+   * publish stays silent (the old logger-only behavior).
+   */
+  emitPublishReceipt?: (receipt: { toolUseId: string; path: string; publishOutcome: 'published' | 'retry' | 'conflict' }) => void
   logger?: { warn?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void }
 }
 
@@ -363,9 +370,17 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
         assetId: entry.project.assetId,
         ...(baselineChecksumSha256 !== undefined ? { baselineChecksumSha256 } : {}),
         reason: 'ai-edit',
-      }, { deps: input.deps, ctx: input.requestContext }).catch(() => {
+      }, { deps: input.deps, ctx: input.requestContext }).then((published) => {
+        // R5 H4 (G4-b): the receipt — same shape as the live path's.
+        input.emitPublishReceipt?.({
+          toolUseId: entry.toolUseId,
+          path: targetPath,
+          publishOutcome: published.status === 'published' ? 'published' : published.status === 'conflict' ? 'conflict' : 'retry',
+        })
+      }).catch(() => {
         // The journal entry stays (enqueuePendingUpload inside publish);
         // syncPending owns the retry — never a silent overwrite.
+        input.emitPublishReceipt?.({ toolUseId: entry.toolUseId, path: targetPath, publishOutcome: 'retry' })
       })
     }
     return {
@@ -444,6 +459,11 @@ export interface FileEditAtToolFacadeInput {
     heldBy?: string
     appliedAfterWait?: boolean
     forkedPath?: string
+    /** POO-450 R5 H4 (G4-b): the fire-and-forget project publish's settled
+     * outcome rides back as a pure RECEIPT (status reused 'applied', no card
+     * payload) so the renderer can advance its sync knowledge — the
+     * publish-knowledge loop no longer depends on the 60s recheck alone. */
+    publishOutcome?: 'published' | 'retry' | 'conflict'
   }) => void
   emitOpenFileInSidebar: (event: { path: string; title?: string; toolUseId?: string }) => void
   /**
@@ -745,8 +765,24 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
               // overwrite.
               input.logger?.warn?.('[file-edit] project publish conflict (journal keeps the entry):', targetPath)
             }
+            // R5 H4 (G4-b): the settled outcome rides back as a pure receipt
+            // (status 'applied' reused, no card payload — the renderer's
+            // intake advances ONLY the sync knowledge; the result card and
+            // queue semantics are untouched).
+            emitFileEditEvent({
+              toolUseId: req.toolUseId,
+              path: targetPath,
+              status: 'applied',
+              publishOutcome: published.status === 'published' ? 'published' : published.status === 'conflict' ? 'conflict' : 'retry',
+            })
           }).catch((error) => {
             input.logger?.warn?.('[file-edit] project publish failed (journal keeps the entry):', error instanceof Error ? error.message : String(error))
+            emitFileEditEvent({
+              toolUseId: req.toolUseId,
+              path: targetPath,
+              status: 'applied',
+              publishOutcome: 'retry',
+            })
           })
         }
         const outcome: FileEditAtOutcome = {

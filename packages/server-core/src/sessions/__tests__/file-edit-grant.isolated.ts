@@ -780,3 +780,120 @@ describe('POO-450 U6 contract pins', () => {
     expect(grantSource).toContain("'<file_edit_target>'")
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* R5 H4 (G4-b): the publish receipt rides the settled outcome back     */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R5 H4: publish receipts (live + deferred retry paths)', () => {
+  const { homedir } = require('os') as typeof import('os')
+
+  function h4RetryFile(): string {
+    const { mkdtempSync, writeFileSync } = require('fs') as typeof import('fs')
+    const { join } = require('path') as typeof import('path')
+    const dir = mkdtempSync(join(homedir(), '.polo450-h4-retry-'))
+    const p = join(dir, 'report.md')
+    writeFileSync(p, '# 报告\n2026 年度总结\n', 'utf-8')
+    return p
+  }
+
+  function h4RetryEntry(file: string) {
+    const { enqueueDeferredFileEdit } = require('../../file-edit/deferred-queue') as typeof import('../../file-edit/deferred-queue')
+    return enqueueDeferredFileEdit({
+      sessionId: 's-retry',
+      workspaceId: 'w1',
+      realPath: realpathSync.native(file),
+      edits: [opFor(file)],
+      scope: 'selection',
+      toolUseId: 'fe-retry',
+      project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as-1' },
+    })
+  }
+
+  function h4RetryCtx() {
+    return {
+      deps,
+      pipelineContext: { workspaceId: 'w1', sessionDir: '/tmp/x', sessionPermissionMode: 'allow-all', sessionId: 's-retry' },
+      requestContext: { clientId: 'test', workspaceId: 'w1', webContentsId: null },
+      projectFilesWritable: true,
+      logger: { warn: () => {}, error: () => {} },
+    } as never
+  }
+
+  it('live path: the settled fire-and-forget publish emits a pure receipt (status applied reused, no card payload)', async () => {
+    const { mkdtempSync, writeFileSync } = require('fs') as typeof import('fs')
+    const { join } = require('path') as typeof import('path')
+    const dir = mkdtempSync(join(homedir(), '.polo450-h4-live-'))
+    const file = join(dir, 'report.md')
+    writeFileSync(file, '# 报告\n2026 年度总结\n', 'utf-8')
+    registerFileEditTurnGrant('s-h4', {
+      realPath: realpathSync.native(file),
+      turnGeneration: 3,
+      project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as-9' },
+    })
+    const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
+    const facade = createFileEditAtToolFacade({
+      deps,
+      sessionId: 's-h4',
+      workspaceId: 'w1',
+      resolveTurnContext: () => ({ sessionDir: '/tmp/x', permissionMode: 'allow-all', projectFilesWritable: true, turnGeneration: 3 }),
+      emitFileEditEvent: (event) => events.fileEdit.push(event as Record<string, unknown>),
+      emitOpenFileInSidebar: (event) => events.sidebar.push(event as Record<string, unknown>),
+    })
+    dispatchOutcome = {
+      status: 'applied',
+      rev: '1'.repeat(64),
+      changes: [{ id: 'h4:1', anchor: { kind: 'text', line: 2, col: 1 }, before: '2026', after: '2027', op: 'replace-text', locate: { line: 2 } }],
+      notDone: [],
+    }
+    publishCalls.length = 0
+    publishOutcome = { status: 'published', assetId: 'as-9', version: 11, revision: 45 }
+    const outcome = await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-h4' })
+    expect(outcome.status).toBe('applied')
+    expect(publishCalls).toHaveLength(1)
+    await new Promise((resolve) => setTimeout(resolve, 0)) // the void publish settles
+    // [0] the result card event; [1] the pure receipt.
+    expect(events.fileEdit).toHaveLength(2)
+    expect(events.fileEdit[1]).toEqual({ toolUseId: 'fe-h4', path: realpathSync.native(file), status: 'applied', publishOutcome: 'published' })
+    // Retry and conflict outcomes map onto the same receipt shape.
+    publishOutcome = { status: 'retry', reason: 'network', detail: 'offline' }
+    await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-h4b' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    publishOutcome = { status: 'conflict', currentRevision: 44 }
+    await facade.applyEdits({ file, edits: [opFor(file)], scope: 'selection', toolUseId: 'fe-h4c' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(events.fileEdit[3]).toMatchObject({ toolUseId: 'fe-h4b', status: 'applied', publishOutcome: 'retry' })
+    expect(events.fileEdit[5]).toMatchObject({ toolUseId: 'fe-h4c', status: 'applied', publishOutcome: 'conflict' })
+    expect('changes' in events.fileEdit[5]!).toBe(false)
+    expect('rev' in events.fileEdit[5]!).toBe(false)
+  });
+
+  it('deferred retry path: the publish receipt rides emitPublishReceipt (absent seam stays silent)', async () => {
+    resetDeferredFileEditQueueForTests()
+    dispatchCalls.length = 0
+    trace.length = 0
+    fetchCalls.length = 0
+    publishCalls.length = 0
+    fetchOutcome = 'ok'
+    publishOutcome = { status: 'conflict', currentRevision: 46 }
+    dispatchOutcome = {
+      status: 'applied',
+      rev: '2'.repeat(64),
+      changes: [{ id: 'h4r:1', anchor: { kind: 'text', line: 2, col: 1 }, before: '2026', after: '2027', op: 'replace-text', locate: { line: 2 } }],
+      notDone: [],
+    }
+    const file = h4RetryFile()
+    const entry = h4RetryEntry(file)
+    const receipts: Array<{ toolUseId: string; path: string; publishOutcome: string }> = []
+    const outcome = await runDeferredFileEditRetry({ ...h4RetryCtx(), entry, emitPublishReceipt: (receipt) => receipts.push(receipt) } as never)
+    expect(outcome.status).toBe('applied')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(receipts).toEqual([{ toolUseId: 'fe-retry', path: realpathSync.native(file), publishOutcome: 'conflict' }])
+    // The thrown publish maps to 'retry' through the same seam.
+    publishOutcome = new Error('transport down')
+    await runDeferredFileEditRetry({ ...h4RetryCtx(), entry, emitPublishReceipt: (receipt) => receipts.push(receipt) } as never)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(receipts[1]).toMatchObject({ toolUseId: 'fe-retry', publishOutcome: 'retry' })
+    fetchOutcome = 'ok'
+  });
+})
