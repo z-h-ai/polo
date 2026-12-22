@@ -85,8 +85,16 @@ describe('POO-400 model guidance contract (five surfaces)', () => {
     expect(help).toContain('otherwise asks the user or returns guidance')
   })
 
-  test('doc and system prompt list the external confirmation-card commands and act conditions', () => {
-    expect(doc).toContain('`evaluate`, `drag`, `upload`')
+  test('doc and system prompt list the external confirmation rules and act conditions', () => {
+    // POO-477: the doc now documents the nine-item blacklist for FULL ACCESS —
+    // only the nine items ask on a real website, everything else executes
+    // cardless, and reading gets the forthcoming read-only command (POO-478).
+    // The system prompt keeps the confirmation-card command list until its own
+    // surface update (POO-473/478 scope).
+    expect(doc).toContain('nine-item blacklist')
+    expect(doc).toContain('ask EVERY time')
+    expect(doc).toContain('ONCE PER SITE')
+    expect(doc).toContain('forthcoming, POO-478')
     expect(sys).toContain('evaluate, drag, upload')
     for (const [name, text] of [['doc', doc], ['system prompt', sys]] as const) {
       expect(text, name).toContain('no dangerous word')
