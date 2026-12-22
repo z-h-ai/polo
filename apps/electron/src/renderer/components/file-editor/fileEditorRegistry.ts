@@ -767,8 +767,10 @@ export function markChangeRecordsUndone(realPath: string, recordIds: readonly st
  * U9: bump the content revision so the viewers re-read their bytes.
  * U13: the OPTIONAL reason records WHY the bytes changed outside the
  * autosave path (ai-edit | undo | restore | merge | revert) — the project
- * sync controller reads it to publish immediately under the right label
- * (助手改动/撤销/还原/合并 → 立即上传).
+ * sync controller reads it. R4 G4/R5 H2 口径: ONLY the user-source reasons
+ * (undo/restore/merge/revert) arm an immediate renderer publish; 'ai-edit'
+ * never publishes from the renderer (the trusted side owns the upload end
+ * to end), the reason there only drives the viewer re-read.
  */
 export function bumpContentRevision(realPath: string, uploadReason?: FileEditorUploadReason): void {
   const entry = entries.get(realPath)

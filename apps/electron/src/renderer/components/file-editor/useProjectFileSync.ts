@@ -424,6 +424,12 @@ export function confirmServerBytes(realPath: string, serverChecksum: string | nu
   // With the server CONFIRMED to hold exactly our bytes and the editor face
   // carrying nothing unwritten, clear it; with unwritten content the user's
   // decision stays up.
+  //
+  // R5 G5② 遗留观察（现状与去向，不改行为）：确认清卡并不删除可信侧 journal
+  // 里对应的条目——条目会在下一次 syncPending 补传中成功发布后被可信侧自行
+  // removePendingUpload（即使卡已清，补传重复上传也以 checksum 去重/新版本
+  // 收敛），渲染器侧则因 assistantOwned 跳过 + 确认闭环（lastPublishedRev
+  // 已推进）不再对这批字节发任何 CAS，天然收敛，无需在此删条目。
   const cleanFace = !fileEditorRegistry.hasUnwrittenChanges(
     fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
     fileEditorRegistry.getPendingContent(realPath),
@@ -660,8 +666,9 @@ export async function publishEntry(
   // journal 重试), with the 60s recheck's confirmServerBytes closing the
   // publish-knowledge loop. self-save/undo/restore/merge/revert keep the
   // renderer publish (the trusted side never fires those); fork / non-
-  // project paths were never published and stay so (this gate is upstream
-  // of the project check only in ordering, the semantics are identical).
+  // project paths were never published and stay so (the project check above
+  // runs FIRST — this gate sits downstream of it and therefore only ever
+  // sees project entries; the semantics are identical).
   if (reason === 'ai-edit') return 'clean'
   // R5 H2 (S2): defense-in-depth beside detachProjectFileSyncHost's skip —
   // while the entry is assistant-owned no renderer publish may CAS those

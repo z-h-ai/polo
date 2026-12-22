@@ -356,3 +356,8 @@ web/pptx 分发）落地后，本 harness 只改 harness 侧（场景 + 装配 +
 两个 run 的 `runtime.json` `sourceRef` 均为 `2a9a1d3de60a99a9856a1766371a4d2b55bfeb9a`。
 UEV-11 状态维持 **implemented**；57d94dbe0 已 revert 的前提下 ⌘F 通路由
 Main 侧拦截照常服务（§9.2 的观察不变），产品代码本轮零改动。
+
+> R5 补记（POO-450 第五轮审查 H1–H5 修复轮）：本轮 G1–G5（含 H1 复核
+> 保守分支、H2/H3 assistantOwned 发布归属、H4 发布回执、H5 注释收口）全部
+> 落在项目文件同步引擎 / 事件通道与文档层，**不触及 UEV-11 的 ⌘F 通路**
+> （Main 侧 `attachHostShortcutListener` → `emitNudge('find')` 路由零改动）。
