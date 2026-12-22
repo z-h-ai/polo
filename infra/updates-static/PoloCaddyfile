@@ -18,6 +18,16 @@
 		}
 		respond @internalReleaseState "Not found" 404
 
+		# Installers must download, never render inline: without an explicit
+		# Content-Type the default MIME table serves .dmg as text/plain and a
+		# browser such as Safari may navigate away from the page that started
+		# the download instead of saving the file. Manifests (yml/json) are
+		# deliberately not matched: electron-updater reads them as text.
+		@installerDownloads {
+			path_regexp installer_dl ^/electron/.+\.(dmg|exe|zip|blockmap)$
+		}
+		header @installerDownloads Content-Type "application/octet-stream"
+
 		# latest is an atomically replaced pointer. Every file below it must be
 		# revalidated, otherwise a newly fetched manifest can name an old cached
 		# installer at the same fixed URL.
