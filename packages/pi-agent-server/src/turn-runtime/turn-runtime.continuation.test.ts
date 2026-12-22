@@ -44,7 +44,14 @@ interface ScriptedRun {
   reminder?: FakeMessage;
 }
 
-function scriptedSession(runs: ScriptedRun[], options: { holdContinuation?: boolean; abortDelayMs?: number } = {}) {
+function scriptedSession(runs: ScriptedRun[], options: {
+  holdContinuation?: boolean;
+  abortDelayMs?: number;
+  /** The SDK abort never settles at all (no aborted segment, no gate release) — the「永不收尾」shape. */
+  abortNeverSettles?: boolean;
+  /** sendCustomMessage itself throws (the reminder send fails). */
+  sendCustomMessageError?: Error;
+} = {}) {
   const state = { messages: [] as AgentMessage[] };
   let subscriber: ((event: unknown) => void) | null = null;
   let runIndex = 0;
@@ -80,6 +87,7 @@ function scriptedSession(runs: ScriptedRun[], options: { holdContinuation?: bool
     },
     sendCustomMessage: async (message: FakeMessage, sendOptions: FakeMessage) => {
       reminders.push({ message, options: sendOptions });
+      if (options.sendCustomMessageError) throw options.sendCustomMessageError;
       if (options.holdContinuation) await continuationGate;
       if (runIndex < runs.length) emitRun(runs[runIndex++]!);
     },
@@ -87,7 +95,10 @@ function scriptedSession(runs: ScriptedRun[], options: { holdContinuation?: bool
       // The SDK abort path: the in-flight run ends aborted; a held
       // continuation is released so the turn can settle. abortDelayMs models
       // a SLOW SDK abort (the run settles long after session.abort() was
-      // called) for the P3-3 flush-grace test — real timers.
+      // called) for the P3-3 flush-grace test — real timers. abortNeverSettles
+      // models a fully WEDGED SDK: no aborted segment ever arrives, no gate
+      // release — the runtime must still finalize through its own bail.
+      if (options.abortNeverSettles) return;
       const settle = (): void => {
         if (runIndex < runs.length) {
           const run = runs[runIndex++]!;
@@ -187,9 +198,26 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
       { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { total: 0 } },
     ]);
     expect(merged!.input).toBe(150);
-    // The non-input fields still read the last segment (per plan §7 ruling ④).
-    expect(merged!.cacheRead).toBe(0);
+    // Output stays summed across segments (each request billed its own).
     expect(merged!.output).toBe(53);
+  });
+
+  it('POO-480 review closing (probe N13): every context field reads the LAST NON-ZERO segment — an aborted continuation segment must not zero the reading', () => {
+    // The probe N13 shape: the first segment billed the real context
+    // (cacheRead 4800), the continuation segment died on an abort before its
+    // request was billed (all-zero context) — the merged reply must still
+    // reflect the context that was actually live.
+    const merged = mergeUsage([
+      { input: 2000, output: 900, cacheRead: 4800, cacheWrite: 256, totalTokens: 7956, cost: { total: 0.02 } },
+      { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } },
+    ]);
+    expect(merged).toMatchObject({
+      input: 2000,
+      cacheRead: 4800,
+      cacheWrite: 256,
+      totalTokens: 7956,
+      output: 902,
+    });
   });
 
   it('P3-2: the cost structure is ALWAYS present (zero-valued when no segment carries cost)', () => {
@@ -436,6 +464,117 @@ describe('POO-480 unit 6 — the text continuation path (fake session, real runt
     const messageEnds = assistantEndsOf(events);
     expect(messageEnds).toHaveLength(1);
     expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'keptpartial tail' }]);
+  });
+
+  it('POO-480 review closing: an abort in the JUDGMENT GAP releases the held candidate as the final body — no reminder, no continuation', async () => {
+    // The abort lands after the length message_end was held as a continuation
+    // candidate (pendingSegment) but BEFORE the loop judged it: performRecovery's
+    // abort re-check must win, so the candidate is released verbatim-equivalent
+    // as the terminal body and no reminder request ever goes out.
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'part one', stopReason: 'length', id: 'seg-1' })] },
+    ]);
+    const { runtime, events } = harness(session);
+    const done = runtime.run();
+    // requestAbort runs synchronously to its first await — abortRequested is
+    // set while the loop is parked on the prompt/drain awaits, i.e. inside the
+    // judgment gap.
+    await runtime.requestAbort();
+    await done;
+
+    expect(reminders).toHaveLength(0);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ continuations: 0, segments: 0 });
+    expect(events.filter(event => event.type === 'polo_turn_status' && event.phase === 'continuing')).toHaveLength(0);
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'part one' }]);
+    expect((messageEnds[0]!.message as FakeMessage).stopReason).toBe('length');
+  });
+
+  it('POO-480 review P3-4: a FAILED reminder send clears the pending raise override before the turn ends in error', async () => {
+    // The thinking-only retry set the one-request raise override, then
+    // sendCustomMessage threw: no continuation request will consume the
+    // override, and a left-behind value would silently raise the NEXT turn's
+    // first request. The catch must clear it (setNextRequestMaxTokens(undefined)).
+    const policy = stubPolicy({ raise: 131_072 });
+    const { session, reminders } = scriptedSession([
+      { assistant: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'long reasoning' }], stopReason: 'length', id: 'seg-1' }] },
+    ], { sendCustomMessageError: new Error('subprocess is shutting down') });
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'override-clear-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: (message, code) => events.push({ type: 'error', message, code }),
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      outputLimitPolicy: policy as never,
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000 },
+      clock: fakeClock(),
+      debug: () => { },
+    });
+    session.subscribe(event => {
+      if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+    });
+    await runtime.run();
+
+    // The raise was applied, the send failed, the override was cleared.
+    expect(reminders).toHaveLength(1);
+    expect(policy.calls).toContainEqual({ method: 'setNextRequestMaxTokens', value: 131_072 });
+    expect(policy.calls).toContainEqual({ method: 'setNextRequestMaxTokens', value: undefined });
+    // The failure surfaced on the error channel and the turn ended in error.
+    expect(events.find(event => event.type === 'error')).toMatchObject({ message: 'subprocess is shutting down', code: 'prompt_error' });
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'error' });
+    // No further continuation was attempted after the failed send.
+    expect(turnEndOf(events)!.auto).toMatchObject({ thinkingRetries: 1 });
+  });
+
+  it('P3-3 closing half: the flush grace EXPIRES when the SDK never delivers the aborted segment — the buffered content is released as-is (real clock)', async () => {
+    // The abort bail fired, a merge is active, and the SDK never settles (no
+    // aborted message_end ever lands): the bounded grace must expire and the
+    // turn must still finalize — releasing whatever is buffered (「按已缓冲
+    // 内容放行」), bounded at 2×drainDeadlineMs total.
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'kept', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 'never arrives', stopReason: 'length', id: 'seg-2' })] },
+    ], { holdContinuation: true, abortNeverSettles: true });
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'grace-expiry-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: () => { },
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 100, compactionDeadlineMs: 300_000 },
+      clock: realTurnClock,
+      debug: () => { },
+    });
+    session.subscribe(event => {
+      if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+    });
+    const done = runtime.run();
+    await new Promise(resolve => setTimeout(resolve, 30)); // the loop reaches the parked continuation ('kept' in the buffer)
+    const t0 = Date.now();
+    await runtime.requestAbort();
+    // Bounded: bail (100ms) + grace (100ms) — far below the parked SDK's forever.
+    expect(Date.now() - t0).toBeLessThan(500);
+    await Promise.race([done, new Promise(resolve => setTimeout(resolve, 50))]);
+
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ continuations: 1 });
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    // The buffered segment went out as-is; the never-delivered segment added nothing.
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'kept' }]);
+    // The reminder WAS sent (the continuation committed before the abort) —
+    // this test pins the expiry, not the reminder suppression.
+    expect(reminders).toHaveLength(1);
   });
 
   it('autoContinue:false keeps the unit 3 live flow: no hold, no reminder, terminal incomplete', async () => {

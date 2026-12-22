@@ -1120,6 +1120,63 @@ test('W24 four consecutive truncated tool calls: each blocked, the 4th halts the
   })
 }, 120_000)
 
+test('W26 truncated PROXY tool call (session tool): never executed in the main process, fixed error result reaches the model, complete call path intact', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    withSessionTool: true, // probe_tool is a session-registered PROXY tool (executes in the main process)
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        return new Response(sseToolCalls([
+          { id: 'call-cut-proxy', name: 'probe_tool', args: '{"half":"written json tha' },
+        ], 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('done after the proxy tool', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const turn = await io.promptTurn('truncated proxy tool')
+    // The interception is safety behaviour: one block recorded, the turn then continues on the resent (smaller) call.
+    const end = expectTurnContract(turn.turnId, turn.events, 'completed', { toolBlocks: 1 })
+    expect(end.reasons).toContain('tool_call_truncated')
+    // 主进程无执行: the truncated proxy call NEVER produced a tool_execute_request
+    // (the interception stops it before the main-process execution channel).
+    expect(io.outbound.filter(m => m.type === 'tool_execute_request' && m.canonicalTurnId === turn.turnId)).toHaveLength(0)
+    // P2-1: the blocked call surfaces as an ERROR tool result on the wire.
+    const blockedEnd = turn.events.find(m => m.type === 'event' && m.event?.type === 'tool_execution_end' && m.event.toolCallId === 'call-cut-proxy')
+    expect(blockedEnd).toBeDefined()
+    expect(blockedEnd!.event.isError).toBe(true)
+    // The model got the fixed error result and resent.
+    expect(streamingRequests).toBe(2)
+    const secondRequest = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))[1]!
+    expect(JSON.stringify(secondRequest.body.messages)).toContain('Incomplete arguments — this call did not arrive in full and was not run')
+  })
+}, 120_000)
+
+test('W27 true downgrade positive case: the registered 65536 cap rejected → transparent resend at 32000, limitDowngrades counts ONE (not raise_fallback)', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: (_body) => {
+      streamingRequests++
+      // Request 1 (registered 65536) hits the gateway's max_tokens rejection
+      // shape; the wrapper transparently resends at the ladder's first lower
+      // rung (32000), which succeeds.
+      if (streamingRequests === 1) return maxTokensRejectResponse()
+      return new Response(sseStop('the reply at the downgraded cap', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const before = io.captured().length
+    const turn = await io.promptTurn('downgraded cap turn')
+    expectTurnContract(turn.turnId, turn.events, 'completed', { limitDowngrades: 1 })
+    const caps = io.captured().slice(before)
+      .filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      .map(c => (c.body.max_tokens ?? c.body.max_completion_tokens) as number)
+    expect(caps).toEqual([65_536, 32_000])
+    expect(streamingRequests).toBe(2)
+  })
+}, 120_000)
+
 test('W25 (P1-2) the continuation request fails with a plain 500: the already-written body is released (text lands), THEN the red card, outcome=error', async () => {
   let streamingRequests = 0
   await withWireWorker({

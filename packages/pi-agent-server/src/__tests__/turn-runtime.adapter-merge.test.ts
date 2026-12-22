@@ -69,8 +69,8 @@ const oneDeltaThenHold = (text: string) => {
 interface AdaptedTrace {
   /** Streamed text per sub-turn id (what the renderer would hold). */
   deltas: Map<string, string>
-  /** text_completes in arrival order. */
-  completes: Array<{ turnId: string; text: string; isIntermediate: boolean }>
+  /** text_completes in arrival order, with their OUTBOUND event index (N2: same space as errors.at). */
+  completes: Array<{ turnId: string; text: string; isIntermediate: boolean; at: number }>
   errors: Array<{ type: string; at: number }>
   turnOutcomes: Array<{ outcome: string; auto: Record<string, number>; at: number }>
   turnStarted: number
@@ -88,7 +88,7 @@ async function adaptEvents(events: Outbound[]): Promise<AdaptedTrace> {
         const id = ev.turnId ?? '?'
         trace.deltas.set(id, (trace.deltas.get(id) ?? '') + ev.text)
       } else if (ev.type === 'text_complete') {
-        trace.completes.push({ turnId: ev.turnId ?? '?', text: ev.text, isIntermediate: ev.isIntermediate === true })
+        trace.completes.push({ turnId: ev.turnId ?? '?', text: ev.text, isIntermediate: ev.isIntermediate === true, at: index })
       } else if (ev.type === 'error' || ev.type === 'typed_error') {
         trace.errors.push({ type: ev.type, at: index })
       } else if (ev.type === 'turn_outcome') {
@@ -269,10 +269,12 @@ test('AM2 (P1-2) the continuation request gets a plain 500: the written body lan
     const final = trace.completes.find(complete => !complete.isIntermediate)!
     expect(final.text).toBe('seg0 kept text ')
     expect(trace.deltas.get(final.turnId)).toBe('seg0 kept text ')
-    // 红卡 after the text_complete, before the terminal.
-    const finalIndex = trace.completes.findIndex(complete => !complete.isIntermediate)
+    // 红卡 after the text_complete, before the terminal. N2: both sides are
+    // OUTBOUND event indices now (the completes array is not the event stream
+    // — comparing `at` against an array position was a cross-space comparison
+    // that could never fail).
     expect(trace.errors.length).toBeGreaterThanOrEqual(1)
-    expect(trace.errors[0]!.at).toBeGreaterThan(finalIndex)
+    expect(trace.errors[0]!.at).toBeGreaterThan(final.at)
   })
 }, 120_000)
 

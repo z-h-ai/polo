@@ -149,9 +149,10 @@ import { createPiPromptEventDrain } from '../prompt-turn-context.ts';
 // mergeUsage (plan §3, restored by POO-480 unit 6 per §7 ruling ④ — unit 3
 // removed it because single-segment turns have nothing to merge). One merged
 // reply's usage: input / cacheRead / cacheWrite / totalTokens from the LAST
-// segment (the context actually billed there), output tokens and the cost
-// fields summed across every segment (each continuation request billed its
-// own output).
+// NON-ZERO segment (the context actually billed there — a trailing aborted
+// segment reports zeros and must not zero the reading), output tokens and the
+// cost fields summed across every segment (each continuation request billed
+// its own output).
 // ---------------------------------------------------------------------------
 
 /** Structural shape of the pi-ai assistant usage (no SDK types needed). */
@@ -173,9 +174,13 @@ export interface MergedUsage {
 export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefined {
   if (usages.length === 0) return undefined;
   const last = usages[usages.length - 1]!;
-  // POO-480 review P3-2: `input` reads the LAST NON-ZERO segment. A trailing
-  // aborted/held segment reports input 0 (nothing was billed on it) — taking
-  // `last.input` blindly would zero the whole merged reply's input reading.
+  // POO-480 review P3-2 (unit 8 review closing): ALL FOUR context fields read
+  // the LAST NON-ZERO segment. A trailing aborted/held segment reports zeros
+  // across the board (nothing was billed on it) — taking `last.*` blindly
+  // would zero the merged reply's context reading exactly when it matters
+  // (e.g. the probe N13 shape: the first segment's cacheRead 4800 was the
+  // real context, the continuation segment died on an abort before its
+  // request was billed).
   let lastNonZero = last;
   for (let index = usages.length - 1; index >= 0; index--) {
     const usage = usages[index]!;
@@ -195,9 +200,9 @@ export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefi
   };
   return {
     input: lastNonZero.input ?? 0,
-    cacheRead: last.cacheRead ?? 0,
-    cacheWrite: last.cacheWrite ?? 0,
-    totalTokens: last.totalTokens ?? 0,
+    cacheRead: lastNonZero.cacheRead ?? 0,
+    cacheWrite: lastNonZero.cacheWrite ?? 0,
+    totalTokens: lastNonZero.totalTokens ?? 0,
     output: usages.reduce((acc, usage) => acc + (typeof usage.output === 'number' ? usage.output : 0), 0),
     // POO-480 review P3-2: the cost structure is ALWAYS present — zero-valued
     // when the segments carry none. The main-process adapter reads
@@ -1156,6 +1161,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       // finalizes 'aborted' DIRECTLY; an abort that settles later is
       // harmless (post-terminal events are dropped by the observe gate), so
       // it is deliberately not awaited past the race.
+      // P3-3 (review closing): with a merge active the worst-case finalization
+      // is TWO windows — this race's bail (drainDeadlineMs) PLUS the flush
+      // grace below (drainDeadlineMs) = 2×drainDeadlineMs, 20s at the shipped
+      // defaults — still bounded either way: worst case the buffered text is
+      // released as-is after the grace.
       let wake: (() => void) | undefined;
       const timeoutGate = new Promise<void>(resolve => { wake = resolve; });
       const timeoutHandle = clock.setTimeout(() => wake?.(), params.drainDeadlineMs);
