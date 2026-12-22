@@ -64,6 +64,7 @@ import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, Pending
 import { useNotificationNudge } from '@/components/app-shell/NotificationNudgeToast'
 import { useDisplayNamesRegistry } from '@/hooks/useDisplayNamesRegistry'
 import { coerceInputText } from './lib/input-text'
+import { stripMarkdown } from './utils/text'
 import { createChatFileLinkOpener, createChatLinkOpener } from './lib/chat-link-routing'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
 import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallback } from './lib/session-load'
@@ -94,7 +95,6 @@ import {
 import { sourcesAtom } from '@/atoms/sources'
 import { skillsAtom } from '@/atoms/skills'
 import { projectCallableSkillsAtomFamily, projectCallableSkillsScopeKey } from '@/atoms/projectCallableSkills'
-import { notificationsEnabledAtom } from '@/atoms/app-settings'
 import { composerSkillAsLoadedSkill } from '@/components/ui/skill-mention-menu'
 import { extractBadges } from '@/lib/mentions'
 import { stripFailedOptimisticMessage } from '@/lib/send-failure'
@@ -432,6 +432,17 @@ export default function App() {
     return workspace?.remoteServer?.remoteWorkspaceId ?? null
   }, [windowWorkspaceId, workspaces])
 
+  // POO-468 review M1: is THIS window showing a REMOTE (Connect remote)
+  // workspace? `remoteServer` is the renderer's reliable remote marker — the
+  // workspace's handler calls proxy over WebSocket and its sessions run on
+  // the remote server (whose reminder hook is a no-op). Same derivation as
+  // windowRemoteWorkspaceId above; feeds the notification fallback's arm.
+  const windowIsRemoteWorkspace = useMemo(() => {
+    if (!windowWorkspaceId) return false
+    const workspace = workspaces.find(w => w.id === windowWorkspaceId)
+    return workspace?.remoteServer != null
+  }, [windowWorkspaceId, workspaces])
+
   // LLM connections with authentication status (for provider selection)
   const [llmConnections, setLlmConnections] = useState<LlmConnectionWithStatus[]>([])
   const [llmConnectionsLoaded, setLlmConnectionsLoaded] = useState(false)
@@ -727,13 +738,10 @@ export default function App() {
   const [splashExiting, setSplashExiting] = useState(false)
   const [splashHidden, setSplashHidden] = useState(false)
 
-  // Notifications enabled state (from app settings). POO-391 U2: mirrored in
-  // the window-level atom so a settings-page change applies to the
-  // notification path immediately — the value here is no longer a
-  // startup-time snapshot. POO-468: the atom stays the settings mirror (the
-  // settings page writes it); the reminder gating itself moved to the main
-  // process, so App no longer reads the value.
-  const setNotificationsEnabled = useSetAtom(notificationsEnabledAtom)
+  // POO-468 review m7: the notificationsEnabledAtom mirror is GONE — the
+  // master switch lives in the shared config and is read at send time by the
+  // main process (its single notification exit); nothing in the renderer
+  // gates on a mirrored value anymore.
 
   // Sources and skills for badge extraction
   const sources = useAtomValue(sourcesAtom)
@@ -2035,11 +2043,17 @@ export default function App() {
     navigate(routes.view.allSessions(sessionId, messageId ? { focusMessage: messageId } : undefined))
   }, [])
 
-  // Notification system — POO-468: the renderer keeps only the badge drawing
-  // and the system-notification click routing; reminders (system notification
-  // + in-app nudge) are decided and sent by the main process.
-  useNotifications({
+  // Notification system — POO-468: for LOCAL sessions the renderer keeps
+  // only the badge drawing and the system-notification click routing;
+  // reminders are decided and sent by the main process (notification-decider).
+  // Review M1: the hook ALSO carries the pre-468 renderer fallback, armed
+  // ONLY while this window shows a REMOTE workspace (whose server never
+  // reports reminder facts) — local sessions never arm it, so the main
+  // decider and this fallback cannot double-fire for the same session.
+  const { showSessionNotification } = useNotifications({
     onNavigateToSession: handleNavigateToSession,
+    workspaceId: windowWorkspaceId,
+    remoteWorkspace: windowIsRemoteWorkspace,
   })
   // The in-app 轻提示 (N6-A): 等你处理／没跑成 pushes from the main process.
   useNotificationNudge(handleNavigateToSession)
@@ -2051,7 +2065,6 @@ export default function App() {
     if (appState !== 'ready') return
 
     window.electronAPI.getWorkspaces().then(setWorkspaces)
-    window.electronAPI.getNotificationsEnabled().then(setNotificationsEnabled).catch(() => {})
     void refreshAdminUser()
 
     // Show actionable toast for missing system dependencies (Windows only)
@@ -2086,19 +2099,10 @@ export default function App() {
     window.electronAPI.getAppTheme().then(setAppTheme)
   }, [appState, loadSessionsFromServer, resolveDefaultConnectionSlug, refreshAdminUser])
 
-  // POO-391 review-A (M1 multi-window): the notifications switch lives in the
-  // shared config, so another window's change must land here too — re-read it
-  // into the atom whenever THIS window regains focus (same single source as
-  // the app-ready hydration above). Listener is removed on unmount.
-  useEffect(() => {
-    const syncNotificationsOnFocus = () => {
-      window.electronAPI.getNotificationsEnabled().then(setNotificationsEnabled).catch(() => {})
-    }
-    window.addEventListener('focus', syncNotificationsOnFocus)
-    return () => {
-      window.removeEventListener('focus', syncNotificationsOnFocus)
-    }
-  }, [setNotificationsEnabled])
+  // POO-391 review-A (M1 multi-window) focus-sync removed (POO-468 review
+  // m7): it only fed the notificationsEnabledAtom mirror, and the atom is
+  // gone — the main process reads the switch from the shared config at send
+  // time, so cross-window propagation is inherent.
 
   // Subscribe to theme change events (live updates when theme.json changes)
   useEffect(() => {
@@ -2157,9 +2161,32 @@ export default function App() {
               return next
             })
 
-            // POO-468: no renderer-side system notification here anymore —
-            // the main process decides (viewing / focus) and sends the system
-            // notification or the in-app nudge off the SAME permission event.
+            // POO-468 review M1: for LOCAL sessions there is no renderer-side
+            // system notification here — the main process decides (viewing /
+            // focus) and sends the system notification or the in-app nudge
+            // off the SAME permission event. REMOTE-workspace windows run the
+            // pre-468 fallback instead (showSessionNotification no-ops unless
+            // the hook's remoteWorkspace arm is on), because the remote
+            // server never reports reminder facts.
+            // POO-378: settled card-bearing browser requests are skipped too
+            // — they never enter the queue (same condition as
+            // upsertPendingPermission), so there is nothing awaiting the
+            // user's click.
+            const settledCardedBrowser = Boolean(
+              effect.request.browserAction?.card
+              && effect.request.browserAction.phase !== 'awaiting_authorization',
+            )
+            const notifySession = store.get(sessionAtomFamily(sessionId))
+            if (notifySession && !notifySession.hidden && !settledCardedBrowser) {
+              // POO-391 U2: copy is composed here in the UI language
+              // (i18n.t — same reason as the question notification below: this
+              // subscription outlives language switches).
+              const isAdminPrompt = effect.request.type === 'admin_approval'
+              const promptBody = isAdminPrompt
+                ? i18n.t('chat.adminApprovalRequiredNotification', { name: effect.request.appName || effect.request.toolName })
+                : i18n.t('chat.permissionRequiredNotification', { name: effect.request.toolName })
+              showSessionNotification(notifySession, promptBody)
+            }
             break
           }
           case 'permission_mode_changed': {
@@ -2200,8 +2227,14 @@ export default function App() {
             // A new requestId replaces any previous pending question —
             // the old card's local answers are dropped with it.
             applyPendingQuestions(prev => setPendingQuestionForSession(prev, sessionId, effect.request, pendingQuestionGuardRef.current))
-            // POO-468: the reminder (system notification / nudge) is decided
-            // in the main process — see notification-decider.ts.
+            // POO-468 review M1: LOCAL sessions — the reminder (system
+            // notification / nudge) is decided in the main process. REMOTE
+            // workspaces keep the pre-468 renderer fallback (see the
+            // permission case above; showSessionNotification is remote-armed).
+            const notifySession = store.get(sessionAtomFamily(sessionId))
+            if (notifySession && !notifySession.hidden) {
+              showSessionNotification(notifySession, i18n.t('chat.questionNotification'))
+            }
             break
           }
           case 'question_resolved': {
@@ -2299,13 +2332,25 @@ export default function App() {
         // Handle background task events
         handleBackgroundTaskEvent(store, sessionId, agentEvent, agentEvent)
 
-        // For handoff events, no renderer-side notification anymore (the
+        // POO-468 review M1: completion reminders are decided in the MAIN
+        // process for LOCAL sessions (a watched conversation stays silent, a
+        // focused Polo gets the badge only — N5-B 做完了 never nudges — an
+        // unfocused one gets the system notification). REMOTE workspaces keep
+        // the PRE-468 renderer behavior (notify on complete while unfocused;
+        // showSessionNotification no-ops unless the remote arm is on). The
         // metadata map needs no handoff-specific write: updateSessionDirect
-        // above commits metadata value-compared on EVERY event — POO-416 C1).
-        // POO-468: completion reminders are decided in the MAIN process — a
-        // watched conversation stays silent, a focused Polo gets the badge
-        // only (N5-B: 做完了 never nudges), an unfocused one gets the system
-        // notification. See notification-decider.ts.
+        // above commits metadata value-compared on EVERY event — POO-416 C1.
+        if (isHandoff) {
+          if (agentEvent.type === 'complete' && !updatedSession.hidden) {
+            const lastMessage = updatedSession.messages.findLast(
+              m => (m.role === 'assistant' || m.role === 'plan') && !m.isIntermediate
+            )
+            // Strip markdown so OS notifications display clean plain text
+            const rawPreview = lastMessage?.content?.substring(0, 200) || undefined
+            const preview = rawPreview ? stripMarkdown(rawPreview).substring(0, 100) || undefined : undefined
+            showSessionNotification(updatedSession, preview)
+          }
+        }
 
         return
       }
@@ -2508,6 +2553,7 @@ export default function App() {
     applyGoalProjection,
     applyEventBillingBlockForSession,
     dropAllTextDeltas,
+    showSessionNotification,
   ])
 
   // Transport reconnect recovery — refresh session metadata plus active/processing

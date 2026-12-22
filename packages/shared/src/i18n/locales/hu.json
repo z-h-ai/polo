@@ -3679,7 +3679,7 @@
   "settings.notifications.confirmTitle": "Értesítések bekapcsolva",
   "settings.notifications.description": "Értesít, ha az AI befejez, kérdez vagy engedélyedre van szüksége",
   "settings.notifications.desktopNotifications": "Asztali értesítések",
-  "settings.notifications.desktopNotificationsDesc": "Értesít, ha az AI befejez egy feladatot, kérdést tesz fel vagy engedélyedre van szüksége. Csak akkor jelenik meg, ha az ablak nincs előtérben.",
+  "settings.notifications.desktopNotificationsDesc": "Rendszerértesítést jelenít meg, amikor a Polo nincs előtérben; a Polo használatával a fontos események (rád vár / sikertelen futás) alkalmazon belüli emlékeztetőként jelennek meg.",
   "settings.notifications.sound": "Értesítési hang",
   "settings.notifications.soundDesc": "Hang lejátszása értesítéskor.",
   "settings.notifications.title": "Értesítések",

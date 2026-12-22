@@ -3679,7 +3679,7 @@
   "settings.notifications.confirmTitle": "Notificaciones activadas",
   "settings.notifications.description": "Te avisa cuando la IA termina, pregunta o necesita tu autorización",
   "settings.notifications.desktopNotifications": "Notificaciones de escritorio",
-  "settings.notifications.desktopNotificationsDesc": "Te avisa cuando la IA termina una tarea, te hace una pregunta o necesita tu autorización. Solo aparece cuando la ventana no está en primer plano.",
+  "settings.notifications.desktopNotificationsDesc": "Muestra una notificación del sistema cuando Polo no está en primer plano; dentro de Polo, los eventos importantes (esperándote / sin completarse) aparecen como recordatorios en la app.",
   "settings.notifications.sound": "Sonido de notificación",
   "settings.notifications.soundDesc": "Reproduce un sonido con las notificaciones.",
   "settings.notifications.title": "Notificaciones",

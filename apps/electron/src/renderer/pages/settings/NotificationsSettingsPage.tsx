@@ -1,11 +1,12 @@
 /**
  * NotificationsSettingsPage (POO-391 U2) — 「通知」.
  *
- * Two switches: desktop notifications (the master switch, mirrored into
- * notificationsEnabledAtom so the chat surfaces stop/start notifying
- * immediately) and the notification sound. Writes go through the existing
- * notification config channels; the main process re-reads both switches at
- * send time, so a change applies to the very next notification — no restart.
+ * Two switches: desktop notifications (the master switch) and the
+ * notification sound. Writes go through the existing notification config
+ * channels; the main process re-reads both switches at send time, so a
+ * change applies to the very next notification — no restart, and no
+ * renderer-side mirror is needed (POO-468 review m7 removed the
+ * notificationsEnabledAtom residue: nothing in the renderer gates on it).
  * Turning desktop notifications back on fires a confirmation notification in
  * the UI language (composed here, never in the main process).
  *
@@ -19,13 +20,11 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useSetAtom } from 'jotai'
 import { CircleAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
-import { notificationsEnabledAtom } from '@/atoms/app-settings'
 import {
   SettingsSection,
   SettingsCard,
@@ -43,7 +42,6 @@ const NOTICE_CLASS = 'flex items-start gap-2 px-3 py-2 rounded-lg border border-
 
 export default function NotificationsSettingsPage() {
   const { t } = useTranslation()
-  const setNotificationsEnabledInStore = useSetAtom(notificationsEnabledAtom)
   // Null until the stored state arrives; the switches then read what is
   // actually configured. `supported === false` grays everything out.
   const [desktopEnabled, setDesktopEnabled] = useState<boolean | null>(null)
@@ -67,9 +65,6 @@ export default function NotificationsSettingsPage() {
     setDesktopEnabled(enabled)
     try {
       await window.electronAPI.setNotificationsEnabled(enabled)
-      // Mirror into the window-level atom so notification gating in the chat
-      // surfaces follows immediately.
-      setNotificationsEnabledInStore(enabled)
       // On-from-off confirmation — sent only after the write landed, so the
       // master switch in the main process lets it through. Copy is composed
       // here in the UI language.
@@ -85,7 +80,7 @@ export default function NotificationsSettingsPage() {
       setDesktopEnabled(previous)
       toast.error(saveFailedText)
     }
-  }, [desktopEnabled, setNotificationsEnabledInStore, t, saveFailedText])
+  }, [desktopEnabled, t, saveFailedText])
 
   const changeSoundEnabled = useCallback(async (enabled: boolean) => {
     const previous = soundEnabled

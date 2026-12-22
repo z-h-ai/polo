@@ -3679,7 +3679,7 @@
   "settings.notifications.confirmTitle": "通知を有効にしました",
   "settings.notifications.description": "AI がタスクを完了したとき、質問するとき、許可が必要なときに通知",
   "settings.notifications.desktopNotifications": "デスクトップ通知",
-  "settings.notifications.desktopNotificationsDesc": "AI がタスクを完了したとき、質問してきたとき、許可が必要なときに通知します。ウィンドウが前面にないときだけ表示されます。",
+  "settings.notifications.desktopNotificationsDesc": "Polo が前面にないときはシステム通知を表示します。Polo を使っているときは、重要な出来事（対応待ち／失敗）がアプリ内通知で知らせます。",
   "settings.notifications.sound": "通知音",
   "settings.notifications.soundDesc": "通知のときに音を鳴らします。",
   "settings.notifications.title": "通知",

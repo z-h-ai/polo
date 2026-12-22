@@ -3697,7 +3697,7 @@
   "settings.notifications.confirmTitle": "Powiadomienia włączone",
   "settings.notifications.description": "Powiadamia, gdy AI kończy zadanie, pyta lub potrzebuje Twojej zgody",
   "settings.notifications.desktopNotifications": "Powiadomienia systemowe",
-  "settings.notifications.desktopNotificationsDesc": "Powiadamia, gdy AI kończy zadanie, zadaje Ci pytanie lub potrzebuje Twojej zgody. Pojawia się tylko, gdy okno nie jest na pierwszym planie.",
+  "settings.notifications.desktopNotificationsDesc": "Wyświetla powiadomienie systemowe, gdy Polo nie jest na pierwszym planie; w Polo ważne zdarzenia (czeka na Ciebie / nie ukończono) pojawiają się jako przypomnienia w aplikacji.",
   "settings.notifications.sound": "Dźwięk powiadomień",
   "settings.notifications.soundDesc": "Odtwarzaj dźwięk wraz z powiadomieniami.",
   "settings.notifications.title": "Powiadomienia",

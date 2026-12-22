@@ -3677,7 +3677,7 @@
   "settings.notifications.confirmTitle": "Notifications on",
   "settings.notifications.description": "Notifies you when AI finishes, asks or needs your approval",
   "settings.notifications.desktopNotifications": "Desktop notifications",
-  "settings.notifications.desktopNotificationsDesc": "Notifies you when AI finishes a task, asks you something or needs your approval. Only pops up while the window is in the background.",
+  "settings.notifications.desktopNotificationsDesc": "Shows a system notification while Polo is in the background; when you are in Polo, important moments (waiting for you / failed runs) surface as in-app reminders.",
   "settings.notifications.sound": "Notification sound",
   "settings.notifications.soundDesc": "Play a sound with notifications.",
   "settings.notifications.title": "Notifications",

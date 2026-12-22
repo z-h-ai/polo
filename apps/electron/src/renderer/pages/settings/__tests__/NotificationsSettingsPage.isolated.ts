@@ -5,11 +5,11 @@
  * - on a device without system notifications both switches render disabled
  *   and the unsupported notice is shown;
  * - a failed config write reverts the switch to the persisted state, fires
- *   the generic save-failure toast and sends neither atom mirror nor
- *   confirmation notification;
- * - turning desktop notifications on (off → on) saves, mirrors the new state
- *   into notificationsEnabledAtom and fires exactly one confirmation
- *   notification with the UI-language copy and empty navigation ids;
+ *   the generic save-failure toast and sends no confirmation notification;
+ * - turning desktop notifications on (off → on) saves and fires exactly one
+ *   confirmation notification with the UI-language copy and empty navigation
+ *   ids (POO-468 review m7: the notificationsEnabledAtom mirror is gone —
+ *   the master switch is read at send time by the main process);
  * - the sound switch writes through the sound channel (and reverts on
  *   failure).
  */
@@ -19,7 +19,6 @@ import { createElement } from 'react'
 import type { ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import { getDefaultStore } from 'jotai'
 
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
@@ -61,7 +60,6 @@ setupI18n()
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { default: NotificationsSettingsPage } = await import('../NotificationsSettingsPage')
-const { notificationsEnabledAtom } = await import('@/atoms/app-settings')
 
 interface HarnessState {
   supported: boolean
@@ -124,14 +122,9 @@ function switchOf(testid: string): HTMLElement {
   return screen.getByTestId(testid).querySelector('[role="switch"]') as HTMLElement
 }
 
-// The jotai default store is a file-wide singleton; pin the atom before each
-// test so assertions start from a known state.
-const store = getDefaultStore()
-
 beforeEach(async () => {
   await i18n.changeLanguage('en')
   toasts.length = 0
-  store.set(notificationsEnabledAtom, false)
 })
 
 afterEach(cleanup)
@@ -162,11 +155,10 @@ describe('NotificationsSettingsPage (POO-391 U2)', () => {
 
     await waitFor(() => expect(toasts).toEqual(['error:Save failed; reverted.']))
     expect(desktopSwitch().getAttribute('aria-checked')).toBe('false') // back to the persisted state
-    expect(store.get(notificationsEnabledAtom)).toBe(false) // no atom mirror for a failed write
     expect(calls.shown.length).toBe(0) // and no confirmation notification
   })
 
-  it('turning desktop notifications on saves, mirrors the atom and fires the UI-language confirmation once', async () => {
+  it('turning desktop notifications on saves and fires the UI-language confirmation once', async () => {
     const { calls } = makeApi({ desktop: false })
     renderPage()
 
@@ -178,7 +170,6 @@ describe('NotificationsSettingsPage (POO-391 U2)', () => {
     await waitFor(() => expect(calls.shown.length).toBe(1))
     expect(calls.setDesktop).toBe(1)
     expect(desktopSwitch().getAttribute('aria-checked')).toBe('true')
-    expect(store.get(notificationsEnabledAtom)).toBe(true) // chat surfaces gate on this immediately
     expect(calls.shown[0]).toEqual({
       title: 'Notifications on',
       body: 'AI will notify you here when it finishes a task or needs you.',
@@ -211,7 +202,7 @@ describe('NotificationsSettingsPage (POO-391 U2)', () => {
     await screen.findByTestId('notifications-desktop-toggle')
     await act(async () => { await i18n.changeLanguage('zh-Hans') })
     expect(screen.getByTestId('notifications-desktop-toggle').textContent).toContain('桌面通知')
-    expect(screen.getByTestId('notifications-desktop-toggle').textContent).toContain('只在窗口不在前台时弹出')
+    expect(screen.getByTestId('notifications-desktop-toggle').textContent).toContain('不在前台时弹系统通知')
     expect(screen.getByTestId('notifications-sound-toggle').textContent).toContain('通知声音')
   })
 })

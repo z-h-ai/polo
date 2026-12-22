@@ -3679,7 +3679,7 @@
   "settings.notifications.confirmTitle": "Benachrichtigungen aktiviert",
   "settings.notifications.description": "Benachrichtigt Sie, wenn die KI fertig ist, fragt oder Ihre Zustimmung braucht",
   "settings.notifications.desktopNotifications": "Desktop-Benachrichtigungen",
-  "settings.notifications.desktopNotificationsDesc": "Benachrichtigt Sie, wenn die KI eine Aufgabe abschließt, Sie etwas fragt oder Ihre Zustimmung braucht. Erscheint nur, wenn das Fenster nicht im Vordergrund ist.",
+  "settings.notifications.desktopNotificationsDesc": "Zeigt eine Systembenachrichtigung, wenn Polo im Hintergrund ist; innerhalb von Polo erscheinen wichtige Ereignisse (wartet auf Sie / fehlgeschlagen) als In-App-Erinnerung.",
   "settings.notifications.sound": "Benachrichtigungston",
   "settings.notifications.soundDesc": "Bei Benachrichtigungen einen Ton abspielen.",
   "settings.notifications.title": "Benachrichtigungen",

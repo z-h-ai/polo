@@ -3679,7 +3679,7 @@
   "settings.notifications.confirmTitle": "通知已开启",
   "settings.notifications.description": "AI 完成任务、提问或需要你授权时提醒",
   "settings.notifications.desktopNotifications": "桌面通知",
-  "settings.notifications.desktopNotificationsDesc": "AI 完成任务、向你提问或需要你授权时提醒你。只在窗口不在前台时弹出。",
+  "settings.notifications.desktopNotificationsDesc": "不在前台时弹系统通知；在 Polo 里时重要事项（等你处理／没跑成）会弹应用内提醒",
   "settings.notifications.sound": "通知声音",
   "settings.notifications.soundDesc": "提醒时播放提示音。",
   "settings.notifications.title": "通知",
