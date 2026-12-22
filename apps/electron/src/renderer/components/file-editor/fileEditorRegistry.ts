@@ -575,7 +575,11 @@ export function queueFileEditResult(event: Extract<FileEditorQueuedEvent, { type
     ...(changedContent
       ? {
           contentRevision: entry.contentRevision + 1,
-          // U13: an applied assistant edit publishes IMMEDIATELY (reason ai-edit).
+          // U13: the bump re-reads the viewers; the reason arms the sync
+          // engine's immediate-publish path for undo/restore-style reasons.
+          // R4 G4: an 'ai-edit' reason never publishes from the renderer —
+          // the trusted side's fire-and-forget publish is already racing the
+          // same bytes (publishEntry gates it out).
           lastUploadReason: 'ai-edit' as const,
         }
       : {}),

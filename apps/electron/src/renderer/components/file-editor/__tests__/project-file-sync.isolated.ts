@@ -466,7 +466,11 @@ describe('POO-450 U13: CAS 冲突三选一', () => {
       }],
     })
     syncPendingOutcome = 'conflict'
-    publishNow(PATH, 'ai-edit')
+    // R4 G4: an 'ai-edit' publish no-ops in the renderer (the trusted side
+    // owns it) — the conflict-state setup rides the still-live self-save
+    // path instead; the change sets and the replay flow under test are
+    // untouched.
+    publishNow(PATH, 'self-save')
     await settleMicrotasks()
     expect(getSnapshot(PATH)?.conflict).not.toBeNull()
 
@@ -530,7 +534,9 @@ describe('POO-450 U13: CAS 冲突三选一', () => {
       }],
     })
     syncPendingOutcome = 'conflict'
-    publishNow(PATH, 'ai-edit')
+    // R4 G4: the conflict-state setup rides the self-save path ('ai-edit'
+    // publish no-ops in the renderer now — see the F-B c) case below).
+    publishNow(PATH, 'self-save')
     await settleMicrotasks()
     expect(getSnapshot(PATH)?.conflict).not.toBeNull()
 
@@ -744,7 +750,7 @@ describe('POO-450 F-B: 发布知识以服务端确认为准（复核确认制，
     expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
   })
 
-  it('c) 助手发布成功（server 现持这些字节）→ publish 先问 server 再决定，绝不对自家字节发 CAS', async () => {
+  it('c) R4 G4: 助手 applied 事件后渲染器零发布（探针与 CAS 均无）——发布交可信侧，复核确认闭环收口', async () => {
     const clock = new ManualClock()
     setFileEditorClockForTests(clock)
     attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
@@ -753,21 +759,27 @@ describe('POO-450 F-B: 发布知识以服务端确认为准（复核确认制，
     // The trusted-side write is on disk (v2 bytes) — describe answers it.
     diskContent = 'v2\n'
     diskRev = REV2
-    // The trusted publish SUCCEEDED fire-and-forget: the server now holds
-    // exactly these bytes.
-    serverChecksumAnswer = REV2
+    // The trusted publish is IN FLIGHT (the common timing): the server still
+    // answers the editor-before checksum REV1, so a renderer publish here
+    // would dedupe-miss and CAS the same bytes with the stale revision 40
+    // (假三选一/重复版本+整文件重传).
+    serverChecksumAnswer = REV1
 
     publishNow(PATH, 'ai-edit')
     await settleMicrotasks()
-    // The publish ASKED the server what it holds (the probe is the only
-    // authority on 「these bytes are already published」) and deduped: NO
-    // CAS round against our own bytes — a round that would carry the stale
-    // revision 40 and land a spurious pc_revision_conflict three-option
-    // (UEE-26 三选一不得出现).
-    expect(calls.pcGetAsset).toBe(1)
+    // ZERO renderer publish activity — no probe, no CAS round. The upload is
+    // the trusted side's job end to end (fire-and-forget + journal 重试).
+    expect(calls.pcGetAsset).toBe(0)
     expect(calls.syncPending.length).toBe(0)
     expect(getSnapshot(PATH)?.phase).toBe('idle')
     expect(getSnapshot(PATH)?.conflict).toBeNull()
+    // The publish knowledge closes through the recheck's confirmation: the
+    // trusted upload lands, the next recheck reads the server holding REV2.
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
+    confirmServerBytes(PATH, REV2)
+    expect(hasUnpublishedLocalWrite(PATH, confirmedBefore)).toBe(false)
+    // → 复核判 clean，助手字节的三选一假警报不存在。
   })
 
   it('b) 复核确认（serverChecksum == writtenRev）推进发布知识 → auto-rebind 分支（783668d91 b 的改写：走确认制不走采纳）', () => {
@@ -875,6 +887,69 @@ describe('POO-450 F-B: 发布知识以服务端确认为准（复核确认制，
     expect(hasUnpublishedLocalWrite(PATH, confirmedBefore)).toBe(true)
     // → the three-option owns the decision; the stamp only ever vouches for
     // the version it confirmed, never for later local bytes.
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* POO-450 R4 G4: 助手来源的 applied/partial 事件不再触发渲染器发布        */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R4 G4: ai-edit 不 arm 渲染器发布（在途窗口零重复 CAS）', () => {
+  /** The applied assistant edit event — the same helper shape the F-B
+   * describe uses (local to keep the describes independent). */
+  function applyAssistantEdit(rev: string): void {
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-g4',
+      path: PATH,
+      status: 'applied',
+      rev,
+      changes: [],
+    })
+  }
+
+  it('完整触发链: applied 事件 bump reason=ai-edit → hook 的 publishNow → 零探针零 CAS；复核确认后 clean', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+    // The assistant's edit_file_at: the trusted side wrote v2 and started its
+    // fire-and-forget publish BEFORE the event reaches the renderer.
+    diskContent = 'v2\n'
+    diskRev = REV2
+    serverChecksumAnswer = REV1 // the probe reads the editor-before checksum (in flight)
+    applyAssistantEdit(REV2)
+    // The event DID its registry jobs unchanged: the baseline adopts the
+    // post-edit rev and the bump carries the ai-edit reason.
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(REV2)
+    expect(registry.getLastUploadReason(PATH)).toBe('ai-edit')
+    // What the hook's registry effect does on the reason-carrying bump:
+    expect(registry.getLastUploadReason(PATH)).toBeTruthy()
+    publishNow(PATH, registry.getLastUploadReason(PATH)!)
+    await settleMicrotasks()
+    // Zero CAS rounds against our own in-flight upload; zero probes wasted.
+    expect(calls.syncPending.length).toBe(0)
+    expect(calls.pcGetAsset).toBe(0)
+    // The trusted upload lands; the next recheck confirms → clean.
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
+    confirmServerBytes(PATH, REV2)
+    expect(hasUnpublishedLocalWrite(PATH, confirmedBefore)).toBe(false)
+  })
+
+  it('undo/restore/merge/revert 与 self-save 的渲染器发布保留（对照：undo reason 照常 CAS）', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // An undo bumps with reason 'undo' — the renderer publish path stays live.
+    diskContent = 'v1-restored\n'
+    diskRev = REV3
+    registry.bumpContentRevision(PATH, 'undo')
+    publishNow(PATH, registry.getLastUploadReason(PATH)!)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+    expect(calls.pcGetAsset).toBe(1)
   })
 })
 

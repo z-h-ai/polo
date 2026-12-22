@@ -7,8 +7,11 @@
  * - 自存去抖: a direct edit that the autosave engine wrote to disk (clean
  *   settle) waits ~30s of idle, then publishes (reason 'self-save', CAS
  *   expectedRevision). More edits reset the wait — one version per 停手.
- * - 立即上传: assistant edits, undos, restores and merges bump the registry
- *   contentRevision WITH a reason — those publish immediately.
+ * - 立即上传: undos, restores and merges bump the registry contentRevision
+ *   WITH a reason — those publish immediately. Assistant edits (ai-edit)
+ *   bump for the viewer re-reads but NEVER publish from the renderer: the
+ *   trusted side's own fire-and-forget publish already started before the
+ *   applied event arrived (R4 G4 — racing it double-CASes the same bytes).
  * - 离开文件 (tab close / switch away / pagehide): unpublished content
  *   publishes at once. The publish ENQUEUES into the trusted-side journal
  *   first, so even a quit mid-upload is retried by the next 启动补传
@@ -529,6 +532,20 @@ export async function publishEntry(
 ): Promise<'published' | 'conflict' | 'failed' | 'clean'> {
   const entry = entries.get(realPath)
   if (!entry?.project) return 'clean'
+  // R4 G4 (H2): an ASSISTANT-source edit never publishes from the renderer.
+  // The trusted side starts its own fire-and-forget publish BEFORE the
+  // applied event reaches us (file-edit-grant.ts), so a renderer CAS armed
+  // by the event's reason bump races the SAME bytes with the pre-publish
+  // knowledge — the dedupe probe reads the editor-before checksum while the
+  // upload is in flight, misses, and re-publishes with a stale
+  // expectedRevision (同 revision 重复 CAS → 假三选一/重复版本+整文件重传).
+  // The publish is the trusted side's job end to end (fire-and-forget +
+  // journal 重试), with the 60s recheck's confirmServerBytes closing the
+  // publish-knowledge loop. self-save/undo/restore/merge/revert keep the
+  // renderer publish (the trusted side never fires those); fork / non-
+  // project paths were never published and stay so (this gate is upstream
+  // of the project check only in ordering, the semantics are identical).
+  if (reason === 'ai-edit') return 'clean'
   if (entry.publishing) return 'clean' // single in-flight publish per file
   if (entry.conflict || entry.incoming) return 'clean' // a decision owns the file
 
