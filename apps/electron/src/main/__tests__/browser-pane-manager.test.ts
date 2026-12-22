@@ -7,8 +7,8 @@
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
 import { BrowserNavigationBlockedError } from '../browser-navigation-scheme'
 import { BrowserActionNotDispatched, isPageChangeRefusal } from '@polo-ai/shared/agent/browser-action-authorization'
 import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
@@ -2347,5 +2347,37 @@ describe('POO-477 (承接 POO-292 遗留一): evaluate pre-dispatch review', asy
       )).rejects.toThrow('Browser target changed')
       expect(instance.cdp.evaluateExpression).not.toHaveBeenCalled()
     } finally { manager.destroyAll() }
+  })
+})
+
+describe('POO-404 rule 13 (承接于 POO-477): browser upload allows the OS temp directory', async () => {
+  const { browserUploadAllowedDirs } = await import('../browser-pane-manager')
+  const { validateFilePath } = await import('@polo-ai/server-core/handlers')
+
+  it('a REAL temp file under os.tmpdir() is no longer judged out of bounds for the browser upload', async () => {
+    // The shared validator judges the file's REAL path against the RAW dir
+    // spellings. On a symlinked-temp host (macOS /var/folders → /private/var)
+    // the raw tmpdir alone refused every real temp file — the exact POO-404
+    // rule 13 breakage that blocked the external upload acceptance.
+    const canonicalTmp = realpathSync.native(tmpdir())
+    const dirs = browserUploadAllowedDirs(null)
+    expect(dirs).toContain(canonicalTmp)
+    const dir = mkdtempSync(join(tmpdir(), 'poo404-upload-'))
+    try {
+      const attachment = join(dir, 'session-attachment.jsonl')
+      writeFileSync(attachment, 'poo404-fixture')
+      // The baseline: RAW tmpdir alone may refuse the real file (host-dependent).
+      const rawOnly = await validateFilePath(attachment, [tmpdir()]).then(() => 'allowed', (e: Error) => e.message)
+      if (rawOnly !== 'allowed') expect(rawOnly).toContain('outside allowed directories')
+      // The fix: the browser-upload allowed dirs pass on EVERY host.
+      await expect(validateFilePath(attachment, dirs)).resolves.toContain('session-attachment.jsonl')
+      // The sensitive-file list still wins INSIDE the temp dir.
+      const sensitive = join(dir, 'secrets.txt')
+      writeFileSync(sensitive, 'nope')
+      await expect(validateFilePath(sensitive, dirs)).rejects.toThrow('sensitive')
+      // Paths outside home/temp/workspace stay refused.
+      const outside = sep === '\\' ? 'Z:\\forbidden\\x.txt' : '/forbidden/poo404.txt'
+      await expect(validateFilePath(outside, dirs)).rejects.toThrow('Access denied')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 })

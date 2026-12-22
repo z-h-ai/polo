@@ -15,7 +15,8 @@ import {BrowserActionNotDispatched, digestFacts, type BrowserActionFacts} from '
 import type { AgentBrowserControlCommand, AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { join, parse as parsePath } from 'path'
 import { pathToFileURL } from 'node:url'
-import { existsSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync, realpathSync } from 'fs'
+import { tmpdir } from 'os'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { parseBrowserOwnerKey, stripBrowserOwnerKeyPrefix, isBrowserOwnerKey } from '@polo-ai/server-core/domain'
 import { BrowserView, BrowserWindow, Menu, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
@@ -84,6 +85,25 @@ export type { BrowserInstanceInfo }
 export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'url' | 'documentId'>, top: { url: string; documentId: string } | null | undefined): void {
   if (!top || top.url !== facts.url || top.documentId !== facts.documentId)
     throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+}
+
+/**
+ * POO-404 rule 13 (承接于 POO-477, browser upload scenario only): the allowed
+ * directories for an upload path check — the workspace whitelist PLUS the
+ * canonical OS temp directory spelling. The shared containment compares the
+ * file's REAL path against these RAW spellings, so the temp dir must be
+ * realpathed here: on macOS os.tmpdir() reports /var/folders/… while a real
+ * file resolves to /private/var/…, and without the canonical spelling the
+ * session-attachment upload was refused as outside allowed directories.
+ */
+export function browserUploadAllowedDirs(workspaceId: string | null | undefined): string[] {
+  const dirs = [...getWorkspaceAllowedDirs(workspaceId)]
+  try {
+    dirs.push(realpathSync.native(tmpdir()))
+  } catch {
+    dirs.push(tmpdir())
+  }
+  return dirs
 }
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
@@ -4220,14 +4240,19 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /**
    * POO-400: the upload path validation extracted from {@link uploadFile} so
    * the authorized `upload` dispatch (executeAuthorizedAction) runs the SAME
-   * workspace whitelist and sensitive-file refusal. Code moved verbatim —
-   * semantics unchanged.
+   * workspace whitelist and sensitive-file refusal. POO-404 rule 13 (承接于
+   * POO-477): the BROWSER UPLOAD scenario additionally allows the OS temp
+   * directory — session attachments live under it, and the shared validator
+   * judges the file's REAL path against the RAW tmpdir spelling, which on
+   * macOS (/var/folders/… → /private/var/…) refused every real temp file as
+   * outside allowed directories. Scoped to this scenario on purpose: the
+   * shared validator and every other caller stay untouched.
    */
   private async resolveUploadPaths(filePaths: string[]): Promise<string[]> {
     const safePaths: string[] = []
     for (const p of filePaths) {
       const workspaceId = this.resolveLaunchWorkspaceId()
-      const safePath = await validateFilePath(p, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePath(p, browserUploadAllowedDirs(workspaceId))
       if (!existsSync(safePath)) throw new Error(`File not found: ${p}`)
       safePaths.push(safePath)
     }
