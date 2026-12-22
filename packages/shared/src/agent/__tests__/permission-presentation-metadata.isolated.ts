@@ -15,7 +15,7 @@
  *   request fields for the same input;
  * - 「这次对话都允许」 writes the session memory (folder keys for location
  *   cards, command/domain whitelists for ordinary cards) on both backends;
- * - 「以后都不再问」 (`options.persistent`) writes the project-level
+ * - 「始终允许」 (`options.persistent`) writes the project-level
  *   remembered-grants store when the scope is bound; a scope-less answer
  *   falls back to the session level; a card that never offered the level
  *   writes NOTHING;
@@ -639,7 +639,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // The renderer clicked 「以后都不再问」 on a two-button card.
+          // The renderer clicked 「始终允许」 on a two-button card.
           agent.respondToPermission(request.requestId, true, true, { persistent: true });
         };
 
@@ -668,7 +668,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
 
   // ----------------------------------------------------------
   // POO-425: attended app-folder card — the card carries subject/grant,
-  // 「这次对话都允许」 writes the FOLDER key, 「以后都不再问」 writes the
+  // 「这次对话都允许」 writes the FOLDER key, 「始终允许」 writes the
   // project store. Personal folders no longer produce cards at all.
   // ----------------------------------------------------------
   describe('POO-425 attended app-folder card (Claude)', () => {
@@ -729,7 +729,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       }
     });
 
-    it('「以后都不再问」 writes the project-level store and the next identical call auto-allows from it', async () => {
+    it('「始终允许」 writes the project-level store and the next identical call auto-allows from it', async () => {
       const root = await mkdtemp(join(tmpdir(), 'poo425-claude-persist-'));
       const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
       const agent = new ClaudeAgent({
@@ -1001,7 +1001,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
       }
     });
 
-    it('rule 14: 以后都不再问 writes the project store on Pi too; the next identical call auto-allows from the persistent grant', async () => {
+    it('rule 14: 始终允许 writes the project store on Pi too; the next identical call auto-allows from the persistent grant', async () => {
       const agent = new PiAgent({
         provider: 'pi',
         workspace: { id: 'ws-poo365-persist', name: 'Poo365', rootPath: '/tmp/poo365-pi-persist' } as never,
@@ -1022,7 +1022,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // The card's 「以后都不再问」 path.
+          // The card's 「始终允许」 path.
           agent.respondToPermission(request.requestId, true, true, { persistent: true });
         };
         const sent: Array<Record<string, unknown>> = [];
@@ -1089,7 +1089,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
-          // 「以后都不再问」 clicked on a card that never offered it.
+          // 「始终允许」 clicked on a card that never offered it.
           agent.respondToPermission(request.requestId, true, true, { persistent: true });
         };
         const sent: Array<Record<string, unknown>> = [];

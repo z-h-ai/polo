@@ -165,7 +165,7 @@ describe('RememberedGrantsSection', () => {
     renderSection()
 
     expect(
-      await screen.findByText('No remembered grants yet. When you choose “Don’t ask again” on a permission prompt, it appears here.'),
+      await screen.findByText('No remembered grants yet. When you choose “Always Allow” on a permission prompt, it appears here.'),
     ).toBeTruthy()
     expect(screen.queryByTestId('remembered-grant-row')).toBeNull()
   })
@@ -233,7 +233,7 @@ describe('RememberedGrantsSection', () => {
     expect(deleteMock).toHaveBeenCalledWith(scopeKeyWorkspace, 'command_prefix', 'git status')
 
     expect(
-      await screen.findByText('No remembered grants yet. When you choose “Don’t ask again” on a permission prompt, it appears here.'),
+      await screen.findByText('No remembered grants yet. When you choose “Always Allow” on a permission prompt, it appears here.'),
     ).toBeTruthy()
     expect(screen.queryByTestId('remembered-grant-row')).toBeNull()
   })

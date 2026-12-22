@@ -3,7 +3,7 @@
  *
  * File: `{CONFIG_DIR}/remembered-grants.json`, shape
  * `{ version: 1, scopes: { [scopeKey]: { label, grants: RememberedGrant[] } } }`.
- * 「以后都不再问」 lives here per project/workspace (spec rule 05); it stays on
+ * 「始终允许」 lives here per project/workspace (spec rule 05); it stays on
  * the machine and never travels with project files or shares.
  *
  * Durability rules (plan design point b):

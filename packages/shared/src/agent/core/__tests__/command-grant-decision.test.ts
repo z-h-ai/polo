@@ -1,5 +1,5 @@
 /**
- * POO-425 review B1/M2/L6/L4/L5 — end to end: a remembered 「以后都不再问」
+ * POO-425 review B1/M2/L6/L4/L5 — end to end: a remembered 「始终允许」
  * grant lands through `applyPermissionDecision` into a REAL temp-backed
  * store, and the pipeline consults it through a REAL PermissionManager. The
  * wrapper-command gaps the review found must NOT come back: a remembered

@@ -8655,7 +8655,7 @@ export class SessionManager implements ISessionManager {
         sessionLog.warn(`Scope guard: failed to attach folder memory for session ${managed.id}:`, error)
       }
       // POO-425 (rule 05): bind the project/workspace scope persistent
-      // 「以后都不再问」 grants belong to. Best-effort — a failure must not
+      // 「始终允许」 grants belong to. Best-effort — a failure must not
       // break agent creation (the agent then simply has no persistent memory).
       try {
         createdAgent.setRememberedGrantScope(deriveRememberedGrantScope(managed))

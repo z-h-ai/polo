@@ -167,11 +167,14 @@ describe('PermissionRequest — grant-driven four-button cards (POO-425)', () =>
 
     expect(screen.getByText('允许一次')).toBeDefined()
     expect(screen.getByText('这次对话都允许')).toBeDefined()
-    expect(screen.getByText('以后都不再问')).toBeDefined()
+    expect(screen.getByText('始终允许')).toBeDefined()
     expect(screen.getByText('不允许')).toBeDefined()
-    // Legacy copy keys never leak onto the new card.
-    expect(screen.queryByText('始终允许')).toBeNull()
+    // POO-473: 「始终允许」 is now the unified project-level label
+    // (chat.permission.allowProject = chat.permission.alwaysAllow), so the
+    // old label-leak check lost its observable and was retired. The legacy
+    // short labels still never leak onto the new card.
     expect(screen.queryByText('允许')).toBeNull()
+    expect(screen.queryByText('拒绝')).toBeNull()
   })
 
   it('hides 这次对话都允许 when grant.session is not strictly true', () => {
@@ -179,16 +182,16 @@ describe('PermissionRequest — grant-driven four-button cards (POO-425)', () =>
 
     expect(screen.getByText('允许一次')).toBeDefined()
     expect(screen.queryByText('这次对话都允许')).toBeNull()
-    expect(screen.getByText('以后都不再问')).toBeDefined()
+    expect(screen.getByText('始终允许')).toBeDefined()
     expect(screen.getByText('不允许')).toBeDefined()
   })
 
-  it('hides 以后都不再问 (and the remember line) when grant.project is not strictly true', () => {
+  it('hides 始终允许 (and the remember line) when grant.project is not strictly true', () => {
     renderCard(makeRequest({ grant: { ...fullGrant, project: false, projectTarget: undefined } }))
 
     expect(screen.getByText('允许一次')).toBeDefined()
     expect(screen.getByText('这次对话都允许')).toBeDefined()
-    expect(screen.queryByText('以后都不再问')).toBeNull()
+    expect(screen.queryByText('始终允许')).toBeNull()
     expect(screen.getByText('不允许')).toBeDefined()
     expect(containerText().includes('以后不再问的是：')).toBe(false)
   })
@@ -203,7 +206,7 @@ describe('PermissionRequest — grant-driven four-button cards (POO-425)', () =>
 
     await click(user, allowButton())
     await click(user, screen.getByText('这次对话都允许'))
-    await click(user, screen.getByText('以后都不再问'))
+    await click(user, screen.getByText('始终允许'))
     await click(user, screen.getByText('不允许'))
 
     expect(harness.responses).toEqual([
@@ -274,7 +277,7 @@ describe('PermissionRequest — subject location cards (rule 03 plain language)'
     // Four buttons on a grant card.
     expect(screen.getByText('允许一次')).toBeDefined()
     expect(screen.getByText('这次对话都允许')).toBeDefined()
-    expect(screen.getByText('以后都不再问')).toBeDefined()
+    expect(screen.getByText('始终允许')).toBeDefined()
     expect(screen.getByText('不允许')).toBeDefined()
     // The remember line with the real pipeline projectTarget shape (review M4).
     expect(screen.getByText('以后不再问的是：「邮件」的资料（可以在 设置 → 权限 里撤销）')).toBeDefined()
@@ -333,7 +336,7 @@ describe('PermissionRequest — subject location cards (rule 03 plain language)'
       grant: { session: true, project: true },
     }))
 
-    expect(screen.getByText('以后都不再问')).toBeDefined()
+    expect(screen.getByText('始终允许')).toBeDefined()
     expect(container.textContent).not.toContain('以后不再问的是：')
   })
 
@@ -346,7 +349,7 @@ describe('PermissionRequest — subject location cards (rule 03 plain language)'
     }))
 
     expect(screen.getByText('Polo 想读取另一个项目「年报」的文件')).toBeDefined()
-    expect(screen.queryByText('以后都不再问')).toBeNull()
+    expect(screen.queryByText('始终允许')).toBeNull()
     expect(container.textContent).not.toContain('以后不再问的是：')
   })
 })
@@ -471,7 +474,7 @@ describe('PermissionRequest — neutral access and with-project subjects (fix-r3
 
     expect(screen.getByText('Polo 想访问「微信」的资料，还想访问另一个项目「预算」的文件')).toBeDefined()
     // The combined card only offers session-level memory — no project button.
-    expect(screen.queryByText('以后都不再问')).toBeNull()
+    expect(screen.queryByText('始终允许')).toBeNull()
     expect(screen.getByText('这次对话都允许')).toBeDefined()
   })
 })
@@ -514,7 +517,7 @@ describe('PermissionRequest — app name resolved in the UI language (review M5)
       grant: { session: true, project: true, projectTarget: { kind: 'app_folder', app: '邮件' } },
     }))
 
-    expect(screen.getByText('Nicht mehr fragen für: Daten von Mail (kann unter Einstellungen → Berechtigungen widerrufen werden)')).toBeDefined()
+    expect(screen.getByText('Immer erlauben für: Daten von Mail (kann unter Einstellungen → Berechtigungen widerrufen werden)')).toBeDefined()
   })
 
   it('without appId the card falls back to subject.app', () => {
@@ -553,7 +556,7 @@ describe('PermissionRequest — ask-once-only cards (computer_search / catastrop
     expect(screen.getByText('允许一次')).toBeDefined()
     expect(screen.getByText('不允许')).toBeDefined()
     expect(screen.queryByText('这次对话都允许')).toBeNull()
-    expect(screen.queryByText('以后都不再问')).toBeNull()
+    expect(screen.queryByText('始终允许')).toBeNull()
     expect(allowButton(container)).not.toBeNull()
     // Never autofocuses.
     expect(activeElement()).not.toBe(allowButton(container))

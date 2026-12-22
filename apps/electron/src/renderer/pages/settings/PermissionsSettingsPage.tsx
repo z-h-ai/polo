@@ -320,7 +320,7 @@ export default function PermissionsSettingsPage() {
                     </SettingsCard>
                   </SettingsSection>
 
-                  {/* Remembered grants (POO-425 U9): persistent「以后都不再问」
+                  {/* Remembered grants (POO-425 U9): persistent「始终允许」
                       entries, grouped by project/workspace, one-click delete. */}
                   <RememberedGrantsSection />
                 </>

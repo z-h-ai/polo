@@ -645,7 +645,7 @@ export type PermissionSubject =
   };
 
 /**
- * POO-425: what 「以后都不再问」 would remember, phrased for the card's
+ * POO-425: what 「始终允许」 would remember, phrased for the card's
  * confirmation line and the settings page (spec rule 04).
  */
 export type PermissionGrantTarget =
@@ -658,7 +658,7 @@ export type PermissionGrantTarget =
 
 /**
  * POO-425: which remember actions a card offers. `session` → 「这次对话都
- * 允许」, `project` → 「以后都不再问」. Strict `true` shows the action;
+ * 允许」, `project` → 「始终允许」. Strict `true` shows the action;
  * missing/unknown/false never do. `computer_search` and
  * `catastrophic_command` cards always send `{ session: false, project: false }`.
  */
@@ -767,7 +767,7 @@ export interface PermissionRequest {
   subject?: PermissionSubject;
   /**
    * POO-425: which remember buttons the card offers (「这次对话都允许」 /
-   * 「以后都不再问」). Absent = legacy request; the renderer keeps its
+   * 「始终允许」). Absent = legacy request; the renderer keeps its
    * existing three-button path driven by `canRememberForSession`.
    */
   grant?: PermissionGrantOptions;

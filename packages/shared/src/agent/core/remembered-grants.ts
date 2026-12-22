@@ -261,7 +261,7 @@ export function commandGrantKey(command: string): CommandGrantKey {
 // ============================================================
 
 /**
- * Commands whose first word never gets the 「以后都不再问」 button: the
+ * Commands whose first word never gets the 「始终允许」 button: the
  * PermissionManager's always-dangerous list (single source of truth,
  * `DANGEROUS_COMMANDS`) plus shells/interpreters and other whole-class
  * hazards named by spec rule 03.
@@ -583,7 +583,7 @@ function destructiveCommandReason(words: readonly string[]): string | undefined 
 export interface CommandRememberability {
   /** Whether the card may offer 「这次对话都允许」 (the session level). */
   session: boolean;
-  /** Whether the card may offer 「以后都不再问」 (the project level). */
+  /** Whether the card may offer 「始终允许」 (the project level). */
   project: boolean;
   /** Why rememberability was refused (debug/diagnostics only). */
   reason?: string;
@@ -672,7 +672,7 @@ function rememberabilityOf(command: string, depth: number): CommandRememberabili
 // ============================================================
 
 export interface PermissionLevelOptions {
-  /** 「以后都不再问」 from the renderer. Honored only when the card offered
+  /** 「始终允许」 from the renderer. Honored only when the card offered
    * the project level (host drops it otherwise). */
   persistent?: boolean;
 }
