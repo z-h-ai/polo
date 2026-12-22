@@ -82,9 +82,12 @@ export interface ISessionManager {
     scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
     options?: { projectId?: string },
   ): Promise<void>
-  setActiveViewingSession(sessionId: string | null, workspaceId: string): void
+  setActiveViewingSession(sessionId: string | null, workspaceId: string, expectedGeneration?: number): void
   clearActiveViewingSession(workspaceId: string): void
   // POO-467: bell aggregate + seen ledger + stale-viewing clear.
+  // POO-467 (M1 review): the workspace viewing generation — captured before
+  // an awaited gap, re-checked after it, so a clear landing in between wins.
+  getActiveViewingGeneration(workspaceId: string): number
   getNotificationCenter(scope?: { productSpaceId: string; accountId: string } | null): NotificationCenterSnapshot
   markNotificationsSeen(
     sessionIds: string[],

@@ -223,9 +223,11 @@ import {
 import { relocateProjectSessionArtifacts } from './session-store-relocation'
 import { PendingShareRevokeQueue } from './pending-share-revokes'
 import {
+  SEEN_LEDGER_CAP,
   markSeen as ledgerMarkSeen,
   readSeenEntries as ledgerReadSeenEntries,
   removeSeenEntries as ledgerRemoveSeenEntries,
+  type SeenLedgerEntry,
 } from './notification-center'
 import { getViewerUrl } from '@polo-ai/shared/branding'
 import {
@@ -3097,9 +3099,22 @@ export class SessionManager implements ISessionManager {
   /**
    * Track which session the user is actively viewing (per workspace).
    * Map of workspaceId -> sessionId. Used to determine if a session should be
-   * marked as unread when assistant completes - if user is viewing it, don't mark unread.
+   * marked as unread when assistant completes - if user is viewing, don't mark unread.
    */
   private activeViewingSession: Map<string, string> = new Map()
+  /**
+   * POO-467 (M1 review): per-workspace viewing generation. Bumped whenever a
+   * clear takes effect. A `setActiveViewingSession` whose generation was
+   * captured BEFORE an awaited RPC gap re-checks it after the await — a clear
+   * that landed in between (the user already looked away) moved the counter,
+   * and that clear must win over the late set ("set 后到反而生效" race).
+   */
+  private viewingGenerations: Map<string, number> = new Map()
+
+  /** POO-467 (M1 review): the workspace's current viewing generation. */
+  getActiveViewingGeneration(workspaceId: string): number {
+    return this.viewingGenerations.get(workspaceId) ?? 0
+  }
   /** Coordinates startup initialization waiters from IPC handlers. */
   private initGate = new InitGate()
   // O(1) index: taskId → sessionId for background task output lookup (avoids O(n) session scan)
@@ -5572,26 +5587,21 @@ export class SessionManager implements ISessionManager {
   private emitUnreadSummaryChanged(): void {
     const summary = this.getUnreadSummary()
 
-    // Update badge via runtime hook — host decides whether/how to render badges
-    sessionRuntimeHooks.updateBadgeCount(summary.totalUnreadSessions, { hasNeeds: this.hasNeedsAttentionSessions() })
+    // Update badge via runtime hook — host decides whether/how to render badges.
+    // POO-467 (M2 review): ONE badge formula — the bell aggregate's
+    // (未看新动态＋等你处理) — not the legacy unread-summary count with a
+    // different red rule beside it. refreshBadge and emitNotificationCenterChanged
+    // already use this exact shape, so every badge write agrees with the panel.
+    const bell = this.getNotificationCenter()
+    sessionRuntimeHooks.updateBadgeCount(
+      bell.needs.length + bell.fresh.length,
+      { hasNeeds: bell.needs.length > 0 },
+    )
 
     if (!this.eventSink) return
 
     // Broadcast to renderers for UI updates (session list dots, etc.)
     this.eventSink(RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED, { to: 'all' }, summary)
-  }
-
-  /** POO-467: does any session in scope wait on the user (red badge)? */
-  private hasNeedsAttentionSessions(): boolean {
-    const scope = captureTrustedSessionScope()
-    if (!scope) return false
-    for (const session of this.sessions.values()) {
-      if (session.productSpaceId !== scope.productSpaceId) continue
-      if (!session.accountId || session.accountId !== scope.accountId) continue
-      if (session.hidden || session.isArchived) continue
-      if (session.needsAttention) return true
-    }
-    return false
   }
 
   /**
@@ -10228,26 +10238,44 @@ export class SessionManager implements ISessionManager {
    * Set which session the user is actively viewing.
    * Called when user navigates to a session. Used to determine whether to mark
    * new messages as unread - if user is viewing, don't mark unread.
+   * POO-467 (M1 review): `expectedGeneration` is the workspace generation the
+   * caller captured BEFORE its awaited work — when a clear landed during that
+   * gap the generation moved and the stale set abandons instead of binding.
    */
-  setActiveViewingSession(sessionId: string | null, workspaceId: string): void {
+  setActiveViewingSession(sessionId: string | null, workspaceId: string, expectedGeneration?: number): void {
     if (sessionId) {
+      // POO-467 (M1 review): the post-await generation check — a clear that
+      // landed during the caller's await moved the counter; that clear wins.
+      if (expectedGeneration !== undefined
+        && this.getActiveViewingGeneration(workspaceId) !== expectedGeneration) {
+        return
+      }
+      const changed = this.activeViewingSession.get(workspaceId) !== sessionId
       this.activeViewingSession.set(workspaceId, sessionId)
       // When user starts viewing a session that's not processing, clear unread
       const managed = this.sessions.get(sessionId)
       if (managed && !managed.isProcessing && managed.hasUnread) {
         this.markSessionRead(sessionId)
       }
+      // POO-467 (M3 review): the watched conversation leaves the bell while
+      // viewed — a binding change re-broadcasts so the row drops at once.
+      if (changed) this.emitNotificationCenterChanged()
     } else {
-      this.activeViewingSession.delete(workspaceId)
+      this.clearActiveViewingSession(workspaceId)
     }
   }
 
   /**
    * Clear active viewing session for a workspace.
    * Called when all windows leave a workspace to ensure read/unread state is correct.
+   * POO-467 (M1 review): every effective clear bumps the workspace generation,
+   * invalidating any set that captured its generation before this clear.
    */
   clearActiveViewingSession(workspaceId: string): void {
-    this.activeViewingSession.delete(workspaceId)
+    const had = this.activeViewingSession.delete(workspaceId)
+    this.viewingGenerations.set(workspaceId, this.getActiveViewingGeneration(workspaceId) + 1)
+    // POO-467 (M3 review): the conversation nobody watches rings again.
+    if (had) this.emitNotificationCenterChanged()
   }
 
   /**
@@ -10365,11 +10393,18 @@ export class SessionManager implements ISessionManager {
       if (managed.isProcessing) continue
       if (!managed.hasUnread) continue
       managed.hasUnread = false
+      // POO-467 (m3 review): a sweep is the SAME "seen" act as the panel's
+      // mark — the fresh event moves into the seen ledger (the bell keeps the
+      // dimmed row) and leaves the header, exactly like markNotificationsSeen.
+      if (managed.lastFresh) {
+        this.recordSeenFromFresh(managed)
+        managed.lastFresh = undefined
+      }
       updates.push(
         updateSessionMetadata(
           this.storeRootForManaged(managed),
           managed.id,
-          { hasUnread: false },
+          { hasUnread: false, lastFresh: undefined },
           this.sessionStorage,
         )
       )
@@ -10393,8 +10428,11 @@ export class SessionManager implements ISessionManager {
 
   private static summarizeText(raw: string, max = SessionManager.FRESH_SUMMARY_MAX): string {
     const text = raw.replace(/\s+/g, ' ').trim()
-    if (text.length <= max) return text
-    return `${text.slice(0, max - 1)}…`
+    // POO-467 (n2 review): slice on CODE POINTS — a CJK-agnostic UTF-16 cut
+    // can split a surrogate pair and end the summary on a lone surrogate.
+    const codePoints = Array.from(text)
+    if (codePoints.length <= max) return text
+    return `${codePoints.slice(0, max - 1).join('')}…`
   }
 
   /** 「做完了」 row copy: the last final assistant text. */
@@ -10446,6 +10484,10 @@ export class SessionManager implements ISessionManager {
           seenAt: Date.now(),
           title: managed.name,
           projectId: managed.projectId,
+          // POO-467 (M5 review): the aggregate filters the merged ledger by
+          // product space — a ledger file is keyed by account × workspace
+          // root, which a shared root can span spaces.
+          productSpaceId: managed.productSpaceId,
         }],
       })
     } catch (error) {
@@ -10465,12 +10507,15 @@ export class SessionManager implements ISessionManager {
     } catch (error) {
       sessionLog.warn(`Failed to remove seen entry for session ${managed.id}:`, error)
     }
+    // POO-467 (m4 review): the ledger removal ALONE changes the panel (the
+    // 「看过的」 row would linger as a ghost) — broadcast unconditionally,
+    // not only when the in-memory waiting/fresh flags were set.
     if (managed.needsAttention || managed.lastFresh) {
       managed.needsAttention = false
       managed.needsKind = undefined
       managed.needsSummary = undefined
-      this.emitNotificationCenterChanged()
     }
+    this.emitNotificationCenterChanged()
   }
 
   private hasPendingPermissionRequests(sessionId: string): boolean {
@@ -10478,6 +10523,24 @@ export class SessionManager implements ISessionManager {
       if (meta.sessionId === sessionId) return true
     }
     return false
+  }
+
+  /**
+   * POO-467 (B1 review): drop a session's GENERIC pending permission entries.
+   * A permission card dies with its turn — by the time processing stops (or a
+   * question handoff pauses the turn) the agent that presented the card is
+   * gone, so a surviving entry would keep `stillPending` true forever and the
+   * bell would show a 「等你处理」 row nothing can clear. The gated kinds
+   * (publish_confirm / browser_action) are NOT touched: they resolve through
+   * their own gates (assistantPublishConfirmations / browserActionAuthorizations)
+   * with their own lifecycles.
+   */
+  private clearGenericPermissionRequestsForSession(sessionId: string): void {
+    for (const [requestId, metadata] of this.pendingPermissionRequests.entries()) {
+      if (metadata.sessionId !== sessionId) continue
+      if (metadata.type === 'publish_confirm' || metadata.type === 'browser_action') continue
+      this.pendingPermissionRequests.delete(requestId)
+    }
   }
 
   private deriveQuestionNeedsSummary(question: QuestionRequest): string {
@@ -10615,6 +10678,14 @@ export class SessionManager implements ISessionManager {
       if (!session.accountId || session.accountId !== effectiveScope.accountId) continue
       ledgerScopes.add(`${session.accountId}\n${session.workspace.rootPath}`)
       if (session.hidden || session.isArchived) continue
+      // POO-467 (M3 review, spec 补充二): a conversation the user is LOOKING
+      // AT never rings the bell — the row is noise while the card/event is in
+      // front of them. The viewing set/clear paths re-broadcast, so the row
+      // appears the moment they look away (提醒看你在不在看，状态看事实).
+      if (this.isSessionBeingViewed(session.id, session.workspace.id)) {
+        if (session.isProcessing) runningCount++
+        continue
+      }
       // One conversation, one row: a session that waits on the user is never
       // ALSO a fresh row (the needs row wins — it sits first). The needs row
       // requires a LIVE pending card — a header flag with nothing pending
@@ -10648,25 +10719,43 @@ export class SessionManager implements ISessionManager {
       }
     }
 
-    // Seen rows: ledger per (accountId, workspaceRoot), newest seen first.
-    const seen: NotificationCenterItem[] = []
+    // Seen rows: one ledger per (accountId, workspaceRoot) — merged GLOBALLY
+    // (M5 review): newest seen first across every workspace root, ONE global
+    // 20-row cap (the per-file cap at write time stays, but the panel shows
+    // the 20 most recently seen overall), filtered to THIS product space (a
+    // ledger file is keyed by account × workspace root, which a shared root
+    // can span spaces). An entry whose (sessionId, messageId) IS a current
+    // needs/fresh row is the same event listed twice — the live row wins
+    // (B3 review: identity carries the message id, so a repeated
+    // conversation's NEW event is never mistaken for its old seen row).
+    const liveRowKeys = new Set(
+      [...needs, ...fresh].map(item => `${item.sessionId}\n${item.messageId ?? ''}`),
+    )
+    const mergedSeen: SeenLedgerEntry[] = []
     for (const key of ledgerScopes) {
       const [accountId, workspaceRoot] = key.split('\n')
       if (!accountId || !workspaceRoot) continue
       for (const entry of ledgerReadSeenEntries(accountId, workspaceRoot)) {
-        seen.push({
-          sessionId: entry.sessionId,
-          workspaceId: '',
-          projectId: entry.projectId,
-          title: entry.title,
-          kind: entry.kind,
-          summary: entry.summary,
-          messageId: entry.messageId,
-          at: entry.at,
-          seenAt: entry.seenAt,
-        })
+        if (entry.productSpaceId !== effectiveScope.productSpaceId) continue
+        if (liveRowKeys.has(`${entry.sessionId}\n${entry.messageId ?? ''}`)) continue
+        mergedSeen.push(entry)
       }
     }
+    mergedSeen.sort((a, b) =>
+      b.seenAt - a.seenAt
+      || b.at - a.at
+      || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
+    const seen: NotificationCenterItem[] = mergedSeen.slice(0, SEEN_LEDGER_CAP).map(entry => ({
+      sessionId: entry.sessionId,
+      workspaceId: '',
+      projectId: entry.projectId,
+      title: entry.title,
+      kind: entry.kind,
+      summary: entry.summary,
+      messageId: entry.messageId,
+      at: entry.at,
+      seenAt: entry.seenAt,
+    }))
 
     // 没跑成排在做完了前面 (bell-rules-v2); within each kind, newest first.
     const rank = (item: NotificationCenterItem) => (item.kind === 'failed' ? 0 : 1)
@@ -10680,6 +10769,10 @@ export class SessionManager implements ISessionManager {
    * POO-467: mark sessions seen (panel open-eye rule / row click / 全部已读).
    * The fresh event moves into the seen ledger, hasUnread clears, and both
    * aggregates re-broadcast. Fail-closed on scope like markAllSessionsRead.
+   * POO-467 (m6 review): the scope is ACCOUNT + SPACE — the SAME fence the
+   * bell aggregate reads. The panel is all-workspace (one bell counts every
+   * project), so a workspace-narrowed write would leave rows from another
+   * window's workspace visible but unmarkable.
    */
   async markNotificationsSeen(
     sessionIds: string[],
@@ -10695,7 +10788,6 @@ export class SessionManager implements ISessionManager {
       if (!managed) continue
       if (managed.productSpaceId !== effectiveScope.productSpaceId) continue
       if (!managed.accountId || managed.accountId !== effectiveScope.accountId) continue
-      if (effectiveScope.workspaceId && managed.workspace.id !== effectiveScope.workspaceId) continue
       // A processing session has nothing visible to "have seen" — its turn is
       // still writing the conversation.
       if (managed.isProcessing) continue
@@ -10728,10 +10820,15 @@ export class SessionManager implements ISessionManager {
 
   /** POO-467: clear the per-workspace active-viewing binding ONLY when it
    *  still points at this session — a newer binding (the user already
-   *  switched conversations) is never clobbered by a stale clear. */
+   *  switched conversations) is never clobbered by a stale clear.
+   *  POO-467 (M1 review): an EFFECTIVE clear bumps the workspace generation
+   *  so a set that awaited across this clear cannot bind afterwards. */
   clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void {
     if (this.activeViewingSession.get(workspaceId) === sessionId) {
       this.activeViewingSession.delete(workspaceId)
+      this.viewingGenerations.set(workspaceId, this.getActiveViewingGeneration(workspaceId) + 1)
+      // POO-467 (M3 review): the conversation nobody watches rings again.
+      this.emitNotificationCenterChanged()
     }
   }
 
@@ -13651,7 +13748,13 @@ export class SessionManager implements ISessionManager {
         // (The user-initiated 'interrupted' path intentionally does NOT mark:
         // a soft interrupt leaves a healthy runtime worth reusing.)
         managed.lastTurnFailure = { code: 'timeout', at: Date.now() }
-        this.onProcessingStopped(sessionId, 'timeout')
+        // POO-467 (m5 review): this fallback fires only after a USER stop
+        // (stopRequested) — the turn's outcome is the user's own interrupt,
+        // not a run that failed on its own. Settle it as 'interrupted' so the
+        // bell does not mint a 「没跑成」 row for a conversation the user
+        // stopped themselves; the lastTurnFailure marker above (runtime
+        // health) is unchanged.
+        this.onProcessingStopped(sessionId, 'interrupted')
       }
     }, 5000)
 
@@ -14090,6 +14193,11 @@ export class SessionManager implements ISessionManager {
       }
     }
 
+    // POO-467 (B1 review): the turn is over — any permission card it had up
+    // is dead (the agent is gone). Drop the session's generic entries FIRST
+    // so the recompute below sees the truth instead of keeping the bell red
+    // behind a card nothing can answer anymore.
+    this.clearGenericPermissionRequestsForSession(sessionId)
     // POO-467: a turn that ended leaves 「等你处理」 only while something is
     // STILL actually pending — a question handoff survives (its pending
     // question IS the waiting state), a dangling permission card does not.
@@ -14765,8 +14873,14 @@ export class SessionManager implements ISessionManager {
         toolMsg.toolResult = toolMsgSnapshot.toolResult
       }
       managed.pendingQuestion = previousPending
-      // POO-467: the waiting-on-user stamp rolls back with the question.
-      this.clearNeedsAttentionInMemory(managed)
+      // POO-467 (m7 review): the waiting-on-user stamp rolls back with the
+      // question — but a PREVIOUS pending question (the stamp it replaced)
+      // is still waiting: restore ITS summary instead of clearing the flag.
+      if (previousPending) {
+        this.markNeedsAttentionInMemory(managed, 'question', this.deriveQuestionNeedsSummary(previousPending))
+      } else {
+        this.clearNeedsAttentionInMemory(managed)
+      }
       try {
         this.persistSession(managed)
         await this.flushSession(managed.id)
@@ -14817,12 +14931,22 @@ export class SessionManager implements ISessionManager {
     request: QuestionRequest,
     toolMsg: { toolUseId: string; toolName: string; toolResult: string; isError?: boolean; timestamp?: number } | undefined,
   ): Promise<void> {
+    // POO-467 (B1 review): the question handoff IS a turn end — a permission
+    // card this turn still had pending is stale (the agent cannot wait on a
+    // card and ask a question at the same time). Drop the generic entries so
+    // the answer-time recompute can actually clear the waiting state.
+    this.clearGenericPermissionRequestsForSession(managed.id)
     // POO-467: the question took over the input area — the bell waits on the
     // user (red) until the answer/skip lands. The turn stops right after, so
     // the post-turn recompute must see the pending question and keep it.
     // Durability rides setNeedsAttention (see its NOTE about the live
     // snapshot — a stale header rewrite here spooks the POO-332 follow-up).
+    // POO-467 (B2 review): the question paths PRE-STAMP the in-memory waiting
+    // state (the durable commit carries it), so setNeedsAttention's change
+    // guard is always a no-op here and its emit never fires. The bell MUST
+    // learn about the question — push unconditionally after the stamp.
     await this.setNeedsAttention(managed, 'question', this.deriveQuestionNeedsSummary(request))
+    this.emitNotificationCenterChanged()
 
     this.sendEvent({
       type: 'question_request',
@@ -15055,8 +15179,13 @@ export class SessionManager implements ISessionManager {
         toolMsg.toolResult = toolMsgSnapshot.toolResult
       }
       managed.pendingQuestion = previousPending
-      // POO-467: the waiting-on-user stamp rolls back with the decision.
-      this.clearNeedsAttentionInMemory(managed)
+      // POO-467 (m7 review): the stamp rolls back with the decision — but a
+      // PREVIOUS pending question is still waiting: restore ITS summary.
+      if (previousPending) {
+        this.markNeedsAttentionInMemory(managed, 'question', this.deriveQuestionNeedsSummary(previousPending))
+      } else {
+        this.clearNeedsAttentionInMemory(managed)
+      }
       this.dropAnyAppDecisionToken(appDecision.transferId)
       try {
         this.persistSession(managed)
@@ -15857,8 +15986,13 @@ export class SessionManager implements ISessionManager {
           toolMsg.toolResult = toolMsgSnapshot.toolResult
         }
         managed.pendingQuestion = previousPending
-        // POO-467: the stamp rolls back with the question.
-        this.clearNeedsAttentionInMemory(managed)
+        // POO-467 (m7 review): the stamp rolls back with the question — a
+        // PREVIOUS pending question is still waiting: restore ITS summary.
+        if (previousPending) {
+          this.markNeedsAttentionInMemory(managed, 'question', this.deriveQuestionNeedsSummary(previousPending))
+        } else {
+          this.clearNeedsAttentionInMemory(managed)
+        }
         dropUploadDecisionToken(consumed.transferId)
         sessionLog.error(`Failed to persist the chained upload question ${consumed.transferId} for session ${sessionId}:`, error)
         return false
@@ -15870,7 +16004,11 @@ export class SessionManager implements ISessionManager {
       }, managed.workspace.id)
       // POO-467: the commit above already carried the bell stamp — this is a
       // no-op unless an exotic caller reached the chain without it.
+      // POO-467 (B2 review): with the pre-stamp in place setNeedsAttention's
+      // change guard is a no-op — push the bell aggregate unconditionally so
+      // the question actually reaches the panel.
       await this.setNeedsAttention(managed, 'question', this.deriveQuestionNeedsSummary(request))
+      this.emitNotificationCenterChanged()
       if (toolMsg) {
         this.emitChatTransferToolResultEvent(managed, toolMsg)
       }

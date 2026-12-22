@@ -391,15 +391,24 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
   })
 
   // POO-467: mark sessions seen (panel eye rule / row click / 全部已读).
-  // Bound to the COMPLETE trusted scope like markAllRead — a renderer can
-  // never widen the write past its own Workspace.
+  // POO-467 (m6 review): bound to the ACCOUNT+SPACE aggregate scope — the
+  // SAME fence the bell aggregate reads. The panel is all-workspace (one bell
+  // counts every project), so a workspace-narrowed write left rows from
+  // another window's workspace visible but unmarkable (可见但标不掉).
   server.handle(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN, async (
     ctx,
     sessionIds: string[],
   ) => {
     if (!Array.isArray(sessionIds)) return { marked: [] }
-    const seenScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
-    if (!seenScopeToken || !isTrustedSessionScopeTokenCurrent(seenScopeToken)) {
+    const seenScopeToken = captureTrustedScopeToken()
+    if (
+      !seenScopeToken
+      || isAccountTransitionInProgress()
+      || getAccountTransitionEpoch() !== seenScopeToken.transitionEpoch
+      || getTrustedAccountGeneration() !== seenScopeToken.accountGeneration
+      || getRuntimeFenceGeneration() !== seenScopeToken.fenceGeneration
+      || !getRuntimeActiveProductSpaceScope()
+    ) {
       return { marked: [] }
     }
     return sessionManager.markNotificationsSeen(sessionIds, seenScopeToken)
@@ -865,6 +874,11 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
                 ? null
                 : deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
             )
+          // POO-467 (M1 review): capture the workspace viewing generation
+          // BEFORE the awaited read — a clear landing during the await bumps
+          // it, and the post-await bind must then abandon instead of
+          // resurrecting a binding the user already cleared.
+          const viewingGeneration = sessionManager.getActiveViewingGeneration(command.workspaceId)
           const session = await sessionManager.getSession(sessionId)
           // R39-3: post-await CAS — revalidate the entry token after the
           // awaited session read and BEFORE any binding or mutation.
@@ -882,9 +896,11 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
           // This server-owned client binding is the authority used by
           // session-scoped mutations such as Creator Skill installation.
           bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          // POO-467 (M1 review): the generation was captured before the await —
+          // a mismatch means a clear (or workspace-level clear) landed in
+          // between and the stale set must NOT re-bind.
+          return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, viewingGeneration)
         }
-        // Track which session user is actively viewing (for unread state machine).
-        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':

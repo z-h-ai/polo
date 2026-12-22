@@ -50,6 +50,12 @@ export interface SeenLedgerEntry {
   title?: string
   /** Owning project id at seen time. */
   projectId?: string
+  /**
+   * POO-467 (M5 review): owning product space at seen time. The ledger file
+   * is keyed by account × workspace root, which a shared root can span
+   * spaces — the aggregate filters the merged rows by the reading scope.
+   */
+  productSpaceId?: string
 }
 
 interface SeenLedgerDocument {
