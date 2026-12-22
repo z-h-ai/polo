@@ -3,6 +3,7 @@ import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { TurnClock } from './turn-state-machine.ts';
 import { CONTINUE_REMINDER_TEXT, TURN_REMINDER_CUSTOM_TYPE } from './reminders.ts';
+import { createToolTruncationGate, type ToolTruncationGate } from './tool-truncation.ts';
 
 /**
  * POO-480 unit 6 — the continuation path and the forwarding MERGE layer,
@@ -330,5 +331,202 @@ describe('POO-480 unit 6 — the text continuation path (fake session, real runt
     expect((textEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'kept' }]);
     expect(events.indexOf(textEnds[0]!)).toBeLessThan(errorEndIndex);
     expect(errorEndIndex).toBeLessThan(events.findIndex(event => event.type === 'polo_turn_end'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-480 unit 7 — thinking-only retries (raise + 定向提醒), the empty-reply
+// retry, and the truncated-tool-call gate wiring.
+// ---------------------------------------------------------------------------
+
+/** OutputLimitPolicy stub recording the raise surface. */
+function stubPolicy(options: { raise: number | null } = { raise: 131_072 }) {
+  const calls: Array<{ method: string; value?: number | null }> = [];
+  return {
+    calls,
+    effective: (model: { maxTokens: number }) => {
+      calls.push({ method: 'effective' });
+      return model.maxTokens;
+    },
+    setNextRequestMaxTokens: (n?: number) => { calls.push({ method: 'setNextRequestMaxTokens', value: n }); },
+    onRejected: () => {
+      calls.push({ method: 'onRejected' });
+      return null;
+    },
+    nextRaise: () => {
+      calls.push({ method: 'nextRaise' });
+      return options.raise;
+    },
+  };
+}
+
+function harnessWithDeps(session: ReturnType<typeof scriptedSession>['session'], deps: {
+  outputLimitPolicy?: ReturnType<typeof stubPolicy>;
+  toolTruncation?: { gate: ToolTruncationGate; onBudgetExceeded: () => void };
+}) {
+  const events: Array<Record<string, unknown>> = [];
+  const runtime = createTurnRuntime({
+    session,
+    turnId: 'test-turn',
+    userMessage: 'hello',
+    emitEvent: event => events.push(event),
+    forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+    emitError: () => { },
+    reserveTokens: () => 16_384,
+    compactionChain: { run: async operation => operation() },
+    outputLimitPolicy: deps.outputLimitPolicy as never,
+    toolTruncation: deps.toolTruncation?.gate,
+    params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000 },
+    clock: fakeClock(),
+    debug: () => { },
+  });
+  session.subscribe(event => {
+    if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+  });
+  return { runtime, events };
+}
+
+describe('POO-480 unit 7 — thinking-only retries (plan §4 单元 7)', () => {
+  it('thinking-only → raised request + thinking-retry reminder → the retry replies → completed, thinkingRetries=1', async () => {
+    const policy = stubPolicy({ raise: 131_072 });
+    const { session, reminders } = scriptedSession([
+      { assistant: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'long reasoning' }], stopReason: 'length', id: 'seg-1' }] },
+      { reminder: { role: 'custom' }, assistant: [assistantMessage({ text: 'finally the answer', stopReason: 'stop', id: 'seg-2' })] },
+    ]);
+    const { runtime, events } = harnessWithDeps(session, { outputLimitPolicy: policy });
+    await runtime.run();
+
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]!.message).toMatchObject({
+      customType: TURN_REMINDER_CUSTOM_TYPE,
+      display: false,
+      details: { kind: 'thinking-retry' },
+    });
+    expect(reminders[0]!.message.content).toContain('spent its entire output allowance on reasoning');
+    // The raise went through the policy for the NEXT request.
+    expect(policy.calls).toContainEqual({ method: 'nextRaise' });
+    expect(policy.calls).toContainEqual({ method: 'setNextRequestMaxTokens', value: 131_072 });
+    // Two replies flow LIVE (the thinking-only segment is not held — nothing
+    // to merge): the thinking-only seg1 and the retry's own answer.
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(2);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'thinking', thinking: 'long reasoning' }]);
+    expect((messageEnds[1]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'finally the answer' }]);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ thinkingRetries: 1, continuations: 0 });
+    const continuing = events.filter(event => event.type === 'polo_turn_status' && event.phase === 'continuing');
+    expect(continuing).toHaveLength(1);
+    expect(continuing[0]).toMatchObject({ reason: 'output_limit_thinking', attempt: 1 });
+  });
+
+  it('two thinking-only retries with no available raise → terminal thinking_only', async () => {
+    const policy = stubPolicy({ raise: null }); // no higher rung (ceiling/ladder) — reminder only
+    const { session, reminders } = scriptedSession([
+      { assistant: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'r1' }], stopReason: 'length', id: 'seg-1' }] },
+      { assistant: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'r2' }], stopReason: 'length', id: 'seg-2' }] },
+      { assistant: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'r3' }], stopReason: 'length', id: 'seg-3' }] },
+    ]);
+    const { runtime, events } = harnessWithDeps(session, { outputLimitPolicy: policy });
+    await runtime.run();
+
+    expect(reminders).toHaveLength(2);
+    expect(reminders.every(r => r.message.details?.kind === 'thinking-retry')).toBe(true);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'thinking_only' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ thinkingRetries: 2 });
+    expect(turnEndOf(events)!.reasons).toContain('output_limit_thinking');
+  });
+});
+
+describe('POO-480 unit 7 — the empty-reply retry (plan §4 单元 7)', () => {
+  it('empty → empty-retry reminder once → still empty → terminal empty_response', async () => {
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ stopReason: 'stop', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ stopReason: 'stop', id: 'seg-2' })] },
+    ]);
+    const { runtime, events } = harnessWithDeps(session, {});
+    await runtime.run();
+
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]!.message).toMatchObject({
+      customType: TURN_REMINDER_CUSTOM_TYPE,
+      display: false,
+      details: { kind: 'empty-retry' },
+    });
+    expect(reminders[0]!.message.content).toContain('Your previous reply was empty');
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'empty_response' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ emptyRetries: 1 });
+    expect(turnEndOf(events)!.reasons).toContain('empty_response');
+  });
+});
+
+describe('POO-480 unit 7 — the truncated-tool-call gate wiring', () => {
+  it('a length-stopped message whose LAST block is a toolCall records its id; earlier calls are untouched', async () => {
+    const recordedIds: string[][] = [];
+    const gate = createToolTruncationGate({ onBudgetExceeded: () => { }, debug: () => { } });
+    const originalRecord = gate.recordTruncatedToolCallIds.bind(gate);
+    gate.recordTruncatedToolCallIds = ids => { recordedIds.push([...ids]); originalRecord(ids); };
+    const { session } = scriptedSession([
+      {
+        assistant: [
+          // A complete tool call, then the TRUNCATED one as the LAST block
+          // (the plan Q5 shape).
+          { role: 'assistant', content: [{ type: 'toolCall', id: 'call-complete', name: 'read', arguments: {} }, { type: 'toolCall', id: 'call-cut', name: 'write', arguments: { path: 'x' } }], stopReason: 'length', id: 'seg-1' },
+        ],
+      },
+    ]);
+    const { runtime, events } = harnessWithDeps(session, { toolTruncation: { gate, onBudgetExceeded: () => { } } });
+    await runtime.run();
+
+    expect(recordedIds).toEqual([['call-cut']]);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    expect(turnEndOf(events)!.reasons).toContain('tool_call_truncated');
+  });
+
+  it('the gate blocks the recorded id at execution time and halts the turn after the budget (4th block → incomplete, via haltForToolTruncationBudget)', async () => {
+    // The gate's own counting/budget contract.
+    let budgetExceeded = 0;
+    const gate = createToolTruncationGate({ onBudgetExceeded: () => { budgetExceeded += 1; }, debug: () => { } });
+    gate.recordTruncatedToolCallIds(['c1', 'c2', 'c3', 'c4']);
+    expect(gate.intercept('c1')).toBe(true);
+    expect(gate.intercept('c2')).toBe(true);
+    expect(gate.intercept('c3')).toBe(true);
+    expect(budgetExceeded).toBe(0);
+    expect(gate.intercept('c4')).toBe(true); // the 4th block: 照拦不执行…
+    expect(budgetExceeded).toBe(1); // …and the turn halts
+    expect(gate.intercept('c1')).toBe(false); // one block per id; unknown ids pass
+    expect(gate.isTruncated('c2')).toBe(false); // consumed by its block
+    // Unknown ids and undefined never intercept.
+    expect(gate.intercept('never-recorded')).toBe(false);
+    expect(gate.intercept(undefined)).toBe(false);
+    gate.beginTurn();
+    expect(gate.isTruncated('c3')).toBe(false);
+
+    // The runtime wiring: the budget-exceeded callback halts the turn.
+    const { session } = scriptedSession([
+      { assistant: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: {} }], stopReason: 'length', id: 'seg-1' }] },
+    ]);
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'test-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: () => { },
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      toolTruncation: gate,
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000 },
+      clock: fakeClock(),
+      debug: () => { },
+    });
+    session.subscribe(event => {
+      if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+    });
+    const done = runtime.run();
+    runtime.haltForToolTruncationBudget(); // what onBudgetExceeded calls in production
+    await done;
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    expect(events.some(event => event.type === 'agent_end')).toBe(true);
   });
 });

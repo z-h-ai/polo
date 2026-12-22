@@ -26,10 +26,12 @@ import {
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
-import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks } from './turn-runtime/output-limit.ts';
+import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
-import { zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
+import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime } from './turn-runtime/turn-runtime.ts';
+import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
+import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
 import { stripMessageSnapshot } from './event-forwarding.ts';
 
@@ -347,6 +349,22 @@ const proxyToolRegistry = new ProxyToolRegistry();
 const PREFETCHABLE_TOOLS = new Set(['call_llm']);
 const prefetchCache = new Map<string, Promise<{ content: string; isError: boolean }>>();
 
+/**
+ * POO-480 unit 7 — the truncated-tool-call gate, shared by the ACTIVE turn
+ * runtime (records the ids at the length-stopped message_end, resets it per
+ * turn) and the execution chain below (wrapSingleTool / proxy tools /
+ * prefetch skip). Module-level because the tool wrappers close over it at
+ * session creation while the runtime is per-turn.
+ */
+const toolTruncationGate: ToolTruncationGate = createToolTruncationGate({
+  blockLimit: CONTINUATION_LIMITS.toolTruncationBlocks,
+  onBudgetExceeded: () => activeTurnRuntime?.haltForToolTruncationBudget(),
+  debug: turnRuntimeDebugLog,
+});
+
+/** The main session's output-limit policy (unit 7: the raise ladder's surface). */
+let mainSessionOutputLimitPolicy: OutputLimitPolicy | null = null;
+
 function isPrefetchableTool(toolName: string): boolean {
   const stripped = toolName.replace(/^(mcp__session__|session__)/, '');
   return PREFETCHABLE_TOOLS.has(stripped);
@@ -393,8 +411,9 @@ function turnRuntimeDebugLog(message: string): void {
  * ephemeral (mini-completion) sessions keep logging-only hooks — helper
  * traffic during a turn must not arm the turn's watchdogs.
  */
-function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHooks = {}): void {
-  installOutputLimitStream(session, createOutputLimitPolicy(), {
+function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHooks = {}): OutputLimitPolicy {
+  const policy = createOutputLimitPolicy();
+  installOutputLimitStream(session, policy, {
     onRequestIssued: info => {
       turnRuntimeDebugLog(`[output-limit] request issued: model=${info.model} maxTokens=${info.maxTokens ?? 'sdk_default'}`);
       extraHooks.onRequestIssued?.(info);
@@ -411,6 +430,7 @@ function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHo
       extraHooks.onLimitChange?.(info);
     },
   });
+  return policy;
 }
 
 /**
@@ -812,7 +832,9 @@ async function ensureSession(): Promise<AgentSession> {
   // POO-479 unit 1: explicit registered output limit on every model request.
   // POO-479 unit 3: the main session's wrapper feeds the turn runtime bridge
   // (watchdogs + downgrade counter); ephemeral sessions stay logging-only.
-  installPoloOutputLimit(session, turnRuntimeBridgeHooks());
+  // POO-480 unit 7: the main session's policy is kept for the turn runtime's
+  // thinking-only raise ladder (nextRaise / setNextRequestMaxTokens).
+  mainSessionOutputLimitPolicy = installPoloOutputLimit(session, turnRuntimeBridgeHooks());
 
   // POO-435 (review R3): watch the session's PUBLIC event stream for
   // compaction lifecycle events and pin the compaction summary to thinking
@@ -1043,6 +1065,13 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     onUpdate,
     ctx,
   ) => {
+    // POO-480 unit 7: a truncated tool call is NEVER executed (Pi repairs cut
+    // JSON args into valid objects) — return the fixed error result BEFORE
+    // the permission handshake, so the user is never asked to approve a call
+    // that will not run. Safety behaviour, not gated by autoContinue.
+    if (toolTruncationGate.intercept(toolCallId)) {
+      return makeErrorResult(INCOMPLETE_TOOL_ARGS_RESULT);
+    }
     const originalTurn = promptTurns.capture();
     const sdkToolName = PI_TOOL_NAME_MAP[tool.name] || tool.name;
     let inputObj: Record<string, unknown> = { ...(params as Record<string, unknown>) };
@@ -1210,6 +1239,12 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
       params: any,
       signal?: AbortSignal,
     ): Promise<AgentToolResult<any>> => {
+      // POO-480 unit 7: a truncated proxy tool call never reaches the main
+      // process (the prefetch was already skipped for its id) — return the
+      // fixed error result before the permission handshake.
+      if (toolTruncationGate.intercept(toolCallId)) {
+        return makeErrorResult(INCOMPLETE_TOOL_ARGS_RESULT);
+      }
       const originalTurn = promptTurns.capture();
       // Check speculative prefetch cache first (parallel call_llm optimization).
       // If this tool was prefetched on message_end, the request is already in-flight —
@@ -1629,7 +1664,10 @@ function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnCo
       if (initConfig?.toolExecutionPolicy !== 'managed-file-only' && initConfig?.toolExecutionPolicy !== 'app-sandbox' && Array.isArray(content)) {
         const prefetchableToolCalls = content.filter(
           (c): c is { type: string; id?: string; name: string; arguments?: unknown } =>
-            c.type === 'toolCall' && !!c.name && isPrefetchableTool(c.name),
+            c.type === 'toolCall' && !!c.name && isPrefetchableTool(c.name)
+            // POO-480 unit 7: a prefetch EXECUTES through the main process — a
+            // truncated (length-stopped) call must never fire one.
+            && !toolTruncationGate.isTruncated(c.id),
         );
         // Missing/detached SDK event context cannot borrow another prompt.
         if (prefetchableToolCalls.length >= 2) {
@@ -1859,6 +1897,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
       compactionChain,
       compactionInstructions: initConfig?.compactionInstructions,
+      // POO-480 unit 7: the raise surface + the truncated-tool gate.
+      outputLimitPolicy: mainSessionOutputLimitPolicy ?? undefined,
+      toolTruncation: toolTruncationGate,
       debug: turnRuntimeDebugLog,
     });
     activeTurnRuntime = runtime;

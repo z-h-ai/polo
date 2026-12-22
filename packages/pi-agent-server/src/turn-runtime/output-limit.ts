@@ -100,24 +100,62 @@ export interface OutputLimitPolicy {
   setNextRequestMaxTokens(n?: number): void;
   /** A requested cap was rejected: the next value to try, or null to surface the error. */
   onRejected(model: Model<Api>, requested: number): number | null;
+  /**
+   * POO-480 unit 7 (thinking-only retries): the raise-ladder value for the
+   * next request — the first `thinkingRaiseLadder` entry strictly above the
+   * current effective value and not above the recorded rejection ceiling —
+   * or null when no higher rung exists (retry at the current value, reminder
+   * only).
+   */
+  nextRaise(model: Model<Api>): number | null;
 }
 
 export function createOutputLimitPolicy(): OutputLimitPolicy {
   let nextRequestOverride: number | undefined;
+  /** The value the last ACTUAL request used (overrides included). */
+  let lastEffective: number | undefined;
+  /** The value in effect BEFORE the last override was consumed (the raise fallback returns here). */
+  let preOverrideEffective: number | undefined;
+  /** A rejected raise records its value here: no future raise may reach it. */
+  let raiseCeiling: number | undefined;
   return {
     effective(model) {
       if (nextRequestOverride !== undefined) {
         const value = nextRequestOverride;
         nextRequestOverride = undefined;
+        preOverrideEffective = lastEffective;
+        lastEffective = value;
         return value;
       }
-      return registeredOutputLimit(model);
+      const registered = registeredOutputLimit(model);
+      lastEffective = registered;
+      return registered;
     },
     setNextRequestMaxTokens(n) {
       nextRequestOverride = n;
     },
-    onRejected(_model, requested) {
-      return OUTPUT_LIMITS.downgradeLadder.find(value => value < requested) ?? null;
+    nextRaise(model) {
+      const current = lastEffective ?? registeredOutputLimit(model);
+      // The ceiling EXCLUDES the rejected value itself: a cap the gateway
+      // rejected must never be raised into again.
+      const ceiling = raiseCeiling ?? Number.POSITIVE_INFINITY;
+      return OUTPUT_LIMITS.thinkingRaiseLadder.find(value => value > current && value < ceiling) ?? null;
+    },
+    onRejected(model, requested) {
+      if (requested > registeredOutputLimit(model)) {
+        // Unit 7: a rejected RAISE falls back to the value in effect before
+        // the raise (plan Q1/Q5: 升档被拒退回上一有效值) and records the
+        // ceiling — no further raise reaches the rejected value again.
+        raiseCeiling = requested;
+        const fallback = preOverrideEffective !== undefined && preOverrideEffective < requested
+          ? preOverrideEffective
+          : null;
+        if (fallback !== null) lastEffective = fallback;
+        return fallback;
+      }
+      const next = OUTPUT_LIMITS.downgradeLadder.find(value => value < requested) ?? null;
+      if (next !== null) lastEffective = next;
+      return next;
     },
   };
 }

@@ -46,7 +46,7 @@
  * are asserted in turn-state-machine.test.ts.
  */
 import { expect, test } from 'bun:test'
-import { readdirSync, readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -82,6 +82,42 @@ function sseToolCall(toolName: string): string {
     + 'data: [DONE]\n\n'
 }
 
+/** POO-480 unit 7: a thinking-only stream (reasoning_content deltas, no content). */
+function sseThinkingOnly(totalTokens: number, finish = 'length'): string {
+  const chunk = (delta: unknown, finishReason: string | null, withUsage?: unknown) =>
+    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', ...(withUsage ? { usage: withUsage } : {}), choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
+  return chunk({ role: 'assistant', reasoning_content: 'long reasoning about the task' }, null)
+    + chunk({}, finish, usage(totalTokens))
+    + 'data: [DONE]\n\n'
+}
+
+/** POO-480 unit 7: an empty reply — role delta only, then the finish. */
+function sseEmpty(totalTokens: number, finish = 'stop'): string {
+  const chunk = (delta: unknown, finishReason: string | null, withUsage?: unknown) =>
+    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', ...(withUsage ? { usage: withUsage } : {}), choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
+  return chunk({ role: 'assistant', content: '' }, null)
+    + chunk({}, finish, usage(totalTokens))
+    + 'data: [DONE]\n\n'
+}
+
+/**
+ * POO-480 unit 7: N tool calls in one message. The LAST call's args are the
+ * caller's cut-JSON string (Pi repairs it into a valid object — the
+ * interception is what must stop it).
+ */
+function sseToolCalls(calls: Array<{ id: string; name: string; args: string }>, finish: string, totalTokens = 120): string {
+  const chunk = (delta: unknown, finishReason: string | null, withUsage?: unknown) =>
+    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', ...(withUsage ? { usage: withUsage } : {}), choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
+  let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+  for (const [index, call] of calls.entries()) {
+    out += chunk({ tool_calls: [{ index, id: call.id, type: 'function', function: { name: call.name, arguments: '' } }] }, null)
+    out += chunk({ tool_calls: [{ index, function: { arguments: call.args } }] }, null)
+  }
+  out += chunk({}, finish, usage(totalTokens))
+  out += 'data: [DONE]\n\n'
+  return out
+}
+
 const overflowErrorMessage = 'input token count (999999) exceeds the maximum number of tokens allowed (3000)'
 
 /** HTTP 400 whose message matches pi-ai's overflow word list (Case 1 only). */
@@ -90,6 +126,8 @@ const overflowResponse = () => new Response(
   { status: 400, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } },
 )
 
+/** The gateway's max_tokens rejection shape: a bare EMPTY-BODY 400 (probe-ceiling-a.log) — the output-limit classifier accepts it, the overflow classifier does not (the Cerebras pattern is excluded). */
+const maxTokensRejectResponse = () => new Response('', { status: 400, headers: { 'x-should-retry': 'false' } })
 
 /** A response that never produces data (holds the request open). */
 function heldResponse(): Response {
@@ -114,6 +152,12 @@ interface WorkerOptions {
   /** Upstream handler per captured request, in arrival order. */
   upstream: (body: any, index: number) => Response | Promise<Response>
   withSessionTool?: boolean
+  /**
+   * 'app-sandbox' (default) = the POO-479 fixture shape (file tools off).
+   * 'full' = no toolExecutionPolicy — built-in tools (Write/Bash/…) available
+   * WITH per-call pre_tool_use approval (POO-480 unit 7's interception tests).
+   */
+  toolExecutionPolicy?: 'app-sandbox' | 'full'
 }
 
 interface WireIo {
@@ -259,7 +303,7 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
       baseUrl, customEndpoint: { api: 'openai-completions' },
       customModels: [{ id: 'deepseek-flash', contextWindow: options.contextWindow }],
       piAuth: { provider: 'custom-endpoint', credential: { type: 'api_key', key: 'wire-test-key' } },
-      toolExecutionPolicy: 'app-sandbox', enableFileSandboxTools: false,
+      ...(options.toolExecutionPolicy === 'full' ? {} : { toolExecutionPolicy: 'app-sandbox', enableFileSandboxTools: false }),
     })
     await waitFor(m => m.type === 'ready')
     if (options.withSessionTool) {
@@ -920,5 +964,149 @@ test('W19 abort mid-continuation: the merged text is flushed (outcome=aborted), 
     expect(mergedText.startsWith('kept part ')).toBe(true)
     expect(mergedText).toContain('streaming tail')
     expect(streamingRequests).toBe(2) // 无后续段请求
+  })
+}, 120_000)
+
+// ---------------------------------------------------------------------------
+// POO-480 unit 7 — thinking-only retries (raise ladder), the empty-reply
+// retry, and the truncated-tool-call interception (TC-AUTO-04/05/06).
+// ---------------------------------------------------------------------------
+
+test('W20 thinking-only retry: the raised request goes out (32000 → 131072), the retry replies, reminder kind thinking-retry', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) return new Response(sseThinkingOnly(150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      return new Response(sseStop('the conclusion, in small pieces', 180), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const before = io.captured().length
+    const turn = await io.promptTurn('all thought, no answer')
+    expectTurnContract(turn.turnId, turn.events, 'completed', { thinkingRetries: 1 })
+    const caps = io.captured().slice(before)
+      .filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      .map(c => (c.body.max_tokens ?? c.body.max_completion_tokens) as number)
+    expect(caps).toEqual([65_536, 131_072]) // 升档成功: the raised cap reached the wire
+    // Session file: the reminder persisted with details.kind thinking-retry.
+    const entries = sessionJsonlLines(io.sessionPath)
+    const reminders = entries.filter(entry => entry.type === 'custom_message')
+    expect(reminders).toHaveLength(1)
+    expect(reminders[0]).toMatchObject({ customType: 'polo.turn-reminder', display: false, details: { kind: 'thinking-retry' } })
+    expect(JSON.stringify(reminders[0]!.content)).toContain('spent its entire output allowance on reasoning')
+  })
+}, 120_000)
+
+test('W21 thinking-only retry rejected: raise falls back to the registered value, the second retry is reminder-only, terminal thinking_only', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: (_body) => {
+      streamingRequests++
+      // Request 2 (the raised 131072) is rejected 400 → the wrapper
+      // transparently resends at the pre-raise value; requests 1/3/4 are
+      // thinking-only replies.
+      if (streamingRequests === 2) return maxTokensRejectResponse() // the max_tokens rejection shape the classifier accepts
+      return new Response(sseThinkingOnly(150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const before = io.captured().length
+    const turn = await io.promptTurn('still all thought')
+    const end = expectTurnContract(turn.turnId, turn.events, 'thinking_only', { thinkingRetries: 2 })
+    expect(end.reasons).toContain('output_limit_thinking')
+    const caps = io.captured().slice(before)
+      .filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      .map(c => (c.body.max_tokens ?? c.body.max_completion_tokens) as number)
+    // 升档被拒退回: 131072 was attempted once, then the pre-raise value
+    // (65536 — the REGISTERED value, not the downgrade ladder's 32000)
+    // everywhere after
+    // (the ceiling forbids a second raise; the second retry is reminder-only).
+    expect(caps).toEqual([65_536, 131_072, 65_536, 65_536])
+    expect(streamingRequests).toBe(4)
+  })
+}, 120_000)
+
+test('W22 empty reply: one empty-retry reminder, still empty → terminal empty_response', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      return new Response(sseEmpty(100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const turn = await io.promptTurn('answers with nothing')
+    const end = expectTurnContract(turn.turnId, turn.events, 'empty_response', { emptyRetries: 1 })
+    expect(end.reasons).toContain('empty_response')
+    expect(streamingRequests).toBe(2)
+    const entries = sessionJsonlLines(io.sessionPath)
+    const reminders = entries.filter(entry => entry.type === 'custom_message')
+    expect(reminders).toHaveLength(1)
+    expect(reminders[0]).toMatchObject({ customType: 'polo.turn-reminder', display: false, details: { kind: 'empty-retry' } })
+    expect(JSON.stringify(reminders[0]!.content)).toContain('Your previous reply was empty')
+  })
+}, 120_000)
+
+test('W23 truncated Write call: never executed (no half file, no permission request), the complete call runs, the fixed error result reaches the model', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        return new Response(sseToolCalls([
+          { id: 'call-ok', name: 'write', args: JSON.stringify({ path: 'complete.txt', content: 'full content\n' }) },
+          // The LAST block is the truncated one (plan Q5): cut mid-JSON, Pi repairs it.
+          { id: 'call-cut', name: 'write', args: '{"path":"half.txt","content":"half written fi' },
+        ], 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('done after the tools', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('truncated write')
+    // The complete call asks for permission; the truncated one must NOT.
+    const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId)
+    expect(approval.toolCallId).toBe('call-ok')
+    io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    // Exactly one permission request this turn (the truncated call never
+    // reached the approval handshake).
+    const approvals = turn.events.filter(m => m.type === 'pre_tool_use_request')
+    expect(approvals).toHaveLength(1)
+    // 磁盘无半截文件: the complete call wrote its file, the truncated one left nothing.
+    const cwd = io.sessionPath.replace(/\/session$/, '/cwd')
+    expect(existsSync(join(cwd, 'complete.txt'))).toBe(true)
+    expect(existsSync(join(cwd, 'half.txt'))).toBe(false)
+    // The model got the fixed error result for the truncated call.
+    const secondRequest = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))[1]!
+    const toolResults = (secondRequest.body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+    expect(JSON.stringify(toolResults)).toContain('Incomplete arguments — this call did not arrive in full and was not run')
+    expect(JSON.stringify(toolResults)).not.toContain('half written fi')
+  })
+}, 120_000)
+
+test('W24 four consecutive truncated tool calls: each blocked, the 4th halts the turn (incomplete) and NO fifth request is issued', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full', // Write available; every call is truncated and intercepted BEFORE any approval
+    upstream: (_body) => {
+      streamingRequests++
+      const n = streamingRequests
+      return new Response(sseToolCalls([{ id: `call-${n}`, name: 'write', args: `{"path":"half-${n}.txt","content":"cut ${n}` }], 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const turn = await io.promptTurn('truncation loop')
+    const end = expectTurnContract(turn.turnId, turn.events, 'incomplete', { toolBlocks: 4 })
+    expect(end.reasons).toContain('tool_call_truncated')
+    // 无第 5 次请求: the 4th block halts the turn before the next request.
+    expect(streamingRequests).toBe(4)
+    // No half file was written for any truncated call.
+    const cwd = io.sessionPath.replace(/\/session$/, '/cwd')
+    expect(existsSync(join(cwd, 'half-1.txt'))).toBe(false)
+    expect(existsSync(join(cwd, 'half-4.txt'))).toBe(false)
   })
 }, 120_000)

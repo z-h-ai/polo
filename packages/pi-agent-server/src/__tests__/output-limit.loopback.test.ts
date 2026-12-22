@@ -561,3 +561,64 @@ describe('POO-479 output-limit policy — direct unit tests (no HTTP)', () => {
     expect(h.receivedOptions[1]?.maxTokens).toBe(65_536)
   })
 })
+
+describe('POO-480 unit 7 — the thinking-only raise ladder (policy unit tests, no HTTP)', () => {
+  const registered32k = { id: 'm', name: 'm', api: 'openai-completions', provider: 'probe', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 32_000 } as unknown as Model<Api>
+
+  it('RA-01 nextRaise: first thinkingRaiseLadder value strictly above the current effective value', () => {
+    const policy = createOutputLimitPolicy()
+    // First request at the registered value → lastEffective = 32000.
+    expect(policy.effective(registered32k)).toBe(32_000)
+    expect(policy.nextRaise(registered32k)).toBe(131_072)
+  })
+
+  it('RA-02 no higher rung: the ladder top already used → null (reminder-only retry)', () => {
+    const policy = createOutputLimitPolicy()
+    policy.effective(registered32k)
+    policy.setNextRequestMaxTokens(262_144)
+    expect(policy.effective(registered32k)).toBe(262_144)
+    expect(policy.nextRaise(registered32k)).toBeNull()
+  })
+
+  it('RA-03 a rejected raise falls back to the pre-raise effective value and records the ceiling', () => {
+    const policy = createOutputLimitPolicy()
+    expect(policy.effective(registered32k)).toBe(32_000)
+    // The runtime raises for the retry…
+    policy.setNextRequestMaxTokens(131_072)
+    expect(policy.effective(registered32k)).toBe(131_072)
+    // …the gateway rejects it: the NEXT value is the pre-raise 32000 (not the
+    // downgrade ladder's first-below of the rejected 131072 — same number here
+    // by coincidence, but the ceiling is the difference that matters).
+    expect(policy.onRejected(registered32k, 131_072)).toBe(32_000)
+    expect(policy.nextRaise(registered32k)).toBeNull() // ceiling recorded
+    // A higher ladder rung is ALSO above the ceiling → still null.
+    expect(policy.effective(registered32k)).toBe(32_000)
+    expect(policy.nextRaise(registered32k)).toBeNull()
+  })
+
+  it('RA-04 a registered-value rejection keeps the plain downgrade ladder (raise logic does not interfere)', () => {
+    const policy = createOutputLimitPolicy()
+    expect(policy.effective(registered32k)).toBe(32_000)
+    expect(policy.onRejected(registered32k, 32_000)).toBe(16_384)
+    expect(policy.onRejected(registered32k, 16_384)).toBe(8_192)
+    expect(policy.onRejected(registered32k, 8_192)).toBeNull()
+    // The raise ladder is independent of downgrades: from 8192 the raise
+    // candidate is 131072 again — a rejected raise just falls back
+    // transparently, so attempting it is safe.
+    expect(policy.nextRaise(registered32k)).toBe(131_072)
+  })
+
+  it('RA-05 a raise above a REGISTERED 65536 falls back to 65536 (not the ladder); the rejected value becomes the ceiling', () => {
+    const registered65k = { ...registered32k, maxTokens: 65_536 } as unknown as Model<Api>
+    const policy = createOutputLimitPolicy()
+    expect(policy.effective(registered65k)).toBe(65_536)
+    policy.setNextRequestMaxTokens(131_072)
+    expect(policy.effective(registered65k)).toBe(131_072)
+    expect(policy.onRejected(registered65k, 131_072)).toBe(65_536)
+    expect(policy.effective(registered65k)).toBe(65_536)
+    // 131072 is now the ceiling (it was rejected) — a retry AT 131072 is as
+    // pointless as a raise past it: the only remaining rung (262144) sits
+    // above the ceiling → null.
+    expect(policy.nextRaise(registered65k)).toBeNull()
+  })
+})

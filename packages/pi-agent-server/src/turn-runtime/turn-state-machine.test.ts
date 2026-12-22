@@ -111,18 +111,277 @@ describe('POO-480 unit 6 — continuation decision table (resolveStepAction, pla
       [{ kind: 'complete' }, 'completed'],
       [{ kind: 'intermediate' }, 'completed'],
       [{ kind: 'length_tool_call' }, 'incomplete'],
-      [{ kind: 'length_thinking_only' }, 'incomplete'],
-      [{ kind: 'empty' }, 'empty_response'],
       [{ kind: 'overflow_error' }, 'error'],
       [{ kind: 'other_error' }, 'error'],
       [{ kind: 'aborted' }, 'aborted'],
     ] as const) {
-      expect(resolveStepAction(verdict, { ...autoOn, continuations: 0 })).toEqual({ kind: 'terminal', outcome });
+      expect(resolveStepAction(verdict, { ...autoOn, continuations: 0, thinkingRetries: 0, emptyRetries: 0 })).toEqual({ kind: 'terminal', outcome });
     }
   });
 
-  it('a custom limits object overrides the default budget (test seam)', () => {
-    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 1, limits: { textContinuations: 1 } }))
+  it('POO-480 unit 7 rows: thinking-only → 升档重试 ≤2 → thinking_only; empty → 重试 1 次 → empty_response', () => {
+    // Thinking-only: budget left → recover; exhausted → thinking_only.
+    for (const thinkingRetries of [0, 1]) {
+      expect(resolveStepAction({ kind: 'length_thinking_only' }, { ...autoOn, continuations: 0, thinkingRetries, emptyRetries: 0 }))
+        .toEqual({ kind: 'recover', recovery: 'thinking' });
+    }
+    expect(resolveStepAction({ kind: 'length_thinking_only' }, { ...autoOn, continuations: 0, thinkingRetries: 2, emptyRetries: 0 }))
+      .toEqual({ kind: 'terminal', outcome: 'thinking_only' });
+    // autoContinue:false → the unit 3 mapping stays (维持现状).
+    expect(resolveStepAction({ kind: 'length_thinking_only' }, { autoContinue: false, continuations: 0, thinkingRetries: 0, emptyRetries: 0 }))
       .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+    // Empty: one retry, then empty_response.
+    expect(resolveStepAction({ kind: 'empty' }, { ...autoOn, continuations: 0, thinkingRetries: 0, emptyRetries: 0 }))
+      .toEqual({ kind: 'recover', recovery: 'empty' });
+    expect(resolveStepAction({ kind: 'empty' }, { ...autoOn, continuations: 0, thinkingRetries: 0, emptyRetries: 1 }))
+      .toEqual({ kind: 'terminal', outcome: 'empty_response' });
+    expect(resolveStepAction({ kind: 'empty' }, { autoContinue: false, continuations: 0, thinkingRetries: 0, emptyRetries: 0 }))
+      .toEqual({ kind: 'terminal', outcome: 'empty_response' });
+  });
+
+  it('a custom limits object overrides the default budget (test seam)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 1, thinkingRetries: 0, emptyRetries: 0, limits: { textContinuations: 1, thinkingOnlyRetries: 2, emptyRetries: 1 } }))
+      .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+  });
+});
+
+describe('POO-479 unit 3 — finalized overflow rule (word list AND window proximity)', () => {
+  const NEAR = isNearWindow;
+
+  it('word list match alone is NOT enough without window proximity', () => {
+    const message = '400 status code (no body)';
+    expect(isOverflowShaped(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, message)).toBe(true);
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, message, NEAR(1000, 200_000, 16_384))).toBe(false);
+  });
+
+  it('window proximity alone is NOT enough without a word-list match', () => {
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, 'connection reset by peer', true)).toBe(false);
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, undefined, true)).toBe(false);
+  });
+
+  it('both conditions → true overflow', () => {
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, 'prompt is too long: 300000 tokens > 200000 maximum', NEAR(190_000, 200_000, 16_384))).toBe(true);
+  });
+
+  it('rate-limit shapes are excluded even when they also match a generic overflow pattern', () => {
+    expect(isOverflowShaped(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, '429 too many requests')).toBe(false);
+  });
+
+  it('isNearWindow is the same formula as the pre-send check (strictly greater, zero window never near)', () => {
+    expect(NEAR(131_073, 147_456, 16_384)).toBe(true);
+    expect(NEAR(131_072, 147_456, 16_384)).toBe(false);
+    expect(NEAR(0, 3_000, 16_384)).toBe(true); // tiny declared window: any occupancy is "near"
+    expect(NEAR(500_000, 0, 16_384)).toBe(false);
+  });
+});
+
+describe('POO-479 unit 3 — finalized-rule single source of truth (review P3)', () => {
+  // isTrueOverflow is what the turn runtime's recovery branch CALLS — these
+  // rows pin the exact function the production code path consumes.
+  it('the runtime-consumed verdict: proximity + word list together, never either alone', () => {
+    const message = 'input token count (999999) exceeds the maximum number of tokens allowed (3000)';
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, message, true)).toBe(true);
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, message, false)).toBe(false);
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, '429 too many requests', true)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Watchdogs on a FAKE CLOCK — the four thresholds at their four boundary
+// points (ms−1 no fire, ms fires, disarm paths, re-arm paths).
+// ---------------------------------------------------------------------------
+
+/** Deterministic clock: callbacks fire only when the test advances time. */
+function fakeClock(): TurnClock & { advance(ms: number): void; pending(): number } {
+  let nextId = 1;
+  let nowMs = 0;
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  return {
+    setTimeout(callback, ms) {
+      const id = nextId++;
+      timers.set(id, { at: nowMs + ms, callback });
+      return id;
+    },
+    clearTimeout(handle) {
+      timers.delete(handle as number);
+    },
+    now: () => nowMs,
+    pending: () => timers.size,
+    advance(ms) {
+      const target = nowMs + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, timer]) => timer.at <= target)
+          .sort((a, b) => a[1].at - b[1].at);
+        if (due.length === 0) break;
+        const [id, timer] = due[0]!;
+        timers.delete(id);
+        nowMs = timer.at;
+        timer.callback();
+      }
+      nowMs = target;
+    },
+  };
+}
+
+function recordingCallbacks() {
+  const fired: string[] = [];
+  return {
+    fired,
+    callbacks: {
+      onFirstEventTimeout: () => fired.push('firstEvent'),
+      onStreamIdleTimeout: () => fired.push('streamIdle'),
+      onResendStartTimeout: () => fired.push('resendStart'),
+      onCompactionDeadline: () => fired.push('compactionDeadline'),
+    },
+  };
+}
+
+describe('POO-479 unit 3 — watchdog thresholds on a fake clock (plan Q6)', () => {
+  it('first event fires at exactly 30000ms and only once; a provider event disarms it', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onRequestIssued();
+    clock.advance(29_999);
+    expect(fired).toEqual([]);
+    clock.advance(1);
+    expect(fired).toEqual(['firstEvent']);
+    clock.advance(60_000);
+    expect(fired).toEqual(['firstEvent']); // one-shot
+    dogs.dispose();
+
+    const clock2 = fakeClock();
+    const fired2: string[] = [];
+    const dogs2 = createTurnWatchdogs({
+      ...callbacks,
+      onFirstEventTimeout: () => fired2.push('firstEvent'),
+    }, clock2);
+    dogs2.onRequestIssued();
+    dogs2.onProviderEvent(); // reply started
+    clock2.advance(600_000);
+    expect(fired2).toEqual([]);
+    dogs2.dispose();
+  });
+
+  it('stream idle: every provider event resets the 10min window; the gap itself fires stalled', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onRequestIssued();
+    for (let second = 0; second < 59; second++) {
+      dogs.onProviderEvent();
+      clock.advance(10_000);
+    }
+    expect(fired).toEqual([]); // ~10min of steady deltas, idle never fires
+    dogs.onProviderEvent();
+    clock.advance(599_999);
+    expect(fired).toEqual([]);
+    clock.advance(1);
+    expect(fired).toEqual(['streamIdle']);
+    dogs.dispose();
+  });
+
+  it('request end clears the in-flight timers: tool execution (issue → end, no events) arms nothing', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onRequestIssued();
+    dogs.onRequestEnd(); // request over (e.g. aborted) — tool execution follows
+    clock.advance(10 * 60_000);
+    expect(fired).toEqual([]);
+    expect(clock.pending()).toBe(0);
+    dogs.dispose();
+  });
+
+  it('post-compaction resend start (review I3): guards ONLY compaction end → request issue; the first-event watchdog owns the silence after issuing', () => {
+    // 10s gap between compaction end and the follow-up request → fires.
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onCompactionStarted();
+    clock.advance(1000);
+    dogs.onCompactionEnded(true);
+    clock.advance(9_999);
+    expect(fired).toEqual([]);
+    clock.advance(1);
+    expect(fired).toEqual(['resendStart']);
+    dogs.dispose();
+
+    // The request being ISSUED ends the gap: the wait disarms there, and a
+    // silent reply is the first-event watchdog's business (not resendStart).
+    const clock2 = fakeClock();
+    const fired2: string[] = [];
+    const dogs2 = createTurnWatchdogs({
+      ...callbacks,
+      onResendStartTimeout: () => fired2.push('resendStart'),
+      onFirstEventTimeout: () => fired2.push('firstEvent'),
+    }, clock2);
+    dogs2.onCompactionEnded(true);
+    dogs2.onRequestIssued();
+    clock2.advance(60_000);
+    expect(fired2).toEqual(['firstEvent']);
+    dogs2.dispose();
+
+    // Provider events no longer affect the (already disarmed) resend wait;
+    // they still drive stream idle as before.
+    const clock3 = fakeClock();
+    const fired3: string[] = [];
+    const dogs3 = createTurnWatchdogs({
+      ...callbacks,
+      onResendStartTimeout: () => fired3.push('resendStart'),
+      onStreamIdleTimeout: () => fired3.push('streamIdle'),
+    }, clock3);
+    dogs3.onCompactionEnded(true);
+    dogs3.onRequestIssued();
+    dogs3.onProviderEvent();
+    clock3.advance(600_000);
+    expect(fired3).toEqual(['streamIdle']);
+    dogs3.dispose();
+
+    // Request end also closes the gap (e.g. the request failed before any event).
+    const clock4 = fakeClock();
+    const fired4: string[] = [];
+    const dogs4 = createTurnWatchdogs({ ...callbacks, onResendStartTimeout: () => fired4.push('resendStart') }, clock4);
+    dogs4.onCompactionEnded(true);
+    dogs4.onRequestIssued();
+    dogs4.onRequestEnd();
+    clock4.advance(600_000);
+    expect(fired4).toEqual([]);
+    dogs4.dispose();
+  });
+
+  it('compaction deadline: armed at step start, fires at 300s, cleared by completion', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onCompactionStarted();
+    clock.advance(299_999);
+    expect(fired).toEqual([]);
+    clock.advance(1);
+    expect(fired).toEqual(['compactionDeadline']);
+    dogs.dispose();
+
+    const clock2 = fakeClock();
+    const fired2: string[] = [];
+    const dogs2 = createTurnWatchdogs({ ...callbacks, onCompactionDeadline: () => fired2.push('compactionDeadline') }, clock2);
+    dogs2.onCompactionStarted();
+    dogs2.onCompactionEnded(false); // finished in time
+    clock2.advance(600_000);
+    expect(fired2).toEqual([]);
+    expect(clock2.pending()).toBe(0);
+    dogs2.dispose();
+  });
+
+  it('dispose stops everything; the real clock module exports a working default', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onRequestIssued();
+    dogs.onCompactionEnded(true);
+    dogs.dispose();
+    expect(clock.pending()).toBe(0);
+    clock.advance(600_000);
+    expect(fired).toEqual([]);
+    expect(typeof realTurnClock.now()).toBe('number');
   });
 });

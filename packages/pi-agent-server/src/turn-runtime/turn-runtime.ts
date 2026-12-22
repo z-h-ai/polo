@@ -109,7 +109,16 @@ import {
   realTurnClock,
   zeroAutoCounters,
 } from './turn-state-machine.ts';
-import { CONTINUE_REMINDER_TEXT, TURN_REMINDER_CUSTOM_TYPE } from './reminders.ts';
+import { TURN_REMINDER_CUSTOM_TYPE, TURN_REMINDER_TEXTS, type TurnReminderKind } from './reminders.ts';
+import type { OutputLimitPolicy } from './output-limit.ts';
+import type { ToolTruncationGate } from './tool-truncation.ts';
+
+/** Recovery kind → reminder details.kind (plan §3). */
+const RECOVERY_REMINDER_KIND: Record<'text' | 'thinking' | 'empty', TurnReminderKind> = {
+  text: 'continue',
+  thinking: 'thinking-retry',
+  empty: 'empty-retry',
+};
 import {
   dropTrailingErrorAssistant,
   overflowProximity,
@@ -190,6 +199,18 @@ export interface TurnRuntimeDeps {
   /** The session's compaction chain (serializes manual + runtime compactions). */
   compactionChain: SerializedCompactions;
   compactionInstructions?: string;
+  /**
+   * POO-480 unit 7: the session's output-limit policy — the thinking-only
+   * retry's raise ladder and one-request override surface. Optional so the
+   * scripted-session unit tests can omit it.
+   */
+  outputLimitPolicy?: OutputLimitPolicy;
+  /**
+   * POO-480 unit 7: the truncated-tool-call gate shared with the execution
+   * chain (wrapSingleTool / proxy tools / prefetch). The runtime records the
+   * truncated ids and resets it per turn.
+   */
+  toolTruncation?: ToolTruncationGate;
   params?: TurnRuntimeParams;
   clock?: TurnClock;
   debug(message: string): void;
@@ -210,6 +231,12 @@ export interface TurnRuntime {
   onLimitChange(): void;
   /** Runs the whole turn loop; resolves once the turn is finalized. */
   run(): Promise<void>;
+  /**
+   * Unit 7: the tool-truncation budget is exhausted (the gate fired
+   * onBudgetExceeded mid-run) — halt the turn (abort + terminal incomplete),
+   * the same lever a watchdog halt uses.
+   */
+  haltForToolTruncationBudget(): void;
   /** User/system abort: stop the SDK work and finalize exactly once. */
   requestAbort(): Promise<void>;
   /** Stop the watchdogs (turn loop exited or the server is shutting down). */
@@ -330,6 +357,18 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     return content.some(block => block?.type === 'toolCall');
   }
 
+  /**
+   * Unit 7: the id of the LAST content block when it is a toolCall — the
+   * plan Q5 truncated-call shape (`stopReason==='length'` 且最后一个内容块是
+   * toolCall). Earlier tool calls of the same message are complete and
+   * execute normally.
+   */
+  function lastToolCallId(message: Record<string, unknown>): string | undefined {
+    const content = Array.isArray(message.content) ? message.content as Array<{ type?: string; id?: string }> : [];
+    const last = content.at(-1);
+    return last?.type === 'toolCall' ? last.id : undefined;
+  }
+
   function captureSegment(event: AgentSessionEvent, message: Record<string, unknown>): void {
     const shaped = message as { stopReason?: string; usage?: MergedUsage; id?: string };
     mergeBuffer.push({
@@ -415,33 +454,66 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * through `sendCustomMessage({triggerTurn:true})`. The reminder request and
    * its run happen INSIDE the await; the loop then drains and re-judges.
    */
-  async function performRecovery(recovery: 'text', verdictReason: TurnReason): Promise<void> {
+  async function performRecovery(recovery: 'text' | 'thinking' | 'empty', verdictReason: TurnReason): Promise<void> {
     // A user abort that landed during the judgment drain must not start a new
     // reminder request (same guard as runCompactionStep).
     if (checkAborted()) return;
-    counters.continuations += 1;
-    // Consume the proactively held segment; from here the continuation runs'
-    // assistant message_ends/turn_ends are captured for the merge.
-    if (pendingSegment) {
-      captureSegment(pendingSegment.event, pendingSegment.message);
-      pendingSegment = null;
-      pendingTurnEnd = null;
+    let attempt: number;
+    if (recovery === 'text') {
+      counters.continuations += 1;
+      attempt = counters.continuations;
+      // Consume the proactively held segment; from here the continuation
+      // runs' assistant message_ends/turn_ends are captured for the merge.
+      if (pendingSegment) {
+        captureSegment(pendingSegment.event, pendingSegment.message);
+        pendingSegment = null;
+        pendingTurnEnd = null;
+      }
+      merging = true;
+    } else if (recovery === 'thinking') {
+      counters.thinkingRetries += 1;
+      attempt = counters.thinkingRetries;
+      applyThinkingRaise();
+    } else {
+      counters.emptyRetries += 1;
+      attempt = counters.emptyRetries;
     }
-    merging = true;
     inRecovery = true;
-    signalContinuing(verdictReason, counters.continuations);
+    signalContinuing(verdictReason, attempt);
     try {
       await deps.session.sendCustomMessage({
         customType: TURN_REMINDER_CUSTOM_TYPE,
-        content: CONTINUE_REMINDER_TEXT,
+        content: TURN_REMINDER_TEXTS[RECOVERY_REMINDER_KIND[recovery]],
         display: false,
-        details: { kind: 'continue' },
+        details: { kind: RECOVERY_REMINDER_KIND[recovery] },
       }, { triggerTurn: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       debug(`continuation sendCustomMessage failed: ${message}`);
       deps.emitError(message, 'prompt_error');
       finalize('error');
+    }
+  }
+
+  /**
+   * Unit 7 (thinking-only retries): the raise-ladder value for the NEXT
+   * request, through the session's output-limit policy. No higher rung
+   * (ladder exhausted or a rejected raise recorded its ceiling) → no
+   * override: the next request runs at the current effective value with the
+   * reminder alone. `outputLimit:'sdk_default'` consumes-and-discards the
+   * override inside the wrapper (the documented boundary) — the reminder
+   * still goes out.
+   */
+  function applyThinkingRaise(): void {
+    const policy = deps.outputLimitPolicy;
+    const model = deps.session.model;
+    if (!policy || !model) return;
+    const raise = policy.nextRaise(model);
+    if (raise !== null) {
+      policy.setNextRequestMaxTokens(raise);
+      debug(`thinking-only retry: next request raised to ${raise}`);
+    } else {
+      debug('thinking-only retry: no higher rung (ladder/ceiling) — reminder only');
     }
   }
 
@@ -499,6 +571,16 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   }
 
   function emitPoloTurnEnd(outcome: TurnOutcome): void {
+    // Unit 7: the interception happens inside the execution chain (outside
+    // the runtime) — the gate's own count is the source of truth for
+    // polo_turn_end.auto.toolBlocks, and any block marks the turn's process
+    // facts even when the FINAL judgment was an abort (the halt path ends on
+    // the aborted assistant, not the truncated one).
+    const blocked = deps.toolTruncation?.blockedCount() ?? 0;
+    if (blocked > 0) {
+      counters.toolBlocks = blocked;
+      reasons.add('tool_call_truncated');
+    }
     deps.emitEvent({
       type: 'polo_turn_end',
       outcome,
@@ -652,6 +734,14 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       }
       if (event.type === 'message_end') {
         const msg = (event as { message?: { role?: string; stopReason?: string; errorMessage?: string } }).message;
+        // POO-480 unit 7 — record the truncated tool-call id BEFORE anything
+        // else consumes this event (the prefetch decision in
+        // handleSessionEvent runs right after observe for the same event).
+        // Safety behaviour: NOT gated by autoContinue.
+        if (msg?.role === 'assistant' && msg.stopReason === 'length') {
+          const truncatedId = lastToolCallId(msg as unknown as Record<string, unknown>);
+          if (truncatedId) deps.toolTruncation?.recordTruncatedToolCallIds([truncatedId]);
+        }
         if (msg?.role === 'assistant'
           && msg.stopReason === 'error'
           && isOverflowShaped(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, msg.errorMessage)) {
@@ -724,6 +814,9 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
 
     async run() {
       try {
+        // Unit 7: a fresh gate state for this turn (stale ids from an earlier
+        // turn or a previous session must never intercept).
+        deps.toolTruncation?.beginTurn();
         // --- pre-send compaction (flag + threshold; failure → send anyway) ---
         if (TURN_RUNTIME_FLAGS.preSendCompaction
           && preSendCompactionDue(deps.session, deps.reserveTokens())) {
@@ -848,6 +941,8 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
           const step = resolveStepAction(verdict, {
             autoContinue: TURN_RUNTIME_FLAGS.autoContinue,
             continuations: counters.continuations,
+            thinkingRetries: counters.thinkingRetries,
+            emptyRetries: counters.emptyRetries,
           });
           if (step.kind === 'recover') {
             await performRecovery(step.recovery, reason ?? 'output_limit_text');
@@ -866,6 +961,10 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         deps.emitError(message, 'prompt_error');
         finalize('error');
       }
+    },
+
+    haltForToolTruncationBudget() {
+      halt('incomplete', 'the truncated tool-call block budget was exceeded (unit 7)');
     },
 
     async requestAbort() {
