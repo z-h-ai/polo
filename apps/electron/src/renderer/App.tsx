@@ -2762,12 +2762,21 @@ export default function App() {
    * Called when user navigates to a session. Main process uses this to determine
    * whether to mark new assistant messages as unread.
    */
-  const handleSetActiveViewingSession = useCallback((sessionId: string) => {
+  // [leak fix] shell-owned viewing registration (token model). The shell is
+  // the ONLY emitter: AppShell registers the displayed chat view with a fresh
+  // token per view change and clears the previous token when the view moves
+  // off a session. The main process CASes each clear against the token's own
+  // binding, so out-of-order events can never hurt the successor session.
+  const handleSetActiveViewingSession = useCallback((sessionId: string, token: string) => {
     // Optimistic UI update: clear hasUnread immediately
     updateSessionById(sessionId, { hasUnread: false })
     // Tell main process user is viewing this session
-    window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', workspaceId: windowWorkspaceId ?? '' })
+    window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', token, workspaceId: windowWorkspaceId ?? '' }).catch(() => {})
   }, [updateSessionById, windowWorkspaceId])
+
+  const handleClearActiveViewingSession = useCallback((sessionId: string, token: string) => {
+    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', sessionId, token, workspaceId: windowWorkspaceId ?? '' }).catch(() => {})
+  }, [windowWorkspaceId])
 
   const handleMarkSessionRead = useCallback((sessionId: string) => {
     // Update hasUnread flag (primary source of truth for NEW badge)
@@ -4241,6 +4250,7 @@ export default function App() {
     onMarkSessionRead: handleMarkSessionRead,
     onMarkSessionUnread: handleMarkSessionUnread,
     onSetActiveViewingSession: handleSetActiveViewingSession,
+    onClearActiveViewingSession: handleClearActiveViewingSession,
     onSessionStatusChange: handleSessionStatusChange,
     onDeleteSession: handleDeleteSession,
     onRespondToPermission: handleRespondToPermission,
@@ -4312,6 +4322,7 @@ export default function App() {
     handleMarkSessionRead,
     handleMarkSessionUnread,
     handleSetActiveViewingSession,
+    handleClearActiveViewingSession,
     handleSessionStatusChange,
     handleDeleteSession,
     handleRespondToPermission,

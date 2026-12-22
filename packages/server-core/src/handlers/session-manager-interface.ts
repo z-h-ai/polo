@@ -80,8 +80,12 @@ export interface ISessionManager {
     scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
     options?: { projectId?: string },
   ): Promise<void>
-  setActiveViewingSession(sessionId: string | null, workspaceId: string): void
-  clearActiveViewingSession(workspaceId: string): void
+  /** Shell-owned token registration (one token per chat view). */
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string): void
+  /** Session-scoped token CAS: only clears when `token` is bound to `sessionId`. */
+  clearActiveViewingSession(token: string, sessionId: string, workspaceId: string): void
+  /** Workspace-wide clear (workspace switch with no windows left behind). */
+  clearWorkspaceActiveViewing(workspaceId: string): void
 
   // ---------------------------------------------------------------------------
   // Session configuration

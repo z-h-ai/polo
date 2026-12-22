@@ -398,6 +398,7 @@ const playgroundAppShellContext = {
   onMarkSessionRead: () => {},
   onMarkSessionUnread: () => {},
   onSetActiveViewingSession: () => {},
+  onClearActiveViewingSession: () => {},
   onSessionStatusChange: () => {},
   onDeleteSession: async () => true,
   onOpenFile: () => {},

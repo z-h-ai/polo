@@ -60,6 +60,7 @@ const playgroundValue: AppShellContextType = {
   onMarkSessionRead: logCall('onMarkSessionRead'),
   onMarkSessionUnread: logCall('onMarkSessionUnread'),
   onSetActiveViewingSession: logCall('onSetActiveViewingSession'),
+  onClearActiveViewingSession: logCall('onClearActiveViewingSession'),
   onSessionStatusChange: logCall('onSessionStatusChange'),
   onDeleteSession: async () => {
     console.log('[Playground AppShell] onDeleteSession called')
