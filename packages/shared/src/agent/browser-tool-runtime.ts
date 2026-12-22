@@ -1194,10 +1194,17 @@ async function executeSingleCommand(args: {
     return fns.authorizeCommand(parts, (facts, lease) => {
       const guarded = {...fns};
       if (fns.executeAuthorizedAction) {
-        // POO-477 (承接 POO-292 遗留一): evaluate joins the authorized dispatch
-        // so its pre-dispatch review (top-level frame identity, electron side)
-        // runs with the SAME inspected facts the authorization decided on.
-        for (const method of ['navigate','goBack','goForward','click','clickAt','drag','fill','type','select','sendKey','upload','evaluate'] as const) {
+        // POO-477 (承接 POO-292 遗留一): the evaluate COMMAND joins the
+        // authorized dispatch so its pre-dispatch review (top-level frame
+        // identity, electron side) runs with the SAME inspected facts the
+        // authorization decided on. Scoped to the evaluate command on purpose:
+        // the runtime's own read probes inside OTHER commands' dispatch
+        // callbacks (post-dispatch getPageMetrics and friends) must stay on the
+        // plain fns.evaluate — they are not the authorized mutation.
+        const methods: readonly string[] = parts[0]?.toLowerCase() === 'evaluate'
+          ? ['navigate','goBack','goForward','click','clickAt','drag','fill','type','select','sendKey','upload','evaluate']
+          : ['navigate','goBack','goForward','click','clickAt','drag','fill','type','select','sendKey','upload'];
+        for (const method of methods) {
           (guarded as unknown as Record<string, unknown>)[method] = (...values: unknown[]) => fns.executeAuthorizedAction!(parts, facts, method, values, lease);
         }
       }
