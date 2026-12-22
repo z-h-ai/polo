@@ -53,5 +53,5 @@
 - CI 失败重跑 failed，不换号；要改内容用 `git-flow-release-finish --abandon` 作废后重来（号已经推出去就作跳号，没推出去不作跳号）。
 - 看谁在发：`git-flow-release-finish --status`。上线并核验更新通道后必须 `git-flow-release-finish --done` 交还。不交还的后果：已上线的版本，下一个版本取号时会自动交还；没上线的版本，下一个版本要等它超时（且没有 CI 在跑）才能接管。
 - 有发布运行在排队、进行中或等生产放行时不能接管别人的窗口；出口是拒绝或取消那条运行。
-- 回退整条发号机制：把 `.release-lane.json` 的 `enabled` 改成布尔值 `false`（不能写成字符串）并合入 dev 与 main。推送检查读的是工作区里的那份，发布前校验读的是 tag 提交里的那份，所以必须合入才对 CI 生效。
+- 回退整条发号机制：把 `.release-lane.json` 的 `enabled` 改成布尔值 `false`（不能写成字符串）并合入 dev 与 main。推送检查读的是工作区里的那份；发布前校验读的是那次流水线检出的那份（推送触发时是 tag 提交里的，恢复草稿时是分发分支上的），所以必须合入才对 CI 生效。回退需要本机有 node。
 - `.release-lane.json` 的 `online_version` 先直连更新服务器 `111.230.240.195`（gz-coolify-main）再走域名解析；更新服务器迁移后改这里。

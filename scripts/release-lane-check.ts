@@ -222,8 +222,11 @@ if (import.meta.main) {
     await runCheck(argv)
   } catch (error) {
     // Anything thrown (bad arguments, malformed SHA) is a refusal too, and
-    // gets the same annotation instead of a raw stack in the run log.
+    // gets the same annotation instead of a raw stack in the run log. The
+    // stack itself stays available as a debug annotation.
+    if (process.env.GITHUB_ACTIONS === 'true' && error instanceof Error && error.stack) {
+      process.stdout.write(`::debug::${annotationText(error.stack)}\n`)
+    }
     refuse(error instanceof Error ? error.message : String(error), '核对本次发布的 tag 与提交参数后重跑；仍失败则请发版负责人处理。')
   }
 }
-

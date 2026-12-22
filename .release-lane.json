@@ -4,7 +4,7 @@
   "online_version": [
     "bash",
     "-c",
-    "set -o pipefail; url=https://updates.polo.z-h-ai.com/electron/latest/release-contract.json; fetch() { curl -fsS --max-time 10 --retry 1 --retry-all-errors \"$@\"; }; contract=\"$(fetch --resolve updates.polo.z-h-ai.com:443:111.230.240.195 \"$url\" || fetch \"$url\")\" || { echo '读不到更新通道的 release-contract.json（直连与域名解析都失败）' >&2; exit 1; }; printf '%s' \"$contract\" | bun -e 'const text = await Bun.stdin.text(); if (!text.trim()) { console.error(\"release-contract.json 是空的\"); process.exit(1); } let contract; try { contract = JSON.parse(text); } catch (error) { console.error(\"release-contract.json 不是合法 JSON\"); process.exit(1); } if (typeof contract.version !== \"string\") { console.error(\"release-contract.json 没有 version 字段\"); process.exit(1); } console.log(contract.version);'"
+    "set -o pipefail; url=https://updates.polo.z-h-ai.com/electron/latest/release-contract.json; fetch() { curl -fsS --max-time 10 --retry 1 --retry-all-errors \"$@\"; }; contract=\"$(fetch --resolve updates.polo.z-h-ai.com:443:111.230.240.195 \"$url\" || fetch \"$url\")\" || { echo '读不到更新通道的 release-contract.json（直连与域名解析都失败）' >&2; exit 1; }; printf '%s' \"$contract\" | bun -e 'const text = await Bun.stdin.text(); if (!text.trim()) { console.error(\"release-contract.json 是空的\"); process.exit(1); } let contract; try { contract = JSON.parse(text); } catch (error) { console.error(\"release-contract.json 不是合法 JSON\"); process.exit(1); } if (!contract || typeof contract.version !== \"string\") { console.error(\"release-contract.json 没有 version 字段\"); process.exit(1); } console.log(contract.version);'"
   ],
   "ci_running": [
     "gh",

@@ -113,6 +113,9 @@ describe('husky pre-push release lane gate', () => {
       ['{ "nested": { "enabled": false }, "enabled": true }', true],
       ['{ "enabled": ', true],
       ['null', false],
+      ['{ "enabled": null }', false],
+      ['[true]', false],
+      ['42', false],
     ]
     try {
       expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0)
@@ -120,6 +123,23 @@ describe('husky pre-push release lane gate', () => {
         writeFileSync(config, content)
         expect(isLaneEnabled(config)).toBe(on)
         expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(on ? 1 : 0)
+      }
+      // A node that fails some other way is not a way off either: the hook
+      // (which reads the switch through node) keeps the gate on.
+      writeFileSync(config, '{"enabled":true}')
+      const brokenNode = mkdtempSync(join(tmpdir(), 'polo-lane-node-'))
+      const savedPath = process.env.PATH
+      try {
+        writeFileSync(join(brokenNode, 'node'), '#!/bin/sh\nexit 1\n')
+        spawnSync('chmod', ['+x', join(brokenNode, 'node')])
+        process.env.PATH = `${brokenNode}:${savedPath ?? ''}`
+        expect(spawnSync('node', ['-e', 'process.exit(0)'], { env: { PATH: process.env.PATH ?? '' } }).status).toBe(1)
+        expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(1)
+        writeFileSync(join(brokenNode, 'node'), '#!/bin/sh\nexit 3\n')
+        expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(0)
+      } finally {
+        process.env.PATH = savedPath
+        rmSync(brokenNode, { recursive: true, force: true })
       }
       // No file at all is not a way off.
       rmSync(config)

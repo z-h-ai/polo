@@ -7,7 +7,7 @@
 # 回退：.release-lane.json 的 enabled 不是 true（布尔字面量）时整条发号机制关闭，
 # 这里放行。判定与发布前校验（scripts/release-lane-check.ts）、发号器脚本
 # （git-flow-lib 的 lane_enabled）是同一条规则：只有 enabled === true 算开。
-# 文件读不出来、或没有 node 可用来读，都算开（照常拦）。
+# 文件读不出来、node 自己出错（退出码不是 3）、或没有 node，都算开（照常拦）。
 if [ "${GIT_FLOW_RELEASE_LANE-}" = "1" ]; then
   exit 0
 fi
@@ -15,14 +15,19 @@ fi
 lane_switch=0
 root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 if [ -f "$root/.release-lane.json" ]; then
-  node -e '
+  if command -v node >/dev/null 2>&1; then
+    node -e '
 const fs = require("fs");
 let config;
 try { config = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (error) { process.exit(2); }
-process.exit(config && config.enabled === true ? 0 : 1);
+// Only exit code 3 means "off"; any other outcome keeps the gate on.
+process.exit(config && config.enabled === true ? 0 : 3);
 ' "$root/.release-lane.json" || lane_switch=$?
+  else
+    echo "POO-466: 找不到 node，读不了发号器开关（$root/.release-lane.json），按开启处理。" >&2
+  fi
 fi
-if [ "$lane_switch" -eq 1 ]; then
+if [ "$lane_switch" -eq 3 ]; then
   exit 0
 fi
 

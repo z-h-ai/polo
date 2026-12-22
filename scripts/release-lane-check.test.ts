@@ -117,17 +117,21 @@ describe('readRemoteLane', () => {
 
 // The CLI as the release workflow runs it, against a scratch bare "remote".
 describe('release-lane-check CLI', () => {
-  const remote = mkdtempSync(join(tmpdir(), 'polo-lane-cli-'))
-  const config = join(remote, 'config.json')
   const script = join(import.meta.dir, 'release-lane-check.ts')
+  let remote = ''
+  let config = ''
   let tagged = ''
   let other = ''
   beforeAll(() => {
+    remote = mkdtempSync(join(tmpdir(), 'polo-lane-cli-'))
+    config = join(remote, 'config.json')
     expect(spawnSync('git', ['init', '-q', '--bare', remote]).status).toBe(0)
     tagged = blob('tagged commit')
     other = blob('another release')
   })
-  afterAll(() => rmSync(remote, { recursive: true, force: true }))
+  afterAll(() => {
+    if (remote !== '') rmSync(remote, { recursive: true, force: true })
+  })
 
   function blob(content: string): string {
     return spawnSync('git', ['-C', remote, 'hash-object', '-w', '--stdin'], {
@@ -192,6 +196,7 @@ describe('release-lane-check CLI', () => {
   })
 
   it('escapes workflow commands that ride in through the tag name', () => {
+    setLane('')
     const result = spawnSync(
       'bun',
       [
