@@ -51,6 +51,10 @@ const markSeenCalls: string[][] = []
 const navigateCalls: string[] = []
 const cancelCalls: string[] = []
 
+// The open-tab strip is mutable so the project-name resolution tests (M4)
+// can mount a project tab; reset per test.
+let stubOpenTabs: TabInstance[] = [POLO_TAB]
+
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => ({ resolvedMode: 'light', setMode: () => {} }) }))
 mock.module('@/atoms/sessions', () => ({ sessionMetaMapAtom: {} }))
 mock.module('jotai', () => ({ useAtomValue: () => sessionMetaMap(), useSetAtom: () => () => {}, atom: () => ({}) }))
@@ -61,7 +65,7 @@ mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
     activeTab: POLO_TAB,
     activeTabId: POLO_TAB.id,
-    openTabs: [POLO_TAB] as TabInstance[],
+    openTabs: stubOpenTabs,
     activateHome: () => {},
     activateTab: activateTabSpy,
     closeTab: () => {},
@@ -139,6 +143,7 @@ beforeEach(() => {
   markSeenCalls.length = 0
   navigateCalls.length = 0
   cancelCalls.length = 0
+  stubOpenTabs = [POLO_TAB]
 })
 
 afterEach(() => {
@@ -227,7 +232,6 @@ describe('TopBar notification bell (POO-467)', () => {
 
     // Fresh + needs rows carry the 去 affordance; the ✓ was removed (W2-A).
     expect(within(panel).getAllByTestId('topbar-notification-go').length).toBe(2)
-    expect(within(panel).queryByTestId('nt-read-one')).toBeNull()
 
     // The running row carries 停止; clicking it issues the existing cancel
     // command and never navigates.
@@ -300,5 +304,140 @@ describe('TopBar notification bell (POO-467)', () => {
     const user = await openBell()
     expect(screen.getByTestId('topbar-notifications-empty').textContent).toContain(i18n.t('topbar.notifications.emptyTitle'))
     expect(screen.queryByTestId('topbar-notifications-read-all')).toBeNull()
+  })
+
+  // POO-467 review B3: a repeated conversation — its OLD event sits in the
+  // seen ledger while the NEW event is back as fresh. Identity is
+  // (sessionId, messageId): the new row must render UNSEEN (watchable), and
+  // the old row stays in 「看过的」.
+  it('B3: a repeated conversation — the new event renders unseen beside the old seen row', async () => {
+    snapshot = baseSnapshot({
+      fresh: [{ sessionId: 'reuse-1', workspaceId: 'ws', kind: 'done', summary: '新事件', messageId: 'm-new', at: NOW - 10_000 }],
+      seen: [{ sessionId: 'reuse-1', workspaceId: 'ws', kind: 'done', summary: '旧事件', messageId: 'm-old', at: NOW - 9_000_000, seenAt: NOW - 8_000_000 }],
+    })
+    render(tree())
+
+    await openBell()
+    const freshGroup = screen.getByTestId('topbar-notifications-group-fresh')
+    const seenGroup = screen.getByTestId('topbar-notifications-group-seen')
+    const freshRow = within(freshGroup).getByTestId('topbar-notification-row')
+    const seenRow = within(seenGroup).getByTestId('topbar-notification-row')
+    // The NEW event is not dimmed (it was never seen).
+    expect(freshRow.getAttribute('data-seen')).toBeNull()
+    expect(freshRow.getAttribute('data-session-id')).toBe('reuse-1')
+    // The OLD row keeps its place in 看过的, dimmed.
+    expect(seenRow.getAttribute('data-seen')).toBe('1')
+    expect(within(seenRow).getByText('旧事件')).toBeTruthy()
+  })
+
+  // POO-467 review m1: a conversation waiting on the user that is ALSO
+  // processing renders ONE row (needs), never a duplicate in 正在进行.
+  it('m1: a needs row whose session is still processing never duplicates into 正在进行', async () => {
+    snapshot = baseSnapshot({
+      needs: [{ sessionId: 'busy-need', workspaceId: 'ws', kind: 'permission', summary: '等你授权', at: NOW - 60_000 }],
+    })
+    processingMetas = [{ id: 'busy-need', name: '挂着权限卡的在跑对话', isProcessing: true, workspaceId: 'ws' }]
+    render(tree())
+
+    await openBell()
+    const panel = screen.getByTestId('topbar-notifications-panel')
+    expect(within(panel).getAllByTestId('topbar-notification-row')).toHaveLength(1)
+    expect(screen.queryByTestId('topbar-notifications-group-running')).toBeNull()
+  })
+
+  // POO-467 review M4: panel line 1 is 「项目 · 对话」 — the project name
+  // resolves from the conversation's own attribution; without one the name
+  // shows alone.
+  it('M4: line 1 reads 项目 · 对话 when the project resolves, the name alone when it does not', async () => {
+    stubOpenTabs = [
+      POLO_TAB,
+      {
+        id: 'project-tab-1',
+        appId: 'project',
+        type: 'project',
+        title: '飞书项目',
+        project: {
+          projectId: 'proj-1',
+          name: '飞书项目',
+          organizationProductSpaceId: 'space-x',
+          myRole: 'member',
+        },
+      } as unknown as TabInstance,
+    ]
+    snapshot = baseSnapshot({
+      needs: [
+        { sessionId: 'with-proj', workspaceId: 'ws', kind: 'question', summary: '有个问题', projectId: 'proj-1', at: NOW - 60_000 },
+        { sessionId: 'no-proj', workspaceId: 'ws', kind: 'question', summary: '也有个问题', projectId: 'proj-ghost', at: NOW - 61_000 },
+      ],
+    })
+    render(tree())
+
+    await openBell()
+    const needsGroup = screen.getByTestId('topbar-notifications-group-needs')
+    const rows = within(needsGroup).getAllByTestId('topbar-notification-row')
+    expect(within(rows[0]!).getByText('飞书项目 · with-proj')).toBeTruthy()
+    expect(within(rows[1]!).getByText('no-proj')).toBeTruthy()
+  })
+
+  // POO-467 K3 「看到就算看过」: a fresh row held ≥ half on screen for ~1 s
+  // marks seen — the badge drops and the row DIMS IN PLACE (no jump while
+  // the user looks at it). happy-dom has no live IntersectionObserver, so a
+  // minimal controllable one is installed for this file and restored after.
+  it('K3 eye rule: a fresh row on screen for ~1s dims in place and drops the badge', async () => {
+    const seenEntries: Array<{ target: Element; isIntersecting: boolean; intersectionRatio: number }>[] = []
+    class MockIntersectionObserver {
+      private callback: (entries: Array<{ target: Element; isIntersecting: boolean; intersectionRatio: number }>) => void
+      observed: Element[] = []
+      constructor(callback: (entries: Array<{ target: Element; isIntersecting: boolean; intersectionRatio: number }>) => void) {
+        this.callback = callback
+        MockIntersectionObserver.instances.push(this)
+      }
+      observe(element: Element): void {
+        this.observed.push(element)
+        seenEntries.push([])
+      }
+      unobserve(): void {}
+      disconnect(): void {}
+      emit(entries: Array<{ target: Element; isIntersecting: boolean; intersectionRatio: number }>): void {
+        this.callback(entries)
+      }
+      static instances: MockIntersectionObserver[] = []
+    }
+    const originalObserver = (globalThis as Record<string, unknown>).IntersectionObserver
+    ;(globalThis as Record<string, unknown>).IntersectionObserver = MockIntersectionObserver
+    try {
+      snapshot = baseSnapshot({
+        fresh: [{ sessionId: 'eye-1', workspaceId: 'ws', kind: 'done', summary: '看一眼就算', messageId: 'm-eye', at: NOW - 30_000 }],
+      })
+      const { waitFor } = await import('@testing-library/react')
+      render(tree())
+      // The aggregate arrives via the async initial pull — settle first.
+      await waitFor(() => expect(screen.getByTestId('topbar-notifications-badge').textContent).toBe('1'))
+
+      const user = await openBell()
+      const row = screen.getByTestId('topbar-notification-row')
+      const observer = MockIntersectionObserver.instances.at(-1)!
+      expect(observer.observed).toContain(row)
+
+      // Half on screen → the 1 s timer arms…
+      observer.emit([{ target: row, isIntersecting: true, intersectionRatio: 0.75 }])
+      // …but scrolling away before the deadline cancels it.
+      observer.emit([{ target: row, isIntersecting: false, intersectionRatio: 0 }])
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      expect(markSeenCalls).toEqual([])
+
+      // Back on screen, held past the deadline → seen.
+      observer.emit([{ target: row, isIntersecting: true, intersectionRatio: 0.75 }])
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      expect(markSeenCalls).toEqual([['eye-1']])
+      // The row DIMS IN PLACE (seen while open — it did not jump groups).
+      expect(row.getAttribute('data-seen')).toBe('1')
+      expect(row.getAttribute('data-group')).toBe('fresh')
+      // The badge number dropped at once (nothing unseen left → no badge).
+      await waitFor(() => expect(screen.queryByTestId('topbar-notifications-badge')).toBeNull())
+      void user
+    } finally {
+      ;(globalThis as Record<string, unknown>).IntersectionObserver = originalObserver
+    }
   })
 })

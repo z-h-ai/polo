@@ -1512,19 +1512,25 @@ export function NavigationProvider({
       // Strip it into the focus atom BEFORE parsing — the compound parser has
       // no query support and would mangle the session id. The chat page picks
       // the target up (expand + scroll) and clears it once consumed; the
-      // persisted panel route stays clean.
+      // persisted panel route stays clean. POO-467 (m2 review): a navigation
+      // WITHOUT the param clears any stale target — a deep link that never
+      // got consumed must not fire on a later plain navigation.
       let routeForParse: string = route
       const queryIndex = route.indexOf('?')
       if (queryIndex > -1) {
         const focusParams = new URLSearchParams(route.slice(queryIndex + 1))
         const focusMessageId = focusParams.get('focusMessage')
-        if (focusMessageId) {
-          const focusSession = /\/session\/([^/?]+)/.exec(route.slice(0, queryIndex))
-          if (focusSession?.[1]) {
-            store.set(pendingFocusMessageAtom, { sessionId: focusSession[1], messageId: focusMessageId })
-          }
+        const focusSession = focusMessageId
+          ? /\/session\/([^/?]+)/.exec(route.slice(0, queryIndex))
+          : null
+        if (focusMessageId && focusSession?.[1]) {
+          store.set(pendingFocusMessageAtom, { sessionId: focusSession[1], messageId: focusMessageId })
+        } else {
+          store.set(pendingFocusMessageAtom, null)
         }
         routeForParse = route.slice(0, queryIndex)
+      } else {
+        store.set(pendingFocusMessageAtom, null)
       }
 
       // Parse route to NavigationState. Bare `settings` produces `subpage: null` —

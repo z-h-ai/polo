@@ -360,6 +360,18 @@ export function TopBar() {
   const stripTabs = openTabs
   const openPoloTab = openTabs.find((tab) => tab.type === "polo")
 
+  // POO-467 (M4 review): the bell's line-1 「项目 · 对话」 — project names
+  // resolve from the open project tabs (the renderer's project-name source,
+  // same convention as the workbench strip); a project without an open tab
+  // (or no project at all) shows the conversation name alone. The panel
+  // itself stays all-project scoped (NT-BELL-11, POO-205 C9's project filter
+  // is retired with the old view — see unread-scope.ts).
+  const resolveProjectNameForBell = (projectId?: string): string | null | undefined => {
+    if (!projectId) return null
+    const tab = openTabs.find((candidate) => candidate.type === "project" && candidate.project?.projectId === projectId)
+    return tab?.project?.name ?? null
+  }
+
   // POO-467: the bell row click — same project-tab focus contract as the old
   // notification list (POO-205 C4 R4/F), plus the event deep link: a fresh
   // row carries its message id so the conversation opens AT the event.
@@ -378,8 +390,13 @@ export function TopBar() {
   }
 
   // 正在进行 row's 停止 — the existing cancel command (V1-B: hover-revealed).
+  // POO-467 (n3 review): a failed stop must not read as success — the row's
+  // 1.2s feedback cannot know the outcome (fire-and-forget), so the failure
+  // at least surfaces in the console instead of vanishing.
   const stopSessionFromBell = (item: NotificationCenterItem) => {
-    window.electronAPI.cancelProcessing(item.sessionId, false).catch(() => {})
+    window.electronAPI.cancelProcessing(item.sessionId, false).catch((error: unknown) => {
+      console.error(`Stopping session ${item.sessionId} from the notification panel failed:`, error)
+    })
   }
 
   return (
@@ -545,7 +562,7 @@ export function TopBar() {
         {/* POO-467: the redesigned bell — count badge (red while 等你处理)
             and the four-group panel. The tab-focus + navigation contract lives
             in the handlers above. */}
-        <NotificationBell onOpenSession={openSessionFromBell} onStopSession={stopSessionFromBell} />
+        <NotificationBell onOpenSession={openSessionFromBell} onStopSession={stopSessionFromBell} resolveProjectName={resolveProjectNameForBell} />
 
         <DropdownMenu
           onOpenChange={(open) => {

@@ -66,10 +66,14 @@ export function useNotificationCenter(): UseNotificationCenterResult {
 
   // 「正在进行」: the renderer's isProcessing mirror is the live source (the
   // main-process count is only the badge-safe fallback for hosts without it).
+  // POO-467 (m1 review): a conversation already listed as 等你处理 or 新动态
+  // never gets a SECOND row here — one conversation is one row.
   const running = useMemo<NotificationCenterItem[]>(() => {
     const rows: NotificationCenterItem[] = []
+    const claimed = new Set([...snapshot.needs, ...snapshot.fresh].map(item => item.sessionId))
     for (const meta of sessionMetaMap.values()) {
       if (!meta.isProcessing || meta.hidden || meta.isArchived) continue
+      if (claimed.has(meta.id)) continue
       rows.push({
         sessionId: meta.id,
         workspaceId: meta.workspaceId,
@@ -83,7 +87,7 @@ export function useNotificationCenter(): UseNotificationCenterResult {
     // Newest activity first.
     rows.sort((a, b) => b.at - a.at)
     return rows
-  }, [sessionMetaMap])
+  }, [sessionMetaMap, snapshot])
 
   const data = useMemo<NotificationCenterData>(
     () => ({ ...snapshot, running: running.length > 0 ? running : [] }),

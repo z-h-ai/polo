@@ -2127,20 +2127,61 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // is visible, then scroll it to center (same mechanics as
   // scrollToFollowUpTurn). Consumes the one-shot target exactly once — a
   // target that never materializes (message pruned, foreign session) gives up
-  // quietly after a bounded number of transcript rebuilds.
+  // quietly after a bounded number of transcript rebuilds. POO-467 (m2
+  // review): the bound is ALSO a time TTL (5 s) — a target stuck against a
+  // transcript that stops rebuilding must not linger as a pending scroll
+  // intent forever; the timer fires the give-up on its own.
+  const FOCUS_GIVE_UP_REBUILDS = 20
+  const FOCUS_GIVE_UP_TTL_MS = 5000
   const focusGiveUpRef = React.useRef(0)
+  const focusTargetSinceRef = React.useRef<{ id: string; at: number } | null>(null)
+  const focusGiveUpTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     if (!focusMessageId || !session || messagesLoading) return
     const turnIndex = focusTurnIndexByMessageId.get(focusMessageId)
     if (turnIndex == null) {
-      focusGiveUpRef.current += 1
-      if (focusGiveUpRef.current > 20) {
+      if (focusTargetSinceRef.current?.id !== focusMessageId) {
+        focusTargetSinceRef.current = { id: focusMessageId, at: Date.now() }
+        if (focusGiveUpTimerRef.current) clearTimeout(focusGiveUpTimerRef.current)
+        const armedFor = focusMessageId
+        focusGiveUpTimerRef.current = setTimeout(() => {
+          focusGiveUpTimerRef.current = null
+          // Still the SAME unconsumed target after the TTL → abandon it (a
+          // newer target re-armed its own timer and is left alone).
+          if (focusTargetSinceRef.current?.id === armedFor) {
+            focusTargetSinceRef.current = null
+            focusGiveUpRef.current = 0
+            onFocusMessageHandled?.()
+          }
+        }, FOCUS_GIVE_UP_TTL_MS)
+      } else if (Date.now() - focusTargetSinceRef.current.at > FOCUS_GIVE_UP_TTL_MS) {
+        focusTargetSinceRef.current = null
         focusGiveUpRef.current = 0
+        if (focusGiveUpTimerRef.current) {
+          clearTimeout(focusGiveUpTimerRef.current)
+          focusGiveUpTimerRef.current = null
+        }
+        onFocusMessageHandled?.()
+        return
+      }
+      focusGiveUpRef.current += 1
+      if (focusGiveUpRef.current > FOCUS_GIVE_UP_REBUILDS) {
+        focusGiveUpRef.current = 0
+        focusTargetSinceRef.current = null
+        if (focusGiveUpTimerRef.current) {
+          clearTimeout(focusGiveUpTimerRef.current)
+          focusGiveUpTimerRef.current = null
+        }
         onFocusMessageHandled?.()
       }
       return
     }
     focusGiveUpRef.current = 0
+    focusTargetSinceRef.current = null
+    if (focusGiveUpTimerRef.current) {
+      clearTimeout(focusGiveUpTimerRef.current)
+      focusGiveUpTimerRef.current = null
+    }
     const { allTurns: turns, visibleTurnCount: visible } = { allTurns, visibleTurnCount }
     const ensureVisibleCount = turns.length - turnIndex
     const scrollToTurn = () => {
@@ -2166,6 +2207,11 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     onFocusMessageHandled?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusMessageId, session?.id, messagesLoading, focusTurnIndexByMessageId])
+
+  // POO-467 (m2 review): the give-up timer must not outlive the transcript.
+  useEffect(() => () => {
+    if (focusGiveUpTimerRef.current) clearTimeout(focusGiveUpTimerRef.current)
+  }, [])
 
   // POO-421 B2: the follow-up click targets (turn index map, turn list,
   // visible count) are rebuilt per streamed text delta (`allTurns` recomputes

@@ -89,7 +89,7 @@ function NotificationBadge({ count, needs }: { count: number; needs: boolean }) 
   )
 }
 
-const ACTION_BASE = 'inline-grid place-items-center rounded-[6px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring'
+const ACTION_BASE = 'inline-grid place-items-center rounded-md outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring'
 const ACTION_GHOST = cn(
   ACTION_BASE,
   'size-6 text-foreground/60 hover:bg-foreground/[0.08] hover:text-foreground active:bg-foreground/[0.14]',
@@ -97,6 +97,13 @@ const ACTION_GHOST = cn(
 /** The single top-right slot: the time at rest, the action on hover. */
 const ACTION_SLOT = 'absolute top-[5px] right-[6px] transition-opacity duration-150'
 const TIME_CLASS = 'text-[12px] leading-[18px] text-muted-foreground tabular-nums'
+
+/** POO-467 (B3 review): a row's identity is (sessionId, messageId) — the
+ *  ledger keeps OLD seen events of a conversation whose NEW event is back as
+ *  fresh/needs; matching by sessionId alone mistook the new event for seen. */
+function rowKey(item: NotificationCenterItem): string {
+  return `${item.sessionId}\n${item.messageId ?? ''}`
+}
 
 function kindTone(kind: NotificationCenterItem['kind']): string {
   if (kind === 'failed') return 'text-destructive'
@@ -112,11 +119,14 @@ interface NotificationRowProps {
   /** Fresh rows report their element so the panel can watch「看到就算看过」. */
   watch?: (element: HTMLDivElement | null) => void
   stopping?: boolean
+  /** POO-467 (M4 review): resolves the conversation's project display name
+   *  (N1 line 1 = 「项目 · 对话」); misses fall back to the name alone. */
+  resolveProjectName?: (projectId?: string) => string | null | undefined
   onOpen: (item: NotificationCenterItem) => void
   onStop?: (item: NotificationCenterItem) => void
 }
 
-function NotificationRow({ item, group, seen = false, watch, stopping = false, onOpen, onStop }: NotificationRowProps) {
+function NotificationRow({ item, group, seen = false, watch, stopping = false, resolveProjectName, onOpen, onStop }: NotificationRowProps) {
   const { t } = useTranslation()
   const isNeeds = NEEDS_KINDS.has(item.kind)
   const isRunning = item.kind === 'running'
@@ -129,6 +139,12 @@ function NotificationRow({ item, group, seen = false, watch, stopping = false, o
       {item.at > 0 ? formatHomeRelativeTime(item.at, Date.now(), t) : ''}
     </span>
   )
+  // N1: line 1 is 「项目 · 对话」 — the project name rides the session's own
+  // attribution; without one (or one we cannot resolve) the name shows alone.
+  const projectName = item.projectId ? resolveProjectName?.(item.projectId) : undefined
+  const rowTitle = projectName
+    ? `${projectName} · ${item.title || item.sessionId}`
+    : (item.title || item.sessionId)
 
   return (
     <div
@@ -148,12 +164,12 @@ function NotificationRow({ item, group, seen = false, watch, stopping = false, o
         }
       }}
       className={cn(
-        'group relative grid grid-cols-[auto_1fr_auto] items-start gap-x-2.5 gap-y-0.5 rounded-[6px] px-3 py-2 outline-none select-none transition-colors duration-150',
+        'group relative grid grid-cols-[auto_1fr_auto] items-start gap-x-2.5 gap-y-0.5 rounded-md px-3 py-2 outline-none select-none transition-colors duration-150',
         !stopping && 'cursor-pointer hover:bg-foreground/[0.05] focus-visible:bg-foreground/[0.05] active:bg-foreground/[0.09]',
         stopping && 'cursor-default',
       )}
     >
-      {isNeeds ? <span className="absolute inset-y-0 left-0 w-[2px] rounded-[1px] bg-destructive" /> : null}
+      {isNeeds ? <span className="absolute inset-y-0 left-0 w-[2px] rounded-xs bg-destructive" /> : null}
       <Icon
         className={cn(
           'col-start-1 row-span-2 row-start-1 mt-[2px] size-4 shrink-0',
@@ -164,9 +180,9 @@ function NotificationRow({ item, group, seen = false, watch, stopping = false, o
         )}
         strokeWidth={stopping ? 0 : 1.7}
       />
-      {/* line 1: 对话 (the project prefix rides the title at the call site) */}
+      {/* line 1: 项目 · 对话 (N1) */}
       <span className={cn('col-start-2 row-start-1 min-w-0 truncate text-[12px] leading-[18px] text-muted-foreground', dim && 'opacity-60')}>
-        {item.title || item.sessionId}
+        {rowTitle}
       </span>
       {/* the single top-right slot: the time at rest, the row's action on hover */}
       {wantsAction ? (
@@ -209,13 +225,17 @@ function NotificationRow({ item, group, seen = false, watch, stopping = false, o
       ) : (
         <span className={cn('col-start-3 row-start-1 justify-self-end', dim && 'opacity-60')}>{time}</span>
       )}
-      {/* line 2: WHAT happened (N1-B wide panel) */}
-      <span className={cn(
-        'col-start-2 row-start-2 col-span-2 min-w-0 truncate text-[14px] leading-[20px]',
-        dim ? 'text-muted-foreground' : 'text-foreground',
-      )}>
-        {stopping ? <span className="text-muted-foreground">{t('topbar.notifications.stoppingLabel')}</span> : item.summary}
-      </span>
+      {/* line 2: WHAT happened (N1-B wide panel). POO-467 (n2 review): a done
+          event with no text result renders NO second line instead of an
+          empty slot. */}
+      {stopping || item.summary ? (
+        <span className={cn(
+          'col-start-2 row-start-2 col-span-2 min-w-0 truncate text-[14px] leading-[20px]',
+          dim ? 'text-muted-foreground' : 'text-foreground',
+        )}>
+          {stopping ? <span className="text-muted-foreground">{t('topbar.notifications.stoppingLabel')}</span> : item.summary}
+        </span>
+      ) : null}
     </div>
   )
 }
@@ -291,13 +311,16 @@ interface NotificationPanelBodyProps {
   onOpenSession: (item: NotificationCenterItem) => void
   onStopSession: (item: NotificationCenterItem) => void
   onDismiss: () => void
+  resolveProjectName?: (projectId?: string) => string | null | undefined
 }
 
 /** The per-open layer: Radix mounts this (inside the portalled menu content)
  *  fresh on EVERY open, so the seen-at-open snapshot and the seen watcher
  *  have open-scoped lifetimes — the candidate's pitfall #1, fixed by
  *  construction. Rows seen while open dim IN PLACE; they join 「看过的」 on
- *  the next open. */
+ *  the next open. POO-467 (B3 review): every「already seen」decision matches
+ *  on (sessionId, messageId) — an old seen row of a repeated conversation
+ *  must not dim its NEW event. */
 function NotificationPanelBody({
   needs,
   fresh,
@@ -307,26 +330,27 @@ function NotificationPanelBody({
   onOpenSession,
   onStopSession,
   onDismiss,
+  resolveProjectName,
 }: NotificationPanelBodyProps) {
   const { t } = useTranslation()
   // 看过的 = what was already seen BEFORE this open, fixed at mount.
-  const [seenAtOpen] = React.useState(() => new Set(seen.map((item) => item.sessionId)))
-  const seenIds = React.useMemo(() => new Set(seen.map((item) => item.sessionId)), [seen])
+  const [seenAtOpen] = React.useState(() => new Set(seen.map(rowKey)))
+  const seenIds = React.useMemo(() => new Set(seen.map(rowKey)), [seen])
   const [stoppingIds, setStoppingIds] = React.useState<Set<string>>(() => new Set())
 
   // The 新动态 group IN PLACE: unseen rows plus the ones seen during this
   // open (they arrive through the snapshot's seen list, dimmed). On the NEXT
   // open they are 「看过的」 — a row never jumps while the user looks at it.
   const freshHere = React.useMemo(() => {
-    const inFresh = new Set(fresh.map((item) => item.sessionId))
-    const justSeen = seen.filter((item) => !seenAtOpen.has(item.sessionId) && !inFresh.has(item.sessionId))
+    const inFresh = new Set(fresh.map(rowKey))
+    const justSeen = seen.filter((item) => !seenAtOpen.has(rowKey(item)) && !inFresh.has(rowKey(item)))
     return freshOrder([...fresh, ...justSeen])
   }, [fresh, seen, seenAtOpen])
   const seenRows = React.useMemo(
-    () => seen.filter((item) => seenAtOpen.has(item.sessionId)),
+    () => seen.filter((item) => seenAtOpen.has(rowKey(item))),
     [seen, seenAtOpen],
   )
-  const unseenHere = freshHere.filter((item) => !seenIds.has(item.sessionId))
+  const unseenHere = freshHere.filter((item) => !seenIds.has(rowKey(item)))
   const nothing = needs.length === 0 && freshHere.length === 0 && seenRows.length === 0 && running.length === 0
 
   // 「看到就算看过」 watcher — open-scoped lifetime.
@@ -375,7 +399,7 @@ function NotificationPanelBody({
             type="button"
             data-testid="topbar-notifications-read-all"
             onClick={() => markSeen(unseenHere.map((item) => item.sessionId))}
-            className="rounded-[6px] px-2 py-1 text-[12px] leading-[18px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.06] hover:text-foreground active:bg-foreground/[0.12]"
+            className="rounded-md px-2 py-1 text-[12px] leading-[18px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.06] hover:text-foreground active:bg-foreground/[0.12]"
           >
             {t('topbar.notifications.readAll')}
           </button>
@@ -392,7 +416,7 @@ function NotificationPanelBody({
             <section data-testid="topbar-notifications-group-needs">
               <GroupTitle label={t('topbar.notifications.groupNeeds')} count={needs.length} />
               {needs.map((item) => (
-                <NotificationRow key={item.sessionId} item={item} group="needs" onOpen={openSession} />
+                <NotificationRow key={rowKey(item)} item={item} group="needs" resolveProjectName={resolveProjectName} onOpen={openSession} />
               ))}
             </section>
           ) : null}
@@ -403,11 +427,12 @@ function NotificationPanelBody({
               <GroupTitle label={t('topbar.notifications.groupFresh')} count={unseenHere.length || null} />
               {freshHere.map((item) => (
                 <NotificationRow
-                  key={item.sessionId}
+                  key={rowKey(item)}
                   item={item}
                   group="fresh"
-                  seen={seenIds.has(item.sessionId)}
-                  watch={seenIds.has(item.sessionId) ? undefined : watchRow}
+                  resolveProjectName={resolveProjectName}
+                  seen={seenIds.has(rowKey(item))}
+                  watch={seenIds.has(rowKey(item)) ? undefined : watchRow}
                   onOpen={openSession}
                 />
               ))}
@@ -434,7 +459,7 @@ function NotificationPanelBody({
             <section data-testid="topbar-notifications-group-seen">
               <GroupTitle label={t('topbar.notifications.groupSeen')} count={null} />
               {seenRows.map((item) => (
-                <NotificationRow key={item.sessionId} item={item} group="seen" seen onOpen={openSession} />
+                <NotificationRow key={rowKey(item)} item={item} group="seen" resolveProjectName={resolveProjectName} seen onOpen={openSession} />
               ))}
             </section>
           ) : null}
@@ -449,9 +474,12 @@ interface NotificationBellProps {
   onOpenSession: (item: NotificationCenterItem) => void
   /** 停止 on a running row (the existing cancel command). */
   onStopSession: (item: NotificationCenterItem) => void
+  /** POO-467 (M4 review): the conversation's project display name (N1
+   *  「项目 · 对话」); unresolved projects show the name alone. */
+  resolveProjectName?: (projectId?: string) => string | null | undefined
 }
 
-export function NotificationBell({ onOpenSession, onStopSession }: NotificationBellProps) {
+export function NotificationBell({ onOpenSession, onStopSession, resolveProjectName }: NotificationBellProps) {
   const { t } = useTranslation()
   const { data, badgeCount, hasNeeds, markSeen } = useNotificationCenter()
   // CONTROLLED open (candidate pitfall #2): row clicks collapse the panel
@@ -486,6 +514,7 @@ export function NotificationBell({ onOpenSession, onStopSession }: NotificationB
           onOpenSession={onOpenSession}
           onStopSession={onStopSession}
           onDismiss={() => setOpen(false)}
+          resolveProjectName={resolveProjectName}
         />
       </WorkbenchMenuContent>
     </DropdownMenu>
