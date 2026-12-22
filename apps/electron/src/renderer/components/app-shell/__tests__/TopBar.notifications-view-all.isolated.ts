@@ -38,13 +38,13 @@ if (typeof window === 'undefined') {
 setupI18n()
 
 import { POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types'
-import type { NotificationCenterSnapshot } from '../../../../../packages/shared/src/protocol'
+import type { NotificationCenterSnapshot } from '@polo-ai/shared/protocol'
 
 // Tests reassign before a fresh render (the bell snapshot; the session meta
 // map feeds TopBar's project-tab focus logic AND the 正在进行 merge).
 let snapshot: NotificationCenterSnapshot = { needs: [], fresh: [], seen: [], runningCount: 0 }
 let processingMetas: Array<{ id: string; name: string; isProcessing: boolean; workspaceId: string }> = []
-const sessionMetaMap = () => new Map([...processingMetas.map(meta => [meta.id, meta])])
+const sessionMetaMap = (): Map<string, (typeof processingMetas)[number]> => new Map(processingMetas.map(meta => [meta.id, meta]))
 
 const activateTabSpy = mock((_tabId: string) => {})
 const markSeenCalls: string[][] = []
