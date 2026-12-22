@@ -1068,11 +1068,14 @@ export class BrowserActionAuthorization {
         // model:grant:forever) at the tail — every EXTERNAL action is ruled by
         // the model first (review P1-1), and none of the earlier sources can
         // cover an external action (they all require kind 'local').
-        // 审计口径差异（POO-473 审查 P3，仅注释不改行为）：本机（local）路径
-        // 的优先级序是 covered 的判定序 —— forever_grant（本机长期档）>
-        // session_grant > turn_grant，最具体的覆盖先记账；网站（external 记住
-        // 授权）路径不走这套序，而是模型 grant 语义 —— externalModelGrantReason
-        // 由 websiteGrantLevel 决定（会话级更新、两级都在时 session 优先）。
+        // 审计口径差异（POO-473 审查 P3，仅注释不改行为；POO-474 复核改准措辞）：
+        // 本机（local）路径的优先级序是 covered 的判定序 —— forever_grant
+        // （本机长期档）> session_grant > turn_grant，最具体的覆盖先记账；
+        // 网站（external 记住授权）路径不走这套序，而是模型 grant 语义 ——
+        // externalModelGrantReason 直接取判定模型的 reasonKey：生产顺序来自
+        // 模型先读 grant.session、再读 grant.forever（decideBrowserAuthorization
+        // 的判定序，两级都在时会话级先答）；websiteGrantLevel（browser-local-
+        // grants.ts）只是诊断/测试辅助，不在生产判定路径上。
         // 两套口径并存是有意的：本机档位是同一张卡上的递进覆盖，网站档位是
         // 「账号+网站+类别」的两个独立记住层。
         const grantReason: 'permission_mode' | 'forever_grant' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:other:allow-all' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : localForeverGranted ? 'forever_grant' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;

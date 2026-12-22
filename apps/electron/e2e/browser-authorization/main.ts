@@ -734,32 +734,33 @@ async function main() {
                 assert((await state()).opens === 1, 'second-turn approval must dispatch');
             }
             if (n === 14) {
-                // POO-378 BAU-07: 「始终允许」 via the production RPC alwaysAllow
-                // path writes the session grant; LATER turns stop asking. The
-                // preamble's per-turn grant does not survive the generation bump.
-                // POO-473 统一四键: the real renderer's 「始终允许」 now ALSO
-                // carries options.persistent (forwarded by the fixture route), so
-                // the persistent localSite tier is written alongside the session
-                // tier and the later cardless dispatch audits forever_grant (the
-                // covered precedence order puts the long-lived tier first).
+                // POO-378 BAU-07: 「这次对话都允许」 via the production RPC
+                // alwaysAllow path writes the session grant; LATER turns stop
+                // asking. The preamble's per-turn grant does not survive the
+                // generation bump.
+                // POO-474 复核折入: BAU-07 presses the SESSION key — the
+                // persistent localSite tier must stay untouched here (the
+                // forever path, its cross-restart coverage and the forever_grant
+                // audit belong to trajectory 41 alone), and the cardless
+                // later-turn dispatch restores the session_grant audit.
                 generation++;
-                users = [{ id: 'human-14a', text: '查看始终允许脚本' }];
+                users = [{ id: 'human-14a', text: '查看对话内允许脚本' }];
                 request = undefined;
                 disposition = 'wait';
                 const pending = run('evaluate window.searches++', backend);
                 const card = await waitRequest();
                 assert(card.browserAction.card?.scope === 'turnAndSession', 'the evaluate card must offer turn+session');
-                await respondViaRenderer(true, 'local-card-always-zh', 800, 600, { button: 'always' });
+                await respondViaRenderer(true, 'local-card-session-zh', 800, 600, { button: 'session' });
                 steps.push(await pending);
-                assert((await state()).searches === 1 && inputAreaAwaiting === false, 'always-allow approval must dispatch and clear the input area');
-                assert(sessionGrants.has(origin), 'always-allow must write the session grant keyed by the loopback origin');
-                assert(websiteStore.hasLocalSiteGrant(scope().accountId, origin), 'always-allow on the four-key card must also write the persistent localSite grant');
+                assert((await state()).searches === 1 && inputAreaAwaiting === false, 'session-allow approval must dispatch and clear the input area');
+                assert(sessionGrants.has(origin), 'the session answer must write the session grant keyed by the loopback origin');
+                assert(!websiteStore.hasLocalSiteGrant(scope().accountId, origin), 'the session answer must not touch the persistent localSite grant');
                 generation++;
-                users = [{ id: 'human-14b', text: '查看始终允许第二项' }];
+                users = [{ id: 'human-14b', text: '查看对话内允许第二项' }];
                 request = undefined;
                 steps.push(await run('evaluate window.searches++', backend));
                 assert(request === undefined && (await state()).searches === 2, 'the session grant must cover later turns cardless');
-                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'forever_grant', 'the four-key 始终允许 coverage must audit the long-lived forever_grant');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'session_grant', 'the session-tier coverage must audit session_grant');
             }
             if (n === 15) {
                 // POO-378 BAU-09: a dangerous-word local card shows exactly two
