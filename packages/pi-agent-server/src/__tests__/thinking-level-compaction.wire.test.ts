@@ -8,10 +8,12 @@
  * paths — the public compact() and pi's private auto-compaction — emit
  * `compaction_start` synchronously before reading the level and
  * `compaction_end` on every outcome, so one session-lifetime watcher covers
- * both. This file PROVES the auto-compaction claim end to end: the auto
- * scenario really triggers pi's threshold auto-compaction (tiny contextWindow
- * override → shouldCompact fires after the first turn) and the summarization
- * request goes out `disabled`.
+ * both. POO-479 unit 2 pinned engine autonomy OFF (retry-policy.ts), so the
+ * engine's own auto-compaction can no longer fire; the manual-compact tests
+ * below still prove the summary pin end to end, and the AUTO test now pins
+ * the interim contract: a turn past the old threshold triggers NO engine
+ * summarization request (unit 3 rewrites this file around the pre-send
+ * compaction).
  *
  * Runs the REAL `session-server.ts` subprocess against a loopback fake
  * upstream only; throwaway HOME + POLO_AI_CONFIG_DIR; no real model endpoint.
@@ -213,20 +215,27 @@ test('manual compact: deepseek summarization request is disabled, the next promp
   expect(thinkingShape(afterBody)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
 }, 120_000)
 
-test('AUTO compact (pi threshold): deepseek summarization request is disabled, the next prompt is back at xhigh', async () => {
+test('POO-479 unit 2: engine auto-compaction is pinned OFF — a turn past the old threshold fires NO summarization request', async () => {
+  // INTERIM shape (POO-479 unit 2): the old AUTO test asserted that pi's
+  // private threshold auto-compaction goes through the thinking pin. Unit 2
+  // pins engine autonomy OFF on the worker's settings manager (retry-policy
+  // .ts) — threshold auto-compaction (and the overflow compact+continue
+  // recovery) can no longer happen at all. Unit 3 (per plan) rewrites this
+  // file around the PRE-SEND compaction; until then this test pins the
+  // interim contract over the REAL worker: the turn completes normally, the
+  // threshold crossing (contextWindow 2000 < reserveTokens 16384) triggers
+  // no compaction request, and the next turn goes out at the session level.
   let firstTurnBody: any
-  let compactionBody: any
   let afterBody: any
-  await runCompactionScenario({ modelId: 'deepseek-flash', contextWindow: 2000, replyChars: 120_000 }, async io => {
-    // contextWindow 2000 < reserveTokens 16384: after this turn reports usage,
-    // pi's private threshold auto-compaction MUST fire — this call is the
-    // proof that the auto path flows through the public-event-stream pin.
-    firstTurnBody = await io.prompt('1 turn before auto compaction')
-    compactionBody = await io.waitForCompactionRequest()
-    afterBody = await io.prompt('2 after auto compaction')
+  const captured = await runCompactionScenario({ modelId: 'deepseek-flash', contextWindow: 2000, replyChars: 120_000 }, async io => {
+    firstTurnBody = await io.prompt('1 turn past the old threshold')
+    // Belt-and-braces window: a regression that re-enables the engine path
+    // emits compaction_start synchronously right after agent_end.
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    afterBody = await io.prompt('2 next turn')
   })
   expect(thinkingShape(firstTurnBody)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
-  expect(thinkingShape(compactionBody)).toEqual({ thinking: { type: 'disabled' }, reasoning_effort: null, enable_thinking: null })
+  expect(captured.filter(c => isCompactionRequest(c.body))).toEqual([])
   expect(thinkingShape(afterBody)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
 }, 120_000)
 

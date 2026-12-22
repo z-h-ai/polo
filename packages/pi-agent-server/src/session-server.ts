@@ -1994,26 +1994,21 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
 }
 
 async function handleSetAutoCompaction(msg: Extract<InboundMessage, { type: 'set_auto_compaction' }>): Promise<void> {
-  try {
-    const session = await ensureSession();
-    session.setAutoCompactionEnabled(msg.enabled);
-    send({
-      type: 'set_auto_compaction_result',
-      id: msg.id,
-      success: true,
-      enabled: session.autoCompactionEnabled,
-    });
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    debugLog(`[set_auto_compaction] Failed: ${errorMsg}`);
-    send({
-      type: 'set_auto_compaction_result',
-      id: msg.id,
-      success: false,
-      enabled: msg.enabled,
-      errorMessage: errorMsg,
-    });
-  }
+  // POO-479 unit 2: the engine's auto-compaction is pinned OFF on the
+  // session's settings manager (retry-policy.ts) and Polo's turn runtime owns
+  // "when to compact". This handler used to call
+  // session.setAutoCompactionEnabled(enabled) — which WROTE the user's global
+  // settings file on every spawn (setCompactionEnabled marks + saves). It now
+  // never touches the SDK or disk and always reports enabled:false; the
+  // protocol shape stays so an older main process keeps talking to a newer
+  // worker.
+  debugLog(`[set_auto_compaction] Engine autonomy is pinned OFF — ignoring requested enabled=${msg.enabled}`);
+  send({
+    type: 'set_auto_compaction_result',
+    id: msg.id,
+    success: true,
+    enabled: false,
+  });
 }
 
 async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promise<void> {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -210,5 +210,77 @@ describe('POO-439 model-call retry convergence', () => {
     expect(SESSION_SERVER_SOURCE).not.toContain('abortRetry')
     expect(SESSION_SERVER_SOURCE).not.toContain('isInFlightLimitRejection')
     expect(SESSION_SERVER_SOURCE).not.toContain('auto_retry_start')
+  })
+
+  it('POO-479: engine auto-compaction is pinned OFF, with the real threshold values kept live', () => {
+    // A pre-seeded global settings file proves the REAL reserve/keep values
+    // flow through the pin: only `enabled` is overridden.
+    const { cwd, agentDir } = makeDirs()
+    mkdirSync(agentDir, { recursive: true })
+    writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({
+      compaction: { enabled: true, reserveTokens: 12345, keepRecentTokens: 6789 },
+    }), 'utf-8')
+    const manager = createPoloRetrySettingsManager(cwd, agentDir)
+    expect(manager.getCompactionSettings()).toEqual({
+      enabled: false, // pinned — engine never self-compacts or auto-continues
+      reserveTokens: 12345, // REAL value (manual /compact needs it)
+      keepRecentTokens: 6789, // REAL value
+    })
+    // `session.autoCompactionEnabled` reads getCompactionEnabled separately.
+    expect(manager.getCompactionEnabled()).toBe(false)
+  })
+
+  it('POO-479: the compaction pins survive reload() and a setter-driven save() that flips the file ON', () => {
+    const { cwd, agentDir } = makeDirs()
+    const manager = createPoloRetrySettingsManager(cwd, agentDir)
+    // The exact step the old main-process flow did on EVERY spawn
+    // (set_auto_compaction true → setCompactionEnabled marks + saves) — and
+    // the reload createAgentSession runs internally. The pin must win on
+    // every read, and the pin itself must never write anything.
+    manager.setCompactionEnabled(true)
+    manager.save()
+    return (async () => {
+      await manager.reload()
+      expect(manager.getCompactionSettings().enabled).toBe(false)
+      expect(manager.getCompactionEnabled()).toBe(false)
+      expect(manager.getCompactionSettings().reserveTokens).toBe(16384)
+      expect(manager.getCompactionSettings().keepRecentTokens).toBe(20000)
+      // The user's file carries what the SETTER wrote (true) — the pin is
+      // memory-only and never forces false to disk.
+      const globalSettingsPath = join(agentDir, 'settings.json')
+      expect(existsSync(globalSettingsPath)).toBe(true)
+      const file = JSON.parse(readFileSync(globalSettingsPath, 'utf-8')) as { compaction?: { enabled?: boolean } }
+      expect(file.compaction?.enabled).toBe(true)
+    })()
+  })
+
+  it('POO-479: a REAL createAgentSession reports autoCompactionEnabled false even after the adversarial setAutoCompactionEnabled(true)', async () => {
+    // createRealSession('compaction') mirrors the old production spawn
+    // sequence INCLUDING session.setAutoCompactionEnabled(true) — the worker
+    // must stay pinned regardless.
+    const f = await createRealSession('compaction')
+    try {
+      expect(f.session.autoCompactionEnabled).toBe(false)
+      expect(f.session.settingsManager.getCompactionSettings()).toEqual({
+        enabled: false,
+        reserveTokens: 16384,
+        keepRecentTokens: 20000,
+      })
+    } finally { await f.cleanup() }
+  })
+
+  it('POO-479: manual compact() untouched; the set_auto_compaction handler no longer touches the SDK', () => {
+    // handleCompact must still call session.compact() — only the
+    // set_auto_compaction handler stops talking to the SDK: it reports the
+    // pinned enabled:false without creating a session or writing settings.
+    expect(SESSION_SERVER_SOURCE).toContain('session.compact(')
+    // The handler answers with the pinned state and never awaits ensureSession().
+    expect(SESSION_SERVER_SOURCE).toContain('Engine autonomy is pinned OFF')
+    const handler = SESSION_SERVER_SOURCE.slice(
+      SESSION_SERVER_SOURCE.indexOf('async function handleSetAutoCompaction'),
+      SESSION_SERVER_SOURCE.indexOf('async function handleUpdateRuntimeConfig'),
+    )
+    expect(handler).not.toContain('ensureSession()')
+    expect(handler).toContain('enabled: false')
   })
 })

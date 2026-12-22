@@ -848,12 +848,6 @@ export class PiAgent extends BaseAgent {
     reject: (error: Error) => void;
   }> = new Map();
 
-  // Pending auto-compaction toggle requests
-  private pendingAutoCompactionToggles: Map<string, {
-    resolve: (enabled: boolean) => void;
-    reject: (error: Error) => void;
-  }> = new Map();
-
   // Pending runtime config updates (custom endpoint model capability refresh)
   private pendingRuntimeConfigUpdates: Map<string, {
     resolve: (updated: boolean) => void;
@@ -1325,14 +1319,12 @@ export class PiAgent extends BaseAgent {
     });
     this.debug('Pi subprocess is ready');
 
-    // Ensure auto-compaction is explicitly enabled for embedded sessions.
-    // PI defaults this to enabled, but we set it proactively for clarity and resilience.
-    try {
-      const enabled = await this.requestSetAutoCompaction(true);
-      this.debug(`PI auto-compaction enabled: ${enabled}`);
-    } catch (error) {
-      this.debug(`Failed to configure PI auto-compaction (continuing): ${error instanceof Error ? error.message : String(error)}`);
-    }
+    // POO-479 unit 2: the forced `requestSetAutoCompaction(true)` that used to
+    // run here is GONE. Engine auto-compaction is pinned OFF on the worker's
+    // settings manager (retry-policy.ts) — the engine never compacts or
+    // auto-continues on its own, and Polo's turn runtime decides when to
+    // compact (POO-479 unit 3). "Whether to tidy up" is no longer a setting
+    // the main process pushes into the engine.
 
     // Register session-scoped tools as proxy tools in the subprocess.
     // These tools (SubmitPlan, config_validate, source auth, call_llm, etc.)
@@ -2092,10 +2084,9 @@ export class PiAgent extends BaseAgent {
         this.handleCompactResult(msg);
         break;
 
-      case 'set_auto_compaction_result':
-        // Response to an auto-compaction toggle request
-        this.handleSetAutoCompactionResult(msg);
-        break;
+      // POO-479 unit 2: the set_auto_compaction RPC initiator is gone — the
+      // engine's auto-compaction is pinned OFF on the worker's settings
+      // manager, so there is nothing to toggle and no result to await.
 
       case 'update_runtime_config_result':
         // Response to a runtime config refresh request
@@ -2162,14 +2153,10 @@ export class PiAgent extends BaseAgent {
           this.pendingEnsureSessionReady.delete(id);
         }
 
-        // Reject pending compact/toggle requests
+        // Reject pending compact requests
         for (const [id, pending] of this.pendingCompactions) {
           pending.reject(new Error(rawMessage));
           this.pendingCompactions.delete(id);
-        }
-        for (const [id, pending] of this.pendingAutoCompactionToggles) {
-          pending.reject(new Error(rawMessage));
-          this.pendingAutoCompactionToggles.delete(id);
         }
         for (const [id, pending] of this.pendingRuntimeConfigUpdates) {
           pending.reject(new Error(rawMessage));
@@ -3350,24 +3337,6 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
-   * Handle set_auto_compaction_result from subprocess.
-   */
-  private handleSetAutoCompactionResult(msg: Record<string, unknown>): void {
-    const id = msg.id as string;
-    const success = Boolean(msg.success);
-    const pending = this.pendingAutoCompactionToggles.get(id);
-    if (!pending) return;
-
-    this.pendingAutoCompactionToggles.delete(id);
-    if (!success) {
-      pending.reject(new Error(String(msg.errorMessage || 'Failed to set auto-compaction')));
-      return;
-    }
-
-    pending.resolve(Boolean(msg.enabled));
-  }
-
-  /**
    * Handle update_runtime_config_result from subprocess.
    */
   private handleRuntimeConfigUpdateResult(msg: Record<string, unknown>): void {
@@ -3463,16 +3432,11 @@ export class PiAgent extends BaseAgent {
     }
     this.pendingEnsureSessionReady.clear();
 
-    // Reject pending compact/toggle requests
+    // Reject pending compact requests
     for (const [, pending] of this.pendingCompactions) {
       pending.reject(new Error(`Pi subprocess exited unexpectedly (${exitReason})`));
     }
     this.pendingCompactions.clear();
-
-    for (const [, pending] of this.pendingAutoCompactionToggles) {
-      pending.reject(new Error(`Pi subprocess exited unexpectedly (${exitReason})`));
-    }
-    this.pendingAutoCompactionToggles.clear();
 
     for (const [, pending] of this.pendingRuntimeConfigUpdates) {
       pending.reject(new Error(`Pi subprocess exited unexpectedly (${exitReason})`));
@@ -3554,34 +3518,12 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
-   * Ask subprocess to enable/disable auto-compaction.
+   * POO-479 unit 2: `requestSetAutoCompaction` is GONE. The engine's
+   * auto-compaction is pinned OFF on the worker's settings manager
+   * (pi-agent-server/src/retry-policy.ts); the main process no longer pushes
+   * `set_auto_compaction` on spawn (or ever). Manual `/compact` keeps using
+   * `requestCompact` above.
    */
-  private async requestSetAutoCompaction(enabled: boolean): Promise<boolean> {
-    await this.ensureSubprocess();
-
-    const id = `set-auto-compaction-${++this.rpcIdCounter}`;
-    const timeoutMs = 15_000;
-
-    return new Promise<boolean>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingAutoCompactionToggles.delete(id);
-        reject(new Error(`set_auto_compaction timed out after ${Math.floor(timeoutMs / 1000)}s`));
-      }, timeoutMs);
-
-      this.pendingAutoCompactionToggles.set(id, {
-        resolve: (value) => {
-          clearTimeout(timer);
-          resolve(value);
-        },
-        reject: (error) => {
-          clearTimeout(timer);
-          reject(error);
-        },
-      });
-
-      this.send({ type: 'set_auto_compaction', id, enabled });
-    });
-  }
 
   /**
    * Ask subprocess to refresh runtime-affecting custom endpoint config in-place.
