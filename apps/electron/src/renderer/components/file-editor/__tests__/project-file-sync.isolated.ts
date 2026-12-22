@@ -1512,3 +1512,25 @@ describe('POO-450 R5 H4: publishOutcome 回执（G4-b 信号缺口闭合；R7 H4
     expect(getSnapshot(PATH)?.phase).toBe('idle')
   })
 })
+
+/* ------------------------------------------------------------------ */
+/* POO-450 R7 I4: 抬 incoming 卡时清残留的 lastError                     */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R7 I4: incoming 卡不再残留回执失败提示', () => {
+  it('retry 回执置 lastError 后抬 incoming 卡 → lastError 清零（卡下无「没有完成，可以换个选项再试」误导）', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-i4',
+      path: PATH,
+      status: 'applied',
+      publishOutcome: 'retry',
+    })
+    expect(getSnapshot(PATH)?.lastError).toBe('trusted-publish-retry')
+    noteIncomingVersion(PATH, { version: 5, revision: 44 })
+    expect(getSnapshot(PATH)?.incoming?.version).toBe(5)
+    expect(getSnapshot(PATH)?.lastError).toBeNull()
+  })
+})

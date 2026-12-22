@@ -488,11 +488,16 @@ export function noteUpdatedFlash(realPath: string): void {
 }
 
 /** A newer server version arrived while the local file has unwritten edits —
- * the tab recheck calls this instead of overwriting the copy. */
+ * the tab recheck calls this instead of overwriting the copy. R7 I4: the
+ * incoming card renders its failure line off `lastError` — a stale
+ * 'trusted-publish-*' error from an earlier retry/conflict receipt would
+ * show 「没有完成，可以换个选项再试」 under the NEW card before the user
+ * has done anything, so raising the decision clears it. */
 export function noteIncomingVersion(realPath: string, incoming: { version: number; revision?: number }): void {
   ensureEntry(realPath)
   patchEntry(realPath, {
     incoming: { reportedAt: fileEditorRegistry.engineNow(), version: incoming.version, ...(incoming.revision !== undefined ? { revision: incoming.revision } : {}) },
+    lastError: null,
   })
 }
 
