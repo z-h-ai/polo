@@ -114,6 +114,13 @@ import { disposeWarmPiSubprocess } from '@polo-ai/shared/agent/pi-warm-process'
 import { handleDeepLink } from './deep-link'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { findDeepLinkArgument } from './deep-link-argv'
+// POO-484: DMG 双击自动安装（判定在单实例锁之前，见 :requestSingleInstanceLock 前的接入块）
+import {
+  focusInstalledCopyIfKnown,
+  needsStartupHandoff,
+  promptReadOnlyMoveIfNeeded,
+  runStartupHandoff,
+} from './dmg-auto-install'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { BrowserPaneManager } from './browser-pane-manager'
 import { BrowserAreaManager } from './browser-area-manager'
@@ -532,11 +539,29 @@ if (devInstanceNum && /^\d+$/.test(devInstanceNum)) {
   app.setPath('userData', join(app.getPath('userData'), `instance-${devInstanceNum}`))
 }
 
-// Handle deeplink on Windows/Linux (single instance check)
-const gotTheLock = app.requestSingleInstanceLock()
-if (!gotTheLock) {
-  app.quit()
-} else {
+// POO-484: DMG 双击自动安装 —— 判定必须在 requestSingleInstanceLock() 之前：
+// 已装旧版在跑时持着 Electron 单实例锁，DMG 副本此刻抢锁会被当成第二实例
+// 直接 quit（表现为「双击没反应，只是旧窗口被聚焦」）。needsStartupHandoff
+// 是同步 existsSync 级快速路径，正常启动零打扰；交接本身异步进行。主进程
+// 打包产物是 CJS（entry.cjs → main.cjs），顶层不能 await，所以交接结论经
+// promise 分发：handed_off 已 exit(0)，continue 才走 startNormalMain()。
+// 只读卷兜底（无标记 + 卷只读/Translocation）返回确认框交接，不适用为 null。
+const dmgStartupHandoff: Promise<'handed_off' | 'continue'> | null = needsStartupHandoff()
+  ? runStartupHandoff()
+  : promptReadOnlyMoveIfNeeded()
+
+/**
+ * POO-484: 「锁之后」的启动体（单实例锁 + second-instance 处理）。无交接时
+ * 同步执行（与改动前时序一致）；有交接时等结论再执行。
+ */
+function startNormalMain(): void {
+  const gotTheLock = app.requestSingleInstanceLock()
+  if (!gotTheLock) {
+    // 交接/只读卷兜底场景下抢不到锁 = 已装实例在跑：聚焦已装副本再按现状退出。
+    if (dmgStartupHandoff) focusInstalledCopyIfKnown()
+    app.quit()
+    return
+  }
   if (process.platform !== 'darwin') {
     const initialUrl = findDeepLinkArgument(process.argv, DEEPLINK_SCHEME)
     if (initialUrl) {
@@ -571,6 +596,21 @@ if (!gotTheLock) {
       }
     }
   })
+}
+
+// POO-484: 交接结论分发。handed_off = 交接已完成并 exit(0)，不再往下走；
+// continue（仍打开/只读卷继续/兜底异常）→ 正常启动。.catch 先于 whenReady
+// 的 await 注册，保证兜底时锁的获取仍先于 whenReady 主体。
+if (dmgStartupHandoff) {
+  void dmgStartupHandoff.then((outcome) => {
+    if (outcome === 'handed_off') return
+    startNormalMain()
+  }).catch((error) => {
+    mainLog.error('[dmg-install] startup handoff promise rejected, continuing normal startup', error)
+    startNormalMain()
+  })
+} else {
+  startNormalMain()
 }
 
 // Helper to create initial windows on startup
@@ -635,6 +675,17 @@ async function createInitialWindows(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  // POO-484: 安装交接进行中时，正常启动主体等交接结论再走。handed_off 已
+  // exit(0)（进度窗已关、诊断已写干净退出标），这里直接返回；continue 的
+  // 锁获取在 startNormalMain（交接 promise 的 then/catch）里先行完成。
+  if (dmgStartupHandoff) {
+    try {
+      if (await dmgStartupHandoff === 'handed_off') return
+    } catch {
+      // startNormalMain 已由更早注册的 .catch 调度，这里继续即可。
+    }
+  }
+
   if (terminalIntegrationCommand || terminalIntegrationCommandParseError) {
     await i18n.changeLanguage(resolveSupportedLanguage(app.getLocale()))
     if (terminalIntegrationCommandParseError) {
@@ -2106,6 +2157,33 @@ process.on('uncaughtException', (error) => {
 process.on('unhandledRejection', (reason, promise) => {
   mainLog.error('Unhandled rejection at:', promise, 'reason:', reason)
   Sentry.captureException(reason instanceof Error ? reason : new Error(String(reason)))
+})
+
+// POO-484: SIGTERM（DMG 安装器停旧实例 / 系统关停）改走与用户退出同一条
+// app.quit() 清理链（before-quit 清理 → will-quit 里 shutdownDiagEvents 清
+// run marker），被停的实例不再留下 app_prev_run_abnormal_exit。默认行为是
+// 立即死，清理链完全没机会跑。4 秒兜底：清理链卡住（比如某个 before-quit
+// 异步步骤悬挂）时强制退出；timer unref，正常退出不受它影响。
+// 复审修复：第二次 SIGTERM 立即快退（reason=sigterm_repeat）—— 安装器停旧
+// 对每个 pid 只发一次 SIGTERM（8 秒后升级 SIGKILL），重复 SIGTERM 只可能来
+// 自系统关停等外部来源；此时清理链没跑完也别等，快退日志带 reason 字段便
+// 于事后区分强退原因。
+let sigtermCount = 0
+process.on('SIGTERM', () => {
+  sigtermCount += 1
+  if (sigtermCount >= 2) {
+    mainLog.warn('SIGTERM received again, fast exit', { reason: 'sigterm_repeat' })
+    app.exit(0)
+    return
+  }
+  mainLog.info('SIGTERM received, quitting gracefully')
+  setTimeout(() => {
+    mainLog.warn('SIGTERM graceful quit did not settle within 4s, forcing exit', {
+      reason: 'sigterm_grace_timeout',
+    })
+    app.exit(0)
+  }, 4000).unref()
+  app.quit()
 })
 
 // Last-resort synchronous cleanup for initialization failures and forced exits.
