@@ -67,13 +67,30 @@
  *    all segments (plan §8 最易做错 #2),
  *  - releases exactly ONE merged message_end at finalize — content = every
  *    segment's text concatenated (plan: 正文＝各段相加), usage via mergeUsage
- *    (input/cacheRead/cacheWrite/totalTokens from the LAST segment, output and
- *    cost summed — plan §7 ruling ④), `sdkMessageId` from the last segment —
- *    followed by its pi_turn_anchor and the LAST held turn_end (the adapter's
- *    per-turn resets must still run before the next turn), all BEFORE
- *    polo_turn_end → agent_end (the order contract).
+ *    (input/cacheRead/cacheWrite/totalTokens from the LAST NON-ZERO segment,
+ *    output summed and cost ALWAYS present — plan §7 ruling ④ + review P3-2),
+ *    `sdkMessageId` from the last segment — followed by its pi_turn_anchor
+ *    and the LAST held turn_end (the adapter's per-turn resets must still run
+ *    before the next turn), all BEFORE polo_turn_end → agent_end (the order
+ *    contract).
+ *  - POO-480 review P1-1: a tool boundary inside the merge is a FLUSH point —
+ *    a captured segment carrying tool calls releases the accumulated text
+ *    immediately as an INTERMEDIATE message_end (stopReason 'toolUse'), so
+ *    the streamed text is closed on its own sub-turn id before the tool
+ *    events; the final text is still released at finalize (on the new
+ *    sub-turn id — nothing dangling, nothing duplicated).
+ *  - POO-480 review P1-2: a NON-overflow error during a merge never enters
+ *    the buffer (a merged error message_end would make the adapter swallow
+ *    the buffered text); it is held and released AFTER the merged body at
+ *    finalize — the written body lands, then the red card.
+ *  - POO-480 review P2-2: while auto-continue can add runs, EVERY run-final
+ *    turn_end is held; only the LAST one is released, at finalize, so the
+ *    recovery runs never rotate the adapter's sub-turn ids (the thinking-only
+ *    / empty-retry paths included).
  *  - an abort mid-continuation flushes the merged text the same way
- *    (outcome=aborted — the baseline「停止保留已写内容」), swallowing the rest.
+ *    (outcome=aborted — the baseline「停止保留已写内容」), swallowing the rest;
+ *    the abort/halt bail grants the SDK one bounded grace (P3-3) so the
+ *    aborted segment's partial text lands before the release.
  *
  * `polo_turn_status{phase:'continuing', reason, attempt}` goes out on the
  * FIRST continuation of the turn, whatever its kind (plan §3).
@@ -156,6 +173,17 @@ export interface MergedUsage {
 export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefined {
   if (usages.length === 0) return undefined;
   const last = usages[usages.length - 1]!;
+  // POO-480 review P3-2: `input` reads the LAST NON-ZERO segment. A trailing
+  // aborted/held segment reports input 0 (nothing was billed on it) — taking
+  // `last.input` blindly would zero the whole merged reply's input reading.
+  let lastNonZero = last;
+  for (let index = usages.length - 1; index >= 0; index--) {
+    const usage = usages[index]!;
+    if ((usage.input ?? 0) !== 0) {
+      lastNonZero = usage;
+      break;
+    }
+  }
   const sumCost = (pick: (cost: NonNullable<MergedUsage['cost']>) => number | undefined): number | undefined => {
     let total: number | undefined;
     for (const usage of usages) {
@@ -166,20 +194,22 @@ export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefi
     return total;
   };
   return {
-    input: last.input ?? 0,
+    input: lastNonZero.input ?? 0,
     cacheRead: last.cacheRead ?? 0,
     cacheWrite: last.cacheWrite ?? 0,
     totalTokens: last.totalTokens ?? 0,
     output: usages.reduce((acc, usage) => acc + (typeof usage.output === 'number' ? usage.output : 0), 0),
-    ...(usages.some(usage => usage.cost) ? {
-      cost: {
-        input: sumCost(cost => cost.input),
-        output: sumCost(cost => cost.output),
-        cacheRead: sumCost(cost => cost.cacheRead),
-        cacheWrite: sumCost(cost => cost.cacheWrite),
-        total: sumCost(cost => cost.total),
-      },
-    } : {}),
+    // POO-480 review P3-2: the cost structure is ALWAYS present — zero-valued
+    // when the segments carry none. The main-process adapter reads
+    // `lastUsage.cost.total` directly on agent_end; a merged message_end
+    // without `cost` used to make that read undefined.
+    cost: {
+      input: sumCost(cost => cost.input) ?? 0,
+      output: sumCost(cost => cost.output) ?? 0,
+      cacheRead: sumCost(cost => cost.cacheRead) ?? 0,
+      cacheWrite: sumCost(cost => cost.cacheWrite) ?? 0,
+      total: sumCost(cost => cost.total) ?? 0,
+    },
   };
 }
 
@@ -228,7 +258,14 @@ export interface TurnRuntime {
   onRequestIssued(): void;
   onProviderEvent(): void;
   onRequestEnd(): void;
-  onLimitChange(): void;
+  /**
+   * POO-480 review P3-1: the explicit cap moved. `'downgrade'` = the
+   * transparent ladder resend (counts toward `auto.limitDowngrades`);
+   * `'raise_fallback'` = a rejected RAISE fell back to the pre-raise value —
+   * the raise never took effect, so it is NOT a downgrade and must not
+   * inflate the downgrade count (unit 8 aggregates retries from it).
+   */
+  onLimitChange(kind?: 'downgrade' | 'raise_fallback'): void;
   /** Runs the whole turn loop; resolves once the turn is finalized. */
   run(): Promise<void>;
   /**
@@ -267,22 +304,29 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   const finalizedPromise = new Promise<void>(resolve => { finalizedResolve = resolve; });
   let heldAgentEnd: AgentSessionEvent | null = null;
   /**
-   * POO-479 unit 4 review: an overflow-SHAPED error message_end, held back
-   * from the main process until this turn's recovery verdict is known. The
-   * recovery (整理 → drop → continue) only runs AFTER the SDK fired this
-   * event, so forwarding it verbatim would draw the error red card for a turn
-   * the worker is about to recover silently — the baseline surfaced it first
-   * and hid nothing (TC-BASE-03: a successful recovery is invisible to the
-   * user). Hold gate = the overflow word list ONLY (the same list the state
-   * machine judges with, via isOverflowShaped); the finalized rule's window
-   * proximity half is decided in the loop. Released verbatim before the
-   * terminal on every non-success exit (recovery failed, abort, watchdog
-   * halt, no-recovery verdict — the red card then lands on the baseline error
-   * path); DISCARDED forever once the recovery resend is committed (an error
-   * the resent request itself produces repopulates the slot fresh and keeps
-   * its own red card).
+   * An assistant error message_end, held back from the main process until
+   * finalize releases it AFTER the merged text (the red card must not swallow
+   * the reply's text_complete). Two hold gates:
+   *  - OVERFLOW-SHAPED (POO-479 unit 4 review): held from ANY state until
+   *    this turn's recovery verdict is known. The recovery (整理 → drop →
+   *    continue) only runs AFTER the SDK fired this event, so forwarding it
+   *    verbatim would draw the error red card for a turn the worker is about
+   *    to recover silently — the baseline surfaced it first and hid nothing
+   *    (TC-BASE-03: a successful recovery is invisible to the user). Released
+   *    verbatim before the terminal on every non-success exit (recovery
+   *    failed, abort, watchdog halt, no-recovery verdict — the red card then
+   *    lands on the baseline error path); DISCARDED forever once the recovery
+   *    resend is committed (an error the resent request itself produces
+   *    repopulates the slot fresh and keeps its own red card).
+   *  - PLAIN (5xx/network/auth/billing) DURING A MERGE (POO-480 review P1-2):
+   *    outside a merge it passes through live (the baseline error path,
+   *    unchanged); inside one it must NOT go into the merge buffer — a merged
+   *    message_end with stopReason 'error' makes the adapter swallow the
+   *    buffered text (no text_complete → the already-written body never lands
+   *    in Polo's record and the streaming message runs forever). Held here,
+   *    so finalize puts out the merged body first, then the red card.
    */
-  let heldOverflowError: AgentSessionEvent | null = null;
+  let heldError: AgentSessionEvent | null = null;
   let abortRequested = false;
   let pendingFinalOutcome: TurnOutcome | null = null;
   let promptError: string | undefined;
@@ -305,11 +349,16 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   //  - pendingSegment: a run-final `length`+text assistant message_end held
   //    PROACTIVELY (a continuation candidate). Released verbatim-equivalent at
   //    finalize when no continuation follows; consumed into the buffer when
-  //    one commits. pendingTurnEnd is the run-final turn_end that followed it.
+  //    one commits.
   //  - mergeBuffer + merging: a TEXT continuation committed — every assistant
-  //    message_end of the continuation runs is captured here (text/usage/id),
-  //    every turn_end held (only the LAST one is ever forwarded — the
-  //    intermediate ones must not reset the adapter's messageSubTurnId).
+  //    message_end of the continuation runs is captured here (text/usage/id).
+  //    A captured segment carrying tool calls is a FLUSH point (P1-1): the
+  //    accumulated text goes out as an intermediate message_end and the
+  //    flushed segments move to flushedSegments (usage/count only).
+  //  - heldTurnEnds: EVERY run-final turn_end while auto-continue may add
+  //    runs (P2-2 — recovery runs and candidate runs alike); only the LAST is
+  //    forwarded, at finalize, so the adapter resets exactly once per
+  //    user-visible turn.
   //  - inRecovery: ANY continuation committed (text/thinking/empty) — the
   //    continuation runs' agent_start/turn_start and the reminder's custom
   //    message events are suppressed from the main process for the rest of
@@ -323,13 +372,24 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     rawMessage: Record<string, unknown>;
   }
   let pendingSegment: { event: AgentSessionEvent; message: Record<string, unknown> } | null = null;
-  let pendingTurnEnd: AgentSessionEvent | null = null;
   let mergeBuffer: MergedSegment[] = [];
+  /**
+   * POO-480 review P1-1: segments already flushed at a tool boundary (their
+   * text went out as an intermediate message_end; their usage/segment count
+   * still belongs to the turn's final merged usage).
+   */
+  let flushedSegments: MergedSegment[] = [];
   let heldTurnEnds: AgentSessionEvent[] = [];
   let merging = false;
   let inRecovery = false;
   /** plan §3: `continuing` is emitted on the FIRST continuation of the turn only. */
   let continuingSignaled = false;
+  /**
+   * POO-480 review P3-3: resolves the abort/halt flush grace the moment an
+   * assistant message_end lands in the merge buffer (the SDK's aborted
+   * segment arrived) — see waitForMergedFlushGrace.
+   */
+  let mergedFlushWaiter: (() => void) | null = null;
 
   const debug = (message: string): void => deps.debug(`[turn ${deps.turnId}] ${message}`);
 
@@ -388,28 +448,65 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   }
 
   /**
-   * Release the merged reply: ONE message_end whose text is every segment's
-   * concatenation and whose usage is mergeUsage's, + its pi_turn_anchor (the
+   * POO-480 review P1-1: a tool boundary INSIDE a merge is a flush point. A
+   * continuation segment that carries tool calls executes them live (the
+   * merge layer only holds message_end/turn_end/agent boundaries), so its
+   * preceding text must not stay dangling in the old streaming sub-turn:
+   * release the accumulated text NOW as an INTERMEDIATE message_end
+   * (stopReason 'toolUse' — the same shape a live text+toolCall assistant
+   * produces, so the adapter closes the streamed text with an
+   * isIntermediate text_complete on the SAME sub-turn id) and clear the
+   * buffer. The flushed segments stay counted (flushedSegments) for the
+   * final release's usage/segment count; the tool calls then run, and the
+   * run's remaining text is released at finalize on the new sub-turn id —
+   * nothing dangling, nothing duplicated.
+   */
+  function flushMergedTextAtToolBoundary(): void {
+    const text = mergeBuffer.map(segment => segment.text).join('');
+    if (text.length === 0) return; // nothing streamed — keep the segments for the final release
+    const last = mergeBuffer[mergeBuffer.length - 1]!;
+    const usage = mergeUsage(mergeBuffer.map(segment => segment.usage).filter((value): value is MergedUsage => !!value));
+    const message = {
+      ...last.rawMessage,
+      content: [{ type: 'text', text }],
+      stopReason: 'toolUse',
+      ...(usage ? { usage } : {}),
+    };
+    flushedSegments.push(...mergeBuffer);
+    mergeBuffer = [];
+    debug(`flushing merged text at a tool boundary: ${text.length} chars`);
+    deps.forwardEvent({
+      type: 'message_end',
+      ...(last.sdkMessageId ? { sdkMessageId: last.sdkMessageId } : {}),
+      message,
+    } as unknown as AgentSessionEvent);
+  }
+
+  /**
+   * Release the merged reply: ONE message_end whose text is the
+   * not-yet-flushed segments' concatenation and whose usage is mergeUsage's
+   * over EVERY segment (flushed + buffered), + its pi_turn_anchor (the
    * plain path emits one per assistant message_end from handleSessionEvent —
-   * the runtime owns it here because these events bypass that path), + the
-   * last held turn_end. All BEFORE polo_turn_end (the order contract).
+   * the runtime owns it here because these events bypass that path). All
+   * BEFORE polo_turn_end (the order contract); the LAST held turn_end goes
+   * out right after (finalize calls releaseHeldTurnEnds).
    */
   function releaseMergedReply(): void {
     if (pendingSegment) {
       captureSegment(pendingSegment.event, pendingSegment.message);
       pendingSegment = null;
-      pendingTurnEnd = null;
     }
     if (mergeBuffer.length === 0) return;
+    const segments = [...flushedSegments, ...mergeBuffer];
     const last = mergeBuffer[mergeBuffer.length - 1]!;
     const text = mergeBuffer.map(segment => segment.text).join('');
-    const usage = mergeUsage(mergeBuffer.map(segment => segment.usage).filter((value): value is MergedUsage => !!value));
+    const usage = mergeUsage(segments.map(segment => segment.usage).filter((value): value is MergedUsage => !!value));
     const message = {
       ...last.rawMessage,
       content: [{ type: 'text', text }],
       ...(usage ? { usage } : {}),
     };
-    debug(`releasing merged reply: ${mergeBuffer.length} segment(s), ${text.length} chars, stopReason=${last.stopReason}`);
+    debug(`releasing merged reply: ${segments.length} segment(s), ${text.length} chars, stopReason=${last.stopReason}`);
     deps.forwardEvent({
       type: 'message_end',
       ...(last.sdkMessageId ? { sdkMessageId: last.sdkMessageId } : {}),
@@ -428,15 +525,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         debug(`pi_turn_anchor after the merged reply failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    if (pendingTurnEnd) {
-      deps.forwardEvent(pendingTurnEnd);
-      pendingTurnEnd = null;
-    }
-    releaseHeldTurnEnds();
     // The merged-segment count on polo_turn_end.auto (diag): only a real
     // merge (>1) reports; single-segment turns stay 0 like plain turns.
-    if (mergeBuffer.length > 1) counters.segments = mergeBuffer.length;
+    if (segments.length > 1) counters.segments = segments.length;
     mergeBuffer = [];
+    flushedSegments = [];
     merging = false;
   }
 
@@ -467,8 +560,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       if (pendingSegment) {
         captureSegment(pendingSegment.event, pendingSegment.message);
         pendingSegment = null;
-        pendingTurnEnd = null;
       }
+      // The pre-continuation run boundaries are erased: the merge presents ONE
+      // turn, so the adapter's per-turn resets must not run mid-merge (only
+      // the LAST held turn_end is ever forwarded, at finalize).
+      heldTurnEnds = [];
       merging = true;
     } else if (recovery === 'thinking') {
       counters.thinkingRetries += 1;
@@ -490,6 +586,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       debug(`continuation sendCustomMessage failed: ${message}`);
+      // POO-480 review P3-4: the thinking raise is a ONE-request override set
+      // before the reminder went out. The reminder failed — no continuation
+      // request will consume it, and the turn ends in error here; an override
+      // left pending would silently raise the NEXT turn's first request.
+      deps.outputLimitPolicy?.setNextRequestMaxTokens(undefined);
       deps.emitError(message, 'prompt_error');
       finalize('error');
     }
@@ -547,6 +648,39 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     },
   }, clock, params) : noopWatchdogs;
 
+  /**
+   * POO-480 review P3-3: the abort/halt flush grace. The SDK's aborted
+   * message_end carries the in-flight segment's partial text; when the
+   * bounded abort/halt window fires BEFORE it lands, releasing the buffer
+   * as-is would emit a merged text SHORTER than what the renderer already
+   * streamed (the text_complete would erase streamed content). Keep
+   * capturing (the observe gate does) and give the SDK ONE bounded grace —
+   * the same drainDeadlineMs the abort window already uses — to deliver the
+   * aborted segment into the buffer; the wait resolves early the moment a
+   * capture lands (mergedFlushWaiter). Bounded either way: worst case the
+   * pre-fix behavior (release whatever is buffered).
+   */
+  function waitForMergedFlushGrace(): Promise<void> {
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        mergedFlushWaiter = null;
+        clock.clearTimeout(handle);
+        resolve();
+      };
+      mergedFlushWaiter = finish;
+      const handle = clock.setTimeout(finish, params.drainDeadlineMs);
+    });
+  }
+
+  /** The P3-3 grace applies whenever a merge is active and the turn is not settled. */
+  function awaitMergedFlushGrace(): Promise<void> | undefined {
+    if (finalized || !merging) return undefined;
+    return Promise.race([finalizedPromise, waitForMergedFlushGrace()]);
+  }
+
   function halt(outcome: TurnOutcome, why: string): void {
     if (finalized || abortRequested) return;
     debug(`watchdog: ${why} → ${outcome}`);
@@ -555,10 +689,21 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     // Secondary deadline (review I1): the watchdog's own session.abort() can
     // wedge — if the loop has not finalized through the abort's agent_end
     // within drainDeadlineMs, finalize DIRECTLY instead of waiting forever.
+    // P3-3: with a merge active, that direct finalize first grants the
+    // bounded flush grace so the aborted segment's partial text is in the
+    // buffer before the release.
     clock.clearTimeout(haltBailHandle);
     haltBailHandle = clock.setTimeout(() => {
       haltBailHandle = undefined;
-      if (!finalized) finalize(outcome);
+      if (finalized) return;
+      const grace = awaitMergedFlushGrace();
+      if (!grace) {
+        finalize(outcome);
+        return;
+      }
+      void grace.then(() => {
+        if (!finalized) finalize(outcome);
+      });
     }, params.drainDeadlineMs);
   }
 
@@ -589,7 +734,7 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     });
   }
 
-  /** The single exit: merged reply (+ held error) FIRST, then polo_turn_end, then the one final agent_end. */
+  /** The single exit: merged reply → the ONE turn boundary → (+ held error) → polo_turn_end → the one final agent_end. */
   function finalize(outcome: TurnOutcome): void {
     if (finalized) return;
     // POO-480 unit 6: release the merge layer BEFORE the terminal — one
@@ -600,15 +745,23 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     // arrives on polo_turn_end right after), and an error turn (the content
     // finalizes, then the red card below).
     releaseMergedReply();
-    // A held overflow error message_end still here at finalize time means the
-    // recovery did NOT complete (compaction failed, continue failed, abort,
-    // watchdog halt, or the finalized rule said no recovery): release it
-    // BEFORE polo_turn_end so the main process's error presentation (red
-    // card) rides this turn's baseline error path, in the same event order
-    // the pre-holding worker produced. Only a SUCCESSFUL recovery discards it.
-    const heldError = heldOverflowError;
-    heldOverflowError = null;
-    if (heldError) deps.forwardEvent(heldError);
+    // POO-480 review P2-2: exactly ONE turn boundary per user-visible turn,
+    // ALWAYS, even when releaseMergedReply had nothing buffered. While
+    // auto-continue can add runs, every run-final turn_end is held (observe);
+    // releasing the LAST one here keeps the adapter's per-turn resets on the
+    // user-visible boundary (recovery runs must not rotate the sub-turn ids
+    // mid-turn) and still resets everything before the next turn.
+    releaseHeldTurnEnds();
+    // A held error message_end still here at finalize time means its
+    // presentation is due (see heldError): release it BEFORE polo_turn_end so
+    // the main process's error presentation (red card) rides this turn's
+    // baseline error path, in the same event order the pre-holding worker
+    // produced — and AFTER the merged text (P1-2: the written body lands as a
+    // text_complete first, then the red card). Only a SUCCESSFUL overflow
+    // recovery discards the slot instead.
+    const error = heldError;
+    heldError = null;
+    if (error) deps.forwardEvent(error);
     finalized = true;
     if (haltBailHandle !== undefined) {
       clock.clearTimeout(haltBailHandle);
@@ -742,16 +895,37 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
           const truncatedId = lastToolCallId(msg as unknown as Record<string, unknown>);
           if (truncatedId) deps.toolTruncation?.recordTruncatedToolCallIds([truncatedId]);
         }
-        if (msg?.role === 'assistant'
-          && msg.stopReason === 'error'
-          && isOverflowShaped(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, msg.errorMessage)) {
-          heldOverflowError = event;
-          return false;
+        if (msg?.role === 'assistant' && msg.stopReason === 'error') {
+          if (isOverflowShaped(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, msg.errorMessage)) {
+            // Awaiting the recovery verdict (see heldError) — unchanged since
+            // POO-479 unit 4.
+            heldError = event;
+            return false;
+          }
+          if (merging) {
+            // POO-480 review P1-2: a PLAIN error (5xx/network/auth/billing)
+            // while a merge is active must NOT go into the merge buffer — a
+            // merged message_end with stopReason 'error' makes the adapter
+            // swallow the buffered text (no text_complete → the already-
+            // written body never lands in Polo's record and the streaming
+            // message runs forever). Hold it: finalize releases the merged
+            // body FIRST, then this error (the red card). Outside a merge the
+            // baseline live error path is unchanged below.
+            heldError = event;
+            return false;
+          }
         }
         // POO-480 unit 6 — the merge layer (see the header for the states).
         if (msg?.role === 'assistant') {
           if (merging) {
             captureSegment(event, msg as Record<string, unknown>);
+            // P3-3: a capture during the abort/halt flush grace resolves the
+            // wait early (the SDK's aborted segment landed).
+            mergedFlushWaiter?.();
+            // P1-1: a tool boundary inside the merge is a flush point — the
+            // accumulated text must not stay dangling in the old streaming
+            // sub-turn once the tool events start flowing.
+            if (hasToolCallBlock(msg as Record<string, unknown>)) flushMergedTextAtToolBoundary();
             return false;
           }
           if (TURN_RUNTIME_FLAGS.autoContinue
@@ -782,18 +956,16 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         // branch is handled above.
         return false;
       }
-      if (merging && event.type === 'turn_end') {
-        // Every turn boundary of the continuation runs is held; only the LAST
-        // one is forwarded at finalize (the adapter's per-turn resets must run
-        // before the next turn, but never mid-merge — that would rotate the
-        // adapter's messageSubTurnId and split the reply).
+      if (TURN_RUNTIME_FLAGS.autoContinue && event.type === 'turn_end') {
+        // POO-480 review P2-2: EVERY run-final turn boundary is held while
+        // auto-continue may add runs — the recovery runs' boundaries (text
+        // merge, thinking-only, empty-retry) and the candidate's boundary
+        // alike. Only the LAST one is forwarded, at finalize: the adapter's
+        // per-turn resets must run before the NEXT turn but never mid-turn
+        // (a mid-turn reset rotates the adapter's currentTurnId/sub-turn ids
+        // and left the recovery reply on a bogus `unknown__m0` id). The
+        // rollback flag keeps the unit 3 live flow (turn_ends pass through).
         heldTurnEnds.push(event);
-        return false;
-      }
-      if (pendingSegment && event.type === 'turn_end') {
-        // The run-final turn_end that followed the held segment: held so the
-        // adapter's messageSubTurnId survives until the merge decision.
-        pendingTurnEnd = event;
         return false;
       }
       return true;
@@ -810,7 +982,14 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     },
     onProviderEvent() { watchdogs.onProviderEvent(); },
     onRequestEnd() { watchdogs.onRequestEnd(); },
-    onLimitChange() { counters.limitDowngrades += 1; },
+    onLimitChange(kind) {
+      // POO-480 review P3-1: `auto.limitDowngrades` counts TRUE downgrades
+      // only. A rejected raise's fallback ('raise_fallback') means the raised
+      // value never took effect — counting it as a downgrade would overstate
+      // the ladder resends (unit 8 aggregates retries from this counter on
+      // the NEW definition: limitDowngrades = true downgrades only).
+      if (kind === 'downgrade') counters.limitDowngrades += 1;
+    },
 
     async run() {
       try {
@@ -905,7 +1084,7 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // error the resent request itself produces fires DURING
             // continue(), repopulates the hold slot fresh, and must survive
             // to finalize for its own red card.
-            heldOverflowError = null;
+            heldError = null;
             try {
               await deps.session.agent.continue();
             } catch (error) {
@@ -985,6 +1164,14 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         await Promise.race([finalizedPromise, timeoutGate]);
       } finally {
         clock.clearTimeout(timeoutHandle);
+      }
+      // POO-480 review P3-3: the bail fired before the turn settled. With a
+      // merge active, the in-flight segment's partial text is still only in
+      // the renderer — grant the bounded flush grace so the SDK's aborted
+      // message_end lands in the buffer before the one-shot release.
+      if (!finalized) {
+        const grace = awaitMergedFlushGrace();
+        if (grace) await grace;
       }
       if (!finalized) finalize('aborted');
       void aborting;

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
-import type { TurnClock } from './turn-state-machine.ts';
+import { realTurnClock, type TurnClock } from './turn-state-machine.ts';
 import { CONTINUE_REMINDER_TEXT, TURN_REMINDER_CUSTOM_TYPE } from './reminders.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './tool-truncation.ts';
 
@@ -44,7 +44,7 @@ interface ScriptedRun {
   reminder?: FakeMessage;
 }
 
-function scriptedSession(runs: ScriptedRun[], options: { holdContinuation?: boolean } = {}) {
+function scriptedSession(runs: ScriptedRun[], options: { holdContinuation?: boolean; abortDelayMs?: number } = {}) {
   const state = { messages: [] as AgentMessage[] };
   let subscriber: ((event: unknown) => void) | null = null;
   let runIndex = 0;
@@ -85,15 +85,21 @@ function scriptedSession(runs: ScriptedRun[], options: { holdContinuation?: bool
     },
     abort: async () => {
       // The SDK abort path: the in-flight run ends aborted; a held
-      // continuation is released so the turn can settle.
-      if (runIndex < runs.length) {
-        const run = runs[runIndex++]!;
-        emitRun({
-          ...run,
-          assistant: run.assistant.map(message => ({ ...message, stopReason: 'aborted' })),
-        });
-      }
-      releaseContinuation?.();
+      // continuation is released so the turn can settle. abortDelayMs models
+      // a SLOW SDK abort (the run settles long after session.abort() was
+      // called) for the P3-3 flush-grace test — real timers.
+      const settle = (): void => {
+        if (runIndex < runs.length) {
+          const run = runs[runIndex++]!;
+          emitRun({
+            ...run,
+            assistant: run.assistant.map(message => ({ ...message, stopReason: 'aborted' })),
+          });
+        }
+        releaseContinuation?.();
+      };
+      if (options.abortDelayMs !== undefined) setTimeout(settle, options.abortDelayMs);
+      else settle();
     },
     compact: async () => ({ message: 'summary' }),
     abortCompaction() { },
@@ -175,10 +181,27 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
     });
   });
 
-  it('one segment is a no-op; missing pieces fall back to zero; no cost fields → no cost object', () => {
+  it('P3-2: input reads the LAST NON-ZERO segment (a trailing aborted segment reports input 0)', () => {
+    const merged = mergeUsage([
+      { input: 150, output: 50, cacheRead: 10, cacheWrite: 0, totalTokens: 210, cost: { total: 0.01 } },
+      { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { total: 0 } },
+    ]);
+    expect(merged!.input).toBe(150);
+    // The non-input fields still read the last segment (per plan §7 ruling ④).
+    expect(merged!.cacheRead).toBe(0);
+    expect(merged!.output).toBe(53);
+  });
+
+  it('P3-2: the cost structure is ALWAYS present (zero-valued when no segment carries cost)', () => {
     expect(mergeUsage([])).toBeUndefined();
-    expect(mergeUsage([{ input: 10, output: 3 }])).toEqual({ input: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 0, output: 3 });
-    expect(mergeUsage([{}])).toEqual({ input: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, output: 0 });
+    expect(mergeUsage([{ input: 10, output: 3 }])).toEqual({
+      input: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 0, output: 3,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    expect(mergeUsage([{}])).toEqual({
+      input: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, output: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
   });
 });
 
@@ -198,7 +221,10 @@ describe('POO-480 unit 6 — the text continuation path (fake session, real runt
     expect(merged.message.stopReason).toBe('stop');
     expect(merged.sdkMessageId).toBe('seg-2');
     expect(merged.message.usage).toEqual({
-      input: 150, cacheRead: 12, cacheWrite: 3, totalTokens: 195, output: 80, cost: { total: 0.03 },
+      input: 150, cacheRead: 12, cacheWrite: 3, totalTokens: 195, output: 80,
+      // P3-2: cost is ALWAYS present — the segments' `total`s sum; the
+      // sub-fields neither segment reports come out zero.
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.03 },
     });
     // Its anchor follows immediately, then the LAST held turn_end.
     const anchor = events[events.indexOf(messageEnds[0]!) + 1] as { type: string; sdkMessageId: string; sdkTurnAnchor: string };
@@ -285,6 +311,131 @@ describe('POO-480 unit 6 — the text continuation path (fake session, real runt
     // Nothing after the terminal.
     const terminalIndex = events.findIndex(event => event.type === 'polo_turn_end');
     expect(events.slice(terminalIndex + 1).map(event => event.type)).toEqual(['agent_end']);
+  });
+
+  it('P1-1: a tool call inside the continuation run flushes the accumulated text as an intermediate message_end (nothing dangling, nothing duplicated)', async () => {
+    const { session } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'seg0 ', stopReason: 'length', id: 'seg-1', usage: { input: 100, output: 40, totalTokens: 140, cost: { total: 0.01 } } })] },
+      {
+        reminder: { role: 'custom' },
+        // The continuation run: commentary text + a tool call (the tool batch
+        // executes live), then the same run delivers the final text.
+        assistant: [
+          { role: 'assistant', content: [{ type: 'text', text: 't1 ' }, { type: 'toolCall', id: 'call-a', name: 'read', arguments: { path: 'a.txt' } }], stopReason: 'length', id: 'seg-2', usage: { input: 150, output: 30, totalTokens: 180, cost: { total: 0.02 } } },
+          assistantMessage({ text: 't2', stopReason: 'stop', id: 'seg-3', usage: { input: 180, output: 10, totalTokens: 190, cost: { total: 0.03 } } }),
+        ],
+      },
+    ]);
+    const { runtime, events } = harness(session);
+    await runtime.run();
+
+    // TWO assistant message_ends reach the main process: the tool-boundary
+    // flush (intermediate) and the final release. The flush carries the
+    // accumulated text under stopReason 'toolUse' — the same shape a live
+    // text+toolCall assistant produces, so the adapter closes the streamed
+    // sub-turn before the tool events.
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(2);
+    const flush = messageEnds[0]! as { message: FakeMessage };
+    expect(flush.message.stopReason).toBe('toolUse');
+    expect(flush.message.content).toEqual([{ type: 'text', text: 'seg0 t1 ' }]);
+    const final = messageEnds[1]! as { message: FakeMessage };
+    expect(final.message.stopReason).toBe('stop');
+    expect(final.message.content).toEqual([{ type: 'text', text: 't2' }]);
+    // The final usage covers EVERY segment (flushed + buffered) — P3-2 in
+    // effect: cost always present, input from the last non-zero segment.
+    expect(final.message.usage).toEqual({
+      input: 180, cacheRead: 0, cacheWrite: 0, totalTokens: 190, output: 80,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.06 },
+    });
+    // Order: flush → final → terminal; counters keep all three segments.
+    expect(events.indexOf(messageEnds[0]!)).toBeLessThan(events.indexOf(messageEnds[1]!));
+    expect(events.indexOf(messageEnds[1]!)).toBeLessThan(events.findIndex(event => event.type === 'polo_turn_end'));
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ continuations: 1, segments: 3 });
+  });
+
+  it('P1-2: a plain (non-overflow) error on the continuation segment keeps the written body, then the red card', async () => {
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'kept body ', stopReason: 'length', id: 'seg-1', usage: { input: 120, output: 40, totalTokens: 160 } })] },
+      { assistant: [assistantMessage({ stopReason: 'error', id: 'seg-2', errorMessage: 'HTTP 500: upstream exploded' })] },
+    ]);
+    const { runtime, events } = harness(session);
+    await runtime.run();
+
+    expect(reminders).toHaveLength(1);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'error' });
+    // The error message_end NEVER carries the buffered text (a merged error
+    // would make the adapter swallow it) — the body goes out as its own
+    // message_end first, the error verbatim after it, both before the
+    // terminal.
+    const errorEnd = events.find(event => event.type === 'message_end' && (event.message as FakeMessage | undefined)?.stopReason === 'error') as { message: FakeMessage } | undefined;
+    expect(errorEnd).toBeDefined();
+    expect(JSON.stringify(errorEnd!.message.content)).not.toContain('kept body');
+    const textEnds = assistantEndsOf(events).filter(event => (event.message as FakeMessage).stopReason !== 'error');
+    expect(textEnds).toHaveLength(1);
+    expect((textEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'kept body ' }]);
+    expect(events.indexOf(textEnds[0]!)).toBeLessThan(events.indexOf(errorEnd!));
+    expect(events.indexOf(errorEnd!)).toBeLessThan(events.findIndex(event => event.type === 'polo_turn_end'));
+  });
+
+  it('P2-2: thinking-only retry holds every run boundary — exactly ONE turn_end goes out, at finalize', async () => {
+    const { session } = scriptedSession([
+      { assistant: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'long reasoning' }], stopReason: 'length', id: 'seg-1' }] },
+      { reminder: { role: 'custom' }, assistant: [assistantMessage({ text: 'the answer', stopReason: 'stop', id: 'seg-2' })] },
+    ]);
+    const { runtime, events } = harness(session);
+    await runtime.run();
+
+    // The recovery runs' turn boundaries never reach the main process; the
+    // single turn_end is released at finalize (before polo_turn_end), so the
+    // adapter's sub-turn state survives into the recovery reply (the
+    // adapter-level continuity assertion lives in
+    // __tests__/turn-runtime.adapter-merge.test.ts).
+    const turnEnds = events.filter(event => event.type === 'turn_end');
+    expect(turnEnds).toHaveLength(1);
+    const turnEndIndex = events.findIndex(event => event.type === 'turn_end');
+    expect(turnEndIndex).toBeLessThan(events.findIndex(event => event.type === 'polo_turn_end'));
+    const turnStarts = events.filter(event => event.type === 'turn_start');
+    expect(turnStarts).toHaveLength(1); // the recovery run's turn_start stays suppressed
+  });
+
+  it('P3-3: a slow SDK abort still flushes the in-flight segment — the abort bail grants the bounded flush grace (real clock)', async () => {
+    // The SDK abort settles 150ms after session.abort() — AFTER the abort
+    // race's own window (drainDeadlineMs 100ms) has fired the bail, but
+    // INSIDE the bounded flush grace. The grace must keep capturing until
+    // the aborted segment lands, so the released text is never shorter than
+    // what the renderer already streamed.
+    const { session } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'kept', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 'partial tail', stopReason: 'length', id: 'seg-2' })] },
+    ], { holdContinuation: true, abortDelayMs: 150 });
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'grace-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: () => { },
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 100, compactionDeadlineMs: 300_000 },
+      clock: realTurnClock,
+      debug: () => { },
+    });
+    session.subscribe(event => {
+      if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+    });
+    const done = runtime.run();
+    await new Promise(resolve => setTimeout(resolve, 30)); // the loop reaches the parked continuation
+    await runtime.requestAbort();
+    await done;
+
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'keptpartial tail' }]);
   });
 
   it('autoContinue:false keeps the unit 3 live flow: no hold, no reminder, terminal incomplete', async () => {
