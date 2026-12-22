@@ -28,6 +28,7 @@ import {
   readDiagTail,
   resetDiagCoalesceStateForTests,
   startDiagRun,
+  TURN_TIMING_STOP_REASONS,
   writeDiagEvent,
   normalizeTurnTimingRecord,
   TURN_TIMING_VERSION,
@@ -2275,5 +2276,91 @@ describe('POO-437 turn_timing — the per-turn timing record family', () => {
     const [line] = readAllLines(filePath);
     expect(Object.keys(line!).sort()).not.toContain('message');
     expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+});
+
+describe('POO-479 unit 4 — turn_outcome / turn_no_motion_resend diag events and the widened stopReason enum', () => {
+  function validTurnTiming(): Record<string, unknown> {
+    return {
+      v: TURN_TIMING_VERSION,
+      appVersion: '0.88.0',
+      platform: 'darwin-arm64',
+      sessionKind: 'desktop',
+      billing: 'v2',
+      newSession: false,
+      modelFamily: 'deepseek',
+      stopReason: 'end_turn',
+      sendToAgentReadyMs: 120,
+      agentReadyToChatStartingMs: 80,
+      chatStartingToFirstActivityMs: 610,
+      chatStartingToFirstTextMs: 1400,
+      totalMs: 5200,
+      steps: 3,
+      retries: 0,
+      httpErrors: 0,
+    };
+  }
+
+  it('the stopReason enum grew to the 11-value worker terminal vocabulary — every value passes', () => {
+    expect(TURN_TIMING_STOP_REASONS).toEqual([
+      'end_turn', 'tool_use', 'aborted', 'error', 'unknown',
+      'output_limit', 'thinking_only', 'empty_response', 'stalled', 'no_response', 'compaction_failed',
+    ]);
+    for (const reason of TURN_TIMING_STOP_REASONS) {
+      expect(normalizeTurnTimingRecord({ ...validTurnTiming(), stopReason: reason })).not.toBeNull();
+    }
+    // The invented vocabulary stays rejected (fail closed, as before).
+    expect(normalizeTurnTimingRecord({ ...validTurnTiming(), stopReason: 'turn_incomplete' })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...validTurnTiming(), stopReason: 'context_overflow' })).toBeNull();
+  });
+
+  it('turn_outcome lands with outcome/reasons/counters only — free text is dropped', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'turn_outcome',
+      outcome: 'incomplete',
+      reasons: ['output_limit_text', 'compaction_failed_presend'],
+      continuations: 1,
+      thinkingRetries: 0,
+      emptyRetries: 0,
+      toolBlocks: 0,
+      limitDowngrades: 2,
+      overflowResends: 0,
+      compactions: 1,
+      segments: 0,
+      // Not whitelisted: reply text and turn correlation must never ride along.
+      message: 'the reply body',
+      turnId: 'pi-turn-3',
+    } as never);
+
+    const [record] = readAllLines(filePath);
+    expect(record!.event).toBe('turn_outcome');
+    expect(record!.outcome).toBe('incomplete');
+    expect(record!.reasons).toEqual(['output_limit_text', 'compaction_failed_presend']);
+    expect(record!.continuations).toBe(1);
+    expect(record!.limitDowngrades).toBe(2);
+    expect(record!.compactions).toBe(1);
+    expect(Object.keys(record!).sort()).not.toContain('message');
+    expect(Object.keys(record!).sort()).not.toContain('turnId');
+  });
+
+  it('turn_no_motion_resend lands with the machine id and attempt only — never the message text', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'turn_no_motion_resend',
+      messageId: 'msg-1770000000-abc123',
+      attempt: 1,
+      // Not whitelisted: the silent replay must leave no content trace.
+      message: 'please write the annual report',
+    } as never);
+
+    const [record] = readAllLines(filePath);
+    expect(record!.event).toBe('turn_no_motion_resend');
+    expect(record!.messageId).toBe('msg-1770000000-abc123');
+    expect(record!.attempt).toBe(1);
+    expect(Object.keys(record!).sort()).not.toContain('message');
+    expect(JSON.stringify(record)).not.toContain('annual report');
   });
 });

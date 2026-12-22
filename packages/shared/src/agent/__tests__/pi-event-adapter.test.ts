@@ -4,7 +4,7 @@
  * Tests the Pi SDK AgentEvent / AgentSessionEvent → Polo AIEvent conversion.
  * Each test provides mock Pi SDK event objects and verifies the AgentEvents produced.
  */
-import { describe, it, expect, beforeEach, afterEach, jest } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -1244,15 +1244,17 @@ describe('PiEventAdapter', () => {
   // ============================================================
 
   describe('session events', () => {
-    it('should emit status for compaction_start', () => {
+    it('should emit status for compaction_start (POO-479: statusType carries the phase)', () => {
       const events = collect(adapter.adaptEvent({
         type: 'compaction_start',
+        reason: 'manual', // Polo's chain always compacts explicitly — reason is ignored, statusType is the marker
       } as any));
 
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({
         type: 'status',
         message: 'Compacting context...',
+        statusType: 'compacting',
       });
     });
 
@@ -1295,38 +1297,27 @@ describe('PiEventAdapter', () => {
       expect(events).toHaveLength(0);
     });
 
-    it('should emit status for auto_retry_start', () => {
+    // POO-479 units 2-3 pinned the engine's autonomy OFF: the SDK can no
+    // longer schedule its own compact→continue retries, so auto_retry_* can
+    // never arrive (the old "Retrying…"/"Retry failed" UI copy is deleted
+    // with the overflow state machine). If one ever DID arrive it would be a
+    // pin violation — the adapter yields nothing for it and the default
+    // branch logs the unknown-event warn.
+    it('should emit nothing for auto_retry_start (engine autonomy pinned off)', () => {
       const events = collect(adapter.adaptEvent({
         type: 'auto_retry_start',
         attempt: 2,
         maxAttempts: 3,
       } as any));
 
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
-        type: 'status',
-        message: 'Retrying (attempt 2/3)...',
-      });
+      expect(events).toHaveLength(0);
     });
 
-    it('should emit error for failed auto_retry_end', () => {
+    it('should emit nothing for auto_retry_end (engine autonomy pinned off)', () => {
       const events = collect(adapter.adaptEvent({
         type: 'auto_retry_end',
         success: false,
         finalError: 'Max retries exceeded',
-      } as any));
-
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
-        type: 'error',
-        message: 'Retry failed: Max retries exceeded',
-      });
-    });
-
-    it('should emit nothing for successful auto_retry_end', () => {
-      const events = collect(adapter.adaptEvent({
-        type: 'auto_retry_end',
-        success: true,
       } as any));
 
       expect(events).toHaveLength(0);
@@ -1414,74 +1405,36 @@ describe('PiEventAdapter', () => {
   });
 
   // ============================================================
-  // Overflow recovery state machine
+  // POO-479 unit 4 — the worker turn contract
   // ============================================================
   //
-  // The Pi SDK's _checkCompaction fires _runAutoCompaction("overflow", true)
-  // on context_length_exceeded, then agent.continue() to retry. The recovered
-  // turn arrives AFTER the original agent_end. The adapter holds the queue
-  // open across this flow so the recovered response reaches the UI; if
-  // recovery fails or no compaction events arrive, the held error is
-  // surfaced and the queue terminates. See plans/fix-pi-gpt-compaction.md.
+  // The main-process overflow-recovery state machine and its three fallback
+  // timers are DELETED: the worker's turn runtime owns every turn (compaction,
+  // recovery, resend decisions) and always releases exactly one
+  // polo_turn_end → agent_end pair — the legacy FIFO/setup exits included.
+  // The adapter surfaces errors verbatim, maps the worker contract events and
+  // never holds the queue open (the queue completes on agent_end).
 
-  describe('overflow recovery', () => {
+  describe('turn contract (POO-479 unit 4)', () => {
     const overflowMessage = {
       role: 'assistant',
       stopReason: 'error',
       errorMessage: 'Your input exceeds the context window of this model. Please adjust your input and try again. (context_length_exceeded)',
     };
 
-    it('success path: holds queue open, surfaces recovered turn, completes once', () => {
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+    it('overflow-shaped error surfaces verbatim — no hold, no interception', () => {
+      const errEvents = collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
+      expect(errEvents).toHaveLength(1);
+      expect(errEvents[0]!.type).toMatch(/^(error|typed_error)$/);
+      expect(JSON.stringify(errEvents[0])).toContain('context_length_exceeded');
 
-      // 1. Overflow message_end — adapter swallows the error.
-      const errEvents = collect(adapter.adaptEvent({
-        type: 'message_end',
-        message: overflowMessage,
-      } as any));
-      expect(errEvents).toHaveLength(0);
-
-      // 2. Original agent_end — held, no complete yielded, queue stays open.
-      const heldAgentEnd = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      expect(heldAgentEnd).toHaveLength(0);
-      expect(adapter.shouldCompleteQueue(true)).toBe(false);
-
-      // 3. compaction_start — status surfaces.
-      const startEvents = collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
-      expect(startEvents).toMatchObject([{ type: 'status', message: 'Compacting context...' }]);
-
-      // 4. compaction_end success — info surfaces, still no complete.
-      const endEvents = collect(adapter.adaptEvent({
-        type: 'compaction_end',
-        result: { /* compaction result */ },
-        aborted: false,
-      } as any));
-      expect(endEvents).toMatchObject([{ type: 'info', message: 'Compacted context to fit within limits' }]);
-      expect(adapter.shouldCompleteQueue(false)).toBe(false);
-
-      // 5. Recovered text + final agent_end — text_complete + complete arrive.
-      const recoveredText = collect(adapter.adaptEvent({
-        type: 'message_end',
-        message: { role: 'assistant', stopReason: 'stop', content: 'Recovered answer' },
-      } as any));
-      expect(recoveredText).toMatchObject([{ type: 'text_complete', text: 'Recovered answer' }]);
-
-      const finalAgentEnd = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      expect(finalAgentEnd).toMatchObject([{ type: 'complete' }]);
-      expect(adapter.shouldCompleteQueue(true)).toBe(true);
-
-      // The original context_length_exceeded never reached the UI.
-      const allYields = [...errEvents, ...heldAgentEnd, ...startEvents, ...endEvents, ...recoveredText, ...finalAgentEnd];
-      const errorYields = allYields.filter(e => e.type === 'error' || e.type === 'typed_error');
-      expect(errorYields).toHaveLength(0);
+      // The following agent_end completes normally — nothing is held open.
+      const agentEndEvents = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
+      expect(agentEndEvents).toMatchObject([{ type: 'complete' }]);
     });
 
-    it('failure path: drains held overflow with friendly error + complete', () => {
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-
+    it('compaction_end failure surfaces the error and does NOT synthesize a complete', () => {
       collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-      collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
 
       const failureEvents = collect(adapter.adaptEvent({
         type: 'compaction_end',
@@ -1492,36 +1445,25 @@ describe('PiEventAdapter', () => {
 
       expect(failureEvents).toEqual([
         { type: 'error', message: 'Context compaction failed: Out of memory during summary' },
-        { type: 'complete' },
       ]);
-      // Queue should terminate even though the event wasn't agent_end.
-      expect(adapter.shouldCompleteQueue(false)).toBe(true);
-      // Only one terminal complete — subsequent calls return false.
-      expect(adapter.shouldCompleteQueue(false)).toBe(false);
+      // The worker's runtime owns the terminal — the queue closes on agent_end.
+      const agentEndEvents = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
+      expect(agentEndEvents).toMatchObject([{ type: 'complete' }]);
     });
 
-    it('skipped recovery: fallback timer drains held error after timeout', () => {
-      jest.useFakeTimers();
-      try {
-        const enqueued: any[] = [];
-        let completed = false;
-        adapter.setOverflowFallbackHandlers(
-          (event) => enqueued.push(event),
-          () => { completed = true; },
-        );
-
-        collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-        collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-        collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-
-        // No compaction events arrive. Advance past the 5 s fallback timeout.
-        jest.advanceTimersByTime(5_000);
-
-        expect(enqueued).toEqual([{ type: 'error', message: overflowMessage.errorMessage }]);
-        expect(completed).toBe(true);
-      } finally {
-        jest.useRealTimers();
-      }
+    it('neutral compaction_end (aborted or silent preparation failure) yields nothing', () => {
+      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
+      expect(collect(adapter.adaptEvent({
+        type: 'compaction_end',
+        result: undefined,
+        aborted: true,
+      } as any))).toHaveLength(0);
+      expect(collect(adapter.adaptEvent({
+        type: 'compaction_end',
+        result: undefined,
+        aborted: false,
+        // no errorMessage — SDK's no-model / auth-failure / no-preparation paths
+      } as any))).toHaveLength(0);
     });
 
     it('non-overflow regression: rate-limit error preserves existing behavior', () => {
@@ -1536,195 +1478,95 @@ describe('PiEventAdapter', () => {
         },
       } as any));
 
-      // Rate-limit yields a typed_error (not held) — overflow state stays 'none'
-      // so a subsequent agent_end completes the queue normally.
       expect(events).toHaveLength(1);
-      expect(events[0].type).toMatch(/^(error|typed_error)$/);
+      expect(events[0]!.type).toMatch(/^(error|typed_error)$/);
 
       const agentEndEvents = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
       expect(agentEndEvents).toMatchObject([{ type: 'complete' }]);
-      expect(adapter.shouldCompleteQueue(true)).toBe(true);
     });
 
-    it('SDK race signature: friendly message instead of raw stack', () => {
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-      collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-      collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
+    it('polo_turn_status admitted yields nothing (受理 has no visible line and is NOT a start sign)', () => {
+      const events = collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'admitted' } as any));
+      expect(events).toHaveLength(0);
+    });
 
+    it('polo_turn_status continuing maps to the continuing status', () => {
       const events = collect(adapter.adaptEvent({
-        type: 'compaction_end',
-        result: null,
-        aborted: false,
-        errorMessage: "Auto-compaction failed: undefined is not an object (evaluating 'this._autoCompactionAbortController.signal')",
+        type: 'polo_turn_status',
+        phase: 'continuing',
+        reason: 'output_limit_text',
+        attempt: 1,
       } as any));
-
-      expect(events).toEqual([
-        { type: 'error', message: 'Auto-compaction hit a transient error. Try /compact manually.' },
-        { type: 'complete' },
+      expect(events).toMatchObject([
+        { type: 'status', message: 'Continuing where it left off...', statusType: 'continuing' },
       ]);
-      // The raw `_autoCompactionAbortController.signal` text is not in any yield.
-      const allMessages = events.map((e: any) => e.message ?? '').join(' ');
-      expect(allMessages).not.toMatch(/_autoCompactionAbortController/);
-      expect(adapter.shouldCompleteQueue(false)).toBe(true);
     });
 
-    // POO-218: the SDK emits compaction_end with NO result and NO errorMessage
-    // when compaction is aborted or its preparation fails silently (no model,
-    // auth resolution failure, nothing compactable). Those paths never produce
-    // a recovered agent_end, so the adapter must drain the queue itself or the
-    // UI stays on the loading spinner forever.
-    it('neutral compaction_end (preparation failure): surfaces held overflow + completes', () => {
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-      collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-      collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
-
+    it('polo_turn_end maps to turn_outcome with counters and reasons', () => {
       const events = collect(adapter.adaptEvent({
-        type: 'compaction_end',
-        result: undefined,
-        aborted: false,
-        // no errorMessage — SDK's no-model / auth-failure / no-preparation paths
+        type: 'polo_turn_end',
+        outcome: 'incomplete',
+        auto: { continuations: 2, limitDowngrades: 1, compactions: 1 },
+        reasons: ['output_limit_text', 'compaction_failed_presend'],
       } as any));
-
-      expect(events).toEqual([
-        { type: 'error', message: overflowMessage.errorMessage },
-        { type: 'complete' },
-      ]);
-      expect(adapter.shouldCompleteQueue(false)).toBe(true);
-      expect(adapter.shouldCompleteQueue(false)).toBe(false);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toEqual({
+        type: 'turn_outcome',
+        outcome: 'incomplete',
+        auto: {
+          continuations: 2,
+          thinkingRetries: 0,
+          emptyRetries: 0,
+          toolBlocks: 0,
+          limitDowngrades: 1,
+          overflowResends: 0,
+          compactions: 1,
+          segments: 0,
+        },
+        reasons: ['output_limit_text', 'compaction_failed_presend'],
+      });
     });
 
-    it('neutral compaction_end (aborted): completes without a synthetic error', () => {
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-      collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-      collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
+    it('polo_turn_end without fields falls back to the error terminal with zero counters', () => {
+      const events = collect(adapter.adaptEvent({ type: 'polo_turn_end' } as any));
+      expect(events).toEqual([{
+        type: 'turn_outcome',
+        outcome: 'error',
+        auto: {
+          continuations: 0,
+          thinkingRetries: 0,
+          emptyRetries: 0,
+          toolBlocks: 0,
+          limitDowngrades: 0,
+          overflowResends: 0,
+          compactions: 0,
+          segments: 0,
+        },
+        reasons: [],
+      }]);
+    });
 
-      const events = collect(adapter.adaptEvent({
-        type: 'compaction_end',
-        result: undefined,
-        aborted: true,
+    it('the worker order contract holds through the adapter: polo_turn_end → agent_end → complete', () => {
+      const endEvents = collect(adapter.adaptEvent({
+        type: 'polo_turn_end',
+        outcome: 'error',
+        reasons: ['prompt_turn_rejected'],
       } as any));
-
-      // User-initiated stop already closes the queue on the abort path —
-      // don't stack a synthetic error on top of an intentional interrupt.
-      expect(events).toEqual([{ type: 'complete' }]);
-      expect(adapter.shouldCompleteQueue(false)).toBe(true);
-    });
-
-    it('recovery never starts: fallback drains after the continuation window', () => {
-      jest.useFakeTimers();
-      try {
-        const enqueued: any[] = [];
-        let completed = false;
-        adapter.setOverflowFallbackHandlers(
-          (event) => enqueued.push(event),
-          () => { completed = true; },
-        );
-
-        collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-        collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-        collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-        collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
-        collect(adapter.adaptEvent({
-          type: 'compaction_end',
-          result: { summary: 'compact' },
-          aborted: false,
-        } as any));
-
-        // Compaction succeeded; SDK's agent.continue() retry is swallowed —
-        // no turn_start ever arrives. Advance past the 30 s start window.
-        jest.advanceTimersByTime(30_000);
-
-        expect(enqueued).toHaveLength(1);
-        expect(enqueued[0].type).toBe('error');
-        expect(completed).toBe(true);
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-
-    it('recovery starts: turn_start cancels the continuation fallback, agent_end completes', () => {
-      jest.useFakeTimers();
-      try {
-        const enqueued: any[] = [];
-        let completed = false;
-        adapter.setOverflowFallbackHandlers(
-          (event) => enqueued.push(event),
-          () => { completed = true; },
-        );
-
-        collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-        collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-        collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-        collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
-        collect(adapter.adaptEvent({
-          type: 'compaction_end',
-          result: { summary: 'compact' },
-          aborted: false,
-        } as any));
-
-        // Recovered turn starts — the fallback must not fire later.
-        collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-        jest.advanceTimersByTime(60_000);
-        expect(enqueued).toHaveLength(0);
-        expect(completed).toBe(false);
-
-        const finalAgentEnd = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-        expect(finalAgentEnd).toMatchObject([{ type: 'complete' }]);
-        expect(adapter.shouldCompleteQueue(true)).toBe(true);
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-
-    it('compaction never reports back: ceiling drains the queue (330 s)', () => {
-      jest.useFakeTimers();
-      try {
-        const enqueued: any[] = [];
-        let completed = false;
-        adapter.setOverflowFallbackHandlers(
-          (event) => enqueued.push(event),
-          () => { completed = true; },
-        );
-
-        collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-        collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-        collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-        collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
-
-        // Legitimate slow compaction stays under the ceiling.
-        jest.advanceTimersByTime(300_000);
-        expect(completed).toBe(false);
-
-        // Past the ceiling with no compaction_end — drain.
-        jest.advanceTimersByTime(30_000);
-        expect(enqueued).toHaveLength(1);
-        expect(enqueued[0].type).toBe('error');
-        expect(completed).toBe(true);
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-
-    it('interrupted recovery leaves no residue: next turn completes normally', () => {
-      // Turn 1 gets stuck mid-recovery, then the abort path closes its queue
-      // without the adapter seeing a terminal event — the latched state must
-      // not suppress `complete` on the NEXT turn's agent_end (POO-218).
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-      collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
-      collect(adapter.adaptEvent({ type: 'agent_end' } as any));
-      collect(adapter.adaptEvent({ type: 'compaction_start' } as any));
-      // Queue force-closed by abort; state stays 'compacting'.
-
-      // Next turn: startTurn() must clear the stale state.
-      adapter.startTurn();
-      collect(adapter.adaptEvent({ type: 'turn_start' } as any));
-
       const agentEndEvents = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
+      expect(endEvents).toHaveLength(1);
       expect(agentEndEvents).toMatchObject([{ type: 'complete' }]);
-      expect(adapter.shouldCompleteQueue(true)).toBe(true);
+    });
+
+    it('polo_turn_* events never hit the unknown-event warn', () => {
+      const logWarn = spyOn((adapter as unknown as { log: { warn: (message: string, data?: unknown) => void } }).log, 'warn');
+      try {
+        collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'admitted' } as any));
+        collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'continuing' } as any));
+        collect(adapter.adaptEvent({ type: 'polo_turn_end', outcome: 'completed' } as any));
+        expect(logWarn).not.toHaveBeenCalled();
+      } finally {
+        logWarn.mockRestore();
+      }
     });
   });
 });
