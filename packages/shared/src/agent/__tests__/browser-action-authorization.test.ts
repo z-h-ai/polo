@@ -1549,6 +1549,23 @@ describe('Host browser authorization — POO-473 localSite forever level',()=>{
 		f.facts.name='生成'
 		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
 	})
+	test('a bare persistent answer without alwaysAllow writes no remember tier (审查 P2 闸收紧)',async()=>{
+		const f=localFixture();makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		// persistent alone is consumed (same semantics as the website path's
+		// persistent-only answer) but the FOREVER write additionally demands
+		// alwaysAllow === true — nothing lands in either remember tier.
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,persistent:true,actionDigest:req.actionDigest})).toBe(true)
+		await run;expect(f.effects).toBe(1)
+		expect(f.localSiteGrants.size).toBe(0)
+		expect(f.sessionGrants.size).toBe(0)
+		// The per-turn grant still covers later actions of the same turn —
+		// the tightened gate only narrows the long-lived write.
+		f.facts.name='生成'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+	})
 	test('a persistent answer on an always-ask local card is rejected without writing',async()=>{
 		const f=localFixture();makeLocal(f);f.facts.name='提交'
 		const run=f.auth.perform(['click','@e1'],f.dispatch)

@@ -204,7 +204,6 @@ test('the localSite forever host reads the store only for attended turns and val
   try {
     const store = createRememberedGrantsStore({ filePath: join(dir, 'remembered-grants.json') })
     const host = createLocalSiteForeverGrantHost({
-      sessionId: 's1',
       accountId: () => 'account-a',
       attended: () => true,
       store,
@@ -217,7 +216,7 @@ test('the localSite forever host reads the store only for attended turns and val
     expect(host.has(ORIGIN)).toBe(true)
     expect(host.has(OTHER_ORIGIN)).toBe(false)
     // A different account never inherits the grant.
-    const other = createLocalSiteForeverGrantHost({ sessionId: 's1', accountId: () => 'account-b', attended: () => true, store })
+    const other = createLocalSiteForeverGrantHost({ accountId: () => 'account-b', attended: () => true, store })
     expect(other.has(ORIGIN)).toBe(false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -228,14 +227,14 @@ test('the localSite forever host refuses unattended reads and invalid origins on
   try {
     const store = createRememberedGrantsStore({ filePath: join(dir, 'remembered-grants.json') })
     store.addLocalSiteGrant('account-a', ORIGIN)
-    const unattended = createLocalSiteForeverGrantHost({ sessionId: 's1', accountId: () => 'account-a', attended: () => false, store })
+    const unattended = createLocalSiteForeverGrantHost({ accountId: () => 'account-a', attended: () => false, store })
     // 无人值守不认记住的授权: a stored grant never frees an action.
     expect(unattended.has(ORIGIN)).toBe(false)
     // An unavailable trusted account answers false, never throws.
-    const brokenAccount = createLocalSiteForeverGrantHost({ sessionId: 's1', accountId: () => { throw new Error('no account') }, attended: () => true, store })
+    const brokenAccount = createLocalSiteForeverGrantHost({ accountId: () => { throw new Error('no account') }, attended: () => true, store })
     expect(brokenAccount.has(ORIGIN)).toBe(false)
     // The write path validates: a non-http(s) origin throws (the wiring logs it).
-    const host = createLocalSiteForeverGrantHost({ sessionId: 's1', accountId: () => 'account-a', attended: () => true, store })
+    const host = createLocalSiteForeverGrantHost({ accountId: () => 'account-a', attended: () => true, store })
     expect(() => host.add('file:///etc')).toThrow()
   } finally {
     rmSync(dir, { recursive: true, force: true })

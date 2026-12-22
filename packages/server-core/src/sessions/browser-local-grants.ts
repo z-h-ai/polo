@@ -181,7 +181,6 @@ export function createWebsiteGrantHints(deps: {
  * reported as written when it was not.
  */
 export function createLocalSiteForeverGrantHost(deps: {
-  sessionId: string
   /** The trusted account, resolved fresh per call; a throw answers false. */
   accountId: () => string
   /** Whether an interactive user is present (false = unattended). */

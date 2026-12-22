@@ -8880,7 +8880,6 @@ export class SessionManager implements ISessionManager {
           // guard (记住的授权无人值守不认); a rejected write is logged and the
           // grant never lies.
           localSiteForeverGrant: createLocalSiteForeverGrantHost({
-            sessionId: sid,
             accountId: () => browserScope().accountId,
             attended: () => !requiresInteractiveConfirmation(managed.activeTurnSource, managed.hidden),
             store: rememberedGrantsStore,

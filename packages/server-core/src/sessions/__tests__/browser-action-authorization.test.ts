@@ -80,7 +80,6 @@ function wiredFixture(targetName: string, turnSource: string | undefined = 'desk
 		// production host factory over the same temp store (account 'a', the
 		// unattended guard mirrors the confirm guard above).
 		localSiteForeverGrant: createLocalSiteForeverGrantHost({
-			sessionId: 's',
 			accountId: () => 'a',
 			attended: () => !requiresInteractiveConfirmation(turnSource, hidden),
 			store,

@@ -1068,6 +1068,13 @@ export class BrowserActionAuthorization {
         // model:grant:forever) at the tail — every EXTERNAL action is ruled by
         // the model first (review P1-1), and none of the earlier sources can
         // cover an external action (they all require kind 'local').
+        // 审计口径差异（POO-473 审查 P3，仅注释不改行为）：本机（local）路径
+        // 的优先级序是 covered 的判定序 —— forever_grant（本机长期档）>
+        // session_grant > turn_grant，最具体的覆盖先记账；网站（external 记住
+        // 授权）路径不走这套序，而是模型 grant 语义 —— externalModelGrantReason
+        // 由 websiteGrantLevel 决定（会话级更新、两级都在时 session 优先）。
+        // 两套口径并存是有意的：本机档位是同一张卡上的递进覆盖，网站档位是
+        // 「账号+网站+类别」的两个独立记住层。
         const grantReason: 'permission_mode' | 'forever_grant' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:other:allow-all' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : localForeverGranted ? 'forever_grant' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;
         const digest = browserActionDigest({ scope, parts, facts: digestFacts(facts), userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
@@ -1187,8 +1194,12 @@ export class BrowserActionAuthorization {
                     // (kind 'localSite', 账号+loopback origin) through the
                     // injected host. resolve() only accepted persistent on a
                     // card that offered it (clean local), so an always-ask card
-                    // can never reach this line.
-                    if (decision.persistent === true)
+                    // can never reach this line. The FOREVER write additionally
+                    // requires alwaysAllow === true — a bare persistent answer
+                    // (没有 alwaysAllow，非渲染端线形) must NOT write the
+                    // long-lived grant; same gate shape as the website path
+                    // above (its branch entry already demands alwaysAllow).
+                    if (decision.alwaysAllow === true && decision.persistent === true)
                         this.deps.localSiteForeverGrant?.add(loopbackPageOrigin(facts.url)!);
                 }
                 else if (recordableCard && decision.alwaysAllow === true) {
