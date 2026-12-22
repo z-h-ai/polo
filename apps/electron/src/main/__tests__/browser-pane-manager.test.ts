@@ -2378,13 +2378,17 @@ describe('POO-404 rule 13 (承接于 POO-477) + review P2-3: browser upload narr
       const foreignFile = join(foreign, 'other-app.dat')
       writeFileSync(foreignFile, 'x')
       expect(outsideBrowserUploadTmpStaging(realpathSync.native(foreignFile))).toBe(true)
-      // Every listed staging prefix passes the guard; tmpdir-root and other
-      // Polo-ish-but-unlisted names do not.
-      for (const prefix of ['polo-ai-transfer-x', join('polo-pc-upload-staging', 'batch'), 'polo-myapps-x']) {
+      // Every listed staging prefix passes the guard (dir-shaped and the
+      // clipboard FILE shape alike); tmpdir-root and other Polo-ish-but-
+      // unlisted names do not.
+      for (const prefix of ['polo-ai-transfer-x', join('polo-pc-upload-staging', 'batch'), 'polo-myapps-x', 'polo-app-pi-sess-x']) {
         expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, prefix, 'file.bin'))).toBe(false)
       }
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-aipboard-1730000000000.png'))).toBe(false)
       expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'random-download.bin'))).toBe(true)
       expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-unknown-1', 'f'))).toBe(true)
+      // The LLM subprocess private home stays OUTSIDE the allowance on purpose.
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-host-llm-x', '.config', 'cfg.json'))).toBe(true)
       // Paths OUTSIDE the temp directory are not this guard's concern (home/
       // workspace handling stays with the shared validator).
       expect(outsideBrowserUploadTmpStaging(join(homedir(), 'docs', 'report.txt'))).toBe(false)

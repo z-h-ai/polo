@@ -99,16 +99,24 @@ export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'u
  *                                       (server-core project-context/batch-staging)
  *   - polo-transcode-<random>/          image transcode output (main/platform)
  *   - polo-myapps-<random>/             genui app bundle staging (handlers/genui)
+ *   - polo-aipboard-<ts>.png            clipboard-image staging FILES directly
+ *                                       under tmpdir (shared utils/files)
+ *   - polo-app-pi-sess-<random>/        ephemeral app session dirs
+ *                                       (main app-sdk-session)
  * Entries are PATH PREFIXES, not directory names: mkdtemp templates carry a
- * random suffix, so the match is a literal startsWith against the canonical
- * temp root (trailing separators are part of the prefix where the staging
- * root is a fixed name).
+ * random suffix and the clipboard staging writes files (not dirs), so the
+ * match is a literal startsWith against the canonical temp root (trailing
+ * separators are part of the prefix where the staging root is a fixed name).
+ * Deliberately NOT listed: polo-host-llm- (the host LLM subprocess's PRIVATE
+ * HOME — config/credential-bearing, never an upload source).
  */
 const BROWSER_UPLOAD_TMP_STAGING_PREFIXES: readonly string[] = [
   'polo-ai-transfer-',
   'polo-pc-upload-staging/',
   'polo-transcode-',
   'polo-myapps-',
+  'polo-aipboard-',
+  'polo-app-pi-sess-',
 ]
 
 /**
