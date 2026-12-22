@@ -476,11 +476,26 @@ export function actionSeqOf(realPath: string): number {
  */
 export function hasUnpublishedLocalWrite(realPath: string, confirmedServerChecksum?: string | null): boolean {
   const entry = entries.get(realPath)
-  if (!entry?.project) return false
+  if (!entry?.project) {
+    // R4 G1 (H1-a): the sync entry is not attached yet — the editor host
+    // mounts a lazy chunk + two IPCs AFTER the tab's first recheck answers.
+    // 冷启动下磁盘上可能躺着未发布字节（重启前的 journal 还在途）：无落戳
+    // 的副本证明不了自己就是服务器已确认版本 → 保守判 dirty（宁弹三选一
+    // 不可静默换新覆盖）。调用方带来的已确认 checksum 仍可作证。
+    const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : null
+    return !confirmed
+  }
   if (entry.conflict || entry.incoming) return true // a decision owns the file
   if (entry.phase === 'failed') return true
   const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
-  if (writtenRev === null) return false
+  if (writtenRev === null) {
+    // R4 G1 (H1-b): the editor load (describe/readText) has not settled —
+    // lastWrittenRev unknown. Without a bind stamp this copy cannot prove it
+    // is the served version → dirty; 已落戳的副本不受影响（stamp 证明 bind
+    // 时磁盘字节即所下发版本，编辑器尚未就绪时磁盘不可能有更新的写入）。
+    const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum
+    return !confirmed
+  }
   if (entry.lastPublishedRev !== null && writtenRev !== entry.lastPublishedRev) return true
   if (entry.lastPublishedRev === null) {
     const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum

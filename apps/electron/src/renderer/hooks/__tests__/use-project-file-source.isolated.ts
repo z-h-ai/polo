@@ -343,6 +343,13 @@ describe('POO-304 U3: the bound flow — content first, the 60 s deduped recheck
   })
 
   it('a newer server version returns to the spinner, downloads and REBINDS', async () => {
+    // R4 G1: an unproven copy (no sync entry, no stamp) must NOT auto-rebind
+    // — the rebind choreography needs the legal shape: a bound copy whose
+    // stamp certifies it IS the served v3.
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'v3 bytes\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    projectFileSync.noteBoundCopyStamp(BOUND_PATH, { checksum: 'c'.repeat(64), version: 3 })
     assetQueue = [{ asset: { current: { version: 5 }, trashedAt: null } }]
     fetchQueue = [{ ...SAVED, path: '/tmp/project-folder/报表.md', version: 5 }]
     const tab = boundTab()
@@ -350,6 +357,8 @@ describe('POO-304 U3: the bound flow — content first, the 60 s deduped recheck
     await waitFor(() => expect(openFileCalls).toHaveLength(1))
     expect(openFileCalls[0]).toMatchObject({ sessionId: 'sess-1', path: SAVED.path, ref: { type: 'project-file', id: 'asset-1', version: 5 } })
     expect(screen.getByTestId('flags').getAttribute('data-current')).toBe('5')
+    registry.__resetForTests()
+    projectFileSync.__resetProjectFileSyncForTests()
   })
 
   it('a FAILED recheck keeps the content phase and raises the unverified notice (D5)', async () => {
@@ -447,6 +456,12 @@ describe('POO-450 U13: the version recheck gains includeEditLease + the dirty gu
     resetU13State()
     const clock = new ManualClock()
     setFileEditorClockForTests(clock)
+    // R4 G1: the rebind needs proof — a stamped copy whose disk bytes ARE the
+    // served v3 (without a stamp the recheck judges dirty, R4 H1).
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'v3 bytes\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    projectFileSync.noteBoundCopyStamp(BOUND_PATH, { checksum: 'c'.repeat(64), version: 3 })
     assetQueue = [{ asset: { current: { version: 4, checksumSha256: null }, revision: 61, trashedAt: null } }]
     fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
     await renderAndWaitPhase(boundTab(), 'ready')
@@ -588,6 +603,10 @@ describe('POO-450 review P1-9: the rebind re-reads the editor face; unpublished 
     resetU13State()
     registry.register(BOUND_PATH)
     registry.markLoaded(BOUND_PATH, { content: 'old-copy\n', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    // R4 G1: the rebind is legal only with the bind stamp proving this copy
+    // IS the served version (an unproven copy takes the three-option now).
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    projectFileSync.noteBoundCopyStamp(BOUND_PATH, { checksum: 'a'.repeat(64), version: 3 })
     expect(registry.getSnapshot(BOUND_PATH)?.contentRevision).toBe(0)
     assetQueue = [{ asset: { current: { version: 4, checksumSha256: null }, revision: 61, trashedAt: null } }]
     fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
@@ -704,6 +723,59 @@ describe('POO-450 F-B: 重启恢复页签的保守 dirty 判定 + bindLocalCopy 
     // exempted).
     expect(describeCalls).toBeGreaterThanOrEqual(1)
     expect(projectFileSync.confirmedServerChecksumOf(SAVED.path)).toBe(describeRev)
+    resetU13State()
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* POO-450 R4 G1: 复核先于编辑器就绪——不得静默换新覆盖本地字节            */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R4 G1: 复核先于挂载/加载 → dirty 三选一，绝不自动换新', () => {
+  it('H1-a 语义: 复核时 sync entry 未 attach（懒加载编辑器块还在路上）→ dirty 三选一，fetchCalls=0', async () => {
+    resetU13State()
+    // NO registry entry, NO sync entry, NO stamp — exactly what the first
+    // recheck sees on a cold start while the lazy editor chunk + two IPCs
+    // are still in flight. The disk may hold unpublished bytes the whole time.
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    // The verdict lands dirty: the incoming three-option owns the decision.
+    await waitFor(() => expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(4))
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.revision).toBe(61)
+    // The copy was never re-fetched over (fetchCalls=0 或被拦).
+    expect(fetchCalls).toHaveLength(0)
+    expect(openFileCalls).toHaveLength(0)
+    resetU13State()
+  })
+
+  it('H1-b 语义: sync entry 已挂但 lastWrittenRev 未定（加载在途）且无落戳 → dirty 三选一，fetchCalls=0', async () => {
+    resetU13State()
+    // The editor host has attached (hosted) but the load has not settled —
+    // the registry answers lastWrittenRev null and no bind stamp exists.
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    registry.register(BOUND_PATH)
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    await waitFor(() => expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(4))
+    expect(fetchCalls).toHaveLength(0)
+    expect(openFileCalls).toHaveLength(0)
+    resetU13State()
+  })
+
+  it('对照: 已落戳副本 + lastWrittenRev 未定 → 仍 clean 自动换新（落戳副本不受影响）', async () => {
+    resetU13State()
+    // A bind-stamped viewer copy whose editor load is still in flight: the
+    // stamp certifies the disk bytes ARE the served v3 — the auto-rebind path
+    // must stay open (the three-option would be a false alarm here).
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    registry.register(BOUND_PATH)
+    projectFileSync.noteBoundCopyStamp(BOUND_PATH, { checksum: 'c'.repeat(64), version: 3 })
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
+    fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    await waitFor(() => expect(fetchCalls).toHaveLength(1))
+    expect(openFileCalls).toHaveLength(1)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming ?? null).toBeNull()
     resetU13State()
   })
 })

@@ -877,3 +877,33 @@ describe('POO-450 F-B: 发布知识以服务端确认为准（复核确认制，
     // the version it confirmed, never for later local bytes.
   })
 })
+
+/* ------------------------------------------------------------------ */
+/* POO-450 R4 G1: 复核先于编辑器就绪的两个保守分支                       */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R4 G1: 编辑器未就绪的副本不得自动换新', () => {
+  it('sync entry 未 attach 且无已确认 checksum → dirty（H1-a）', () => {
+    // No entry at all — the tab recheck's first pass runs before the editor
+    // host attaches. Without a confirmed checksum the copy cannot prove its
+    // bytes are the served version → the conservative dirty verdict.
+    expect(hasUnpublishedLocalWrite(PATH, null)).toBe(true)
+    // A confirmed checksum the caller brings along still vouches for it.
+    expect(hasUnpublishedLocalWrite(PATH, REV1)).toBe(false)
+  })
+
+  it('sync entry 已挂但 lastWrittenRev 未定且无落戳 → dirty；已落戳 → clean（H1-b + 落戳对照）', () => {
+    // A load still in flight: a bare registry entry (no markLoaded) answers
+    // lastWrittenRev null — the beforeEach baseline would mask the branch.
+    registry.__resetForTests()
+    registry.register(PATH)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // runRecheck's discipline: the arg is `confirmedServerChecksumOf(path)`
+    // captured before the knowledge refresh — null while no stamp exists.
+    expect(hasUnpublishedLocalWrite(PATH, confirmedServerChecksumOf(PATH))).toBe(true)
+    // 已落戳的副本不受影响: the stamp certifies the disk bytes are the served
+    // version — the clean auto-rebind path stays open.
+    noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
+    expect(hasUnpublishedLocalWrite(PATH, confirmedServerChecksumOf(PATH))).toBe(false)
+  })
+})
