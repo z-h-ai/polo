@@ -3722,7 +3722,6 @@
   "settings.permissions.workspaceCustomizations": "Personalizaciones del Workspace",
   "settings.permissions.workspaceCustomizationsDesc": "Patrones a nivel de Workspace que amplían los valores predeterminados de la aplicación.",
   "settings.power.keepScreenAwake": "Evitar la suspensión mientras hay tareas",
-  "settings.power.keepScreenAwakeDesc": "Evita que la pantalla se apague mientras haya sesiones en ejecución.",
   "settings.power.title": "Energía",
   "settings.preferences.basicInfo": "Información básica",
   "settings.preferences.basicInfoDesc": "Ayuda a Polo AI a personalizar las respuestas para ti.",

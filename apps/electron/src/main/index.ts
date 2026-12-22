@@ -94,7 +94,7 @@ import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
 import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
 import { consumeInterruptedSessions, recordInterruptedSessions, writeLastFreshNotifications } from './interrupted-sessions'
-import { interceptQuitForRunningSessions, resetQuitConfirmation } from './quit-confirm'
+import { interceptQuitForRunningSessions, markQuitAutoConfirmed, resetQuitConfirmation } from './quit-confirm'
 import {
   addWorkspace,
   getWorkspaces,
@@ -561,6 +561,13 @@ if (!gotTheLock) {
         const win = windows[0].window
         if (win.isMinimized()) win.restore()
         win.focus()
+      } else {
+        // POO-469 B1: a cancelled quit-confirm can leave the app alive with
+        // zero windows (Windows/Linux last-window close was the trigger). A
+        // second launch attempt is the user asking for a visible app —
+        // rebuild the main window instead of silently doing nothing.
+        mainLog.info('[quit-confirm] second instance with no windows; recreating main window')
+        recreateMainWindowFromSavedState()
       }
     }
   })
@@ -1350,6 +1357,16 @@ app.whenReady().then(async () => {
         })
       })
 
+      // POO-469 m3: macOS system shutdown/reboot fires before-quit with the
+      // tasks still up — the confirmation dialog must not block the OS power
+      // off (it may be unanswerable while the UI is going down). 'shutdown'
+      // lands BEFORE that before-quit pass: flipping the one-shot marker here
+      // lets the gate through without prompting.
+      powerMonitor.on('shutdown', () => {
+        markQuitAutoConfirmed()
+        mainLog.info('[quit-confirm] system shutdown detected; quit confirmation bypassed')
+      })
+
       // -----------------------------------------------------------------------
       // Messaging Gateway — attach the WS publisher, init local workspaces,
       // install the fan-out event sink. The handle was created inside
@@ -1775,19 +1792,8 @@ app.whenReady().then(async () => {
 
   // macOS: Re-create window when dock icon is clicked
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0 && windowManager) {
-      // Open first workspace or last focused
-      const workspaces = getWorkspaces()
-      if (workspaces.length > 0) {
-        const savedState = loadWindowState()
-        const wsId = savedState?.lastFocusedWorkspaceId || workspaces[0].id
-        // Verify workspace still exists
-        if (workspaces.some(ws => ws.id === wsId)) {
-          windowManager.createWindow({ workspaceId: wsId })
-        } else {
-          windowManager.createWindow({ workspaceId: workspaces[0].id })
-        }
-      }
+    if (BrowserWindow.getAllWindows().length === 0) {
+      recreateMainWindowFromSavedState()
     }
   })
 })
@@ -1801,6 +1807,29 @@ app.on('window-all-closed', () => {
 })
 
 const beforeQuitCleanup = new BeforeQuitCleanupCoordinator()
+
+/**
+ * POO-469 B1: rebuild the main window from the saved window state (last
+ * focused workspace, else the first one). Shared by the macOS 'activate'
+ * handler and the quit-confirm zero-window recovery: on Windows/Linux the
+ * last-window close IS the quit request, so a cancelled quit-confirm leaves
+ * zero windows — without a rebuild the app lingers as a headless zombie.
+ * No-op when the window manager is not ready or no workspace exists.
+ */
+function recreateMainWindowFromSavedState(): void {
+  if (!windowManager) return
+  // Open first workspace or last focused
+  const workspaces = getWorkspaces()
+  if (workspaces.length === 0) return
+  const savedState = loadWindowState()
+  const wsId = savedState?.lastFocusedWorkspaceId || workspaces[0].id
+  // Verify workspace still exists
+  if (workspaces.some(ws => ws.id === wsId)) {
+    windowManager.createWindow({ workspaceId: wsId })
+  } else {
+    windowManager.createWindow({ workspaceId: workspaces[0].id })
+  }
+}
 
 /**
  * Capture the current multi-window state and persist it to disk.
@@ -1839,10 +1868,13 @@ app.on('before-quit', (event) => {
   // confirmed quit re-enters app.quit() with the one-shot flag set, and an
   // update install keeps electron-updater's own quit flow ungated.
   if (interceptQuitForRunningSessions({
-    getRunningSessionCount: () => sessionManager?.getActiveSessionsInfo().length ?? 0,
+    getRunningSessions: () => sessionManager?.getActiveSessionsInfo() ?? [],
     isUpdateInProgress: isUpdating,
     preventQuit: () => event.preventDefault(),
     quitNow: () => app.quit(),
+    platform: process.platform,
+    getWindowCount: () => BrowserWindow.getAllWindows().length,
+    recreateMainWindow: () => recreateMainWindowFromSavedState(),
     logger: {
       info: message => mainLog.info(message),
       error: (message, error) => mainLog.error(message, error),
@@ -1891,28 +1923,28 @@ app.on('before-quit', (event) => {
       )
       if (!canQuit) {
         windowManager?.setAppQuitting(false)
-        // POO-469: the quit did not happen — clear the quit-confirm one-shot
-        // flag so a later quit with running tasks confirms again.
-        resetQuitConfirmation()
         mainLog.error('Quit cancelled because local app runtimes were not fully stopped')
+        // POO-469 m1: the「重试退出」path keeps the quit-confirm one-shot flag
+        // (the user already confirmed THIS quit — the re-entered app.quit()
+        // must not pop the confirmation a second time). The flag resets only
+        // when the user picks「继续使用」below.
         handleQuitCancellation('local-app-runtime', {
           info: message => mainLog.info(message),
           error: (message, error) => mainLog.error(message, error),
-        })
+        }, undefined, () => resetQuitConfirmation())
         return false
       }
     }
 
     if (!await shutdownCliManagedBrokers()) {
       windowManager?.setAppQuitting(false)
-      // POO-469: the quit did not happen — clear the quit-confirm one-shot
-      // flag so a later quit with running tasks confirms again.
-      resetQuitConfirmation()
       mainLog.error('Quit cancelled because managed CLI runtimes were not fully stopped')
+      // POO-469 m1: see the local-app-runtime branch — keep the confirmation
+      // marker for the retry, reset it on「继续使用」.
       handleQuitCancellation('cli-managed-broker', {
         info: message => mainLog.info(message),
         error: (message, error) => mainLog.error(message, error),
-      })
+      }, undefined, () => resetQuitConfirmation())
       return false
     }
 
@@ -2011,6 +2043,11 @@ app.on('before-quit', (event) => {
     }
   }).catch((error) => {
     windowManager?.setAppQuitting(false)
+    // POO-469 m1/m5: the cleanup chain failed WITHOUT reaching the
+    // quit-cancelled dialog — no retry is in flight, so the next quit must
+    // confirm again (same「继续使用」semantics; the retry path above is the
+    // contrast case and keeps the marker).
+    resetQuitConfirmation()
     mainLog.error('Quit preparation failed:', error)
   })
 })

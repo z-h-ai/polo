@@ -25,7 +25,9 @@ import { mainLog } from './logger'
 export interface InterruptedSessionRecord {
   sessionId: string
   workspaceId: string
-  /** Quit-time wall clock (ms), informational — the marker message gets its own monotonic timestamp. */
+  /** Quit-time wall clock (ms) — m5④: authoritative for the backfilled marker
+   * message timestamp and the POO-467 bell seam `at` (the bell must show WHEN
+   * the app quit, not when the restart backfill ran). */
   at: number
 }
 

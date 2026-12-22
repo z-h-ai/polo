@@ -3740,7 +3740,6 @@
   "settings.permissions.workspaceCustomizations": "Dostosowania Workspace",
   "settings.permissions.workspaceCustomizationsDesc": "Wzorce na poziomie Workspace rozszerzające domyślne ustawienia aplikacji powyżej.",
   "settings.power.keepScreenAwake": "Zapobiegaj usypianiu podczas zadań",
-  "settings.power.keepScreenAwakeDesc": "Zapobiegaj wyłączaniu ekranu podczas trwania sesji.",
   "settings.power.title": "Zasilanie",
   "settings.preferences.basicInfo": "Podstawowe informacje",
   "settings.preferences.basicInfoDesc": "Pomóż Polo AI personalizować odpowiedzi dla ciebie.",

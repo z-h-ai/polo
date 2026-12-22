@@ -661,7 +661,8 @@ export function getKeepAwakeWhileRunning(): boolean {
 }
 
 /**
- * Set whether screen should stay awake while sessions are running.
+ * Set whether the machine should stay awake while sessions are running
+ * (POO-469: prevent-app-suspension tier — the display may still turn off).
  */
 export function setKeepAwakeWhileRunning(enabled: boolean): void {
   updateStoredConfig(config => {

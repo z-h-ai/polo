@@ -3720,7 +3720,6 @@
   "settings.permissions.workspaceCustomizations": "Workspace Customizations",
   "settings.permissions.workspaceCustomizationsDesc": "Workspace-level patterns that extend the app defaults above.",
   "settings.power.keepScreenAwake": "Prevent sleep while tasks run",
-  "settings.power.keepScreenAwakeDesc": "Prevent the screen from turning off while sessions are running.",
   "settings.power.title": "Power",
   "settings.preferences.basicInfo": "Basic Info",
   "settings.preferences.basicInfoDesc": "Help Polo AI personalize responses to you.",

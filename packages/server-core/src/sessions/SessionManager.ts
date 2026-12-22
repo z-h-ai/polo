@@ -5441,13 +5441,18 @@ export class SessionManager implements ISessionManager {
    * marker in cancelProcessing, but with the app-quit reason so the transcript
    * renders the 「让它接着做」 affordance). Sessions that vanished (workspace
    * removed, session deleted) or whose history is unreadable are skipped.
+   * Sessions whose restore re-armed queued messages or the answer→resume are
+   * skipped too (m2): their work will still run after the restart.
    *
    * Deliberately does NOT touch the unread state machine — the bell「没跑成」
    * consumption is POO-467's; the caller feeds the returned metadata (message
    * id / timestamp / localized summary) into its own seam.
    *
-   * Returns one entry per session that actually received a marker (idempotent:
-   * a session already carrying an app-quit marker is not marked twice).
+   * Returns one entry per session that actually received a marker (idempotent,
+   * M1: a session whose LAST message is already an app-quit marker is not
+   * marked twice — an older marker mid-history with fresh turns after it does
+   * not suppress a new marker). The returned `at` carries the record's
+   * quit-time clock (m5④), not the restart time.
    */
   async markSessionsInterruptedByAppQuit(
     entries: ReadonlyArray<{ sessionId: string; workspaceId: string; at?: number }>,
@@ -5476,21 +5481,42 @@ export class SessionManager implements ISessionManager {
         sessionLog.error(`[interrupted-sessions] skip ${entry.sessionId}: history unreadable (messagesLoadFailed)`)
         continue
       }
-      // Idempotency guard: a duplicated record (or a crash between mark and
-      // record-file delete) must never stack a second app-quit marker.
-      const alreadyMarked = managed.messages.some(
-        m => m.statusType === 'response_interrupted' && m.interruptReason === 'app-quit',
-      )
-      if (alreadyMarked) {
-        sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: app-quit marker already present`)
+      // POO-469 m2: a session whose restore re-armed QUEUED messages or the
+      // answer→resume still has work that will run after the restart — the
+      // 「上次没跑完」marker would lie (and the resumed turn plus a manual
+      // 「让它接着做」could double-send). The queue/resume re-arm happens
+      // inside the lazy load above, synchronously before it returns, so this
+      // check is deterministic (it always observes the re-arm).
+      if (managed.messageQueue.length > 0 || managed.pendingAgentResume !== undefined) {
+        sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: restored queue/resume will still run`)
         continue
       }
+      // Idempotency guard (M1) — TAIL ONLY: a duplicated record (or a crash
+      // between mark and record-file delete) must never stack a second
+      // app-quit marker, but that only holds while the marker is still the
+      // LAST message. An OLDER marker mid-history (the user kept chatting
+      // after a previous app-quit backfill) must not swallow a fresh
+      // interruption: the new quit killed a different turn and its marker
+      // belongs after the newer turns.
+      const lastMessage = managed.messages[managed.messages.length - 1]
+      const alreadyMarked = lastMessage?.statusType === 'response_interrupted'
+        && lastMessage?.interruptReason === 'app-quit'
+      if (alreadyMarked) {
+        sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: app-quit marker already present at the tail`)
+        continue
+      }
+      // POO-469 m5④: the record's quit-time clock is authoritative for this
+      // marker — the chat row and the POO-467 bell seam must reflect WHEN the
+      // app quit, not when this restart backfill ran. Falls back to the
+      // monotonic clock when a record predates the `at` field or carries a
+      // non-positive one.
+      const interruptedAt = entry.at && entry.at > 0 ? entry.at : this.monotonic()
       const interruptedMessage: Message = {
         id: generateMessageId(),
         role: 'info',
         // R-AT: localized — this content renders verbatim in the chat transcript
         content: i18n.t('chat.appQuitInterrupted'),
-        timestamp: this.monotonic(),
+        timestamp: interruptedAt,
         // R-AT: typed marker — the transcript renders the「让它接着做」affordance
         // on this marker (ChatDisplay info branch, app-quit reason), never on
         // plain info rows.
