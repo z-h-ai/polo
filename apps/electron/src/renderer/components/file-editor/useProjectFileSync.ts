@@ -570,12 +570,15 @@ export function actionSeqOf(realPath: string): number {
 export interface UnpublishedWriteJudgment {
   /**
    * R5 H1-b: false = THIS tab's face cannot host an editor mount (html 只读
-   * 预览/源码视图、无法预览 face、旧 office 转换 face、不支持图片 face、
-   * >100MB 未过预览闸 — ProjectFileViewer 的无 FileEditorMount 分支或页签
-   * 的 TooLargeFace)。这些面全部不可编辑 ⇒ 不可能有未发布本地字节 ⇒ 豁免
-   * 保守分支（维持原「首复核 clean 自动换新」）。仅在调用方能确定性判定
-   * 不可编辑时传 false——宁可少豁免（传 undefined 走保守）不可错豁免；
-   * 运行时才知道的形态（图片转码失败 imageUnsupported）不豁免。
+   * 预览/源码视图、无法预览 face、旧 office 转换 face、>100MB 未过预览闸 —
+   * ProjectFileViewer 的无 FileEditorMount 分支或页签的 TooLargeFace)。
+   * 这些面全部不可编辑 ⇒ 不可能有未发布本地字节 ⇒ 豁免保守分支（维持原
+   * 「首复核 clean 自动换新」）。仅在调用方能确定性判定不可编辑时传
+   * false——宁可少豁免（传 undefined 走保守）不可错豁免；图片 face 与
+   * 运行时才知道的形态（图片转码失败 imageUnsupported）不豁免：谓词看不
+   * 到运行时形态，它们走主分支宁弹设计（R7 复审更正——旧注释把「不支持
+   * 图片」列进豁免面，与 ProjectFileViewer 给图片挂完整编辑面的事实相反；
+   * office docx/xlsx/pptx 同理挂载可编辑面，不豁免）。
    */
   hostFaceEditable?: boolean
 }

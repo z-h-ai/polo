@@ -888,4 +888,66 @@ describe('POO-450 R4 G1: 复核先于挂载/加载 → dirty 三选一，绝不�
       resetU13State()
     }
   })
+
+  // R7 H1-b 修正: the OFFICE formats (docx/xlsx/pptx) mount the FULL editing
+  // face (ProjectFileViewer → officePreviewKind → FileEditorMount), so they
+  // are NOT exempt — the first recheck with no bind stamp must raise the
+  // conservative CARD, never silently auto-rebind over unpublished office
+  // bytes (探针 r7a: the classifyFile-only predicate fetched over them).
+  for (const ext of ['docx', 'xlsx', 'pptx']) {
+    it(`R7 H1-b 修正（hook 层）: ${ext} 页签（FileEditorMount 可编辑面）无落戳 entry → 首复核保守 dirty 三选一，绝不静默换新`, async () => {
+      resetU13State()
+      const OFFICE_PATH = `/tmp/project-folder/report.${ext}`
+      const v4 = { asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }
+      assetQueue = [v4]
+      // No fetchQueue answer: a fetch here would be the silent overwrite.
+      const tab = boundTab({ url: OFFICE_PATH, title: `report.${ext}` })
+      const view = render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+      try {
+        await waitFor(() => expect(projectFileSync.getSnapshot(OFFICE_PATH)?.incoming?.version).toBe(4))
+        expect(fetchCalls).toHaveLength(0)
+        expect(openFileCalls).toHaveLength(0)
+      } finally {
+        view.unmount()
+        resetU13State()
+      }
+    })
+  }
+
+  it('R7 H1-b 对照（hook 层）: pdf/png 页签（可预览+挂载面）同样保守 dirty；doc/zip（host-less 面）首复核 clean 自动换新', async () => {
+    // pdf / png: the viewer mounts WITH an editor face — not exempt (宁弹设
+    // 计); the recheck raises the card instead of overwriting.
+    const v4 = { asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }
+    for (const ext of ['pdf', 'png']) {
+      resetU13State()
+      const PATH = `/tmp/project-folder/report.${ext}`
+      assetQueue = [v4]
+      const tab = boundTab({ url: PATH, title: `report.${ext}` })
+      const view = render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+      try {
+        await waitFor(() => expect(projectFileSync.getSnapshot(PATH)?.incoming?.version).toBe(4))
+        expect(fetchCalls).toHaveLength(0)
+      } finally {
+        view.unmount()
+        resetU13State()
+      }
+    }
+    // doc (legacy office convert face) / zip (unpreviewable face): host-less,
+    // nothing editable → exempt, the original auto-rebind stays.
+    for (const ext of ['doc', 'zip']) {
+      resetU13State()
+      const PATH = `/tmp/project-folder/report.${ext}`
+      assetQueue = [v4]
+      fetchQueue = [{ path: PATH, version: 4, name: `report.${ext}`, reused: false }]
+      const tab = boundTab({ url: PATH, title: `report.${ext}` })
+      const view = render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+      try {
+        await waitFor(() => expect(fetchCalls).toHaveLength(1))
+        expect(projectFileSync.getSnapshot(PATH)?.incoming ?? null).toBeNull()
+      } finally {
+        view.unmount()
+        resetU13State()
+      }
+    }
+  })
 })

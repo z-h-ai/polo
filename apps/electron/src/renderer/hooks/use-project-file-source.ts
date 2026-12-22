@@ -180,6 +180,14 @@ function projectFileFaceHasEditableEditor(tab: BrowserAreaTabInfo): boolean {
   if (/\.html?$/i.test(path)) return false
   if (legacyOfficeKind(path)) return false
   if (typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES) return false
+  // R7 H1-b 修正: the NEW office formats (.docx/.xlsx/.pptx) mount the FULL
+  // editing face (ProjectFileViewer dispatches them through officePreviewKind
+  // into FileEditorMount + OfficeDocumentView) — but classifyFile does NOT
+  // know them (EXTERNAL_EXTENSIONS → cannot-preview). Judging them by
+  // classifyFile wrongly exempted the face and the first recheck silently
+  // auto-rebound OVER unpublished office bytes (探针 r7a). The predicate must
+  // agree with the viewer's dispatch: an office face is editable.
+  if (/\.(docx|xlsx|pptx)$/i.test(path)) return true
   const classification = classifyFile(path)
   return Boolean(classification.canPreview && classification.type)
 }
@@ -497,9 +505,12 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       // failing publish, a pending journal entry) — a re-fetch would
       // silently overwrite those bytes. Only a truly clean copy auto-rebinds.
       // R5 H1-b: the face classification rides along — a host-less face
-      // (html/无法预览/旧 office/不支持图片/>100MB) is exempt from the
-      // conservative branch (维持原首复核换新), every other face stays
-      // conservative while the entry's provenance is unproven (R5 H1-a).
+      // (html/无法预览/旧 office/>100MB) is exempt from the conservative
+      // branch (维持原首复核换新). 图片与运行时形态不豁免：谓词只看扩展名，
+      // 看不到运行时形态——图片 face 与运行时才知道的形态（转码失败等）走
+      // 保守主分支，宁弹三选一不可静默覆盖（宁弹设计）；every other face
+      // stays conservative while the entry's provenance is unproven
+      // (R5 H1-a).
       const dirty = fileEditorRegistry.hasUnwrittenChanges(
         fileEditorRegistry.getWrittenBaseline(boundPath)?.content ?? null,
         fileEditorRegistry.getPendingContent(boundPath),
