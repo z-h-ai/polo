@@ -707,3 +707,60 @@ describe('POO-450 review R3 (D6): 租约身份跨重挂载存活——切页签�
     expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
   })
 })
+
+/* ------------------------------------------------------------------ */
+/* POO-450 review R4 G3: release 的网络失败形态不清身份                  */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 review R4 G3: release 网络失败形态保留残留身份', () => {
+  /** The dto shape OUR acquire answered with — the residual marker that
+   * stays live server-side for its TTL when a release never settled. */
+  const OWN_ACQUIRED = LEASE(new Date(300_000).toISOString())
+
+  it('release 应答 {status:"unavailable",reason:"network"}（生产降级形态，从不 throw）→ 身份保留 → 重挂载读回自己标记保持 idle 且可自愈', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    // The acquire answers held; the release's transport loss rides the
+    // service's downgrade map as an unavailable/network RESOLUTION.
+    calls.answers = [leaseFor(300_000), { status: 'unavailable', reason: 'network' }]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    // Clean leave → release fires; the answer says nothing about the marker.
+    await act(async () => { cleanup() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'release'])
+
+    // Remount (tab switch back): the server still answers OUR marker — the
+    // surviving identity must mask it (no D6 自锁 with our own name).
+    installElectronApi(calls, { assetEditLease: OWN_ACQUIRED })
+    await renderLease(SCOPE, { dirty: () => false })
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.state.holderName).toBeNull()
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+    // The self-healing path survives: resuming to type re-acquires cleanly.
+    calls.answers = [leaseFor(900_000)]
+    await act(async () => { captured?.noteInteraction() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    expect(captured?.state.interruptedHolderName).toBeNull()
+  })
+
+  it('对照: 确认 release {released:true} → 身份清除，重挂载读回 dto 照常出「正在编辑」横幅', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000), { released: true }]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    await act(async () => { cleanup() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'release'])
+    // The marker is gone server-side — a read-back dto is a genuine other
+    // lease again (the banner must not be masked by a stale identity).
+    installElectronApi(calls, { assetEditLease: OWN_ACQUIRED })
+    await renderLease(SCOPE, { dirty: () => false })
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('阿珍')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
+  })
+})

@@ -426,15 +426,23 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
     const api = leaseBridge()
     if (!currentScope || !api) return
     try {
-      await api.pcEditLease({ ...currentScope, op: 'release' })
-      // Confirmed release: the marker is gone server-side — the residual
-      // identity must not outlive it. A LOST release (throw above) keeps the
-      // record: the marker may still be alive, and a remount must still
-      // recognize it (it expires on its own either way).
+      const result = await api.pcEditLease({ ...currentScope, op: 'release' })
+      // R4 G3 (H3): only a SETTLED release answer clears the residual
+      // identity. The production failure shape RESOLVES as
+      // { status: 'unavailable', reason: 'network' } — the pc service's
+      // downgrade map rides the return value and never throws for a
+      // transport loss — and the marker may still be alive server-side, so
+      // a remount must still recognize it as ours (it expires on its own).
+      // A release-shaped answer settles the marker either way:
+      // released:true means gone; released:false means someone else took it
+      // (pc_edit_lease_held) — both leave nothing of ours to recognize.
+      if ('status' in result) return
       const scopeKey = leaseIdentity.scopeKeyOf(currentScope)
       if (scopeKey) leaseIdentity.clearHeldLeaseIdentity(scopeKey)
     } catch {
-      // Idempotent server-side; a lost release expires on its own.
+      // A LOST release (transport throw) keeps the record: the marker may
+      // still be alive, and a remount must still recognize it (it expires
+      // on its own either way).
     }
   }, [stopRenewTimer])
 
