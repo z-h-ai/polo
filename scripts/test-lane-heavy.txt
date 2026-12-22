@@ -7,6 +7,8 @@ packages/pi-agent-server/src/__tests__/host-production-bundle.test.ts
 packages/pi-agent-server/src/__tests__/host-bootstrap.test.ts
 # POO-479 unit 3 — real worker-subprocess loopback (15 个子进程 spawn，文件 ~30s)
 packages/pi-agent-server/src/__tests__/turn-runtime.wire.test.ts
+# POO-480 review — 480 场景过真实 PiEventAdapter（4 个子进程 spawn，wire 同形态夹具）
+packages/pi-agent-server/src/__tests__/turn-runtime.adapter-merge.test.ts
 packages/server-core/src/sessions/project-model-context.acceptance.test.ts
 packages/server-core/src/sessions/request-user-input-acceptance.test.ts
 packages/server-core/src/runtime/__tests__/canonical-skill-turns.test.ts

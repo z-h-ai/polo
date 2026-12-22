@@ -172,8 +172,14 @@ export interface OutputLimitHooks {
     maxTokens: number | undefined;
     outcome: 'done' | 'error' | 'aborted' | 'no_terminal';
   }): void;
-  /** The explicit cap moved (downgrade resend; unit 7 adds the raise case). */
-  onLimitChange?(info: { kind: 'downgrade'; from: number; to: number; model: string }): void;
+  /**
+   * The explicit cap moved. `'downgrade'` = the transparent ladder resend;
+   * `'raise_fallback'` (POO-480 review P3-1) = a rejected RAISE fell back to
+   * the pre-raise value — the raised cap never took effect, so it is NOT a
+   * downgrade: `auto.limitDowngrades` (and unit 8's retries aggregate on the
+   * new definition) counts true downgrades only.
+   */
+  onLimitChange?(info: { kind: 'downgrade' | 'raise_fallback'; from: number; to: number; model: string }): void;
 }
 
 /**
@@ -346,7 +352,15 @@ async function runWithExplicitOutputLimit(
         // stops here and the ORIGINAL error surfaces unchanged.
         if (next !== null && next < rejectedMaxTokens) {
           callHook(hooks, 'onRequestEnd', { model: model.id, maxTokens: rejectedMaxTokens, outcome: 'error' });
-          callHook(hooks, 'onLimitChange', { kind: 'downgrade', from: rejectedMaxTokens, to: next, model: model.id });
+          // P3-1: a rejection ABOVE the registered value was a RAISE attempt
+          // (unit 7) — its fallback is reported as 'raise_fallback', not as a
+          // downgrade, so the downgrade counter stays true downgrades only.
+          callHook(hooks, 'onLimitChange', {
+            kind: rejectedMaxTokens > registeredOutputLimit(model) ? 'raise_fallback' : 'downgrade',
+            from: rejectedMaxTokens,
+            to: next,
+            model: model.id,
+          });
           requested = next;
           try {
             stream = await issueRequest(requested);

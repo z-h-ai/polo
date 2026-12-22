@@ -443,7 +443,9 @@ function turnRuntimeBridgeHooks(): OutputLimitHooks {
     onRequestIssued: () => activeTurnRuntime?.onRequestIssued(),
     onProviderEvent: () => activeTurnRuntime?.onProviderEvent(),
     onRequestEnd: () => activeTurnRuntime?.onRequestEnd(),
-    onLimitChange: () => activeTurnRuntime?.onLimitChange(),
+    // POO-480 review P3-1: the kind distinguishes a true downgrade from a
+    // rejected raise's fallback — only the former counts as a downgrade.
+    onLimitChange: info => activeTurnRuntime?.onLimitChange(info.kind),
   };
 }
 
@@ -1017,11 +1019,28 @@ function wrapToolsWithHooks(tools: ToolDefinition<any, any>[]): ToolDefinition<a
   return tools.map(tool => wrapSingleTool(tool));
 }
 
-function makeErrorResult(message: string): AgentToolResult<any> {
-  return {
-    content: [{ type: 'text', text: message }],
-    details: { isError: true },
-  };
+/**
+ * POO-480 review P3-5: the AUTHORITATIVE truncated-call check, made at
+ * EXECUTE time against the live agent state. The plan Q5 shape — the LAST
+ * content block of a `length`-stopped assistant is the call whose JSON
+ * arguments were cut mid-stream (Pi repairs cut JSON into valid objects; the
+ * gate is what stops it). Reading `agent.state.messages` here removes the
+ * microtask-order dependency on the message_end-time record (the agent loop
+ * executes the tool batch only after the assistant message is appended, so
+ * the live state is settled by then); the runtime's recorded ids remain the
+ * prefetch-skip surface (the prefetch decision runs at message_end dispatch,
+ * BEFORE appendMessage, where the live state would still show the previous
+ * message).
+ */
+function isTruncatedToolCallLive(toolCallId: string | undefined): boolean {
+  if (toolCallId === undefined) return false;
+  const messages = piSession?.agent.state.messages;
+  const last = messages?.at(-1) as
+    | { role?: string; stopReason?: string; content?: Array<{ type?: string; id?: string }> }
+    | undefined;
+  if (!last || last.role !== 'assistant' || last.stopReason !== 'length') return false;
+  const lastBlock = Array.isArray(last.content) ? last.content.at(-1) : undefined;
+  return lastBlock?.type === 'toolCall' && lastBlock.id === toolCallId;
 }
 
 // POO-425 rule 11: when macOS itself (TCC) refused access, one explanatory
@@ -1066,11 +1085,17 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     ctx,
   ) => {
     // POO-480 unit 7: a truncated tool call is NEVER executed (Pi repairs cut
-    // JSON args into valid objects) — return the fixed error result BEFORE
+    // JSON args into valid objects) — stop with the FIXED error text BEFORE
     // the permission handshake, so the user is never asked to approve a call
-    // that will not run. Safety behaviour, not gated by autoContinue.
-    if (toolTruncationGate.intercept(toolCallId)) {
-      return makeErrorResult(INCOMPLETE_TOOL_ARGS_RESULT);
+    // that will not run. POO-480 review P2-1: the gate fires a THROW, not a
+    // returned error result — pi-agent-core marks the tool_result isError
+    // only when execute throws, so a returned result showed the blocked call
+    // as a SUCCESS to the model and the UI. The model-visible text is the
+    // same fixed string either way (the SDK wraps the message verbatim).
+    // Safety behaviour, not gated by autoContinue. P3-5: the gate decides on
+    // the live execute-time check first.
+    if (toolTruncationGate.intercept(toolCallId, isTruncatedToolCallLive(toolCallId))) {
+      throw new Error(INCOMPLETE_TOOL_ARGS_RESULT);
     }
     const originalTurn = promptTurns.capture();
     const sdkToolName = PI_TOOL_NAME_MAP[tool.name] || tool.name;
@@ -1185,7 +1210,8 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // POO-425 rule 11 (review r2 中-2): tools that RETURN an error result
     // instead of throwing only get the hint when the result is explicitly
     // failure-marked — the repo's `details: { isError: true }` convention
-    // (proxy tools, `makeErrorResult`). Normal stdout/stderr output is NEVER
+    // (proxy tools' prefetch misses and tool_execute failures). Normal
+    // stdout/stderr output is NEVER
     // scanned, so a successful command that merely mentions "permission
     // denied" cannot hint. One appended text item AFTER the large-response
     // handling; the original content is never rewritten.
@@ -1240,10 +1266,12 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
       signal?: AbortSignal,
     ): Promise<AgentToolResult<any>> => {
       // POO-480 unit 7: a truncated proxy tool call never reaches the main
-      // process (the prefetch was already skipped for its id) — return the
-      // fixed error result before the permission handshake.
-      if (toolTruncationGate.intercept(toolCallId)) {
-        return makeErrorResult(INCOMPLETE_TOOL_ARGS_RESULT);
+      // process (the prefetch was already skipped for its id) — stop with the
+      // FIXED error text before the permission handshake. POO-480 review
+      // P2-1: THROW (not a returned error result) so the SDK marks the tool
+      // result isError=true; P3-5: the gate decides on the live check.
+      if (toolTruncationGate.intercept(toolCallId, isTruncatedToolCallLive(toolCallId))) {
+        throw new Error(INCOMPLETE_TOOL_ARGS_RESULT);
       }
       const originalTurn = promptTurns.capture();
       // Check speculative prefetch cache first (parallel call_llm optimization).

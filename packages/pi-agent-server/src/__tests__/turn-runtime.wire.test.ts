@@ -972,7 +972,7 @@ test('W19 abort mid-continuation: the merged text is flushed (outcome=aborted), 
 // retry, and the truncated-tool-call interception (TC-AUTO-04/05/06).
 // ---------------------------------------------------------------------------
 
-test('W20 thinking-only retry: the raised request goes out (32000 → 131072), the retry replies, reminder kind thinking-retry', async () => {
+test('W20 thinking-only retry: the raised request goes out (65536 → 131072), the retry replies, reminder kind thinking-retry', async () => {
   let streamingRequests = 0
   await withWireWorker({
     contextWindow: 200_000,
@@ -1013,7 +1013,10 @@ test('W21 thinking-only retry rejected: raise falls back to the registered value
   }, async io => {
     const before = io.captured().length
     const turn = await io.promptTurn('still all thought')
-    const end = expectTurnContract(turn.turnId, turn.events, 'thinking_only', { thinkingRetries: 2 })
+    // P3-1: the raise fallback is NOT a downgrade — `auto.limitDowngrades`
+    // counts true ladder downgrades only (unit 8 aggregates retries from it
+    // on the new definition).
+    const end = expectTurnContract(turn.turnId, turn.events, 'thinking_only', { thinkingRetries: 2, limitDowngrades: 0 })
     expect(end.reasons).toContain('output_limit_thinking')
     const caps = io.captured().slice(before)
       .filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
@@ -1085,6 +1088,12 @@ test('W23 truncated Write call: never executed (no half file, no permission requ
     const toolResults = (secondRequest.body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
     expect(JSON.stringify(toolResults)).toContain('Incomplete arguments — this call did not arrive in full and was not run')
     expect(JSON.stringify(toolResults)).not.toContain('half written fi')
+    // P2-1: the interception THROWS (pi-agent-core sets isError only on a
+    // thrown execute) — the blocked call must surface as an ERROR tool
+    // result on the wire, not a success.
+    const blockedEnd = turn.events.find(m => m.type === 'event' && m.event?.type === 'tool_execution_end' && m.event.toolCallId === 'call-cut')
+    expect(blockedEnd).toBeDefined()
+    expect(blockedEnd!.event.isError).toBe(true)
   })
 }, 120_000)
 
@@ -1108,5 +1117,40 @@ test('W24 four consecutive truncated tool calls: each blocked, the 4th halts the
     const cwd = io.sessionPath.replace(/\/session$/, '/cwd')
     expect(existsSync(join(cwd, 'half-1.txt'))).toBe(false)
     expect(existsSync(join(cwd, 'half-4.txt'))).toBe(false)
+  })
+}, 120_000)
+
+test('W25 (P1-2) the continuation request fails with a plain 500: the already-written body is released (text lands), THEN the red card, outcome=error', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      if (streamingRequests === 1) return new Response(sseStop('the part that made it out ', 150, 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      // x-should-retry:false — the provider SDK must not silently retry; the
+      // error surfaces as the continuation segment's reply.
+      return new Response(JSON.stringify({ error: { message: 'HTTP 500: upstream exploded', type: 'server_error' } }), { status: 500, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } })
+    },
+  }, async io => {
+    const turn = await io.promptTurn('continuation hits a 500')
+    expect(streamingRequests).toBe(2) // the 500 must not be transparently retried either
+    const end = expectTurnContract(turn.turnId, turn.events, 'error')
+    expect(end.reasons).toContain('output_limit_text')
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    // 已写正文落库: ONE text message_end carrying the written body, with a
+    // NON-error stopReason (so the adapter emits the final text_complete and
+    // the main process records it).
+    const textEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant' && m.event.message?.stopReason !== 'error')
+    expect(textEnds).toHaveLength(1)
+    const text = (textEnds[0]!.event.message.content as Array<{ type: string; text: string }>).map(b => b.text).join('')
+    expect(text).toBe('the part that made it out ')
+    // 红卡: the verbatim error message_end AFTER the text, both before the terminal.
+    const errorEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.stopReason === 'error')
+    expect(errorEnds).toHaveLength(1)
+    expect(JSON.stringify(errorEnds[0]!.event.message.content)).not.toContain('the part that made it out')
+    expect(turnEvents.indexOf(textEnds[0]!)).toBeLessThan(turnEvents.indexOf(errorEnds[0]!))
+    expect(turnEvents.indexOf(errorEnds[0]!)).toBeLessThan(turnEvents.findIndex(m => m.event?.type === 'polo_turn_end'))
+    // The error is the continuation segment's — never merged into the buffer.
+    expect((errorEnds[0]!.event.message.usage as { input?: number } | undefined)?.input ?? 0).toBe(0)
   })
 }, 120_000)

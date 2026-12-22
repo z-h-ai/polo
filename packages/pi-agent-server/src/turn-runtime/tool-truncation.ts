@@ -9,11 +9,13 @@
  * runtime records those ids at message_end (LIVE, before the tool batch
  * runs); the Polo-side execution chain consults this gate:
  *
- *  - `wrapSingleTool` (built-in tools) and the proxy tools return the FIXED
- *    `INCOMPLETE_TOOL_ARGS_RESULT` error result WITHOUT executing — and
- *    without the permission handshake (the user is never asked to approve a
- *    call that will not run); earlier COMPLETE tool calls of the same message
- *    execute normally;
+ *  - `wrapSingleTool` (built-in tools) and the proxy tools THROW the FIXED
+ *    `INCOMPLETE_TOOL_ARGS_RESULT` error WITHOUT executing — and without the
+ *    permission handshake (the user is never asked to approve a call that
+ *    will not run); the throw is what makes pi-agent-core mark the tool
+ *    result `isError: true` (POO-480 review P2-1 — a returned error result
+ *    reads as a success on the wire); earlier COMPLETE tool calls of the same
+ *    message execute normally;
  *  - the speculative prefetch skips recorded ids (a prefetch EXECUTES the
  *    tool through the main process — it must never fire for a truncated id);
  *
@@ -33,11 +35,18 @@ export interface ToolTruncationGate {
   /** Prefetch/inspection check — does NOT count a block. */
   isTruncated(toolCallId: string | undefined): boolean;
   /**
-   * Tool-execution gate. true = this call is truncated → return the fixed
-   * error result, do NOT execute. Counts one block and fires
-   * `onBudgetExceeded` once, on the first block past the budget.
+   * Tool-execution gate. true = this call is truncated → do NOT execute.
+   * Counts one block and fires `onBudgetExceeded` once, on the first block
+   * past the budget.
+   *
+   * POO-480 review P3-5: `liveTruncated` is the AUTHORITATIVE execute-time
+   * determination (the caller reads the last assistant message straight from
+   * `agent.state.messages`, removing the microtask-order dependency on the
+   * message_end-time record); the recorded set stays a fallback (and the
+   * prefetch-skip surface). One block per tool call: the SDK executes each
+   * id once.
    */
-  intercept(toolCallId: string | undefined): boolean;
+  intercept(toolCallId: string | undefined, liveTruncated?: boolean): boolean;
   /** Blocks counted THIS turn (the runtime reads it for polo_turn_end.auto). */
   blockedCount(): number;
   /** Reset per turn (the runtime's own state must not leak across turns). */
@@ -62,8 +71,9 @@ export function createToolTruncationGate(options: {
     isTruncated(toolCallId) {
       return toolCallId !== undefined && ids.has(toolCallId);
     },
-    intercept(toolCallId) {
-      if (toolCallId === undefined || !ids.has(toolCallId)) return false;
+    intercept(toolCallId, liveTruncated = false) {
+      const truncated = liveTruncated || (toolCallId !== undefined && ids.has(toolCallId));
+      if (!truncated || toolCallId === undefined) return false;
       ids.delete(toolCallId); // one block per tool call: the SDK executes each id once
       blocks += 1;
       options.debug(`truncated tool call blocked (#${blocks}): ${toolCallId}`);
