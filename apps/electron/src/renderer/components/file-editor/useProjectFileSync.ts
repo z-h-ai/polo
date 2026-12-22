@@ -134,6 +134,18 @@ interface ProjectFileSyncEntry {
    * and auto-rebound over an unresolved three-option).
    */
   boundCopyChecksum: string | null
+  /**
+   * R5 H2 (S2): the disk bytes are an ASSISTANT edit the trusted side is
+   * uploading right now (fire-and-forget + journal) — no renderer publish
+   * path may CAS them. The journal is a single namespace (realPath+assetId
+   * upsert): a renderer syncPending with the stale pre-edit revision
+   * conflicts against our own bytes and OVERWRITES the trusted entry with a
+   * poisoned stale one. Set by the applied ai-edit event intake; any
+   * user-source write (self-save settle / undo / restore / merge / revert /
+   * retry) flips it back; the server's confirmation (confirmServerBytes /
+   * the H4 publish receipt) clears it.
+   */
+  assistantOwned: boolean
   /** The disk rev (sha256) at the last successful publish. */
   lastPublishedRev: string | null
   /** The content at the last known server state — the markdown merge base. */
@@ -219,6 +231,7 @@ function newEntry(realPath: string): ProjectFileSyncEntry {
     knownVersion: null,
     knownServerChecksum: undefined,
     boundCopyChecksum: null,
+    assistantOwned: false,
     lastPublishedRev: null,
     baseContent: null,
     publishing: false,
@@ -345,6 +358,14 @@ export function detachProjectFileSyncHost(realPath: string): void {
   if (!entry) return
   entry.hosted = false
   emit(realPath)
+  // R5 H2 (S2): assistant-owned bytes NEVER publish from the renderer — the
+  // trusted side's own upload may still be in flight and a renderer
+  // syncPending here would carry the stale pre-edit expectedRevision, conflict
+  // against OUR OWN bytes and overwrite the trusted journal entry with a
+  // poisoned stale one. Publish + retry stay the trusted side's job end to
+  // end (a later user write clears the flag through scheduleSelfSavePublish /
+  // publishNow before any renderer CAS resumes).
+  if (entry.assistantOwned) return
   // 离开文件 → 立即上传 (fire-and-forget; the journal keeps it if we quit).
   if (entry.project) void publishEntry(realPath, 'self-save')
 }
@@ -409,6 +430,9 @@ export function confirmServerBytes(realPath: string, serverChecksum: string | nu
   )
   patchEntry(realPath, {
     lastPublishedRev: writtenRev,
+    // R5 H2: the confirmation closes the assistant ownership — the trusted
+    // upload landed, the bytes belong to the renderer's normal flow again.
+    assistantOwned: false,
     ...(entry.phase === 'failed' ? { phase: 'idle' as const, lastError: null } : {}),
     ...(cleanFace && entry.conflict ? { conflict: null } : {}),
   })
@@ -466,6 +490,27 @@ export function clearIncomingVersion(realPath: string): void {
   const entry = entries.get(realPath)
   if (!entry || !entry.incoming) return
   patchEntry(realPath, { incoming: null })
+}
+
+/**
+ * R5 H2 (S2): the session-events intake marks the applied/partial ai-edit
+ * bytes assistant-owned. The entry is CREATED if absent so the ownership
+ * survives the entry-creation timing (an event for a file whose tab is not
+ * open must still protect the bytes once a tab attaches later). Fork events
+ * never mark: they wrote a DIFFERENT file, the named file's bytes did not
+ * move.
+ */
+export function markAssistantOwnedWrite(realPath: string): void {
+  const entry = ensureEntry(realPath)
+  if (entry.assistantOwned) return
+  patchEntry(realPath, { assistantOwned: true })
+}
+
+/** R5 H2: a user-source write re-takes ownership (see the field's doc). */
+function clearAssistantOwned(realPath: string): void {
+  const entry = entries.get(realPath)
+  if (!entry?.assistantOwned) return
+  patchEntry(realPath, { assistantOwned: false })
 }
 
 export function clearPublishConflict(realPath: string): void {
@@ -618,6 +663,11 @@ export async function publishEntry(
   // project paths were never published and stay so (this gate is upstream
   // of the project check only in ordering, the semantics are identical).
   if (reason === 'ai-edit') return 'clean'
+  // R5 H2 (S2): defense-in-depth beside detachProjectFileSyncHost's skip —
+  // while the entry is assistant-owned no renderer publish may CAS those
+  // bytes (user-source callers flip the flag BEFORE publishing, so reaching
+  // this gate means the bytes are still the assistant's alone).
+  if (entry.assistantOwned) return 'clean'
   if (entry.publishing) return 'clean' // single in-flight publish per file
   if (entry.conflict || entry.incoming) return 'clean' // a decision owns the file
 
@@ -744,10 +794,14 @@ export async function publishEntry(
   }
 }
 
-/** (Re)arm the 30s self-save debounce; resets on every call (停手 semantics). */
+/** (Re)arm the 30s self-save debounce; resets on every call (停手 semantics).
+ * R5 H2: arming happens on a save SETTLE — the user wrote bytes — so the
+ * assistant ownership flips back HERE (at settle recognition), not at the
+ * debounce fire: a detach inside the window must flush the USER's bytes. */
 export function scheduleSelfSavePublish(realPath: string): void {
   const entry = ensureEntry(realPath)
   if (!entry.project) return
+  clearAssistantOwned(realPath)
   if (entry.conflict || entry.incoming) return
   fileEditorRegistry.engineTimerClear(entry.timers.debounce)
   entry.timers.debounce = fileEditorRegistry.engineTimerSet(() => {
@@ -756,10 +810,14 @@ export function scheduleSelfSavePublish(realPath: string): void {
   }, SELF_SAVE_PUBLISH_DEBOUNCE_MS)
 }
 
-/** Immediate publish (assistant edit / undo / restore / merge / leave). */
+/** Immediate publish (undo / restore / merge / revert / leave). R5 H2: a
+ * user-source reason re-takes ownership of the bytes before the CAS round
+ * ('ai-edit' keeps the assistant ownership — that reason never publishes
+ * from the renderer anyway, R4 G4). */
 export function publishNow(realPath: string, reason: FileEditorUploadReason | 'self-save'): void {
   const entry = ensureEntry(realPath)
   if (!entry.project) return
+  if (reason !== 'ai-edit') clearAssistantOwned(realPath)
   fileEditorRegistry.engineTimerClear(entry.timers.debounce)
   entry.timers.debounce = null
   void publishEntry(realPath, reason)
@@ -965,6 +1023,7 @@ export async function resolveConflictKeepMineAndMerge(
         baseContent: mergedContent,
         phase: 'idle',
         lastError: null,
+        assistantOwned: false, // R5 H2: the user's merge owns the bytes now
         actionSeq: entry.actionSeq + 1,
       })
       // The viewers/editors re-read the merged bytes on the bump.
@@ -1007,6 +1066,7 @@ export async function resolveConflictKeepMineAndMerge(
       incoming: null,
       phase: 'idle',
       lastError: null,
+      assistantOwned: false, // R5 H2: the user's replay owns the bytes now
       ...(rev ? { lastPublishedRev: rev } : {}),
       actionSeq: entry.actionSeq + 1,
     })

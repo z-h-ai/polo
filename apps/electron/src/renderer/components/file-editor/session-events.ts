@@ -13,6 +13,7 @@
 
 import type { FileEditChangeRecord, FileEditNotDone } from '@polo-ai/shared/protocol'
 import * as fileEditorRegistry from './fileEditorRegistry'
+import * as projectFileSync from './useProjectFileSync'
 
 /** Interface D: the assistant finished an `edit_file_at` turn on this file. */
 export interface FileEditResultEvent {
@@ -77,6 +78,19 @@ function openInSidebar(event: { sessionId?: string; path: string; title?: string
 export function dispatchFileEditorSessionEvent(event: FileEditorQueuedEvent): void {
   if (event.type === 'file_edit_result') {
     fileEditorRegistry.queueFileEditResult(event)
+    // R5 H2 (S2): an applied/partial ai-edit's bytes are the TRUSTED side's
+    // upload job — mark the sync entry assistant-owned so no renderer publish
+    // path (leave-file detach / pagehide flush / debounce / retry chip)
+    // CASes them with the stale pre-edit revision while the trusted upload
+    // may still be in flight (the journal is a single namespace; a renderer
+    // entry would overwrite the trusted one). A fork event wrote a DIFFERENT
+    // file — the named file's bytes did not move, so its entry is not marked.
+    // The flag flips back on the next user-source write (self-save settle /
+    // undo / restore / merge / revert / retry) and clears on the server's
+    // confirmation.
+    if ((event.status === 'applied' || event.status === 'partial') && event.forkedPath === undefined) {
+      projectFileSync.markAssistantOwnedWrite(event.path)
+    }
     // F-B redesign (P1-1): the event's `rev` is NOT adopted as publish
     // knowledge anymore. The trusted-side project publish is fire-and-forget
     // (file-edit-grant.ts): on conflict the journal keeps the entry and the

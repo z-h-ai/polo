@@ -1011,6 +1011,119 @@ describe('POO-450 R4 G4: ai-edit 不 arm 渲染器发布（在途窗口零重复
 })
 
 /* ------------------------------------------------------------------ */
+/* POO-450 R5 H2: assistantOwned — 渲染器不再对 ai-edit 字节做 CAS        */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R5 H2: assistant-owned 字节只有可信侧发布（detach 零 CAS，自存后归还）', () => {
+  /** The applied assistant edit through the REAL intake (session-events →
+   * markAssistantOwnedWrite) — the same path production rides. */
+  function applyAssistantEdit(rev: string): void {
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-s2',
+      path: PATH,
+      status: 'applied',
+      rev,
+      changes: [],
+    })
+  }
+
+  it('S2: ai-edit applied 在途窗口 → detach 零 syncPending（journal 单一命名空间不被陈旧 CAS 毒化）；随后一次自存归还所有权，渲染器 CAS 恢复', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // The trusted side wrote v2 and started its fire-and-forget upload; the
+    // applied event arrives (the intake marks assistantOwned).
+    diskContent = 'v2\n'
+    diskRev = REV2
+    applyAssistantEdit(REV2)
+    // G4 holds on the reason path; the event alone must not publish either.
+    publishNow(PATH, 'ai-edit')
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(0)
+    // Leaving the file during the in-flight window: ZERO renderer CAS —
+    // pre-fix this sent expectedRevision 40 and conflicted against our own
+    // bytes, poisoning the journal entry (探针 S2).
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(0)
+    expect(calls.pcGetAsset).toBe(0)
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    // The user then types and the autosave SETTLES v3 — ownership flips back
+    // at settle recognition (scheduleSelfSavePublish), and a renderer
+    // self-save publish resumes with a proper CAS round.
+    diskContent = 'v3-user\n'
+    diskRev = REV3
+    scheduleSelfSavePublish(PATH)
+    clock.advance(30_000)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+    expect(calls.pcGetAsset).toBe(1)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+  })
+
+  it('自存 settle 之外的用户发布（undo）同样翻回所有权；publishNow(ai-edit) 不翻', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    diskContent = 'v2\n'
+    diskRev = REV2
+    applyAssistantEdit(REV2)
+    // An ai-edit reason never flips (it never publishes either).
+    publishNow(PATH, 'ai-edit')
+    await settleMicrotasks()
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(0)
+    // Re-attach; an undo lands — a USER byte set on disk. The undo publish
+    // proceeds (flag flipped by the publishNow('undo') itself).
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    diskContent = 'v1-restored\n'
+    diskRev = REV3
+    registry.bumpContentRevision(PATH, 'undo')
+    publishNow(PATH, registry.getLastUploadReason(PATH)!)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1)
+    // And a second detach now flushes the USER's bytes (renderer owns them).
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(1) // probe dedupe: the server holds these bytes → no second CAS
+  })
+
+  it('确认清除: 复核确认（server 持有 writtenRev）后，assistantOwned 翻回——其后的用户字节照常在 detach 冲洗', async () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    diskContent = 'v2\n'
+    diskRev = REV2
+    applyAssistantEdit(REV2)
+    // While the trusted upload is in flight the detach skips entirely
+    // (zero probe, zero CAS) — the flag owns the entry.
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.pcGetAsset).toBe(0)
+    expect(calls.syncPending.length).toBe(0)
+    // The trusted upload lands; the recheck confirms the server holds REV2 —
+    // the confirmation clears the ownership (this is the ONLY clearing step
+    // here: no scheduleSelfSavePublish/user settle has happened yet).
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
+    serverChecksumAnswer = REV2
+    confirmServerBytes(PATH, REV2)
+    // The user then writes v3 on top (a bare load-settle, no debounce armed —
+    // the flag was cleared by the confirm alone). The next leave-file flush
+    // participates: probe + CAS round for the renderer's own bytes.
+    diskContent = 'v3-user\n'
+    diskRev = REV3
+    registry.markLoaded(PATH, { content: 'v3-user\n', rev: REV3, eol: 'lf', bom: false, describe: null })
+    detachProjectFileSyncHost(PATH)
+    await settleMicrotasks()
+    expect(calls.pcGetAsset).toBe(1)
+    expect(calls.syncPending.length).toBe(1)
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+  })
+})
+
+/* ------------------------------------------------------------------ */
 /* POO-450 R4 G1: 复核先于编辑器就绪的两个保守分支                       */
 /* ------------------------------------------------------------------ */
 
