@@ -4,9 +4,12 @@
  * The main process owns the reminder decision (system notifications still
  * fire after every window is closed) but has NO project names: Q9B wants the
  * notification titled with the project. So on every session-metadata change
- * the renderer pushes the full `sessionId → {projectName, sessionName}`
- * snapshot over `sessions:registerDisplayNames` — an in-memory map on the
- * main side that deliberately survives window close.
+ * the renderer pushes `sessionId → {projectName, sessionName}` rows over
+ * `sessions:registerDisplayNames` — an in-memory map on the main side that
+ * deliberately survives window close. Review m2: the push MERGES on the
+ * main side (a row's projectName the renderer cannot resolve this time is
+ * retained there; a row absent from a push is kept), so a row is cleared
+ * ONLY via an explicit `{ deleted: true }` tombstone for a deleted session.
  *
  * Project names resolve from the open project tabs (the same source the bell
  * panel uses); a session whose project is not open (or has no project) falls
