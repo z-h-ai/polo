@@ -89,7 +89,7 @@ describe('DistillSuggestionCard (POO-215 U1/U3, POO-261 C5)', () => {
     // Settled rows stay listed with their outcome; the summary counts them.
     expect(screen.getByTestId('pc-distill-entry-s1').getAttribute('data-status')).toBe('success')
     expect(screen.getByTestId('pc-distill-entry-s3').getAttribute('data-status')).toBe('success')
-    expect((screen.getByTestId('pc-distill-selection-count')).textContent).toBe('2 entries distilled')
+    expect((screen.getByTestId('pc-distill-selection-count')).textContent).toBe('2 entries saved as facts')
     // Successful rows are locked — a settled deposit is never re-sent.
     expect((screen.getByTestId('pc-distill-entry-check-s1') as HTMLInputElement).disabled).toBe(true)
   })
@@ -108,7 +108,7 @@ describe('DistillSuggestionCard (POO-215 U1/U3, POO-261 C5)', () => {
     expect(submitted).toEqual([['s1', 's2', 's3']])
     expect(screen.getByTestId('pc-distill-entry-s2').getAttribute('data-status')).toBe('failed')
     expect(screen.getByTestId('pc-distill-entry-error-s2').textContent).toBe('The upload failed. Please try again.')
-    expect(screen.getByTestId('pc-distill-selection-count').textContent).toBe('2 entries distilled')
+    expect(screen.getByTestId('pc-distill-selection-count').textContent).toBe('2 entries saved as facts')
 
     // The retry re-runs the failed row alone and it settles as distilled.
     await settle(() => { secondRoundSucceeds = true })
