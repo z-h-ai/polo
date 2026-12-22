@@ -21,6 +21,8 @@ export type {
   ThinkingLevelOrigin,
   PendingAgentResume,
   SessionHistoryMigration,
+  SessionAttentionKind,
+  SessionLastFresh,
 } from './types.ts';
 
 // Field constants

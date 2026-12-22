@@ -15,8 +15,10 @@ import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 /**
  * Draw a badge onto an icon image using Canvas
  * Returns a data URL of the image with badge overlay
+ * POO-467: `accent` — 'needs' (等你处理) keeps the alerting red; 'neutral'
+ * (plain new activity) draws the quiet system gray.
  */
-function drawBadgeOnIcon(iconDataUrl: string, count: number): Promise<string> {
+function drawBadgeOnIcon(iconDataUrl: string, count: number, accent: 'needs' | 'neutral' = 'neutral'): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.onload = () => {
@@ -51,7 +53,7 @@ function drawBadgeOnIcon(iconDataUrl: string, count: number): Promise<string> {
 
       ctx.beginPath()
       ctx.arc(badgeX, badgeY, badgeRadius, 0, Math.PI * 2)
-      ctx.fillStyle = '#FF3B30'  // iOS/macOS red
+      ctx.fillStyle = accent === 'needs' ? '#FF3B30' : '#8E8E93'  // POO-467: red only while waiting on the user
       ctx.fill()
 
       // Reset shadow for text
@@ -189,7 +191,7 @@ export function useNotifications({
 
     const cleanup = window.electronAPI.onBadgeDraw(async (data) => {
       try {
-        const badgedIconDataUrl = await drawBadgeOnIcon(data.iconDataUrl, data.count)
+        const badgedIconDataUrl = await drawBadgeOnIcon(data.iconDataUrl, data.count, data.accent ?? 'neutral')
         await window.electronAPI.setDockIconWithBadge(badgedIconDataUrl)
       } catch (error) {
         console.error('[Notifications] Failed to draw badge:', error)

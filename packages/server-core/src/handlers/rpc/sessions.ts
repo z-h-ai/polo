@@ -224,6 +224,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET,
   RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY,
   RPC_CHANNELS.sessions.MARK_ALL_READ,
+  // POO-467: bell panel aggregate + seen-ledger write + push channel.
+  RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER,
+  RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN,
   RPC_CHANNELS.sessions.CREATE,
   // POO-438: best-effort prewarm of the managed-desktop assistant subprocess.
   RPC_CHANNELS.sessions.PREWARM_AGENT,
@@ -359,6 +362,56 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       accountId: summaryScopeToken.accountId,
       productSpaceId: summaryScopeToken.productSpaceId,
     })
+  })
+
+  // POO-467: the bell panel aggregate — needs / fresh / seen / running for
+  // the complete trusted scope. Same scope CAS discipline as the unread
+  // summary: an in-flight account transition discloses nothing.
+  server.handle(RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER, async () => {
+    const ncScopeToken = captureTrustedScopeToken()
+    try {
+      await sessionManager.waitForInit()
+    } catch (error) {
+      log.error('GET_NOTIFICATION_CENTER continuing after initialization failure:', error)
+    }
+    if (
+      !ncScopeToken
+      || isAccountTransitionInProgress()
+      || getAccountTransitionEpoch() !== ncScopeToken.transitionEpoch
+      || getTrustedAccountGeneration() !== ncScopeToken.accountGeneration
+      || getRuntimeFenceGeneration() !== ncScopeToken.fenceGeneration
+      || !getRuntimeActiveProductSpaceScope()
+    ) {
+      return { needs: [], fresh: [], seen: [], runningCount: 0 }
+    }
+    return sessionManager.getNotificationCenter({
+      accountId: ncScopeToken.accountId,
+      productSpaceId: ncScopeToken.productSpaceId,
+    })
+  })
+
+  // POO-467: mark sessions seen (panel eye rule / row click / 全部已读).
+  // POO-467 (m6 review): bound to the ACCOUNT+SPACE aggregate scope — the
+  // SAME fence the bell aggregate reads. The panel is all-workspace (one bell
+  // counts every project), so a workspace-narrowed write left rows from
+  // another window's workspace visible but unmarkable (可见但标不掉).
+  server.handle(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN, async (
+    ctx,
+    sessionIds: string[],
+  ) => {
+    if (!Array.isArray(sessionIds)) return { marked: [] }
+    const seenScopeToken = captureTrustedScopeToken()
+    if (
+      !seenScopeToken
+      || isAccountTransitionInProgress()
+      || getAccountTransitionEpoch() !== seenScopeToken.transitionEpoch
+      || getTrustedAccountGeneration() !== seenScopeToken.accountGeneration
+      || getRuntimeFenceGeneration() !== seenScopeToken.fenceGeneration
+      || !getRuntimeActiveProductSpaceScope()
+    ) {
+      return { marked: [] }
+    }
+    return sessionManager.markNotificationsSeen(sessionIds, seenScopeToken)
   })
 
   server.handle(RPC_CHANNELS.sessions.MARK_ALL_READ, async (ctx, workspaceId: string, options?: { projectId?: string }) => {
@@ -821,6 +874,14 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
                 ? null
                 : deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
             )
+          // POO-467 (M1 review): capture the workspace viewing generation
+          // BEFORE the awaited read — a clear landing during the await bumps
+          // it, and the post-await bind must then abandon instead of
+          // resurrecting a binding the user already cleared. The per-session
+          // clear epoch is captured at the same point: a first-entry clear
+          // (nothing bound yet) is a no-op the generation misses.
+          const viewingGeneration = sessionManager.getActiveViewingGeneration(command.workspaceId)
+          const viewingClearEpoch = sessionManager.getActiveViewingClearEpoch(command.workspaceId, sessionId)
           const session = await sessionManager.getSession(sessionId)
           // R39-3: post-await CAS — revalidate the entry token after the
           // awaited session read and BEFORE any binding or mutation.
@@ -835,12 +896,19 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
               { code: 'workspace_context_mismatch' },
             )
           }
-          // This server-owned client binding is the authority used by
-          // session-scoped mutations such as Creator Skill installation.
-          bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          // POO-467 (M1 review): both fences were captured before the await —
+          // a mismatch means a clear (effective or no-op) landed in between
+          // and the stale set must NOT re-bind.
+          const bound = sessionManager.setActiveViewingSession(
+            sessionId, command.workspaceId, viewingGeneration, viewingClearEpoch,
+          )
+          // POO-467 (nit review): the server-owned client binding (the
+          // authority used by session-scoped mutations such as Creator Skill
+          // installation) only follows an EFFECTIVE bind — an abandoned stale
+          // set must not pin this client to the session it was leaving.
+          if (bound) bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          return bound
         }
-        // Track which session user is actively viewing (for unread state machine).
-        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':
@@ -906,6 +974,12 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.goalResume(sessionId)
       case 'goalEnd':
         return sessionManager.goalEnd(sessionId)
+      // POO-467 (A5): the window/panel STOPPED looking at this session
+      // (unmount / blur). Clears the per-workspace active-viewing binding
+      // only when it still points at this session — never clobbers a newer
+      // binding. Read-state only; safe offline.
+      case 'clearActiveViewing':
+        return sessionManager.clearActiveViewingSessionFor(sessionId, command.workspaceId)
       default: {
         const _exhaustive: never = command
         throw new Error(`Unknown session command: ${JSON.stringify(command)}`)

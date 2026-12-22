@@ -29,6 +29,12 @@ interface HeaderMetadataSignature {
   permissionMode?: string
   hasUnread?: boolean
   lastReadMessageId?: string
+  // POO-467: notification center per-session state moves through the same
+  // header-only update path — an external rewrite must not clobber it.
+  lastFresh?: SessionHeader['lastFresh']
+  needsAttention?: boolean
+  needsKind?: SessionHeader['needsKind']
+  needsSummary?: string
 }
 
 function getHeaderMetadataSignature(header: SessionHeader): string {
@@ -40,6 +46,10 @@ function getHeaderMetadataSignature(header: SessionHeader): string {
     permissionMode: header.permissionMode,
     hasUnread: header.hasUnread,
     lastReadMessageId: header.lastReadMessageId,
+    lastFresh: header.lastFresh,
+    needsAttention: header.needsAttention,
+    needsKind: header.needsKind,
+    needsSummary: header.needsSummary,
   }
   return JSON.stringify(signature)
 }
@@ -54,6 +64,10 @@ function mergeHeaderWithExternalMetadata(localHeader: SessionHeader, diskHeader:
     permissionMode: diskHeader.permissionMode,
     hasUnread: diskHeader.hasUnread,
     lastReadMessageId: diskHeader.lastReadMessageId,
+    lastFresh: diskHeader.lastFresh,
+    needsAttention: diskHeader.needsAttention,
+    needsKind: diskHeader.needsKind,
+    needsSummary: diskHeader.needsSummary,
   }
 }
 

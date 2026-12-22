@@ -63,6 +63,8 @@ import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { peekProjectPanelIntent, projectPanelIntentAtom } from '@/atoms/project-panel-intents'
+// POO-467 (B4): the bell deep link's transient focus target.
+import { pendingFocusMessageAtom } from '@/atoms/notification-focus'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
 import { getSessionTitle } from '@/utils/session'
 import { useShareSessionConfirm } from '@/hooks/useSessionConfirmDialogs'
@@ -112,6 +114,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     onMarkSessionRead,
     onMarkSessionUnread,
     onSetActiveViewingSession,
+    onClearActiveViewingSession,
     getDraft,
     hydrateDraftAttachments,
     onInputChange,
@@ -263,12 +266,37 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // 1. If not processing → clear hasUnread immediately
   // 2. If processing → when it completes, main process will clear hasUnread
   // The main process handles all the logic; we just report viewing state.
+  //
+  // POO-467 (A5): the report now has its MISSING HALF — a cleanup that says
+  // "not looking anymore" on unmount, window blur, or chat-panel blur
+  // (BUG-032 fake unread: without it the main process kept the stale binding
+  // and completions of conversations nobody was reading stayed silent). The
+  // cleanup runs the LAST handler version via a ref; the clear itself is
+  // session-scoped on the main side (a newer binding is never clobbered).
+  const clearActiveViewingRef = React.useRef(onClearActiveViewingSession)
+  clearActiveViewingRef.current = onClearActiveViewingSession
   React.useEffect(() => {
     if (session && isWindowFocused && isFocusedPanel !== false) {
       onSetActiveViewingSession(session.id)
     }
+    return () => {
+      // Unmount (session switch / panel close / page teardown) — the effect's
+      // identity dependencies change exactly when the viewed session can
+      // change, so the clear targets the previously-viewed session id.
+      if (session) clearActiveViewingRef.current(session.id)
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.id, isWindowFocused, isFocusedPanel, onSetActiveViewingSession])
+
+  // POO-467 (B4): the bell deep link — `?focusMessage=` on the route lands
+  // here for THIS session, then rides into the transcript as a one-shot
+  // scroll+expand target (cleared once consumed).
+  const pendingFocusMessage = useAtomValue(pendingFocusMessageAtom)
+  const setPendingFocusMessage = useSetAtom(pendingFocusMessageAtom)
+  const focusMessageId = pendingFocusMessage?.sessionId === sessionId ? pendingFocusMessage.messageId : null
+  const handleFocusMessageHandled = React.useCallback(() => {
+    setPendingFocusMessage(null)
+  }, [setPendingFocusMessage])
 
   // Get pending permission and credential for this session
   const pendingPermission = usePendingPermission(sessionId)
@@ -1721,6 +1749,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
             <ChatDisplay
               ref={chatDisplayRef}
               session={session}
+              focusMessageId={focusMessageId}
+              onFocusMessageHandled={handleFocusMessageHandled}
               onSendMessage={handleComposerSendMessage}
               submitGate={submitGate}
               gateNotice={gateNotice}

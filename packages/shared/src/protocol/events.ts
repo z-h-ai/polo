@@ -11,6 +11,7 @@ import { RPC_CHANNELS } from './channels'
 import type {
   SessionEvent,
   UnreadSummary,
+  NotificationCenterSnapshot,
   UpdateInfo,
   BrowserInstanceInfo,
   BrowserAreaInfo,
@@ -34,6 +35,8 @@ export interface BroadcastEventMap {
   // Session events (workspace-scoped via broadcastToWorkspace)
   [RPC_CHANNELS.sessions.EVENT]: [event: SessionEvent]
   [RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED]: [summary: UnreadSummary]
+  // POO-467: bell panel aggregate push (badge count/red state + panel data).
+  [RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED]: [snapshot: NotificationCenterSnapshot]
   [RPC_CHANNELS.sessions.FILES_CHANGED]: [sessionId: string]
 
   // Domain change broadcasts (global via broadcastToAll)
@@ -67,8 +70,10 @@ export interface BroadcastEventMap {
   // input-settings write; payload = the renderer's inputSettingsAtom shape)
   [RPC_CHANNELS.input.CHANGED]: [settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }]
 
-  // Badge broadcasts (global)
-  [RPC_CHANNELS.badge.DRAW]: [data: { count: number; iconDataUrl: string }]
+  // Badge broadcasts (global). POO-467: `accent` marks WHY the badge shows —
+  // 'needs' (waiting on the user, red) vs 'neutral' (new activity, quiet).
+  // Absent = legacy red-only renderer behavior (Windows/Linux keep count-only).
+  [RPC_CHANNELS.badge.DRAW]: [data: { count: number; iconDataUrl: string; accent?: 'needs' | 'neutral' }]
   [RPC_CHANNELS.badge.DRAW_WINDOWS]: [data: { count: number }]
 
   // Window events (per-window)

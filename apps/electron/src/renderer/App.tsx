@@ -2769,6 +2769,19 @@ export default function App() {
     window.electronAPI.sessionCommand(sessionId, { type: 'setActiveViewing', workspaceId: windowWorkspaceId ?? '' })
   }, [updateSessionById, windowWorkspaceId])
 
+  /**
+   * POO-467 (A5): the window/panel stopped looking at the session — chat page
+   * unmount, window blur, chat-panel blur. Main process clears its
+   * active-viewing binding ONLY when it still points at this session, so a
+   * stale clear can never clobber the conversation the user just switched to.
+   * No optimistic hasUnread flip: leaving a conversation does not make it
+   * unread; the bell only learns about it when something actually happens.
+   */
+  const handleClearActiveViewingSession = useCallback((sessionId: string) => {
+    if (!windowWorkspaceId) return
+    window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', workspaceId: windowWorkspaceId })
+  }, [windowWorkspaceId])
+
   const handleMarkSessionRead = useCallback((sessionId: string) => {
     // Update hasUnread flag (primary source of truth for NEW badge)
     // Also update lastReadMessageId for backwards compatibility
@@ -4241,6 +4254,7 @@ export default function App() {
     onMarkSessionRead: handleMarkSessionRead,
     onMarkSessionUnread: handleMarkSessionUnread,
     onSetActiveViewingSession: handleSetActiveViewingSession,
+    onClearActiveViewingSession: handleClearActiveViewingSession,
     onSessionStatusChange: handleSessionStatusChange,
     onDeleteSession: handleDeleteSession,
     onRespondToPermission: handleRespondToPermission,
@@ -4312,6 +4326,7 @@ export default function App() {
     handleMarkSessionRead,
     handleMarkSessionUnread,
     handleSetActiveViewingSession,
+    handleClearActiveViewingSession,
     handleSessionStatusChange,
     handleDeleteSession,
     handleRespondToPermission,

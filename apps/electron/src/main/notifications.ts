@@ -26,6 +26,8 @@ let clientResolver: ClientResolver | null = null
 let baseIconPath: string | null = null
 let baseIconDataUrl: string | null = null
 let currentBadgeCount: number = 0
+/** POO-467: the badge's WHY — redraw when the accent flips at equal count. */
+let currentBadgeAccent: 'needs' | 'neutral' = 'neutral'
 let instanceNumber: number | null = null  // Multi-instance dev: instance number for dock badge
 
 /**
@@ -174,18 +176,25 @@ export function initBadgeIcon(iconPath: string): void {
  * - Windows: Uses taskbar overlay icon for badge display.
  * - Linux: Uses app.setBadgeCount() where supported (Unity, KDE).
  *
+ * POO-467: `meta.hasNeeds` marks the 等你处理 (waiting-on-user) state — the
+ * macOS dock badge renders red only then; otherwise a neutral gray. The
+ * count itself already follows the 未看新动态＋等你处理 rule. Windows/Linux
+ * keep their count-only behavior.
+ *
  * @param count - Number to show on badge (0 to clear)
  */
-export function updateBadgeCount(count: number): void {
-  // Skip if count hasn't changed
-  if (count === currentBadgeCount) {
+export function updateBadgeCount(count: number, meta?: { hasNeeds?: boolean }): void {
+  const accent = meta?.hasNeeds === true ? 'needs' as const : 'neutral' as const
+  // Skip if nothing changed (count AND the red/neutral accent).
+  if (count === currentBadgeCount && accent === currentBadgeAccent) {
     return
   }
 
   currentBadgeCount = count
+  currentBadgeAccent = accent
 
   if (process.platform === 'darwin') {
-    updateBadgeCountMacOS(count)
+    updateBadgeCountMacOS(count, accent)
   } else if (process.platform === 'win32') {
     updateBadgeCountWindows(count)
   } else if (process.platform === 'linux') {
@@ -196,12 +205,12 @@ export function updateBadgeCount(count: number): void {
 /**
  * Update badge count on macOS using dock icon overlay
  */
-function updateBadgeCountMacOS(count: number): void {
+function updateBadgeCountMacOS(count: number, accent: 'needs' | 'neutral' = 'neutral'): void {
   try {
     if (count > 0) {
       // Draw badge onto icon using the renderer process (Canvas API)
       if (eventSink && baseIconDataUrl) {
-        eventSink(RPC_CHANNELS.badge.DRAW, { to: 'all' }, { count, iconDataUrl: baseIconDataUrl })
+        eventSink(RPC_CHANNELS.badge.DRAW, { to: 'all' }, { count, iconDataUrl: baseIconDataUrl, accent })
       }
     } else {
       // Reset to original icon (no badge)

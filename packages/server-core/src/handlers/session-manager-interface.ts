@@ -26,6 +26,8 @@ import type {
   QuestionResolution,
   QuestionResolutionResult,
   GoalProjection,
+  NotificationCenterSnapshot,
+  MarkNotificationsSeenResult,
 } from '@polo-ai/shared/protocol'
 import type { SessionBundle, DispatchMode } from '@polo-ai/shared/sessions'
 import type { EventSink } from '../transport'
@@ -80,8 +82,31 @@ export interface ISessionManager {
     scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
     options?: { projectId?: string },
   ): Promise<void>
-  setActiveViewingSession(sessionId: string | null, workspaceId: string): void
+  // POO-467 (nit review): returns whether the binding took effect — the
+  // caller must gate dependent side effects (the client binding) on it.
+  setActiveViewingSession(
+    sessionId: string | null,
+    workspaceId: string,
+    expectedGeneration?: number,
+    expectedClearEpoch?: number,
+  ): boolean
   clearActiveViewingSession(workspaceId: string): void
+  // POO-467: bell aggregate + seen ledger + stale-viewing clear.
+  // POO-467 (M1 review): the workspace viewing generation — captured before
+  // an awaited gap, re-checked after it, so a clear landing in between wins.
+  getActiveViewingGeneration(workspaceId: string): number
+  // POO-467 (M1 review): the per-(workspace, session) clear epoch — captured
+  // beside the generation and re-checked with it; bumps on EVERY clear for
+  // the session, including the binding no-op the generation misses.
+  getActiveViewingClearEpoch(workspaceId: string, sessionId: string): number
+  getNotificationCenter(scope?: { productSpaceId: string; accountId: string } | null): NotificationCenterSnapshot
+  markNotificationsSeen(
+    sessionIds: string[],
+    // POO-467 (nit review): account + space only — the panel's mark is
+    // all-workspace (m6), so the scope carries no workspaceId.
+    scope?: { productSpaceId: string; accountId: string } | null,
+  ): Promise<MarkNotificationsSeenResult>
+  clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void
 
   // ---------------------------------------------------------------------------
   // Session configuration

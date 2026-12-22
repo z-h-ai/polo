@@ -245,7 +245,10 @@ describe('project session metadata writes use the real store root (POO-416)', ()
     expect(source.match(/updateSessionMetadata\(\s*managed\.workspace\.rootPath/g)).toBeNull()
 
     const storeRootCalls = source.match(/updateSessionMetadata\(\s*this\.storeRootForManaged\(managed\)/g) ?? []
-    expect(storeRootCalls.length).toBe(8)
+    // POO-416 pinned 8; POO-467 added one sanctioned site
+    // (markNotificationsSeen) — same store-root spelling. The turn-end
+    // fresh-event write reuses the site POO-416 already repaired.
+    expect(storeRootCalls.length).toBe(9)
 
     const functionSource = (startMarker: string, endMarker: string): string => {
       const start = source.indexOf(startMarker)

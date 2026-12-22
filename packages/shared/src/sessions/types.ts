@@ -62,6 +62,8 @@ export const SESSION_PERSISTENT_FIELDS = [
   'popoverOwner',
   // Read tracking
   'lastReadMessageId', 'hasUnread',
+  // POO-467 notification center: latest fresh event + 等你处理 state
+  'lastFresh', 'needsAttention', 'needsKind', 'needsSummary',
   // Config
   'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'workingDirectory',
   // Model/Connection
@@ -120,6 +122,28 @@ export type SessionPersistentField = typeof SESSION_PERSISTENT_FIELDS[number];
  * rules when the policy changes or a new agent is built.
  */
 export type ThinkingLevelOrigin = 'caller' | 'policy';
+
+/**
+ * POO-467: what kind of user action a session is blocked on (notification
+ * center 「等你处理」). 'credential' covers the unified sign-in/auth request.
+ */
+export type SessionAttentionKind = 'permission' | 'question' | 'credential';
+
+/**
+ * POO-467: the session's latest notification-center 「新动态」 event — what
+ * happened in the last finished turn while the user was not looking. Kept on
+ * the session header so the bell panel renders it without loading messages.
+ */
+export interface SessionLastFresh {
+  /** 'done' = finished normally; 'failed' = error / typed_error / timeout. */
+  kind: 'done' | 'failed';
+  /** Short human-readable summary of WHAT happened (truncated). */
+  summary: string;
+  /** Message id of the event (deep link target). */
+  messageId?: string;
+  /** When the event happened (ms epoch). */
+  at: number;
+}
 
 /**
  * POO-240: optional first-line stamp written by the personal-history
@@ -222,6 +246,14 @@ export interface SessionConfig {
    * Set to false when user views the session (and not processing).
    */
   hasUnread?: boolean;
+  /** POO-467: latest notification-center fresh event (bell 「新动态」). */
+  lastFresh?: SessionLastFresh;
+  /** POO-467: the session blocks on the user (bell 「等你处理」, red). */
+  needsAttention?: boolean;
+  /** POO-467: what the session is waiting for when needsAttention is set. */
+  needsKind?: SessionAttentionKind;
+  /** POO-467: short summary of what is being waited on. */
+  needsSummary?: string;
   /** Per-session source selection (source slugs) */
   enabledSourceSlugs?: string[];
   /** Working directory for this session (used by agent for bash commands and context) */
@@ -395,6 +427,14 @@ export interface SessionHeader {
    * Set to false when user views the session (and not processing).
    */
   hasUnread?: boolean;
+  /** POO-467: latest notification-center fresh event (bell 「新动态」). */
+  lastFresh?: SessionLastFresh;
+  /** POO-467: the session blocks on the user (bell 「等你处理」, red). */
+  needsAttention?: boolean;
+  /** POO-467: what the session is waiting for when needsAttention is set. */
+  needsKind?: SessionAttentionKind;
+  /** POO-467: short summary of what is being waited on. */
+  needsSummary?: string;
   /** Per-session source selection (source slugs) */
   enabledSourceSlugs?: string[];
   /** Working directory for this session (used by agent for bash commands and context) */
@@ -555,6 +595,14 @@ export interface SessionMetadata {
    * Set to false when user views the session (and not processing).
    */
   hasUnread?: boolean;
+  /** POO-467: latest notification-center fresh event (bell 「新动态」). */
+  lastFresh?: SessionLastFresh;
+  /** POO-467: the session blocks on the user (bell 「等你处理」, red). */
+  needsAttention?: boolean;
+  /** POO-467: what the session is waiting for when needsAttention is set. */
+  needsKind?: SessionAttentionKind;
+  /** POO-467: short summary of what is being waited on. */
+  needsSummary?: string;
   /** Token usage statistics (from JSONL header, available without loading messages) */
   tokenUsage?: SessionTokenUsage;
   /** When true, session is hidden from session list (e.g., mini edit sessions) */

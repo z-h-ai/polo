@@ -252,6 +252,8 @@ import type { WorkspaceInfo, Workspace, SessionMetadata, StoredAttachment as Sto
 import type {
   Session,
   UnreadSummary,
+  NotificationCenterSnapshot,
+  MarkNotificationsSeenResult,
   CreateSessionOptions,
   FileAttachment,
   SendMessageOptions,
@@ -732,6 +734,10 @@ export interface ElectronAPI {
    * project's sessions (the mark-all-read inside a project tab); omitted
    * keeps the workspace-wide behavior. */
   markAllSessionsRead(workspaceId: string, options?: { projectId?: string }): Promise<void>
+  /** POO-467: the bell panel aggregate (needs / fresh / seen / running). */
+  getNotificationCenter(): Promise<NotificationCenterSnapshot>
+  /** POO-467: mark sessions seen — panel eye rule / row click / 全部已读. */
+  markNotificationsSeen(sessionIds: string[]): Promise<MarkNotificationsSeenResult>
   getSessionMessages(sessionId: string): Promise<Session | null>
   createSession(workspaceId: string, options?: CreateSessionOptions): Promise<Session>
   /**
@@ -858,6 +864,8 @@ export interface ElectronAPI {
   // Event listeners
   onSessionEvent(callback: (event: SessionEvent) => void): () => void
   onUnreadSummaryChanged(callback: (summary: UnreadSummary) => void): () => void
+  /** POO-467: bell aggregate push (badge + panel data, main-process authoritative). */
+  onNotificationCenterChanged(callback: (snapshot: NotificationCenterSnapshot) => void): () => void
 
   // File operations
   readFile(path: string): Promise<string>
@@ -1943,7 +1951,7 @@ export interface ElectronAPI {
 
   refreshBadge(): Promise<void>
   setDockIconWithBadge(dataUrl: string): Promise<void>
-  onBadgeDraw(callback: (data: { count: number; iconDataUrl: string }) => void): () => void
+  onBadgeDraw(callback: (data: { count: number; iconDataUrl: string; accent?: 'needs' | 'neutral' }) => void): () => void
   onBadgeDrawWindows(callback: (data: { count: number }) => void): () => void
   getWindowFocusState(): Promise<boolean>
   onWindowFocusChange(callback: (isFocused: boolean) => void): () => void

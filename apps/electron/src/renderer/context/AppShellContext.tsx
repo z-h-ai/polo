@@ -196,6 +196,14 @@ export interface AppShellContextType {
   onMarkSessionUnread: (sessionId: string) => void
   /** Track which session user is viewing (for unread state machine) */
   onSetActiveViewingSession: (sessionId: string) => void
+  /**
+   * POO-467 (A5): the window/panel STOPPED looking at this session — chat
+   * page unmount, window blur, or the chat panel losing focus. Complements
+   * onSetActiveViewingSession: without the clear, a conversation left
+   * mid-reading stays "viewing" forever and its next completion never rings
+   * the bell (BUG-032 fake unread).
+   */
+  onClearActiveViewingSession: (sessionId: string) => void
   onSessionStatusChange: (sessionId: string, state: SessionStatus) => void
   onDeleteSession: (sessionId: string, skipConfirmation?: boolean) => Promise<boolean>
 

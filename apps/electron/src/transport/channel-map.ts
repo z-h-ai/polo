@@ -29,6 +29,9 @@ export const CHANNEL_MAP = {
   getSessions: invoke(RPC_CHANNELS.sessions.GET),
   getUnreadSummary: invoke(RPC_CHANNELS.sessions.GET_UNREAD_SUMMARY),
   markAllSessionsRead: invoke(RPC_CHANNELS.sessions.MARK_ALL_READ),
+  // POO-467: bell panel aggregate + seen-ledger write.
+  getNotificationCenter: invoke(RPC_CHANNELS.sessions.GET_NOTIFICATION_CENTER),
+  markNotificationsSeen: invoke(RPC_CHANNELS.sessions.MARK_NOTIFICATIONS_SEEN),
   getSessionMessages: invoke(RPC_CHANNELS.sessions.GET_MESSAGES),
   createSession: invoke(RPC_CHANNELS.sessions.CREATE),
   // POO-438: fire-and-forget prewarm of ONE managed-desktop assistant
@@ -67,6 +70,8 @@ export const CHANNEL_MAP = {
   // Event listeners
   onSessionEvent: listener(RPC_CHANNELS.sessions.EVENT),
   onUnreadSummaryChanged: listener(RPC_CHANNELS.sessions.UNREAD_SUMMARY_CHANGED),
+  // POO-467: bell aggregate push.
+  onNotificationCenterChanged: listener(RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED),
 
   // Transport reliability
   onReconnected: listener('__transport:reconnected'),
