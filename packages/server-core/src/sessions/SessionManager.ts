@@ -3110,10 +3110,25 @@ export class SessionManager implements ISessionManager {
    * and that clear must win over the late set ("set 后到反而生效" race).
    */
   private viewingGenerations: Map<string, number> = new Map()
+  /**
+   * POO-467 (M1 review): per-(workspace, sessionId) clear epoch. Bumped on
+   * EVERY `clearActiveViewingSessionFor` — effective or not. The workspace
+   * generation alone misses the first-entry race: with no binding yet, the
+   * clear for the session the user LEFT is a no-op (nothing to delete), so it
+   * bumps nothing, and a late setA whose generation was captured before the
+   * await still matches. The per-session epoch moves on that no-op clear too,
+   * so the stale setA abandons instead of binding behind setB.
+   */
+  private viewingClearEpochs: Map<string, number> = new Map()
 
   /** POO-467 (M1 review): the workspace's current viewing generation. */
   getActiveViewingGeneration(workspaceId: string): number {
     return this.viewingGenerations.get(workspaceId) ?? 0
+  }
+
+  /** POO-467 (M1 review): the (workspace, session)'s current clear epoch. */
+  getActiveViewingClearEpoch(workspaceId: string, sessionId: string): number {
+    return this.viewingClearEpochs.get(`${workspaceId}\n${sessionId}`) ?? 0
   }
   /** Coordinates startup initialization waiters from IPC handlers. */
   private initGate = new InitGate()
@@ -10241,14 +10256,32 @@ export class SessionManager implements ISessionManager {
    * POO-467 (M1 review): `expectedGeneration` is the workspace generation the
    * caller captured BEFORE its awaited work — when a clear landed during that
    * gap the generation moved and the stale set abandons instead of binding.
+   * `expectedClearEpoch` is the (workspace, session) clear epoch captured at
+   * the same point — a clear for THIS session is a binding no-op when nothing
+   * was bound yet (first entry), so the generation alone misses it; the epoch
+   * moves regardless and the stale set abandons.
+   * POO-467 (nit review): returns whether the binding took effect — an
+   * abandoned set must not trigger dependent side effects (the RPC client
+   * binding).
    */
-  setActiveViewingSession(sessionId: string | null, workspaceId: string, expectedGeneration?: number): void {
+  setActiveViewingSession(
+    sessionId: string | null,
+    workspaceId: string,
+    expectedGeneration?: number,
+    expectedClearEpoch?: number,
+  ): boolean {
     if (sessionId) {
       // POO-467 (M1 review): the post-await generation check — a clear that
       // landed during the caller's await moved the counter; that clear wins.
       if (expectedGeneration !== undefined
         && this.getActiveViewingGeneration(workspaceId) !== expectedGeneration) {
-        return
+        return false
+      }
+      // POO-467 (M1 review): same check against THIS session's clear epoch —
+      // covers the no-op clear (binding was empty) the generation misses.
+      if (expectedClearEpoch !== undefined
+        && this.getActiveViewingClearEpoch(workspaceId, sessionId) !== expectedClearEpoch) {
+        return false
       }
       const changed = this.activeViewingSession.get(workspaceId) !== sessionId
       this.activeViewingSession.set(workspaceId, sessionId)
@@ -10260,8 +10293,10 @@ export class SessionManager implements ISessionManager {
       // POO-467 (M3 review): the watched conversation leaves the bell while
       // viewed — a binding change re-broadcasts so the row drops at once.
       if (changed) this.emitNotificationCenterChanged()
+      return true
     } else {
       this.clearActiveViewingSession(workspaceId)
+      return true
     }
   }
 
@@ -10728,8 +10763,12 @@ export class SessionManager implements ISessionManager {
     // needs/fresh row is the same event listed twice — the live row wins
     // (B3 review: identity carries the message id, so a repeated
     // conversation's NEW event is never mistaken for its old seen row).
+    // POO-467 (nit review): the key also carries the row kind — a needs row
+    // has no messageId, so its bare `sessionId\n` key used to swallow an
+    // unrelated no-messageId seen entry of the same session while the card
+    // hung (kind guard: needs kinds never collide with done/failed entries).
     const liveRowKeys = new Set(
-      [...needs, ...fresh].map(item => `${item.sessionId}\n${item.messageId ?? ''}`),
+      [...needs, ...fresh].map(item => `${item.sessionId}\n${item.messageId ?? ''}\n${item.kind}`),
     )
     const mergedSeen: SeenLedgerEntry[] = []
     for (const key of ledgerScopes) {
@@ -10737,7 +10776,7 @@ export class SessionManager implements ISessionManager {
       if (!accountId || !workspaceRoot) continue
       for (const entry of ledgerReadSeenEntries(accountId, workspaceRoot)) {
         if (entry.productSpaceId !== effectiveScope.productSpaceId) continue
-        if (liveRowKeys.has(`${entry.sessionId}\n${entry.messageId ?? ''}`)) continue
+        if (liveRowKeys.has(`${entry.sessionId}\n${entry.messageId ?? ''}\n${entry.kind}`)) continue
         mergedSeen.push(entry)
       }
     }
@@ -10773,12 +10812,14 @@ export class SessionManager implements ISessionManager {
    * bell aggregate reads. The panel is all-workspace (one bell counts every
    * project), so a workspace-narrowed write would leave rows from another
    * window's workspace visible but unmarkable.
+   * POO-467 (nit review): the scope type carries no `workspaceId` — it never
+   * took part in this filter (only markAllSessionsRead narrows by workspace).
    */
   async markNotificationsSeen(
     sessionIds: string[],
-    scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
+    scope?: { productSpaceId: string; accountId: string } | null,
   ): Promise<MarkNotificationsSeenResult> {
-    const effectiveScope: { productSpaceId: string; accountId: string; workspaceId?: string } | null = scope === undefined
+    const effectiveScope: { productSpaceId: string; accountId: string } | null = scope === undefined
       ? captureTrustedSessionScope()
       : scope
     if (!effectiveScope) return { marked: [] }
@@ -10822,8 +10863,13 @@ export class SessionManager implements ISessionManager {
    *  still points at this session — a newer binding (the user already
    *  switched conversations) is never clobbered by a stale clear.
    *  POO-467 (M1 review): an EFFECTIVE clear bumps the workspace generation
-   *  so a set that awaited across this clear cannot bind afterwards. */
+   *  so a set that awaited across this clear cannot bind afterwards. The
+   *  per-(workspace, session) clear epoch bumps on EVERY call — a no-op clear
+   *  (first entry into the workspace: the binding was empty) must invalidate
+   *  that session's in-flight set too, or a late setA binds behind setB. */
   clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void {
+    const epochKey = `${workspaceId}\n${sessionId}`
+    this.viewingClearEpochs.set(epochKey, (this.viewingClearEpochs.get(epochKey) ?? 0) + 1)
     if (this.activeViewingSession.get(workspaceId) === sessionId) {
       this.activeViewingSession.delete(workspaceId)
       this.viewingGenerations.set(workspaceId, this.getActiveViewingGeneration(workspaceId) + 1)

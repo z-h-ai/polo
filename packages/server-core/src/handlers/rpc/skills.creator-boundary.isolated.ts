@@ -111,7 +111,14 @@ const deps = {
       { id: sessionId, workspaceId: workspaceOne.id, productSpaceId: skillsBoundarySpace, accountId: trustedBoundaryAccountId, isProcessing: false },
       { id: secondSessionId, workspaceId: workspaceOne.id, productSpaceId: skillsBoundarySpace, accountId: trustedBoundaryAccountId, isProcessing: false },
     ],
-    setActiveViewingSession() {},
+    setActiveViewingSession() {
+      return true
+    },
+    // POO-467 (B1 review): the setActiveViewing command captures both
+    // viewing fences before its awaited session read — the fake keeps the
+    // file's original never-changed semantics (0 / 0).
+    getActiveViewingGeneration: () => 0,
+    getActiveViewingClearEpoch: () => 0,
   },
   oauthFlowStore: {},
   platform: {

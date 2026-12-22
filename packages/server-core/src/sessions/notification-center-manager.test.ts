@@ -14,7 +14,7 @@
  *
  * Run: `bun test packages/server-core/src/sessions/notification-center-manager.test.ts`
  */
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -138,7 +138,7 @@ describe('SessionManager notification center (POO-467)', () => {
     seed({ id: 'nt-eye-live', hasUnread: true, isProcessing: true, lastFresh: { kind: 'done', summary: 'busy', at: 3000 } })
 
     const result = await sm.markNotificationsSeen(['nt-eye-1', 'nt-eye-2', 'nt-eye-live'], {
-      productSpaceId: SPACE, accountId: ACCOUNT_A, workspaceId: WS_ID,
+      productSpaceId: SPACE, accountId: ACCOUNT_A,
     })
     // A processing session has nothing visible to have seen.
     expect(result.marked).toEqual(['nt-eye-1', 'nt-eye-2'])
@@ -184,7 +184,7 @@ describe('SessionManager notification center (POO-467)', () => {
     }
     await sm.markNotificationsSeen(
       Array.from({ length: SEEN_LEDGER_CAP + 5 }, (_, i) => `nt-cap-${i}`),
-      { productSpaceId: SPACE, accountId: ACCOUNT_A, workspaceId: WS_ID },
+      { productSpaceId: SPACE, accountId: ACCOUNT_A },
     )
     const snapshot = sm.getNotificationCenter({ productSpaceId: SPACE, accountId: ACCOUNT_A })
     expect(snapshot.seen.length).toBe(SEEN_LEDGER_CAP)
@@ -196,7 +196,7 @@ describe('SessionManager notification center (POO-467)', () => {
   it('fresh/seen are isolated per account: a replaced account never sees the predecessor rows', async () => {
     seed({ id: 'nt-a', accountId: ACCOUNT_A, hasUnread: true, lastFresh: { kind: 'done', summary: 'a', at: 1000 } })
     seed({ id: 'nt-b', accountId: ACCOUNT_B, hasUnread: true, lastFresh: { kind: 'done', summary: 'b', at: 2000 } })
-    await sm.markNotificationsSeen(['nt-a'], { productSpaceId: SPACE, accountId: ACCOUNT_A, workspaceId: WS_ID })
+    await sm.markNotificationsSeen(['nt-a'], { productSpaceId: SPACE, accountId: ACCOUNT_A })
 
     const snapA = sm.getNotificationCenter({ productSpaceId: SPACE, accountId: ACCOUNT_A })
     const snapB = sm.getNotificationCenter({ productSpaceId: SPACE, accountId: ACCOUNT_B })
@@ -599,6 +599,40 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
     expect(binding.get(WS_ID)).toBe('nt-view-m1')
   })
 
+  it('M1 residual race: a NO-OP clear still bumps the session epoch — late setA cannot bind behind setB (首次进入会话)', () => {
+    seed({ id: 'nt-view-m1a' })
+    seed({ id: 'nt-view-m1b' })
+    const binding = (sm as unknown as { activeViewingSession: Map<string, string> }).activeViewingSession
+
+    // setA is IN FLIGHT: the RPC handler captured both fences BEFORE its
+    // awaited getSession — the binding is still empty (first entry into the
+    // workspace), so the workspace generation has never moved.
+    const capturedGeneration = sm.getActiveViewingGeneration(WS_ID)
+    const capturedEpoch = sm.getActiveViewingClearEpoch(WS_ID, 'nt-view-m1a')
+    expect(binding.get(WS_ID)).toBeUndefined()
+
+    // The user switches to B: the clear for A fires but is a binding NO-OP
+    // (nothing to delete) — the workspace generation stays put, and ONLY the
+    // per-session epoch moves.
+    sm.clearActiveViewingSessionFor('nt-view-m1a', WS_ID)
+    expect(binding.get(WS_ID)).toBeUndefined()
+    expect(sm.getActiveViewingGeneration(WS_ID)).toBe(capturedGeneration)
+    expect(sm.getActiveViewingClearEpoch(WS_ID, 'nt-view-m1a')).toBe(capturedEpoch + 1)
+
+    // setB lands first and binds.
+    expect(sm.setActiveViewingSession(
+      'nt-view-m1b', WS_ID,
+      sm.getActiveViewingGeneration(WS_ID),
+      sm.getActiveViewingClearEpoch(WS_ID, 'nt-view-m1b'),
+    )).toBe(true)
+    expect(binding.get(WS_ID)).toBe('nt-view-m1b')
+
+    // setA arrives late: the generation alone would still match — the stale
+    // epoch is what abandons it. The user is NOT bound back to A.
+    expect(sm.setActiveViewingSession('nt-view-m1a', WS_ID, capturedGeneration, capturedEpoch)).toBe(false)
+    expect(binding.get(WS_ID)).toBe('nt-view-m1b')
+  })
+
   // --- M2: ONE badge formula ---
 
   it('M2: the summary broadcast badges with the bell aggregate formula (processing not counted, red needs live cards)', () => {
@@ -718,7 +752,7 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
 
   // --- m5: the user's own stop never mints a 「没跑成」 row ---
 
-  it('m5: the stop-fallback turn outcome settles as interrupted — no fresh row, no unread', async () => {
+  it('m5: the stop-fallback turn outcome settles as interrupted — no fresh row, no unread (驱 cancelProcessing 的 5 秒兜底)', async () => {
     const managed = seed({ id: 'nt-stop-fallback', hasUnread: false })
     ;(sm as unknown as { persistSession(m: ManagedRecord): void }).persistSession(managed)
     await (sm as unknown as { flushSession(id: string): Promise<void> }).flushSession(managed.id)
@@ -727,16 +761,38 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
     managed.messages = [
       { id: 'm-partial', role: 'assistant', content: '写了一半的内容', timestamp: Date.now(), isIntermediate: false },
     ] as Message[]
+    // The stubbed agent absorbs the soft interrupt but never drains —
+    // isProcessing stays on and ONLY the SessionManager's 5s fallback
+    // (cancelProcessing → onProcessingStopped('interrupted')) can settle
+    // the turn.
+    let forceAborts = 0
+    ;(managed as unknown as { agent?: unknown }).agent = {
+      forceAbort: () => { forceAborts++ },
+    }
     managed.stopRequested = true
     managed.isProcessing = true
 
-    await (sm as unknown as {
-      onProcessingStopped(id: string, reason: 'interrupted'): Promise<void>
-    }).onProcessingStopped(managed.id, 'interrupted')
+    // Drive the REAL cancelProcessing entry: the previous version called
+    // onProcessingStopped directly and never exercised the 5s fallback.
+    jest.useFakeTimers()
+    try {
+      await sm.cancelProcessing(managed.id)
+      expect(forceAborts).toBe(1)
+      expect(managed.stopRequested).toBe(true)
+      expect(managed.isProcessing).toBe(true) // the generator is still hung
 
-    expect(managed.hasUnread).toBe(false)
-    expect(managed.lastFresh).toBeUndefined()
-    const snapshot = snap()
-    expect(snapshot.fresh).toHaveLength(0)
+      jest.advanceTimersByTime(5_000)
+      // The fallback's onProcessingStopped is fire-and-forget async —
+      // drain its microtasks before asserting the settlement.
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+
+      expect(managed.isProcessing).toBe(false) // the fallback settled the turn
+      expect(managed.hasUnread).toBe(false)
+      expect(managed.lastFresh).toBeUndefined()
+      const snapshot = snap()
+      expect(snapshot.fresh).toHaveLength(0)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })

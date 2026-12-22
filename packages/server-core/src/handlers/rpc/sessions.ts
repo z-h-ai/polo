@@ -877,8 +877,11 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
           // POO-467 (M1 review): capture the workspace viewing generation
           // BEFORE the awaited read — a clear landing during the await bumps
           // it, and the post-await bind must then abandon instead of
-          // resurrecting a binding the user already cleared.
+          // resurrecting a binding the user already cleared. The per-session
+          // clear epoch is captured at the same point: a first-entry clear
+          // (nothing bound yet) is a no-op the generation misses.
           const viewingGeneration = sessionManager.getActiveViewingGeneration(command.workspaceId)
+          const viewingClearEpoch = sessionManager.getActiveViewingClearEpoch(command.workspaceId, sessionId)
           const session = await sessionManager.getSession(sessionId)
           // R39-3: post-await CAS — revalidate the entry token after the
           // awaited session read and BEFORE any binding or mutation.
@@ -893,13 +896,18 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
               { code: 'workspace_context_mismatch' },
             )
           }
-          // This server-owned client binding is the authority used by
-          // session-scoped mutations such as Creator Skill installation.
-          bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
-          // POO-467 (M1 review): the generation was captured before the await —
-          // a mismatch means a clear (or workspace-level clear) landed in
-          // between and the stale set must NOT re-bind.
-          return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, viewingGeneration)
+          // POO-467 (M1 review): both fences were captured before the await —
+          // a mismatch means a clear (effective or no-op) landed in between
+          // and the stale set must NOT re-bind.
+          const bound = sessionManager.setActiveViewingSession(
+            sessionId, command.workspaceId, viewingGeneration, viewingClearEpoch,
+          )
+          // POO-467 (nit review): the server-owned client binding (the
+          // authority used by session-scoped mutations such as Creator Skill
+          // installation) only follows an EFFECTIVE bind — an abandoned stale
+          // set must not pin this client to the session it was leaving.
+          if (bound) bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          return bound
         }
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
