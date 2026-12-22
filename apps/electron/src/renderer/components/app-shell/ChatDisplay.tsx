@@ -1713,6 +1713,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       // against post-resize geometry instead of stale pre-resize values.
       settledScrollGeometryRef.current = { scrollHeight: viewport.scrollHeight, scrollTop: viewport.scrollTop }
       updateLatestShortcut()
+      // POO-467 E2E BUG-1: while a deep-link target is pending (waiting to
+      // appear or holding its landing), the viewport belongs to the focus
+      // intent — neither bottom-follow may fight it.
+      if (focusHoldRef.current) return
       // Unfocused panels: always scroll to bottom instantly (user isn't reading them)
       if (!isFocusedPanelRef.current) {
         messagesEndRef.current?.scrollIntoView({ behavior: 'instant' })
@@ -1724,6 +1728,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
       // Clear pending scroll and wait for layout to settle
       stickyBottomScrollGate?.schedule(() => {
+        // BUG-1: same deep-link ownership as the observer above (a follow
+        // scheduled before the focus intent armed must not fire past it).
+        if (focusHoldRef.current) return
         // Skip smooth scroll if we just did an instant scroll (session switch/lazy load)
         if (Date.now() < skipSmoothScrollUntilRef.current) return
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -2125,92 +2132,167 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
   // The deep-link scroll: expand the reverse pagination until the target turn
   // is visible, then scroll it to center (same mechanics as
-  // scrollToFollowUpTurn). Consumes the one-shot target exactly once — a
-  // target that never materializes (message pruned, foreign session) gives up
-  // quietly after a bounded number of transcript rebuilds. POO-467 (m2
-  // review): the bound is ALSO a time TTL (5 s) — a target stuck against a
-  // transcript that stops rebuilding must not linger as a pending scroll
-  // intent forever; the timer fires the give-up on its own.
-  const FOCUS_GIVE_UP_REBUILDS = 20
+  // scrollToFollowUpTurn). The intent is consumed only when the landing has
+  // SURVIVED the surrounding layout churn (POO-467 E2E BUG-1): on a first
+  // open, the loading-spinner exit, async markdown growth and the default
+  // jump-to-latest all scroll the viewport AFTER the focus call ran, which
+  // used to strand the target out of view with the intent already consumed
+  // and nothing left to retry. So the run keeps the intent alive for a hold
+  // window — re-scrolling whenever the target is found out of view — and
+  // consumes exactly once the position held stable. A target that never
+  // materializes (message pruned, foreign session, or simply not rendered
+  // yet) is bounded purely by a time TTL (5 s): while the transcript is still
+  // filling in the run WAITS for the message instead of giving up on a
+  // rebuild count, whose rhythm differs on a first open.
   const FOCUS_GIVE_UP_TTL_MS = 5000
-  const focusGiveUpRef = React.useRef(0)
+  const FOCUS_LANDING_HOLD_MS = 1000
+  // A smooth scrollIntoView is still animating for a few hundred ms — judge
+  // the landing only after the animation had time to settle, or every tick
+  // would re-scroll mid-flight.
+  const FOCUS_LANDING_SETTLE_MS = 450
+  const FOCUS_LANDING_TICK_MS = 200
   const focusTargetSinceRef = React.useRef<{ id: string; at: number } | null>(null)
   const focusGiveUpTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const focusLandingRef = React.useRef<{
+    id: string
+    startedAt: number
+    firstLandedAt: number | null
+    lastScrollAt: number
+    timer: ReturnType<typeof setTimeout> | null
+    cancelled: boolean
+  } | null>(null)
+  // True while a deep-link target is pending (waiting to appear, landing, or
+  // holding): the viewport belongs to the focus intent, and the default
+  // bottom-follow (unfocused instant follow and sticky-bottom follow) must
+  // not fight it until the intent is consumed or abandoned.
+  const focusHoldRef = React.useRef(false)
   useEffect(() => {
     if (!focusMessageId || !session || messagesLoading) return
+    const releaseHold = () => { focusHoldRef.current = false }
+    const consume = () => {
+      releaseHold()
+      if (focusLandingRef.current?.timer) clearTimeout(focusLandingRef.current.timer)
+      focusLandingRef.current = null
+      onFocusMessageHandled?.()
+    }
     const turnIndex = focusTurnIndexByMessageId.get(focusMessageId)
     if (turnIndex == null) {
+      // Target not rendered yet (transcript still loading in, visible window
+      // not expanded to it): keep WAITING — the give-up is time-bounded only.
       if (focusTargetSinceRef.current?.id !== focusMessageId) {
         focusTargetSinceRef.current = { id: focusMessageId, at: Date.now() }
         if (focusGiveUpTimerRef.current) clearTimeout(focusGiveUpTimerRef.current)
         const armedFor = focusMessageId
+        focusHoldRef.current = true
         focusGiveUpTimerRef.current = setTimeout(() => {
           focusGiveUpTimerRef.current = null
           // Still the SAME unconsumed target after the TTL → abandon it (a
           // newer target re-armed its own timer and is left alone).
           if (focusTargetSinceRef.current?.id === armedFor) {
             focusTargetSinceRef.current = null
-            focusGiveUpRef.current = 0
+            if (focusLandingRef.current?.id === armedFor) {
+              if (focusLandingRef.current.timer) clearTimeout(focusLandingRef.current.timer)
+              focusLandingRef.current.cancelled = true
+            }
+            releaseHold()
             onFocusMessageHandled?.()
           }
         }, FOCUS_GIVE_UP_TTL_MS)
       } else if (Date.now() - focusTargetSinceRef.current.at > FOCUS_GIVE_UP_TTL_MS) {
         focusTargetSinceRef.current = null
-        focusGiveUpRef.current = 0
         if (focusGiveUpTimerRef.current) {
           clearTimeout(focusGiveUpTimerRef.current)
           focusGiveUpTimerRef.current = null
         }
+        releaseHold()
         onFocusMessageHandled?.()
         return
       }
-      focusGiveUpRef.current += 1
-      if (focusGiveUpRef.current > FOCUS_GIVE_UP_REBUILDS) {
-        focusGiveUpRef.current = 0
-        focusTargetSinceRef.current = null
-        if (focusGiveUpTimerRef.current) {
-          clearTimeout(focusGiveUpTimerRef.current)
-          focusGiveUpTimerRef.current = null
-        }
-        onFocusMessageHandled?.()
-      }
       return
     }
-    focusGiveUpRef.current = 0
     focusTargetSinceRef.current = null
     if (focusGiveUpTimerRef.current) {
       clearTimeout(focusGiveUpTimerRef.current)
       focusGiveUpTimerRef.current = null
     }
-    const { allTurns: turns, visibleTurnCount: visible } = { allTurns, visibleTurnCount }
-    const ensureVisibleCount = turns.length - turnIndex
-    const scrollToTurn = () => {
-      const targetTurn = turns[turnIndex]
-      if (!targetTurn) return false
-      const container = turnRefs.current.get(getTurnKey(targetTurn))
-      if (!container) return false
+    // One landing run per target id — the effect re-runs on every transcript
+    // recompute while the intent is armed, and the running loop must not be
+    // restarted (its timers are the hold's memory).
+    if (focusLandingRef.current?.id === focusMessageId) return
+    if (focusLandingRef.current) {
+      focusLandingRef.current.cancelled = true
+      if (focusLandingRef.current.timer) clearTimeout(focusLandingRef.current.timer)
+    }
+    focusHoldRef.current = true
+    const targetTurn = allTurns[turnIndex]
+    if (!targetTurn) return
+    const targetKey = getTurnKey(targetTurn)
+    const run: NonNullable<typeof focusLandingRef.current> = {
+      id: focusMessageId,
+      startedAt: Date.now(),
+      firstLandedAt: null,
+      lastScrollAt: Date.now(),
+      timer: null,
+      cancelled: false,
+    }
+    focusLandingRef.current = run
+
+    const tickLanding = () => {
+      if (run.cancelled || focusLandingRef.current !== run) return
+      const now = Date.now()
+      if (now - run.startedAt > FOCUS_GIVE_UP_TTL_MS) {
+        // TTL expired — abandon quietly; the default bottom behavior resumes.
+        consume()
+        return
+      }
+      const container = turnRefs.current.get(targetKey)
+      if (!container || !container.isConnected) {
+        run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+        return
+      }
+      // In view = the viewport's vertical center falls inside the target's
+      // rect (what block:'center' produces when it fits, and what「定位到那件
+      // 事」means when the turn is taller than the viewport). No measurable
+      // layout (height 0 — test DOM) counts as in view.
+      const viewport = scrollViewportRef.current
+      const vr = viewport?.getBoundingClientRect()
+      const tr = container.getBoundingClientRect()
+      const center = vr ? vr.top + vr.height / 2 : 0
+      const inView = !vr || vr.height === 0 || tr.height === 0
+        || (tr.top <= center && tr.bottom >= center)
+      if (!inView && now - run.lastScrollAt >= FOCUS_LANDING_SETTLE_MS) {
+        container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        run.lastScrollAt = now
+        if (run.firstLandedAt == null) run.firstLandedAt = now
+      }
+      if (run.firstLandedAt == null) {
+        run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+        return
+      }
+      if (now - run.lastScrollAt >= FOCUS_LANDING_HOLD_MS) {
+        // The landing held: consume exactly once.
+        consume()
+        return
+      }
+      run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
+    }
+    // First landing scroll NOW — the pre-existing immediate behavior — then
+    // let the tick loop guard it against the layout churn.
+    const ensureVisibleCount = allTurns.length - turnIndex
+    if (ensureVisibleCount > visibleTurnCount) setVisibleTurnCount(ensureVisibleCount)
+    const container = turnRefs.current.get(targetKey)
+    if (container && container.isConnected) {
       container.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      return true
+      run.firstLandedAt = Date.now()
     }
-    if (ensureVisibleCount > visible) {
-      setVisibleTurnCount(ensureVisibleCount)
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (!scrollToTurn()) setTimeout(scrollToTurn, 80)
-        })
-      })
-    } else if (!scrollToTurn()) {
-      requestAnimationFrame(() => {
-        scrollToTurn()
-      })
-    }
-    onFocusMessageHandled?.()
+    run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusMessageId, session?.id, messagesLoading, focusTurnIndexByMessageId])
 
   // POO-467 (m2 review): the give-up timer must not outlive the transcript.
   useEffect(() => () => {
     if (focusGiveUpTimerRef.current) clearTimeout(focusGiveUpTimerRef.current)
+    if (focusLandingRef.current?.timer) clearTimeout(focusLandingRef.current.timer)
   }, [])
 
   // POO-421 B2: the follow-up click targets (turn index map, turn list,
