@@ -36,7 +36,6 @@ import {
   domCount,
   domText,
   openFileTab,
-  openTabs,
   waitFor,
   waitForGone,
 } from './helpers'
@@ -56,6 +55,17 @@ const waitForConversionFace = async (ctx: Ctx, ms: number) => {
     || (await domCount(ctx, '[data-testid="browser-area-file-legacy-too-large"]')) > 0, ms).catch(() => {})
 }
 
+/** 首跑修正: the converted tab opens through browserArea.openFile — an AREA
+ * tab (main-side truth = ctx.browserArea.list()), NOT a TabShell atom tab.
+ * openTabs(ctx) (the TabShell atom) never lists it, so every tab assertion
+ * here reads the area list for THIS session instead. */
+const areaTabs = async (ctx: Ctx): Promise<Array<{ title: string; kind: string }>> => {
+  const areas = await ctx.browserArea.list()
+  return areas
+    .filter(a => a.sessionId === ctx.session)
+    .flatMap(a => a.tabs.map(t => ({ title: t.title, kind: t.kind })))
+}
+
 export const LEGACY_OFFICE: Scenario = {
   id: 'UEV-12',
   title: '老格式转换：.doc 确认 → 按转换通道能力分流（无通道=failed 面、不发 toast；有通道=真引擎链转开新 .docx 页签、旧页签关闭后守恒）；取消不打开；.ppt 同口径',
@@ -65,7 +75,7 @@ export const LEGACY_OFFICE: Scenario = {
     const docPath = `${ctx.workspace}/fixtures/${FIXTURE_LEGACY_DOC}`
     const beforeSha = sha256(docPath)
     const beforeSize = statSync(docPath).size
-    const tabsBefore = (await openTabs(ctx)).length
+    const tabsBefore = (await areaTabs(ctx)).length
 
     // 结案复查改3: this harness carries the REAL channel (fixture-file →
     // server-core's convertLegacyOfficeFile), so the probe answers TRUE here
@@ -100,7 +110,7 @@ export const LEGACY_OFFICE: Scenario = {
         Boolean(failedFaceText && failedFaceText.includes(failedTitle) && failedFaceText.includes(failedBody)),
         { failedTitle, failedBody, failedFaceText: failedFaceText?.slice(0, 200) },
       )
-      const tabsNow = await openTabs(ctx)
+      const tabsNow = await areaTabs(ctx)
       ctx.check('UEV-12（无转换通道）：没有新 .docx 页签', !tabsNow.some(t => t.title.toLowerCase().endsWith('.docx')), { titles: tabsNow.map(t => t.title) })
       ctx.check('UEV-12（无转换通道）：旧 .doc 页签保留', tabsNow.some(t => t.title === FIXTURE_LEGACY_DOC || t.title.endsWith('.doc')), { titles: tabsNow.map(t => t.title) })
       ctx.check('UEV-12（无转换通道）：页签数不变', tabsNow.length === tabsBefore + 1, { before: tabsBefore, after: tabsNow.length })
@@ -109,17 +119,11 @@ export const LEGACY_OFFICE: Scenario = {
     } else {
       // Converter present: the full chain. 页签守恒在旧页签关闭之后再读
       // （复查修正的竞态：openProduct resolve 后才 closeTab）。
-      await ctx.until(async () => {
-        const tabs = await openTabs(ctx)
-        return tabs.some(t => t.title.toLowerCase().endsWith('.docx'))
-      }, 30000)
+      await ctx.until(async () => (await areaTabs(ctx)).some(t => t.title.toLowerCase().endsWith('.docx')), 30000)
       // The product tab opens first; the legacy tab's close rides the SAME
       // resolution — wait it out before any count is read.
-      await ctx.until(async () => {
-        const tabs = await openTabs(ctx)
-        return !tabs.some(t => t.title === FIXTURE_LEGACY_DOC || t.title.endsWith('.doc'))
-      }, 15000)
-      const tabsNow = await openTabs(ctx)
+      await ctx.until(async () => !(await areaTabs(ctx)).some(t => t.title === FIXTURE_LEGACY_DOC || t.title.endsWith('.doc')), 15000)
+      const tabsNow = await areaTabs(ctx)
       const docxTab = tabsNow.find(t => t.title.toLowerCase().endsWith('.docx'))
       ctx.check('UEV-12：确认后新页签为 .docx', Boolean(docxTab), { titles: tabsNow.map(t => t.title) })
       ctx.check('UEV-12：旧 .doc 页签已关闭', !tabsNow.some(t => t.title === FIXTURE_LEGACY_DOC || t.title.endsWith('.doc')), { titles: tabsNow.map(t => t.title) })
@@ -129,7 +133,7 @@ export const LEGACY_OFFICE: Scenario = {
     }
 
     // ── cancel branch (a fresh copy so the ask refires) ────────────────────
-    const tabsAfterFirst = (await openTabs(ctx)).length
+    const tabsAfterFirst = (await areaTabs(ctx)).length
     const cancelPath = `${ctx.workspace}/fixtures/旧版报告-取消.doc`
     const { copyFileSync } = await import('node:fs')
     copyFileSync(docPath, cancelPath)
@@ -139,21 +143,18 @@ export const LEGACY_OFFICE: Scenario = {
     await waitForGone(ctx, '[data-testid="file-legacy-convert-confirm"]')
     await new Promise(r => setTimeout(r, 500))
     ctx.check('UEV-12：取消后停留说明面（可再手动转）', (await domCount(ctx, '[data-testid="file-legacy-convert-face"]')) === 1, null)
-    ctx.check('UEV-12：取消后没有新页签', (await openTabs(ctx)).length === tabsAfterFirst + 1, { tabs: (await openTabs(ctx)).length })
+    ctx.check('UEV-12：取消后没有新页签', (await areaTabs(ctx)).length === tabsAfterFirst + 1, { tabs: (await areaTabs(ctx)).length })
     await ctx.capture('UEV-12-cancel-face')
     // The explanation face's own button is the explicit exit.
     ctx.check('UEV-12 步骤：真实点击说明面转换按钮', await clickVisibleReal(ctx, '[data-testid="file-legacy-convert-button"]'), null)
     if (hasConverter) {
-      await ctx.until(async () => {
-        const tabs = await openTabs(ctx)
-        return tabs.some(t => t.title.toLowerCase().endsWith('.docx') && t.title.includes('取消'))
-      }, 30000)
-      ctx.check('UEV-12：说明面按钮也能转开（取消不锁死）', (await openTabs(ctx)).some(t => t.title.toLowerCase().endsWith('.docx')), null)
+      await ctx.until(async () => (await areaTabs(ctx)).some(t => t.title.toLowerCase().endsWith('.docx') && t.title.includes('取消')), 30000)
+      ctx.check('UEV-12：说明面按钮也能转开（取消不锁死）', (await areaTabs(ctx)).some(t => t.title.toLowerCase().endsWith('.docx')), null)
     } else {
       // 无转换通道：explicit exit responds — the conversion attempt lands the
       // failed face again (no tab). 「取消不锁死」= 按钮有真实的去向。
       await ctx.until(async () => (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1, 15000)
-      ctx.check('UEV-12（无转换通道）：说明面按钮也触发转换尝试（落到 failed 面，无新页签）', (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1 && !(await openTabs(ctx)).some(t => t.title.toLowerCase().endsWith('.docx')), null)
+      ctx.check('UEV-12（无转换通道）：说明面按钮也触发转换尝试（落到 failed 面，无新页签）', (await domCount(ctx, '[data-testid="browser-area-file-legacy-failed"]')) === 1 && !(await areaTabs(ctx)).some(t => t.title.toLowerCase().endsWith('.docx')), null)
     }
 
     // ── the .ppt leg (capability matrix, recorded per machine) ────────────
@@ -169,12 +170,12 @@ export const LEGACY_OFFICE: Scenario = {
       // is the answer.
       if (hasConverter) {
         await ctx.until(async () => {
-          const tabs = await openTabs(ctx)
+          const tabs = await areaTabs(ctx)
           const unavailable = await domCount(ctx, '[data-testid="browser-area-file-legacy-unavailable"]')
           return tabs.some(t => t.title.toLowerCase().endsWith('.pptx')) || unavailable > 0
         }, 30000)
         const unavailable = await domCount(ctx, '[data-testid="browser-area-file-legacy-unavailable"]')
-        const tabsNow2 = await openTabs(ctx)
+        const tabsNow2 = await areaTabs(ctx)
         if (unavailable > 0) {
           // No LibreOffice on this machine — the documented unavailable face.
           ctx.check('UEV-12(.ppt)：无 LibreOffice → unavailable 面', unavailable === 1, { face: await domText(ctx, '[data-testid="browser-area-file-legacy-unavailable"]') })

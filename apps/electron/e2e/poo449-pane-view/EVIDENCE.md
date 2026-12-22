@@ -1,8 +1,10 @@
 # 证据（EVIDENCE）— POO-449 万能编辑器·第一步（看）
 
-> 收口状态：复查小修轮（review P1-2 ②③ 产品三处 + ④ 断言口径）。本文件是
-> 真实的收口文档：修前基线缺口如实记录、修后门禁清单、UEV→场景映射、
-> 复查修复记录（§6）、跑法与已知环境限制、待验收首跑清单（§7）。
+> 收口状态：验收首跑完成（2026-12-22，§8）。复查小修轮（review P1-2 ②③
+> 产品三处 + ④ 断言口径）之后，REPRO 6/6、默认全集（implemented 9 条）与
+> 三条 partial 显式跑（UEV-10/11/15）全部真机绿；过程中修的均为 harness
+> 场景/等待/输入口径，未动产品代码；一处疑似产品缺口（UEV-11 ⌘F 宿主窗口
+> 路由）已留证待裁决。
 
 ## 1. 修前基线：缺失（如实记录）
 
@@ -173,3 +175,96 @@ POO449_SCENARIOS=UEV-15 bun apps/electron/e2e/poo449-pane-view/run.mjs
       `legacy-office-converter.isolated.ts` 的集成分支 +
       UEV-12 的 `.ppt` 真转开分支（harness 本体已携带转换通道，缺的只是该机
       LibreOffice 与夹具）
+
+## 8. 验收首跑结果（2026-12-22，真机全绿 + 口径修正清单）
+
+真机：macOS（arm64），真实 Electron 39 + 真实键鼠注入（sendInputEvent），
+证据根 `/tmp/poo449-pane-view-a6d9156c/evidence/`（每轮 `run-<时间戳>-<pid>/`）。
+**只修 harness 场景/等待/输入口径，未改任何产品代码。**
+
+### 8.1 最终真跑结果
+
+| 场景 | 结果 | 轮次 |
+|---|---|---|
+| REPRO-P1..P5（6 条零残留门禁） | PASS 6/6 | `run-20261222-012413-59569`（helpers 修改后复跑） |
+| UEV-05 | PASS | `run-20261222-012008-45028` |
+| UEV-06 | PASS | 同上 |
+| UEV-07 | PASS | 同上 |
+| UEV-08 | PASS | 同上 |
+| UEV-09 | PASS | 同上 |
+| UEV-10（partial，显式跑） | PASS | `run-20261222-011729-40505` |
+| UEV-11（partial，显式跑） | PASS | `run-20261222-011621-39121` |
+| UEV-12 | PASS | `run-20261222-012112-46078`（.ppt 夹具缺席按设计记录） |
+| UEV-13 | PASS | 同上 |
+| UEV-14 | PASS | 同上 |
+| UEV-15（partial，显式跑） | PASS | 同上 |
+| UEV-16 | PASS | 同上 |
+
+§7 清单核销：REPRO ✓、默认全集 ✓、UEV-10 显式 ✓；UEV-12 的 .doc/.xls 真转
+开分支在本机真跑（textutil/SheetJS），`.ppt` 真转开分支仍待可用 LibreOffice。
+
+### 8.2 首跑修的口径问题（现象 → 根因 → 修法）
+
+1. **UEV-05 键入页码 40 超时（首跑主诉）**：真实点击聚焦正常，键事件也到
+   达 renderer（Enter 甚至触发 blur），但输入框值不变——Electron 39 的
+   `sendInputEvent({type:'keyDown'})` 对可打印字符只到键不到字。→ `pressChord`
+   对裸可打印字符补发 `type:'char'` 事件（同一真实输入管线）。
+2. **UEV-05 键入偶发「401」**：⌘A 全选与点击焦点竞态（全选偶发塌回光标），
+   数字插入未替换。→ 键入前等 `activeElement` 落在输入框 + ⌘A 后逐位校验
+   输入值，不一致则以真实键（⌘A+重打）重试（≤3 次），证据 `UEV-15` 同款
+   `UEV-05-page-input-typed`。
+3. **UEV-05 总页数「/ –」竞态**：文档未加载完就读到占位符。→ 等
+   `pdf-page-total` 文本 == 「/ 60」（20s）再断言。
+4. **UEV-05 缩放三档 rect 读到 0/null**：缩放切档重挂 canvas（pdf.js 异步
+   重渲染），标签翻转后立即采样为时过早。→ `stableCanvasRect`（非零且两次
+   采样宽度一致再读）。
+5. **UEV-05 fit-width 宽差 11px**：场景拿栏根宽度近似 fit 容器——产品 fit
+   数学量的是滚动容器 `clientWidth`（竖向滚动条已占宽）。→ 断言改为
+   `canvas == scroller.clientWidth − 32`（同一元素两侧同源）。
+6. **UEV-06 书签索引错位**：硬编码 index 7 实为「2.1.1 File naming」→ 页 6；
+   「2.2 Reviews」在 flatten 序里是 index 8（大纲含根书签）。→ 按标题
+   找条目再真实点击；目录条目数等待加大到 30s（异步 dest 解析 ×12 冷启动竞态）。
+7. **helpers.waitForGone 永假（全局根因，首跑最大坑）**：探针写成
+   `!ctx.js(...)`——对 Promise 对象取反恒为 false，`waitForGone` 无论 DOM
+   如何都跑满超时并抛错（UEV-07 搜索面板、UEV-12 确认对话框均实为已关闭、
+   截图为证）。→ 改 `!(await ctx.js(...))`。
+8. **UEV-12 页签断言读错清单**：转换开的新页签走 `browserArea.openFile`，
+   是 AREA 页签——`openTabs(ctx)`（TabShell atom）永远看不到。→ 改读
+   `ctx.browserArea.list()`（本会话区域页签，Main 侧权威）。
+9. **UEV-12 说明面按钮转开后标题含「取消」**：断言未变（真实通过）。
+10. **UEV-14「en 头部无 CJK」误扫内容**：旧探针读整个 office-preview 子树，
+    扫进幻灯片内容（中文夹具）与路径徽标（中文文件名）。→ 收窄为 chrome
+    控件集（8 个新控件的 aria-label/title/text）。
+11. **UEV-14/15 右栏宽度跨轮残留**：右栏宽度 ratio 持久化在 profile 的
+    localStorage，上一轮的窄栏让本轮控件收缩、aria 读 null。→ UEV-14 开场
+    用真实 sash 按键（逐按等待生效）加宽回 ≥600px。
+12. **UEV-15 分隔条连按失效**：sash handler 从 render closure 读
+    widthRatio，连按全部基于同一旧值（90 按只收到 ~454px）。→ 逐按等待
+    宽度真实变化再按下一键。
+
+### 8.3 降档（UEV-10 先例，均有实况证据）
+
+- **UEV-11 → partial**：PPT 文件页签的 ⌘F nudge 在宿主窗口不可达。⌘F 的
+  Main 侧来源只有 BPM 实例 webContents 与独立窗口 carrier 的
+  before-input-event；宿主窗口渲染的 FILE 页签没有任何 ⌘F 通路（宿主
+  renderer 无监听、产品菜单无 ⌘F 加速器；首跑实测无面板/无 FindBar/焦点
+  不落输入框，证据 `UEV-11-ppt-host-no-route`）。网页页签 ⌘F 改走真实
+  路径（guest BrowserView webContents 的真实按键，`UEV-11-web-guest`）真跑绿；
+  PDF 页签零面板/零 FindBar 保持绿。**疑似产品缺口（宿主窗口 ⌘F 路由缺失），
+  待裁决；harness 不补产品代码。**
+- **UEV-15 → partial**：「240px 地板 + 窄档两档」不可达——键盘地板是
+  `CANVAS_PANE_MIN_RATIO(0.25) × 1440 = 360px`，restore 也按带钳制
+  （canvas-pane.ts）；压窄窗口到 960/1080 触发 POO-398 让位链把右栏整个
+  收起（toast「空间不足：右侧栏已收起」+ width=1，fold demo 证据
+  `UEV-15-fold-demo`/`UEV-15-narrow-tier-gap` 随场景落盘）。可达子集真跑绿：
+  真实键盘地板 360px + 全控件 rect 不出栏 + 真实点击（›/−/关闭）+ 两条
+  页码胶囊 aria。两档规则的组件级覆盖在 isolated rect 模型（240/306/360）。
+- **UEV-07 关闭断言加强（非降档）**：`waitForGone` 修复后保留更强的
+  「面板卸载且不再出现」校验（逐轮采样落盘 `UEV-07-close-poll`）。
+
+### 8.4 疑似产品缺陷（不修，待编排方裁决）
+
+- **宿主窗口 FILE 页签无 ⌘F 通路**（UEV-11 降档根因，见 8.3）。产品行内
+  注释设想的「Main 只在焦点于右栏根内时拦截 ⌘F」并未实现；如需达成
+  「PPT 页签 ⌘F 开搜索面板」，需要产品侧在宿主窗口（或右栏根聚焦时）补
+  ⌘F 拦截→nudge 的路由。

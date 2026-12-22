@@ -26,7 +26,6 @@ import {
   paneProbe,
   visibleRectOf,
   waitFor,
-  waitForGone,
 } from './helpers'
 
 type Ctx = Parameters<Scenario['run']>[0]
@@ -46,6 +45,12 @@ export const PPTX_CHROME: Scenario = {
     ctx.check('UEV-07 前置：页码指示器出现', Boolean(idleIndicator), { idleIndicator })
 
     // ── thumbnails ────────────────────────────────────────────────────────
+    // 首跑修正: the office chrome mounts progressively — the page indicator
+    // can exist while the header actions are still laying out, so wait for
+    // the toggle to be VISIBLE before the real click (a bare waitFor+
+    // clickVisibleReal raced its own mount and returned false on the
+    // second run).
+    await ctx.until(async () => Boolean(await visibleRectOf(ctx, '[data-testid="office-thumbs-toggle"]')), 15000)
     ctx.check('UEV-07 步骤：真实点击缩略图开关', await clickVisibleReal(ctx, '[data-testid="office-thumbs-toggle"]'), null)
     await waitFor(ctx, '[data-testid="office-thumb-rail"]')
     // The rail lazily renders all 12 (the serial queue drains quickly on a
@@ -87,7 +92,32 @@ export const PPTX_CHROME: Scenario = {
 
     // Closing clears the highlights and unmounts the panel.
     ctx.check('UEV-07 步骤：真实点击搜索关闭', await clickVisibleReal(ctx, '[data-testid="office-search-close"]'), null)
-    await waitForGone(ctx, '[data-testid="office-search-panel"]')
+    // 首跑修正: the close contract is「the panel is GONE and STAYS gone」—
+    // poll with a VERIFIED window (each poll's outcome recorded; a rejection
+    // or a re-mount shows up in the evidence) instead of a bare waitForGone,
+    // whose silent error-swallowing turned the 首跑 failure into an
+    // undiagnosable 15s timeout while the panel was provably absent.
+    const pollLog: Array<{ i: number; panel: boolean; err: string | null; ms: number }> = []
+    let verifiedGone = false
+    let sawReturn = false
+    for (let i = 0; i < 24; i++) {
+      const t0 = Date.now()
+      try {
+        const present = await ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="office-search-panel"]'))`)
+        pollLog.push({ i, panel: present, err: null, ms: Date.now() - t0 })
+        if (present) sawReturn = true
+        // Gone on two consecutive samples ≥400ms apart = verified unmount.
+        if (!present && pollLog.length >= 2 && pollLog[pollLog.length - 2].panel === false) {
+          verifiedGone = true
+          break
+        }
+      } catch (err) {
+        pollLog.push({ i, panel: false, err: String(err).slice(0, 200), ms: Date.now() - t0 })
+      }
+      await new Promise(r => setTimeout(r, 400))
+    }
+    ctx.evidence('UEV-07-close-poll', { verifiedGone, sawReturn, polls: pollLog })
+    ctx.check('UEV-07：关闭后搜索面板卸载且不再出现', verifiedGone && !sawReturn, { verifiedGone, sawReturn })
     await ctx.until(async () => (await domCount(ctx, '.polo-pptx-search-hit')) === 0, 8000)
     ctx.check('UEV-07：关闭后高亮清空', (await domCount(ctx, '.polo-pptx-search-hit')) === 0, null)
   },

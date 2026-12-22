@@ -31,9 +31,12 @@ export async function waitFor(ctx: ScenarioContext, selector: string, ms = 15000
   await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), ms)
 }
 
-/** Wait until the selector disappears. */
+/** Wait until the selector disappears. 首跑修正: the probe must AWAIT inside
+ * the negation — `!ctx.js(...)` negates the PROMISE object (always truthy),
+ * which made every waitForGone run out its full timeout and throw regardless
+ * of the DOM (首跑实测：元素已卸载、截图为证，15s 轮询仍全报「存在」). */
 export async function waitForGone(ctx: ScenarioContext, selector: string, ms = 15000): Promise<void> {
-  await ctx.until(async () => !ctx.js<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), ms)
+  await ctx.until(async () => !(await ctx.js<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)), ms)
 }
 
 export const domText = (ctx: ScenarioContext, selector: string) =>
@@ -74,8 +77,15 @@ const acceleratorToken = (rawKey: string) =>
   : rawKey === 'ArrowRight' ? 'Right'
   : rawKey
 
+import { webContents } from 'electron'
+
 /** One real key press (keyDown + keyUp) with optional modifiers, injected
- * through the host window's REAL input pipeline. */
+ * through the host window's REAL input pipeline. For a bare printable
+ * character (no meta/ctrl/alt) a `char` event rides between keyDown and
+ * keyUp: sendInputEvent's raw keyDown does NOT insert text (首跑实测 — the
+ * key events reach the renderer and Enter even blurs the target, but the
+ * input's value never changes), so a digit typed into an input needs the
+ * char event — the same sendInputEvent pipeline the OS text path uses. */
 export async function pressChord(
   ctx: ScenarioContext,
   chord: { key: string; meta?: boolean; shift?: boolean; ctrl?: boolean; alt?: boolean },
@@ -88,6 +98,10 @@ export async function pressChord(
   const wc = ctx.host.webContents
   const key = acceleratorToken(chord.key)
   wc.sendInputEvent({ type: 'keyDown', keyCode: key, modifiers } as unknown as Electron.KeyboardInputEvent)
+  const barePrintable = modifiers.length === 0 && key.length === 1 && /[ -~]/.test(key)
+  if (barePrintable) {
+    wc.sendInputEvent({ type: 'char', keyCode: key } as unknown as Electron.KeyboardInputEvent)
+  }
   wc.sendInputEvent({ type: 'keyUp', keyCode: key, modifiers } as unknown as Electron.KeyboardInputEvent)
 }
 
@@ -161,6 +175,33 @@ export async function clickVisibleReal(ctx: ScenarioContext, selector: string): 
   if (!rect) return false
   await clickAt(ctx, Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2))
   return true
+}
+
+/** The AREA web tab's guest page webContents (a BPM BrowserView attached to
+ * the host window, matched by a URL fragment). A real user's keystrokes land
+ * HERE while the web tab is active — Main's before-input-event on this
+ * webContents is the ⌘F/⌘W route (UEV-11), exactly like the carrier's own
+ * route UEV-13 drives. Null when no matching guest exists. */
+export function guestPageWebContents(ctx: ScenarioContext, urlIncludes: string): Electron.WebContents | null {
+  const all = webContents.getAllWebContents()
+  return all.find(wc => !wc.isDestroyed() && wc.getType() === 'browserView' && wc.getURL().includes(urlIncludes)) ?? null
+}
+
+/** One real key press on a NON-host webContents (the guest/cARRIER focused
+ * surface), same chord semantics as pressChord. */
+export async function pressChordOn(wc: Electron.WebContents, chord: { key: string; meta?: boolean; ctrl?: boolean; shift?: boolean; alt?: boolean }): Promise<void> {
+  const modifiers: string[] = []
+  if (chord.meta) modifiers.push('meta')
+  if (chord.ctrl) modifiers.push('control')
+  if (chord.shift) modifiers.push('shift')
+  if (chord.alt) modifiers.push('alt')
+  const key = acceleratorToken(chord.key)
+  wc.sendInputEvent({ type: 'keyDown', keyCode: key, modifiers } as unknown as Electron.KeyboardInputEvent)
+  const barePrintable = modifiers.length === 0 && key.length === 1 && /[ -~]/.test(key)
+  if (barePrintable) {
+    wc.sendInputEvent({ type: 'char', keyCode: key } as unknown as Electron.KeyboardInputEvent)
+  }
+  wc.sendInputEvent({ type: 'keyUp', keyCode: key, modifiers } as unknown as Electron.KeyboardInputEvent)
 }
 
 // ── U0 probes (page-evaluated through __harness) ───────────────────────────
