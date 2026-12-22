@@ -46,6 +46,7 @@ import type {
   Effect,
 } from '../types'
 import type { Message } from '../../../shared/types'
+import { i18n } from '@polo-ai/shared/i18n'
 import { generateMessageId, appendMessage } from '../helpers'
 import { localizeChatBillingError } from '../../lib/chat-billing-error'
 
@@ -223,6 +224,14 @@ export function handleTypedError(
 /**
  * Handle status - status message (e.g., compacting)
  * Stores on session for ProcessingIndicator AND appends as message for TurnCard activity
+ *
+ * POO-479 unit 4 review (P2-2): the transcript row never renders the worker's
+ * raw English string. The `compacting` row carries the localized
+ * chat.processing.compacting copy (its statusType stays 'compacting' so the
+ * compaction_end conversion still upgrades it to the compaction_complete
+ * marker), and `continuing` appends NO transcript row at all — the bottom
+ * ProcessingIndicator already renders the localized 接着写 line from
+ * currentStatus (TC-BASE-02: 只有状态行这一行; TC-BASE-15: 中英文案都齐).
  */
 export function handleStatus(
   state: SessionState,
@@ -230,15 +239,19 @@ export function handleStatus(
 ): ProcessResult {
   const { session, streaming } = state
 
-  const statusMessage: Message = {
-    id: generateMessageId(),
-    role: 'status',
-    content: event.message,
-    timestamp: event.timestamp ?? Date.now(),
-    statusType: event.statusType,
+  let updatedSession = session
+  if (event.statusType !== 'continuing') {
+    const statusMessage: Message = {
+      id: generateMessageId(),
+      role: 'status',
+      content: event.statusType === 'compacting'
+        ? i18n.t('chat.processing.compacting')
+        : event.message,
+      timestamp: event.timestamp ?? Date.now(),
+      statusType: event.statusType,
+    }
+    updatedSession = appendMessage(session, statusMessage)
   }
-
-  const updatedSession = appendMessage(session, statusMessage)
 
   return {
     state: {

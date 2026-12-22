@@ -1,12 +1,22 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, beforeAll } from 'bun:test'
 import { handleStatus, handleInfo } from '../session'
+import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import type { SessionState, StatusEvent, InfoEvent } from '../../types'
 
 // POO-479 unit 4 — the new fields ride the existing status/info events:
 // status gains the 'continuing' phase (接着写), info gains the four turn-stop
-// markers the transcript renders as the localized chat.turnStop.* copy. The
-// handlers must pass both through verbatim — the transcript decides the
-// rendering from the machine statusType, never from the stored content.
+// markers the transcript renders as the localized chat.turnStop.* copy.
+// POO-479 unit 4 review (P2-2): the transcript status row never renders the
+// worker's raw English string — the compacting row carries the localized
+// chat.processing.compacting copy, and continuing lands NO transcript row at
+// all (only the bottom ProcessingIndicator's localized line). The
+// compaction_end cleanup conversion (role status + statusType compacting →
+// the compaction_complete marker) keeps working.
+
+beforeAll(() => {
+  setupI18n()
+  void i18n.changeLanguage('zh-Hans')
+})
 
 function makeState(): SessionState {
   return {
@@ -21,7 +31,7 @@ function makeState(): SessionState {
 }
 
 describe('handleStatus carries the POO-479 phase (unit 4)', () => {
-  it('continuing lands on the session status AND the transient status message', () => {
+  it('continuing lands ONLY on the session status — no transcript row', () => {
     const event: StatusEvent = {
       type: 'status',
       sessionId: 'session-1',
@@ -30,15 +40,16 @@ describe('handleStatus carries the POO-479 phase (unit 4)', () => {
     }
     const next = handleStatus(makeState(), event)
 
+    // The bottom ProcessingIndicator still gets the localized phase...
     expect(next.state.session.currentStatus).toMatchObject({
       message: 'Continuing where it left off...',
       statusType: 'continuing',
     })
-    const statusMessage = next.state.session.messages.find(m => m.role === 'status')
-    expect(statusMessage?.statusType).toBe('continuing')
+    // ...but the transcript grows NO row (the raw English line never renders).
+    expect(next.state.session.messages).toHaveLength(0)
   })
 
-  it('compacting is unchanged', () => {
+  it('compacting lands a transcript row localized from statusType (never the raw worker string)', () => {
     const event: StatusEvent = {
       type: 'status',
       sessionId: 'session-1',
@@ -47,6 +58,32 @@ describe('handleStatus carries the POO-479 phase (unit 4)', () => {
     }
     const next = handleStatus(makeState(), event)
     expect(next.state.session.currentStatus?.statusType).toBe('compacting')
+    const row = next.state.session.messages.find(m => m.role === 'status')
+    expect(row?.statusType).toBe('compacting')
+    // The localized copy — the English worker string must not leak into the
+    // transcript (TC-BASE-02 只有这一行 / TC-BASE-15 中英文案都齐).
+    expect(row?.content).toBe(i18n.t('chat.processing.compacting'))
+    expect(row?.content).not.toBe('Compacting context...')
+  })
+
+  it('the compaction_end cleanup still converts the compacting row (statusType kept)', () => {
+    const statusNext = handleStatus(makeState(), {
+      type: 'status',
+      sessionId: 'session-1',
+      message: 'Compacting context...',
+      statusType: 'compacting',
+    })
+    const infoNext = handleInfo(statusNext.state, {
+      type: 'info',
+      sessionId: 'session-1',
+      message: 'Compacted context to fit within limits',
+      statusType: 'compaction_complete',
+    })
+    // The localized compacting row is upgraded to the compaction_complete marker.
+    const converted = infoNext.state.session.messages.find(m => m.statusType === 'compaction_complete')
+    expect(converted).toBeDefined()
+    expect(converted!.role).toBe('info')
+    expect(infoNext.state.session.currentStatus).toBeUndefined()
   })
 })
 

@@ -42,7 +42,18 @@ const PLAN_TABLE_EN: Record<(typeof NEW_KEYS)[number], string> = {
 };
 
 /** Spec 3.6 rule 3: 说结果不说机制 — these words never appear in Polo copy. */
-const BANNED_WORDS = ["截断", "上限", "压缩", "上下文", "重试", "分块", "token", "Token", "TOKEN"];
+const BANNED_WORDS = [
+  // zh (the original audit's list; 上限/截断 doubles as the ja kanji form)
+  "截断", "上限", "压缩", "上下文", "重试", "分块",
+  // en mechanism vocabulary (review P3: the audit covered zh only)
+  "retry", "Retry", "RETRY",
+  "context", "Context",
+  "token", "Token", "TOKEN",
+  "truncate", "Truncate", "TRUNCATE",
+  "chunk", "Chunk", "CHUNK",
+  // ja mechanism vocabulary
+  "再試行", "リトライ", "トークン", "切り詰め", "圧縮", "文脈", "分割", "チャンク",
+];
 
 function locale(lang: string): Record<string, string> {
   return JSON.parse(readFileSync(join(LOCALES_DIR, `${lang}.json`), "utf-8")) as Record<string, string>;
