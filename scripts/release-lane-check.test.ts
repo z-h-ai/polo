@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import {
   evaluateReleaseLane,
   isLaneEnabled,
@@ -120,6 +120,13 @@ describe('release-lane-check CLI', () => {
   const remote = mkdtempSync(join(tmpdir(), 'polo-lane-cli-'))
   const config = join(remote, 'config.json')
   const script = join(import.meta.dir, 'release-lane-check.ts')
+  let tagged = ''
+  let other = ''
+  beforeAll(() => {
+    expect(spawnSync('git', ['init', '-q', '--bare', remote]).status).toBe(0)
+    tagged = blob('tagged commit')
+    other = blob('another release')
+  })
   afterAll(() => rmSync(remote, { recursive: true, force: true }))
 
   function blob(content: string): string {
@@ -129,23 +136,32 @@ describe('release-lane-check CLI', () => {
     }).stdout.trim()
   }
   function setLane(sha: string): void {
-    const args = sha === '' ? ['delete-ref', RELEASE_LANE_REF] : ['update-ref', RELEASE_LANE_REF, sha]
+    const args = sha === '' ? ['update-ref', '-d', RELEASE_LANE_REF] : ['update-ref', RELEASE_LANE_REF, sha]
     expect(spawnSync('git', ['-C', remote, ...args]).status).toBe(0)
   }
-  function runCli(tagCommit: string, env: Record<string, string> = {}) {
+  function runCli(tagCommit: string, env: Record<string, string> = {}, extraArgs: string[] = []) {
     const result = spawnSync(
       'bun',
-      [script, 'check', '--tag', 'v1.2.3', '--commit', tagCommit, '--remote', remote, '--config', config],
+      [
+        script,
+        'check',
+        '--tag',
+        'v1.2.3',
+        '--commit',
+        tagCommit,
+        '--remote',
+        remote,
+        '--config',
+        config,
+        ...extraArgs,
+      ],
       { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env } },
     )
     return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
   }
 
   it('tells a free lane, another release on the lane and a match apart', () => {
-    expect(spawnSync('git', ['init', '-q', '--bare', remote]).status).toBe(0)
-    const tagged = blob('tagged commit')
-    const other = blob('another release')
-
+    setLane('')
     const missing = runCli(tagged)
     expect(missing.status).toBe(1)
     expect(missing.stderr).toContain(`${RELEASE_LANE_REF} 不存在`)
@@ -164,11 +180,53 @@ describe('release-lane-check CLI', () => {
     expect(match.stdout).not.toContain('下一步')
   })
 
-  it('annotates the failure for GitHub Actions and keeps the plain text', () => {
-    const result = runCli(blob('some commit'), { GITHUB_ACTIONS: 'true' })
+  it('annotates the failure, with the next step, for GitHub Actions', () => {
+    setLane('')
+    const result = runCli(tagged, { GITHUB_ACTIONS: 'true' })
     expect(result.status).toBe(1)
     expect(result.stdout).toContain('::error title=发号道校验未通过::')
-    expect(result.stderr).toContain('下一步')
+    expect(result.stdout).toContain('下一步')
+    for (const line of result.stdout.split('\n').filter((line) => line !== '')) {
+      expect(line.startsWith('::')).toBe(true)
+    }
+  })
+
+  it('escapes workflow commands that ride in through the tag name', () => {
+    const result = spawnSync(
+      'bun',
+      [
+        script,
+        'check',
+        '--tag',
+        'v1%0A::warning::injected',
+        '--commit',
+        tagged,
+        '--remote',
+        remote,
+        '--config',
+        config,
+      ],
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', GITHUB_ACTIONS: 'true' } },
+    )
+    expect(result.status).toBe(1)
+    const lines = result.stdout.trim().split('\n')
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('::error title=发号道校验未通过::')
+    expect(lines[0]).toContain('v1%250A%3A%3Awarning%3A%3Ainjected')
+  })
+
+  it('turns a thrown error into the same refusal instead of a raw stack', () => {
+    const badCommit = runCli('not-a-sha')
+    expect(badCommit.status).toBe(1)
+    expect(badCommit.stderr).toContain('发号道校验未通过')
+    expect(badCommit.stderr).toContain('下一步')
+    const usage = spawnSync('bun', [script, 'nonsense'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+    })
+    expect(usage.status).toBe(1)
+    expect(usage.stderr).toContain('Usage:')
+    expect(usage.stderr).toContain('下一步')
   })
 
   it('skips the gate, visibly, when the repository switch is off', () => {
@@ -177,5 +235,33 @@ describe('release-lane-check CLI', () => {
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('发号器已关闭')
     rmSync(config)
+  })
+})
+
+describe('readRemoteLane timeouts', () => {
+  it('gives up on a hung ls-remote after the time limit and says so', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-lane-hang-'))
+    const originalPath = process.env.PATH ?? ''
+    try {
+      // A "git" that never answers stands in for a black-holed connection.
+      writeFileSync(
+        join(dir, 'git'),
+        '#!/bin/sh\nexec sleep 20\n',
+      )
+      spawnSync('chmod', ['+x', join(dir, 'git')])
+      process.env.PATH = `${dir}${originalPath === '' ? '' : `:${originalPath}`}`
+      const started = Date.now()
+      const result = readRemoteLane('origin', RELEASE_LANE_REF, 1, 800)
+      expect(Date.now() - started).toBeLessThan(10_000)
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.message).toContain('读不到远端发号道')
+        expect(result.message).toContain('秒内没有返回')
+        expect(result.message).not.toContain('undefined')
+      }
+    } finally {
+      process.env.PATH = originalPath
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -95,8 +95,10 @@ export function parseLaneSha(lsRemoteOutput: string): string {
 }
 
 /**
- * The repository switch. No file, or a file that cannot be read, keeps the
- * gate on: only an explicit `enabled: false`-style value turns it off.
+ * The repository switch, read the same way everywhere (the pre-push hook and
+ * the issuer's own `lane_enabled` agree): on exactly when `enabled === true`.
+ * A missing file, or one that cannot be read, keeps the gate on — only a
+ * parsed config whose `enabled` is not the boolean `true` turns it off.
  */
 export function isLaneEnabled(configPath: string = LANE_CONFIG_PATH): boolean {
   if (!existsSync(configPath)) return true
@@ -119,13 +121,14 @@ export function readRemoteLane(
   remote: string,
   ref: string = RELEASE_LANE_REF,
   attempts: number = LS_REMOTE_ATTEMPTS,
+  timeoutMs: number = LS_REMOTE_TIMEOUT_MS,
 ): RemoteLaneRead {
   let lastError = ''
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const lsRemote = Bun.spawnSync(['git', 'ls-remote', remote, ref], {
       stdout: 'pipe',
       stderr: 'pipe',
-      timeout: LS_REMOTE_TIMEOUT_MS,
+      timeout: timeoutMs,
     })
     if (lsRemote.exitCode === 0) {
       try {
@@ -135,31 +138,38 @@ export function readRemoteLane(
       }
     }
     const stderr = lsRemote.stderr.toString().trim()
+    // Bun leaves signalCode undefined on a normal exit; a kill sets it.
+    const killed = lsRemote.signalCode != null ? String(lsRemote.signalCode) : ''
     lastError =
       stderr !== ''
         ? stderr
-        : lsRemote.signalCode !== null
-          ? `${LS_REMOTE_TIMEOUT_MS / 1000} 秒内没有返回（按 ${lsRemote.signalCode} 中止）`
-          : `退出码 ${lsRemote.exitCode}`
+        : killed !== ''
+          ? `${timeoutMs / 1000} 秒内没有返回（按 ${killed} 中止）`
+          : `退出码 ${lsRemote.exitCode ?? '未知'}`
     if (attempt < attempts) Bun.sleepSync(1000 * attempt)
   }
   return { ok: false, message: `读不到远端发号道 ${ref}（git ls-remote ${remote}）：${lastError}` }
 }
 
 // GitHub Actions reads `::error::`/`::notice::` and shows them as run
-// annotations; everywhere else the same text goes to the terminal.
-function announce(kind: 'error' | 'notice', title: string, text: string): void {
+// annotations; everywhere else the same text goes to the terminal. `%`, `:``
+// and newlines are escaped so a tag name cannot shape the annotation.
+function annotationText(text: string): string {
+  return text.replace(/%/g, '%25').replace(/\r/g, '').replace(/\n/g, '%0A').replace(/::/g, '%3A%3A')
+}
+function announce(kind: 'error' | 'notice', title: string, text: string, nextStep?: string): void {
   if (process.env.GITHUB_ACTIONS === 'true') {
-    process.stdout.write(`::${kind} title=${title}::${text.replace(/\s+/g, ' ')}\n`)
+    const step = nextStep === undefined ? '' : ` 下一步：${nextStep}`
+    process.stdout.write(`::${kind} title=${title}::${annotationText(text + step)}\n`)
     return
   }
   const stream = kind === 'error' ? process.stderr : process.stdout
   stream.write(`${title}：${text}\n`)
+  if (nextStep !== undefined) stream.write(`  下一步：${nextStep}\n`)
 }
 
 function refuse(message: string, nextStep: string): never {
-  announce('error', '发号道校验未通过', message)
-  process.stderr.write(`  下一步：${nextStep}\n`)
+  announce('error', '发号道校验未通过', message, nextStep)
   process.exit(1)
 }
 
@@ -203,10 +213,17 @@ async function runCheck(argv: string[]): Promise<void> {
 
 if (import.meta.main) {
   const [command, ...argv] = process.argv.slice(2)
-  if (command !== 'check') {
-    throw new Error(
-      'Usage: bun scripts/release-lane-check.ts check --tag vX.Y.Z --commit <sha> [--remote origin] [--ref refs/release/lane] [--config .release-lane.json]',
-    )
+  try {
+    if (command !== 'check') {
+      throw new Error(
+        'Usage: bun scripts/release-lane-check.ts check --tag vX.Y.Z --commit <sha> [--remote origin] [--ref refs/release/lane] [--config .release-lane.json]',
+      )
+    }
+    await runCheck(argv)
+  } catch (error) {
+    // Anything thrown (bad arguments, malformed SHA) is a refusal too, and
+    // gets the same annotation instead of a raw stack in the run log.
+    refuse(error instanceof Error ? error.message : String(error), '核对本次发布的 tag 与提交参数后重跑；仍失败则请发版负责人处理。')
   }
-  await runCheck(argv)
 }
+

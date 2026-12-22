@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
+import { isLaneEnabled } from '../release-lane-check'
 
 // POO-466: the pre-push hook must only let the release lane issuer push v*
 // tags. The hook is a husky shell fragment (run as `sh -e .husky/pre-push`
@@ -94,18 +95,35 @@ describe('husky pre-push release lane gate', () => {
     expect(result.stderr).toBe('')
   })
 
-  it('steps aside when the repository switch is off, and stays on when it is unreadable', () => {
-    // The hook reads the switch from the worktree it is pushing from.
+  it('reads the repository switch exactly like the CI gate does', () => {
+    // The hook reads the switch from the worktree it is pushing from; the CI
+    // gate (and the issuer) read the same file. One spelling table for all of
+    // them: on only for the boolean true, off for anything else that parses,
+    // on when the file is missing or cannot be read.
     const repo = mkdtempSync(join(tmpdir(), 'polo-lane-hook-'))
     const config = join(repo, '.release-lane.json')
+    const spellings: Array<[string, boolean]> = [
+      ['{"version":1,"enabled":true}', true],
+      ['{ "version": 1, "enabled": false }', false],
+      ['{ "enabled": "false" }', false],
+      ['{ "enabled": "true" }', false],
+      ['{ "enabled": 0 }', false],
+      ['{ "version": 1 }', false],
+      ['{\n  "enabled":\n    false\n}', false],
+      ['{ "nested": { "enabled": false }, "enabled": true }', true],
+      ['{ "enabled": ', true],
+      ['null', false],
+    ]
     try {
       expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0)
-      writeFileSync(config, JSON.stringify({ version: 1, enabled: false }))
-      expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(0)
-      writeFileSync(config, JSON.stringify({ version: 1, enabled: true }))
-      expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(1)
-      // A switch that cannot be read must not open the gate.
-      writeFileSync(config, '{ "enabled": ')
+      for (const [content, on] of spellings) {
+        writeFileSync(config, content)
+        expect(isLaneEnabled(config)).toBe(on)
+        expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(on ? 1 : 0)
+      }
+      // No file at all is not a way off.
+      rmSync(config)
+      expect(isLaneEnabled(config)).toBe(true)
       expect(runHook(VERSION_TAG_PUSH, { cwd: repo }).status).toBe(1)
     } finally {
       rmSync(repo, { recursive: true, force: true })

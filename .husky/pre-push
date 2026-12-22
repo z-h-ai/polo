@@ -2,15 +2,27 @@
 # 推送时自带 GIT_FLOW_RELEASE_LANE=1；其余任何 v* tag 推送在此拦下。
 # husky 以 `sh -e` 执行本文件；stdin 每行格式：
 #   <本地引用> <本地sha> <远端引用> <远端sha>
-# 回退：.release-lane.json 的 enabled 明确写成 false 时整条发号机制关闭，这里放行
-#（发布流水线里的校验读的是同一个开关）；开关读不出来时照常拦。
+# 新推 tag：远端 sha 全 0；删除 tag：本地 sha 全 0（本地引用名是 (delete)）。
+#
+# 回退：.release-lane.json 的 enabled 不是 true（布尔字面量）时整条发号机制关闭，
+# 这里放行。判定与发布前校验（scripts/release-lane-check.ts）、发号器脚本
+# （git-flow-lib 的 lane_enabled）是同一条规则：只有 enabled === true 算开。
+# 文件读不出来、或没有 node 可用来读，都算开（照常拦）。
 if [ "${GIT_FLOW_RELEASE_LANE-}" = "1" ]; then
   exit 0
 fi
 
+lane_switch=0
 root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-if [ -f "$root/.release-lane.json" ] && \
-   grep -Eq '"enabled"[[:space:]]*:[[:space:]]*false' "$root/.release-lane.json"; then
+if [ -f "$root/.release-lane.json" ]; then
+  node -e '
+const fs = require("fs");
+let config;
+try { config = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (error) { process.exit(2); }
+process.exit(config && config.enabled === true ? 0 : 1);
+' "$root/.release-lane.json" || lane_switch=$?
+fi
+if [ "$lane_switch" -eq 1 ]; then
   exit 0
 fi
 
@@ -22,9 +34,8 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
   case "$remote_ref" in
     refs/tags/v[0-9]*)
       blocked=$((blocked + 1))
-      # A deletion has zeros on both sides; a new tag only on the remote side.
       if [ "$_local_sha" = "0000000000000000000000000000000000000000" ]; then
-        echo "POO-466: 拒绝删除远端 $remote_ref —— 已发出去的版本号不删不挪（作废用 git-flow-release-finish --abandon，tag 保留）。" >&2
+        echo "POO-466: 拒绝删除远端 $remote_ref —— 已发出去的版本号不删不挪（作废用 git-flow-release-finish --abandon，tag 保留；要重发用新号）。" >&2
       else
         echo "POO-466: 拒绝推送 $remote_ref —— v* tag 只能由发号器推送。" >&2
         echo "  改用发号器收尾: git-flow-release-finish \"<发布说明>\"" >&2

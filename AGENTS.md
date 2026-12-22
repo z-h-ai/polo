@@ -47,10 +47,11 @@
 核心三条：新子域名必须"双登记"（阿里云 alidns 生效解析 + 腾讯 DNSPod 登记，缺一可能被腾讯侧拦截）；CI 部署走 `https://deploy.z-h-ai.com` + token，禁止回退 SSH 传输；禁止给腾讯 CWP 加地区登录白名单（会把真实入侵静音）。
 
 ## 发版（取号发车）
-- 发版只走 `git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`）。不要自己挑版本号、不要手工打或推 `v*` tag、不要挪已发的 tag。
+- 发版只走 `git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`；不在发布分支的目录里收尾时带 `--release=<发布分支>`）。不要自己挑版本号、不要手工打或推 `v*` tag；已发的 tag 不挪也不删（推送检查会拦）。
 - 号由发号器在收尾那一刻分配；发布分支名里预写的号只是预测。同一时间只有一个版本在发，别人在发时会直接告诉你等谁。
 - 收尾时如果分支上预写的号与发出的号不同，发号器会改写版本文件并停下：做完随版本号变化的收尾后，用 `git-flow-release-finish --resume "<发布说明>"` 接着发。推送后任何一步断掉，也是重跑 `--resume`。
 - CI 失败重跑 failed，不换号；要改内容用 `git-flow-release-finish --abandon` 作废后重来（号已经推出去就作跳号，没推出去不作跳号）。
-- 看谁在发：`git-flow-release-finish --status`。上线并核验更新通道后必须 `git-flow-release-finish --done` 交还；不交还的话，下一个版本要等到超时才能接管。
-- 回退整条发号机制：把 `.release-lane.json` 的 `enabled` 改成 `false` 并合入（推送检查与发布前校验同时放行，发版回到旧流程）。
+- 看谁在发：`git-flow-release-finish --status`。上线并核验更新通道后必须 `git-flow-release-finish --done` 交还。不交还的后果：已上线的版本，下一个版本取号时会自动交还；没上线的版本，下一个版本要等它超时（且没有 CI 在跑）才能接管。
+- 有发布运行在排队、进行中或等生产放行时不能接管别人的窗口；出口是拒绝或取消那条运行。
+- 回退整条发号机制：把 `.release-lane.json` 的 `enabled` 改成布尔值 `false`（不能写成字符串）并合入 dev 与 main。推送检查读的是工作区里的那份，发布前校验读的是 tag 提交里的那份，所以必须合入才对 CI 生效。
 - `.release-lane.json` 的 `online_version` 先直连更新服务器 `111.230.240.195`（gz-coolify-main）再走域名解析；更新服务器迁移后改这里。
