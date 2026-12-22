@@ -124,6 +124,16 @@ interface ProjectFileSyncEntry {
   knownRevision: number | null
   knownVersion: number | null
   knownServerChecksum: string | null | undefined
+  /**
+   * R5 H1-a: the checksum noteBoundCopyStamp stamped at BIND time — the
+   * server SERVED these bytes. This field is the ONLY stamp the conservative
+   * branch trusts: `knownServerChecksum` doubles as the tab recheck's rolling
+   * knowledge (noteServerAsset overwrites it with every read), so a read must
+   * never masquerade as a bind stamp there (the M1 leak — an unattached entry
+   * adopted the next recheck's new-version read as its "confirmed checksum"
+   * and auto-rebound over an unresolved three-option).
+   */
+  boundCopyChecksum: string | null
   /** The disk rev (sha256) at the last successful publish. */
   lastPublishedRev: string | null
   /** The content at the last known server state — the markdown merge base. */
@@ -208,6 +218,7 @@ function newEntry(realPath: string): ProjectFileSyncEntry {
     knownRevision: null,
     knownVersion: null,
     knownServerChecksum: undefined,
+    boundCopyChecksum: null,
     lastPublishedRev: null,
     baseContent: null,
     publishing: false,
@@ -407,18 +418,25 @@ export function confirmServerBytes(realPath: string, serverChecksum: string | nu
  * F-B (P0-2 主路径落点): the copy THIS renderer downloaded / re-verified in
  * THIS lifecycle gets its version's checksum stamped into the sync entry at
  * bind time — the server SERVED these bytes, so the stamp carries confirmed-
- * checksum semantics (`confirmedServerChecksumOf` reads it). The recheck's
- * 「首次复核+已落戳+相等 → clean 自动换新」 main path rides this stamp;
- * copies WITHOUT one (restored tabs after a restart, offline-fallback
- * copies) take the conservative dirty branch instead — 宁弹三选一不可静默
- * 覆盖. Creating the entry is fine: a stamp on a not-yet-attached entry
- * survives until the editor host attaches.
+ * checksum semantics (`confirmedServerChecksumOf` reads it back while no
+ * recheck has refreshed the knowledge yet). The recheck's 「首次复核+已落
+ * 戳+相等 → clean 自动换新」 main path rides this stamp; copies WITHOUT one
+ * (restored tabs after a restart, offline-fallback copies) take the
+ * conservative dirty branch instead — 宁弹三选一不可静默覆盖. Creating the
+ * entry is fine: a stamp on a not-yet-attached entry survives until the
+ * editor host attaches.
+ *
+ * R5 H1-a: the stamp lands in its OWN field (`boundCopyChecksum`), never
+ * only in `knownServerChecksum` — the latter is the recheck's rolling
+ * knowledge and noteServerAsset overwrites it on every read; the
+ * conservative verdict must not read that churn back as a bind stamp.
  */
 export function noteBoundCopyStamp(realPath: string, info: { checksum: string; version?: number }): void {
   if (typeof info.checksum !== 'string' || info.checksum.length === 0) return
   ensureEntry(realPath)
   patchEntry(realPath, {
     knownServerChecksum: info.checksum,
+    boundCopyChecksum: info.checksum,
     ...(typeof info.version === 'number' && info.version >= 1 ? { knownVersion: info.version } : {}),
   })
 }
@@ -477,40 +495,77 @@ export function actionSeqOf(realPath: string): number {
  * unpublished content (it raises the three-option instead — the decision is
  * the user's, never a silent discard).
  *
- * F-B redesign: the never-published branch is CONSERVATIVE again (the pre-R3
- * behavior). With a confirmed checksum on file (a bind stamp from this
- * lifecycle's download, or the previous recheck's read) the disk rev is
- * compared against it — equal means this copy corresponds to the confirmed
- * version (clean auto-rebind), different means real local-only bytes (the
- * three-option). WITHOUT any confirmed checksum (a restored tab after a
- * restart, an offline-fallback copy) the copy cannot prove its bytes are the
- * confirmed version → dirty (宁弹三选一不可静默覆盖). R3's first-recheck
- * exemption silently overwrote exactly those bytes. Publish knowledge on
- * file (lastPublishedRev) stays authoritative above it — the stale
- * confirmed checksum must not re-judge bytes the publish already accounted
- * for.
+ * F-B redesign: the never-published branch is CONSERVATIVE (the pre-R3
+ * behavior). Publish knowledge on file (lastPublishedRev) stays authoritative
+ * above it — the stale confirmed checksum must not re-judge bytes the
+ * publish already accounted for. Without publish knowledge, the disk rev is
+ * compared against the copy's PROVENANCE — and R5 H1 tightens what counts as
+ * provenance:
+ *
+ * - H1-a: only the BIND STAMP (noteBoundCopyStamp's own `boundCopyChecksum`
+ *   field) vouches for an entry the editor host has not attached yet (and
+ *   for one whose editor load has not settled). The caller's
+ *   `confirmedServerChecksum` / the entry's `knownServerChecksum` are the
+ *   recheck's rolling READS — noteServerAsset overwrites them every pass, so
+ *   treating them as a stamp let an unattached entry adopt the next recheck's
+ *   new-version read, judge itself clean and silently auto-rebind while the
+ *   three-option card was still up (探针 M1: #2 写入 → #3 读回 → 换新).
+ * - H1-c: when the registry KNOWS a writtenRev, it outranks the stamp
+ *   short-circuit — the applied ai-edit event adopts its rev into the
+ *   registry even with no editor mounted (the trusted side wrote the disk),
+ *   so a stamp-only judgment would bless bytes the trusted side already
+ *   moved past (探针 L1).
  */
-export function hasUnpublishedLocalWrite(realPath: string, confirmedServerChecksum?: string | null): boolean {
+export interface UnpublishedWriteJudgment {
+  /**
+   * R5 H1-b: false = THIS tab's face cannot host an editor mount (html 只读
+   * 预览/源码视图、无法预览 face、旧 office 转换 face、不支持图片 face、
+   * >100MB 未过预览闸 — ProjectFileViewer 的无 FileEditorMount 分支或页签
+   * 的 TooLargeFace)。这些面全部不可编辑 ⇒ 不可能有未发布本地字节 ⇒ 豁免
+   * 保守分支（维持原「首复核 clean 自动换新」）。仅在调用方能确定性判定
+   * 不可编辑时传 false——宁可少豁免（传 undefined 走保守）不可错豁免；
+   * 运行时才知道的形态（图片转码失败 imageUnsupported）不豁免。
+   */
+  hostFaceEditable?: boolean
+}
+
+export function hasUnpublishedLocalWrite(
+  realPath: string,
+  confirmedServerChecksum?: string | null,
+  judgment: UnpublishedWriteJudgment = {},
+): boolean {
   const entry = entries.get(realPath)
+  // R5 H1-a: a pending decision owns the file — this guard sits ABOVE the
+  // attachment check. An unattached entry must not judge provenance at all
+  // while a card is up, let alone launder a recheck read into a stamp.
+  if (entry?.conflict || entry?.incoming) return true
   if (!entry?.project) {
-    // R4 G1 (H1-a): the sync entry is not attached yet — the editor host
-    // mounts a lazy chunk + two IPCs AFTER the tab's first recheck answers.
-    // 冷启动下磁盘上可能躺着未发布字节（重启前的 journal 还在途）：无落戳
-    // 的副本证明不了自己就是服务器已确认版本 → 保守判 dirty（宁弹三选一
-    // 不可静默换新覆盖）。调用方带来的已确认 checksum 仍可作证。
-    const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : null
-    return !confirmed
+    // R5 H1-b: a face with no editor mount can never carry unpublished local
+    // bytes (nothing on it is editable) — the conservative branch keeps the
+    // original first-recheck auto-rebind there.
+    if (judgment.hostFaceEditable === false) return false
+    // R4 G1 (H1-a), tightened R5: the sync entry is not attached yet — the
+    // editor host mounts a lazy chunk + two IPCs AFTER the tab's first
+    // recheck answers. 冷启动下磁盘上可能躺着未发布字节（重启前的 journal
+    // 还在途）：没有 bind 落戳的副本证明不了自己就是服务器已确认版本 →
+    // 保守判 dirty（宁弹三选一不可静默换新覆盖）。
+    const stamped = entry?.boundCopyChecksum ?? null
+    if (!stamped) return true
+    // R5 H1-c: the registry may know MORE than the stamp — compare directly.
+    const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
+    if (writtenRev !== null) return writtenRev !== stamped
+    return false
   }
-  if (entry.conflict || entry.incoming) return true // a decision owns the file
   if (entry.phase === 'failed') return true
   const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
   if (writtenRev === null) {
     // R4 G1 (H1-b): the editor load (describe/readText) has not settled —
     // lastWrittenRev unknown. Without a bind stamp this copy cannot prove it
-    // is the served version → dirty; 已落戳的副本不受影响（stamp 证明 bind
-    // 时磁盘字节即所下发版本，编辑器尚未就绪时磁盘不可能有更新的写入）。
-    const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum
-    return !confirmed
+    // is the served version → dirty. R5 H1-a/c: the vouching evidence is the
+    // bind stamp's own field ONLY — the old code accepted the rolling recheck
+    // read here, and its 「编辑器未就绪时磁盘不可能有更新的写入」 premise
+    // missed the trusted side's own write path (探针 L1).
+    return !entry.boundCopyChecksum
   }
   if (entry.lastPublishedRev !== null && writtenRev !== entry.lastPublishedRev) return true
   if (entry.lastPublishedRev === null) {

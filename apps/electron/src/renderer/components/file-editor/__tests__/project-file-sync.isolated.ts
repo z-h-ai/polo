@@ -1015,13 +1015,17 @@ describe('POO-450 R4 G4: ai-edit 不 arm 渲染器发布（在途窗口零重复
 /* ------------------------------------------------------------------ */
 
 describe('POO-450 R4 G1: 编辑器未就绪的副本不得自动换新', () => {
-  it('sync entry 未 attach 且无已确认 checksum → dirty（H1-a）', () => {
+  it('sync entry 未 attach 且无落戳 → dirty；调用方带来的复核读数不再作证（R5 H1-a 收紧）', () => {
     // No entry at all — the tab recheck's first pass runs before the editor
-    // host attaches. Without a confirmed checksum the copy cannot prove its
-    // bytes are the served version → the conservative dirty verdict.
+    // host attaches. Without a bind stamp the copy cannot prove its bytes
+    // are the served version → the conservative dirty verdict.
     expect(hasUnpublishedLocalWrite(PATH, null)).toBe(true)
-    // A confirmed checksum the caller brings along still vouches for it.
-    expect(hasUnpublishedLocalWrite(PATH, REV1)).toBe(false)
+    // R5 H1-a: the caller's confirmed checksum is the recheck's rolling READ
+    // (noteServerAsset refreshes it every pass) — it must never masquerade as
+    // a bind stamp (探针 M1: the unattached entry adopted the next recheck's
+    // new-version read and auto-rebound under the unresolved card). ONLY
+    // noteBoundCopyStamp's own field vouches now.
+    expect(hasUnpublishedLocalWrite(PATH, REV1)).toBe(true)
   })
 
   it('sync entry 已挂但 lastWrittenRev 未定且无落戳 → dirty；已落戳 → clean（H1-b + 落戳对照）', () => {
@@ -1037,5 +1041,106 @@ describe('POO-450 R4 G1: 编辑器未就绪的副本不得自动换新', () => {
     // version — the clean auto-rebind path stays open.
     noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
     expect(hasUnpublishedLocalWrite(PATH, confirmedServerChecksumOf(PATH))).toBe(false)
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* POO-450 R5 H1: 未 attach entry 的保守判定不再采纳复核读数             */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 R5 H1: 保守分支只认 bind 落戳字段，incoming 守卫在先，registry 已知则优先', () => {
+  it('M1 三步: #1 dirty → incoming；#2 复核把新版本 checksum 写进无 project entry → 仍 dirty；#3 读回不再判 clean（M1 泄漏闭合，incoming 在时永不放行）', () => {
+    // #1: no entry at all (the reused copy never got a stamp) — the first
+    // recheck judges dirty and raises the three-option; noteIncomingVersion
+    // CREATES the project-less entry.
+    expect(hasUnpublishedLocalWrite(PATH, null)).toBe(true)
+    noteIncomingVersion(PATH, { version: 4, revision: 61 })
+    expect(getSnapshot(PATH)?.incoming?.version).toBe(4)
+    // #2: the entry EXISTS now, so the next recheck's noteServerAsset writes
+    // the new version's checksum into it — knowledge churn, nothing more.
+    noteServerAsset(PATH, { revision: 61, version: 4, checksumSha256: REVX })
+    expect(confirmedServerChecksumOf(PATH)).toBe(REVX)
+    // The incoming guard sits ABOVE the provenance judgment: the raised card
+    // keeps the file dirty no matter what the reads say.
+    expect(hasUnpublishedLocalWrite(PATH, REVX)).toBe(true)
+    // #3 (the leak): with the guard BELOW the project check and the caller
+    // arg treated as a stamp, this read-back judged CLEAN and silently
+    // re-fetched under the still-set card. Even with the card dismissed, the
+    // recheck's own read is not a stamp — the entry stays conservative.
+    clearIncomingVersion(PATH)
+    expect(hasUnpublishedLocalWrite(PATH, REVX)).toBe(true)
+    // …while a TRUE bind stamp vouches (the same discipline, positive form).
+    // The host-less truth has NO editor state: drop the beforeEach registry
+    // seed so lastWrittenRev stays unknown.
+    registry.__resetForTests()
+    noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
+    expect(hasUnpublishedLocalWrite(PATH, REVX)).toBe(false)
+  })
+
+  it('L1: 落戳在但 registry lastWrittenRev 已知且不同 → dirty（可信侧助手写入在未 attach 窗口移动过磁盘）', () => {
+    // The lifecycle's download stamped REV1 — before any editor attached.
+    noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
+    // The assistant's edit_file_at wrote the disk while the editor host was
+    // still loading; the applied event adopts its rev into the REGISTRY even
+    // with no editor mounted (queueFileEditResult's baseline adoption).
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-l1',
+      path: PATH,
+      status: 'applied',
+      rev: REV2,
+      changes: [],
+    })
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(REV2)
+    // The old stamp-only short-circuit judged clean (REV1 stamp, no registry
+    // consult) → auto-rebind over the assistant's UNPUBLISHED bytes. The
+    // registry compare (R5 H1-c) sees REV2 ≠ REV3 → dirty.
+    const before = confirmedServerChecksumOf(PATH)
+    expect(hasUnpublishedLocalWrite(PATH, before)).toBe(true)
+    // And once the trusted publish LANDS and a recheck confirms, the attached
+    // flow closes it the usual way (the stamp branch never blocks that).
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
+    confirmServerBytes(PATH, REV2)
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  it('R5 H1-b 豁免: hostFaceEditable:false（html/无法预览/旧 office/不支持图片/>100MB 的不可编辑面）→ 无落戳也判 clean（维持原首复核换新）', () => {
+    // No entry, no stamp — on a face WITH an editor this is dirty (above).
+    // On a host-less face nothing can write unpublished bytes, so the
+    // original first-recheck auto-rebind stays.
+    expect(hasUnpublishedLocalWrite(PATH, null, { hostFaceEditable: false })).toBe(false)
+    // Same for an existing project-less entry (raised incoming would still
+    // own the file — the guard outranks the exemption).
+    noteIncomingVersion(PATH, { version: 4 })
+    expect(hasUnpublishedLocalWrite(PATH, null, { hostFaceEditable: false })).toBe(true)
+    clearIncomingVersion(PATH)
+    expect(hasUnpublishedLocalWrite(PATH, null, { hostFaceEditable: false })).toBe(false)
+    // Absent/true (editable or unknown face) stays conservative — 宁可少豁免.
+    expect(hasUnpublishedLocalWrite(PATH, null)).toBe(true)
+    expect(hasUnpublishedLocalWrite(PATH, null, { hostFaceEditable: true })).toBe(true)
+  })
+
+  it('落戳字段独立于复核知识: noteServerAsset 刷新 knownServerChecksum 后，无落戳 entry 不被洗白、有落戳 entry 不被污染', () => {
+    // A project-less stamped copy: the stamp vouches even after the recheck
+    // refreshes the knowledge to a NEWER version's checksum. Host-less truth:
+    // no editor state at all.
+    registry.__resetForTests()
+    noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
+    noteServerAsset(PATH, { revision: 61, version: 4, checksumSha256: REVX })
+    const writtenRev = registry.getSnapshot(PATH)?.lastWrittenRev ?? null
+    expect(writtenRev).toBeNull() // no editor, no event — nothing newer known
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+    // The unstamped twin: the refreshed read must not act as a stamp.
+    registry.__resetForTests()
+    __resetProjectFileSyncForTests()
+    installBridge()
+    setupRegistry()
+    // A project-less entry carrying ONLY recheck knowledge (no stamp): the
+    // refreshed read leaves it conservative-dirty.
+    noteIncomingVersion(PATH, { version: 4 })
+    noteServerAsset(PATH, { revision: 61, version: 4, checksumSha256: REVX })
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
   })
 })

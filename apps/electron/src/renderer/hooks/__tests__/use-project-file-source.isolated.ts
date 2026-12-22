@@ -801,4 +801,91 @@ describe('POO-450 R4 G1: 复核先于挂载/加载 → dirty 三选一，绝不�
     expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming ?? null).toBeNull()
     resetU13State()
   })
+
+  /** R5 probe-parity clock: fake Date.now + capture the 60s recheck timer.
+   * The stub swallows RTL waitFor's own polling interval and `incoming` never
+   * touches the DOM, so callers poll the registry manually (`pollUntil`). */
+  async function withRecheckClock(run: (tick: () => Promise<void>, pollUntil: (judge: () => boolean) => Promise<void>) => Promise<void>): Promise<void> {
+    const realNow = Date.now
+    let fakeNow = realNow()
+    Date.now = () => fakeNow
+    const intervals: Array<{ fn: () => void; ms: number }> = []
+    const originalSetInterval = window.setInterval.bind(window)
+    ;(window as unknown as { setInterval: (fn: () => void, ms: number) => unknown }).setInterval = (fn: () => void, ms: number) => {
+      intervals.push({ fn, ms })
+      return 0
+    }
+    const { act: actLocal } = await import('@testing-library/react')
+    const pollUntil = async (judge: () => boolean): Promise<void> => {
+      for (let i = 0; i < 100; i++) {
+        if (judge()) return
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(judge()).toBe(true)
+    }
+    try {
+      await run(async () => {
+        fakeNow += 61_000
+        const mine = intervals.filter((interval) => interval.ms === 60_000)
+        mine[mine.length - 1]!.fn()
+        await actLocal(async () => {})
+      }, pollUntil)
+    } finally {
+      ;(window as unknown as { setInterval: typeof originalSetInterval }).setInterval = originalSetInterval as never
+      Date.now = realNow
+    }
+  }
+
+  it('R5 H1-a M1 三步（可编辑面）: 未 attach entry 被复核写入新 checksum → #2/#3 仍 dirty，绝不静默换新', async () => {
+    resetU13State()
+    // Every recheck answers the colleague's v4; the copy has no stamp and the
+    // editor host never attaches in time (the lazy chunk is still loading).
+    const v4 = { asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }
+    assetQueue = [v4, v4, v4]
+    await withRecheckClock(async (tick, pollUntil) => {
+      const view = render(createElement(Harness, { tab: boundTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+      try {
+        // #1 (mount recheck): dirty → the incoming card; the project-less
+        // entry is created; NO fetch.
+        await pollUntil(() => projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version === 4)
+        expect(fetchCalls).toHaveLength(0)
+        const base = fetchCalls.length
+        // #2: the entry exists now — noteServerAsset writes v4's checksum into
+        // it. The caller arg / knowledge churn must NOT read back as a stamp.
+        await tick()
+        await pollUntil(() => projectFileSync.confirmedServerChecksumOf(BOUND_PATH) === 'd'.repeat(64))
+        expect(fetchCalls.length).toBe(base)
+        expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(4)
+        // #3: the read-back no longer judges clean (R5 H1-a) — still no fetch,
+        // the card stays up until a bind stamp or the user decides.
+        await tick()
+        expect(fetchCalls.length).toBe(base)
+        expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(4)
+      } finally {
+        view.unmount()
+        resetU13State()
+      }
+    })
+  })
+
+  it('R5 H1-b 豁免（hook 层）: html 页签（只读 iframe 面）无落戳 entry → 首复核仍 clean 自动换新', async () => {
+    resetU13State()
+    const HTML_PATH = '/tmp/project-folder/report.html'
+    const v4 = { asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }
+    assetQueue = [v4]
+    fetchQueue = [{ path: HTML_PATH, version: 4, name: 'report.html', reused: false }]
+    // The html face never mounts FileEditorMount — nothing on it is editable,
+    // so no unpublished bytes can exist there and the conservative branch is
+    // exempt (the original first-recheck auto-rebind; 宁可少豁免不可错豁免).
+    const tab = boundTab({ url: HTML_PATH, title: 'report.html' })
+    const view = render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    try {
+      await waitFor(() => expect(fetchCalls).toHaveLength(1))
+      expect(openFileCalls).toHaveLength(1)
+      expect(projectFileSync.getSnapshot(HTML_PATH)?.incoming ?? null).toBeNull()
+    } finally {
+      view.unmount()
+      resetU13State()
+    }
+  })
 })

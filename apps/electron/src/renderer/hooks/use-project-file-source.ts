@@ -42,6 +42,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { classifyFile, legacyOfficeKind } from '@polo-ai/ui'
 import type { BrowserAreaOpenFileRef, PcEditLeaseDto } from '@polo-ai/shared/protocol'
 import type { BrowserAreaTabInfo } from '../../shared/types'
 import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
@@ -151,6 +152,36 @@ function normalizeVersion(value: number | null | undefined): number | null {
  * a second prefix judgment). */
 function isUnboundProjectTab(tab: BrowserAreaTabInfo): boolean {
   return tab.file?.state === 'project' && tab.url.startsWith('polo-ref://')
+}
+
+/**
+ * R5 H1-b: can THIS tab's face host an editor mount (FileEditorMount)?
+ * ProjectFileViewer renders WITHOUT one exactly on these deterministic
+ * branches (ProjectFileViewer.tsx; each branch's non-editability):
+ *
+ * - html (.html/.htm) — the hardened sandbox iframe (只读预览) + the
+ *   view-only source mode CodeBlock; no editing surface exists;
+ * - legacy office (.doc/.xls/.ppt) — the 「转成新格式后打开」 convert face;
+ *   it only clones to a new format, the copy itself is not editable here;
+ * - unpreviewable (classifyFile answers cannot-preview, an unknown binary) —
+ *   the unified 无法预览 face with the OS exits only;
+ * - oversized (>100MB) — the tab's render gate never mounts the viewer at
+ *   all (the TooLargeFace).
+ *
+ * Every one of these faces is read-only ⇒ the copy cannot gain unpublished
+ * local bytes on them ⇒ the recheck's conservative dirty branch is EXEMPT
+ * there (the original first-recheck auto-rebind stays). Runtime-discovered
+ * forms (image transcode failure) and office/image/pdf faces WITH a mount
+ * are NOT exempt — 宁可少豁免不可错豁免. The tab's `sizeBytes` mirrors the
+ * download grant's (the same input the 100MB gate above judges).
+ */
+function projectFileFaceHasEditableEditor(tab: BrowserAreaTabInfo): boolean {
+  const path = tab.url
+  if (/\.html?$/i.test(path)) return false
+  if (legacyOfficeKind(path)) return false
+  if (typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES) return false
+  const classification = classifyFile(path)
+  return Boolean(classification.canPreview && classification.type)
 }
 
 export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProjectFileSourceOptions): ProjectFileSourceState {
@@ -465,10 +496,16 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       // written to disk but NOT yet published (the 30s debounce window, a
       // failing publish, a pending journal entry) — a re-fetch would
       // silently overwrite those bytes. Only a truly clean copy auto-rebinds.
+      // R5 H1-b: the face classification rides along — a host-less face
+      // (html/无法预览/旧 office/不支持图片/>100MB) is exempt from the
+      // conservative branch (维持原首复核换新), every other face stays
+      // conservative while the entry's provenance is unproven (R5 H1-a).
       const dirty = fileEditorRegistry.hasUnwrittenChanges(
         fileEditorRegistry.getWrittenBaseline(boundPath)?.content ?? null,
         fileEditorRegistry.getPendingContent(boundPath),
-      ) || projectFileSync.hasUnpublishedLocalWrite(boundPath, confirmedServerChecksumBefore)
+      ) || projectFileSync.hasUnpublishedLocalWrite(boundPath, confirmedServerChecksumBefore, {
+        hostFaceEditable: projectFileFaceHasEditableEditor(currentTab),
+      })
       if (dirty) {
         // A pending publish conflict/incoming decision owns the file — do
         // not stack a second card on it.
