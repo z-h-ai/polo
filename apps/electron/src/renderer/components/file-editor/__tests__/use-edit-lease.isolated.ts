@@ -481,3 +481,75 @@ describe('POO-450 D6 (staging): the recheck lease read feeds the controller', ()
     expect(captured?.leaseInput).toBeNull()
   })
 })
+
+describe('POO-450 review R2 (D6): 自己的残留租约不是「他人正在编辑」', () => {
+  const OWN_DTO = LEASE(new Date(300_000).toISOString()) // whatever OUR acquire answered is ours
+
+  /** acquire → first tick renews → 停续 (phase idle, marker alive server-side,
+   * NO release op — the whole premise of the residual-lease window). */
+  async function driveToStalledIdle(apiOptions: { assetEditLease?: unknown } = { assetEditLease: null }) {
+    installElectronApi(calls, apiOptions)
+    calls.answers = [leaseFor(300_000)]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    await act(async () => {
+      clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+    await act(async () => {
+      clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(captured?.state.phase).toBe('idle')
+    // 停续 never released — the marker is still ours on the server.
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+  }
+
+  it('停续 → the recheck observes OUR OWN residual marker → stays idle, no 「【自己】正在编辑」 banner', async () => {
+    const apiOptions: { assetEditLease?: unknown } = { assetEditLease: null }
+    await driveToStalledIdle(apiOptions)
+
+    await act(async () => { captured?.noteObservedLease(OWN_DTO) })
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.state.holderName).toBeNull()
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+
+    // The same answer via the controller's own refresh() read path.
+    apiOptions.assetEditLease = OWN_DTO
+    await act(async () => { captured?.refresh() })
+    await settle()
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.state.holderName).toBeNull()
+
+    // And the ignored read planted nothing into the interrupt machinery: the
+    // user resuming to type re-acquires cleanly (the marker is still ours
+    // within its TTL) with no 「【自己】的编辑已中断」.
+    calls.answers = [leaseFor(900_000)]
+    await act(async () => { captured?.noteInteraction() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    expect(captured?.state.interruptedHolderName).toBeNull()
+  })
+
+  it('停续 → the recheck observes ANOTHER user\'s marker → normal held-by-other banner (identity never masks others)', async () => {
+    await driveToStalledIdle()
+
+    const other = { ...LEASE(new Date(clock.now() + 300_000).toISOString()), holderUserId: 'u-someone-else', holderDisplayName: '老王' }
+    await act(async () => { captured?.noteObservedLease(other) })
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('老王')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
+    const policy = resolveFileEditorPolicy({ format: 'markdown', lease: captured?.leaseInput ?? null })
+    expect(policy.directEditMode).toBe('none')
+  })
+
+  it('the refresh() path surfaces another user\'s marker on an idle controller exactly as before (mount-time read unchanged)', async () => {
+    installElectronApi(calls, { assetEditLease: LEASE('2026-01-01T09:00:00Z', '小周') })
+    await renderLease()
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('小周')
+  })
+})

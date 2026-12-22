@@ -208,6 +208,16 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
   // The last OTHER-lease we saw (held-by-other): its expiry decides
   // 「已中断」 (past expiry + empty read) vs 「正常离开」 (empty read before).
   const lastSeenOtherRef = useRef<{ holderName: string | null; expiresAt: number } | null>(null)
+  // D6 review fix: the identity of the last lease WE held (the acquire/renew
+  // answer's dto). 停续 (renewing stops) does NOT release — the marker stays
+  // valid server-side for its TTL, so a recheck read (refresh /
+  // noteObservedLease) still returns OUR dto. Without this record the
+  // controller read its own residual marker as held-by-other → 「【自己】正在
+  // 编辑」 banner + direct edit locked for up to the TTL, and (phase no longer
+  // idle) noteInteraction could not re-acquire to self-heal. Identity compares
+  // the server-stable fields ONLY — holderDisplayName/holderDeviceName resolve
+  // at read time and must not participate.
+  const lastHeldIdentityRef = useRef<{ holderUserId: string; acquiredAt: string; expiresAt: string } | null>(null)
   const renewTimerRef = useRef<unknown>(null)
   const aliveRef = useRef(true)
   const inFlightOpRef = useRef(false)
@@ -223,6 +233,18 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
       clock.clearTimeout(renewTimerRef.current)
       renewTimerRef.current = null
     }
+  }, [])
+
+  /** D6 review fix: does this observed dto carry OUR OWN residual marker?
+   * Matching reads are ignored — the surface stays idle, no banner, and
+   * nothing lands in lastSeenOtherRef (a later self-acquire must not read as
+   * 「自己的编辑已中断」). */
+  const isOwnResidualLease = useCallback((dto: PcEditLeaseDto | null | undefined): boolean => {
+    const identity = lastHeldIdentityRef.current
+    if (!identity || !dto) return false
+    return dto.holderUserId === identity.holderUserId
+      && dto.acquiredAt === identity.acquiredAt
+      && dto.expiresAt === identity.expiresAt
   }, [])
 
   const scheduleRenew = useCallback(() => {
@@ -260,6 +282,14 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
       if (!('status' in result)) return
       switch (result.status) {
         case 'held': {
+          // Still ours — refresh the residual identity from the live answer.
+          if (result.lease) {
+            lastHeldIdentityRef.current = {
+              holderUserId: result.lease.holderUserId,
+              acquiredAt: result.lease.acquiredAt,
+              expiresAt: result.lease.expiresAt,
+            }
+          }
           setState((prev) => ({
             ...prev,
             phase: 'held',
@@ -271,7 +301,9 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
           return
         }
         case 'held-by-other': {
-          // We lost the lease mid-renew — someone else holds it now.
+          // We lost the lease mid-renew — someone else holds it now; our
+          // residual identity is definitely gone.
+          lastHeldIdentityRef.current = null
           lastSeenOtherRef.current = result.lease
             ? { holderName: holderNameOf(result.lease), expiresAt: Date.parse(result.lease.expiresAt) }
             : null
@@ -328,6 +360,16 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
           const seen = lastSeenOtherRef.current
           const interrupted = seen !== null && clock.now() > seen.expiresAt
           lastSeenOtherRef.current = null
+          // (Re)acquired — record the lease identity for the residual check
+          // (D6 review fix): while 停续 leaves our marker valid server-side,
+          // recheck reads of it must not read as 「他人正在编辑」.
+          if (result.lease) {
+            lastHeldIdentityRef.current = {
+              holderUserId: result.lease.holderUserId,
+              acquiredAt: result.lease.acquiredAt,
+              expiresAt: result.lease.expiresAt,
+            }
+          }
           setState({
             phase: 'held',
             holderName: null,
@@ -341,6 +383,9 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
           return
         }
         case 'held-by-other': {
+          // The server affirms someone else holds it now — our residual
+          // identity is gone.
+          lastHeldIdentityRef.current = null
           lastSeenOtherRef.current = result.lease
             ? { holderName: holderNameOf(result.lease), expiresAt: Date.parse(result.lease.expiresAt) }
             : null
@@ -396,6 +441,9 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
         if (!aliveRef.current) return
         const dto = detail?.asset?.editLease ?? null
         if (dto && stateRef.current.phase !== 'held') {
+          // D6 review fix: our own residual marker (停续 left it valid for its
+          // TTL) — not 「他人正在编辑」; stay idle and record nothing.
+          if (isOwnResidualLease(dto)) return
           lastSeenOtherRef.current = { holderName: holderNameOf(dto), expiresAt: Date.parse(dto.expiresAt) }
           setState({
             phase: 'held-by-other',
@@ -414,7 +462,7 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
         // Degraded read → keep the last state (UEE-34).
       }
     })()
-  }, [])
+  }, [isOwnResidualLease])
 
   useEffect(() => {
     aliveRef.current = true
@@ -423,6 +471,7 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
       return
     }
     setState(IDLE_LEASE_STATE)
+    lastHeldIdentityRef.current = null
     refresh()
     return () => {
       aliveRef.current = false
@@ -463,6 +512,10 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
     const current = stateRef.current
     if (current.phase === 'held' || current.phase === 'dormant') return
     if (dto) {
+      // D6 review fix: a dto matching our own residual marker (停续 left it
+      // valid server-side for its TTL) is not 「他人正在编辑」 — ignore it and
+      // stay idle (noteInteraction keeps its self-healing acquire path).
+      if (isOwnResidualLease(dto)) return
       const holderName = holderNameOf(dto)
       const expiresAt = Date.parse(dto.expiresAt)
       lastSeenOtherRef.current = { holderName, expiresAt }
@@ -481,7 +534,7 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
     lastSeenOtherRef.current = null
     if (current.phase === 'idle' && current.holderName === null && current.expiresAt === null) return
     setState((prev) => ({ ...IDLE_LEASE_STATE, interruptedHolderName: prev.interruptedHolderName }))
-  }, [])
+  }, [isOwnResidualLease])
 
   const leaseInput = useMemo<FileEditorLeaseInput | null>(() => {
     if (state.phase === 'dormant') return null
