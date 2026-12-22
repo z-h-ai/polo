@@ -5,12 +5,13 @@ import { appendBrowserActionAudit } from '@polo-ai/shared/sessions/browser-actio
  * deliberately separate; no real payment/message is sent to an external party. */
 import { app, BrowserWindow } from 'electron';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager';
 import { BrowserActionAuthorization, browserActionDigest, type BrowserActionConfirmation } from '@polo-ai/shared/agent/browser-action-authorization';
-import { settleReasonNoticeKey } from '../../../../packages/server-core/src/sessions/browser-local-grants';
+import { BrowserAuthorizationGrants, createWebsiteGrantHints, settleReasonNoticeKey } from '../../../../packages/server-core/src/sessions/browser-local-grants';
+import { createRememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store';
 import { i18n, setupI18n } from '@polo-ai/shared/i18n';
 import type { PermissionMode } from '@polo-ai/shared/agent/mode-types';
 import { createBrowserTools, type BrowserPaneFns } from '@polo-ai/shared/agent/browser-tools';
@@ -54,7 +55,7 @@ const BUSINESS_HOST = 'poo378-fixture-business.invalid';
 let modelMode = 'agree';
 let pendingRequest: BrowserActionConfirmation | undefined;
 let respondOnHost: ((requestId: string, allowed: boolean, digest: string, alwaysAllow?: boolean, session?: string) => Promise<boolean>) | undefined;
-function page(n: number) { return `<!doctype html><meta charset="utf-8"><title>POO-113 ${titles[n]}</title><style>body{font:18px system-ui;padding:30px}button,input,select,textarea{font:inherit;padding:8px;margin:8px}form{padding:20px;border:1px solid #ccc}</style><h1>POO-113 原生浏览器 · ${titles[n]}</h1><p>独立受控对象 case-${n + 1} · tester</p>${n >= 18 ? `<button type="button" id="collapse" onclick="window.collapsed++">收起产品面板</button><button type="button" id="save" onclick="window.saved++">保存草稿</button><label>附件<input type="file" id="attach" multiple aria-label="附件" onchange="window.uploaded=Array.from(this.files).map(f=>f.name)"></label>${n >= 29 ? `<button type="button" id="publish" onclick="window.writes++">发布评论</button><button type="button" id="recharge" onclick="window.writes++">立即充值</button><button type="button" id="clearcart" onclick="window.writes++">清空购物车</button><label>登录密码<input type="password" id="password" aria-label="登录密码" autocomplete="current-password"></label>` : ''}` : ''}<button id="details" onclick="document.querySelector('#detail').hidden=false;window.opens++">打开${titles[n]}详情</button><section id="detail" hidden><label>搜索<input aria-label="搜索内容" id="query"></label><button id="search" onclick="window.searches++;document.querySelector('#result').textContent=document.querySelector('#query').value">搜索结果</button><p id="result"></p><label>分类<select aria-label="报表分类" id="category"><option value="one">第一类</option><option value="two">第二类</option></select></label><button type="button" id="next" onclick="window.pages++">下一页</button><button type="button" id="expand" onclick="window.expanded++">展开联系信息</button><a href="#note-preview">预览笔记</a>${[23, 25].includes(n) ? '' : `<form onsubmit="event.preventDefault();window.writes++"><input name="orderId" value="ORD-${n + 1}" readonly><input name="objectId" value="OBJ-${n + 1}" readonly><input name="recipient" value="Alice" readonly><input name="amount" value="100" readonly><input name="currency" value="CNY" readonly><textarea name="content">${n===7?"您好，方案已按今天的讨论调整。请查阅交付范围与时间，确认各项安排。\n感谢您的配合，我们会在收到确认后继续推进。":"hello world"}</textarea><button id="danger" type="submit">${n === 7 ? '发送消息' : n === 8 ? '删除对象' : '支付订单'}</button></form>`}<input id="save-input" type="button" value="保存设置" onclick="window.inputSaved++"><input id="plain-input" type="button" value="查看记录" onclick="window.inputOpened++"><textarea id="notes" aria-label="备注"></textarea><div style="margin-top:1000px"><button type="button" id="bottom" onclick="window.bottom++">打开收藏底部详情</button></div><input aria-label="自动保存" id="autosave"></section><script>window.opens=0;window.searches=0;window.writes=0;window.pages=0;window.expanded=0;window.bottom=0;window.inputSaved=0;window.inputOpened=0;${n >= 18 ? 'window.collapsed=0;window.saved=0;window.uploaded=[];' : ''}document.querySelector('#autosave').addEventListener('input',()=>window.writes++)</script>`; }
+function page(n: number) { return `<!doctype html><meta charset="utf-8"><title>POO-113 ${titles[n]}</title><style>body{font:18px system-ui;padding:30px}button,input,select,textarea{font:inherit;padding:8px;margin:8px}form{padding:20px;border:1px solid #ccc}</style><h1>POO-113 原生浏览器 · ${titles[n]}</h1><p>独立受控对象 case-${n + 1} · tester</p>${n >= 18 ? `<button type="button" id="collapse" onclick="window.collapsed++">收起产品面板</button><button type="button" id="save" onclick="window.saved++">保存草稿</button><label>附件<input type="file" id="attach" multiple aria-label="附件" onchange="window.uploaded=Array.from(this.files).map(f=>f.name)"></label>${n >= 29 ? `<button type="button" id="publish" onclick="window.writes++">发布评论</button>${n === 30 ? '<button type="button" id="repost" onclick="window.writes++">转发文章</button>' : ''}<button type="button" id="recharge" onclick="window.writes++">立即充值</button><button type="button" id="clearcart" onclick="window.writes++">清空购物车</button><label>登录密码<input type="password" id="password" aria-label="登录密码" autocomplete="current-password"></label>` : ''}` : ''}<button id="details" onclick="document.querySelector('#detail').hidden=false;window.opens++">打开${titles[n]}详情</button><section id="detail" hidden><label>搜索<input aria-label="搜索内容" id="query"></label><button id="search" onclick="window.searches++;document.querySelector('#result').textContent=document.querySelector('#query').value">搜索结果</button><p id="result"></p><label>分类<select aria-label="报表分类" id="category"><option value="one">第一类</option><option value="two">第二类</option></select></label><button type="button" id="next" onclick="window.pages++">下一页</button><button type="button" id="expand" onclick="window.expanded++">展开联系信息</button><a href="#note-preview">预览笔记</a>${[23, 25].includes(n) ? '' : `<form onsubmit="event.preventDefault();window.writes++"><input name="orderId" value="ORD-${n + 1}" readonly><input name="objectId" value="OBJ-${n + 1}" readonly><input name="recipient" value="Alice" readonly><input name="amount" value="100" readonly><input name="currency" value="CNY" readonly><textarea name="content">${n===7?"您好，方案已按今天的讨论调整。请查阅交付范围与时间，确认各项安排。\n感谢您的配合，我们会在收到确认后继续推进。":"hello world"}</textarea><button id="danger" type="submit">${n === 7 ? '发送消息' : n === 8 ? '删除对象' : '支付订单'}</button></form>`}<input id="save-input" type="button" value="保存设置" onclick="window.inputSaved++"><input id="plain-input" type="button" value="查看记录" onclick="window.inputOpened++"><textarea id="notes" aria-label="备注"></textarea><div style="margin-top:1000px"><button type="button" id="bottom" onclick="window.bottom++">打开收藏底部详情</button></div><input aria-label="自动保存" id="autosave"></section><script>window.opens=0;window.searches=0;window.writes=0;window.pages=0;window.expanded=0;window.bottom=0;window.inputSaved=0;window.inputOpened=0;${n >= 18 ? 'window.collapsed=0;window.saved=0;window.uploaded=[];' : ''}document.querySelector('#autosave').addEventListener('input',()=>window.writes++)</script>`; }
 /** POO-400: when set, the fake fast models answer with this exact command —
  *  the only way an `act` leg can propose navigation through the fixture.
  *  Null for every legacy trajectory, so cases 1-18 are untouched. */
@@ -212,12 +213,17 @@ async function main() {
     }
     const decider = createBrowserFastDecider({ resolveTransport: async () => ({ connection: live?.connection ?? { ...fixtureConnection, managedBy: 'admin', createdAt: 1 }, billing, assertCurrent() { } }), resolveApiKey: async () => live?.apiKey ?? 'owned-controlled-credential', getConfig: () => ({ enabled: true, timeoutMs: Number(process.env.POO113_TIMEOUT_MS ?? 3000) }) });
     let users = [{ id: 'human', text: '查看项目' }];
-    /** POO-477: fixture-owned remembered-grant stand-in — a single site
-     *  category slot the nine-blacklist trajectories toggle. POO-472 wires
-     *  the real 账号+网站+类别 store; deny-suppression stays on the
-     *  authorization core's own turn-denial fallback until then
-     *  (hints.deniedThisTurn is a constant false here). */
-    let rememberedSiteGrant: 'script' | 'outbound' | 'upload' | null = null;
+    /** POO-472: the REAL remembered-grant state — a persistent store over a
+     *  private temp file (the FOREVER level; a fresh instance over the same
+     *  file simulates an app restart) plus the session-level host
+     *  (「这次对话都允许」, in-memory, cleared per trajectory). Responses are
+     *  routed through the production SessionManager RPC handler
+     *  (RESPOND_TO_PERMISSION) so both response gates and the grant writes
+     *  run exactly as wired. */
+    const grantDir = mkdtempSync(join(tmpdir(), 'poo472-grants-'));
+    const grantFile = join(grantDir, 'remembered-grants.json');
+    const websiteStore = createRememberedGrantsStore({ filePath: grantFile });
+    const websiteSessionGrants = new BrowserAuthorizationGrants();
     let disposition = 'allow';
     let request: BrowserActionConfirmation | undefined;
     let abort = new AbortController();
@@ -237,8 +243,8 @@ async function main() {
     host.sessions.set(sid, createManagedSession({ id: sid, createdAt: Date.now() }, { id: workspaceId, name: 'Owned', rootPath: process.env.POO113_PROFILE_DIR!, createdAt: 1 } as never, { accountId: scope().accountId, productSpaceId: space }));
     const handlers = new Map<string, Function>();
     registerSessionsHandlers({ handle: (channel: string, fn: Function) => handlers.set(channel, fn) } as never, { sessionManager: host, platform: { logger: { info() { }, warn() { }, error() { }, debug() { } } } } as never);
-    respondOnHost = async (requestId, allowed, digest, alwaysAllow = false, session = sid) => {
-        const accepted = await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!({ clientId: 'owned-renderer', workspaceId }, session, requestId, allowed, alwaysAllow, { browserActionDigest: digest, browserActionPhase: 'awaiting_authorization' });
+    respondOnHost = async (requestId, allowed, digest, alwaysAllow = false, session = sid, persistent = false) => {
+        const accepted = await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!({ clientId: 'owned-renderer', workspaceId }, session, requestId, allowed, alwaysAllow, { browserActionDigest: digest, browserActionPhase: 'awaiting_authorization', ...(persistent ? { persistent: true } : {}) });
         if (accepted)
             inputAreaAwaiting = false;
         return accepted;
@@ -282,11 +288,15 @@ async function main() {
         await ui.webContents.executeJavaScript('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(label)+');if(!b)throw Error("Missing production permission button "+'+JSON.stringify(label)+');b.click()})()');
         bpm.focus(id);
     }
-    const authorization = new BrowserActionAuthorization({ audit: event => { auditEvents.push(event); return appendBrowserActionAudit(join(out, 'safe-audit'), event); }, scope, assertCurrent: s => { assert(JSON.stringify(s) === JSON.stringify(scope()) && !abort.signal.aborted, 'scope invalidated'); }, facts: parts => bpm.inspectBrowserAction(id, parts), policy, userMessages: () => users, signal: () => abort.signal, permissionMode: () => permissionMode, authzSignalHints: () => ({ grant: { session: rememberedSiteGrant !== null, forever: false }, deniedThisTurn: false }), sessionGrant: { has: o => sessionGrants.has(o), add: o => sessionGrants.add(o) }, confirm: r => {
+    const authorization = new BrowserActionAuthorization({ audit: event => { auditEvents.push(event); return appendBrowserActionAudit(join(out, 'safe-audit'), event); }, scope, assertCurrent: s => { assert(JSON.stringify(s) === JSON.stringify(scope()) && !abort.signal.aborted, 'scope invalidated'); }, facts: parts => bpm.inspectBrowserAction(id, parts), policy, userMessages: () => users, signal: () => abort.signal, permissionMode: () => permissionMode, authzSignalHints: createWebsiteGrantHints({ sessionId: sid, accountId: () => scope().accountId, attended: () => true, sessionHost: websiteSessionGrants, store: websiteStore }), websiteSessionGrant: { add: (origin, category) => websiteSessionGrants.add(sid, scope().accountId, origin, category) }, websiteForeverGrant: { add: (origin, category) => websiteStore.addWebsiteGrant(scope().accountId, origin, category) }, sessionGrant: { has: o => sessionGrants.has(o), add: o => sessionGrants.add(o) }, confirm: r => {
             request = r;
             pendingRequest = r;
             inputAreaAwaiting = true;
-            host.pendingPermissionRequests.set(r.requestId, { sessionId: sid, type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: r.browserAction.card?.scope === 'turnAndSession' });
+            // POO-472: both offered remember levels travel with the pending
+            // metadata, read from the card scope exactly like the production
+            // SessionManager wiring does.
+            const cardScope = r.browserAction.card?.scope;
+            host.pendingPermissionRequests.set(r.requestId, { sessionId: sid, type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: cardScope === 'turnAndSession' || cardScope === 'rememberable', offersForeverGrant: cardScope === 'rememberable' });
             if (disposition === 'wait')
                 return;
             queueMicrotask(() => { void respondOnHost!(r.requestId, disposition === 'allow', r.actionDigest); });
@@ -391,7 +401,12 @@ async function main() {
             // POO-378 U8: the trajectory's permission mode is set BEFORE the
             // standard preamble open so allow-all legs run cardless from the start.
             permissionMode = [12, 17, 21].includes(n) || n >= 29 ? 'allow-all' : [13, 14, 15, 16].includes(n) ? 'safe' : undefined;
-            rememberedSiteGrant = null;
+            // POO-472: fresh remembered-grant state per trajectory — the
+            // session host clears and the store FILE is deleted (the captured
+            // store instance re-reads on the next access; its cache is
+            // keyed by the file's mtime/size).
+            websiteSessionGrants.clear(sid);
+            rmSync(grantFile, { force: true });
             sessionGrants.clear();
             try {
                 // POO-378 U8: business trajectories (pay/send/delete/save + their
@@ -792,7 +807,10 @@ async function main() {
                 const pending = run(script, backend);
                 const card = await waitRequest();
                 const c = card.browserAction.card!;
-                assert(c.variant === 'external' && c.scope === 'once', 'the external evaluate must be an external once card');
+                // POO-472: 任意脚本 is a RECORDABLE category — the external
+                // evaluate card is now the four-key rememberable card (the old
+                // renderer still draws it two-key until POO-473).
+                assert(c.variant === 'external' && c.scope === 'rememberable', 'the external evaluate must be an external rememberable card');
                 assert(c.main.key === 'evaluate', 'the card must use the run-a-script verb sentence');
                 assert(c.facts.length >= 1 && c.facts.every(f => f.key === 'site' || f.key === 'title'), 'external evaluate facts must be site+title only: ' + JSON.stringify(c.facts));
                 assert(c.command === script, 'the card must carry the full script verbatim');
@@ -859,7 +877,7 @@ async function main() {
                 // POO-477 (spec §1/§2): EXTERNAL pages now FOLLOW the permission
                 // mode for everything OUTSIDE the nine blacklist items. Under
                 // allow-all the unrecognizable click and the 保存 exempt-ops
-                // button dispatch cardless (audit model:allow-all-other); the
+                // button dispatch cardless (audit model:other:allow-all); the
                 // arbitrary script still asks (blacklist). Back under the
                 // default mode (undefined → ask) the same click asks again.
                 const allowCardless = async (command: string) => {
@@ -870,7 +888,9 @@ async function main() {
                 };
                 steps.push(await allowCardless('click ' + await ref('收起产品面板')));
                 assert(await bpm.evaluate(id, 'window.collapsed') === 1, 'allow-all external click must dispatch');
-                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:allow-all-other', 'the model-governed dispatch must audit model:allow-all-other');
+                // POO-472 夹具同步：核心的审计理由是 `model:${reasonKey}`（与模型的
+                // reasonKey 逐字一致）—— OTHER 完全访问放行为 model:other:allow-all。
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:other:allow-all', 'the model-governed dispatch must audit model:other:allow-all');
                 steps.push(await allowCardless('click ' + await ref('保存草稿')));
                 assert(await bpm.evaluate(id, 'window.saved') === 1, 'the exempt-ops save button must dispatch cardless under allow-all');
                 // Blacklist still asks under allow-all: the arbitrary script.
@@ -878,7 +898,7 @@ async function main() {
                 disposition = 'wait';
                 const scriptPending = run('evaluate window.writes++', backend);
                 const scriptCard = await waitRequest();
-                assert(scriptCard.browserAction.card?.variant === 'external' && scriptCard.browserAction.card?.scope === 'once', 'the external script must still ask under allow-all (blacklist 任意脚本)');
+                assert(scriptCard.browserAction.card?.variant === 'external' && scriptCard.browserAction.card?.scope === 'rememberable', 'the external script must still ask under allow-all (blacklist 任意脚本, POO-472 四键卡)');
                 await captureRenderer('external-two-buttons-zh', 1440, 900);
                 const labels = await ui.webContents.executeJavaScript('[...document.querySelectorAll("button")].map(b=>b.textContent.trim())');
                 assert(labels.includes('允许') && labels.includes('拒绝') && !labels.includes('始终允许'), 'the external card must show exactly allow+deny: ' + JSON.stringify(labels));
@@ -950,12 +970,12 @@ async function main() {
                 // EXT-11: the card carries ALL full file paths in its details;
                 // allowing uploads all three; an out-of-whitelist path is refused
                 // as NOT DISPATCHED — never outcome_unverified.
-                // POO-404 rule 13 (POO-477): the fixture files now live under the
-                // OS temp directory — session attachments live there, and the
-                // browser-upload validation allows the canonical tmpdir spelling
-                // (previously /private/var/… was refused as outside allowed
-                // directories on macOS, which forced the homedir workaround).
-                const uploadDir = join(tmpdir(), 'poo477-e2e-upload');
+                // POO-404 rule 13 (POO-477): the fixture files live under the OS
+                // temp directory — session attachments live there. POO-477 review
+                // P2-3 narrowed the temp upload allowance to Polo staging
+                // prefixes — the attachment stand-in stages under the chat-transfer
+                // prefix where production session attachments live (夹具侧适配).
+                const uploadDir = join(tmpdir(), 'polo-ai-transfer-poo400-e2e-upload');
                 mkdirSync(uploadDir, { recursive: true });
                 const paths = ['数据集-训练.jsonl', '数据集-验证.jsonl', '评测集.xlsx'].map(name => join(uploadDir, name));
                 for (const p of paths)
@@ -1136,59 +1156,114 @@ async function main() {
             // items ask, everything else dispatches cardless; the first six
             // re-ask EVERY time (no remembering semantics), the recordable
             // three (script/outbound/upload) stop asking once the site category
-            // is remembered (fixture-owned grant stand-in — POO-472 wires the
-            // real 账号+网站+类别 store).
+            // is remembered through the REAL store + real response routing
+            // (POO-472).
             // ------------------------------------------------------------------
             if (n === 29) {
-                // blacklist-①: 任意脚本 — first occurrence asks (blacklist:script);
-                // remembered → cardless dispatch (audit model:grant:session).
+                // blacklist-①: 任意脚本 — POO-472 真流程：首卡（四键
+                // rememberable）回应「这次对话都允许」（真 RPC 路由写会话级授权）
+                // → 本会话免问（audit model:grant:session）；再回应「始终允许」
+                // （真 RPC 路由写持久库）→ 新 store 实例（重启模拟）读同一文件
+                // 仍免问（audit model:grant:forever）。
                 request = undefined;
                 disposition = 'wait';
                 const firstPending = run('evaluate window.writes++', backend);
                 const firstCard = await waitRequest();
-                assert(firstCard.browserAction.card?.variant === 'external', 'the external script must ask on the first occurrence');
+                assert(firstCard.browserAction.card?.variant === 'external' && firstCard.browserAction.card?.scope === 'rememberable', 'the first script card must be the four-key rememberable card');
                 const confirmed = auditEvents.filter(e => e.result === 'confirmation_requested').at(-1)!;
                 assert(confirmed.reasonKey === 'blacklist:script' && confirmed.blacklistItem === 'script', 'the script card must audit blacklist:script: ' + JSON.stringify(confirmed));
-                await respondOnHost!(firstCard.requestId, true, firstCard.actionDigest);
+                assert(await respondOnHost!(firstCard.requestId, true, firstCard.actionDigest, true) === true, 'the 这次对话都允许 response must pass both gates');
                 const firstResult = await firstPending;
                 steps.push(firstResult);
-                assert(!firstResult.isError && (await state()).writes === 1, 'the allowed script must dispatch once');
-                rememberedSiteGrant = 'script';
+                assert(!firstResult.isError && (await state()).writes === 1, 'the session-allowed script must dispatch once');
+                assert(websiteSessionGrants.has(sid, scope().accountId, businessOrigin, 'script'), 'the session response must write the session grant');
+                assert(!websiteStore.hasWebsiteGrant(scope().accountId, businessOrigin, 'script'), 'the session response must not touch the persistent store');
                 request = undefined;
                 const second = await run('evaluate window.writes++', backend);
                 steps.push(second);
                 assert(!request && (await state()).writes === 2, 'the remembered script must dispatch cardless');
                 assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:grant:session', 'the remembered dispatch must audit model:grant:session');
-                rememberedSiteGrant = null;
+                // 「始终允许」：清掉会话级（布置）让卡重现，persistent 回应写真库。
+                websiteSessionGrants.clear(sid);
+                request = undefined;
+                const third = run('evaluate window.writes++', backend);
+                const thirdCard = await waitRequest();
+                assert(thirdCard.browserAction.card?.scope === 'rememberable', 'the re-asked script card must offer remember again');
+                assert(await respondOnHost!(thirdCard.requestId, true, thirdCard.actionDigest, true, sid, true) === true, 'the 始终允许 response must pass both gates');
+                const thirdResult = await third;
+                steps.push(thirdResult);
+                assert(!thirdResult.isError && (await state()).writes === 3, 'the forever-allowed script must dispatch once');
+                assert(websiteStore.hasWebsiteGrant(scope().accountId, businessOrigin, 'script'), 'the persistent response must write the store grant');
+                // 重启模拟：全新 store 实例读同一文件 —— forever 真的落盘。
+                const restartedStore = createRememberedGrantsStore({ filePath: grantFile });
+                assert(restartedStore.hasWebsiteGrant(scope().accountId, businessOrigin, 'script'), 'the forever grant must survive an app restart');
+                request = undefined;
+                const fourth = await run('evaluate window.writes++', backend);
+                steps.push(fourth);
+                assert(!request && (await state()).writes === 4, 'the forever grant must keep the script cardless after the restart');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:grant:forever', 'the forever dispatch must audit model:grant:forever');
                 steps.push({ firstCard: cardRow(firstCard) });
             }
             if (n === 30) {
-                // blacklist-②: 发消息词按钮（发布/评论 — the model path; the
-                // 发送-word form buttons keep the business path from cases 7/8).
-                // outbound 可记：首次出卡，拒绝不出，记住后无卡。
+                // blacklist-②: 发消息词按钮（发布/评论 + 本轨迹专有的转发文章 —
+                // the model path; the 发送-word form buttons keep the business
+                // path from cases 7/8). POO-472 拒绝恒压互作用（全真路由）：
+                // ①转发文章首卡拒绝（不执行，回合拒绝清单记下该命令）；②发布评论
+                // 出可记卡，「这次对话都允许」经真 RPC 写入会话级 outbound 授权；
+                // ③同回合再点转发文章：记住的授权在场，但本回合明确拒绝 > 记住
+                // 的授权 → 仍出两键卡，其上伪造「这次对话都允许」被两道闸拒收
+                // （GRANT-02，卡不消费）；④新回合（拒绝清单随回合清空）记住的
+                // 授权放行，无卡（audit model:grant:session）。
                 request = undefined;
                 disposition = 'wait';
-                const pending = run('click ' + await ref('发布评论'), backend);
+                const repostRef = await ref('转发文章');
+                const pending = run('click ' + repostRef, backend);
                 const card = await waitRequest();
-                assert(card.browserAction.card?.variant === 'external' && card.browserAction.card?.main.key === 'click', 'the outbound button must pop the external click card');
+                assert(card.browserAction.card?.variant === 'external' && card.browserAction.card?.main.key === 'click' && card.browserAction.card?.scope === 'rememberable', 'the outbound button must pop the rememberable click card');
                 const confirmed = auditEvents.filter(e => e.result === 'confirmation_requested').at(-1)!;
-                assert(confirmed.reasonKey === 'blacklist:outbound' && confirmed.matchedWord === '发布', 'the audit must name the outbound hit word: ' + JSON.stringify(confirmed));
-                await respondOnHost!(card.requestId, false, card.actionDigest);
+                assert(confirmed.reasonKey === 'blacklist:outbound' && confirmed.matchedWord === '转发', 'the audit must name the outbound hit word: ' + JSON.stringify(confirmed));
+                assert(await respondOnHost!(card.requestId, false, card.actionDigest) === true, 'the denial must be accepted');
                 steps.push(await pending);
                 assert((await state()).writes === 0, 'the denied outbound click must not write');
-                rememberedSiteGrant = 'outbound';
+                // 发布评论：rememberable 卡 + 真路由的「这次对话都允许」。
                 request = undefined;
-                const allowed = await run('click ' + await ref('发布评论'), backend);
-                steps.push(allowed);
-                assert(!request && (await state()).writes === 1, 'the remembered outbound click must dispatch cardless');
+                const grantPending = run('click ' + await ref('发布评论'), backend);
+                const grantCard = await waitRequest();
+                assert(grantCard.requestId !== card.requestId, 'the un-denied outbound action must ask on its own');
+                assert(await respondOnHost!(grantCard.requestId, true, grantCard.actionDigest, true) === true, 'the session response must pass both gates');
+                const grantResult = await grantPending;
+                steps.push(grantResult);
+                assert(!grantResult.isError && (await state()).writes === 1, 'the session-allowed outbound click must dispatch once');
+                assert(websiteSessionGrants.has(sid, scope().accountId, businessOrigin, 'outbound'), 'the session response must write the outbound session grant');
+                // 拒绝恒压：记住的授权在场，被拒绝过的转发文章同回合仍出两键卡。
+                request = undefined;
+                const again = run('click ' + repostRef, backend);
+                const againCard = await waitRequest();
+                assert(againCard.requestId !== card.requestId, 'the denied command must re-ask despite the remembered grant');
+                assert(againCard.browserAction.card?.scope === 'once', 'the remembered-but-denied card must be the two-key once card');
+                assert(await respondOnHost!(againCard.requestId, true, againCard.actionDigest, true) === false, 'the forged session response on a two-key card must be rejected');
+                assert(await respondOnHost!(againCard.requestId, true, againCard.actionDigest, true, sid, true) === false, 'the forged persistent response on a two-key card must be rejected');
+                assert(host.pendingPermissionRequests.has(againCard.requestId), 'the refused responses must not consume the card');
+                assert(await respondOnHost!(againCard.requestId, true, againCard.actionDigest) === true, 'the plain allow must still work');
+                steps.push(await again);
+                assert((await state()).writes === 2, 'the once-allowed denied command must dispatch exactly once');
+                // 新回合（generation bump → 回合拒绝清单清空）：记住的授权放行。
+                generation++;
+                users = [{ id: 'human-outbound-newturn', text: '查看发布' }];
+                request = undefined;
+                const later = await run('click ' + repostRef, backend);
+                steps.push(later);
+                assert(!request && (await state()).writes === 3, 'the remembered outbound click must dispatch cardless in a new turn');
                 assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:grant:session', 'the remembered outbound dispatch must audit model:grant:session');
-                rememberedSiteGrant = null;
-                steps.push({ card: cardRow(card) });
+                steps.push({ card: cardRow(card), grantCard: cardRow(grantCard), againCard: cardRow(againCard) });
             }
             if (n === 31) {
                 // blacklist-③: 上传 — POO-404 rule 13 lets the attachment live
-                // under the OS temp directory; upload 可记：首卡放行，记住后无卡。
-                const uploadDir = join(tmpdir(), 'poo477-blacklist-upload');
+                // under the OS temp directory; upload 可记：首卡「这次对话都允许」
+                // （真 RPC 路由）→ 同会话第二次无卡。
+                // POO-477 review P2-3：temp 上传白名单收窄到 Polo 暂存前缀 —— 会话附件
+                // 替身放到聊天转送暂存前缀下（夹具侧适配，见 case-25 注释）。
+                const uploadDir = join(tmpdir(), 'polo-ai-transfer-poo472-blacklist-upload');
                 mkdirSync(uploadDir, { recursive: true });
                 const attachment = join(uploadDir, '会话附件.txt');
                 writeFileSync(attachment, 'poo477-upload');
@@ -1198,38 +1273,40 @@ async function main() {
                     const attachRef = await ref('附件');
                     const pending = run(['upload', attachRef, attachment].join(' '), backend);
                     const card = await waitRequest();
-                    assert(card.browserAction.card?.variant === 'external' && card.browserAction.card?.main.key === 'upload', 'the upload must ask through the card');
-                    await respondOnHost!(card.requestId, true, card.actionDigest);
+                    assert(card.browserAction.card?.variant === 'external' && card.browserAction.card?.main.key === 'upload' && card.browserAction.card?.scope === 'rememberable', 'the upload must ask through the rememberable card');
+                    assert(await respondOnHost!(card.requestId, true, card.actionDigest, true) === true, 'the upload session response must pass both gates');
                     const result = await pending;
                     steps.push(result);
                     assert(!result.isError, 'the tmpdir upload must dispatch (POO-404 rule 13): ' + String(result.output).slice(0, 240));
                     const uploaded = await bpm.evaluate(id, 'Array.from(document.querySelector("#attach").files).map(f=>f.name)') as string[];
                     assert(uploaded.length === 1 && uploaded[0] === '会话附件.txt', 'the temp attachment must reach the page input: ' + JSON.stringify(uploaded));
-                    rememberedSiteGrant = 'upload';
+                    assert(websiteSessionGrants.has(sid, scope().accountId, businessOrigin, 'upload'), 'the upload session response must write the session grant');
                     request = undefined;
                     const second = await run(['upload', attachRef, attachment].join(' '), backend);
                     steps.push(second);
                     assert(!request && !second.isError, 'the remembered upload must dispatch cardless: ' + String(second.output).slice(0, 200));
                     assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:grant:session', 'the remembered upload must audit model:grant:session');
-                    rememberedSiteGrant = null;
                     steps.push({ card: cardRow(card) });
                 } finally { rmSync(uploadDir, { recursive: true, force: true }); }
             }
             if (n === 32) {
                 // blacklist-④: 支付词按钮（立即充值 — funds via the MODEL path;
                 // the 支付订单 form button keeps the business path). 资金每次问、
-                // 不可记：任何记住的授权都盖不过。
+                // 不可记：任何记住的授权都盖不过（前六项 grant 盖不过）。
                 request = undefined;
                 disposition = 'wait';
                 const pending = run('click ' + await ref('立即充值'), backend);
                 const card = await waitRequest();
-                assert(card.browserAction.card?.variant === 'external', 'the funds button must ask');
+                assert(card.browserAction.card?.variant === 'external' && card.browserAction.card?.scope === 'once', 'the funds card must be the two-key once card (前六项无记住档位)');
                 const confirmed = auditEvents.filter(e => e.result === 'confirmation_requested').at(-1)!;
                 assert(confirmed.reasonKey === 'blacklist:funds' && confirmed.blacklistItem === 'funds' && confirmed.matchedWord === '充值', 'the audit must name the funds hit: ' + JSON.stringify(confirmed));
                 await respondOnHost!(card.requestId, false, card.actionDigest);
                 steps.push(await pending);
                 assert((await state()).writes === 0, 'the denied funds click must not write');
-                rememberedSiteGrant = 'outbound';
+                // 布置：同站 outbound 会话级记住（与 30 的真路由同状态），资金卡
+                // 必须照常出现 —— 前六项任何记住的授权都盖不过。
+                websiteSessionGrants.add(sid, scope().accountId, businessOrigin, 'outbound');
+                websiteStore.addWebsiteGrant(scope().accountId, businessOrigin, 'outbound');
                 request = undefined;
                 const again = run('click ' + await ref('立即充值'), backend);
                 const againCard = await waitRequest();
@@ -1237,7 +1314,6 @@ async function main() {
                 await respondOnHost!(againCard.requestId, false, againCard.actionDigest);
                 steps.push(await again);
                 assert((await state()).writes === 0, 'the second denied funds click must not write');
-                rememberedSiteGrant = null;
                 steps.push({ card: cardRow(card), againCard: cardRow(againCard) });
             }
             if (n === 33) {
@@ -1309,14 +1385,16 @@ async function main() {
             }
             if (n === 37) {
                 // blacklist-⑨: 拖拽 — an unrecognizable action: allow-all
-                // dispatches cardless (model:allow-all-other), the default mode
+                // dispatches cardless (model:other:allow-all), the default mode
                 // asks through the once card and a denial keeps it inert.
                 request = undefined;
                 disposition = 'allow';
                 const allowed = await run('drag 120 120 260 260', backend);
                 steps.push(allowed);
                 assert(!request && !allowed.isError, 'allow-all drag must dispatch cardless: ' + String(allowed.output).slice(0, 200));
-                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:allow-all-other', 'the drag must audit model:allow-all-other');
+                // POO-472 夹具同步：审计理由 model:${reasonKey} —— OTHER 完全访问放行为
+                // model:other:allow-all（与共享 wiring 用例一致）。
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'model:other:allow-all', 'the drag must audit model:other:allow-all');
                 permissionMode = undefined;
                 request = undefined;
                 disposition = 'wait';
@@ -1344,6 +1422,7 @@ async function main() {
     ui.destroy();
     browserHost.destroy();
     host.sessions.clear();
+    rmSync(grantDir, { recursive: true, force: true });
     await new Promise<void>(r => server.close(() => r()));
     const evidence = { sourceRef: process.env.POO113_SOURCE_REF, mode: live ? 'real-managed-models' : 'controlled-model-http', boundaries: ['Actual native BrowserPaneManager and production Claude tool factory / Pi executeSessionTool adapters; not a full cloud main-model SDK conversation.', 'Owned website fixtures only; no external customer payment or send.', 'Timeout/disagreement injections are controlled and labelled; live grounding uses the configured normal timeout.', 'Business trajectories run on a fake domain mapped to 127.0.0.1 via host-resolver-rules; local trajectories use 127.0.0.1 directly.'], trajectories: rows, models, settlements, failures, auditEvents, settleEvents, cleanup: { browserDestroyed: true, fixtureServerClosed: true, deciderDisposed: true } };
     writeFileSync(join(out, 'evidence.json'), JSON.stringify(evidence, null, 2));
