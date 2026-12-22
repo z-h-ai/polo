@@ -26,6 +26,7 @@ import {
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
+import { createOutputLimitPolicy, installOutputLimitStream } from './turn-runtime/output-limit.ts';
 import { stripMessageSnapshot } from './event-forwarding.ts';
 
 // Pi SDK
@@ -346,6 +347,28 @@ function send(msg: OutboundMessage): void {
 function debugLog(message: string): void {
   // Write debug messages to stderr so they don't interfere with JSONL protocol
   process.stderr.write(`[pi-server] ${message}\n`);
+}
+
+/**
+ * POO-479 unit 1: every model request on BOTH session kinds (main + ephemeral)
+ * explicitly sends the registered output limit instead of the SDK's
+ * min(registered, 32000) hard cap, with the transparent downgrade ladder
+ * behind it. The hooks here only log what unit 1 needs to verify on a debug
+ * session — request issuance (the watchdog base time), attempt ends and limit
+ * changes; unit 3 attaches its watchdogs to the same hooks interface.
+ */
+function installPoloOutputLimit(session: AgentSession): void {
+  installOutputLimitStream(session, createOutputLimitPolicy(), {
+    onRequestIssued: ({ model, maxTokens }) => {
+      debugLog(`[output-limit] request issued: model=${model} maxTokens=${maxTokens ?? 'sdk_default'}`);
+    },
+    onRequestEnd: ({ model, maxTokens, outcome }) => {
+      debugLog(`[output-limit] request end: model=${model} maxTokens=${maxTokens ?? 'sdk_default'} outcome=${outcome}`);
+    },
+    onLimitChange: ({ kind, from, to, model }) => {
+      debugLog(`[output-limit] ${kind}: model=${model} ${from} -> ${to}`);
+    },
+  });
 }
 
 /** Find the most recent .jsonl session file in a directory. */
@@ -726,6 +749,9 @@ async function ensureSession(): Promise<AgentSession> {
   // Create the session — tools flow through customTools + allowlist (see comment above).
   const { session } = await createAgentSession(sessionOptions);
   piSession = session;
+
+  // POO-479 unit 1: explicit registered output limit on every model request.
+  installPoloOutputLimit(session);
 
   // POO-435 (review R3): watch the session's PUBLIC event stream for
   // compaction lifecycle events and pin the compaction summary to thinking
@@ -1278,6 +1304,11 @@ async function queryLlm(
     ephemeralOptions.settingsManager = createPoloRetrySettingsManager(resolvedCwd(), ephemeralOptions.agentDir);
 
     const { session: ephemeralSession } = await createAgentSession(ephemeralOptions);
+
+    // POO-479 unit 1: the ephemeral session sends the registered output limit
+    // explicitly too — one policy everywhere (mirror of the main-session
+    // install in ensureSession).
+    installPoloOutputLimit(ephemeralSession);
 
     // Pi SDK ignores options.model for ephemeral sessions (same issue as options.tools).
     // Explicitly set the model after creation to ensure the mini model is used.

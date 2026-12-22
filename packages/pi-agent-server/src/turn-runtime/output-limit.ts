@@ -1,0 +1,284 @@
+/**
+ * POO-479 unit 1 — reply length by the REGISTERED value.
+ *
+ * The provider SDK caps every request at min(model.maxTokens, 32000) when the
+ * caller does not pass maxTokens explicitly (pi-ai simple-options.js:4), so a
+ * configured 65536/131072 never reached the wire. This module wraps
+ * `session.agent.streamFn` — the single seam every model request flows
+ * through (pi-agent-core agent.js:261 passes `this.streamFn` into the loop) —
+ * and explicitly sends the registered limit on EVERY request:
+ *
+ *  - registered value: model.maxTokens > 0 ? model.maxTokens : 32000;
+ *  - `TURN_RUNTIME_FLAGS.outputLimit === 'sdk_default'` rolls back to the SDK
+ *    behaviour (no maxTokens option at all);
+ *  - when the gateway rejects an explicit cap with a 400 that is NOT overflow,
+ *    auth or rate-limit shaped, the request is transparently resent at the
+ *    first downgrade-ladder value strictly below the rejected one
+ *    (32000 → 16384 → 8192); rejected at the last rung → the ORIGINAL error
+ *    surfaces unchanged (Plan Q1, risk #6: at most two cheap retries);
+ *  - hooks report request issued / provider events / request end / limit
+ *    changes — unit 3's watchdogs and the `retries` diag counter read them.
+ *
+ * The transparent resend stays BELOW the agent loop: the swallowed rejection
+ * never becomes a message event, so the agent loop sees one continuous stream
+ * and the user-visible turn is unaffected (plan §1, event-stream push queues
+ * when nobody consumes).
+ */
+import {
+  createAssistantMessageEventStream,
+  getOverflowPatterns,
+} from '@mariozechner/pi-ai';
+import type {
+  AssistantMessage,
+  AssistantMessageEvent,
+  AssistantMessageEventStream,
+  Context,
+  Api,
+  Model,
+  SimpleStreamOptions,
+} from '@mariozechner/pi-ai';
+import type { AgentSession } from '@mariozechner/pi-coding-agent';
+import type { StreamFn } from '@mariozechner/pi-agent-core';
+import { OUTPUT_LIMITS } from './params.ts';
+import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
+
+/** The registered per-request output limit for a model (plan Q1). */
+export function registeredOutputLimit(model: Model<Api>): number {
+  return model.maxTokens > 0 ? model.maxTokens : OUTPUT_LIMITS.unregisteredDefault;
+}
+
+/**
+ * The downgrade/raise decision surface. Kept as an injectable object so the
+ * wire tests (and unit 7's raise ladder) can drive it without HTTP.
+ */
+export interface OutputLimitPolicy {
+  /** MaxTokens to send for THIS request; consumes a pending override if one was set. */
+  effective(model: Model<Api>): number;
+  /** Override the limit for the next request only (undefined = clear). */
+  setNextRequestMaxTokens(n?: number): void;
+  /** A requested cap was rejected: the next value to try, or null to surface the error. */
+  onRejected(model: Model<Api>, requested: number): number | null;
+}
+
+export function createOutputLimitPolicy(): OutputLimitPolicy {
+  let nextRequestOverride: number | undefined;
+  return {
+    effective(model) {
+      if (nextRequestOverride !== undefined) {
+        const value = nextRequestOverride;
+        nextRequestOverride = undefined;
+        return value;
+      }
+      return registeredOutputLimit(model);
+    },
+    setNextRequestMaxTokens(n) {
+      nextRequestOverride = n;
+    },
+    onRejected(_model, requested) {
+      return OUTPUT_LIMITS.downgradeLadder.find(value => value < requested) ?? null;
+    },
+  };
+}
+
+/** Observability seam for unit 3 (watchdogs + retries counter). Unit 1 logs. */
+export interface OutputLimitHooks {
+  /** A model request was actually issued (watchdog base time). */
+  onRequestIssued?(info: { model: string; maxTokens: number | undefined }): void;
+  /** Every provider stream event of the request that the loop will see. */
+  onProviderEvent?(event: AssistantMessageEvent): void;
+  /** One attempt finished (per transparent resend — not per user-visible turn). */
+  onRequestEnd?(info: {
+    model: string;
+    maxTokens: number | undefined;
+    outcome: 'done' | 'error' | 'aborted' | 'no_terminal';
+  }): void;
+  /** The explicit cap moved (downgrade resend; unit 7 adds the raise case). */
+  onLimitChange?(info: { kind: 'downgrade'; from: number; to: number; model: string }): void;
+}
+
+/**
+ * Gateway 400 classification (plan Q1 / risk #6).
+ *
+ * openai-node formats HTTP failures as `<status> <message>` (APIError.makeMessage),
+ * so the status can be parsed off the leading digits; the observed gateway
+ * rejection is `400 http 400: ` / `400 status code (no body)`. A message
+ * qualifies for the downgrade ladder when it carries a 400 status, is not
+ * overflow-shaped (pi-ai OVERFLOW_PATTERNS minus the Cerebras
+ * `4xx ... (no body)` pattern — an empty-body 400 from OUR gateway is the
+ * max_tokens rejection, not a context overflow), and is not auth/rate-limit
+ * shaped (those are retried or surfaced verbatim, never "fixed" silently).
+ */
+const AUTH_ERROR_PATTERNS = [
+  /\b401\b/, /\b403\b/, /unauthorized/i, /invalid api key/i, /invalid_api_key/i,
+  /authentication/i, /permission denied/i, /forbidden/i,
+];
+const RATE_LIMIT_ERROR_PATTERNS = [
+  /\b429\b/, /rate limit/i, /too many requests/i, /quota/i, /throttl/i,
+];
+const OVERFLOW_EXCLUSION_PATTERNS: RegExp[] = getOverflowPatterns()
+  // The Cerebras pattern classifies an empty-body 4xx as context overflow —
+  // for Polo's gateway the same shape is the max_tokens rejection. Everything
+  // else (prompt too long, exceeds context window, …) stays excluded.
+  .filter(pattern => !/no body/i.test(pattern.source));
+const BAD_REQUEST_PATTERNS = [/\b400\b/, /bad request/i];
+const STATUS_PREFIX_PATTERN = /^(\d{3})\s/;
+
+export function isMaxTokensRejection(errorMessage: string | undefined): boolean {
+  if (!errorMessage) return false;
+  const status = STATUS_PREFIX_PATTERN.exec(errorMessage)?.[1];
+  const isBadRequest = status === '400' || BAD_REQUEST_PATTERNS.some(p => p.test(errorMessage));
+  if (!isBadRequest) return false;
+  const isOverflow = OVERFLOW_EXCLUSION_PATTERNS.some(p => p.test(errorMessage));
+  if (isOverflow) return false;
+  const isAuth = AUTH_ERROR_PATTERNS.some(p => p.test(errorMessage));
+  const isRateLimit = RATE_LIMIT_ERROR_PATTERNS.some(p => p.test(errorMessage));
+  return !isAuth && !isRateLimit;
+}
+
+const INSTALLED = new WeakSet<object>();
+
+/**
+ * Install the explicit-maxTokens wrapper on the session's agent. Idempotent
+ * (a second call on the same session is a no-op). The wrapper preserves the
+ * SDK failure semantics for streamFn-level rejections: an inner promise that
+ * rejects BEFORE returning a stream propagates exactly like the un-wrapped
+ * streamFn would (agent.js runWithFailure path).
+ */
+export function installOutputLimitStream(
+  session: AgentSession,
+  policy: OutputLimitPolicy,
+  hooks: OutputLimitHooks = {},
+): void {
+  if (INSTALLED.has(session)) return;
+  INSTALLED.add(session);
+  const innerStreamFn: StreamFn = session.agent.streamFn;
+  session.agent.streamFn = (model, context, options) =>
+    runWithExplicitOutputLimit(innerStreamFn, model, context, options ?? {}, policy, hooks);
+}
+
+function resolveRequestedMaxTokens(model: Model<Api>, policy: OutputLimitPolicy): number | undefined {
+  // effective() must be called FIRST so a pending override is consumed even
+  // in sdk_default mode — a "next request only" override must never leak onto
+  // a later request. In sdk_default mode the consumed value is discarded:
+  // the flag rolls the whole explicit-cap feature back to the SDK behaviour
+  // (no maxTokens option; the provider falls back to min(registered, 32000)).
+  const requested = policy.effective(model);
+  if (TURN_RUNTIME_FLAGS.outputLimit === 'sdk_default') return undefined;
+  return requested;
+}
+
+async function runWithExplicitOutputLimit(
+  innerStreamFn: StreamFn,
+  model: Model<Api>,
+  context: Context,
+  options: SimpleStreamOptions,
+  policy: OutputLimitPolicy,
+  hooks: OutputLimitHooks,
+): Promise<AssistantMessageEventStream> {
+  let requested = resolveRequestedMaxTokens(model, policy);
+  const outer = createAssistantMessageEventStream();
+
+  const issueRequest = (maxTokens: number | undefined) => {
+    hooks.onRequestIssued?.({ model: model.id, maxTokens });
+    return innerStreamFn(
+      model,
+      context,
+      maxTokens === undefined ? options : { ...options, maxTokens },
+    );
+  };
+
+  let stream: AssistantMessageEventStream = await issueRequest(requested);
+
+  let forwardedTerminal = false;
+  void (async () => {
+    for (;;) {
+      let sawContent = false;
+      let terminal: Extract<AssistantMessageEvent, { type: 'done' | 'error' }> | null = null;
+      for await (const event of stream) {
+        if (event.type === 'done' || event.type === 'error') {
+          terminal = event;
+          break;
+        }
+        sawContent = true;
+        hooks.onProviderEvent?.(event);
+        outer.push(event);
+      }
+
+      if (!terminal) {
+        // Defensive: the SDK always ends with a terminal event. One that
+        // didn't must still terminate the turn — a bare end() would leave the
+        // agent loop hanging on stream.result().
+        hooks.onRequestEnd?.({ model: model.id, maxTokens: requested, outcome: 'no_terminal' });
+        forwardedTerminal = true;
+        outer.push(errorEventFor(new Error('POO-479: provider stream ended without a terminal event'), model));
+        return;
+      }
+
+      const rejectedMaxTokens = terminal.type === 'error'
+        && !sawContent
+        && requested !== undefined
+        && isMaxTokensRejection(terminal.error.errorMessage)
+        ? requested
+        : undefined;
+
+      if (rejectedMaxTokens !== undefined) {
+        const next = policy.onRejected(model, rejectedMaxTokens);
+        if (next !== null) {
+          hooks.onRequestEnd?.({ model: model.id, maxTokens: rejectedMaxTokens, outcome: 'error' });
+          hooks.onLimitChange?.({ kind: 'downgrade', from: rejectedMaxTokens, to: next, model: model.id });
+          requested = next;
+          try {
+            stream = await issueRequest(requested);
+            continue;
+          } catch (error) {
+            // A resend failing at the streamFn level (auth/connectivity):
+            // surface it as the terminal error event, mirroring the
+            // stream-level error shape the providers themselves push.
+            hooks.onRequestEnd?.({ model: model.id, maxTokens: requested, outcome: 'error' });
+            forwardedTerminal = true;
+            outer.push(errorEventFor(error, model));
+            return;
+          }
+        }
+      }
+
+      hooks.onRequestEnd?.({
+        model: model.id,
+        maxTokens: requested,
+        outcome: terminal.type === 'done'
+          ? (terminal.message.stopReason === 'aborted' ? 'aborted' : 'done')
+          : 'error',
+      });
+      hooks.onProviderEvent?.(terminal);
+      forwardedTerminal = true;
+      outer.push(terminal);
+      return;
+    }
+  })().catch(() => {
+    // The forwarding loop itself must never throw into the void: any
+    // unexpected failure ends the outer stream as an error turn.
+    if (!forwardedTerminal) {
+      outer.push(errorEventFor(new Error('POO-479: output-limit forwarding failed'), model));
+    }
+  });
+
+  return outer;
+}
+
+function errorEventFor(error: unknown, model: Model<Api>): AssistantMessageEvent {
+  const message: AssistantMessage = {
+    role: 'assistant',
+    content: [{ type: 'text', text: '' }],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'error',
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now(),
+  };
+  return { type: 'error', reason: 'error', error: message };
+}
