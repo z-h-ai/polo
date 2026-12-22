@@ -16,12 +16,12 @@ import type { LoadedSource, SourceConnectionStatus, SourceFilter } from '../../.
 const SOURCE_TYPE_CONFIG: Record<string, { labelKey: string; colorClass: string }> = {
   mcp: { labelKey: 'sourcesList.typeMcp', colorClass: 'bg-accent/10 text-accent' },
   api: { labelKey: 'sourcesList.typeApi', colorClass: 'bg-success/10 text-success' },
-  local: { labelKey: 'sourcesList.typeLocal', colorClass: 'bg-info/10 text-info' },
+  local: { labelKey: 'sourcesList.typeLocal', colorClass: 'bg-info/10 text-info-text' },
 }
 
 const SOURCE_STATUS_CONFIG: Record<string, { labelKey: string; colorClass: string } | null> = {
   connected: null,
-  needs_auth: { labelKey: 'sourcesList.statusAuthRequired', colorClass: 'bg-info/10 text-info' },
+  needs_auth: { labelKey: 'sourcesList.statusAuthRequired', colorClass: 'bg-info/10 text-info-text' },
   failed: { labelKey: 'sourcesList.statusDisconnected', colorClass: 'bg-destructive/10 text-destructive' },
   untested: { labelKey: 'sourcesList.statusNotTested', colorClass: 'bg-foreground/10 text-foreground/50' },
   local_disabled: { labelKey: 'sourcesList.statusDisabled', colorClass: 'bg-foreground/10 text-foreground/50' },

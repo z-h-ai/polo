@@ -137,6 +137,7 @@ import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkil
 import {
   extractPpromptErrorCode,
   getPpromptErrorMessage,
+  isProjectPromptsDirectoryReady,
   resolveProjectPromptsEscapeTarget,
   resolveProjectPromptsSelection,
   subscribeOpenProjectPromptsView,
@@ -3341,6 +3342,18 @@ function AppShellContent({
     // empty list with its 新建 entry AND the content overlay now carries the
     // prompts empty face (same dual-entry language as the skills view; the
     // blank right column was the registered BUG-048 inconsistency).
+    // POO-453 复审（BUG-048 闭环）: the face is only truthful for a LOADED
+    // directory — while the first load is in flight, or after it failed (the
+    // list shows its 不可用+重试 face), rendering 还没有常用提示词 would
+    // contradict the navigator and flash on non-empty projects. The gate is
+    // the pure three-state reducer (loadedAt distinguishes the idle
+    // `loadFailed: false` from a real clean load).
+    if (!isProjectPromptsDirectoryReady({
+      loadFailed: projectPromptsDirectory.loadFailed,
+      loadedAt: projectPromptsDirectory.loadedAt,
+    })) {
+      return null
+    }
     return (
       <ProjectPromptsEmptyState
         onBack={handleProjectPromptsCloseView}
@@ -3355,6 +3368,8 @@ function AppShellContent({
     projectPromptsOverlayState,
     projectPromptsMain,
     projectPromptsDirectory.prompts,
+    projectPromptsDirectory.loadFailed,
+    projectPromptsDirectory.loadedAt,
     selectedProjectPrompt,
     activeProject,
     resolveProjectMemberName,

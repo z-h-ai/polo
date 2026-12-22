@@ -186,7 +186,7 @@ export default function ServerSettingsPage() {
             {needsRestart && (
               <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-info/10 border border-info/20 text-xs text-info">
                 <RotateCw className="h-3.5 w-3.5 shrink-0" />
-                <span className="flex-1">{t("settings.server.restartRequired")}</span>
+                <span className="flex-1 text-info-text">{t("settings.server.restartRequired")}</span>
                 <Button
                   variant="outline"
                   size="sm"
@@ -265,7 +265,7 @@ export default function ServerSettingsPage() {
               {form.enabled && !hasTls && (
                 <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-info/10 border border-info/20 text-xs text-info">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                  <span>
+                  <span className="text-info-text">
                     {status?.insecureWarning
                       ? t("settings.server.insecureWarning")
                       : t("settings.server.noTlsWarning")}
