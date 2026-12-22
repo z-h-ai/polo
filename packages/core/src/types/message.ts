@@ -851,6 +851,16 @@ export type AgentEvent =
   // continuation/compaction tallies, reasons are machine tokens
   // (`polo_turn_end.reasons`).
   | { type: 'prompt_dispatched' }
+  // POO-479 unit 4 review (plan §7 ruling ⑦) — the「已开始」liveness signal.
+  // The Pi adapter emits it when the worker reports
+  // `polo_turn_status{phase:'started'}` (this turn's first model request was
+  // issued) and idempotently on the turn's FIRST producing event (any
+  // message_update stream — text, thinking or tool-call args), so a worker
+  // whose signal lost the race with its own output is still covered. It is
+  // NOT a UI event: the SessionManager consumes it to PERMANENTLY disarm the
+  // no-motion watchdog for the turn — afterwards this turn's silence belongs
+  // to the worker's first-event watchdog and the main 30s never fires.
+  | { type: 'turn_started' }
   | {
       type: 'turn_outcome';
       outcome: 'completed' | 'aborted' | 'error' | 'incomplete' | 'thinking_only' | 'empty_response' | 'stalled' | 'no_response' | 'compaction_failed';

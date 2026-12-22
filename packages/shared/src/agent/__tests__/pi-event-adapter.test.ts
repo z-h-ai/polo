@@ -106,12 +106,15 @@ describe('PiEventAdapter', () => {
         assistantMessageEvent: { type: 'text_delta', delta: 'Hello' },
       } as any));
 
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
+      // The turn's first producing update also carries the one-shot
+      // turn_started liveness signal (plan §7 ruling ⑦) ahead of the delta.
+      expect(events).toHaveLength(2);
+      expect(events[0]).toEqual({ type: 'turn_started' });
+      expect(events[1]).toMatchObject({
         type: 'text_delta',
         text: 'Hello',
       });
-      expect(events[0].turnId).toMatch(/^pi-turn-1__m0$/);
+      expect(events[1].turnId).toMatch(/^pi-turn-1__m0$/);
     });
 
     it('should skip message_update without text_delta type', () => {
@@ -120,7 +123,9 @@ describe('PiEventAdapter', () => {
         type: 'message_update',
         assistantMessageEvent: { type: 'usage_delta', delta: null },
       } as any));
-      expect(events).toHaveLength(0);
+      // Provider stream activity = the turn started (the one-shot liveness
+      // signal), but no text_delta is produced.
+      expect(events).toEqual([{ type: 'turn_started' }]);
     });
 
     it('should skip message_update with empty delta', () => {
@@ -129,7 +134,7 @@ describe('PiEventAdapter', () => {
         type: 'message_update',
         assistantMessageEvent: { type: 'text_delta', delta: '' },
       } as any));
-      expect(events).toHaveLength(0);
+      expect(events).toEqual([{ type: 'turn_started' }]);
     });
 
     it('should reuse same sub-turnId for consecutive deltas', () => {
@@ -144,7 +149,8 @@ describe('PiEventAdapter', () => {
         assistantMessageEvent: { type: 'text_delta', delta: ' World' },
       } as any));
 
-      expect(events1[0].turnId).toBe(events2[0].turnId);
+      // events1 leads with the one-shot turn_started liveness signal.
+      expect(events1[1].turnId).toBe(events2[0].turnId);
     });
 
     it('should emit text_complete for final assistant message_end', () => {
@@ -272,8 +278,11 @@ describe('PiEventAdapter', () => {
         assistantMessageEvent: { type: 'thinking_start' },
       } as any));
 
-      expect(events).toHaveLength(1);
-      expect(events[0]).toEqual({
+      // The turn's first producing update leads with the one-shot
+      // turn_started liveness signal (plan §7 ruling ⑦).
+      expect(events).toHaveLength(2);
+      expect(events[0]).toEqual({ type: 'turn_started' });
+      expect(events[1]).toEqual({
         type: 'thinking_activity',
         phase: 'start',
         turnId: 'pi-turn-1',
@@ -467,8 +476,9 @@ describe('PiEventAdapter', () => {
         assistantMessageEvent: { type: 'thinking_end', content: SECRET_THINKING },
       } as any));
 
-      expect(first).toHaveLength(1);
-      expect(first[0]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
+      expect(first).toHaveLength(2);
+      expect(first[0]).toEqual({ type: 'turn_started' });
+      expect(first[1]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
       expect(second).toHaveLength(1);
       expect(second[0]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
       expect(secondEnd).toHaveLength(1);
@@ -490,7 +500,11 @@ describe('PiEventAdapter', () => {
         type: 'message_update',
         assistantMessageEvent: { type: 'thinking_start' },
       } as any));
-      expect(stretch).toHaveLength(1);
+      // The fresh turn's first producing update re-arms the one-shot
+      // turn_started latch (reset at the turn boundary).
+      expect(stretch).toHaveLength(2);
+      expect(stretch[0]).toEqual({ type: 'turn_started' });
+      expect(stretch[1]).toMatchObject({ type: 'thinking_activity', phase: 'start' });
     });
 
     it('should never carry a text-bearing field on thinking_activity events', () => {
@@ -717,8 +731,9 @@ describe('PiEventAdapter', () => {
         message: { role: 'assistant', stopReason: 'stop', content: 'Hello world' },
       } as any));
 
-      // text_complete should reuse the delta's sub-turnId
-      expect(completeEvents[0].turnId).toBe(deltaEvents[0].turnId);
+      // text_complete should reuse the delta's sub-turnId. The delta batch
+      // leads with the one-shot turn_started liveness signal (ruling ⑦).
+      expect(completeEvents[0].turnId).toBe(deltaEvents[1].turnId);
     });
 
     it('should reset sub-turnId counter across turns', () => {
@@ -1272,7 +1287,9 @@ describe('PiEventAdapter', () => {
       });
     });
 
-    it('should emit error for failed compaction_end', () => {
+    // POO-479 unit 4 review (P2-3): no user-visible error row — the
+    // compaction_failed terminal owns the presentation; internal diag only.
+    it('should emit nothing for failed compaction_end', () => {
       const events = collect(adapter.adaptEvent({
         type: 'compaction_end',
         result: null,
@@ -1280,11 +1297,7 @@ describe('PiEventAdapter', () => {
         errorMessage: 'Out of memory',
       } as any));
 
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
-        type: 'error',
-        message: 'Context compaction failed: Out of memory',
-      });
+      expect(events).toHaveLength(0);
     });
 
     it('should emit nothing for aborted compaction', () => {
@@ -1301,26 +1314,38 @@ describe('PiEventAdapter', () => {
     // longer schedule its own compact→continue retries, so auto_retry_* can
     // never arrive (the old "Retrying…"/"Retry failed" UI copy is deleted
     // with the overflow state machine). If one ever DID arrive it would be a
-    // pin violation — the adapter yields nothing for it and the default
-    // branch logs the unknown-event warn.
+    // pin violation — the adapter's EXPLICIT no-op case (unit 4 review P3)
+    // keeps it silent: no event forwarded, no unknown-event warn.
     it('should emit nothing for auto_retry_start (engine autonomy pinned off)', () => {
-      const events = collect(adapter.adaptEvent({
-        type: 'auto_retry_start',
-        attempt: 2,
-        maxAttempts: 3,
-      } as any));
+      const logWarn = spyOn((adapter as unknown as { log: { warn: (message: string, data?: unknown) => void } }).log, 'warn');
+      try {
+        const events = collect(adapter.adaptEvent({
+          type: 'auto_retry_start',
+          attempt: 2,
+          maxAttempts: 3,
+        } as any));
 
-      expect(events).toHaveLength(0);
+        expect(events).toHaveLength(0);
+        expect(logWarn).not.toHaveBeenCalled();
+      } finally {
+        logWarn.mockRestore();
+      }
     });
 
     it('should emit nothing for auto_retry_end (engine autonomy pinned off)', () => {
-      const events = collect(adapter.adaptEvent({
-        type: 'auto_retry_end',
-        success: false,
-        finalError: 'Max retries exceeded',
-      } as any));
+      const logWarn = spyOn((adapter as unknown as { log: { warn: (message: string, data?: unknown) => void } }).log, 'warn');
+      try {
+        const events = collect(adapter.adaptEvent({
+          type: 'auto_retry_end',
+          success: false,
+          finalError: 'Max retries exceeded',
+        } as any));
 
-      expect(events).toHaveLength(0);
+        expect(events).toHaveLength(0);
+        expect(logWarn).not.toHaveBeenCalled();
+      } finally {
+        logWarn.mockRestore();
+      }
     });
 
     it('should emit nothing for queue_update', () => {
@@ -1433,7 +1458,12 @@ describe('PiEventAdapter', () => {
       expect(agentEndEvents).toMatchObject([{ type: 'complete' }]);
     });
 
-    it('compaction_end failure surfaces the error and does NOT synthesize a complete', () => {
+    // POO-479 unit 4 review (P2-3): the failure no longer produces a
+    // user-visible error row — the `compaction_failed` terminal (polo_turn_end
+    // → turn_outcome) owns the presentation via chat.turnStop.compactionFailed
+    // + the resend affordance; the adapter records it internally only.
+    it('compaction_end failure yields NO user-visible event (the terminal owns the presentation)', () => {
+      const logDebug = spyOn((adapter as unknown as { log: { debug: (message: string, data?: unknown) => void } }).log, 'debug');
       collect(adapter.adaptEvent({ type: 'message_end', message: overflowMessage } as any));
 
       const failureEvents = collect(adapter.adaptEvent({
@@ -1443,12 +1473,14 @@ describe('PiEventAdapter', () => {
         errorMessage: 'Out of memory during summary',
       } as any));
 
-      expect(failureEvents).toEqual([
-        { type: 'error', message: 'Context compaction failed: Out of memory during summary' },
-      ]);
+      expect(failureEvents).toHaveLength(0);
+      // The failure is still recorded internally (diag channel).
+      const debugCalls = logDebug.mock.calls.map(call => String(call[0]));
+      expect(debugCalls.some(message => message.includes('Context compaction failed') && message.includes('Out of memory during summary'))).toBe(true);
       // The worker's runtime owns the terminal — the queue closes on agent_end.
       const agentEndEvents = collect(adapter.adaptEvent({ type: 'agent_end' } as any));
       expect(agentEndEvents).toMatchObject([{ type: 'complete' }]);
+      logDebug.mockRestore();
     });
 
     it('neutral compaction_end (aborted or silent preparation failure) yields nothing', () => {
@@ -1488,6 +1520,73 @@ describe('PiEventAdapter', () => {
     it('polo_turn_status admitted yields nothing (受理 has no visible line and is NOT a start sign)', () => {
       const events = collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'admitted' } as any));
       expect(events).toHaveLength(0);
+    });
+
+    // POO-479 unit 4 review (plan §7 ruling ⑦): the started phase maps to the
+    // NON-UI turn_started liveness event — the SessionManager permanently
+    // disarms the no-motion watchdog on it.
+    it('polo_turn_status started maps to the turn_started liveness event (no UI event)', () => {
+      const events = collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'started' } as any));
+      expect(events).toEqual([{ type: 'turn_started' }]);
+    });
+
+    // Belt-and-suspenders: a turn whose ONLY producing output is tool-call
+    // argument streaming yields NO other adapted event — the first
+    // message_update must still carry the liveness signal, or a >30s
+    // parameter stream would look like a dead turn to the main process.
+    it('the first producing message_update re-emits turn_started even when it yields nothing else (toolcall args)', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'toolcall_delta', delta: '{"path": "a' },
+      } as any));
+      expect(events).toEqual([{ type: 'turn_started' }]);
+    });
+
+    it('turn_started is emitted exactly once per turn (worker signal first, output second)', () => {
+      const first = collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'started' } as any));
+      const second = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'text_delta', delta: 'hello' },
+      } as any));
+      expect(first).toEqual([{ type: 'turn_started' }]);
+      // The producing event yields its normal payload only — no duplicate signal.
+      expect(second.filter(event => event.type === 'turn_started')).toHaveLength(0);
+      expect(second).toMatchObject([{ type: 'text_delta', text: 'hello' }]);
+    });
+
+    it('belt-and-suspenders fires first when worker output beats the hook, and the later started is absorbed', () => {
+      const first = collect(adapter.adaptEvent({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'thinking_start' },
+      } as any));
+      const second = collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'started' } as any));
+      expect(first).toEqual([
+        { type: 'turn_started' },
+        { type: 'thinking_activity', phase: 'start', turnId: undefined },
+      ]);
+      expect(second).toHaveLength(0);
+    });
+
+    it('the turn_started latch resets at the turn boundary', () => {
+      collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'started' } as any));
+      collect(adapter.adaptEvent({ type: 'turn_end' } as any));
+      adapter.startTurn();
+      const nextTurn = collect(adapter.adaptEvent({ type: 'polo_turn_status', phase: 'started' } as any));
+      expect(nextTurn).toEqual([{ type: 'turn_started' }]);
+    });
+
+    // POO-479 unit 4 review (P3): an outcome outside the plan §3 vocabulary
+    // degrades to 'error' — a malformed/newer worker must never read as a
+    // completion.
+    it('polo_turn_end with an UNKNOWN outcome degrades to the error terminal', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_turn_end',
+        outcome: 'someone_added_a_new_outcome',
+        auto: {},
+        reasons: [],
+      } as any));
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: 'turn_outcome', outcome: 'error' });
     });
 
     it('polo_turn_status continuing maps to the continuing status', () => {

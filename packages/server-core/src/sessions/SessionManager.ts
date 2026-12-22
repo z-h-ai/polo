@@ -2,6 +2,11 @@ import {appendBrowserActionAudit} from '@polo-ai/shared/sessions/browser-action-
 import {BrowserActionAuthorization,BrowserActionNotDispatched,type BrowserActionScope,type BrowserActionConfirmation} from '@polo-ai/shared/agent/browser-action-authorization'
 import {readBrowserPolicy} from '../runtime/browser-policy'
 import { MANAGED_TOOL_UNSUPPORTED } from '../../../shared/src/agent/tool-execution-policy'
+// POO-479 unit 4 review (plan §7 rulings ⑥⑦): the shared rollback flags gate
+// the main-process no-motion watchdog, and the 30s deadline lives beside them
+// (single definition for worker and main process; the worker params file is
+// outside server-core's import reach).
+import { NO_MOTION_RESEND_TIMEOUT_MS, TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags'
 import { CliExecutionAuthority } from './cli-execution-authority'
 import { copySessionContentDirsForBranch } from './branch-session-files'
 import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
@@ -1219,6 +1224,20 @@ interface ManagedSession {
     storedAttachments?: StoredAttachment[]
     options?: SendMessageOptions
   }
+  // POO-479 unit 4 review (plan §7 ruling ⑦): the turn's「已开始」latch.
+  // Set by the worker's `polo_turn_status{phase:'started'}` (or the
+  // adapter's belt-and-suspenders first-output signal) reaching this loop;
+  // while set, the watchdog never re-arms and never fires for THIS turn —
+  // silence after the request was issued belongs to the worker's own
+  // first-event watchdog. Cleared at the turn boundary (onProcessingStopped).
+  noMotionStartedSeen?: boolean
+  // POO-479 unit 4 review (P2-1): the goal-turn binding whose turn is being
+  // CONTINUED by a no-motion silent replay (captured at the watchdog's first
+  // firing). The cancelled turn's exit must not read as an abnormal goal end
+  // — the replayed turn binds a NEW goalRuntime.turn, so the identity
+  // comparison in onProcessingStopped's step 8 skips the failure pause for
+  // exactly this hand-off and nothing else. Cleared when a turn completes.
+  noMotionReplayForGoalTurn?: GoalTurnBinding
   // The user message whose turn already consumed the ONE silent replay —
   // the replayed turn's second timeout ends the turn no_response (plan Q6:
   // 不无限重发). Cleared when the replayed turn completes or the terminal
@@ -1250,6 +1269,11 @@ interface ManagedSession {
     options?: SendMessageOptions
     messageId?: string  // Pre-generated ID for matching with UI
     optimisticMessageId?: string  // Frontend's ID for reliable event matching
+    // POO-479 unit 4 review (P1-1): marks the no-motion watchdog's silent
+    // replay entry (the wedged turn's OWN user message, re-queued at the
+    // queue FRONT). Diagnostics only today; it keeps the replay identifiable
+    // in logs and tests without overloading messageId.
+    source?: 'no-motion-resend'
   }>
   // Map of shellId -> command for killing background shells
   backgroundShellCommands: Map<string, string>
@@ -11611,6 +11635,11 @@ export class SessionManager implements ISessionManager {
     const claimedAtEntry = !managed.isProcessing && !managed.turnStartReserved
     let turnStarted = false
     let taskWakeMessage: Message | undefined
+    // POO-479 unit 4 review (P1-1): THIS turn's own user message id, hoisted
+    // out of the lock-held block so the chat loop's no-motion arming (below)
+    // keys the watchdog to the message that started THIS turn — never to
+    // "the last user bubble", which a message queued mid-turn would hijack.
+    let turnUserMessageId: string | undefined
     // `holdsReservation` may grow past the entry claim: a caller that WAITED
     // on the question-state lock re-evaluates in-lock (see below) and can
     // claim a freshly freed reservation there.
@@ -11844,6 +11873,7 @@ export class SessionManager implements ISessionManager {
           userMessage = undefined
         } else if (existingMessageId) {
           userMessage = this.requireExistingMessage(managed, existingMessageId)
+          turnUserMessageId = userMessage.id
           if (userMessage.isQueued && userMessage.content.startsWith('[Task event]')) taskWakeMessage = userMessage
           // A replayed QUEUED message (not the answer's own resume call)
           // supersedes a pending recovery: the answer content is already in
@@ -11905,6 +11935,7 @@ export class SessionManager implements ISessionManager {
             elementReferences: options?.elementReferences,
             ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
+          turnUserMessageId = userMessage.id
           managed.messages.push(userMessage)
 
           // POO-293: stage the inlined skill bodies and the satisfied slugs
@@ -12689,19 +12720,20 @@ export class SessionManager implements ISessionManager {
         // "已开始" collapse into one cancel — no current event type is a
         // live signal that is not a start sign). The worker's own
         // first-event/stream-idle watchdogs own the live-but-silent case;
-        // this fallback catches a fully wedged worker.
-        if (event.type === 'prompt_dispatched') {
-          this.maybeArmNoMotionWatch(managed, {
-            internalContinuation,
-            isAuthRetry: _isAuthRetry,
-            message,
-            attachments,
-            storedAttachments,
-            options,
-          })
-        } else {
-          this.noteNoMotionActivity(managed)
-        }
+        // this fallback catches a fully wedged worker. POO-479 review
+        // (ruling ⑦): the worker's `turn_started` PERMANENTLY disarms the
+        // watch for this turn. The turn's own user message id rides in from
+        // the send site — never re-derived from "the last user bubble",
+        // which a queued message would hijack (review P1-1).
+        this.noteTurnEventForNoMotionWatch(managed, event, {
+          internalContinuation,
+          isAuthRetry: _isAuthRetry,
+          turnMessageId: turnUserMessageId,
+          message,
+          attachments,
+          storedAttachments,
+          options,
+        })
         // Log events (skip noisy text_delta)
         if (event.type !== 'text_delta') {
           if (event.type === 'tool_start') {
@@ -12881,8 +12913,12 @@ export class SessionManager implements ISessionManager {
           //   (lastTurnFailure marked, billing runs closed, no goal
           //   continuation) + the matching note (+ resend for no_response /
           //   compaction_failed);
-          // - error → the error path with stopReason 'error' (the error
-          //   message itself already surfaced through processEvent);
+          // - error → the COMPLETE route (plan §7 ruling ⑥: the baseline
+          //   behaviour — the error event itself already surfaced through
+          //   processEvent and marked lastTurnFailure, so the next prompt
+          //   rebuilds the agent; the goal controller keeps driving, the
+          //   auth-expiry attemptAuthRetry path stays intact) with the
+          //   timing stopReason 'error';
           // - completed/aborted → the existing routes.
           const turnOutcome = turnOutcomeEvent?.outcome
           if (turnOutcome) {
@@ -12905,7 +12941,7 @@ export class SessionManager implements ISessionManager {
           if (managed.stopRequested) {
             turnTimingExit = 'aborted'
             turnTimingExitAt = performance.now()
-          } else if (turnOutcome === 'stalled' || turnOutcome === 'no_response' || turnOutcome === 'compaction_failed' || turnOutcome === 'error') {
+          } else if (turnOutcome === 'stalled' || turnOutcome === 'no_response' || turnOutcome === 'compaction_failed') {
             turnTimingExit = 'error'
             turnTimingExitAt = performance.now()
             turnTimingStopReason = turnOutcome
@@ -12915,7 +12951,13 @@ export class SessionManager implements ISessionManager {
           } else {
             turnTimingExit = 'complete'
             turnTimingExitAt = performance.now()
-            if (turnOutcome === 'incomplete' || turnOutcome === 'thinking_only') {
+            if (turnOutcome === 'error') {
+              // Plan §7 ruling ⑥: the error terminal closes through the
+              // complete route — no turnStop note (the error message already
+              // rendered), timing stopReason 'error', goal continuation and
+              // the auth-retry pipeline untouched.
+              turnTimingStopReason = 'error'
+            } else if (turnOutcome === 'incomplete' || turnOutcome === 'thinking_only') {
               turnTimingStopReason = turnOutcome === 'incomplete' ? 'output_limit' : 'thinking_only'
               this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
             } else if (turnOutcome === 'empty_response') {
@@ -12953,11 +12995,13 @@ export class SessionManager implements ISessionManager {
           }
           sendSpan.end()
           // POO-479 unit 4: the error-path outcomes (stalled / no_response /
-          // compaction_failed / error) close the turn through the error
-          // cleanup — lastTurnFailure marked (the next prompt rebuilds the
-          // agent), billing runs closed, NO goal continuation — while the
-          // renderer still receives the ordinary complete event through
-          // onProcessingStopped's step 5.
+          // compaction_failed) close the turn through the error cleanup —
+          // lastTurnFailure marked (the next prompt rebuilds the agent),
+          // billing runs closed, NO goal continuation — while the renderer
+          // still receives the ordinary complete event through
+          // onProcessingStopped's step 5. Ruling ⑥: the `error` terminal
+          // closes through the COMPLETE route (the baseline behaviour — the
+          // error event already marked lastTurnFailure and surfaced).
           this.onProcessingStopped(
             sessionId,
             turnTimingExit === 'error' ? 'error' : 'complete',
@@ -13131,7 +13175,20 @@ export class SessionManager implements ISessionManager {
     }
   }
 
-  async cancelProcessing(sessionId: string, silent = false): Promise<void> {
+  /**
+   * @param silent - suppress the user-facing「Response interrupted」marker
+   * @param options - POO-479 unit 4 review: the no-motion watchdog's silent
+   * cancel is NOT a user stop. `preserveQueuedMessages` keeps unrelated
+   * queued messages queued (their bubbles stay persisted, nothing is
+   * restored to the input box); `restoreWasInterrupted` leaves the
+   *「previous response was cut short」context note untouched — a silent
+   * replay must not brand the turn as user-interrupted (review P3).
+   */
+  async cancelProcessing(
+    sessionId: string,
+    silent = false,
+    options?: { preserveQueuedMessages?: boolean; restoreWasInterrupted?: boolean },
+  ): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed) {
       return // Session not found, nothing to cancel
@@ -13183,21 +13240,29 @@ export class SessionManager implements ISessionManager {
 
     sessionLog.info('Cancelling processing for session:', sessionId, silent ? '(silent)' : '')
 
-    // Collect queued message text for input restoration before clearing
-    const queuedTexts = managed.messageQueue.map(q => q.message)
+    // Collect queued message text for input restoration before clearing.
+    // POO-479 review (P1-1): the no-motion silent cancel preserves the queue
+    // — a wedged turn's watchdog must not swallow messages the user queued
+    // behind it, so nothing is collected, cleared, popped back to the input
+    // box or un-persisted on that path.
+    const queuedTexts = options?.preserveQueuedMessages
+      ? []
+      : managed.messageQueue.map(q => q.message)
 
-    // Collect queued message IDs so we can remove them from the messages array
-    // (they were added when sendMessage was called during processing)
-    const queuedMessageIds = new Set(
-      managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
-    )
+    if (!options?.preserveQueuedMessages) {
+      // Collect queued message IDs so we can remove them from the messages array
+      // (they were added when sendMessage was called during processing)
+      const queuedMessageIds = new Set(
+        managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
+      )
 
-    // Clear queue - user explicitly stopped, don't process queued messages
-    managed.messageQueue = []
+      // Clear queue - user explicitly stopped, don't process queued messages
+      managed.messageQueue = []
 
-    // Remove queued user messages from the persisted messages array
-    if (queuedMessageIds.size > 0) {
-      managed.messages = managed.messages.filter(m => !queuedMessageIds.has(m.id))
+      // Remove queued user messages from the persisted messages array
+      if (queuedMessageIds.size > 0) {
+        managed.messages = managed.messages.filter(m => !queuedMessageIds.has(m.id))
+      }
     }
 
     // Signal intent to stop - let the event loop drain remaining events before clearing isProcessing
@@ -13205,8 +13270,13 @@ export class SessionManager implements ISessionManager {
     managed.stopRequested = true
 
     // Track interruption so the next user message gets a context note
-    // telling the LLM the previous response was cut short
-    managed.wasInterrupted = true
+    // telling the LLM the previous response was cut short.
+    // POO-479 review (P3): the no-motion RESEND cancel restores the prior
+    // value — the turn was not really user-interrupted, it is being silently
+    // replayed.
+    if (!options?.restoreWasInterrupted) {
+      managed.wasInterrupted = true
+    }
 
     // POO-134 (F-R2-1, Plan-locked order): a USER stop on a running Goal turn
     // pauses the Goal — it never ends it and never resumes by itself. The
@@ -13592,42 +13662,79 @@ export class SessionManager implements ISessionManager {
   // stream idle), but the WORKER ITSELF can wedge without emitting anything.
   // The fallback lives HERE: armed from `prompt_dispatched` (pi-agent.ts
   // right after the prompt write), cancelled by the first subsequent event,
+  // PERMANENTLY disarmed by the worker's `started` signal (plan §7 ruling
+  // ⑦ — the main timer only ever guards「prompt written → request issued」),
   // and at NO_MOTION_RESEND_TIMEOUT_MS an un-started turn replays its
   // original user message through the ordinary queue (same message id — no
-  // duplicate bubble) after a silent cancel. A second silent round for the
-  // SAME message ends the turn no_response with the「重新发送」note.
+  // duplicate bubble) after a silent cancel that preserves unrelated queued
+  // messages (review P1-1). A second silent round for the SAME message ends
+  // the turn no_response with the「重新发送」note.
   // Resends write diag only — 界面不留痕 (spec 3.6: 自动处理不产生界面).
   // Goal-mode internal continuations never arm it (they pause through the
-  // goal controller's own logic).
+  // goal controller's own logic). `TURN_RUNTIME_FLAGS.watchdogs:false` (the
+  // shared rollback switch) turns the whole thing off — no arming, no
+  // resend, no terminal (review P1-2).
   // ==========================================================================
 
-  /** Plan §3/Q6: 30 s with no start sign → silent replay once, then no_response. */
-  private static readonly NO_MOTION_RESEND_TIMEOUT_MS = 30_000
-
   /**
-   * The arming gate (plan Q6: 仅限用户发起的发送): goal-mode internal
-   * continuations and auth-retry resends never arm the watchdog — a stuck
-   * internal send pauses through the goal controller's own logic, and the
-   * auth retry manages its own resend. The turn's user message is the LAST
-   * user bubble (fresh sends push it in the lock section before the loop;
-   * replays reuse the already-persisted one); its id keys the
-   * one-silent-replay budget and the no-duplicate-bubble queue replay.
+   * The chat loop's per-event no-motion dispatch — the ONE branch every real
+   * event-ring event flows through (POO-479 unit 4): `prompt_dispatched`
+   * arms, `turn_started` (the worker's first model request was issued,
+   * plan §7 ruling ⑦) latches the permanent disarm for the turn, anything
+   * else proves motion. Extracted verbatim from the loop so tests drive the
+   * same dispatch with real event shapes.
    */
-  private maybeArmNoMotionWatch(
+  private noteTurnEventForNoMotionWatch(
     managed: ManagedSession,
+    event: Pick<AgentEvent, 'type'>,
     context: {
       internalContinuation?: unknown
       isAuthRetry?: boolean
+      turnMessageId?: string
       message: string
       attachments?: FileAttachment[]
       storedAttachments?: StoredAttachment[]
       options?: SendMessageOptions
     },
   ): void {
+    if (event.type === 'turn_started') {
+      this.noteNoMotionStarted(managed)
+    } else if (event.type === 'prompt_dispatched') {
+      this.maybeArmNoMotionWatch(managed, context)
+    } else {
+      this.noteNoMotionActivity(managed)
+    }
+  }
+
+  /**
+   * The arming gate (plan Q6: 仅限用户发起的发送): goal-mode internal
+   * continuations and auth-retry resends never arm the watchdog — a stuck
+   * internal send pauses through the goal controller's own logic, and the
+   * auth retry manages its own resend. The turn's user message id comes
+   * from the SEND SITE (the loop's `userMessage`, review P1-1) — its id keys
+   * the one-silent-replay budget and the no-duplicate-bubble queue replay.
+   */
+  private maybeArmNoMotionWatch(
+    managed: ManagedSession,
+    context: {
+      internalContinuation?: unknown
+      isAuthRetry?: boolean
+      turnMessageId?: string
+      message: string
+      attachments?: FileAttachment[]
+      storedAttachments?: StoredAttachment[]
+      options?: SendMessageOptions
+    },
+  ): void {
+    // Review P1-2: the shared rollback flag gates the MAIN-process watchdog
+    // too — false means no arming, no silent resend, no no_response terminal.
+    if (!TURN_RUNTIME_FLAGS.watchdogs) return
     if (context.internalContinuation || context.isAuthRetry) return
-    const turnUserMessage = [...managed.messages].reverse().find(m => m.role === 'user')
+    // Ruling ⑦: after the worker's started signal, this turn's silence is
+    // the worker's first-event watchdog's business — never re-arm here.
+    if (managed.noMotionStartedSeen) return
     this.armNoMotionWatch(managed, {
-      ...(turnUserMessage ? { messageId: turnUserMessage.id } : {}),
+      ...(context.turnMessageId ? { messageId: context.turnMessageId } : {}),
       message: context.message,
       ...(context.attachments ? { attachments: context.attachments } : {}),
       ...(context.storedAttachments ? { storedAttachments: context.storedAttachments } : {}),
@@ -13646,7 +13753,13 @@ export class SessionManager implements ISessionManager {
     context: { messageId?: string; message: string; attachments?: FileAttachment[]; storedAttachments?: StoredAttachment[]; options?: SendMessageOptions },
   ): void {
     this.disarmNoMotionWatch(managed)
-    const timer = setTimeout(() => { void this.handleNoMotionTimeout(managed.id) }, SessionManager.NO_MOTION_RESEND_TIMEOUT_MS)
+    // POO-479 review (P3): the timer callback carries its own catch — a
+    // rejecting handler must never surface as an unhandled rejection.
+    const timer = setTimeout(() => {
+      this.handleNoMotionTimeout(managed.id).catch(error => {
+        sessionLog.error(`No-motion watchdog handler failed for session ${managed.id}:`, error)
+      })
+    }, NO_MOTION_RESEND_TIMEOUT_MS)
     // Never hold the event loop open for a watchdog.
     timer.unref?.()
     managed.noMotionWatch = { timer, ...context }
@@ -13658,11 +13771,32 @@ export class SessionManager implements ISessionManager {
     this.disarmNoMotionWatch(managed)
   }
 
+  /**
+   * POO-479 review (plan §7 ruling ⑦): the worker reported this turn's first
+   * model request as ISSUED (`polo_turn_status{phase:'started'}`, or the
+   * adapter's first-producing-event re-emission). The main-process watch is
+   * PERMANENTLY disarmed for this turn — the timer is gone and cannot come
+   * back (the arming gate refuses while the latch is set), so it can never
+   * resend or terminate a turn the worker has already started driving.
+   */
+  private noteNoMotionStarted(managed: ManagedSession): void {
+    managed.noMotionStartedSeen = true
+    this.disarmNoMotionWatch(managed)
+  }
+
   private async handleNoMotionTimeout(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed?.noMotionWatch) return
     const watch = managed.noMotionWatch
     managed.noMotionWatch = undefined
+
+    // POO-479 review (P3): a user stop that raced the deadline wins — the
+    // turn is already being torn down as an interrupt, and a watchdog replay
+    // or terminal landing on top of it would fight the cancel path.
+    if (managed.stopRequested) {
+      sessionLog.info(`No-motion watchdog stood down for session ${sessionId}: the user already requested a stop`)
+      return
+    }
 
     // Second silent round for the SAME message → terminal no_response
     // (plan Q6: 再来一次 → no_response；不重复做事、不重复产生费用).
@@ -13672,7 +13806,9 @@ export class SessionManager implements ISessionManager {
       writeDiagEvent({ event: 'turn_no_motion_resend', messageId: watch.messageId, attempt: 2 })
       sessionLog.warn(`No-motion watchdog: second silent round for message ${watch.messageId} — ending no_response`)
       this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
-      await this.cancelProcessing(sessionId, true)
+      // Review P1-1: even the terminal cancel is not a user stop — unrelated
+      // queued messages stay queued and replay after the terminal.
+      await this.cancelProcessing(sessionId, true, { preserveQueuedMessages: true })
       // The wedged turn's own exit reads noMotionTerminal and routes to the
       // no_response terminal (error path); with no live loop the cancel's
       // ordinary silent interrupted close is the honest one.
@@ -13680,24 +13816,33 @@ export class SessionManager implements ISessionManager {
     }
 
     // First firing: replay the SAME user message through the ordinary queue.
-    // cancelProcessing is awaited FIRST because it clears the message queue
-    // (a user stop does not replay queued messages) — the replay entry goes
-    // in AFTER the wipe, so it survives. With the session already idle the
-    // replay kicks here; with a wedged generator still draining, the turn's
-    // own exit (loop drain or the 5s safety timeout) reaches
-    // onProcessingStopped's step 5 and replays the SAME entry — the entry is
-    // pushed exactly once and the two triggers are mutually exclusive.
+    // The silent cancel PRESERVES the queue (review P1-1 — a wedged turn's
+    // watchdog is not a user stop: unrelated queued messages keep their
+    // bubbles and their place), and the replay entry goes in at the queue
+    // FRONT so the wedged turn's own message replays BEFORE anything the
+    // user queued behind it. With the session already idle the replay kicks
+    // here; with a wedged generator still draining, the turn's own exit
+    // (loop drain or the 5s safety timeout) reaches onProcessingStopped's
+    // step 5 and replays the SAME entry — the entry is pushed exactly once
+    // and the two triggers are mutually exclusive.
     if (watch.messageId) managed.noMotionResendDoneFor = watch.messageId
     writeDiagEvent({ event: 'turn_no_motion_resend', ...(watch.messageId ? { messageId: watch.messageId } : {}), attempt: 1 })
-    sessionLog.warn(`No-motion watchdog: no start sign within ${SessionManager.NO_MOTION_RESEND_TIMEOUT_MS}ms — silent replay of the same message`)
-    await this.cancelProcessing(sessionId, true)
+    sessionLog.warn(`No-motion watchdog: no start sign within ${NO_MOTION_RESEND_TIMEOUT_MS}ms — silent replay of the same message`)
+    await this.cancelProcessing(sessionId, true, { preserveQueuedMessages: true, restoreWasInterrupted: true })
     if (this.sessions.get(sessionId) !== managed) return
-    managed.messageQueue.push({
+    // Review P2-1: the replay CONTINUES a goal-bound turn — record the
+    // binding so the cancelled turn's exit skips the goal's failure pause
+    // (the replayed turn binds its own goalRuntime.turn; step 8 compares
+    // identities, so the skip covers exactly this hand-off).
+    const goalTurnBinding = managed.goalRuntime?.turn
+    if (goalTurnBinding) managed.noMotionReplayForGoalTurn = goalTurnBinding
+    managed.messageQueue.unshift({
       message: watch.message,
       ...(watch.attachments ? { attachments: watch.attachments } : {}),
       ...(watch.storedAttachments ? { storedAttachments: watch.storedAttachments } : {}),
       ...(watch.options ? { options: watch.options } : {}),
       ...(watch.messageId ? { messageId: watch.messageId } : {}),
+      source: 'no-motion-resend',
     })
     if (!managed.isProcessing) this.processNextQueuedMessage(sessionId)
   }
@@ -13757,6 +13902,14 @@ export class SessionManager implements ISessionManager {
     // consumed there, and a stale id after interrupted/error can never match
     // a different message.
     this.disarmNoMotionWatch(managed)
+    // POO-479 review (ruling ⑦): the started latch dies with the turn — the
+    // NEXT turn arms fresh (a late dispatch of a new prompt must arm).
+    managed.noMotionStartedSeen = undefined
+    // Review P2-1: the replay-continues-goal marker is consumed by a
+    // completed turn (the replay finished and step 7 owns the goal); any
+    // other outcome keeps it only as a stale identity that can never match
+    // the next turn's fresh binding.
+    if (reason === 'complete') managed.noMotionReplayForGoalTurn = undefined
     if (reason === 'complete') managed.noMotionResendDoneFor = undefined
     managed.noMotionTerminal = undefined
     // POO-439 fallback timing: a turn that never streamed any text still gets
@@ -13912,13 +14065,25 @@ export class SessionManager implements ISessionManager {
     // handoff sites above usually won the race — this is the fail-safe);
     // a plan-review interrupt keeps the Goal running (approval continues it);
     // anything else pauses with the real failure attribution.
+    // POO-479 review (P2-1): the no-motion watchdog's silent replay IS the
+    // turn's continuation, not an abnormal end — when the flagged binding is
+    // still the live one (the replayed turn has not bound its own yet), the
+    // failure pause is skipped so the goal keeps running into the replay.
     if (managed.messageQueue.length === 0 && managed.goalRuntime?.turn) {
       const goalBinding = managed.goalRuntime.turn
+      const noMotionReplayContinues = !!managed.noMotionReplayForGoalTurn
+        && managed.noMotionReplayForGoalTurn === goalBinding
+      if (noMotionReplayContinues) {
+        sessionLog.info(`Goal turn for session ${sessionId} continues through the no-motion silent replay — failure pause skipped`)
+      } else if (managed.noMotionReplayForGoalTurn) {
+        // Stale marker (the replay already bound its own turn): consume it.
+        managed.noMotionReplayForGoalTurn = undefined
+      }
       const handoff = managed.pendingQuestion !== undefined || managed.pendingAuthRequestId !== undefined
       const planReview = managed.goalPlanReviewPending === true
       if (planReview) {
         managed.goalPlanReviewPending = undefined
-      } else {
+      } else if (!noMotionReplayContinues) {
         setImmediate(() => {
           void this.goal.onTurnAborted(managed, goalBinding, { handoff }).catch((error: unknown) => {
             sessionLog.error(`[goal] turn-abort handling failed for session ${sessionId}:`, error)

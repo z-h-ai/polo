@@ -4396,7 +4396,9 @@ export class PiAgent extends BaseAgent {
       // arms from HERE — after the prompt is written to the subprocess.
       // The worker itself may wedge without emitting anything, so the
       // fallback timer lives in the main process; one per turn, disarmed by
-      // the first subsequent event or the turn's end.
+      // the first subsequent event, PERMANENTLY by the worker's `started`
+      // signal (plan §7 ruling ⑦ — the first model request issued), or the
+      // turn's end.
       this.eventQueue.enqueue({ type: 'prompt_dispatched' });
       // The subprocess turn handle is live (state reset done, prompt sent) —
       // the turn is genuinely abortable from here (chat-start reservation

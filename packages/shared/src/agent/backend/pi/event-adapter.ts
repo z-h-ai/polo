@@ -55,6 +55,26 @@ type PoloWorkerTurnEvent =
 type PiEvent = PiAgentEvent | AgentSessionEvent | PoloWorkerTurnEvent;
 
 /**
+ * POO-479 unit 4 review (P3): the plan §3 回合终态 vocabulary — the ONLY
+ * outcome values the SessionManager terminal table knows. A
+ * `polo_turn_end.outcome` outside this set degrades to 'error' (a malformed
+ * or newer-vocabulary worker must never read as a completion). Elements are
+ * type-checked against the `turn_outcome` AgentEvent union: a typo here
+ * fails the typecheck.
+ */
+const TURN_OUTCOME_VOCABULARY: ReadonlySet<Extract<PoloAiEvent, { type: 'turn_outcome' }>['outcome']> = new Set([
+  'completed',
+  'aborted',
+  'error',
+  'incomplete',
+  'thinking_only',
+  'empty_response',
+  'stalled',
+  'no_response',
+  'compaction_failed',
+]);
+
+/**
  * Maps Pi SDK events to Polo AIEvents for UI compatibility.
  *
  * Event mapping:
@@ -64,12 +84,19 @@ type PiEvent = PiAgentEvent | AgentSessionEvent | PoloWorkerTurnEvent;
  * - tool_execution_end → tool_result
  * - agent_end → complete
  * - compaction_start → status (statusType 'compacting')
- * - compaction_end → info/error
+ * - compaction_end → info (success) / nothing (failure — the worker's
+ *   polo_turn_end outcome owns the terminal presentation; POO-479 unit 4
+ *   review P2-3 removed the duplicate user-visible error row)
  * - polo_turn_status (worker) → status (statusType 'continuing' for the
  *   continuing phase; the admitted phase yields nothing — 受理 itself has no
  *   user-visible line, and it must NOT count as "已开始" for the no-motion
- *   resend watchdog)
- * - polo_turn_end (worker) → turn_outcome
+ *   resend watchdog); the started phase (plan §7 ruling ⑦) maps to the
+ *   non-UI `turn_started` liveness event, also re-emitted idempotently on
+ *   the turn's first producing event
+ * - polo_turn_end (worker) → turn_outcome (unknown outcomes degrade to
+ *   'error', never silently to a completion)
+ * - auto_retry_* → explicit no-op (the engine's autonomy is pinned off since
+ *   unit 2; an unexpected one stays silent — no event, no warn)
  * - queue_update → ignored (no current UI consumer)
  */
 export class PiEventAdapter extends BaseEventAdapter {
@@ -81,6 +108,13 @@ export class PiEventAdapter extends BaseEventAdapter {
 
   // Track whether a final (non-intermediate) text_complete has been emitted this turn
   private hasEmittedFinalText: boolean = false;
+
+  // POO-479 unit 4 review (plan §7 ruling ⑦): whether this turn already
+  // emitted the `turn_started` liveness signal — set by the worker's
+  // `polo_turn_status{phase:'started'}` (request issued) OR by the turn's
+  // first producing message_update (belt-and-suspenders), whichever comes
+  // first. Exactly one emission per turn; reset at the turn boundaries.
+  private turnStartedSignaled: boolean = false;
 
   // POO-436: whether a thinking stretch is currently open. `thinking_start`
   // opens it, `thinking_end` / `text_start` / the first `toolcall_start` /
@@ -153,6 +187,7 @@ export class PiEventAdapter extends BaseEventAdapter {
     this.toolNames.clear();
     this.hasStreamedDeltas = false;
     this.hasEmittedFinalText = false;
+    this.turnStartedSignaled = false;
     this.subTurnCounter = 0;
     this.messageSubTurnId = null;
     // POO-436: a turn interrupted mid-thinking leaves the stretch latched —
@@ -234,6 +269,7 @@ export class PiEventAdapter extends BaseEventAdapter {
         this.currentTurnId = null;
         this.hasStreamedDeltas = false;
         this.hasEmittedFinalText = false;
+        this.turnStartedSignaled = false;
         this.subTurnCounter = 0;
         this.messageSubTurnId = null;
         break;
@@ -249,6 +285,17 @@ export class PiEventAdapter extends BaseEventAdapter {
       case 'message_update': {
         // Pi SDK emits message_update only for assistant messages (streaming deltas)
         const amEvent: AssistantMessageEvent = event.assistantMessageEvent;
+        // POO-479 unit 4 review (plan §7 ruling ⑦, belt-and-suspenders): the
+        // turn's FIRST producing event — text, thinking or tool-call args —
+        // re-emits the `started` liveness signal even if the worker's own
+        // hook-fired signal was lost or never sent (older worker). Idempotent:
+        // at most one `turn_started` per turn; covers the pure tool-call-args
+        // case where NO other adapted event would reach the SessionManager
+        // (a >30s parameter stream must not look like a dead turn).
+        if (!this.turnStartedSignaled) {
+          this.turnStartedSignaled = true;
+          yield { type: 'turn_started' };
+        }
         // POO-436: thinking lifecycle → content-free progress events. Only the
         // event TYPE is inspected; `thinking_delta`'s text and
         // `thinking_end`'s accumulated content are never read or forwarded.
@@ -524,13 +571,22 @@ export class PiEventAdapter extends BaseEventAdapter {
 
       case 'polo_turn_status': {
         // plan §3 worker→main: {phase:'admitted'} at handlePrompt entry,
-        // {phase:'continuing', reason, attempt} on the first continuation.
+        // {phase:'started'} when the turn's first model request was issued
+        // (plan §7 ruling ⑦), {phase:'continuing', reason, attempt} on the
+        // first continuation.
         // admitted yields NOTHING: 受理 has no user-visible line, and the
         // no-motion resend watchdog must NOT count it as 已开始 (plan Q6:
-        // resend fires when admitted but nothing started). continuing maps
+        // resend fires when admitted but nothing started). started maps to
+        // the NON-UI `turn_started` liveness event — the SessionManager
+        // permanently disarms its no-motion watchdog on it. continuing maps
         // to the 接着写 status the renderer localizes via statusType.
         const statusEvent = event as unknown as { phase?: string };
-        if (statusEvent.phase === 'continuing') {
+        if (statusEvent.phase === 'started') {
+          if (!this.turnStartedSignaled) {
+            this.turnStartedSignaled = true;
+            yield { type: 'turn_started' };
+          }
+        } else if (statusEvent.phase === 'continuing') {
           yield { type: 'status', message: 'Continuing where it left off...', statusType: 'continuing' };
         }
         break;
@@ -541,10 +597,16 @@ export class PiEventAdapter extends BaseEventAdapter {
         // abort, watchdog, legacy FIFO/setup failure) sends exactly one, in
         // front of the final agent_end. Maps to `turn_outcome` for the
         // SessionManager's terminal table (plan §3 终态 → 主进程处理).
+        // POO-479 unit 4 review (P3): an outcome outside the plan §3
+        // vocabulary degrades to 'error' — never silently to a completion.
         const endEvent = event as unknown as { outcome?: string; auto?: Record<string, number>; reasons?: unknown };
+        const rawOutcome = endEvent.outcome;
+        const outcome = TURN_OUTCOME_VOCABULARY.has(rawOutcome as never)
+          ? (rawOutcome as Extract<PoloAiEvent, { type: 'turn_outcome' }>['outcome'])
+          : 'error';
         yield {
           type: 'turn_outcome',
-          outcome: (endEvent.outcome ?? 'error') as Extract<PoloAiEvent, { type: 'turn_outcome' }>['outcome'],
+          outcome,
           auto: {
             continuations: endEvent.auto?.continuations ?? 0,
             thinkingRetries: endEvent.auto?.thinkingRetries ?? 0,
@@ -577,20 +639,30 @@ export class PiEventAdapter extends BaseEventAdapter {
           // the compaction_complete marker and resets the prerequisite state.
           yield { type: 'info', message: 'Compacted context to fit within limits' };
         } else if (compactionEvent.errorMessage) {
-          // Failure: surface verbatim (scrubbed of the raw stack only in the
-          // sense that the SDK's message is what it is). The worker's runtime
-          // records the failure on polo_turn_end.reasons and decides the
-          // terminal — the adapter no longer drains the queue itself.
-          yield {
-            type: 'error',
-            message: `Context compaction failed: ${compactionEvent.errorMessage}`,
-          };
+          // POO-479 unit 4 review (P2-3): NO user-visible error row anymore.
+          // A failed turn-critical compaction ends the turn as the
+          // `compaction_failed` terminal, and the SessionManager writes the
+          // localized chat.turnStop.compactionFailed note (+ the resend
+          // affordance) — a second red error bubble here was a double
+          // presentation of the same failure. A failed PRE-SEND compaction
+          // never ends the turn; its trace rides polo_turn_end.reasons.
+          // The failure is still recorded internally (diag channel).
+          this.log.debug(`Context compaction failed: ${compactionEvent.errorMessage}`);
         }
         // Neutral payload (aborted or silent preparation failure): the abort
         // path closes the queue; a silent failure still ends through the
         // worker's agent_end. Nothing to add.
         break;
       }
+
+      case 'auto_retry_start':
+      case 'auto_retry_end':
+        // POO-479 unit 4 review (P3): the engine's autonomy has been pinned
+        // off since unit 2 (the worker's turn runtime owns every resend), so
+        // these can no longer occur. An EXPLICIT no-op keeps an unexpected
+        // one silent — no event forwarded, no "Unknown Pi event" warn —
+        // instead of relying on the default case's warning.
+        break;
 
       case 'queue_update':
         // Queue contents are currently reflected by existing session/message state.

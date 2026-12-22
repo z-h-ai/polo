@@ -144,6 +144,17 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   let abortRequested = false;
   let pendingFinalOutcome: TurnOutcome | null = null;
   let promptError: string | undefined;
+  /**
+   * POO-479 unit 4 review (plan §7 ruling ⑦): the worker's authoritative
+   * 「已开始」signal. The FIRST model request issue of THIS turn emits
+   * `polo_turn_status{phase:'started'}` exactly once — continuation requests
+   * (unit 6's resent/recovery requests ride the same turn) do NOT re-emit.
+   * The main process permanently disarms its no-motion watchdog on it: from
+   * there on, this turn's silence is owned by the worker's first-event
+   * watchdog (ruling ①: no resend), and the main 30s only ever guards the
+   *「prompt written → request issued」gap.
+   */
+  let startedSignaled = false;
   /** Watchdog halt's secondary deadline (review I1) — cleared by finalize. */
   let haltBailHandle: unknown;
 
@@ -346,7 +357,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       return true;
     },
 
-    onRequestIssued() { watchdogs.onRequestIssued(); },
+    onRequestIssued() {
+      // Ruling ⑦ (see startedSignaled above): exactly one `started` per turn,
+      // on the first request issue — before any provider event can stream.
+      if (!startedSignaled) {
+        startedSignaled = true;
+        deps.emitEvent({ type: 'polo_turn_status', phase: 'started' });
+      }
+      watchdogs.onRequestIssued();
+    },
     onProviderEvent() { watchdogs.onProviderEvent(); },
     onRequestEnd() { watchdogs.onRequestEnd(); },
     onLimitChange() { counters.limitDowngrades += 1; },
