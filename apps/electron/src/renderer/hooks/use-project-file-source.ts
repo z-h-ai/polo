@@ -250,6 +250,22 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     return 'unknown'
   }, [])
 
+  /** F-B: the downloaded copy's checksum for the bind stamp — the fetch
+   * answer carries no checksum, so describe reads the just-written bytes'
+   * rev (the same value the editor's load will adopt as lastWrittenRev).
+   * Best-effort: a failure simply leaves no stamp, and the recheck's
+   * conservative dirty branch covers the gap. */
+  const stampBoundCopyProvenance = useCallback(async (path: string, version: number): Promise<void> => {
+    try {
+      const described = await window.electronAPI?.fileEdit?.({ op: 'describe', path })
+      const rev = (described as { op?: string; result?: { rev?: unknown } } | undefined)?.result?.rev
+      if (typeof rev !== 'string' || rev.length === 0) return
+      projectFileSync.noteBoundCopyStamp(path, { checksum: rev, version })
+    } catch {
+      // Best-effort — the conservative dirty branch covers the gap.
+    }
+  }, [])
+
   /** Binds the fetched local copy: the marker URL becomes the path and the
    * viewer shows the content. `refVersion` rides unchanged (the LINK's
    * referenced version); `version` is the CURRENT one (D5: 绑定与命中调用传
@@ -292,9 +308,20 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     // a stale face into the next conflict. Keyed by the COPY path (a first
     // bind has no registry entry yet — the bump is a no-op there).
     fileEditorRegistry.bumpContentRevision(result.path)
+    // F-B (P0-2 主路径落点): the server SERVED this download — stamp the
+    // sync entry with the copy's checksum so the recheck's 「首次复核+已落
+    // 戳+相等 → clean 自动换新」 main path is seeded. Copies bound WITHOUT a
+    // stamp (restored tabs, offline fallbacks) take the conservative dirty
+    // branch instead. The fetch answer carries no checksum, so describe
+    // reads the just-downloaded bytes' rev (best-effort: a lost stamp costs
+    // a conservative three-option, never an overwrite; the ms-scale window
+    // cannot carry a user edit the server already holds).
+    if (result.unverified !== true) {
+      void stampBoundCopyProvenance(result.path, result.version)
+    }
     // A fresh bind needs no immediate recheck — stamp the dedup window.
     stampRecheck(currentTab.id, Date.now())
-  }, [refVersion])
+  }, [refVersion, stampBoundCopyProvenance])
 
   /** One fetch attempt + the confirm branch + the bind. `cancelCloses` is
    * true for the unbound flow (nothing shown yet — Q8-B closes the tab) and
@@ -414,6 +441,15 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
           version: serverVersion,
           checksumSha256: checksum,
         })
+      }
+      // F-B redesign: the server's own answer is the ONLY publish-knowledge
+      // authority — a checksum equal to the registry's lastWrittenRev means
+      // the server NOW holds these bytes. The assistant's fire-and-forget
+      // publish and the startup journal retry both confirm through here
+      // (their outcomes never notify the renderer directly); the 判定 order
+      // is confirmedBefore → noteServerAsset → confirm → dirty.
+      if (typeof checksum === 'string' && checksum.length > 0) {
+        projectFileSync.confirmServerBytes(boundPath, checksum)
       }
       if (serverVersion === boundVersionRef.current) return
       // A newer version exists — the dirty guard decides (U13 + P1-9):

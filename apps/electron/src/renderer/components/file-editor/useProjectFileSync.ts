@@ -360,27 +360,51 @@ export function confirmedServerChecksumOf(realPath: string): string | null {
 }
 
 /**
- * D1 (staging acceptance): the assistant's own `edit_file_at` turn WROTE AND
- * PUBLISHED these bytes from the trusted side — the `file_edit_result`
- * event's `rev` is the checksum of v(N+1), which the server now holds. The
- * renderer must adopt it as PUBLISH knowledge: without it the entry's
- * `lastPublishedRev` stays at the renderer's own last publish while the
- * registry's `lastWrittenRev` moves to the new rev, so
- * `hasUnpublishedLocalWrite` reads dirty forever and every 60s recheck
- * raises the 「文件有新版本」 three-option against the assistant's OWN
- * upload (应静默换新 + 「已更新」). It also dedupes the ai-edit publish the
- * applied event arms (the publish finds lastPublishedRev == disk rev and
- * returns clean — no spurious CAS round against our own bytes).
- *
- * Project-file entries only; session-events filters applied/partial and
- * forked writes before calling. A missing/empty rev keeps the old knowledge
- * (nothing can be asserted about the server bytes).
+ * F-B redesign (P0-2/P1-1/P1-2): publish knowledge advances ONLY on the
+ * server's own confirmation. When a recheck's read answers a checksum EQUAL
+ * to the registry's lastWrittenRev, the server now holds exactly these
+ * bytes — record them as published. This replaces 783668d91's unconditional
+ * adoption of the applied event's rev: the trusted publish is fire-and-
+ * forget (a conflict only lands in the journal and never notifies the
+ * renderer), so only the server's answer is authoritative. The assistant's
+ * successful publish AND the startup journal retry both confirm through
+ * here (their outcomes otherwise never reach the renderer) — P1-2's 假三选一
+ * closes because the confirmed equality clears the conservative dirty
+ * verdict. A stale `failed` phase clears too: with the server confirmed to
+ * hold our bytes, the 「未同步到项目」 chip would be a lie. An active
+ * conflict decision is left alone (the user owns the card).
  */
-export function noteAssistantEditApplied(realPath: string, rev: string | null | undefined): void {
+export function confirmServerBytes(realPath: string, serverChecksum: string | null | undefined): void {
   const entry = entries.get(realPath)
   if (!entry?.project) return
-  if (typeof rev !== 'string' || rev.length === 0) return
-  patchEntry(realPath, { lastPublishedRev: rev })
+  if (typeof serverChecksum !== 'string' || serverChecksum.length === 0) return
+  const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
+  if (writtenRev === null || writtenRev !== serverChecksum) return
+  if (entry.lastPublishedRev === writtenRev && entry.phase !== 'failed') return
+  patchEntry(realPath, {
+    lastPublishedRev: writtenRev,
+    ...(entry.phase === 'failed' ? { phase: 'idle' as const, lastError: null } : {}),
+  })
+}
+
+/**
+ * F-B (P0-2 主路径落点): the copy THIS renderer downloaded / re-verified in
+ * THIS lifecycle gets its version's checksum stamped into the sync entry at
+ * bind time — the server SERVED these bytes, so the stamp carries confirmed-
+ * checksum semantics (`confirmedServerChecksumOf` reads it). The recheck's
+ * 「首次复核+已落戳+相等 → clean 自动换新」 main path rides this stamp;
+ * copies WITHOUT one (restored tabs after a restart, offline-fallback
+ * copies) take the conservative dirty branch instead — 宁弹三选一不可静默
+ * 覆盖. Creating the entry is fine: a stamp on a not-yet-attached entry
+ * survives until the editor host attaches.
+ */
+export function noteBoundCopyStamp(realPath: string, info: { checksum: string; version?: number }): void {
+  if (typeof info.checksum !== 'string' || info.checksum.length === 0) return
+  ensureEntry(realPath)
+  patchEntry(realPath, {
+    knownServerChecksum: info.checksum,
+    ...(typeof info.version === 'number' && info.version >= 1 ? { knownVersion: info.version } : {}),
+  })
 }
 
 /** 「已更新」 badge — armed by the tab recheck's clean auto-rebind. */
@@ -436,6 +460,19 @@ export function actionSeqOf(realPath: string): number {
  * re-fetching a newer version must not overwrite locally-written-but-
  * unpublished content (it raises the three-option instead — the decision is
  * the user's, never a silent discard).
+ *
+ * F-B redesign: the never-published branch is CONSERVATIVE again (the pre-R3
+ * behavior). With a confirmed checksum on file (a bind stamp from this
+ * lifecycle's download, or the previous recheck's read) the disk rev is
+ * compared against it — equal means this copy corresponds to the confirmed
+ * version (clean auto-rebind), different means real local-only bytes (the
+ * three-option). WITHOUT any confirmed checksum (a restored tab after a
+ * restart, an offline-fallback copy) the copy cannot prove its bytes are the
+ * confirmed version → dirty (宁弹三选一不可静默覆盖). R3's first-recheck
+ * exemption silently overwrote exactly those bytes. Publish knowledge on
+ * file (lastPublishedRev) stays authoritative above it — the stale
+ * confirmed checksum must not re-judge bytes the publish already accounted
+ * for.
  */
 export function hasUnpublishedLocalWrite(realPath: string, confirmedServerChecksum?: string | null): boolean {
   const entry = entries.get(realPath)
@@ -445,18 +482,10 @@ export function hasUnpublishedLocalWrite(realPath: string, confirmedServerChecks
   const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
   if (writtenRev === null) return false
   if (entry.lastPublishedRev !== null && writtenRev !== entry.lastPublishedRev) return true
-  // No publish knowledge yet (never published from here — B 端 viewers and
-  // pre-first-publish copies): compare the disk rev against the server
-  // checksum THIS COPY last confirmed — the recheck passes its PRE-read
-  // knowledge (R3 review fix). Omitted (other callers) falls back to the
-  // last-known server checksum as before. A copy that never confirmed a
-  // server checksum (first recheck) asserts nothing: its bytes came from the
-  // server, so there is no local-write evidence. With publish knowledge ON
-  // FILE the branch above is authoritative — the stale confirmed checksum
-  // must not re-judge bytes the publish already accounted for.
   if (entry.lastPublishedRev === null) {
     const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum
-    if (confirmed && writtenRev !== confirmed) return true
+    if (!confirmed) return true // 无法证明本副本对应已确认版本 → 保守判 dirty
+    if (writtenRev !== confirmed) return true
   }
   return false
 }
@@ -511,32 +540,44 @@ export async function publishEntry(
     ?? fileEditorRegistry.getWrittenBaseline(realPath)?.rev
     ?? null
 
-  // CAS knowledge: the tab recheck keeps it fresh; otherwise ONE pcGetAsset
-  // probe learns the version + a dedupe checksum for THIS attempt. Its
-  // revision/checksum are NEVER adopted as CAS/baseline knowledge (they
-  // would launder a stale copy into a "current" verdict).
+  // CAS knowledge: the tab recheck keeps the revision fresh; the publish
+  // ALWAYS asks the server what it currently holds before any CAS round —
+  // F-B redesign: the probe's checksum is the only authority on 「these
+  // bytes are already published」 (the assistant's fire-and-forget publish
+  // and the startup journal retry both land bytes whose outcome the renderer
+  // never sees; the stale knownServerChecksum would miss the dedupe and the
+  // attempt would CAS-conflict against our OWN bytes — UEE-26 三选一不得
+  // 出现). The probe's revision is NEVER adopted as CAS/baseline knowledge
+  // (it would launder a stale copy into a "current" verdict, R3 #2).
   let revision = entry.knownRevision
   let serverChecksum = entry.knownServerChecksum
-  if (revision === null) {
-    try {
-      const detail = await syncBridge().pcGetAsset({ ...entry.project })
-      const version = detail?.asset?.current?.version ?? detail?.asset?.currentVersion
-      if (typeof version === 'number' && version >= 1) {
-        patchEntry(realPath, { knownVersion: version })
-      }
-      serverChecksum = detail?.asset?.current?.checksumSha256
-    } catch (error) {
+  try {
+    const detail = await syncBridge().pcGetAsset({ ...entry.project })
+    const version = detail?.asset?.current?.version ?? detail?.asset?.currentVersion
+    if (typeof version === 'number' && version >= 1) {
+      patchEntry(realPath, { knownVersion: version })
+    }
+    const freshChecksum = detail?.asset?.current?.checksumSha256
+    if (typeof freshChecksum === 'string' && freshChecksum.length > 0) serverChecksum = freshChecksum
+  } catch (error) {
+    if (revision === null) {
+      // No revision knowledge either — the publish would be blind (the
+      // trusted side fails it closed anyway).
       patchEntry(realPath, {
         phase: 'failed',
         lastError: error instanceof Error ? error.message : String(error),
       })
       return 'failed'
     }
+    // With revision knowledge the attempt proceeds on the stale knowledge —
+    // an honest conflict beats skipping the publish.
   }
 
   // Already published: the server copy's bytes ARE our bytes — no version.
+  // The confirmation also ADVANCES the publish knowledge (the server's own
+  // answer, the same authority the recheck's confirmServerBytes uses).
   if (serverChecksum && serverChecksum === diskRev) {
-    patchEntry(realPath, { lastPublishedRev: diskRev, phase: 'idle', lastError: null })
+    patchEntry(realPath, { lastPublishedRev: diskRev, phase: 'idle', lastError: null, knownServerChecksum: diskRev })
     return 'clean'
   }
 

@@ -64,7 +64,9 @@ import {
   keepBothVersions,
   getSnapshot,
   hasUnpublishedLocalWrite,
-  noteAssistantEditApplied,
+  confirmedServerChecksumOf,
+  confirmServerBytes,
+  noteBoundCopyStamp,
   setProjectFileSyncBridgeForTests,
   __resetProjectFileSyncForTests,
 } from '../useProjectFileSync'
@@ -85,6 +87,10 @@ function sha256(text: string): string {
 const REV1 = sha256('v1\n')
 const REV2 = 'b'.repeat(64)
 const REV3 = 'c'.repeat(64)
+/** F-B: the rev of restored/journal-pending local bytes (restart scenarios). */
+const REVJ = 'd'.repeat(64)
+/** F-B: the checksum of a colleague's newer version the recheck reads. */
+const REVX = 'e'.repeat(64)
 
 interface SyncBridgeCalls {
   syncPending: Array<{ expectedRevision?: number; baselineChecksumSha256?: string; path?: string; assetId?: string }>
@@ -105,6 +111,10 @@ let syncPendingOutcome: 'published' | 'conflict' | 'retry' | 'hold'
 let heldPublish: { promise: Promise<FileEditResponse>; resolve: (value: FileEditResponse) => void } | null = null
 let fetchedTheirs: { content: string; rev: string } | null = null
 let applyEditsOutcome: 'applied' | 'failed' = 'applied'
+/** The checksum the stubbed pcGetAsset answers (null = the server read
+ * carries no checksum, the historical default). F-B tests set it to model
+ * the server ACTUALLY holding specific bytes. */
+let serverChecksumAnswer: string | null = null
 
 /** The shared bridge with a set of ALREADY-EXISTING fork paths — describe
  * answers them as existing so the 两份都留 numbering has to skip them. */
@@ -135,6 +145,7 @@ function installBridge() {
   syncPendingOutcome = 'published'
   heldPublish = null
   fetchedTheirs = null
+  serverChecksumAnswer = null
   const bridge: ProjectFileSyncBridge = {
     fileEdit: async (request: FileEditRequest): Promise<FileEditResponse> => {
       if (request.op === 'describe') {
@@ -194,7 +205,7 @@ function installBridge() {
     },
     pcGetAsset: async () => {
       calls.pcGetAsset += 1
-      return { asset: { revision: 40, currentVersion: 6, current: { version: 6, checksumSha256: null } } }
+      return { asset: { revision: 40, currentVersion: 6, current: { version: 6, checksumSha256: serverChecksumAnswer } } }
     },
     pcFetchProjectFile: async (): Promise<PcFetchProjectFileOutput> => {
       calls.pcFetch += 1
@@ -697,10 +708,13 @@ describe('POO-450 U13: the tab recheck knowledge flows in', () => {
   })
 })
 
-describe('POO-450 D1 (staging): the assistant edit result advances publish knowledge', () => {
+describe('POO-450 F-B: 发布知识以服务端确认为准（复核确认制，替代 783668d91 的无条件采纳）', () => {
   /** The staging repro: the tab bound v1 (the recheck knows the server
-   * checksum), then the assistant's edit_file_at wrote AND published v2 from
-   * the trusted side. The applied event carries the v2 rev. */
+   * checksum), then the assistant's edit_file_at wrote v2. The applied event
+   * carries the v2 rev — but the trusted publish is FIRE-AND-FORGET
+   * (file-edit-grant.ts): a conflict only lands in the journal and never
+   * notifies the renderer, so the event's rev alone proves nothing about
+   * what the server actually holds. */
   function applyAssistantEdit(rev: string, extra: Partial<Parameters<typeof dispatchFileEditorSessionEvent>[0]> = {}): void {
     dispatchFileEditorSessionEvent({
       type: 'file_edit_result',
@@ -714,37 +728,23 @@ describe('POO-450 D1 (staging): the assistant edit result advances publish knowl
     })
   }
 
-  it('a) after the applied event the recheck dirty guard is CLEAN (was: dirty forever → three-option)', () => {
+  it('a) applied 事件不再无条件推进发布知识——server 字节确认相等前 dirty 守卫保守（was: 采纳→恒 clean→静默换新覆盖助手未发布字节）', () => {
     attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
     noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
     applyAssistantEdit(REV2)
 
-    // The registry adopted the applied event's rev as the known baseline rev.
+    // The registry's baseline adoption of the event rev is UNCHANGED (the
+    // undo batch validates against the post-edit file).
     expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(REV2)
-    // Pre-fix: lastWrittenRev (v2) never equalled the entry's publish
-    // knowledge — hasUnpublishedLocalWrite read TRUE forever and every 60s
-    // recheck quizzed the user about the assistant's OWN upload.
-    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+    // But the publish knowledge must NOT move on the event alone: the
+    // trusted publish may have CONFLICTED (journal keeps the entry, the
+    // renderer is never told). The guard reads dirty → the next recheck
+    // raises the three-option (UEE-26 三选一必须出现), never a silent
+    // re-fetch over the assistant's unpublished bytes.
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(true)
   })
 
-  it('b) the recheck\'s composed dirty guard takes the auto-rebind branch (silent re-fetch + 「已更新」)', () => {
-    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
-    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
-    applyAssistantEdit(REV2)
-    // The recheck just learned the server now holds v2 (noteServerAsset) —
-    // exactly runRecheck's decision input:
-    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
-
-    const dirty = registry.hasUnwrittenChanges(
-      registry.getWrittenBaseline(PATH)?.content ?? null,
-      registry.getPendingContent(PATH),
-    ) || hasUnpublishedLocalWrite(PATH)
-    expect(dirty).toBe(false)
-    // → runRecheck proceeds to the clean auto-rebind (UEE-18), never the
-    // 「文件有新版本」 three-option.
-  })
-
-  it('c) the ai-edit publish the event arms dedupes against the assistant\'s own upload', async () => {
+  it('c) 助手发布成功（server 现持这些字节）→ publish 先问 server 再决定，绝不对自家字节发 CAS', async () => {
     const clock = new ManualClock()
     setFileEditorClockForTests(clock)
     attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
@@ -753,34 +753,127 @@ describe('POO-450 D1 (staging): the assistant edit result advances publish knowl
     // The trusted-side write is on disk (v2 bytes) — describe answers it.
     diskContent = 'v2\n'
     diskRev = REV2
+    // The trusted publish SUCCEEDED fire-and-forget: the server now holds
+    // exactly these bytes.
+    serverChecksumAnswer = REV2
 
     publishNow(PATH, 'ai-edit')
     await settleMicrotasks()
-    // lastPublishedRev (the adopted event rev) === disk rev → clean, NO CAS
-    // round against the assistant's own bytes (a round that would land a
-    // spurious pc_revision_conflict three-option).
+    // The publish ASKED the server what it holds (the probe is the only
+    // authority on 「these bytes are already published」) and deduped: NO
+    // CAS round against our own bytes — a round that would carry the stale
+    // revision 40 and land a spurious pc_revision_conflict three-option
+    // (UEE-26 三选一不得出现).
+    expect(calls.pcGetAsset).toBe(1)
     expect(calls.syncPending.length).toBe(0)
     expect(getSnapshot(PATH)?.phase).toBe('idle')
     expect(getSnapshot(PATH)?.conflict).toBeNull()
   })
 
-  it('d) noteAssistantEditApplied ignores non-project paths and rev-less events', async () => {
+  it('b) 复核确认（serverChecksum == writtenRev）推进发布知识 → auto-rebind 分支（783668d91 b 的改写：走确认制不走采纳）', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+    applyAssistantEdit(REV2)
+    // runRecheck's 判定 order: confirmedBefore → noteServerAsset → confirm
+    // → dirty. The server's answer says it now holds v2 — the confirm
+    // advances the publish knowledge.
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    expect(confirmedBefore).toBe(REV1)
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
+    confirmServerBytes(PATH, REV2)
+
+    const dirty = registry.hasUnwrittenChanges(
+      registry.getWrittenBaseline(PATH)?.content ?? null,
+      registry.getPendingContent(PATH),
+    ) || hasUnpublishedLocalWrite(PATH, confirmedBefore)
+    expect(dirty).toBe(false)
+    // → runRecheck proceeds to the clean auto-rebind (UEE-18), never the
+    // 「文件有新版本」 three-option.
+  })
+
+  it('d) 助手发布冲突（serverChecksum ≠ 事件 rev）→ 复核出三选一，不静默覆盖（UEE-26 三选一必须出现）', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+    applyAssistantEdit(REV2)
+    // The trusted publish CONFLICTED: the server holds a colleague's REVX,
+    // the journal keeps the entry, the renderer was never told.
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REVX })
+    confirmServerBytes(PATH, REVX) // REVX ≠ writtenRev REV2 → no advance
+
+    const dirty = registry.hasUnwrittenChanges(
+      registry.getWrittenBaseline(PATH)?.content ?? null,
+      registry.getPendingContent(PATH),
+    ) || hasUnpublishedLocalWrite(PATH, confirmedBefore)
+    expect(dirty).toBe(true)
+    // → runRecheck raises noteIncomingVersion (the three-option), never an
+    // auto-rebind over the assistant's unpublished bytes.
+  })
+
+  it('e) journal 补传成功后复核 → 确认相等 → clean（P1-2 假三选一消失）', async () => {
     const clock = new ManualClock()
     setFileEditorClockForTests(clock)
     attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
-    // A forked event is filtered in the dispatch; a rev-less event asserts
-    // nothing about the server bytes — neither may move the knowledge.
-    noteAssistantEditApplied(PATH, null)
-    noteAssistantEditApplied(PATH, undefined)
-    noteAssistantEditApplied('/tmp/other/never-attached.md', REV2)
-    diskContent = 'v1\n'
-    diskRev = REV1
-
-    publishNow(PATH, 'ai-edit')
+    // Restart restore: local bytes on disk (the journal's pending upload),
+    // no publish knowledge, no confirmed checksum.
+    registry.markLoaded(PATH, { content: 'my restored bytes\n', rev: REVJ, eol: 'lf', bom: false, describe: null })
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    expect(confirmedBefore).toBeNull()
+    // 启动补传 succeeds (the stub answers published; no conflicts routed).
+    syncStartupPending()
     await settleMicrotasks()
-    // No adoption happened → the publish attempt RUNS (the server dedupes it
-    // on identical bytes); had an empty rev been adopted as the disk rev the
-    // publish would have been skipped locally.
-    expect(calls.syncPending.length).toBe(1)
+    // The next recheck: the server now holds exactly these bytes.
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REVJ })
+    confirmServerBytes(PATH, REVJ)
+    expect(hasUnpublishedLocalWrite(PATH, confirmedBefore)).toBe(false)
+    // → 复核判 clean：自家字节的假三选一消失 (a failed/conflicted 补传 would
+    // still route the conflict / stay failed → the three-option).
+  })
+
+  it('f) confirm 顺带清掉陈旧 failed 相——server 已确认持有我们的字节，「未同步」chip 就是谎言', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    registry.markLoaded(PATH, { content: 'settled bytes\n', rev: REVJ, eol: 'lf', bom: false, describe: null })
+    // A publish attempt kept failing (phase failed → 「未同步到项目 · 重试」).
+    syncPendingOutcome = 'retry'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.phase).toBe('failed')
+    // The journal retry then lands the bytes; the recheck confirms equality.
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REVJ })
+    confirmServerBytes(PATH, REVJ)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(getSnapshot(PATH)?.lastError).toBeNull()
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  it('g) bind 落戳的观看副本遇新版本 → writtenRev == 落戳 → clean（主路径直接用例，P2-3）', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // A copy downloaded THIS lifecycle: the bind stamped the confirmed v3
+    // checksum; the registry baseline carries the same bytes' rev.
+    registry.markLoaded(PATH, { content: 'v3 bytes\n', rev: REV3, eol: 'lf', bom: false, describe: null })
+    noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
+    expect(confirmedServerChecksumOf(PATH)).toBe(REV3)
+    // A colleague published v4; the recheck's confirm cannot advance (REV4 ≠
+    // writtenRev REV3) — the dirty judgment runs against the stamp.
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REVJ })
+    confirmServerBytes(PATH, REVJ)
+    expect(hasUnpublishedLocalWrite(PATH, confirmedBefore)).toBe(false)
+    // → clean auto-rebind, never the three-option.
+  })
+
+  it('h) 落戳副本上有真本地未发布字节 → ≠ 落戳 → dirty 三选一（落戳不洗白本地字节）', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteBoundCopyStamp(PATH, { checksum: REV3, version: 3 })
+    // The user then saved local bytes (unpublished).
+    registry.markLoaded(PATH, { content: 'my local edit\n', rev: 'f'.repeat(64), eol: 'lf', bom: false, describe: null })
+    const confirmedBefore = confirmedServerChecksumOf(PATH)
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REVJ })
+    confirmServerBytes(PATH, REVJ)
+    expect(hasUnpublishedLocalWrite(PATH, confirmedBefore)).toBe(true)
+    // → the three-option owns the decision; the stamp only ever vouches for
+    // the version it confirmed, never for later local bytes.
   })
 })

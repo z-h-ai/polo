@@ -48,6 +48,10 @@ let assetQueue: Array<FetchResult | Error> = []
 let openFileAnswer: Record<string, unknown> | null = null
 /** Pending fetch resolvers for the close-during-spinner scenario. */
 let pendingFetchResolvers: Array<(value: FetchResult) => void> = []
+/** The rev the `file:edit { op: 'describe' }` stub answers (the downloaded
+ * bytes' checksum — F-B's bind stamp reads it). */
+let describeRev: string | null = null
+let describeCalls = 0
 
 function codedError(code: string): Error {
   return Object.assign(new Error(`stub: ${code}`), { code })
@@ -69,6 +73,13 @@ Object.defineProperty(window, 'electronAPI', {
       if (queued instanceof Error) throw queued
       if (queued) return queued
       throw codedError('pc_not_found')
+    },
+    fileEdit: async (input: Record<string, unknown>) => {
+      if (input.op === 'describe') {
+        describeCalls += 1
+        return { op: 'describe', result: { realPath: input.path, kind: 'text', sizeBytes: 4, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: describeRev } }
+      }
+      throw new Error(`unexpected op ${String(input.op)}`)
     },
     browserArea: {
       openFile: async (...args: unknown[]) => {
@@ -166,6 +177,8 @@ afterEach(() => {
   assetQueue = []
   openFileAnswer = null
   pendingFetchResolvers = []
+  describeRev = null
+  describeCalls = 0
 })
 
 describe('POO-304 U3: the unbound flow — the >50 MB confirm gate (Q8-B)', () => {
@@ -446,21 +459,25 @@ describe('POO-450 U13: the version recheck gains includeEditLease + the dirty gu
     resetU13State()
   })
 
-  it('R3 review (D1 B-side): a NEVER-published viewer copy meets a newer version with a REAL checksum → clean auto-rebind (was: 恒 dirty → three-option)', async () => {
+  it('F-B (P2-3 改写): 首次复核+已落戳+相等 → clean auto-rebind（真正主路径：落戳替代 R3 的首次复核豁免）', async () => {
     resetU13State()
-    // A pure viewer copy bound at v3 — the registry baseline carries the REAL
-    // v3 checksum (the describe rev); this renderer never published anything,
-    // so B never sees the assistant's file_edit_result. (Every earlier case
-    // answered checksumSha256: null, which is why the bug hid.)
+    // A pure viewer copy bound at v3 THIS lifecycle (the bind stamped the
+    // confirmed v3 checksum — the download served these bytes); this
+    // renderer never published anything, so B never sees the assistant's
+    // file_edit_result. The OLD form of this test walked the R3 first-recheck
+    // EXEMPTION (no seed at all) — under the conservative verdict that path
+    // now takes the three-option, so the main path must be seeded.
     registry.register(BOUND_PATH)
     registry.markLoaded(BOUND_PATH, { content: 'v3 bytes\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
     projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    projectFileSync.noteBoundCopyStamp(BOUND_PATH, { checksum: 'c'.repeat(64), version: 3 })
     // A colleague published v4; the recheck's read answers its real checksum.
     assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
     fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
     await renderAndWaitPhase(boundTab(), 'ready')
-    // No local bytes → the silent 换新 path (the copy matched the version it
-    // confirmed); the three-option never fires, the copy re-downloads.
+    // The disk rev equals the stamp (this copy corresponds to the confirmed
+    // v3) → clean: the silent 换新 path re-downloads; the three-option never
+    // fires.
     await waitFor(() => expect(fetchCalls).toHaveLength(1))
     expect(openFileCalls).toHaveLength(1)
     const snapshot = projectFileSync.getSnapshot(BOUND_PATH)
@@ -641,6 +658,52 @@ describe('POO-450 review P1-9: the rebind re-reads the editor face; unpublished 
     await renderAndWaitPhase(boundTab(), 'ready')
     expect(fetchCalls).toHaveLength(0)
     expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(7)
+    resetU13State()
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* POO-450 F-B: 发布知识以服务端确认为准                                 */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 F-B: 重启恢复页签的保守 dirty 判定 + bindLocalCopy 落戳', () => {
+  it('a) 重启场景（发布知识空+已确认空+本地未发布字节+服务端新版本）→ dirty 三选一，绝不自动换新', async () => {
+    resetU13State()
+    // A restored tab: the registry baseline carries the LOCAL bytes (written
+    // to disk but never published from this renderer — lastPublishedRev is
+    // unknown after the restart), and NO server checksum was ever confirmed
+    // to this copy (the restored tab binds without a download).
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'my unpublished bytes\n', rev: 'e'.repeat(64), eol: 'lf', bom: false, describe: null })
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    // A colleague published v4 while we were gone; the recheck's read answers
+    // its real checksum.
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    // Conservative verdict: with no confirmed checksum the copy cannot prove
+    // its bytes are the confirmed version — re-fetching would silently
+    // overwrite the unpublished bytes. The three-option owns the decision.
+    expect(fetchCalls).toHaveLength(0)
+    expect(openFileCalls).toHaveLength(0)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(4)
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.revision).toBe(61)
+    resetU13State()
+  })
+
+  it('b-stamp) 本生命周期经 pcFetchProjectFile 下载绑定的副本在 bind 时落确认戳（describe 的 rev）', async () => {
+    resetU13State()
+    fetchQueue = [{ ...SAVED, reused: false }]
+    // The fresh download's bytes — what describe answers right after the bind.
+    describeRev = 'c'.repeat(64)
+    const tab = unboundTab()
+    await renderAndWaitPhase(tab, 'ready')
+    expect(openFileCalls).toHaveLength(1)
+    // The bind stamped the sync entry: the copy's checksum was CONFIRMED by
+    // the server serving this download. The recheck's 「豁免只限本生命周期
+    // 下载的副本」 rides this stamp (P2-3: the main path must be seeded, not
+    // exempted).
+    expect(describeCalls).toBeGreaterThanOrEqual(1)
+    expect(projectFileSync.confirmedServerChecksumOf(SAVED.path)).toBe(describeRev)
     resetU13State()
   })
 })
