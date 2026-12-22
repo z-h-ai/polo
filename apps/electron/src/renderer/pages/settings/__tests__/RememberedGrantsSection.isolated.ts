@@ -5,6 +5,7 @@ import {
   expect,
   it,
   mock,
+  spyOn,
 } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
@@ -20,10 +21,13 @@ setupI18n()
 // must render persisted grants grouped by project/workspace, delete a row
 // through the RPC channel and refresh, and degrade to explicit empty/error
 // rows instead of a blank card.
-// POO-474: the same card's「网站」group — the current account's
+// POO-474 (+ review fix): the same card's「网站」group — the current account's
 // website/localSite forever records via the dedicated channels, per-row
-// revoke through deleteWebsiteGrant, a group-scoped 清空 entry, and the
-// section-level 全部清除 staying scoped to the project/workspace records.
+// revoke through deleteWebsiteGrant, and the section-level 全部清除 covering
+// BOTH worlds (website rows ride the dedicated channel; there is no
+// group-level 清空 entry). Row keys carry kind+origin+category so same-site
+// records of different categories never collide — one key per row, per-row
+// delete and clear-all failure sets match on it.
 
 const listMock = mock(async (): Promise<RememberedGrantGroup[]> => [])
 const deleteMock = mock(async (_scopeKey: string, _kind: string, _pattern: string) => ({ removed: true }))
@@ -398,71 +402,128 @@ describe('RememberedGrantsSection「网站」group (POO-474)', () => {
     expect(screen.queryByText(/No remembered grants yet/)).toBeNull()
   })
 
-  it('clearing the website group asks first, then revokes every website row in one round', async () => {
+  // POO-474 review fix: same site, two remembered categories — two rows, no
+  // duplicate React key, and each row's delete revokes ITS OWN category.
+  it('renders one row per same-site category (no duplicate keys) and revokes each row’s own category', async () => {
     const user = userEvent.setup()
-    websiteListMock.mockImplementation(async () => websiteRowsFixture)
-    renderSection()
-    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(1))
-
-    await user.click(screen.getByTestId('remembered-grants-website-clear'))
-    expect(await screen.findByTestId('remembered-grants-website-clear-confirm')).toBeTruthy()
-    expect(screen.getByText('Clear website records?')).toBeTruthy()
-
-    // Cancel deletes nothing.
-    await user.click(screen.getByTestId('confirm-dialog-cancel'))
-    expect(websiteDeleteMock).not.toHaveBeenCalled()
-
-    await user.click(screen.getByTestId('remembered-grants-website-clear'))
-    await user.click(await screen.findByTestId('remembered-grants-website-clear-confirm'))
-    await user.click(await screen.findByTestId('confirm-dialog-action'))
-
-    await waitFor(() => expect(websiteDeleteMock).toHaveBeenCalledTimes(3))
-    // Only website rows were revoked; the old channel was never touched (不混).
-    expect(deleteMock).not.toHaveBeenCalled()
-    // The website group is gone; the project/workspace groups of the same
-    // card remain (no section-level empty message while those exist).
-    expect(screen.queryByTestId('remembered-grants-website-clear')).toBeNull()
-    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
-  })
-
-  it('keeps the failed website rows and reports the failed count', async () => {
-    const user = userEvent.setup()
-    websiteListMock.mockImplementation(async () => websiteRowsFixture)
-    websiteDeleteMock.mockImplementation(async (_kind, origin) => {
-      if (origin === 'https://docs.example.com') throw new Error('locked')
-      return { removed: true }
+    const consoleErrors: string[] = []
+    const consoleErrorSpy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      consoleErrors.push(args.map(String).join(' '))
+    })
+    const sameSiteRows: WebsiteGrantRecord[] = [
+      { kind: 'website', origin: 'https://app.example.test', category: 'outbound', label: 'https://app.example.test', createdAt: new Date('2026-12-21T10:00:00').getTime() },
+      { kind: 'website', origin: 'https://app.example.test', category: 'script', label: 'https://app.example.test', createdAt: new Date('2026-12-21T10:05:00').getTime() },
+    ]
+    let listCalls = 0
+    listMock.mockImplementation(async () => [])
+    websiteListMock.mockImplementation(async () => {
+      listCalls += 1
+      return listCalls === 1 ? sameSiteRows : sameSiteRows.slice(1)
     })
 
-    renderSection()
-    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(1))
+    try {
+      renderSection()
+      const rows = await screen.findAllByTestId('remembered-grant-row')
+      expect(rows).toHaveLength(2)
+      expect(within(rows[0]!).getByText('Send messages, post, comment')).toBeTruthy()
+      expect(within(rows[1]!).getByText('Run scripts')).toBeTruthy()
+      // The old kind+origin key would collapse these two rows — React would
+      // report duplicate keys through console.error.
+      expect(consoleErrors.some((message) => message.includes('same key'))).toBe(false)
 
-    await user.click(screen.getByTestId('remembered-grants-website-clear'))
-    await user.click(await screen.findByTestId('remembered-grants-website-clear-confirm'))
-    await user.click(await screen.findByTestId('confirm-dialog-action'))
-
-    expect(await screen.findByTestId('remembered-grants-website-clear-failed')).toBeTruthy()
-    // The failed website row stays (beside the three untouched old rows).
-    const rows = screen.getAllByTestId('remembered-grant-row')
-    expect(rows).toHaveLength(4)
-    const failedRows = rows.filter((row) => row.textContent?.includes('https://docs.example.com'))
-    expect(failedRows).toHaveLength(1)
-    expect(within(failedRows[0]!).getByText('Upload files')).toBeTruthy()
+      // Per-row delete: the outbound row goes through its own category…
+      await user.click(within(rows[0]!).getByRole('button', { name: 'Delete this remembered grant' }))
+      await waitFor(() =>
+        expect(websiteDeleteMock).toHaveBeenCalledWith('website', 'https://app.example.test', 'outbound'),
+      )
+      const remaining = await waitFor(() => screen.getAllByTestId('remembered-grant-row'))
+      expect(remaining).toHaveLength(1)
+      // …and the surviving script row still deletes through ITS category.
+      await user.click(within(remaining[0]!).getByRole('button', { name: 'Delete this remembered grant' }))
+      await waitFor(() =>
+        expect(websiteDeleteMock).toHaveBeenCalledWith('website', 'https://app.example.test', 'script'),
+      )
+      expect(deleteMock).not.toHaveBeenCalled()
+    } finally {
+      consoleErrorSpy.mockRestore()
+    }
   })
 
-  it('the section-level 全部清除 never touches website rows (scopes stay unmixed)', async () => {
+  // POO-474 review fix (P2 verdict a): 全部清除 now means everything — the
+  // website/localSite rows ride the dedicated channel, the project/workspace
+  // location & command rows the generic one, in one confirmed round.
+  it('clear-all covers website rows and project/workspace rows in one confirmed round', async () => {
     const user = userEvent.setup()
     websiteListMock.mockImplementation(async () => websiteRowsFixture)
     renderSection()
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(1))
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(6)
+
+    await user.click(screen.getByTestId('remembered-grants-clear-all'))
+    expect(await screen.findByTestId('remembered-grants-clear-all-confirm')).toBeTruthy()
+    expect(screen.getByText('Clear all remembered grants?')).toBeTruthy()
+
+    await user.click(screen.getByTestId('confirm-dialog-action'))
+
+    // One parallel round over BOTH channels — every row of the card.
+    await waitFor(() => expect(deleteMock).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(websiteDeleteMock).toHaveBeenCalledTimes(3))
+    expect(websiteDeleteMock).toHaveBeenCalledWith('website', 'https://www.feishu.cn', 'outbound')
+    expect(websiteDeleteMock).toHaveBeenCalledWith('website', 'https://docs.example.com', 'upload')
+    expect(websiteDeleteMock).toHaveBeenCalledWith('localSite', 'http://127.0.0.1:4173', undefined)
+    expect(deleteMock).toHaveBeenCalledWith(scopeKeyWorkspace, 'command_prefix', 'git status')
+
+    expect(
+      await screen.findByText('No remembered grants yet. When you choose “Always Allow” on a permission prompt, it appears here.'),
+    ).toBeTruthy()
+    expect(screen.queryByTestId('remembered-grant-row')).toBeNull()
+  })
+
+  // Clear-all partial failure: failed rows stay and the count spans both
+  // channels, with the failure set matched on kind+origin+category — the
+  // succeeded outbound twin of the SAME failing origin must be gone.
+  it('clear-all keeps failed rows on the kind+origin+category key and counts across both channels', async () => {
+    const user = userEvent.setup()
+    const sameSiteRows: WebsiteGrantRecord[] = [
+      { kind: 'website', origin: 'https://app.example.test', category: 'outbound', label: 'https://app.example.test', createdAt: new Date('2026-12-21T10:00:00').getTime() },
+      { kind: 'website', origin: 'https://app.example.test', category: 'script', label: 'https://app.example.test', createdAt: new Date('2026-12-21T10:05:00').getTime() },
+    ]
+    listMock.mockImplementation(async () => groupsFixture)
+    websiteListMock.mockImplementation(async () => sameSiteRows)
+    deleteMock.mockImplementation(async (_scopeKey, _kind, pattern) => {
+      if (pattern === '/Users/me/Desktop/report.docx') throw new Error('locked')
+      return { removed: true }
+    })
+    websiteDeleteMock.mockImplementation(async (_kind, _origin, category) => {
+      if (category === 'script') throw new Error('locked')
+      return { removed: true }
+    })
+
+    renderSection()
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(5)
 
     await user.click(screen.getByTestId('remembered-grants-clear-all'))
     await user.click(await screen.findByTestId('confirm-dialog-action'))
 
-    await waitFor(() => expect(deleteMock).toHaveBeenCalledTimes(3))
-    expect(websiteDeleteMock).not.toHaveBeenCalled()
-    // The website rows survive the old section's clear-all.
-    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
-    expect(screen.getByText('Website')).toBeTruthy()
+    expect(await screen.findByTestId('remembered-grants-clear-failed')).toBeTruthy()
+    expect(screen.getByText("2 grants couldn't be cleared. Try again.")).toBeTruthy()
+
+    // Kept: the failed script website row and the failed old row. The
+    // succeeded outbound row of the SAME origin is gone (new-key matching).
+    const rows = screen.getAllByTestId('remembered-grant-row')
+    expect(rows).toHaveLength(2)
+    const failedWebsite = rows.filter((row) => row.textContent?.includes('https://app.example.test'))
+    expect(failedWebsite).toHaveLength(1)
+    expect(within(failedWebsite[0]!).getByText('Run scripts')).toBeTruthy()
+    const failedOld = rows.filter((row) => row.textContent?.includes('/Users/me/Desktop/report.docx'))
+    expect(failedOld).toHaveLength(1)
+
+    // Button re-enabled once the round finished (a retry can run).
+    await waitFor(() =>
+      expect(screen.getByTestId('remembered-grants-clear-all').hasAttribute('disabled')).toBe(false),
+    )
   })
 
   it('switching accounts re-fetches through the channel and shows only the new account’s rows', async () => {

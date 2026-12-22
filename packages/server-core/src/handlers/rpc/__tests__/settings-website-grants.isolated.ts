@@ -13,7 +13,7 @@
  */
 import { describe, expect, it, afterAll } from 'bun:test'
 import { join } from 'path'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 
 // Point POLO_AI_CONFIG_DIR at a scratch dir BEFORE any app module loads —
@@ -66,6 +66,9 @@ const ACCOUNT = 'account-474'
 afterAll(() => {
   // The trusted-account mirror is process-global state; leave it clean.
   setSyncTrustedProductSpaceAccountId(null)
+  // Review fix: the scratch config dir this file created must not leak —
+  // mkdtemp alone would leave polo-474-website-grants-* behind.
+  rmSync(scratchConfigDir, { recursive: true, force: true })
 })
 
 describe('settings website-grant channels (POO-474)', () => {

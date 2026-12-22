@@ -13,12 +13,13 @@
  * listWebsiteGrants/deleteWebsiteGrant channels. Rows show the remembered
  * ACTION CATEGORY in UI wording (发消息、发布、评论 / 上传文件 / 运行脚本 /
  * 本机页面), the site name, the origin and the remember time. Session-level
- * grants never appear here (they live in memory only). The group carries its
- * own「清空」entry — the section-level「全部清除」keeps its existing scope
- * (project/workspace location & command records only; the store's generic
- * remove rejects website kinds, so the two worlds cannot mix). Deleting a
- * website row makes the authorization ask again immediately (POO-472's query
- * reads the same store).
+ * grants never appear here (they live in memory only). The section-level
+ * 「全部清除」covers BOTH worlds in one allSettled round — website/localSite
+ * rows through the dedicated delete channel, project/workspace location &
+ * command records through the generic one (POO-474 review fix: the
+ * group-level「清空」and its dialog are gone, they were not in the
+ * 界面确认稿). Deleting a website row makes the authorization ask again
+ * immediately (POO-472's query reads the same store).
  */
 
 import { Fragment, useCallback, useEffect, useState } from 'react'
@@ -80,10 +81,6 @@ export default function RememberedGrantsSection() {
   // null = no failed round to report.
   const [clearFailedCount, setClearFailedCount] = useState<number | null>(null)
   const [clearingAll, setClearingAll] = useState(false)
-  // POO-474: the website group's own「清空」round (same semantics, scoped to
-  // website/localSite rows only).
-  const [websiteClearFailedCount, setWebsiteClearFailedCount] = useState<number | null>(null)
-  const [clearingWebsite, setClearingWebsite] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -98,7 +95,6 @@ export default function RememberedGrantsSection() {
       setWebsiteRows(Array.isArray(websites) ? websites : [])
       setLoadFailed(false)
       setClearFailedCount(null)
-      setWebsiteClearFailedCount(null)
     } catch (error) {
       console.error('[RememberedGrantsSection] load failed:', error)
       setLoadFailed(true)
@@ -115,9 +111,13 @@ export default function RememberedGrantsSection() {
     [],
   )
 
-  // POO-474: unique per account row (origin + kind; category rides kind).
+  // POO-474 (review fix): unique per account row — kind + origin + remembered
+  // category. One site can hold e.g. a 发消息 and a 运行脚本 record side by
+  // side; the key must not collapse them (React duplicate keys would also
+  // mis-route the group failure set).
   const websiteRowKey = useCallback(
-    (record: WebsiteGrantRecord) => `website|${record.kind}|${record.origin}`,
+    (record: WebsiteGrantRecord) =>
+      `website|${record.kind}|${record.origin}|${record.category ?? ''}`,
     [],
   )
 
@@ -156,11 +156,16 @@ export default function RememberedGrantsSection() {
     [refresh, t, websiteRowKey],
   )
 
-  // POO-391 U7: clear everything in one go. Confirm first, then fire every
-  // delete in parallel (Promise.allSettled — no per-row serial waits); grants
-  // whose delete failed stay in the list and the failure is counted.
+  // POO-391 U7 / POO-474 review fix: clear EVERYTHING in one go, named for
+  // what it now does — website and localSite records through the dedicated
+  // channel, project/workspace location & command grants through the generic
+  // one. Confirm first, then fire every delete in parallel (Promise.allSettled
+  // — no per-row serial waits); rows whose delete failed stay in the list and
+  // the failure is counted across both channels.
   const handleClearAll = useCallback(async () => {
-    if (!groups || groups.length === 0) return
+    const oldSnapshot = groups ?? []
+    const websiteSnapshot = websiteRows ?? []
+    if (oldSnapshot.length === 0 && websiteSnapshot.length === 0) return
     const confirmed = await requestConfirm({
       testId: 'remembered-grants-clear-all-confirm',
       title: t('settings.permissions.rememberedGrants.clearAllTitle'),
@@ -169,82 +174,55 @@ export default function RememberedGrantsSection() {
       destructive: true,
     })
     if (!confirmed) return
-    const snapshot = groups
-    const entries = snapshot.flatMap((group) =>
+    const entries = oldSnapshot.flatMap((group) =>
       group.grants.map((grant) => ({ group, grant })),
     )
     setClearingAll(true)
     setClearFailedCount(null)
     try {
-      const results = await Promise.allSettled(
-        entries.map(({ group, grant }) =>
+      const results = await Promise.allSettled([
+        ...entries.map(({ group, grant }) =>
           window.electronAPI?.deleteRememberedGrant?.(group.scopeKey, grant.kind, grant.pattern),
         ),
-      )
+        ...websiteSnapshot.map((record) =>
+          window.electronAPI?.deleteWebsiteGrant?.(record.kind, record.origin, record.category),
+        ),
+      ])
       const failedKeys = new Set(
         entries
           .filter((_entry, index) => results[index]?.status === 'rejected')
           .map(({ group, grant }) => grantKey(group, grant)),
       )
-      if (failedKeys.size === 0) {
+      const failedWebsiteKeys = new Set(
+        websiteSnapshot
+          .filter((_record, index) => results[entries.length + index]?.status === 'rejected')
+          .map(websiteRowKey),
+      )
+      const failedCount = failedKeys.size + failedWebsiteKeys.size
+      if (failedCount === 0) {
         setGroups([])
+        setWebsiteRows([])
       } else {
-        // Keep exactly the grants that failed; drop the emptied groups.
+        // Keep exactly the rows that failed; drop the emptied groups.
         setGroups(
-          snapshot
+          oldSnapshot
             .map((group) => ({
               ...group,
               grants: group.grants.filter((grant) => failedKeys.has(grantKey(group, grant))),
             }))
             .filter((group) => group.grants.length > 0),
         )
-        setClearFailedCount(failedKeys.size)
+        setWebsiteRows(
+          websiteSnapshot.filter((record) => failedWebsiteKeys.has(websiteRowKey(record))),
+        )
+        setClearFailedCount(failedCount)
       }
     } finally {
       setClearingAll(false)
     }
-  }, [groups, grantKey, requestConfirm, t])
+  }, [groups, grantKey, requestConfirm, t, websiteRowKey, websiteRows])
 
-  // POO-474: the website group's own「清空」— same confirm + allSettled
-  // semantics as the section-level button, scoped to website/localSite rows
-  // ONLY (位置/命令类记录 are unreachable from here: they live in other scope
-  // tuples and ride the other channel).
-  const handleClearWebsite = useCallback(async () => {
-    if (!websiteRows || websiteRows.length === 0) return
-    const confirmed = await requestConfirm({
-      testId: 'remembered-grants-website-clear-confirm',
-      title: t('settings.permissions.rememberedGrants.websiteClearAllTitle'),
-      description: t('settings.permissions.rememberedGrants.websiteClearAllBody'),
-      confirmLabel: t('settings.permissions.rememberedGrants.clearAllConfirm'),
-      destructive: true,
-    })
-    if (!confirmed) return
-    const snapshot = websiteRows
-    setClearingWebsite(true)
-    setWebsiteClearFailedCount(null)
-    try {
-      const results = await Promise.allSettled(
-        snapshot.map((record) =>
-          window.electronAPI?.deleteWebsiteGrant?.(record.kind, record.origin, record.category),
-        ),
-      )
-      const failedKeys = new Set(
-        snapshot
-          .filter((_record, index) => results[index]?.status === 'rejected')
-          .map(websiteRowKey),
-      )
-      if (failedKeys.size === 0) {
-        setWebsiteRows([])
-      } else {
-        setWebsiteRows(snapshot.filter((record) => failedKeys.has(websiteRowKey(record))))
-        setWebsiteClearFailedCount(failedKeys.size)
-      }
-    } finally {
-      setClearingWebsite(false)
-    }
-  }, [requestConfirm, t, websiteRowKey, websiteRows])
-
-  const websiteDeleteDisabled = deletingKey !== null || clearingAll || clearingWebsite
+  const websiteDeleteDisabled = deletingKey !== null || clearingAll
 
   return (
     <SettingsSection
@@ -255,7 +233,11 @@ export default function RememberedGrantsSection() {
           variant="outline"
           size="sm"
           data-testid="remembered-grants-clear-all"
-          disabled={clearingAll || groups === null || groups.length === 0}
+          disabled={
+            clearingAll ||
+            ((groups === null || groups.length === 0) &&
+              (websiteRows === null || websiteRows.length === 0))
+          }
           onClick={() => void handleClearAll()}
         >
           {t('settings.permissions.rememberedGrants.clearAll')}
@@ -265,11 +247,6 @@ export default function RememberedGrantsSection() {
       {clearFailedCount !== null && (
         <p data-testid="remembered-grants-clear-failed" className="pl-1 text-sm text-destructive">
           {t('settings.permissions.rememberedGrants.clearAllPartialFailed', { count: clearFailedCount })}
-        </p>
-      )}
-      {websiteClearFailedCount !== null && (
-        <p data-testid="remembered-grants-website-clear-failed" className="pl-1 text-sm text-destructive">
-          {t('settings.permissions.rememberedGrants.clearAllPartialFailed', { count: websiteClearFailedCount })}
         </p>
       )}
       <SettingsCard className="p-0">
@@ -288,23 +265,16 @@ export default function RememberedGrantsSection() {
         ) : (
           <>
             {/* POO-474: the「网站」group sits at the top of the SAME card —
-                same row structure, same delete interaction (界面确认稿). */}
+                same row structure, same delete interaction (界面确认稿).
+                Review fix: no group-level「清空」— the section-level
+                「全部清除」covers these rows too. */}
             {websiteRows.length > 0 && (
               <Fragment>
                 <div
-                  className="flex items-center justify-between gap-2 pl-4 pr-2 py-2 text-xs font-semibold text-muted-foreground bg-muted/30"
+                  className="px-4 py-2 text-xs font-semibold text-muted-foreground bg-muted/30"
                   data-testid="remembered-grant-group"
                 >
-                  <span>{t('settings.permissions.rememberedGrants.groupWebsite')}</span>
-                  <Button
-                    variant="ghost"
-                    className="h-6 shrink-0 px-2 text-xs font-normal text-muted-foreground hover:text-destructive"
-                    data-testid="remembered-grants-website-clear"
-                    disabled={websiteDeleteDisabled}
-                    onClick={() => void handleClearWebsite()}
-                  >
-                    {t('settings.permissions.rememberedGrants.websiteClearAll')}
-                  </Button>
+                  {t('settings.permissions.rememberedGrants.groupWebsite')}
                 </div>
                 {websiteRows.map((record) => (
                   <div
@@ -395,7 +365,7 @@ export default function RememberedGrantsSection() {
                       className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive"
                       aria-label={t('settings.permissions.rememberedGrants.deleteOne')}
                       title={t('common.delete')}
-                      disabled={deletingKey !== null || clearingAll || clearingWebsite}
+                      disabled={deletingKey !== null || clearingAll}
                       onClick={() => void handleDelete(group, grant)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
