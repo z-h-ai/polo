@@ -19,12 +19,15 @@ import {
   pressChord,
   selectViaKeyboard,
   typeRealText,
+  focusMiniInputTextarea,
+  typeShiftEnter,
   settle,
   translate,
   sendLog,
   domText,
 } from './helpers'
 import { join } from 'node:path'
+
 
 const LINE_TEXTS = ['alpha one', 'bravo two', 'charlie three', 'delta four', 'echo five', 'foxtrot six', 'golf seven', 'hotel eight', 'india nine', 'juliet ten']
 
@@ -47,12 +50,20 @@ export const MINI_INPUT_BEHAVIOR: Scenario = {
     await selectViaKeyboard(ctx, { down: 1 })
     await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`))
     ctx.check('selection opens the mini input card', true)
+    // 首跑修正: the textarea's autoFocus does not take the focus in this
+    // environment (实测 activeElement stays BODY) — a char event fired while
+    // the DOCUMENT selection is still live lands IN the contenteditable,
+    // replaces the selection (the card's anchor) and closes the card before a
+    // single line lands. Do what a user does: a real click into the textarea,
+    // then verify the focus before typing.
+    await focusMiniInputTextarea(ctx)
+    ctx.check('a real click focuses the mini-input textarea', await ctx.js<boolean>(`document.activeElement === document.querySelector('[data-file-editor-mini-input] textarea')`))
 
     // 2. Ten lines typed for real; Shift+Enter inserts the newline every time
     //    (the send-key fixture answers 'enter').
     for (let i = 0; i < LINE_TEXTS.length; i++) {
       await typeRealText(ctx, LINE_TEXTS[i]!)
-      if (i < LINE_TEXTS.length - 1) await pressChord(ctx, { key: 'Enter', shift: true })
+      if (i < LINE_TEXTS.length - 1) await typeShiftEnter(ctx)
     }
     await settle(ctx, 300)
     const value = await ctx.js<string | null>(`document.querySelector('[data-file-editor-mini-input] textarea')?.value ?? null`)
@@ -93,7 +104,31 @@ export const MINI_INPUT_BEHAVIOR: Scenario = {
     ctx.check('geometry probe found card + area', geo !== null, geo)
     if (geo) {
       ctx.check('textarea height stays at/below the 40% cap', geo.taHeight <= geo.cap + 1, { taHeight: geo.taHeight, cap: geo.cap })
-      ctx.check('ten lines scroll INSIDE the box', geo.scrollHeight > geo.clientHeight, { scrollHeight: geo.scrollHeight, clientHeight: geo.clientHeight })
+      // 首跑修正（口径）: 10 lines × 20px ≈ 200px sits UNDER the 40% cap of
+      // this window (≈287px) — fieldSizing:content grows the box with no
+      // internal scrolling, which IS the correct product behavior. The
+      // 「框内滚动」 leg needs content PAST the cap: keep typing real lines
+      // until it is, then assert the cap + internal scroll.
+      if (geo.scrollHeight <= geo.clientHeight) {
+        for (let extra = 0; extra < 14; extra++) {
+          await typeRealText(ctx, `overflow line ${extra + 1} with enough width to fill the row`)
+          await typeShiftEnter(ctx)
+          const now = await ctx.js<{ sh: number; ch: number; h: number; cap: number } | null>(`(() => {
+            const ta = document.querySelector('[data-file-editor-mini-input] textarea')
+            if (!ta) return null
+            return { sh: ta.scrollHeight, ch: ta.clientHeight, h: Math.round(ta.getBoundingClientRect().height), cap: Number(document.querySelector('[data-testid="file-editor-mini-input"]')?.parentElement?.dataset.cap ?? 0) || 0 }
+          })()`)
+          if (now && now.sh > now.ch) break
+        }
+      }
+      const scrolled = await ctx.js<{ sh: number; ch: number; h: number; cap: number } | null>(`(() => {
+        const ta = document.querySelector('[data-file-editor-mini-input] textarea')
+        if (!ta) return null
+        const area = document.querySelector('[data-file-editor-layer]')?.parentElement
+        const cap = area ? Math.max(32, Math.floor(area.getBoundingClientRect().height * 0.4)) : 0
+        return { sh: ta.scrollHeight, ch: ta.clientHeight, h: Math.round(ta.getBoundingClientRect().height), cap }
+      })()`)
+      ctx.check('past the 40% cap the box keeps the cap and scrolls INSIDE', Boolean(scrolled && scrolled.sh > scrolled.ch && scrolled.h <= scrolled.cap + 1), scrolled)
       ctx.check('card stays clamped inside the file area (no clip)', geo.withinArea, geo)
       ctx.check('card width = min(400, area − 16)', geo.cardWidth <= Math.min(400, geo.areaWidth - 16) + 1 && geo.cardWidth >= Math.min(400, geo.areaWidth - 16) - 24, { cardWidth: geo.cardWidth, areaWidth: geo.areaWidth })
     }
@@ -145,6 +180,9 @@ export const MINI_INPUT_CAP_40: Scenario = {
     await settle(ctx, 300)
     await selectViaKeyboard(ctx, { down: 1 })
     await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`))
+    // 首跑修正: click-focus the textarea first (autoFocus dead here) and use
+    // the insertText-backed Shift+Enter — same as UEE-04.
+    await focusMiniInputTextarea(ctx)
 
     const read = () => ctx.js<{ heights: Array<number>; cap: number; scroll: number; client: number; withinArea: boolean } | null>(`(() => {
       const card = document.querySelector('[data-testid="file-editor-mini-input"]')
@@ -161,9 +199,12 @@ export const MINI_INPUT_CAP_40: Scenario = {
     // Grow the box line by line (real typing) and watch the height stop at
     // the cap while the content keeps scrolling inside.
     const observations: Array<{ lines: number; taHeight: number; cap: number; scrolls: boolean; withinArea: boolean }> = []
-    for (let line = 1; line <= 12; line++) {
+    // 首跑修正（口径）: 12 lines × 20px ≈ 240px stays UNDER the 40% cap of
+    // this window (≈287px) — keep typing real lines past the cap so the
+    // 「到顶框内滚动」 state is actually reached (bounded at 30).
+    for (let line = 1; line <= 30; line++) {
       await typeRealText(ctx, `growth line ${line} with some width so it wraps nicely`)
-      if (line < 12) await pressChord(ctx, { key: 'Enter', shift: true })
+      if (line < 30) await typeShiftEnter(ctx)
       await settle(ctx, 200)
       const geo = await read()
       if (geo) {
@@ -176,7 +217,7 @@ export const MINI_INPUT_CAP_40: Scenario = {
         })
       }
     }
-    ctx.check('geometry tracked through all 12 lines', observations.length === 12, { count: observations.length })
+    ctx.check('geometry tracked through all 12 lines (and past the cap)', observations.length >= 12, { count: observations.length })
     const grew = observations[0] && observations[4] && observations[4]!.taHeight > observations[0]!.taHeight
     ctx.check('the box grew with content before the cap', !!grew, observations.slice(0, 6))
     const capped = observations.filter(o => o.taHeight > o.cap + 1)

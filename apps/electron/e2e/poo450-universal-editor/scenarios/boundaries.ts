@@ -16,11 +16,14 @@ import {
   domCount,
   domText,
   clickSelectorReal,
+  clickVisibleSelectorReal,
+  pressChord,
   selectViaKeyboard,
   settle,
   translate,
   typeRealText,
   fileEditorNodes,
+  focusMiniInputTextarea,
 } from './helpers'
 
 export const BOUNDARIES_GATE_AND_NARROW: Scenario = {
@@ -50,13 +53,43 @@ export const BOUNDARIES_GATE_AND_NARROW: Scenario = {
     await waitForFileTab(ctx, FIXTURE_MD)
     await waitFor(ctx, '[data-testid="markdown-file-editor"] p')
     const originalSize = ctx.host.getSize()
-    ctx.host.setSize(960, 900)
-    await settle(ctx, 900)
+    // 首跑修正（口径）: setSize(960) folds the pane outright — the POO-398
+    // yield chain collapses the right sidebar at narrow window widths
+    // (poo449 UEV-15 同款实测：toast「空间不足：右侧栏已收起」+ width=1) and
+    // the mini input can never open. Narrow the pane with REAL sash keys
+    // instead (each press waited out so the handler reads a fresh closure):
+    // the 0.25 ratio floor at the 1440 window lands ≈360px ≈ the 25% the
+    // assertion wants, and the pane stays open.
+    ctx.check('UEE-23 步骤：聚焦分隔条', await ctx.js<boolean>(`(() => {
+      const sash = document.querySelector('[role="separator"][aria-orientation="vertical"]')
+      if (!sash) return false
+      sash.focus()
+      return document.activeElement === sash
+    })()`), null)
+    let prevWidth = await ctx.js<number>(`(() => { const p = document.querySelector('[data-right-sidebar-pane="true"]'); return p ? Math.round(p.getBoundingClientRect().width) : 0 })()`)
+    for (let i = 0; i < 60 && prevWidth > 364; i++) {
+      await pressChord(ctx, { key: 'ArrowLeft' })
+      const target = prevWidth
+      await ctx.until(async () => (await ctx.js<number>(`(() => { const p = document.querySelector('[data-right-sidebar-pane="true"]'); return p ? Math.round(p.getBoundingClientRect().width) : 0 })()`)) < target, 3000).catch(() => {})
+      const now = await ctx.js<number>(`(() => { const p = document.querySelector('[data-right-sidebar-pane="true"]'); return p ? Math.round(p.getBoundingClientRect().width) : 0 })()`)
+      if (now < prevWidth) prevWidth = now
+    }
+    await ctx.until(async () => {
+      const a = await ctx.js<number>(`(() => { const p = document.querySelector('[data-right-sidebar-pane="true"]'); return p ? Math.round(p.getBoundingClientRect().width) : 0 })()`)
+      await new Promise(r => setTimeout(r, 250))
+      const b = await ctx.js<number>(`(() => { const p = document.querySelector('[data-right-sidebar-pane="true"]'); return p ? Math.round(p.getBoundingClientRect().width) : 0 })()`)
+      return a === b && a <= 364
+    }, 8000).catch(() => {})
+    ctx.evidence('UEE-23-narrow-pane', { paneWidth: prevWidth })
 
-    await clickSelectorReal(ctx, '[data-testid="markdown-file-editor"] p', 0)
+    await clickVisibleSelectorReal(ctx, '[data-testid="markdown-file-editor"] p')
     await settle(ctx, 300)
     await selectViaKeyboard(ctx, { down: 1 })
     await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`))
+    // 首跑修正 (UEE-04 同款): click-focus the textarea first — an unfocused
+    // char event lands in the contentEditable, collapses the card's anchor
+    // selection and closes the card before the probe.
+    await focusMiniInputTextarea(ctx)
     await typeRealText(ctx, 'narrow width probe')
     await settle(ctx, 300)
 
@@ -85,6 +118,15 @@ export const BOUNDARIES_GATE_AND_NARROW: Scenario = {
       ctx.check('area ratio recorded (expect ≈25%; recorded honestly)', ratio > 0.1 && ratio < 0.6, { ratio })
     }
     await ctx.capture('UEE-23-narrow')
+    // 首跑收尾: widen the pane back off the floor (the ratio persists in the
+    // profile's localStorage) before restoring the window.
+    await ctx.js<boolean>(`(() => { const sash = document.querySelector('[role="separator"][aria-orientation="vertical"]'); if (!sash) return false; sash.focus(); return true })()`)
+    for (let i = 0; i < 20; i++) {
+      const w = await ctx.js<number>(`(() => { const p = document.querySelector('[data-right-sidebar-pane="true"]'); return p ? Math.round(p.getBoundingClientRect().width) : 0 })()`)
+      if (w >= 500) break
+      await pressChord(ctx, { key: 'ArrowRight' })
+      await settle(ctx, 250)
+    }
     ctx.host.setSize(originalSize[0] ?? 1440, originalSize[1] ?? 900)
     await settle(ctx, 600)
   },

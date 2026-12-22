@@ -123,6 +123,29 @@ async function pressChordOn(
   await new Promise(r => setTimeout(r, 30))
 }
 
+/** 首跑修正 (UEE-04/21): the mini-input card's textarea does NOT autofocus in
+ * this environment (activeElement stays BODY) — and a char event fired while
+ * the DOCUMENT selection is live lands IN the contenteditable, replaces the
+ * selection (the card's anchor) and closes the card before a line lands.
+ * Do what a user does: a real click into the textarea, then verify focus. */
+export async function focusMiniInputTextarea(ctx: ScenarioContext): Promise<void> {
+  await clickVisibleSelectorReal(ctx, '[data-file-editor-mini-input] textarea')
+  await ctx.until(async () => ctx.js<boolean>(`document.activeElement === document.querySelector('[data-file-editor-mini-input] textarea')`), 5000)
+}
+
+/** 首跑修正 (UEE-04/21): a synthetic keyDown Enter carries no Chromium default
+ * text-insertion into a textarea (实测 value 不变；char '\n' 也不插)， so the
+ * Shift+Enter newline rides webContents.insertText — while the REAL shifted
+ * Enter keyDown keeps the React handler from sending (sendsOnEnter =
+ * !shiftKey). */
+export async function typeShiftEnter(ctx: ScenarioContext): Promise<void> {
+  const wc = ctx.host.webContents
+  wc.sendInputEvent({ type: 'keyDown', keyCode: 'Enter', modifiers: ['shift'] } as unknown as Electron.KeyboardInputEvent)
+  wc.insertText('\n')
+  wc.sendInputEvent({ type: 'keyUp', keyCode: 'Enter', modifiers: ['shift'] } as unknown as Electron.KeyboardInputEvent)
+  await new Promise(r => setTimeout(r, 12))
+}
+
 /** Real mouse move to viewport coordinates (mouseEnter + mouseMove). */
 export async function mouseMoveTo(ctx: ScenarioContext, x: number, y: number): Promise<void> {
   await mouseMoveToOn(ctx.host.webContents, x, y)
@@ -183,6 +206,28 @@ async function clickSelectorRealOn(
   return true
 }
 
+/** 首跑修正: real click on the center of the first VISIBLE match of
+ * `selector` (the poo449 visibleRect discipline — multiple editor faces can
+ * stay mounted across tab switches; a hidden twin must not eat the click). */
+export async function clickVisibleSelectorReal(ctx: ScenarioContext, selector: string, nth = 0): Promise<boolean> {
+  const point = await ctx.js<{ x: number; y: number } | null>(`(() => {
+    const nodes = Array.from(document.querySelectorAll(${JSON.stringify(selector)}))
+    let seen = -1
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect()
+      const cs = window.getComputedStyle(el)
+      if (!(r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden')) continue
+      seen += 1
+      if (seen < ${nth}) continue
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }
+    }
+    return null
+  })()`)
+  if (!point) return false
+  await clickAt(ctx, point.x, point.y)
+  return true
+}
+
 /** Real double click (word selection) on the nth match of `selector`. */
 export async function doubleClickSelectorReal(ctx: ScenarioContext, selector: string, nth = 0): Promise<boolean> {
   const point = await ctx.js<{ x: number; y: number } | null>(`(() => {
@@ -222,6 +267,13 @@ export async function dragSelectReal(
  * pipeline (the focused element receives them — textarea/contentEditable). */
 export async function typeRealText(ctx: ScenarioContext, text: string): Promise<void> {
   await typeRealTextOn(ctx.host.webContents, text)
+}
+
+/** 首跑修正 (UEE-35): the carrier twin of focusMiniInputTextarea — same
+ * dead-autofocus problem inside the standalone carrier window. */
+export async function carrierFocusMiniInputTextarea(ctx: ScenarioContext): Promise<void> {
+  await carrierClickSelectorReal(ctx, '[data-file-editor-mini-input] textarea')
+  await ctx.until(async () => (await carrierJs<boolean>(ctx, `document.activeElement === document.querySelector('[data-file-editor-mini-input] textarea')`)), 5000)
 }
 
 /** The carrier twin of typeRealText (UEE-35). */
@@ -449,9 +501,12 @@ export async function clickMenuItemByLabel(ctx: ScenarioContext, key: string): P
   return true
 }
 
-/** Wait until the file tab content for the given path is mounted. */
+/** Wait until the file tab content for the given path is mounted. 首跑修正:
+ * the area tab strip is a SIBLING of the nav-row element, not a descendant —
+ * the old `[data-testid="browser-area-nav-row"] [role="tab"]` selector matched
+ * nothing while the strip itself carried the tab (首跑截图为证). */
 export async function waitForFileTab(ctx: ScenarioContext, fileName: string, ms = 15000): Promise<void> {
-  await ctx.until(async () => ctx.js<boolean>(`Array.from(document.querySelectorAll('[data-testid="browser-area-nav-row"] [role="tab"]'))
+  await ctx.until(async () => ctx.js<boolean>(`Array.from(document.querySelectorAll('[data-testid="browser-area-tab-strip"] [role="tab"]'))
     .some(t => (t.textContent ?? '').includes(${JSON.stringify(fileName)}))`), ms)
 }
 

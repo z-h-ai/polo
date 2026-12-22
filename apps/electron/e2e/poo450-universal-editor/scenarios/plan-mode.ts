@@ -23,6 +23,7 @@ import {
   domText,
   translate,
   sendLog,
+  focusMiniInputTextarea,
 } from './helpers'
 
 const ASSET_ID = 'as-450-notes'
@@ -65,6 +66,9 @@ export const PLAN_MODE_CARD: Scenario = {
     await settle(ctx, 300)
     await selectViaKeyboard(ctx, { down: 1 })
     await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`))
+    // 首跑修正 (UEE-04 同款): click-focus the textarea first — an unfocused
+    // char event lands in the contentEditable and closes the card.
+    await focusMiniInputTextarea(ctx)
     await typeRealText(ctx, 'plan mode probe instruction')
     await pressChord(ctx, { key: 'Enter' })
     await ctx.until(async () => (await domCount(ctx, '[data-testid="file-editor-ai-plan-mode-card"]')) > 0)

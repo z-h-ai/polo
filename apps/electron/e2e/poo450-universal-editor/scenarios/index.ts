@@ -5,7 +5,7 @@
  */
 import type { Scenario } from './types'
 import { MINI_INPUT_BEHAVIOR, MINI_INPUT_CAP_40 } from './mini-input'
-import { CHECKLIST_SIX_PLACES } from './checklist'
+import { CHECKLIST_SIX_PLACES, CHECKLIST_ALL_UNDONE } from './checklist'
 import { QUIET_MARKER_CMD_Z } from './quiet-undo'
 import { MARKDOWN_DIRECT_EDIT, FORMAT_STRIP, GUARD_SOURCE_DOWNGRADE } from './markdown-direct'
 import { AUTOSAVE_IO_ERROR_RETRY } from './autosave'
@@ -18,7 +18,8 @@ import { EDITOR_I18N_LANGS } from './i18n'
 
 export const scenarios: Scenario[] = [
   MINI_INPUT_BEHAVIOR, // UEE-04
-  CHECKLIST_SIX_PLACES, // UEE-06 (+ UEE-07 flow)
+  CHECKLIST_SIX_PLACES,
+  CHECKLIST_ALL_UNDONE, // UEE-06 (+ UEE-07 flow)
   QUIET_MARKER_CMD_Z, // UEE-08
   MARKDOWN_DIRECT_EDIT, // UEE-12
   FORMAT_STRIP, // UEE-13

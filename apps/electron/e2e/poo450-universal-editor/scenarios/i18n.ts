@@ -15,6 +15,7 @@ import {
   waitFor,
   waitForFileTab,
   clickSelectorReal,
+  clickVisibleSelectorReal,
   selectViaKeyboard,
   typeRealText,
   pressChord,
@@ -53,10 +54,27 @@ export const EDITOR_I18N_LANGS: Scenario = {
     ctx.check('en: mini input placeholder not pre-rendered while idle (idle stays clean)', placeholder === null, placeholder)
 
     // A real selection opens the card; the placeholder must be the en copy.
-    await clickSelectorReal(ctx, '[data-testid="markdown-file-editor"] p', 0)
-    await settle(ctx, 300)
-    await selectViaKeyboard(ctx, { down: 1 })
-    await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`))
+    // 首跑修正（韧性）: right after the language flip the editor face
+    // re-renders and the first selection can be wiped before the card
+    // opens — retry the click+select (bounded) until the card is up.
+    await ctx.until(async () => {
+      await clickVisibleSelectorReal(ctx, '[data-testid="markdown-file-editor"] p').catch(() => false)
+      await settle(ctx, 300)
+      await selectViaKeyboard(ctx, { down: 1 })
+      await settle(ctx, 300)
+      return ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`)
+    }, 15000).catch(() => {})
+    // TEMP-DEBUG: why did the card not open?
+    await ctx.evidence('UEE-14I18N-dbg-select', await ctx.js<unknown>(`(() => ({
+      lang: window.__harness.lang(),
+      editorMounted: Boolean(document.querySelector('[data-testid="markdown-file-editor"]')),
+      pRect: (() => { const p = document.querySelector('[data-testid="markdown-file-editor"] p'); if (!p) return null; const r = p.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } })(),
+      inner: [window.innerWidth, window.innerHeight],
+      selCount: window.getSelection()?.rangeCount ?? -1,
+      selText: (window.getSelection()?.toString() ?? '').slice(0, 40),
+      active: document.activeElement?.tagName ?? null,
+      lang_: document.documentElement.lang ?? null,
+    }))()`))
     const cardPlaceholder = await ctx.js<string | null>(`document.querySelector('[data-file-editor-mini-input] textarea')?.getAttribute('placeholder') ?? null`)
     ctx.check('en: card placeholder = t(fileEditor.input.placeholder)', cardPlaceholder === wantPlaceholder, { cardPlaceholder, wantPlaceholder })
     ctx.check('en: card placeholder carries no CJK', !CJK_RE.test(cardPlaceholder ?? ''), cardPlaceholder)
@@ -120,8 +138,16 @@ export const EDITOR_I18N_LANGS: Scenario = {
     await setLang(ctx, 'ja')
     await ctx.until(async () => (await currentLang(ctx)) === 'ja')
     await settle(ctx, 800)
-    await selectViaKeyboard(ctx, { down: 1 })
-    await ctx.until(async () => ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`))
+    // 首跑修正（韧性）: the language flip re-renders the face and wipes the
+    // caret — click the paragraph back into focus before selecting, retrying
+    // until the card is up (same as the en lane).
+    await ctx.until(async () => {
+      await clickVisibleSelectorReal(ctx, '[data-testid="markdown-file-editor"] p').catch(() => false)
+      await settle(ctx, 300)
+      await selectViaKeyboard(ctx, { down: 1 })
+      await settle(ctx, 300)
+      return ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`)
+    }, 15000)
     const jaPlaceholder = await ctx.js<string | null>(`document.querySelector('[data-file-editor-mini-input] textarea')?.getAttribute('placeholder') ?? null`)
     const wantJaPlaceholder = await translate(ctx, 'fileEditor.input.placeholder')
     ctx.check('ja: card placeholder = t(key) (zh-Hans residue would differ)', jaPlaceholder === wantJaPlaceholder, { jaPlaceholder, wantJaPlaceholder })

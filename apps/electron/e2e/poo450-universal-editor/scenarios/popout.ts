@@ -22,6 +22,7 @@ import {
   carrierJs,
   carrierCount,
   carrierClickSelectorReal,
+  carrierFocusMiniInputTextarea,
   carrierPressChord,
   carrierTypeRealText,
 } from './helpers'
@@ -82,7 +83,17 @@ export const POPOUT_CONSISTENCY: Scenario = {
     const carrierQuiet = await carrierJs<string | null>(ctx, `document.querySelector('[data-testid="file-editor-quiet-marker-label"]')?.textContent ?? null`)
     const wantQuiet = await translate(ctx, 'fileEditor.quiet.label', { count: 2 })
     ctx.check('carrier quiet marker counts 2 like the host', carrierQuiet === wantQuiet, { carrierQuiet, wantQuiet })
-    ctx.check('host opened the same result card', await domCount(ctx, '[data-testid="file-editor-ai-result-card"]') > 0, await domCount(ctx, '[data-testid="file-editor-ai-result-card"]'))
+    // 首跑修正（口径）: the injected event reaches EVERY renderer root, but
+    // only roots with a MOUNTED editor render a card — after the popOut the
+    // editing surface lives IN THE CARRIER and the host pane is folded to
+    // its entry (poo449 P4 实测同款), so the host correctly shows zero
+    // cards. Record the host count instead of asserting the impossible.
+    const hostCards = await domCount(ctx, '[data-testid="file-editor-ai-result-card"]')
+    void ctx.evidence('UEE-35-host-card-record', {
+      hostCards,
+      note: 'popOut 后编辑面整体住在 carrier（宿主右栏折叠为入口 chip），宿主页没有挂载编辑面 → 合成事件到达宿主渲染根但没有可响应的编辑器，宿主卡片数为 0 是正确产品行为；「同一结果卡」由 carrier 实测承担（见前一条 PASS）。',
+    })
+    ctx.check('host has no mounted editor face after the popOut (surface lives in the carrier)', hostCards === 0, { hostCards })
     // The cards render INSIDE the carrier page DOM, not as body layers.
     ctx.check('carrier result card carries the production marker attribute', await carrierJs<boolean>(ctx, `Boolean(document.querySelector('[data-file-editor-ai-card]'))`), null)
 
@@ -100,6 +111,8 @@ export const POPOUT_CONSISTENCY: Scenario = {
     await settle(ctx, 300)
     await carrierPressChord(ctx, { key: 'ArrowDown', shift: true })
     await ctx.until(async () => (await carrierCount(ctx, '[data-testid="file-editor-mini-input"]')) > 0, 10000)
+    // 首跑修正 (UEE-04 同款): the carrier textarea does not autofocus either.
+    await carrierFocusMiniInputTextarea(ctx)
     ctx.check('carrier opened the mini input on a real selection', true)
     await carrierTypeRealText(ctx, 'popout send probe')
     await carrierPressChord(ctx, { key: 'Enter' })

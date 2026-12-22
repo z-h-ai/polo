@@ -67,7 +67,7 @@ export const HISTORY_VERSIONS: Scenario = {
     const currentMarker = await domCount(ctx, '[data-testid="file-history-current-marker"]')
     ctx.check('the current version is marked', currentMarker === 1, currentMarker)
     const panelText = await domText(ctx, '[data-testid="file-history-panel"]')
-    ctx.check('rows carry the localized 自己保存 source label', (panelText ?? '').includes(await translate(ctx, 'fileEditor.history.reason.selfSave')), { sample: panelText?.slice(0, 200) })
+    ctx.check('rows carry the localized 自己保存 source label' /* 首跑修正：键名为 history.source.selfSave */, (panelText ?? '').includes(await translate(ctx, 'fileEditor.history.source.selfSave')), { sample: panelText?.slice(0, 200) })
     await ctx.capture('UEE-15-panel')
 
     // 回到这一版 on the INITIAL version (the row whose restore target is the
@@ -95,9 +95,13 @@ export const HISTORY_VERSIONS: Scenario = {
 
 async function clickMenuItemByLabelSafe(ctx: Parameters<Scenario['run']>[0]): Promise<boolean> {
   const label = await translate(ctx, 'fileEditor.history.title')
+  // 首跑修正: the file ⋯ menu is the SimpleDropdown family — its items carry
+  // `data-simple-dropdown-item` and NO role=menuitem, so the role-based
+  // matcher found only the session list's options and the click never
+  // landed (首跑实测 menuitems 只有会话列表 option).
   const point = await ctx.js<{ x: number; y: number } | null>(`(() => {
     const wanted = ${JSON.stringify(label)}
-    const nodes = Array.from(document.querySelectorAll('[role="menuitem"], [data-radix-collection-item], [role="option"]'))
+    const nodes = Array.from(document.querySelectorAll('[data-simple-dropdown-item="true"]'))
     const el = nodes.find(n => {
       const r = n.getBoundingClientRect()
       return r.width > 0 && r.height > 0 && (n.textContent ?? '').trim() === wanted

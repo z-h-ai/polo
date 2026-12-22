@@ -50,7 +50,7 @@
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
-import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, rmSync, statSync, realpathSync, openSync, closeSync, ftruncateSync, writeSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, rmSync, statSync, realpathSync, openSync, closeSync, ftruncateSync, writeSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
@@ -62,6 +62,7 @@ import { validateFilePath } from '@polo-ai/server-core/handlers'
 // validateFilePath import does, and esbuild resolves the relative path
 // directly from this worktree's sources.
 import { writeTextFile, dispatchFileEdit, type WritePipelineContext } from '../../../../packages/server-core/src/file-edit/write-pipeline'
+import { resetFileHistoryForTests } from '../../../../packages/server-core/src/file-edit/file-history'
 import type { FileEditOp, FileEditChangeRecord, FileEditNotDone } from '@polo-ai/shared/protocol'
 import { encodeRpcErrorCodeInMessage, readRpcErrorCode } from '../../src/shared/rpc-error-bridge'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
@@ -343,6 +344,17 @@ const fixture = {
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
 function resetFixture() {
+  // 首跑修正: the file-edit HISTORY (per-path rev/version store) persists in
+  // this process — a stale「初始」version made UEE-15's restore land on an
+  // OLD scenario's snapshot (batch 实测 byte-diff). The product's own test
+  // seam drops the per-path history so each scenario starts with a clean one.
+  try {
+    const fixturesDir = join(workspace!, 'fixtures')
+    for (const name of readdirSync(fixturesDir)) {
+      const full = join(fixturesDir, name)
+      try { if (statSync(full).isFile()) resetFileHistoryForTests(full) } catch {}
+    }
+  } catch { /* workspace not laid out yet */ }
   fixture.assets = initialAssets()
   fixture.entries = initialEntries()
   fixture.capabilities = initialCapabilities()
@@ -967,6 +979,11 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
       await host.webContents.executeJavaScript(`window.__harness.gotoSession(${JSON.stringify(SESSION)})`).catch(() => {})
       await delay(400)
       await host.webContents.executeJavaScript('window.__harness.reset()')
+      // 首跑修正: drop the fileEditorRegistry entries/timers too — the host
+      // page singleton survives the area destroy and made the next scenario's
+      // editor mount skip the disk read (stale document cross-write, UEE-14
+      // batch 实测).
+      await host.webContents.executeJavaScript('window.__harness.registryReset?.()').catch(() => {})
     }
     return true
   } catch (error) {

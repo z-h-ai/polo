@@ -53,6 +53,7 @@ import { routes } from '../../../src/shared/routes'
 import { publishOpenProjectSkillsView } from '@/components/project-skills/project-skills-utils'
 import { AppShell } from '@/components/app-shell/AppShell'
 import * as fileEditorRegistry from '@/components/file-editor/fileEditorRegistry'
+import * as markdownEditability from '@/components/file-editor/markdown-editability'
 import {
   CURRENT_USER_ID,
   PRODUCT_SPACE_ID,
@@ -451,6 +452,19 @@ function HarnessBridge() {
       },
       reset: () => {
         sendMessageLog.length = 0
+        return true
+      },
+      // 首跑修正: the fileEditorRegistry is a HOST-PAGE module singleton that
+      // survives the area/instance destroy — a stale loaded entry made the
+      // next scenario's editor mount skip the disk read and serve/写回 the
+      // PREVIOUS scenario's document (UEE-14 batch 实测：表格内容写进会议纪要).
+      // The registry's own test seam drops entries, listeners and timers.
+      registryReset: () => {
+        fileEditorRegistry.__resetForTests()
+        // 首跑修正: the paste-guard's per-file downgrade memory is ALSO a
+        // module singleton — a UEE-14 paste guard left 会议纪要.md permanently
+        // degraded (source face only) for every later scenario.
+        markdownEditability.__resetMarkdownDowngradesForTests()
         return true
       },
     }
