@@ -673,7 +673,13 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
       return rememberedGrantsStore.removeWebsiteGrant(accountId, origin, legalCategory)
     }
     if (kind === 'localSite') {
-      if (category !== undefined) {
+      // POO-475 D1: the wire format is JSON — a renderer call that omits the
+      // trailing category argument arrives here as null (JSON.stringify
+      // renders an undefined array element as null), not undefined. Deletion
+      // needs no category, so the empty wire form is accepted (IPC-boundary
+      // normalization); a real category on a localSite row is still a caller
+      // bug and fails loudly.
+      if (category !== undefined && category !== null) {
         throw new Error('A localSite grant carries no category')
       }
       return rememberedGrantsStore.removeLocalSiteGrant(accountId, origin)

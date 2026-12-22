@@ -119,6 +119,20 @@ describe('settings website-grant channels (POO-474)', () => {
     expect(await list()).toEqual([])
   })
 
+  it('revokes the localSite row through the IPC wire form (category=null)', async () => {
+    // POO-475 D1: the renderer omits `category` on a localSite row
+    // (RememberedGrantsSection passes record.category = undefined), but the
+    // JSON wire format renders a trailing undefined ARG as null — the real
+    // device delete arrived as (kind, origin, null) and died on the
+    // carries-no-category guard. Deletion needs no category, so the empty
+    // wire form must revoke through the same dedicated path.
+    setSyncTrustedProductSpaceAccountId(ACCOUNT)
+    rememberedGrantsStore.addLocalSiteGrant(ACCOUNT, LOOPBACK)
+    expect(await remove('localSite', LOOPBACK, null as never)).toEqual({ removed: true })
+    expect(rememberedGrantsStore.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(false)
+    expect(await list()).toEqual([])
+  })
+
   it('rejects caller bugs loudly: no account, wrong kind, bad or stray category', async () => {
     setSyncTrustedProductSpaceAccountId(null)
     await expect(remove('website', SITE, 'script')).rejects.toThrow(/trusted account/)
@@ -127,6 +141,9 @@ describe('settings website-grant channels (POO-474)', () => {
     await expect(remove('app_folder', '/tmp', undefined)).rejects.toThrow(/Invalid website-grant kind/)
     await expect(remove('website', SITE, 'funds')).rejects.toThrow(/Invalid website-grant category/)
     await expect(remove('website', SITE, undefined)).rejects.toThrow(/Invalid website-grant category/)
+    // The null wire form is NOT a category either — the website guard must
+    // survive the POO-475 localSite normalization.
+    await expect(remove('website', SITE, null as never)).rejects.toThrow(/Invalid website-grant category/)
     await expect(remove('localSite', LOOPBACK, 'script')).rejects.toThrow(/carries no category/)
   })
 
