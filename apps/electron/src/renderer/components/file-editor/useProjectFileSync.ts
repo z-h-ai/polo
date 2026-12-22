@@ -445,14 +445,19 @@ export function hasUnpublishedLocalWrite(realPath: string, confirmedServerChecks
   const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
   if (writtenRev === null) return false
   if (entry.lastPublishedRev !== null && writtenRev !== entry.lastPublishedRev) return true
-  // No publish knowledge yet (never published from here): compare the disk
-  // rev against the server checksum THIS COPY last confirmed — the recheck
-  // passes its PRE-read knowledge (R3 review fix). Omitted (other callers)
-  // falls back to the last-known server checksum as before. A copy that
-  // never confirmed a server checksum (first recheck) asserts nothing: its
-  // bytes came from the server, so there is no local-write evidence.
-  const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum
-  if (confirmed && writtenRev !== confirmed) return true
+  // No publish knowledge yet (never published from here — B 端 viewers and
+  // pre-first-publish copies): compare the disk rev against the server
+  // checksum THIS COPY last confirmed — the recheck passes its PRE-read
+  // knowledge (R3 review fix). Omitted (other callers) falls back to the
+  // last-known server checksum as before. A copy that never confirmed a
+  // server checksum (first recheck) asserts nothing: its bytes came from the
+  // server, so there is no local-write evidence. With publish knowledge ON
+  // FILE the branch above is authoritative — the stale confirmed checksum
+  // must not re-judge bytes the publish already accounted for.
+  if (entry.lastPublishedRev === null) {
+    const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum
+    if (confirmed && writtenRev !== confirmed) return true
+  }
   return false
 }
 
