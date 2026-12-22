@@ -48,9 +48,10 @@ Verify saving by closing and reopening the App inside the real Polo guest, and a
 Use `polo.session` (feature `session`) when the App needs multi-turn Agent execution with sandboxed file editing (`read / edit / write / ls`), controlled host proxy tools (`polo_image_generate`, `polo_image_batch`, `polo_image_crop`, `polo_preview_screenshot`, `polo_publish_airdrop`), optional page-side JS tools, streaming `SessionEvent`s, and automatic context compaction. Use `polo.skills` (feature `app_skills`) to list validated read-only Skills shipped under the App's `skills/<slug>/SKILL.md` folder.
 
 - Always guard with `await polo.session.isAvailable()` and `await polo.skills.isAvailable()`; on older hosts they return `false` and reject with `unsupported_host`.
-- `polo.session.create({ projectDir?, systemPrompt?, model?, useBundledSkills?, hostTools?, tools?, compaction?, limits? })` returns a `PoloSession` (`sessionId`, `bundledSkills`, `prompt(text, { images?, signal? })`, `getMessages()`, `messages`, `summary`, `dispose()`).
+- `polo.session.create({ projectDir?, systemPrompt?, model?, thinkingLevel?, useBundledSkills?, hostTools?, tools?, compaction?, limits? })` returns a `PoloSession` (`sessionId`, `bundledSkills`, `prompt(text, { images?, signal? })`, `getMessages()`, `messages`, `summary`, `dispose()`).
 - Each document may keep up to 8 live sessions; each session allows one in-flight turn at a time (`session_busy`). Always unsubscribe `turn.onEvent` in `finally` and call `session.dispose()` when finished.
 - Local JS `tools` run their `handler` inside the App page with automatic timeout and byte truncation; errors are caught and returned to the model without crashing the session.
+- `thinkingLevel` (POO-435) optionally pins reasoning effort (`off`/`low`/`medium`/`high`/`xhigh`/`max`). The host's backend policy may refuse a caller-pinned level: `session.create` then rejects with `thinking_level_not_allowed` — surface that to the user, never retry with a lower level silently. Omitting it follows the backend policy (default: thinking on, maximum). On an older Polo host the SDK drops the field automatically and the session runs at that host's policy.
 
 ## Publishing
 

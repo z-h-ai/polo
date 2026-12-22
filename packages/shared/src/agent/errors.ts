@@ -114,7 +114,10 @@ const ERROR_DEFINITIONS: Record<ErrorCode, Omit<AgentError, 'code' | 'originalEr
   },
   rate_limited: {
     title: 'Rate Limited',
-    message: 'Rate limit reached. Will auto-retry shortly.',
+    // POO-439: automatic retries are now confined to the model-call layer;
+    // when this message surfaces the retries are exhausted — no further
+    // auto-retry will happen, so the copy must not promise one.
+    message: 'Rate limit reached. Please retry shortly.',
     actions: [
       { key: 'r', label: 'Retry', action: 'retry' },
     ],

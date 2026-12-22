@@ -22,6 +22,7 @@
 import {
   DEBUG,
   debugLog,
+  installWarmAdoptBridge,
   isRichToolDescriptionsEnabled,
   isExtendedPromptCacheEnabled,
   is1MContextEnabled,
@@ -2276,5 +2277,10 @@ const fetchProxy = new Proxy(interceptedFetch, {
 // Auto-install in runtime subprocesses. Tests can disable this side effect.
 if (process.env.POLO_AI_INTERCEPTOR_DISABLE_AUTO_INSTALL !== '1') {
   (globalThis as unknown as { fetch: unknown }).fetch = fetchProxy;
+  // POO-438: expose the session-dir redirect to the pi-server entry — a
+  // warm-adopted subprocess starts without POLO_AI_SESSION_DIR (its
+  // placeholder was never session-specific) and the init handshake re-binds
+  // THIS bundle's `_sessionDir` through this global.
+  installWarmAdoptBridge();
   debugLog('Unified fetch interceptor installed');
 }

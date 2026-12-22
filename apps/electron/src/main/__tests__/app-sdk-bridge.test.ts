@@ -176,9 +176,10 @@ const storage = (method: string, input?: unknown) => input === undefined ? { act
 const publish = (method: string, input?: unknown) => input === undefined ? { action: `publish.${method}` } : { action: `publish.${method}`, input }
 const TOKEN = 'airdrop_' + 'a'.repeat(32)
 const FILES = [{ path: 'index.html', content: '<h1>x</h1>' }]
-test('info reports storage, publish, model_selection, POO-250 and POO-242 features after the original three features, with or without handlers configured', async () => {
+test('info reports storage, publish, model_selection, POO-250, POO-242 and POO-435 thinking_level features after the original three features, with or without handlers configured', async () => {
   const f = await setup()
-  expect(await f.invoke({ action: 'info' })).toEqual({
+  const info = await f.invoke({ action: 'info' })
+  expect(info).toEqual({
     ok: true,
     data: {
       protocolVersion: 1,
@@ -186,9 +187,14 @@ test('info reports storage, publish, model_selection, POO-250 and POO-242 featur
         'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
         'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
         'session', 'app_skills',
+        // POO-435 (review R1): the host advertises session-create thinkingLevel support.
+        'thinking_level',
       ],
     },
   })
+  // POO-435 (review R7): positive assertion — the feature bit must actually be advertised,
+  // so removing it from HOST_FEATURES turns this red even if the exact list drifts.
+  expect((info as { data: { features: string[] } }).data.features).toContain('thinking_level')
   const bare = await setup({ storage: false, publish: false })
   expect(await bare.invoke({ action: 'info' })).toMatchObject({
     ok: true,
@@ -196,7 +202,7 @@ test('info reports storage, publish, model_selection, POO-250 and POO-242 featur
       protocolVersion: 1,
       features: expect.arrayContaining([
         'storage', 'publish', 'model_selection', 'image_generation', 'vision_input',
-        'storage_binary', 'publish_binary', 'session', 'app_skills',
+        'storage_binary', 'publish_binary', 'session', 'app_skills', 'thinking_level',
       ]),
     },
   })

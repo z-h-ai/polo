@@ -9,6 +9,7 @@ import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
 import { createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
+import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
 import { inferToolResultError } from './tool-result-error'
@@ -105,6 +106,15 @@ import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink,
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
+// POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
+// PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
+import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
+import {
+  hasWarmPiSubprocess,
+  prewarmPiSubprocess,
+  WARM_PI_PROFILE_MANAGED_DESKTOP,
+  type WarmPiSpawnSpec,
+} from '@polo-ai/shared/agent/pi-warm-process'
 import { fingerprintOwnerToken, getSessionScopedToolCallbacks, getSessionScopedToolCallbackGuard, getSessionScopedToolCallbackLease, unregisterSessionScopedToolCallbacksIf, unregisterSessionScopedToolCallbacksIfOwner, unregisterSessionScopedToolGuardIf, type SessionScopedToolCallbackLease, type SessionScopedToolCallbackGuard } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
 import { HostActionConfirmationGate } from '@polo-ai/shared/agent/assistant-host-tools'
 import {
@@ -114,11 +124,12 @@ import {
   createBackendFromResolvedContext,
   cleanupSourceRuntimeArtifacts,
   providerTypeToAgentProvider,
+  resolveBackendRuntimePaths,
   type AgentBackend,
   type BackendHostRuntimeContext,
   type PostInitResult,
 } from '@polo-ai/shared/agent/backend'
-import { getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
+import { getAdminThinkingPolicy, getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
 import { PrivilegedExecutionBroker } from '@polo-ai/server-core/services'
 import { isValidWorkingDirectory } from '../utils/path-validation'
 import {
@@ -243,7 +254,8 @@ import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
 import type { SummarizeCallback } from '@polo-ai/shared/sources'
-import { type ThinkingLevel, DEFAULT_THINKING_LEVEL, normalizeThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
+import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
@@ -253,6 +265,7 @@ import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntr
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
+import { startTurnTiming, type TurnTimingExitKind, type TurnTimingStopReason, type TurnTimingTracker } from './turn-timing'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -1062,6 +1075,19 @@ interface ManagedSession {
   isProcessing: boolean
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
   stopRequested?: boolean
+  /**
+   * POO-439: title generation deferred OFF the send path. sendMessage only
+   * registers the pending generation; the first streamed text of the turn
+   * (or, when the turn never streams text, the turn's end in
+   * onProcessingStopped — or the turn's handoff exit) consumes it — exactly
+   * once per turn — so the title request no longer races the first token
+   * for the model/admission slot. `initialTitle` is the truncated fallback
+   * title sendMessage installed; the generated title is applied only while
+   * the session name still equals it, so a user rename (or a manual
+   * regenerate) is never overridden. Runtime-only, never persisted
+   * (pickSessionFields whitelist).
+   */
+  pendingTitleGeneration?: { userMessage: string; initialTitle: string }
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
@@ -1156,6 +1182,22 @@ interface ManagedSession {
   connectionLocked?: boolean
   // Thinking level for this session ('off', 'think', 'max')
   thinkingLevel?: ThinkingLevel
+  // POO-435: the caller-specified level (app / automation / spawn / explicit
+  // set), kept separately from the effective `thinkingLevel` above. Recorded
+  // only when the current backend policy allows it and persisted (review M1)
+  // so spawn inherits the caller's intent across restarts.
+  thinkingLevelOverride?: ThinkingLevel
+  // POO-435 (review M1): persisted origin of the stored `thinkingLevel` —
+  // 'caller' (override owns it, kept as stored) or 'policy' (produced by the
+  // resolution rules, re-resolved on policy change / agent build). Absent on
+  // records written before this field: those follow the legacy load rules
+  // (only the old default 'medium' is re-resolved; other stored values stay
+  // frozen). Restored in createManagedSession from the on-disk header.
+  thinkingLevelOrigin?: ThinkingLevelOrigin
+  // POO-435: runtime mirror of `thinkingLevelOrigin` (true ⇔ policy-derived).
+  // Recomputed at hydration from the persisted origin — the persisted field
+  // itself stays the source of truth across restarts.
+  thinkingLevelDerivedFromPolicy?: boolean
   // System prompt preset for mini agents ('default' | 'mini')
   systemPromptPreset?: 'default' | 'mini' | string
   // Role/type of the last message (for badge display without loading messages)
@@ -1772,10 +1814,38 @@ export function createManagedSession(
     // TODO: Remove legacy 'think' normalization after old persisted session
     // headers have realistically aged out across upgrades.
     const normalizedThinkingLevel = normalizeThinkingLevel(sourceFields.thinkingLevel)
+    // POO-435 (review M1): a persisted origin stamps the stored level as
+    // caller-owned ('caller') or rule/policy-derived ('policy'). Records
+    // written before the field existed have neither origin nor override.
+    const origin = sourceFields.thinkingLevelOrigin
+    const hasOrigin = origin === 'caller' || origin === 'policy'
     if (normalizedThinkingLevel) {
-      sourceFields.thinkingLevel = normalizedThinkingLevel
+      // 'medium' was the pre-2026-12 built-in default and no UI could ever
+      // set it deliberately (POL-48 removed the picker), so a stored
+      // 'medium' WITHOUT an origin/override counts as "unspecified" — drop
+      // it here and let the first agent build re-resolve under the current
+      // rules (built-in 'max', or the backend policy levels). A 'medium'
+      // stamped origin:'policy' is a LIVE policy value and is kept. Any
+      // other stored level with an origin is kept exactly as persisted
+      // (caller origin: frozen; policy origin: re-resolved on policy change
+      // / agent build); legacy levels without an origin keep the old
+      // behavior (kept frozen, only 'medium' re-resolves).
+      const hasOverride = 'thinkingLevelOverride' in sourceFields
+        && sourceFields.thinkingLevelOverride !== undefined
+      if (!hasOrigin && !hasOverride && isLegacyDefaultThinkingLevel(normalizedThinkingLevel)) {
+        delete sourceFields.thinkingLevel
+      } else {
+        sourceFields.thinkingLevel = normalizedThinkingLevel
+        if (hasOrigin) {
+          sourceFields.thinkingLevelDerivedFromPolicy = origin === 'policy'
+        }
+      }
     } else {
+      // Invalid stored level: drop it (and any stale origin/override) so the
+      // agent build re-resolves under the current rules.
       delete sourceFields.thinkingLevel
+      delete sourceFields.thinkingLevelOrigin
+      delete sourceFields.thinkingLevelOverride
     }
   }
 
@@ -2334,7 +2404,10 @@ export class SessionManager implements ISessionManager {
       model: request.model ?? managed.model,
       enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
       permissionMode: request.permissionMode ?? managed.permissionMode,
-      thinkingLevel: request.thinkingLevel ?? managed.thinkingLevel,
+      // POO-435: the child's CALLER level is the explicit request level, or
+      // the parent's caller override — never the parent's effective level,
+      // which may be a policy-derived value the child must re-resolve itself.
+      thinkingLevel: request.thinkingLevel ?? managed.thinkingLevelOverride,
       labels: request.labels ?? managed.labels,
       workingDirectory: request.workingDirectory,
       hidden: managed.hidden,
@@ -2763,6 +2836,26 @@ export class SessionManager implements ISessionManager {
     return context
   }
 
+  /**
+   * POO-437: the billing journal scope a turn's admission would ride — the
+   * same resolution `assistantBillingFor` performs below, without the
+   * CLI-authority assertions and NEVER throwing (the timing record must not
+   * break or throw the send). `undefined` means the turn's exit cannot
+   * attribute an admission protocol and (for an admin-managed connection)
+   * produces no record at all.
+   */
+  private assistantBillingScopeFor(managed: ManagedSession, connection: { slug: string; managedBy?: 'admin' } | null | undefined): AssistantBillingJournalScope | undefined {
+    if (this.cliAuthority?.desktopManaged) return undefined
+    if (connection?.managedBy !== 'admin') return undefined
+    try {
+      const original = this.managedTrustedScope(managed), adminOrigin = getAdminUrl()
+      if (!original || !adminOrigin || isRuntimeOfflineReadOnly()) return undefined
+      return { subjectKind: 'polo_assistant', adminOrigin, accountId: original.accountId, productSpaceId: original.productSpaceId }
+    } catch {
+      return undefined
+    }
+  }
+
   private assistantBillingFor(managed: ManagedSession, connection: { slug: string; managedBy?: 'admin' } | null | undefined) {
     if (this.cliAuthority?.desktopManaged) {
       this.assertCliSessionOwned(managed.id)
@@ -2770,14 +2863,20 @@ export class SessionManager implements ISessionManager {
       return undefined // The verified desktop proxy owns every HTTP billing attempt.
     }
     if (connection?.managedBy !== 'admin') return undefined
+    // POO-437 re-review: the CONSTRUCTION-time scope must stay fail-closed —
+    // building the agent without billing hooks (scope unavailable / offline
+    // read-only / a managedTrustedScope error) would let the local proxy skip
+    // admission entirely. The never-throwing `assistantBillingScopeFor` is
+    // only for the timing tracker's protocol attribution, never here.
     const original = this.managedTrustedScope(managed), adminOrigin = getAdminUrl()
     if (!original || !adminOrigin || isRuntimeOfflineReadOnly()) throw new Error('Trusted assistant billing scope is unavailable')
+    const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', adminOrigin, accountId: original.accountId, productSpaceId: original.productSpaceId }
     const fence = getRuntimeFenceGeneration(), accountGeneration = getTrustedAccountGeneration()
-    return createAssistantBillingHooks({ subjectKind: 'polo_assistant', adminOrigin, accountId: original.accountId, productSpaceId: original.productSpaceId }, () => {
+    return createAssistantBillingHooks(scope, () => {
       const current = this.managedTrustedScope(managed)
-      return !!current && current.accountId === original.accountId && current.productSpaceId === original.productSpaceId
+      return !!current && current.accountId === scope.accountId && current.productSpaceId === scope.productSpaceId
         && getRuntimeFenceGeneration() === fence && getTrustedAccountGeneration() === accountGeneration
-        && getAdminUrl() === adminOrigin && !isRuntimeOfflineReadOnly()
+        && getAdminUrl() === scope.adminOrigin && !isRuntimeOfflineReadOnly()
         && getLlmConnection(connection.slug)?.managedBy === 'admin'
         && this.sessions.get(managed.id) === managed
     }, this.sessionBillingRuns(managed))
@@ -2918,6 +3017,12 @@ export class SessionManager implements ISessionManager {
   // Delta batching for performance - reduces IPC events from 50+/sec to ~20/sec
   private pendingDeltas: Map<string, PendingDelta> = new Map()
   private deltaFlushTimers: Map<string, NodeJS.Timeout> = new Map()
+  /**
+   * POO-439: last delta turnId seen per session — the leading-edge key that
+   * lets a turn's FIRST segment flush immediately (see queueDelta).
+   * Runtime-only.
+   */
+  private lastDeltaTurnIds: Map<string, string | undefined> = new Map()
   // Config watchers for live updates (sources, etc.) - one per workspace
   private configWatchers: Map<string, ConfigWatcher> = new Map()
   // Automation systems for workspace event automations - one per workspace (includes scheduler, diffing, and handlers)
@@ -5794,13 +5899,14 @@ export class SessionManager implements ISessionManager {
       ?? globalDefaults.workspaceDefaults.permissionMode
 
     const userDefaultWorkingDir = wsConfig?.defaults?.workingDirectory || undefined
-    // Resolve thinking level with caller-first precedence, matching permissionMode above:
-    //   caller override → workspace default → global default.
-    // normalizeThinkingLevel() tolerates undefined/unknown inputs.
-    const defaultThinkingLevel =
-      normalizeThinkingLevel(options?.thinkingLevel)
-      ?? normalizeThinkingLevel(wsConfig?.defaults?.thinkingLevel)
-      ?? getDefaultThinkingLevel()
+    // POO-435: the caller's explicit level is carried as an override; the
+    // effective level is resolved against the backend thinking policy at the
+    // moment the session's model is known (see createManagedSession call
+    // below). Workspace/global defaults no longer participate in session
+    // resolution — the built-in default ('max') applies when there is no
+    // caller level and no policy. normalizeThinkingLevel() tolerates
+    // undefined/unknown inputs.
+    const callerThinkingLevelOverride = normalizeThinkingLevel(options?.thinkingLevel)
     // Get default model from workspace config (used when no session-specific model is set)
     const defaultModel = wsConfig?.defaults?.model
     // Get default enabled sources from workspace config
@@ -6329,6 +6435,24 @@ export class SessionManager implements ISessionManager {
 
     const isBranch = !!validatedBranch
 
+    // POO-435: resolve the effective level against the backend policy now
+    // that the session's concrete model id is known. A caller override that
+    // the policy does not allow silently falls through to the policy levels
+    // (the app SDK and automations enforce their own explicit failure paths).
+    const effectiveThinkingLevel = resolveEffectiveThinkingLevel({
+      modelId: resolvedModel,
+      callerLevel: callerThinkingLevelOverride,
+      policy: getAdminThinkingPolicy(),
+    })
+
+    // Review L2: record the caller override only when the current policy
+    // allows it — otherwise the session would be marked caller-owned
+    // (frozen on future policy changes) even though its effective level is
+    // the policy's choice.
+    const creationPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    const overrideAllowed = callerThinkingLevelOverride !== undefined
+      && (!creationPolicy || isCallerLevelAllowed(creationPolicy, callerThinkingLevelOverride))
+
     const managed = createManagedSession(storedSession, workspace, {
       permissionMode: defaultPermissionMode,
       workingDirectory: resolvedWorkingDir,
@@ -6337,7 +6461,13 @@ export class SessionManager implements ISessionManager {
       productSpaceId: trustedScope?.productSpaceId,
       accountId: trustedScope?.accountId,
       projectId: effectiveProjectId,
-      thinkingLevel: defaultThinkingLevel,
+      thinkingLevel: effectiveThinkingLevel,
+      thinkingLevelOverride: overrideAllowed ? callerThinkingLevelOverride : undefined,
+      // Levels resolved here follow the policy/rules and may be re-resolved
+      // when the policy changes or a new agent is built. The persisted origin
+      // (review M1) keeps that distinction alive across restarts.
+      thinkingLevelDerivedFromPolicy: !overrideAllowed,
+      thinkingLevelOrigin: overrideAllowed ? 'caller' : 'policy',
       systemPromptPreset: options?.systemPromptPreset,
       enabledSourceSlugs: defaultEnabledSourceSlugs,
       branchFromMessageId: validatedBranch?.sourceMessageId,
@@ -7517,11 +7647,14 @@ export class SessionManager implements ISessionManager {
               const supportsImages = typeof model.supportsImages === 'boolean'
                 ? model.supportsImages
                 : perModelImageInputOverride(connection, model.id)
-              if (model.contextWindow || supportsImages !== undefined) {
+              // POO-435: keep the explicit per-model thinking family in the
+              // in-place refresh so it reaches the same Pi model defs as init.
+              if (model.contextWindow || supportsImages !== undefined || model.thinkingFamily !== undefined) {
                 return {
                   id: model.id,
                   ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
                   ...(supportsImages !== undefined ? { supportsImages } : {}),
+                  ...(model.thinkingFamily !== undefined ? { thinkingFamily: model.thinkingFamily } : {}),
                 }
               }
               return model.id
@@ -7557,6 +7690,179 @@ export class SessionManager implements ISessionManager {
       } catch (error) {
         sessionLog.warn(`refreshConnectionRuntime failed for ${managed.id}: ${error instanceof Error ? error.message : error}`)
       }
+    }
+  }
+
+  /**
+   * POO-438: pre-spawn ONE managed-desktop assistant subprocess so the first
+   * send of a new conversation can adopt it instead of paying the cold
+   * process start. Best-effort by contract: no session exists yet, so the
+   * spec is built by the SAME construction code a real session's spawn uses
+   * (buildPiSubprocessEnvironment + the shared env-override helper) for a
+   * placeholder session in the caller's workspace; only session-specific
+   * entries differ, and those are fingerprint-excluded. Anything that differs
+   * at send time — another project, another connection, a user (non-managed)
+   * custom endpoint, Bedrock AWS env, an unauthorized spawn shape — simply
+   * fails the fingerprint match and takes the normal spawn path. An existing
+   * warm child for the SAME spec is kept (no kill/respawn churn on repeated
+   * mounts); the pool's TTL and app-quit dispose own its lifetime.
+   *
+   * POO-438 final arbitration: NO silent bail-out. Every rejection — and the
+   * reuse path — names itself in the server log, so a "never prewarmed"
+   * acceptance observation can always be attributed to a gate.
+   */
+  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null): void {
+    const spec = this.buildManagedDesktopWarmSpawnSpec(callerWorkspaceId)
+    if (!spec) return
+    // Keep the current warm child when it already matches — repeated mounts
+    // of the new-conversation page must not recycle a healthy subprocess.
+    if (hasWarmPiSubprocess(spec)) {
+      sessionLog.info('Managed-desktop assistant subprocess already warm; keeping it')
+      return
+    }
+    const child = prewarmPiSubprocess(spec)
+    // Log by return value: a failed (or refused) spawn is not "Prewarmed".
+    if (!child) {
+      sessionLog.warn('Managed-desktop assistant subprocess prewarm failed; next send spawns cold')
+      return
+    }
+    sessionLog.info('Prewarmed managed-desktop assistant subprocess')
+  }
+
+  /**
+   * POO-438: the per-session env overrides EVERY managed desktop Pi session
+   * carries (constructAgentUnlocked) — and the ONE source the POO-438 warm
+   * spec builder uses for its placeholder session, so the warm env and a
+   * real session env can never drift again (the review HIGH: the first warm
+   * implementation hand-wrote the shape and missed
+   * POLO_AI_WORKSPACE_PATH / ANTHROPIC_DEFAULT_HAIKU_MODEL, which every real
+   * session carries, so no warm child was ever adoptable).
+   * `POLO_AI_SESSION_DIR` is the only session-ID-derived entry; the pool's
+   * fingerprint excludes exactly that key and the init handshake re-binds the
+   * adopted child.
+   */
+  private buildManagedSessionEnvOverrides(args: {
+    workspaceRootPath: string
+    sessionDir?: string
+    miniModel?: string
+  }): Record<string, string> {
+    return {
+      POLO_AI_WORKSPACE_PATH: args.workspaceRootPath,
+      ...(args.sessionDir ? { POLO_AI_SESSION_DIR: args.sessionDir } : {}),
+      // Pass mini model to SDK subprocess so built-in tools like WebFetch
+      // use the correct model for summarization (instead of hardcoded Haiku)
+      ...(args.miniModel ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: args.miniModel } : {}),
+    }
+  }
+
+  /**
+   * POO-438: the spawn spec a managed-desktop Pi session in `workspaceRoot`
+   * would produce, minus the session-specific entries. Built with the REAL
+   * env constructor (buildPiSubprocessEnvironment) and the shared
+   * env-override helper — never a hand-written warm-only shape. Session dir
+   * is deliberately absent (fingerprint-excluded on both sides; the init
+   * handshake re-binds the adopted child), and AWS env is empty (Bedrock
+   * sessions are excluded below AND would mismatch through
+   * AWS_BEDROCK_FORCE_HTTP1 anyway).
+   *
+   * POO-438 final arbitration: the PRODUCTION managed connection IS a
+   * custom-endpoint wire shape (pi_compat + gateway openai-completions,
+   * managedBy 'admin') — so "has customEndpoint" is NOT a user-endpoint
+   * signal here and must not exclude; `managedBy === 'admin'` already is.
+   * Every null return NAMES its gate in the log (no silent skips).
+   */
+  private buildManagedDesktopWarmSpawnSpec(callerWorkspaceId?: string | null): WarmPiSpawnSpec | null {
+    if (!_platform) {
+      sessionLog.warn('Prewarm skipped: platform services unavailable')
+      return null
+    }
+    try {
+      // The workspace the new-conversation page belongs to — resolved from
+      // the caller's Main-owned Workspace binding (never a renderer-supplied
+      // payload). Unresolvable → no prewarm; the send spawns cold.
+      const workspace = callerWorkspaceId
+        ? this.getRuntimeWorkspaces().find(candidate => candidate.id === callerWorkspaceId)
+        : undefined
+      if (!workspace) {
+        sessionLog.warn('Prewarm skipped: caller workspace not found')
+        return null
+      }
+      // The connection a NEW session in this workspace resolves to: session
+      // connection (none yet) → workspace default → global default — the
+      // same resolution order resolveBackendContext applies at send time.
+      const workspaceConfig = loadWorkspaceConfig(workspace.rootPath)
+      const context = resolveBackendContext({ workspaceDefaultConnectionSlug: workspaceConfig?.defaults?.defaultLlmConnection })
+      const connection = context.connection
+      // Managed-desktop shape only (Plan decision): admin-managed connection
+      // (a USER custom endpoint has no managedBy and is excluded here — the
+      // managed gateway connection's own customEndpoint passes, final
+      // arbitration), Pi backend, no Bedrock (AWS env). Every excluded shape
+      // would also fail the fingerprint at claim time — this only avoids
+      // wasting the slot on a child nothing can adopt.
+      if (!connection) {
+        sessionLog.warn('Prewarm skipped: no default connection resolved')
+        return null
+      }
+      if (connection.managedBy !== 'admin') {
+        sessionLog.warn('Prewarm skipped: connection not admin-managed')
+        return null
+      }
+      if (context.provider !== 'pi') {
+        sessionLog.warn('Prewarm skipped: backend provider is not pi')
+        return null
+      }
+      if (connection.piAuthProvider === 'amazon-bedrock') {
+        sessionLog.warn('Prewarm skipped: Bedrock provider (AWS env never matches a warm child)')
+        return null
+      }
+      const miniModel = getMiniModel(connection) ?? connection.defaultModel
+      const resolvedPaths = resolveBackendRuntimePaths(buildBackendHostRuntimeContext())
+      const piServerPath = resolvedPaths.piServerPath
+      if (!piServerPath) {
+        sessionLog.warn('Prewarm skipped: pi server runtime path unavailable')
+        return null
+      }
+      // The resolver guarantees nodeRuntimePath (host override → bundled bun
+      // → current executable) — no caller-side fallback.
+      const nodePath = resolvedPaths.nodeRuntimePath
+      // Same arg shape as PiAgent.spawnSubprocess: the entry path, with the
+      // network interceptor preloaded when the runtime carries a bundle.
+      const args = [piServerPath]
+      if (resolvedPaths.interceptorBundlePath) {
+        args.unshift('--require', resolvedPaths.interceptorBundlePath)
+      }
+      const debug = process.argv.includes('--debug') || process.env.POLO_AI_DEBUG === '1'
+      const env = buildPiSubprocessEnvironment({
+        invocationScoped: false,
+        // SAME per-session overrides a real session carries (project path +
+        // mini model), built by the shared helper. Managed desktop strips
+        // inherited ANTHROPIC_*/OPENAI_* so the subprocess routes exclusively
+        // through the invocation credential proxy — identical to the send-time
+        // shape (an admin-managed connection spawns with managedBilling).
+        envOverrides: this.buildManagedSessionEnvOverrides({
+          workspaceRootPath: workspace.rootPath,
+          miniModel,
+        }),
+        awsEnv: {},
+        debug,
+        stripCredentialEnv: true,
+      })
+      return {
+        nodePath,
+        args,
+        // Bun auto-loads .env*/bunfig.toml from the STARTUP cwd — the warm
+        // child must start where a cold spawn of this project would (and the
+        // fingerprint compares it with the session's spawn cwd).
+        cwd: workspace.rootPath,
+        env,
+        profile: WARM_PI_PROFILE_MANAGED_DESKTOP,
+      }
+    } catch {
+      // Unresolvable runtime paths / unreadable workspace config — no
+      // prewarm; sends take the cold path. The error itself is never logged:
+      // its message may carry filesystem paths.
+      sessionLog.warn('Prewarm skipped: spawn spec construction failed')
+      return null
     }
   }
 
@@ -7707,15 +8013,16 @@ export class SessionManager implements ISessionManager {
         await managed.mcpPool.sync(mcpServers) // Ensure pool has tools before SDK connects
       }
 
-      // Per-session env overrides
+      // Per-session env overrides — built by the ONE shared helper the POO-438
+      // warm spawn spec also uses (single source of truth; the first warm
+      // implementation hand-wrote this shape, missed two keys, and no warm
+      // child was ever adoptable).
       const miniModel = connection ? (getMiniModel(connection) ?? connection.defaultModel) : undefined
-      const envOverrides: Record<string, string> = {
-        POLO_AI_WORKSPACE_PATH: managed.workspace.rootPath,
-        POLO_AI_SESSION_DIR: sessionDirForMetadata,
-        // Pass mini model to SDK subprocess so built-in tools like WebFetch
-        // use the correct model for summarization (instead of hardcoded Haiku)
-        ...(miniModel ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: miniModel } : {}),
-      }
+      const envOverrides = this.buildManagedSessionEnvOverrides({
+        workspaceRootPath: managed.workspace.rootPath,
+        sessionDir: sessionDirForMetadata,
+        miniModel,
+      })
       managed.envOverrides = envOverrides
 
       // ============================================================
@@ -7880,6 +8187,14 @@ export class SessionManager implements ISessionManager {
           this.cliAuthority!.assertConnection(backendContext.connection)
         }) : undefined,
         managedBilling: this.assistantBillingFor(managed, backendContext.connection),
+        // POO-438: THIS is the interactive managed-desktop spawn — the only
+        // construction site authorized to adopt the prewarmed assistant
+        // subprocess. The temporary title agents (refreshTitle/generateTitle),
+        // the remote-transfer summary automation and app-SDK sessions never
+        // pass this flag, and PiAgent never infers it from managedBilling.
+        // CLI one-shot (cliAuthority) never adopts either: its subprocesses
+        // run in another process from this pool.
+        mayAdoptWarmPiSubprocess: !this.cliAuthority,
         canonicalSkills: {
           allowLocalSkills: this.guardManagedCallback(managed, 'backend.canonicalSkills.allowLocalSkills', async () => {
             if (this.isOwnedCliSession(managed)) return !this.cliAuthority?.desktopManaged
@@ -7984,7 +8299,11 @@ export class SessionManager implements ISessionManager {
         // project session that is the project store, never the legacy root.
         sessionDir: sessionDirForMetadata,
         miniModel,
-        thinkingLevel: managed.thinkingLevel,
+        // POO-435: caller-owned levels and legacy persisted levels (anything
+        // not produced by the resolution rules) are kept as stored; levels
+        // that came from the rules/policy are re-resolved here so a policy
+        // synced after session creation applies from this agent's first turn.
+        thinkingLevel: this.resolveSessionThinkingLevelForAgent(managed, backendContext.resolvedModel),
         session: sessionConfig,
         onSdkSessionIdUpdate,
         onSdkSessionIdCleared,
@@ -8640,6 +8959,10 @@ export class SessionManager implements ISessionManager {
             sessionLog.info(`Interrupting for plan submission in session ${managed.id}`)
             managed.agent.interruptForHandoff(AbortReason.PlanSubmitted)
             this.setProcessing(managed, false)
+            // POO-439: a first turn that ends in a plan handoff ends the turn
+            // without onProcessingStopped — consume the pending title here
+            // (exactly once; no-op when the turn already streamed text).
+            this.consumePendingTitleGeneration(managed)
             // POO-134 F2: a plan review is part of the Goal run, not a
             // failure — the goal stays running and the plan approval resumes
             // the turn. Mark it so the goal's non-complete turn-end hook does
@@ -8706,6 +9029,10 @@ export class SessionManager implements ISessionManager {
           sessionLog.info(`Interrupting for auth request in session ${managed.id}`)
           managed.agent.interruptForHandoff(AbortReason.AuthRequest)
           this.setProcessing(managed, false)
+          // POO-439: a first turn that ends in an authorization handoff ends
+          // the turn without onProcessingStopped — consume the pending title
+          // here (exactly once; no-op when the turn already streamed text).
+          this.consumePendingTitleGeneration(managed)
 
           // POO-134 F2: a pending permission handoff pauses the Goal RIGHT
           // NOW (clock folds immediately — never charges the time the user
@@ -10152,6 +10479,19 @@ export class SessionManager implements ISessionManager {
         const effectiveModel = model ?? wsConfig?.defaults?.model ?? sessionConn?.defaultModel!
         sessionLog.info(`[updateSessionModel] Calling agent.setModel(${effectiveModel}) [agent exists=${!!managed.agent}, connectionLocked=${managed.connectionLocked}]`)
         managed.agent.setModel(effectiveModel)
+        // POO-435: the model changed, so the policy's per-model level may
+        // differ. Sessions with a valid caller override keep their resolved
+        // level; everyone else re-resolves against the new model (and the
+        // current policy) and pushes the change into the live agent.
+        const previousThinkingLevel = managed.thinkingLevel
+        const nextThinkingLevel = this.resolveSessionThinkingLevel(managed, effectiveModel)
+        if (nextThinkingLevel !== previousThinkingLevel) {
+          managed.agent.setThinkingLevel(nextThinkingLevel)
+          sessionLog.info(`[updateSessionModel] Thinking level re-resolved ${previousThinkingLevel ?? 'unset'} → ${nextThinkingLevel} for model ${effectiveModel}`)
+        }
+        // Review L2: the recompute (and its persisted origin) must survive a
+        // restart — persist the session alongside the model change.
+        this.persistSession(managed)
       } else {
         sessionLog.info(`[updateSessionModel] No agent yet, model will apply on next agent creation`)
       }
@@ -10608,6 +10948,7 @@ export class SessionManager implements ISessionManager {
       this.deltaFlushTimers.delete(sessionId)
     }
     this.pendingDeltas.delete(sessionId)
+    this.lastDeltaTurnIds.delete(sessionId)
     this.clearAdminRememberApprovalsForSession(sessionId)
     this.clearPendingPermissionRequestsForSession(sessionId)
     // Pending question dies with the session (memory only — disk is about to be removed)
@@ -11633,9 +11974,18 @@ export class SessionManager implements ISessionManager {
               title: initialTitle,
             }, managed.workspace.id)
 
-            // Generate AI title asynchronously using agent's SDK
-            // (waits briefly for agent creation if needed)
-            this.generateTitle(managed, message)
+            // POO-439: register the AI title as PENDING instead of firing it
+            // here. Firing at send time raced the first token for the model
+            // and the billing admission slot, slowing down first paint. The
+            // pending generation is consumed once per turn — at the turn's
+            // first streamed text, at the turn's end when no text ever
+            // arrived, or at the turn's handoff exit (see
+            // consumePendingTitleGeneration). The truncated initial title
+            // above is recorded so the generated title is applied ONLY while
+            // the session name still equals it — a user rename (or a manual
+            // regenerate) in the window before the AI title lands is never
+            // overridden — and it remains the fallback if generation fails.
+            managed.pendingTitleGeneration = { userMessage: message, initialTitle }
           }
         }
 
@@ -11821,6 +12171,24 @@ export class SessionManager implements ISessionManager {
     // Start perf span for entire sendMessage flow
     const sendSpan = perf.span('session.sendMessage', { sessionId })
 
+    // POO-437: one timing record per turn, emitted EXACTLY ONCE by the single
+    // exit at the bottom of this send (the outer `finally` below) with
+    // durations and enums only. Only an interactive desktop send is part of
+    // the sample: automation, headless CLI runs, internal continuations and
+    // goal multi-step runs ride the same send path but would pollute the
+    // "点发送到首字" population and burn the hourly budget. Gating on the
+    // reporting switch, the local diag write and the upload queue all live in
+    // the shared `recordTurnTiming`; `undefined` here simply means a runtime
+    // with no declared client identity or a non-desktop invocation source,
+    // which records nothing.
+    const turnTiming = invocationSource === 'desktop' ? startTurnTiming(sessionId, myGeneration) : undefined
+    // The exit classification each path resolves to; the outer finally turns
+    // it into the turn's ONE record. Defaults to 'error' so an unforeseen
+    // path can never silently skip the record.
+    let turnTimingExit: TurnTimingExitKind = 'error'
+    let turnTimingExitAt: number | undefined
+    let turnTimingStopReason: TurnTimingStopReason | undefined
+
     // R31-5: the lifecycle state machine spans from the transition to
     // processing through ACTUAL agent/chat start — every post-confirm/
     // pre-chat failure clears this generation's processing state and
@@ -11883,17 +12251,25 @@ export class SessionManager implements ISessionManager {
         // class) or whose runtime is dead, so the getOrCreateAgent below
         // rebuilds it fresh from the session's current connection.
         await this.recoverAgentAfterTurnFailure(managed)
+        // POO-437: whether THIS send must spawn a fresh agent runtime — the
+        // `newSession` flag of the turn's timing record (and the reason its
+        // agent-ready phase is not definitionally 0).
+        const hadAgent = managed.agent != null
         resolvedAgent = await this.getOrCreateAgent(managed)
+        turnTiming?.noteNewSession(resolvedAgent !== null && !hadAgent)
       })
       if (resolvedAgent === null) {
         // The turn converges silently as deleted (the user message was
         // already persisted/broadcast in the section; the delete's cleanup —
         // queued behind this section — owns the storage removal).
         sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted before agent start`)
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         return
       }
       agent = resolvedAgent
       sendSpan.mark('agent.ready')
+      turnTiming?.markAgentReady()
 
       // GENERATION BINDING: a freshly created
       // agent must carry the CURRENT turn's generation (the bump happened at
@@ -12056,6 +12432,8 @@ export class SessionManager implements ISessionManager {
     if (!turnAlive) {
       sendSpan.mark('turn.converged-deleted')
       sessionLog.info(`sendMessage: turn for session ${sessionId} converged as deleted/stopped before chat start`)
+      turnTimingExit = 'aborted'
+      turnTimingExitAt = performance.now()
       await this.disposeManagedAgentRuntime(managed, 'session deleted or stopped before chat start')
       return
     }
@@ -12169,6 +12547,20 @@ export class SessionManager implements ISessionManager {
       }
 
       sendSpan.mark('chat.starting')
+      // POO-437: the chat-start boundary, the turn's model family source, and
+      // whether the connection rides the admin-managed admission chain — the
+      // same notion `assistantBillingFor` uses (a desktop-managed CLI proxy
+      // owns its own billing, so it reads as `none` here).
+      turnTiming?.markChatStarting()
+      turnTiming?.noteAdminManagedConnection(
+        !this.cliAuthority?.desktopManaged && messageBackendContext.connection?.managedBy === 'admin',
+      )
+      // POO-437: the billing scope this turn's admission would ride — the
+      // same resolution `assistantBillingFor` performs, resolved to a value
+      // the exit reads through `readAssistantBillingProtocol`. A turn that
+      // rides the chain without a resolvable scope produces no record.
+      turnTiming?.noteBillingScope(this.assistantBillingScopeFor(managed, messageBackendContext.connection))
+      turnTiming?.noteModel(messageBackendContext.resolvedModel)
       if (this.cliAuthority) { this.assertCliSessionOwned(managed.id); this.cliAuthority.assertConnection(messageBackendContext.connection) }
       const cliTurnOwnerToken = managed.runtimeOwnerToken
       cliChatOwnerToken = cliTurnOwnerToken
@@ -12217,9 +12609,48 @@ export class SessionManager implements ISessionManager {
       // goal_update tool_results against THIS snapshot, never against mutable
       // current state (a stale report cannot ride a newer turn).
       const goalTurnBinding = managed.goalRuntime?.turn
+      // POO-437: the debug-only perf span records the first text once (the
+      // mark call appends; every delta must not flood the marks array).
+      let firstTextMarked = false
+      // POO-437: pi's turn-level stop reason, derived from the event stream —
+      // the raw `stopReason` stays inside the backend adapter, but the
+      // boundary it names is observable here: a `tool_start` follows an
+      // assistant message that ended to call tools (pi: toolUse); a final
+      // (non-intermediate) `text_complete` is the loop's ending response
+      // (pi: stop/end_turn). A turn that completes right after a tool
+      // boundary (step/limit cutoff) reports `tool_use`, not a hard-written
+      // `end_turn`.
+      let piEndedOnToolUse = false
 
       for await (const event of chatIterator) {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
+        // POO-437: the first-activity/first-text marks, the step count (one
+        // `pi_turn_anchor` per assistant step), the surfaced model/HTTP
+        // failures and the stop-reason derivation. The FIRST
+        // `thinking_activity:start` of the turn (POO-436's content-free
+        // thinking-progress event, observed here in the main process before
+        // processEvent forwards it to the renderer) is the earliest activity:
+        // it marks first-activity through `markFirstActivity`, whose `??=`
+        // keeps exactly-once semantics per turn (later stretches cannot move
+        // the boundary). A turn with no thinking gets the mark folded into
+        // the first text by `markFirstText` itself.
+        if (event.type === 'text_delta') {
+          if (!firstTextMarked) {
+            firstTextMarked = true
+            sendSpan.mark('chat.first_text')
+          }
+          turnTiming?.markFirstText()
+        } else if (event.type === 'thinking_activity') {
+          if (event.phase === 'start') turnTiming?.markFirstActivity()
+        } else if (event.type === 'pi_turn_anchor') {
+          turnTiming?.noteStep()
+        } else if (event.type === 'error' || event.type === 'typed_error') {
+          turnTiming?.noteHttpError()
+        } else if (event.type === 'text_complete') {
+          piEndedOnToolUse = event.isIntermediate === true
+        } else if (event.type === 'tool_start') {
+          piEndedOnToolUse = true
+        }
         // Log events (skip noisy text_delta)
         if (event.type !== 'text_delta') {
           if (event.type === 'tool_start') {
@@ -12297,6 +12728,10 @@ export class SessionManager implements ISessionManager {
             sessionLog.info('Chat completed but auth retry is in progress, skipping normal completion handling')
             sendSpan.mark('chat.complete.auth_retry_pending')
             sendSpan.end()
+            // POO-437: the attempt itself failed (the retry is a NEW turn
+            // with its own record); classify this one honestly.
+            turnTimingExit = 'error'
+            turnTimingExitAt = performance.now()
             return  // Exit function - retry will handle completion
           }
 
@@ -12307,6 +12742,8 @@ export class SessionManager implements ISessionManager {
             sessionLog.info('Chat completed after explicit handoff/stop; skipping normal completion handling')
             sendSpan.mark('chat.complete.already_stopped')
             sendSpan.end()
+            turnTimingExit = 'aborted'
+            turnTimingExitAt = performance.now()
             return
           }
 
@@ -12375,6 +12812,17 @@ export class SessionManager implements ISessionManager {
           }
 
           sendSpan.mark('chat.complete')
+          // POO-437: the turn's terminal exit — the ONE record is emitted by
+          // the single exit at the bottom of the send. The stop reason is
+          // pi's, derived from the event stream (a loop that ended right
+          // after a tool boundary is `tool_use`, not a hard-written
+          // end_turn); a stop request that landed before the loop drained
+          // labels the turn `aborted` regardless of the complete event.
+          turnTimingExit = managed.stopRequested ? 'aborted' : 'complete'
+          turnTimingExitAt = performance.now()
+          if (turnTimingExit === 'complete') {
+            turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
+          }
           // POO-134 ICR-4: settle a DEFERRED candidate verification HERE — the
           // SDK turn has finished (no residual own-task execution) while
           // isProcessing is still true and the execution/admission lease is
@@ -12417,11 +12865,21 @@ export class SessionManager implements ISessionManager {
         sessionLog.info('Chat loop exited after explicit handoff/stop')
         sendSpan.mark('chat.exit.already_stopped')
         sendSpan.end()
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
       } else if (managed.stopRequested) {
         sessionLog.info('Chat loop completed after stop request - events drained successfully')
+        // POO-437: the user stopped this turn — it ends `aborted`, never a
+        // completion with a substituted first-text time.
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         this.onProcessingStopped(sessionId, 'interrupted')
       } else {
         sessionLog.info('Chat loop exited unexpectedly')
+        // POO-437: the generator died without a complete while the lease was
+        // still ours — an abnormal end.
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         // ICR-4 fallback: the generator ended without a complete event while
         // the lease is still ours — settle a pending candidate here too, before
         // the finally releases the lease. The same preconditions apply; an
@@ -12443,7 +12901,14 @@ export class SessionManager implements ISessionManager {
         }
       }
     } catch (error) {
-      if (this.cliAuthority && (error instanceof Error && error.message === 'CLI_EXECUTION_GENERATION_REVOKED' || managed.runtimeOwnerToken !== cliChatOwnerToken || this.sessions.get(managed.id) !== managed || managed.processingGeneration !== myGeneration || !this.isOwnedCliSession(managed))) return
+      if (this.cliAuthority && (error instanceof Error && error.message === 'CLI_EXECUTION_GENERATION_REVOKED' || managed.runtimeOwnerToken !== cliChatOwnerToken || this.sessions.get(managed.id) !== managed || managed.processingGeneration !== myGeneration || !this.isOwnedCliSession(managed))) {
+        // POO-437: the silent convergence for a revoked/superseded turn still
+        // ends the tracker's turn — as an abort (the superseding turn carries
+        // its own record).
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
+        return
+      }
       // Check if this is an abort error (expected when interrupted)
       const isAbortError = error instanceof Error && (
         error.name === 'AbortError' ||
@@ -12459,6 +12924,8 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.aborted')
         sendSpan.setMetadata('abort_reason', reason || 'unknown')
         sendSpan.end()
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
 
         // UI handoff paths (plan submission, auth request) handle their own cleanup
         // by setting isProcessing = false directly. All other abort reasons route
@@ -12477,6 +12944,8 @@ export class SessionManager implements ISessionManager {
         sendSpan.mark('chat.error')
         sendSpan.setMetadata('error', error instanceof Error ? error.message : String(error))
         sendSpan.end()
+        turnTimingExit = 'error'
+        turnTimingExitAt = performance.now()
         this.sendEvent({
           type: 'error',
           sessionId,
@@ -12500,6 +12969,8 @@ export class SessionManager implements ISessionManager {
         sessionLog.info('Finally block cleanup - unexpected exit')
         sendSpan.mark('chat.unexpected_exit')
         sendSpan.end()
+        turnTimingExit = 'aborted'
+        turnTimingExitAt = performance.now()
         this.onProcessingStopped(sessionId, 'interrupted')
       }
       if (taskWakeMessage && this.sessions.get(sessionId) === managed) await this.flushSession(managed.id)
@@ -12512,6 +12983,8 @@ export class SessionManager implements ISessionManager {
       releaseAssistantStartExecutionVersion(sessionId, ownedStartVersion)
       sendSpan.mark('agent.error')
       sendSpan.end()
+      turnTimingExit = 'error'
+      turnTimingExitAt = performance.now()
       if (managed.processingGeneration === myGeneration) {
         sessionLog.error('Error during pre-agent send bootstrap:', error)
         if (this.cliAuthority) this.sendEvent({ type: 'error', sessionId, error: error instanceof Error ? error.message : 'Agent bootstrap failed' }, managed.workspace.id)
@@ -12520,6 +12993,15 @@ export class SessionManager implements ISessionManager {
         sessionLog.warn('Pre-agent send failure superseded by a newer send; releasing owned execution only')
       }
       throw error
+    } finally {
+      // POO-437: the send's SINGLE exit — exactly one record per turn,
+      // whatever path left this function (complete, handoff, stop, error,
+      // generation revoke, converged-as-deleted), and no listener can leak:
+      // the tracker holds no subscription at all (the billing protocol comes
+      // from the billing module's own record). `recordExit` itself is
+      // idempotent per tracker, and the shared identity registry is the
+      // last-resort dedupe.
+      turnTiming?.recordExit(turnTimingExit, { stopReason: turnTimingStopReason, exitAt: turnTimingExitAt })
     }
   }
 
@@ -12998,6 +13480,11 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-439 fallback timing: a turn that never streamed any text still gets
+    // its deferred AI title at the turn's end (no-op when the first-text
+    // trigger already consumed it — consumePendingTitleGeneration is
+    // exactly-once per turn).
+    this.consumePendingTitleGeneration(managed)
     // POO-424: a turn that did not complete normally leaves its in-flight
     // billing runs interrupted — close them so they stop occupying the
     // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
@@ -13795,6 +14282,10 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`Interrupting for question request in session ${managed.id} (${request.requestId})`)
       managed.agent?.interruptForHandoff(AbortReason.QuestionRequested)
       this.setProcessing(managed, false)
+      // POO-439: a first turn that ends in a structured-question handoff ends
+      // the turn without onProcessingStopped — consume the pending title here
+      // (exactly once; no-op when the turn already streamed text).
+      this.consumePendingTitleGeneration(managed)
 
       // POO-134 F2: a structured-question handoff pauses the Goal RIGHT NOW
       // (clock folds immediately). The structured answer below resumes it.
@@ -16703,24 +17194,160 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-435: resolve the session's effective thinking level under the ONE
+   * resolution rule (caller override when the policy allows it → backend
+   * per-model level → backend default → built-in default 'max') and store it
+   * as `managed.thinkingLevel`. Levels resolved WITHOUT a caller override are
+   * marked policy-derived so a later policy sync (or a new agent build) may
+   * re-resolve them; levels with an override are caller-owned.
+   */
+  private resolveSessionThinkingLevel(managed: ManagedSession, modelId?: string, policy?: ThinkingPolicy): ThinkingLevel {
+    // Review R10: an override the CURRENT policy does not allow no longer
+    // owns the level — it is dropped here (same semantics as the denied path
+    // of setSessionThinkingLevel) so the session follows the policy instead
+    // of freezing on a stale caller choice recorded under an earlier policy.
+    const activePolicy = parseThinkingPolicy(policy ?? getAdminThinkingPolicy())
+    if (
+      managed.thinkingLevelOverride !== undefined
+      && activePolicy && !isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+    ) {
+      managed.thinkingLevelOverride = undefined
+    }
+    const level = resolveEffectiveThinkingLevel({
+      modelId: modelId ?? managed.model,
+      callerLevel: managed.thinkingLevelOverride,
+      // Review L3: callers that resolve MANY sessions in one pass (the policy
+      // change loop) pass a pre-read policy so the synchronous config read
+      // happens once, not once per session.
+      policy: policy ?? getAdminThinkingPolicy(),
+    })
+    managed.thinkingLevel = level
+    managed.thinkingLevelDerivedFromPolicy = managed.thinkingLevelOverride === undefined
+    // Review M1: persist the level's origin so a reload restores the same
+    // semantics (caller-owned levels stay; policy-derived ones re-resolve).
+    managed.thinkingLevelOrigin = managed.thinkingLevelOverride !== undefined ? 'caller' : 'policy'
+    return level
+  }
+
+  /**
+   * POO-435: the thinking level handed to a freshly built agent. After
+   * review R10 only a caller override the CURRENT policy still allows, and
+   * legacy persisted levels (stored, not policy-derived, no override), keep
+   * their stored value; everything else — including an override the current
+   * policy no longer allows, which is dropped here — is re-resolved against
+   * the CURRENT policy with the agent's concrete model id, so a policy synced
+   * after session creation still applies.
+   */
+  private resolveSessionThinkingLevelForAgent(managed: ManagedSession, modelId: string): ThinkingLevel {
+    // Review R10: an override the CURRENT policy does not allow must not keep
+    // its stale stored level on agent builds either — only overrides the
+    // policy still allows are caller-owned here; everything else re-resolves
+    // (which also drops the disallowed override and re-marks the origin).
+    const activePolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    const overrideDisallowed = managed.thinkingLevelOverride !== undefined
+      && activePolicy !== undefined && !isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+    const keepStored =
+      (managed.thinkingLevel !== undefined && managed.thinkingLevelOverride !== undefined && !overrideDisallowed)
+      || (managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true && managed.thinkingLevelOverride === undefined)
+    if (keepStored) return managed.thinkingLevel!
+    return this.resolveSessionThinkingLevel(managed, modelId)
+  }
+
+  /**
+   * POO-435: re-resolve sessions after the backend thinking policy changed.
+   * Sessions without a caller override follow the new policy immediately for
+   * sessions that already have an agent (their next turn must not run with a
+   * stale level); sessions with an agent-less runtime pick it up when their
+   * next agent is built. Caller-owned levels the policy STILL ALLOWS are
+   * never silently downgraded here; an override the current policy no longer
+   * allows is dropped and the session follows the policy (review R10). Legacy
+   * persisted non-'medium' levels are preserved (they only re-resolve on an
+   * explicit model switch / level set).
+   */
+  applyThinkingPolicyChange(): void {
+    // Review L3: ONE synchronous config read for the whole loop — the
+    // previous per-session read stretched the synchronous window linearly
+    // with the session count.
+    const policy = getAdminThinkingPolicy()
+    const activePolicy = parseThinkingPolicy(policy)
+    for (const managed of this.sessions.values()) {
+      // Review R10: an override the CURRENT policy does not allow must NOT
+      // freeze the session — it is dropped inside resolveSessionThinkingLevel
+      // and the session re-resolves from the policy. Overrides the policy
+      // still allows keep their caller-owned semantics (never silently
+      // downgraded here).
+      const overrideStillAllowed = managed.thinkingLevelOverride === undefined
+        || !activePolicy
+        || isCallerLevelAllowed(activePolicy, managed.thinkingLevelOverride)
+      if (managed.thinkingLevelOverride !== undefined && overrideStillAllowed) continue
+      if (
+        managed.thinkingLevelOverride === undefined
+        && managed.thinkingLevel !== undefined && managed.thinkingLevelDerivedFromPolicy !== true
+      ) continue
+      const previous = managed.thinkingLevel
+      const next = this.resolveSessionThinkingLevel(managed, undefined, policy)
+      if (next === previous) continue
+      if (managed.agent) {
+        try {
+          managed.agent.setThinkingLevel(next)
+        } catch (error) {
+          sessionLog.warn(`Session ${managed.id}: applying thinking policy change to agent failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      sessionLog.info(`Session ${managed.id}: thinking level re-resolved to ${next} after thinking policy change (was ${previous ?? 'unset'})`)
+      this.persistSession(managed)
+    }
+  }
+
+  /**
    * Set the thinking level for a session. See {@link ThinkingLevel} for valid values.
-   * This is sticky and persisted across messages.
+   * This is sticky and persisted across messages. The given level is recorded
+   * as the caller's explicit override (POO-435) and the effective level is
+   * re-resolved under the current backend policy.
    */
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      // Update thinking level in managed session
-      managed.thinkingLevel = level
+      // Record the caller's explicit level ONLY when the current policy
+      // allows it (review L2) — a denied override must not flip the session
+      // to caller-owned/frozen. The effective level is then re-resolved
+      // under the current policy (falls back to policy/built-in defaults
+      // when the requested level is not allowed).
+      const requested = normalizeThinkingLevel(level) ?? level
+      const activePolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+      const overrideAllowed = !activePolicy || isCallerLevelAllowed(activePolicy, requested)
+      managed.thinkingLevelOverride = overrideAllowed ? requested : undefined
+      const effective = this.resolveSessionThinkingLevel(managed)
 
       // Update the agent's thinking level if it exists
       if (managed.agent) {
-        managed.agent.setThinkingLevel(level)
+        managed.agent.setThinkingLevel(effective)
       }
 
-      sessionLog.info(`Session ${sessionId}: thinking level set to ${level}`)
+      sessionLog.info(`Session ${sessionId}: thinking level set to ${effective} (override ${managed.thinkingLevelOverride})`)
       // Persist to disk
       this.persistSession(managed)
     }
+  }
+
+  /**
+   * POO-439: consume the deferred title generation — at most once per turn.
+   * Called from the turn's first streamed text (processEvent text_delta),
+   * from onProcessingStopped (the fallback for a turn that never streamed
+   * text), and from the three handoff exits (plan submission, authorization
+   * request, structured question) that end a turn WITHOUT going through
+   * onProcessingStopped — a first turn that ends in a handoff must still get
+   * its AI title without waiting for the user to continue. Clearing the flag
+   * BEFORE firing keeps the trigger exactly-once even if several paths race.
+   * Failure inside generateTitle is already swallowed there (no retry; the
+   * truncated initial title stays).
+   */
+  private consumePendingTitleGeneration(managed: ManagedSession): void {
+    const pending = managed.pendingTitleGeneration
+    if (!pending) return
+    managed.pendingTitleGeneration = undefined
+    sessionLog.info(`Triggering deferred title generation for session ${managed.id}`)
+    void this.generateTitle(managed, pending.userMessage, pending.initialTitle)
   }
 
   /**
@@ -16728,7 +17355,7 @@ export class SessionManager implements ISessionManager {
    * Uses the agent's generateTitle() method which handles provider-specific SDK calls.
    * If no agent exists, creates a temporary one using the session's connection.
    */
-  private async generateTitle(managed: ManagedSession, userMessage: string): Promise<void> {
+  private async generateTitle(managed: ManagedSession, userMessage: string, expectedTitle: string): Promise<void> {
     // One-shot execution has no title UI. Do not start an auxiliary runtime
     // outside the root agent's owner/generation lifecycle.
     if (this.cliAuthority) return
@@ -16762,6 +17389,10 @@ export class SessionManager implements ISessionManager {
             id: `title-${managed.id}`,
             workspaceRootPath: managed.workspace.rootPath,
             llmConnection: managed.llmConnection,
+            // POO-435 (review M4): the title agent is a helper call — pinned
+            // to thinking off (without an explicit level it would inherit
+            // the built-in 'max' default).
+            thinkingLevel: HELPER_THINKING_LEVEL,
             createdAt: Date.now(),
             lastUsedAt: Date.now(),
           },
@@ -16786,7 +17417,12 @@ export class SessionManager implements ISessionManager {
       const genLangCode = (i18n.resolvedLanguage ?? 'en') as LanguageCode
       const genLangEntry = LOCALE_REGISTRY[genLangCode]
       const title = await agent.generateTitle(userMessage, { language: genLangEntry?.nativeName })
-      if (title) {
+      // POO-439: apply the generated title only while the session name is
+      // still the truncated initial title this generation was registered
+      // with. The deferral widened the window between send and title — a
+      // user rename (or a manual regenerate, refreshTitle) in that window
+      // must win over the AI title.
+      if (title && managed.name === expectedTitle) {
         managed.name = title
         this.persistSession(managed)
         // Flush immediately to ensure disk is up-to-date before notifying renderer.
@@ -16796,6 +17432,8 @@ export class SessionManager implements ISessionManager {
         // Now safe to notify renderer - disk is authoritative
         this.sendEvent({ type: 'title_generated', sessionId: managed.id, title }, managed.workspace.id)
         sessionLog.info(`Generated title for session ${managed.id}: "${title}"`)
+      } else if (title) {
+        sessionLog.info(`Skipping AI title for session ${managed.id}: the session was renamed after registration`)
       } else {
         sessionLog.warn(`Title generation returned null for session ${managed.id}`)
       }
@@ -16890,6 +17528,13 @@ export class SessionManager implements ISessionManager {
         managed.streamingText += event.text
         // Queue delta for batched sending (performance: reduces IPC from 50+/sec to ~20/sec)
         this.queueDelta(sessionId, workspaceId, event.text, event.turnId)
+        // POO-439: the turn's first streamed text releases the title
+        // generation that sendMessage deferred (exactly once per turn —
+        // later text_delta events find no registration). It runs AFTER
+        // queueDelta, so a turn's first segment is already flushed to the
+        // renderer before the title request is triggered (review M13: the
+        // ordering must not rely on generateTitle awaiting internally).
+        this.consumePendingTitleGeneration(managed)
         break
 
       case 'tool_input_delta':
@@ -17313,6 +17958,19 @@ export class SessionManager implements ISessionManager {
           sessionId,
           message: event.message,
           statusType: event.message.includes('Compacting') ? 'compacting' : undefined
+        }, workspaceId)
+        break
+
+      case 'thinking_activity':
+        // POO-436: content-free thinking-progress signal (phase + turnId only
+        // — the Pi adapter never attaches thinking text). Forwarded to the
+        // live renderer ONLY: no message is created, nothing is persisted to
+        // session.jsonl (same discipline as tool_input_delta).
+        emit({
+          type: 'thinking_activity',
+          sessionId,
+          phase: event.phase,
+          turnId: event.turnId,
         }, workspaceId)
         break
 
@@ -17776,10 +18434,35 @@ export class SessionManager implements ISessionManager {
 
   /**
    * Queue a text delta for batched sending (performance optimization)
-   * Instead of sending 50+ IPC events per second, batches deltas and flushes every 50ms
+   * Instead of sending 50+ IPC events per second, batches deltas and flushes every 50ms.
+   *
+   * POO-439 leading edge: the FIRST segment of each assistant MESSAGE is
+   * flushed synchronously — first paint must not wait one batch window. The
+   * frontier key is the event's turnId, which the pi event adapter assigns
+   * per assistant message (a fresh subTurnId per message, reset on
+   * message_end) — NOT per user turn: in a multi-step tool task every
+   * message's first segment paints immediately. Segments after a message's
+   * first still ride the trailing-edge timer exactly as before (only the
+   * per-message head is immediate, so the renderer load does not grow).
+   * When a message's first segment arrives while the previous message's
+   * tail batch is still pending, that tail is flushed first so event order
+   * is preserved. Deltas without a turnId keep the pure trailing-edge
+   * behavior.
    */
   private queueDelta(sessionId: string, workspaceId: string, delta: string, turnId?: string): void {
     const existing = this.pendingDeltas.get(sessionId)
+    const isTurnLeadingEdge = turnId !== undefined && turnId !== this.lastDeltaTurnIds.get(sessionId)
+    this.lastDeltaTurnIds.set(sessionId, turnId)
+
+    if (isTurnLeadingEdge) {
+      // Land any pending tail of the previous turn before starting the new
+      // turn's batch, then flush the first segment immediately.
+      if (existing) this.flushDelta(sessionId, workspaceId)
+      this.pendingDeltas.set(sessionId, { delta, turnId, cliOwnerToken: this.cliAuthority ? this.sessions.get(sessionId)?.runtimeOwnerToken : undefined })
+      this.flushDelta(sessionId, workspaceId)
+      return
+    }
+
     if (existing) {
       // Append to existing batch
       existing.delta += delta
@@ -17833,8 +18516,9 @@ export class SessionManager implements ISessionManager {
    *
    * The options-object form replaced the previous positional-args signature
    * once the param list outgrew readability — `thinkingLevel` was the trigger.
-   * When `thinkingLevel` is omitted, `createSession` falls back to the
-   * workspace default (then DEFAULT_THINKING_LEVEL).
+   * POO-435: an explicitly configured `thinkingLevel` acts as the caller's
+   * level; when the backend policy does not allow it the RUN fails with a
+   * clear reason instead of silently running at a downgraded level.
    */
   async executePromptAutomation(
     input: ExecutePromptAutomationInput,
@@ -17852,6 +18536,20 @@ export class SessionManager implements ISessionManager {
       automationName,
       telegramTopic,
     } = input
+
+    // POO-435: fail the run loudly when the explicitly configured level is not
+    // allowed by the backend policy — never silently downgrade. Runs land in
+    // the automation history as failures (see the onPromptsReady allSettled
+    // handler), so the reason is recorded, not swallowed. The stored policy
+    // is re-parsed leniently (same as app-sdk-session): a corrupt value
+    // counts as "no policy" instead of being trusted shape-unchecked.
+    const automationCallerLevel = normalizeThinkingLevel(thinkingLevel)
+    const thinkingPolicy = parseThinkingPolicy(getAdminThinkingPolicy())
+    if (automationCallerLevel && thinkingPolicy && !isCallerLevelAllowed(thinkingPolicy, automationCallerLevel)) {
+      const reason = `THINKING_LEVEL_NOT_ALLOWED: automation requested thinking level "${automationCallerLevel}" which the backend thinking policy does not allow`
+      sessionLog.warn(`[Automations] ${reason}`)
+      throw new Error(reason)
+    }
 
     // Warn if llmConnection was specified but doesn't resolve
     if (llmConnection) {
@@ -17988,6 +18686,10 @@ export class SessionManager implements ISessionManager {
         session: {
           id: `${managed.id}-remote-transfer-summary`,
           workspaceRootPath,
+          // POO-435 (review M4): the migration-summary agent is a helper
+          // call — pinned to thinking off (otherwise it would inherit the
+          // built-in 'max' default).
+          thinkingLevel: HELPER_THINKING_LEVEL,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
           workingDirectory: managed.workingDirectory,
@@ -18329,6 +19031,10 @@ export class SessionManager implements ISessionManager {
         }
         // Clear thinking level so the session inherits the workspace default
         storedSession.thinkingLevel = undefined
+        // The origin/override describe the cleared level — drop them with it
+        // so the imported fork re-resolves under the current rules (review M1).
+        storedSession.thinkingLevelOrigin = undefined
+        storedSession.thinkingLevelOverride = undefined
         // Clear working directory — the source path won't exist on a different server.
         // The user can set a new cwd after the session is transferred.
         storedSession.workingDirectory = undefined
@@ -18554,6 +19260,7 @@ export class SessionManager implements ISessionManager {
     }
     this.deltaFlushTimers.clear()
     this.pendingDeltas.clear()
+    this.lastDeltaTurnIds.clear()
 
     // Clear pending credential resolvers (they won't be resolved, but prevents memory leak)
     this.pendingCredentialResolvers.clear()

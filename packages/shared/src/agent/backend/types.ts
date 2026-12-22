@@ -47,7 +47,7 @@ export interface BackendRuntimeUpdate {
     baseUrl?: string;
     piAuthProvider?: string;
     customEndpoint?: { api: string; supportsImages?: boolean };
-    customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
+    customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: import('../thinking-levels.ts').ThinkingFamily }>;
     [key: string]: unknown;
   };
 }
@@ -221,6 +221,21 @@ export interface CoreBackendConfig {
   assertExecutionCurrent?: () => void;
   /** Host-owned admission and metering for managed Polo model requests. */
   managedBilling?: import('../../credentials/managed-billing-observation').ManagedBillingHooks;
+  /**
+   * POO-438: explicit authorization for the Pi subprocess spawn to ADOPT the
+   * prewarmed managed-desktop assistant subprocess. Set ONLY by the
+   * interactive managed-desktop session construction (constructAgentUnlocked).
+   * Never set for: the temporary title agents, the remote-transfer summary /
+   * automation agents, app-SDK sessions, Bedrock, CLI one-shot — none of
+   * those may claim the pool's child, and the flag is an explicit marker
+   * precisely so this is never INFERRED from shapes like managedBilling
+   * (POO-438 review HIGH). POO-438 final arbitration: the PRODUCTION managed
+   * connection is itself a custom-endpoint wire shape (the admin gateway,
+   * openai-completions) and DOES adopt — the gate excludes only a USER
+   * custom endpoint (no managed billing). PiAgent additionally re-checks the
+   * spawn shape (CLI scope, user custom endpoint, Bedrock) before claiming.
+   */
+  mayAdoptWarmPiSubprocess?: boolean;
   /** Main-owned canonical Skill discovery and per-use permission; absent means unavailable. */
   canonicalSkills?: {
     /** Fresh Main-owned ProductSpace policy. Enterprise never inherits personal/global Skills. */

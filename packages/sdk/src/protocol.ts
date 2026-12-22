@@ -22,6 +22,9 @@ export type PoloErrorCode =
   // Model selection: a host that lacks the capability does not list `model_selection`;
   // the requested model must also be on the space's open model list.
   | 'model_not_allowed'
+  // POO-435: the host's backend thinking policy does not allow the requested
+  // `thinkingLevel`; session creation fails instead of silently downgrading.
+  | 'thinking_level_not_allowed'
   // Image generation (POO-250): a host that lacks the capability does not list `image_generation`.
   // Prefer `model_not_allowed` when the requested model is outside the space's open model list.
   | 'image_unavailable' | 'image_invalid_input' | 'image_failed'
@@ -56,6 +59,10 @@ export type HostFeature =
   | 'single_query' | 'cancel' | 'status' | 'storage' | 'publish' | 'model_selection'
   | 'image_generation' | 'vision_input' | 'storage_binary' | 'publish_binary'
   | 'session' | 'app_skills'
+  // POO-435 (review M5): a host without this feature never sees
+  // `thinkingLevel` — the client drops the field instead of tripping the
+  // older host's unknown-key `invalid_request`.
+  | 'thinking_level'
 export interface HostInfo { protocolVersion: 1; features: readonly HostFeature[] }
 export type Reply<T> = { ok: true; data: T } | { ok: false; error: { code: PoloErrorCode; settlement?: Settlement } }
 export interface StorageEntry { path: string; kind: 'file' | 'dir'; bytes: number; modifiedAt: number }
@@ -169,11 +176,34 @@ export interface SessionCreateInput {
   projectDir?: string
   systemPrompt?: string
   model?: string
+  /**
+   * POO-435: caller-requested thinking level. Honored when the backend
+   * thinking policy allows caller overrides and the level is in the allowed
+   * set; otherwise session creation fails with `thinking_level_not_allowed`
+   * (never a silent downgrade). Omitted → the backend policy, then the
+   * built-in default (currently `max` — thinking stays on). Sent only when
+   * the host lists the `thinking_level` feature; an older host receives the
+   * create request WITHOUT this key (graceful downgrade, review M5).
+   */
+  thinkingLevel?: PoloThinkingLevel
   useBundledSkills?: boolean
   hostTools?: readonly AppSandboxHostToolName[]
   tools?: SessionToolDef[]
   compaction?: { instructions?: string }
   limits?: SessionLimits
+}
+
+/**
+ * POO-435: the six thinking level ids, mirrored locally — this file is the
+ * self-contained browser bridge DTO source and must not import workspace
+ * packages. Keep in sync with `THINKING_LEVEL_IDS` in
+ * `packages/shared/src/agent/thinking-levels.ts`.
+ */
+export const POLO_THINKING_LEVEL_IDS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type PoloThinkingLevel = (typeof POLO_THINKING_LEVEL_IDS)[number]
+
+export function validSessionThinkingLevel(value: unknown): value is PoloThinkingLevel {
+  return typeof value === 'string' && (POLO_THINKING_LEVEL_IDS as readonly string[]).includes(value)
 }
 export interface SessionMessage {
   role: 'user' | 'assistant' | 'tool' | 'summary'
@@ -567,10 +597,11 @@ export function validSessionLimits(value: unknown): value is SessionLimits {
 
 export function validSessionCreateInput(value: unknown): value is SessionCreateInput {
   if (!isPlainObject(value)) return false
-  if (Object.keys(value).some(k => !['projectDir', 'systemPrompt', 'model', 'useBundledSkills', 'hostTools', 'tools', 'compaction', 'limits'].includes(k))) return false
+  if (Object.keys(value).some(k => !['projectDir', 'systemPrompt', 'model', 'thinkingLevel', 'useBundledSkills', 'hostTools', 'tools', 'compaction', 'limits'].includes(k))) return false
   if (value.projectDir !== undefined && !validSessionProjectDir(value.projectDir)) return false
   if (value.systemPrompt !== undefined && (!validText(value.systemPrompt) || utf8Bytes(value.systemPrompt) > SESSION_SYSTEM_PROMPT_MAX_BYTES)) return false
   if (value.model !== undefined && (typeof value.model !== 'string' || !MODEL_ID_PATTERN.test(value.model))) return false
+  if (value.thinkingLevel !== undefined && !validSessionThinkingLevel(value.thinkingLevel)) return false
   if (value.useBundledSkills !== undefined && typeof value.useBundledSkills !== 'boolean') return false
   if (value.hostTools !== undefined) {
     if (!Array.isArray(value.hostTools) || !value.hostTools.every(validAppSandboxHostToolName)) return false

@@ -18,6 +18,7 @@ export type {
   SessionMetadata,
   SessionHeader,
   SessionPersistentField,
+  ThinkingLevelOrigin,
   PendingAgentResume,
   SessionHistoryMigration,
 } from './types.ts';

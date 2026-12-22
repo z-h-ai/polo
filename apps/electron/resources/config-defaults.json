@@ -22,7 +22,7 @@
     "errorReportingEnabled": true
   },
   "workspaceDefaults": {
-    "thinkingLevel": "think",
+    "thinkingLevel": "max",
     "permissionMode": "allow-all",
     "cyclablePermissionModes": [
       "safe",

@@ -193,7 +193,7 @@ export interface ClaudeAgentConfig {
   onImageResize?: BackendConfig['onImageResize'];
   mcpToken?: string;           // Override token (for testing)
   model?: string;
-  thinkingLevel?: ThinkingLevel; // Initial thinking level (defaults to 'medium')
+  thinkingLevel?: ThinkingLevel; // Initial thinking level (defaults to the built-in DEFAULT_THINKING_LEVEL, 'max')
   onSdkSessionIdUpdate?: (sdkSessionId: string) => void;  // Callback when SDK session ID is captured
   onSdkSessionIdCleared?: () => void;  // Callback when SDK session ID is cleared (e.g., after failed resume)
   /**

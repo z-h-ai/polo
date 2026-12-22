@@ -43,6 +43,15 @@ export interface ISessionManager {
   cleanup(): Promise<void>
   setEventSink(sink: EventSink): void
   flushAllSessions(): Promise<void>
+  /**
+   * POO-438: best-effort pre-spawn of ONE managed-desktop assistant
+   * subprocess for this server (single slot, TTL-managed). `callerWorkspaceId`
+   * is the caller's Main-owned Workspace binding — the warm child's cwd and
+   * POLO_AI_WORKSPACE_PATH must be THAT project directory or the sessions
+   * opened from this page could never adopt it. No payload, no result; every
+   * failure is swallowed inside.
+   */
+  prewarmManagedDesktopAssistant(callerWorkspaceId?: string | null): void
 
   // ---------------------------------------------------------------------------
   // Session CRUD
@@ -80,6 +89,12 @@ export interface ISessionManager {
 
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void
+  /**
+   * POO-435: re-resolve the effective thinking level of sessions without a
+   * caller override after the backend thinking policy changed (live agents
+   * get the new level pushed before their next turn).
+   */
+  applyThinkingPolicyChange?(): void
   updateWorkingDirectory(sessionId: string, path: string): void
   setSessionSources(sessionId: string, sourceSlugs: string[]): Promise<void>
   setSessionLabels(sessionId: string, labels: string[]): void

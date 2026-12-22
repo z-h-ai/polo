@@ -62,6 +62,18 @@ for (const line of clientSource.split('\n')) {
   }
 }
 
+// POO-437: endpoint paths exported as `*_PATH` constants from types.ts are
+// glued into client.ts requests by reference, so the literal scan above
+// cannot see them (the per-turn timings path moved to such a constant and
+// would otherwise escape this test entirely). Align them explicitly.
+const typesSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'types.ts'), 'utf8')
+const pathConstantCount = [...typesSource.matchAll(/export const [A-Z0-9_]+_PATH\s*=\s*(?:`|'|")\/api\/[^`'"]*(?:`|'|")/g)].length
+for (const match of typesSource.matchAll(/export const [A-Z0-9_]+_PATH\s*=\s*("\/api\/[^"]*"|'\/api\/[^']*'|`\/api\/[^`]*`)/g)) {
+  const literal = match[1]
+  if (!literal) continue
+  referenced.add(normalizeLiteral(literal))
+}
+
 function matchesManifest(clientPath: string): boolean {
   const clientSegments = clientPath.split('/').filter(Boolean)
   return manifest.routes.some((route) => {
@@ -103,6 +115,21 @@ describe('admin client route alignment', () => {
   it('every admin URL client.ts references exists in the vendored manifest', () => {
     const unmatched = [...referenced].filter((path) => !matchesManifest(path))
     expect(unmatched).toEqual([])
+  })
+
+  it('the types.ts *_PATH constants stay aligned with the manifest', () => {
+    // Guards the extraction above: if types.ts stops exporting /api/…
+    // constants entirely, the loop silently covers nothing.
+    expect(pathConstantCount).toBeGreaterThanOrEqual(2)
+  })
+
+  it('the manifest contains the POO-437 per-turn timings endpoint', () => {
+    // POL-399 ships this route on the admin side; the client's 404-backoff
+    // logic depends on it existing. POST only — the client posts anonymously,
+    // no preflight verb is needed by the desktop client.
+    const route = manifest.routes.find((candidate) => candidate.path === '/api/client-timings')
+    expect(route).toBeDefined()
+    expect(route!.methods).toContain('POST')
   })
 
   it('extracted client URLs are neither empty nor a single wildcard', () => {

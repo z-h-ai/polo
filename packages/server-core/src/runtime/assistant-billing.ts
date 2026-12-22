@@ -23,6 +23,7 @@ import {
 import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol'
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { noteAssistantBillingProtocol } from './assistant-billing-protocol'
 import { billingAssistantPreparationResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingAssistantSettlementInput, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
@@ -484,6 +485,11 @@ export class AssistantBillingCoordinator {
         capabilities = await this.probeCapabilities(transport, scope, context)
       }
       const combined = Boolean(transport.prepare) && capabilities.preparation
+      // POO-437 review (high): THIS attempt's admission protocol, recorded
+      // where it is actually decided (read by the turn tracker via
+      // `readAssistantBillingProtocol`). A later 404/405 fallback below
+      // overwrites it with the protocol the attempt really used.
+      noteAssistantBillingProtocol(scope, combined ? 'v2' : 'legacy')
       // POO-409 W7: negotiated once per attempt while the capability cache is
       // warm, so the post-end settle never pays an extra discovery round trip.
       const oneSettle = Boolean(transport.settle) && capabilities.settlement
@@ -559,6 +565,10 @@ export class AssistantBillingCoordinator {
             // invalidated so the next attempt negotiates freshly instead of
             // riding the remaining TTL.
             if (!isV2RouteGone(error)) throw error
+            // POO-437 review (high): the negotiated v2 route is gone — this
+            // attempt's admission really ran over the legacy two-step, so the
+            // recorded protocol moves with it.
+            noteAssistantBillingProtocol(scope, 'legacy')
             transport.invalidateCapabilities?.(scope)
             deferred = false
             journal = this.outbox
@@ -1252,6 +1262,22 @@ export function resetAssistantBillingChannel(): void {
 export function createAssistantBillingHooks(scope: AssistantBillingJournalScope, isCurrent: () => boolean, runs?: AssistantBillingSessionRunRegistry): AssistantBillingHooks {
   return getCoordinator().hooks(scope, isCurrent, runs)
 }
+
+/**
+ * POO-437 review (high): THIS module owns the admission negotiation, so it
+ * also records each attempt's negotiated protocol ('v2' | 'legacy') per
+ * journal scope — at the two decision points inside `beforeSend` below (the
+ * `combined` capability negotiation, and the "v2 route answered 404/405 →
+ * run the legacy two-step" fallback). The registry itself lives in
+ * `./assistant-billing-protocol` (a dependency-free satellite the turn
+ * tracker can read without importing this module's transport/config
+ * surface); the read is re-exported here unchanged.
+ *
+ * Purely additive and behavior-neutral: two synchronous in-memory writes per
+ * admission attempt, no new network calls, no change to the negotiation or
+ * the capability cache.
+ */
+export { readAssistantBillingProtocol, resetAssistantBillingProtocolForTests, type AssistantBillingProtocol } from './assistant-billing-protocol'
 
 /**
  * POO-177: the structured billing facts of a thrown send/turn failure, as

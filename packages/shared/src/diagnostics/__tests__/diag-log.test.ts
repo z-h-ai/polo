@@ -13,6 +13,7 @@ import {
   DIAG_LOG_MAX_FILE_BYTES,
   DIAG_LOG_MAX_ROTATED_FILES,
   COALESCE_GLOBAL_BUDGET,
+  COALESCE_PASS_THROUGH,
   COALESCE_WINDOW_MS,
   beginDiagRun,
   disableDiagLog,
@@ -28,6 +29,8 @@ import {
   resetDiagCoalesceStateForTests,
   startDiagRun,
   writeDiagEvent,
+  normalizeTurnTimingRecord,
+  TURN_TIMING_VERSION,
 } from '../diag-log.ts';
 import { clearRecentAdminFailures, getRecentAdminFailures, RECENT_ADMIN_FAILURE_LIMIT } from '../recent-failures.ts';
 import { pathlessDiagSummary, redactDeep, scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
@@ -283,6 +286,32 @@ describe('diagnostic log writer (OBS-LOG-01)', () => {
       status: 409,
       durationMs: 812,
     });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('persists agent_warm_adopted with the outcome and the fixed reason token only (POO-438)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // A true adoption carries NO reason — the reason enum is refusal-only.
+    writeDiagEvent({ event: 'agent_warm_adopted', adopted: true });
+    writeDiagEvent({ event: 'agent_warm_adopted', adopted: false, reason: 'fingerprint_mismatch' });
+    // Not whitelisted: anything beyond `adopted` + the fixed `reason` token —
+    // the slot fingerprint, the cwd, a free-text excuse, a secret by mistake.
+    writeDiagEvent({
+      event: 'agent_warm_adopted',
+      adopted: false,
+      reason: 'no_warm_child',
+      fingerprint: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b822cd15d6c15b0f00a08',
+      cwd: '/Users/alice/Projects/secret-roadmap',
+      detail: `Bearer ${knownSecrets.accessToken}`,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toEqual([
+      { ts: expect.any(String), event: 'agent_warm_adopted', adopted: true },
+      { ts: expect.any(String), event: 'agent_warm_adopted', adopted: false, reason: 'fingerprint_mismatch' },
+      { ts: expect.any(String), event: 'agent_warm_adopted', adopted: false, reason: 'no_warm_child' },
+    ]);
     expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 
@@ -559,6 +588,36 @@ describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
 
     // A real user request failing right after still lands — the ring stays
     // the user's, not the mirror's.
+    mockFetch(500, { errorCode: 'SERVER_ERROR' });
+    await expect(new AdminClient('https://admin.example.com').listOrganizations('token')).rejects.toBeInstanceOf(AdminError);
+    expect(getRecentAdminFailures().map(entry => entry.pathTemplate)).toEqual(['/api/me/organizations']);
+    expect(readAllLines(filePath).map(line => line.event)).toEqual(['admin_request_failed']);
+  });
+
+  it('keeps timing-upload failures out of the ring and off admin_request_failed (POO-437 review)', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    mockFetch(404, { errorCode: 'NOT_FOUND', requestId: 'req_timings_404' });
+
+    // The timings upload's own POST: refused by a polo-admin that predates
+    // the endpoint. Offline, one of these would otherwise fire per turn.
+    await expect(new AdminClient('https://admin.example.com').submitClientTimings([
+      {
+        v: 1, appVersion: '0.83.0', platform: 'darwin-arm64', sessionKind: 'desktop', billing: 'none',
+        newSession: false, modelFamily: 'unknown', stopReason: 'end_turn',
+        sendToAgentReadyMs: null, agentReadyToChatStartingMs: null,
+        chatStartingToFirstActivityMs: null, chatStartingToFirstTextMs: null,
+        totalMs: 5, steps: 0, retries: 0, httpErrors: 0,
+      },
+    ])).rejects.toMatchObject({ errorCode: 'NOT_FOUND', status: 404 });
+
+    // No ring entry and no admin_request_failed record: the upload is
+    // background statistics traffic whose failures the sink swallows by
+    // design — a 50-entry ring must keep the user's real failures.
+    expect(getRecentAdminFailures()).toEqual([]);
+    expect(existsSync(filePath)).toBe(false);
+
+    // A real user request failing right after still lands.
     mockFetch(500, { errorCode: 'SERVER_ERROR' });
     await expect(new AdminClient('https://admin.example.com').listOrganizations('token')).rejects.toBeInstanceOf(AdminError);
     expect(getRecentAdminFailures().map(entry => entry.pathTemplate)).toEqual(['/api/me/organizations']);
@@ -2012,5 +2071,209 @@ describe('compile_cache_status field whitelist (POO-413 PERF-M1)', () => {
     const [record] = readAllLines(filePath);
     expect(Object.keys(record!).sort()).toEqual(['event', 'method', 'ok', 'ts']);
     expect(record!.reason).toBeUndefined();
+  });
+});
+
+describe('POO-437 turn_timing — the per-turn timing record family', () => {
+  /** One valid record; individual fields are overridden per test. */
+  function validTurnTiming(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+    return {
+      v: TURN_TIMING_VERSION,
+      appVersion: '0.83.0',
+      platform: 'darwin-arm64',
+      sessionKind: 'desktop',
+      billing: 'v2',
+      newSession: false,
+      modelFamily: 'deepseek',
+      stopReason: 'end_turn',
+      sendToAgentReadyMs: 120,
+      agentReadyToChatStartingMs: 80,
+      chatStartingToFirstActivityMs: 610,
+      chatStartingToFirstTextMs: 1400,
+      totalMs: 5200,
+      steps: 3,
+      retries: 0,
+      httpErrors: 0,
+      ...overrides,
+    };
+  }
+
+  it('passes a fully valid record through unchanged', () => {
+    const record = validTurnTiming();
+    expect(normalizeTurnTimingRecord(record)).toEqual(record as never);
+  });
+
+  it('discards the whole record when any field is missing, unknown, or off-contract', () => {
+    const base = validTurnTiming();
+    // Each key missing one at a time — every field is required.
+    for (const key of Object.keys(base)) {
+      const partial = { ...base };
+      delete partial[key];
+      expect(normalizeTurnTimingRecord(partial)).toBeNull();
+    }
+    // An extra field must reject the record: no free-text channel may ride along.
+    expect(normalizeTurnTimingRecord({ ...base, note: 'hello' })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, prompt: 'summarize this file' })).toBeNull();
+  });
+
+  it('accepts only enum values for sessionKind, billing, modelFamily and stopReason', () => {
+    const base = validTurnTiming();
+    for (const [field, rejected] of [
+      ['sessionKind', 'Desktop'],
+      ['billing', 'managed'],
+      ['modelFamily', 'claude'],
+      ['stopReason', 'user_left'],
+    ] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: rejected })).toBeNull();
+    }
+  });
+
+  it('accepts only bounded identifier-shaped strings — no free text, no paths', () => {
+    const base = validTurnTiming();
+    for (const [field, rejected] of [
+      ['appVersion', '0.83.0 with a whole sentence in it'],
+      ['appVersion', '/Users/alice/secret-roadmap/brief.md'],
+      ['appVersion', '0.83.0; rm -rf /'],
+      ['appVersion', ''],
+      ['appVersion', '0'.repeat(33)],
+      // The platform pattern IS the contract's identifierPattern (one
+      // hyphen-joined `<os>-<arch>` shape is what the client produces; the
+      // parser enforces the same bounded identifier charset the backend
+      // does). The slash shapes are the REJECTED history here.
+      ['platform', 'darwin/arm64'],
+      ['platform', 'darwin/arm64/extra'],
+      ['platform', 'Darwin/ARM64'],
+      ['platform', 'darwin/arm 64'],
+      ['platform', 'darwin//arm64'],
+      ['platform', 'a'.repeat(65)],
+    ] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: rejected })).toBeNull();
+    }
+  });
+
+  it('accepts the contract bounds: durations to one day, steps to 1000, failure counts to 50', () => {
+    const base = validTurnTiming();
+    for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs', 'totalMs'] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: -1 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 1.5 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: Number.NaN })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: Number.POSITIVE_INFINITY })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 86_400_000 })).not.toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 86_400_001 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 2_147_483_648 })).toBeNull();
+    }
+    expect(normalizeTurnTimingRecord({ ...base, steps: 1_000 })).not.toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, steps: 1_001 })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, retries: 50 })).not.toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, retries: 51 })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, httpErrors: 50 })).not.toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, httpErrors: 51 })).toBeNull();
+    for (const field of ['steps', 'retries', 'httpErrors'] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: -3 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 2.2 })).toBeNull();
+      expect(normalizeTurnTimingRecord({ ...base, [field]: 1_000_001 })).toBeNull();
+    }
+    expect(normalizeTurnTimingRecord({ ...base, v: 2 })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, newSession: 'yes' })).toBeNull();
+    expect(normalizeTurnTimingRecord(null)).toBeNull();
+    expect(normalizeTurnTimingRecord('turn_timing')).toBeNull();
+  });
+
+  it('accepts null for the four phase fields (not reached) and never for totalMs or the counts', () => {
+    const base = validTurnTiming();
+    for (const field of ['sendToAgentReadyMs', 'agentReadyToChatStartingMs', 'chatStartingToFirstActivityMs', 'chatStartingToFirstTextMs'] as const) {
+      expect(normalizeTurnTimingRecord({ ...base, [field]: null })).not.toBeNull();
+    }
+    expect(normalizeTurnTimingRecord({ ...base, totalMs: null })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, steps: null })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, retries: null })).toBeNull();
+    expect(normalizeTurnTimingRecord({ ...base, httpErrors: null })).toBeNull();
+  });
+
+  it('timing_upload_rejected lands as counts only and folds by its (accepted, rejected) signature', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < COALESCE_PASS_THROUGH + 4; index += 1) {
+      writeDiagEvent({ event: 'timing_upload_rejected', accepted: 0, rejected: 3 } as never);
+    }
+    // A different (accepted, rejected) split keeps its own bucket.
+    writeDiagEvent({ event: 'timing_upload_rejected', accepted: 1, rejected: 2 } as never);
+    flushCoalescedDiagEvents();
+
+    const lines = readAllLines(filePath);
+    const foldeds = lines.filter(line => line.event === 'timing_upload_rejected');
+    // Pass-through verbatim + ONE closure for the folded run + the distinct
+    // signature verbatim.
+    const closures = foldeds.filter(line => typeof line.suppressedCount === 'number');
+    expect(foldeds.every(line => line.accepted !== undefined && line.rejected !== undefined)).toBe(true);
+    expect(closures.length).toBe(1);
+    expect(closures[0]!.accepted).toBe(0);
+    expect(closures[0]!.rejected).toBe(3);
+  });
+
+  it('lands verbatim past the coalescing pass-through and per-family budget — one record per turn is never sampled away', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // Far beyond COALESCE_PASS_THROUGH (3) and COALESCE_GLOBAL_BUDGET (30):
+    // turn_timing is NOT a coalescable family, so identical records must all
+    // land, with no suppressedCount closure anywhere.
+    const total = COALESCE_GLOBAL_BUDGET + COALESCE_PASS_THROUGH + 7;
+    for (let index = 0; index < total; index += 1) {
+      writeDiagEvent({ event: 'turn_timing', ...validTurnTiming({ totalMs: 1000 + index }) } as never);
+    }
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(total);
+    expect(lines.every(line => line.event === 'turn_timing')).toBe(true);
+    expect(lines.some(line => 'suppressedCount' in line)).toBe(false);
+    // Durations arrive as numbers, not strings: aggregates read them directly.
+    expect(lines[0]!.totalMs).toBe(1000);
+    expect(lines[total - 1]!.totalMs).toBe(1000 + total - 1);
+    // Every string field stays inside the enum/identifier vocabulary.
+    for (const line of lines) {
+      expect(line.sessionKind).toBe('desktop');
+      expect(line.billing).toBe('v2');
+      expect(line.modelFamily).toBe('deepseek');
+      expect(line.stopReason).toBe('end_turn');
+      expect(typeof line.appVersion).toBe('string');
+      expect((line.appVersion as string).length).toBeLessThanOrEqual(32);
+    }
+  });
+
+  it('keeps the four nullable phase keys as explicit nulls in the local log (not reached ≠ absent)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'turn_timing',
+      ...validTurnTiming({
+        sendToAgentReadyMs: null,
+        agentReadyToChatStartingMs: null,
+        chatStartingToFirstActivityMs: null,
+        chatStartingToFirstTextMs: null,
+      }),
+    } as never);
+
+    const [line] = readAllLines(filePath);
+    expect(line!.sendToAgentReadyMs).toBeNull();
+    expect(line!.agentReadyToChatStartingMs).toBeNull();
+    expect(line!.chatStartingToFirstActivityMs).toBeNull();
+    expect(line!.chatStartingToFirstTextMs).toBeNull();
+    expect(line!.totalMs).toBe(5200);
+  });
+
+  it('drops fields outside the turn_timing whitelist at the writer, even when cast past the types', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'turn_timing',
+      ...validTurnTiming(),
+      // Not whitelisted: a caller's mistake must never reach the log, and the
+      // sanitizer must not be what stands between a message and the file.
+      message: knownSecrets.conversation,
+    } as never);
+
+    const [line] = readAllLines(filePath);
+    expect(Object.keys(line!).sort()).not.toContain('message');
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 });

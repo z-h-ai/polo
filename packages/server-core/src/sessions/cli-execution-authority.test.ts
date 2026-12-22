@@ -42,12 +42,18 @@ test('CLI callback and registry guards share owner, generation and exact operati
     manager.setEventSink((...args: any[]) => pushed.push(args))
     manager.sendEvent({ type: 'complete', sessionId: managed.id }, 'global')
     expect(pushed.length).toBe(1)
+    // POO-439 leading edge: a message's FIRST segment is flushed synchronously,
+    // while the generation that produced it is still the owner.
+    manager.queueDelta(managed.id, 'global', 'head', 'turn')
+    expect(pushed.length).toBe(2)
+    // A trailing-edge segment is QUEUED under the current owner token…
     manager.queueDelta(managed.id, 'global', 'old', 'turn')
     managed.runtimeOwnerToken = 'generation-2'
     expect(callback).toThrow('CLI_EXECUTION_GENERATION_REVOKED')
     expect(() => registry(`${managed.id}.queryFn`)).toThrow('CLI_EXECUTION_GENERATION_REVOKED')
+    // …and is dropped once that generation is revoked (no stale-owner delta).
     manager.flushDelta(managed.id, 'global')
-    expect(pushed.length).toBe(1)
+    expect(pushed.length).toBe(2)
     const replacement: typeof managed & { productSpaceId?: string } = { ...managed }
     manager.sessions.set(managed.id, replacement)
     expect(callback).toThrow('CLI_EXECUTION_GENERATION_REVOKED')
@@ -56,7 +62,7 @@ test('CLI callback and registry guards share owner, generation and exact operati
     delete replacement.productSpaceId
     f.authority.revoke()
     manager.sendEvent({ type: 'complete', sessionId: managed.id }, 'global')
-    expect(pushed.length).toBe(1)
+    expect(pushed.length).toBe(2)
     expect(() => manager.guardManagedCallback(replacement, 'agent.onDebug', () => 1)()).toThrow('CLI_EXECUTION_OWNER_REVOKED')
     expect(called).toBe(1)
   } finally { f.close() }
