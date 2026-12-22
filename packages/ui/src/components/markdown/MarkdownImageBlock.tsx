@@ -108,7 +108,10 @@ export function MarkdownImageBlock({ code, className, onCreateRegionAnnotation: 
   const [isFullscreen, setIsFullscreen] = React.useState(false)
 
   // Content cache: src path → data URL string
-  const [contentCache, setContentCache] = React.useState<Record<string, string>>({})
+  // POO-450 review (PDF flicker family): cache lives in a REF — as state its
+  // identity changed after every load, re-creating the memoized loader and
+  // re-running load effects (double load → visible flash on chat images).
+  const contentCache = React.useRef<Record<string, string>>({})
   // Ratio cache: src path → intrinsic width/height ratio
   const [ratioCache, setRatioCache] = React.useState<Record<string, number>>({})
   const [loading, setLoading] = React.useState(false)
@@ -116,7 +119,7 @@ export function MarkdownImageBlock({ code, className, onCreateRegionAnnotation: 
 
   const activeItem = items[activeIndex]
   const safeActiveItem = activeItem ?? items[0]
-  const activeDataUrl = safeActiveItem ? contentCache[safeActiveItem.src] : undefined
+  const activeDataUrl = safeActiveItem ? contentCache.current[safeActiveItem.src] : undefined
   const hasMultiple = items.length > 1
 
   React.useEffect(() => {
@@ -132,7 +135,7 @@ export function MarkdownImageBlock({ code, className, onCreateRegionAnnotation: 
   React.useEffect(() => {
     if (!onReadFileDataUrl || items.length === 0) return
 
-    const pendingItems = items.filter((item) => !contentCache[item.src])
+    const pendingItems = items.filter((item) => !contentCache.current[item.src])
     if (pendingItems.length === 0) {
       setError(null)
       return
@@ -168,7 +171,7 @@ export function MarkdownImageBlock({ code, className, onCreateRegionAnnotation: 
         }
 
         if (Object.keys(nextCache).length > 0) {
-          setContentCache((prev) => ({ ...prev, ...nextCache }))
+          contentCache.current = { ...contentCache.current, ...nextCache }
         }
         if (Object.keys(nextRatios).length > 0) {
           setRatioCache((prev) => ({ ...prev, ...nextRatios }))
@@ -189,22 +192,22 @@ export function MarkdownImageBlock({ code, className, onCreateRegionAnnotation: 
     return () => {
       cancelled = true
     }
-  }, [items, onReadFileDataUrl, contentCache])
+  }, [items, onReadFileDataUrl])
 
   const handleLoadDataUrl = React.useCallback(async (path: string) => {
-    if (contentCache[path]) return contentCache[path]
+    if (contentCache.current[path]) return contentCache.current[path]
     if (!onReadFileDataUrl) throw new Error('Cannot load image')
     const dataUrl = await onReadFileDataUrl(path)
-    setContentCache((prev) => ({ ...prev, [path]: dataUrl }))
+    contentCache.current = { ...contentCache.current, [path]: dataUrl }
     return dataUrl
-  }, [contentCache, onReadFileDataUrl])
+  }, [onReadFileDataUrl])
 
   if (!spec || items.length === 0 || !onReadFileDataUrl) {
     return <CodeBlock code={code} language="json" mode="full" className={className} />
   }
 
   const stackItems = items.reduce<Array<{ src: string; label?: string; ratio?: number; alt: string }>>((acc, item, index) => {
-    const dataUrl = contentCache[item.src]
+    const dataUrl = contentCache.current[item.src]
     if (!dataUrl) return acc
     acc.push({
       src: dataUrl,
