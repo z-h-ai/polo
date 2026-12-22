@@ -725,6 +725,29 @@ describe('POO-450 F-B: 重启恢复页签的保守 dirty 判定 + bindLocalCopy 
     expect(projectFileSync.confirmedServerChecksumOf(SAVED.path)).toBe(describeRev)
     resetU13State()
   })
+
+  it('R4 G2 (H4): reused:true（可信侧未下发字节）的副本不落戳——本地已编辑字节不得被认证为已确认', async () => {
+    resetU13State()
+    // The trusted side reused the registered copy (version-only judgment,
+    // 红线⑥ — never a content hash): NO bytes were served, so describe's rev
+    // belongs to whatever sits on disk locally — here the user's UNPUBLISHED
+    // edit (a journal entry pending after a restart).
+    fetchQueue = [{ ...SAVED, reused: true, sizeBytes: 1024 }]
+    describeRev = 'e'.repeat(64)
+    const tab = unboundTab()
+    await renderAndWaitPhase(tab, 'ready')
+    expect(openFileCalls).toHaveLength(1)
+    // No stamp: a reused copy cannot vouch for its own bytes — it stays on
+    // the recheck's conservative dirty branch (宁弹三选一不可静默覆盖).
+    expect(projectFileSync.confirmedServerChecksumOf(SAVED.path)).toBeNull()
+    // And the conservative verdict follows through the standard recheck
+    // inputs: edited disk bytes + no confirmed checksum → dirty.
+    registry.register(SAVED.path)
+    registry.markLoaded(SAVED.path, { content: 'my unpublished edit\n', rev: 'e'.repeat(64), eol: 'lf', bom: false, describe: null })
+    projectFileSync.attachProjectFileSync(SAVED.path, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    expect(projectFileSync.hasUnpublishedLocalWrite(SAVED.path, projectFileSync.confirmedServerChecksumOf(SAVED.path))).toBe(true)
+    resetU13State()
+  })
 })
 
 /* ------------------------------------------------------------------ */

@@ -253,8 +253,15 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   /** F-B: the downloaded copy's checksum for the bind stamp — the fetch
    * answer carries no checksum, so describe reads the just-written bytes'
    * rev (the same value the editor's load will adopt as lastWrittenRev).
-   * Best-effort: a failure simply leaves no stamp, and the recheck's
-   * conservative dirty branch covers the gap. */
+   * R4 G2 (H4): ONLY for a copy the server actually SERVED. A `reused: true`
+   * answer handed back the registered local copy WITHOUT any byte transfer —
+   * the trusted side's reuse judgment is the registered version alone, never
+   * a content hash (local-files.ts 红线⑥) — so describe here would read the
+   * LOCAL (possibly edited) bytes' rev and the stamp would certify
+   * unpublished bytes as server-confirmed. Such copies stay unstamped and
+   * take the recheck's conservative dirty branch (宁弹三选一不可静默覆盖).
+   * Best-effort: a failure simply leaves no stamp, and the conservative
+   * dirty branch covers the gap. */
   const stampBoundCopyProvenance = useCallback(async (path: string, version: number): Promise<void> => {
     try {
       const described = await window.electronAPI?.fileEdit?.({ op: 'describe', path })
@@ -272,7 +279,7 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
    * 当前版本). P3 review (窄竞态): the call carries the caller's own `tabId`
    * — if Main already closed this tab, the answer is `tab-gone` and nothing
    * re-opens (关闭后不重开). */
-  const bindLocalCopy = useCallback(async (result: { path: string; version: number; unverified?: true }): Promise<void> => {
+  const bindLocalCopy = useCallback(async (result: { path: string; version: number; reused?: boolean; unverified?: true }): Promise<void> => {
     const sid = sessionIdRef.current
     const currentTab = tabRef.current
     const currentFile = currentTab.file
@@ -311,12 +318,13 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     // F-B (P0-2 主路径落点): the server SERVED this download — stamp the
     // sync entry with the copy's checksum so the recheck's 「首次复核+已落
     // 戳+相等 → clean 自动换新」 main path is seeded. Copies bound WITHOUT a
-    // stamp (restored tabs, offline fallbacks) take the conservative dirty
-    // branch instead. The fetch answer carries no checksum, so describe
-    // reads the just-downloaded bytes' rev (best-effort: a lost stamp costs
-    // a conservative three-option, never an overwrite; the ms-scale window
-    // cannot carry a user edit the server already holds).
-    if (result.unverified !== true) {
+    // stamp (restored tabs, offline fallbacks, R4 G2 reused answers) take
+    // the conservative dirty branch instead. The fetch answer carries no
+    // checksum, so describe reads the just-downloaded bytes' rev (best-
+    // effort: a lost stamp costs a conservative three-option, never an
+    // overwrite; the ms-scale window cannot carry a user edit the server
+    // already holds).
+    if (result.unverified !== true && result.reused !== true) {
       void stampBoundCopyProvenance(result.path, result.version)
     }
     // A fresh bind needs no immediate recheck — stamp the dedup window.
