@@ -9,7 +9,7 @@
     "autoCapitalisation": false,
     "sendMessageKey": "enter",
     "spellCheck": false,
-    "keepAwakeWhileRunning": false,
+    "keepAwakeWhileRunning": true,
     "richToolDescriptions": true,
     "extendedPromptCache": false,
     "contextStablePrefix": true,
