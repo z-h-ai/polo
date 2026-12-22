@@ -2689,6 +2689,7 @@
   "projectContext.saveToProject.naming.save": "Save",
   "projectContext.saveToProject.naming.title": "Save to library",
   "projectContext.saveToProject.readFailed": "The file could not be read. Check that it still exists at its original location, then retry.",
+  "projectContext.saveToProject.toast.alreadyLatest": "The library is already up to date",
   "projectContext.saveToProject.toast.failed": "“{{name}}” could not be uploaded: {{reason}}",
   "projectContext.saveToProject.toast.retry": "Retry",
   "projectContext.saveToProject.toast.saved": "Saved to project library · “{{name}}”",

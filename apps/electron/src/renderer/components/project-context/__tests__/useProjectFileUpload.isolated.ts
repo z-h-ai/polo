@@ -111,6 +111,9 @@ interface Harness {
   listCalls: Array<Record<string, unknown>>
   /** Names the (single-page) list answer carries (q-filtered by the mock). */
   listedNames: string[]
+  /** POO-463: per-name DTO overrides (e.g. `current:{checksumSha256}`) the
+   * list answer merges into the listed asset stand-ins. */
+  assetOverrides: Record<string, Record<string, unknown>>
   /** Cursor the default list answer advertises (undefined = complete). */
   listNextCursor?: string
   /** Scripted list pages, consumed FIFO; the last one repeats. */
@@ -139,6 +142,7 @@ function mountHarness(input: {
     uploadScripts: [],
     listCalls: [],
     listedNames: [],
+    assetOverrides: {},
     listQueue: [],
     stored: [],
     viewedAssetIds: [],
@@ -172,7 +176,7 @@ function mountHarness(input: {
         const q = typeof rpc.q === 'string' ? rpc.q : undefined
         const matched = harness.listedNames.filter((name) => q === undefined || name.includes(q))
         return {
-          assets: matched.map((name) => asset(name)),
+          assets: matched.map((name) => asset(name, harness.assetOverrides[name] ?? {})),
           nextCursor: harness.listNextCursor,
         }
       },
@@ -770,5 +774,146 @@ describe('POO-455 right-pane opener (LIB-SAVE-03: 存完再点在对话右侧栏
     await act(async () => { successToast?.action?.onClick() })
     expect(harness.openFileCalls).toEqual([])
     expect(harness.viewedAssetIds).toEqual(['up-1'])
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* POO-463 — Q1-A content-identical short-circuit + gate registry      */
+/* ------------------------------------------------------------------ */
+
+describe('useProjectFileUpload POO-463 (resave: content-identical short-circuit, resume paths)', () => {
+  afterEach(() => {
+    cleanup()
+    toastCalls.length = 0
+  })
+
+  /** The pcPrepareUpload mock answers `b`.repeat(64) for every local file —
+   * the listed asset's current-version checksum is what the test varies. */
+  const PREPARED_DIGEST = 'b'.repeat(64)
+
+  /** A minimal PcVersionDto `current` fragment for the listed asset stand-in
+   * (the flow reads only `current.checksumSha256`; the rest keeps the shape
+   * honest with the wire contract). */
+  const currentVersion = (checksumSha256: string | null) => ({
+    current: {
+      version: 2,
+      sizeBytes: 1,
+      mime: 'text/markdown',
+      checksumSha256,
+      createdAt: '2026-12-21T00:00:00.000Z',
+      createdById: 'u-1',
+      processing: 'ready',
+      confirmedAt: null,
+      confirmedByUserId: null,
+    },
+  })
+
+  it('Q1-A LIB-RESAVE-01: same name + identical content short-circuits — no dialog, no upload, done + already-latest toast', async () => {
+    const harness = mountHarness({ projectId: 'pj-resave-same' })
+    harness.listedNames = ['方案.md']
+    harness.assetOverrides['方案.md'] = currentVersion(PREPARED_DIGEST)
+    const outcome = await harness.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    expect(outcome).toMatchObject({ status: 'uploaded', mode: 'replace' })
+    expect((outcome as { asset?: { id?: string } }).asset?.id).toBe('id-方案.md')
+    // No conflict dialog was ever raised and no pcUploadFile fired (the
+    // library version stays untouched).
+    expect(harness.controller.conflict).toBeNull()
+    expect(harness.uploads).toHaveLength(0)
+    // The entry flips to its saved face in place, pointing at the EXISTING
+    // asset (status store: uploading → done with no RPC between).
+    expect(getUploadStatus('pj-resave-same', 'file:/tmp/方案.md'))
+      .toEqual({ phase: 'done', name: '方案.md', assetId: 'id-方案.md', mode: 'replace' })
+    // The light toast with the already-latest copy — no retry action.
+    expect(toastCalls).toHaveLength(1)
+    expect(toastCalls[0]?.method).toBe('success')
+    expect(toastCalls[0]?.message).toBe(i18n.t('projectContext.saveToProject.toast.alreadyLatest'))
+    expect(toastCalls[0]?.action).toBeUndefined()
+  })
+
+  it('Q1-A: a null checksum on the existing asset falls back to the three-choice dialog (更新为新版本 still resumes)', async () => {
+    const harness = mountHarness({ projectId: 'pj-resave-null' })
+    harness.listedNames = ['方案.md']
+    harness.assetOverrides['方案.md'] = currentVersion(null)
+    const promise = harness.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    await until(() => harness.controller.conflict !== null)
+    expect(harness.controller.conflict?.existing.name).toBe('方案.md')
+    expect(harness.uploads).toHaveLength(0)
+    harness.controller.resolveConflict('replace')
+    const outcome = await promise
+    expect(outcome).toMatchObject({ status: 'uploaded', mode: 'replace' })
+    expect(harness.uploads).toHaveLength(1)
+    expect(harness.uploads[0]).toMatchObject({
+      mode: 'replace',
+      assetId: 'id-方案.md',
+      expectedRevision: 2,
+      checksumSha256: PREPARED_DIGEST,
+    })
+  })
+
+  it('Q1-A: same name + different content still walks the dialog — 更新为新版本 resumes (gate resolve → pcUploadFile)', async () => {
+    const harness = mountHarness({ projectId: 'pj-resave-diff' })
+    harness.listedNames = ['方案.md']
+    harness.assetOverrides['方案.md'] = currentVersion('c'.repeat(64))
+    const promise = harness.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    await until(() => harness.controller.conflict !== null)
+    // No upload may fire while the gate is armed.
+    expect(harness.uploads).toHaveLength(0)
+    harness.controller.resolveConflict('replace')
+    const outcome = await promise
+    expect(outcome).toMatchObject({ status: 'uploaded', mode: 'replace' })
+    expect(harness.uploads).toHaveLength(1)
+    expect(harness.uploads[0]).toMatchObject({ mode: 'replace', assetId: 'id-方案.md', expectedRevision: 2 })
+    expect(getUploadStatus('pj-resave-diff', 'file:/tmp/方案.md')?.phase).toBe('done')
+  })
+
+  it('Q4-A: 重启后取消 — changed content, cancel leaves nothing behind (no upload, entry idle again)', async () => {
+    const harness = mountHarness({ projectId: 'pj-resave-cancel' })
+    harness.listedNames = ['方案.md']
+    harness.assetOverrides['方案.md'] = currentVersion('c'.repeat(64))
+    const promise = harness.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    await until(() => harness.controller.conflict !== null)
+    expect(getUploadStatus('pj-resave-cancel', 'file:/tmp/方案.md')?.phase).toBe('uploading')
+    harness.controller.resolveConflict('cancel')
+    const outcome = await promise
+    expect(outcome).toEqual({ status: 'cancelled' })
+    expect(harness.uploads).toHaveLength(0)
+    expect(getUploadStatus('pj-resave-cancel', 'file:/tmp/方案.md')).toBeNull()
+    await until(() => harness.controller.conflict === null)
+  })
+
+  it('Q4-A: 重启后保留两份 — changed content, auto -2 suffix create carrying the pre-gate digest', async () => {
+    const harness = mountHarness({ projectId: 'pj-resave-keep2' })
+    harness.listedNames = ['方案.md']
+    harness.assetOverrides['方案.md'] = currentVersion('c'.repeat(64))
+    const promise = harness.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    await until(() => harness.controller.conflict !== null)
+    harness.controller.resolveConflict('keep-both')
+    const outcome = await promise
+    expect(outcome).toMatchObject({ status: 'uploaded', mode: 'create' })
+    expect(harness.uploads[0]).toMatchObject({ mode: 'create', name: '方案-2.md', checksumSha256: PREPARED_DIGEST })
+  })
+
+  it('POO-463 gate registry: a choice reaches an armed gate across controller instances (the remount backstop)', async () => {
+    const first = mountHarness({ projectId: 'pj-resave-registry' })
+    first.listedNames = ['方案.md']
+    first.assetOverrides['方案.md'] = currentVersion('c'.repeat(64))
+    const promise = first.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    await until(() => first.controller.conflict !== null)
+    // A second live controller instance (the page remounted underneath the
+    // dialog): its own gate ref is empty — the module registry carries the
+    // armed gate and must deliver the choice.
+    const second = mountHarness({ projectId: 'pj-resave-registry' })
+    expect(second.controller.conflict).toBeNull()
+    second.controller.resolveConflict('replace')
+    const outcome = await promise
+    expect(outcome).toMatchObject({ status: 'uploaded', mode: 'replace' })
+    // Exactly one upload fired — through whichever harness owns the live
+    // window.electronAPI stub (both stubs ride the same global).
+    const uploads = [...first.uploads, ...second.uploads]
+    expect(uploads).toHaveLength(1)
+    expect(uploads[0]).toMatchObject({ mode: 'replace', assetId: 'id-方案.md' })
+    // The registry entry died with the flow: a stale choice resolves nothing.
+    second.controller.resolveConflict('cancel')
+    expect(getUploadStatus('pj-resave-registry', 'file:/tmp/方案.md')?.phase).toBe('done')
   })
 })

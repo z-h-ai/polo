@@ -2699,6 +2699,7 @@
   "projectContext.saveToProject.naming.save": "Zapisz",
   "projectContext.saveToProject.naming.title": "Zapisz do plików projektu",
   "projectContext.saveToProject.readFailed": "Nie udało się odczytać pliku. Sprawdź, czy nadal znajduje się w pierwotnym miejscu, i spróbuj ponownie.",
+  "projectContext.saveToProject.toast.alreadyLatest": "Pliki projektu są już aktualne",
   "projectContext.saveToProject.toast.failed": "Nie udało się przesłać pliku „{{name}}”: {{reason}}",
   "projectContext.saveToProject.toast.retry": "Spróbuj ponownie",
   "projectContext.saveToProject.toast.saved": "Zapisano „{{name}}” w plikach projektu",

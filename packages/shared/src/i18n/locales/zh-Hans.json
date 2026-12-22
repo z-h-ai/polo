@@ -2689,6 +2689,7 @@
   "projectContext.saveToProject.naming.save": "保存",
   "projectContext.saveToProject.naming.title": "保存到资料库",
   "projectContext.saveToProject.readFailed": "无法读取该文件，请确认文件还在原位置后重试。",
+  "projectContext.saveToProject.toast.alreadyLatest": "资料库已是最新",
   "projectContext.saveToProject.toast.failed": "「{{name}}」上传失败：{{reason}}",
   "projectContext.saveToProject.toast.retry": "重试",
   "projectContext.saveToProject.toast.saved": "已保存到项目资料库 ·「{{name}}」",
