@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "76fd0d4970cca54a73d20932dddc06bb46faded143aebffcb9ddc1f103a3aa30",
+  "input_fingerprint": "51a25aba28aa8b3d6929d384779f123077f54eae23a60f04a5e82a7110e6a7bf",
   "inputs": {
     "lockfiles": {
       "bun.lock": "4e0b7c8677c8b10a72d81a42fe0aac1917c51a5136c19023e7b73b199177b1b4",
@@ -491,7 +491,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.assistant-close.isolated.ts": "537dc5b14dba9efe657b9d804c68d3ac7ff397110f8401c73cdd6cc355ab57f6",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.close-hover.interaction.isolated.ts": "24378a1492325ed34338118538e77fae407c88e0b30c7580ca646fb92b80a3ca",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.enterprise-menu.isolated.ts": "a4308ae074fc93dee07a0048602021ddd0f74971657902ac4cdcffdb5b556cd3",
-      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.logout-confirm.isolated.ts": "2411a65577cdc2d1176b39776e915b8c441c5098a8d9c6577788c94ff68edcfa",
+      "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.logout-confirm.isolated.ts": "7488502ce327c3857b0eeb356a7a851e5fe5b8ef660b768e014b4f63ff96daec",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.notifications-view-all.isolated.ts": "3f03a2d6918c08a539de8df52e5d78703cea42726a7235b8ad26ba644c616ba5",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.product-space-menu.isolated.ts": "6c90a36630f9f601953d60d609dfb7cd95aeec12607d2fc843ba0129e3262786",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.settings-navigation.isolated.ts": "9985a6fc911f4ea371e05e8154a080042a64a55ea8490244776bfbb4207e4d2b",
@@ -1994,24 +1994,8 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "fc5d331483578c3191420b0cea7973eaa430f04c",
-    "head_dirty": [
-      "apps/electron/src/renderer/atoms/projectPrompts.ts",
-      "apps/electron/src/renderer/components/app-shell/AppShell.tsx",
-      "apps/electron/src/renderer/components/app-shell/SourcesListPanel.tsx",
-      "apps/electron/src/renderer/components/app-shell/__tests__/hardcoded-color-guard.test.ts",
-      "apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts",
-      "apps/electron/src/renderer/components/circles/MemberCircleRow.tsx",
-      "apps/electron/src/renderer/components/circles/__tests__/CircleSubscriptionPanel.interaction.isolated.ts",
-      "apps/electron/src/renderer/components/info/Info_GroupedList.tsx",
-      "apps/electron/src/renderer/components/onboarding/AdminKickedStep.tsx",
-      "apps/electron/src/renderer/components/project-prompts/ProjectPromptsPage.tsx",
-      "apps/electron/src/renderer/components/project-prompts/__tests__/ProjectPromptsPage.isolated.ts",
-      "apps/electron/src/renderer/components/project-prompts/__tests__/project-prompts-utils.empty-gate.isolated.ts",
-      "apps/electron/src/renderer/components/project-prompts/project-prompts-utils.ts",
-      "apps/electron/src/renderer/pages/settings/ServerSettingsPage.tsx",
-      "packages/shared/src/i18n/locales/zh-Hans.json"
-    ],
+    "head": "c13d9ac262f06421c489ced3cb5e0376d8114960",
+    "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
