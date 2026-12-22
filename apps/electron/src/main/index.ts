@@ -112,6 +112,13 @@ import { disposeWarmPiSubprocess } from '@polo-ai/shared/agent/pi-warm-process'
 import { handleDeepLink } from './deep-link'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { findDeepLinkArgument } from './deep-link-argv'
+// POO-484: DMG 双击自动安装（判定在单实例锁之前，见 :requestSingleInstanceLock 前的接入块）
+import {
+  focusInstalledCopyIfKnown,
+  needsStartupHandoff,
+  promptReadOnlyMoveIfNeeded,
+  runStartupHandoff,
+} from './dmg-auto-install'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { BrowserPaneManager } from './browser-pane-manager'
 import { BrowserAreaManager } from './browser-area-manager'
@@ -530,11 +537,29 @@ if (devInstanceNum && /^\d+$/.test(devInstanceNum)) {
   app.setPath('userData', join(app.getPath('userData'), `instance-${devInstanceNum}`))
 }
 
-// Handle deeplink on Windows/Linux (single instance check)
-const gotTheLock = app.requestSingleInstanceLock()
-if (!gotTheLock) {
-  app.quit()
-} else {
+// POO-484: DMG 双击自动安装 —— 判定必须在 requestSingleInstanceLock() 之前：
+// 已装旧版在跑时持着 Electron 单实例锁，DMG 副本此刻抢锁会被当成第二实例
+// 直接 quit（表现为「双击没反应，只是旧窗口被聚焦」）。needsStartupHandoff
+// 是同步 existsSync 级快速路径，正常启动零打扰；交接本身异步进行。主进程
+// 打包产物是 CJS（entry.cjs → main.cjs），顶层不能 await，所以交接结论经
+// promise 分发：handed_off 已 exit(0)，continue 才走 startNormalMain()。
+// 只读卷兜底（无标记 + 卷只读/Translocation）返回确认框交接，不适用为 null。
+const dmgStartupHandoff: Promise<'handed_off' | 'continue'> | null = needsStartupHandoff()
+  ? runStartupHandoff()
+  : promptReadOnlyMoveIfNeeded()
+
+/**
+ * POO-484: 「锁之后」的启动体（单实例锁 + second-instance 处理）。无交接时
+ * 同步执行（与改动前时序一致）；有交接时等结论再执行。
+ */
+function startNormalMain(): void {
+  const gotTheLock = app.requestSingleInstanceLock()
+  if (!gotTheLock) {
+    // 交接/只读卷兜底场景下抢不到锁 = 已装实例在跑：聚焦已装副本再按现状退出。
+    if (dmgStartupHandoff) focusInstalledCopyIfKnown()
+    app.quit()
+    return
+  }
   if (process.platform !== 'darwin') {
     const initialUrl = findDeepLinkArgument(process.argv, DEEPLINK_SCHEME)
     if (initialUrl) {
@@ -562,6 +587,21 @@ if (!gotTheLock) {
       }
     }
   })
+}
+
+// POO-484: 交接结论分发。handed_off = 交接已完成并 exit(0)，不再往下走；
+// continue（仍打开/只读卷继续/兜底异常）→ 正常启动。.catch 先于 whenReady
+// 的 await 注册，保证兜底时锁的获取仍先于 whenReady 主体。
+if (dmgStartupHandoff) {
+  void dmgStartupHandoff.then((outcome) => {
+    if (outcome === 'handed_off') return
+    startNormalMain()
+  }).catch((error) => {
+    mainLog.error('[dmg-install] startup handoff promise rejected, continuing normal startup', error)
+    startNormalMain()
+  })
+} else {
+  startNormalMain()
 }
 
 // Helper to create initial windows on startup
@@ -626,6 +666,17 @@ async function createInitialWindows(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  // POO-484: 安装交接进行中时，正常启动主体等交接结论再走。handed_off 已
+  // exit(0)（进度窗已关、诊断已写干净退出标），这里直接返回；continue 的
+  // 锁获取在 startNormalMain（交接 promise 的 then/catch）里先行完成。
+  if (dmgStartupHandoff) {
+    try {
+      if (await dmgStartupHandoff === 'handed_off') return
+    } catch {
+      // startNormalMain 已由更早注册的 .catch 调度，这里继续即可。
+    }
+  }
+
   if (terminalIntegrationCommand || terminalIntegrationCommandParseError) {
     await i18n.changeLanguage(resolveSupportedLanguage(app.getLocale()))
     if (terminalIntegrationCommandParseError) {
