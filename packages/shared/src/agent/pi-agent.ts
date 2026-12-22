@@ -999,16 +999,9 @@ export class PiAgent extends BaseAgent {
       this.adapter.setSessionDir(adapterSessionDir);
     }
 
-    // Wire the adapter's async overflow fallback into the event queue. The
-    // fallback fires when the SDK doesn't emit a compaction_start after a
-    // held overflow agent_end (e.g. _overflowRecoveryAttempted was already
-    // true). It runs outside adaptEvent() so it can't yield through the
-    // generator — instead, it calls these callbacks to enqueue the buffered
-    // error and terminate the iterator.
-    this.adapter.setOverflowFallbackHandlers(
-      (event) => this.eventQueue.enqueue(event),
-      () => this.eventQueue.complete(),
-    );
+    // POO-479 unit 4: the adapter's overflow-fallback wiring is gone — the
+    // worker's turn runtime owns every turn and always releases the final
+    // agent_end (the queue completes there).
 
     if (!config.isHeadless) {
       this.startConfigWatcher();
@@ -2269,13 +2262,11 @@ export class PiAgent extends BaseAgent {
       this.eventQueue.enqueue(agentEvent);
     }
 
-    // Turn-completion is now adapter-driven so overflow recovery can hold the
-    // queue open across the SDK's compaction → agent.continue() sequence
-    // (see PiEventAdapter overflow state machine). The adapter returns true
-    // when the queue should terminate — either on a normal agent_end with no
-    // recovery in flight, or on a compaction_end failure that drains a held
-    // overflow.
-    if (this.adapter.shouldCompleteQueue(eventType === 'agent_end')) {
+    // POO-479 unit 4: the queue terminates on the worker's final agent_end —
+    // the turn runtime always releases exactly one (polo_turn_end rides in
+    // front of it as turn_outcome). The adapter's overflow-driven
+    // shouldCompleteQueue gate is gone with the deleted state machine.
+    if (eventType === 'agent_end') {
       this.eventQueue.complete();
     }
   }
@@ -4401,6 +4392,12 @@ export class PiAgent extends BaseAgent {
         // absent key is what clears the subprocess registry back to unset.
         ...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {}),
       });
+      // POO-479 unit 4 (plan Q6): the no-motion watchdog in SessionManager
+      // arms from HERE — after the prompt is written to the subprocess.
+      // The worker itself may wedge without emitting anything, so the
+      // fallback timer lives in the main process; one per turn, disarmed by
+      // the first subsequent event or the turn's end.
+      this.eventQueue.enqueue({ type: 'prompt_dispatched' });
       // The subprocess turn handle is live (state reset done, prompt sent) —
       // the turn is genuinely abortable from here (chat-start reservation
       // signal).
@@ -4821,7 +4818,6 @@ export class PiAgent extends BaseAgent {
     // a concurrent `spawnSubprocess` awaiter fails fast instead of hanging.
     this.dropPendingSubprocessReady('Pi subprocess stopped during init handshake');
     this.preToolMetadataByCallId.clear();
-    this.adapter.resetOverflowState();
 
     if (result) {
       this.debug(`Pi subprocess ${pid ?? '(unknown pid)'} stopped for restart: code=${result.code}, signal=${result.signal}`);
@@ -4862,10 +4858,6 @@ export class PiAgent extends BaseAgent {
     // POO-438 (review medium): settle a pending handshake on teardown too.
     this.dropPendingSubprocessReady('Pi subprocess torn down during init handshake');
     this.preToolMetadataByCallId.clear();
-
-    // Clear any in-flight overflow-recovery state so a stale fallback timer
-    // doesn't fire on a torn-down adapter.
-    this.adapter.resetOverflowState();
   }
 
   // ============================================================

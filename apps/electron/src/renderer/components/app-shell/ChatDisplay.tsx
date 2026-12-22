@@ -478,6 +478,11 @@ interface ProcessingIndicatorProps {
   startTime?: number
   /** Override cycling messages with explicit status (e.g., "Compacting...") */
   statusMessage?: string
+  /** POO-479 unit 4: machine phase of the explicit status — when set, the
+   *  line renders the localized copy (compacting → chat.processing.compacting,
+   *  continuing → chat.processing.continuing) instead of the raw English
+   *  message; the「· 已 X」suffix keeps coming from the existing timer. */
+  statusType?: 'compacting' | 'continuing'
   /** POO-436: epoch ms of the OPEN thinking stretch — shows the real
    *  thinking-progress copy while set; the timer clears with the stretch. */
   thinkingSince?: number
@@ -488,7 +493,7 @@ interface ProcessingIndicatorProps {
  * Matches TurnCard header layout for visual continuity
  * Exported so tests/evidence harnesses can render it in isolation.
  */
-export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }: ProcessingIndicatorProps) {
+export function ProcessingIndicator({ startTime, statusMessage, statusType, thinkingSince }: ProcessingIndicatorProps) {
   const { t } = useTranslation()
   // Wall-clock snapshot ticked every second; elapsed values derive from it.
   const [now, setNow] = React.useState(() => Date.now())
@@ -512,10 +517,20 @@ export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }:
   // POO-436: each thinking stretch is timed on its own, from its own start.
   const thinkingElapsed = isThinking ? Math.max(0, Math.floor((now - thinkingSince) / 1000)) : 0
 
+  // POO-479 unit 4: a typed status renders the localized phase copy
+  // (spec 3.6: 说结果不说机制 — the raw English "Compacting context..."
+  // never reaches the user); the「· 已 X」suffix is appended below by the
+  // existing timer. Untyped statuses keep the raw message.
+  const statusCopy = statusType === 'compacting'
+    ? t('chat.processing.compacting')
+    : statusType === 'continuing'
+      ? t('chat.processing.continuing')
+      : statusMessage
+
   // Cycle through messages every 10 seconds (only when not showing status or
   // the real thinking progress)
   React.useEffect(() => {
-    if (statusMessage || isThinking) return  // Don't cycle when showing status or thinking progress
+    if (statusCopy || isThinking) return  // Don't cycle when showing status or thinking progress
     const interval = setInterval(() => {
       setMessageIndex(prev => {
         // Pick a random different message
@@ -527,7 +542,7 @@ export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }:
       })
     }, 10000)
     return () => clearInterval(interval)
-  }, [statusMessage, isThinking])
+  }, [statusCopy, isThinking])
 
   // Use status message if provided, then the real thinking progress
   // ("深度思考中 · 已 N 秒" — content-free, only the elapsed time), otherwise
@@ -535,14 +550,14 @@ export function ProcessingIndicator({ startTime, statusMessage, thinkingSince }:
   const thinkingMessage = isThinking
     ? t('chat.processing.thinkingElapsed', { elapsed: formatElapsed(thinkingElapsed) })
     : undefined
-  const displayMessage = statusMessage || thinkingMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
+  const displayMessage = statusCopy || thinkingMessage || t(PROCESSING_MESSAGE_KEYS[messageIndex])
   // Stable crossfade identity ONLY while the thinking progress is what's
   // displayed: the timer keeps ONE identity so per-second elapsed updates
   // swap in place. Status and rotation copy key on their own text so
   // consecutive DIFFERENT messages still crossfade (POO-436 review: pinning
   // 'status' killed that fade). A statusMessage wins the display, so it also
   // owns the key while present.
-  const crossfadeKey = isThinking && !statusMessage ? 'thinking' : displayMessage
+  const crossfadeKey = isThinking && !statusCopy ? 'thinking' : displayMessage
 
   return (
     <div className="flex items-center gap-2 px-3 py-1 -mb-1 text-[14px] text-muted-foreground">
@@ -2544,10 +2559,14 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                               // the interrupted marker gains a resend affordance
                               // that is interactive ONLY at the transcript tail —
                               // a stale marker mid-history must never resend
-                              // ancient context.
+                              // ancient context. POO-479 unit 4: the
+                              // no_response / compaction_failed stop notes share
+                              // the same affordance (plan 终态表 界面 column).
                               const isError = turn.message.role === 'error'
                               const isInterrupted = turn.message.role === 'info'
-                                && turn.message.statusType === 'response_interrupted'
+                                && (turn.message.statusType === 'response_interrupted'
+                                  || turn.message.statusType === 'no_response'
+                                  || turn.message.statusType === 'compaction_failed')
                               if (!isError && !isInterrupted) return undefined
                               if (isInterrupted && turns.slice(index + 1).some(t => t.type === 'user')) return undefined
                               return () => {
@@ -2804,6 +2823,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     <ProcessingIndicator
                       startTime={lastUserMsg?.timestamp}
                       statusMessage={session.currentStatus?.message}
+                      statusType={session.currentStatus?.statusType}
                       thinkingSince={session.thinkingSince}
                     />
                   )
@@ -3270,6 +3290,43 @@ function MessageBubble({
       success: { icon: CheckCircle2, className: 'text-success' },
     }[level]
     const Icon = config.icon
+
+    // POO-479 unit 4 (spec 3.3/4): the turn-stop notes render the localized
+    // chat.turnStop.* copy keyed by the machine statusType — never the stored
+    // content. Only「消息没得到回应」(no_response) and「整理没完成」
+    // (compaction_failed) carry the「重新发送」affordance, reusing the
+    // interrupted marker's button (spec 4: the client-wide buttons stay
+    // 继续 / 重新发送 only).
+    const turnStopCopy = message.statusType === 'no_response'
+      ? t('chat.turnStop.noResponse')
+      : message.statusType === 'turn_incomplete'
+        ? t('chat.turnStop.incomplete')
+        : message.statusType === 'turn_stalled'
+          ? t('chat.turnStop.stalled')
+          : message.statusType === 'compaction_failed'
+            ? t('chat.turnStop.compactionFailed')
+            : undefined
+    if (turnStopCopy) {
+      const canResend = (message.statusType === 'no_response' || message.statusType === 'compaction_failed') && onRetry
+      return (
+        <div className="flex items-center gap-2 px-3 py-1 text-[13px] select-none text-muted-foreground">
+          <div className="w-3 h-3 flex items-center justify-center shrink-0">
+            <Icon className="w-3 h-3" />
+          </div>
+          <span>{turnStopCopy}</span>
+          {canResend && (
+            <button
+              type="button"
+              onClick={onRetry}
+              data-testid="chat-interrupted-resend"
+              className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {t('chat.resendLastMessage')}
+            </button>
+          )}
+        </div>
+      )
+    }
 
     // R-AT (体验闭环 F5): the interrupted marker carries a resend affordance —
     // the interrupted request text is one click away instead of requiring the

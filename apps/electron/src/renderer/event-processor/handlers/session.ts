@@ -285,13 +285,17 @@ export function handleInfo(
     }
   }
 
-  // Otherwise, add as new info message
+  // Otherwise, add as new info message. POO-479 unit 4: the turn-stop notes
+  // carry a machine statusType the transcript renders as the localized
+  // chat.turnStop.* copy (+ the resend affordance for no_response /
+  // compaction_failed) — pass it through verbatim.
   const infoMessage: Message = {
     id: generateMessageId(),
     role: 'info',
     content: event.message,
     timestamp: event.timestamp ?? Date.now(),
     infoLevel: event.level,
+    statusType: event.statusType,
   }
 
   return {

@@ -198,6 +198,20 @@ const EVENT_FIELDS = {
   // summary. Coalesces like the failure families below so one poisoning hook
   // firing per stream delta cannot flood the diag tail.
   turn_runtime_hook_failed: ['hook', 'reason', 'suppressedCount'],
+  // POO-479 unit 4: the pi worker's ONE per-turn terminal (plan §3 worker→main).
+  // `outcome` is the closed worker terminal token, `reasons` the machine
+  // tokens from polo_turn_end.reasons, the eight counters the worker's
+  // auto-continuation tallies (0 until POO-480 wires the paths). Counts and
+  // tokens only — never message content.
+  turn_outcome: [
+    'outcome', 'reasons', 'continuations', 'thinkingRetries', 'emptyRetries',
+    'toolBlocks', 'limitDowngrades', 'overflowResends', 'compactions', 'segments',
+  ],
+  // POO-479 unit 4: the no-motion watchdog fired (plan Q6). `attempt` 1 =
+  // silent replay of the same user message (no UI trace), 2 = the second
+  // silent round ends the turn no_response. `messageId` is the machine id of
+  // the affected user message — never its content.
+  turn_no_motion_resend: ['messageId', 'attempt'],
 } as const;
 
 /**
@@ -225,10 +239,16 @@ export const TURN_TIMING_MODEL_FAMILIES = ['deepseek', 'glm', 'unknown'] as cons
  * The desktop send path derives end_turn / tool_use / aborted / error from
  * the event stream (a loop that ends right after a tool boundary is
  * `tool_use`; `SessionManager` maps the two-class stream to this set).
- * `unknown` covers an exit that carries no stop information; no current
- * code path produces it.
+ * POO-479 unit 4: the worker's turn outcomes land here too (plan §3 终态表
+ * 计时 stopReason column) — output_limit / thinking_only / empty_response
+ * for turns that completed short, stalled / no_response / compaction_failed
+ * for the error-path endings. `unknown` covers an exit that carries no stop
+ * information; no current code path produces it.
  */
-export const TURN_TIMING_STOP_REASONS = ['end_turn', 'tool_use', 'aborted', 'error', 'unknown'] as const;
+export const TURN_TIMING_STOP_REASONS = [
+  'end_turn', 'tool_use', 'aborted', 'error', 'unknown',
+  'output_limit', 'thinking_only', 'empty_response', 'stalled', 'no_response', 'compaction_failed',
+] as const;
 
 export type TurnTimingSessionKind = (typeof TURN_TIMING_SESSION_KINDS)[number];
 export type TurnTimingBilling = (typeof TURN_TIMING_BILLING_PROTOCOLS)[number];

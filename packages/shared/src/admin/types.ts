@@ -771,7 +771,10 @@ export interface ClientTimingRecord {
   billing: 'none' | 'legacy' | 'v2';
   newSession: boolean;
   modelFamily: 'deepseek' | 'glm' | 'unknown';
-  stopReason: 'end_turn' | 'tool_use' | 'aborted' | 'error' | 'unknown';
+  // POO-479 unit 4: bound to the validator's closed enum (now 11 values —
+  // the worker turn outcomes ride the same stopReason column) instead of a
+  // hand-copied union, so the two can never drift again.
+  stopReason: import('../diagnostics/diag-log.ts').TurnTimingStopReason;
   /** `null` = the phase was not reached before the turn ended. */
   sendToAgentReadyMs: number | null;
   /** `null` = the phase was not reached before the turn ended. */

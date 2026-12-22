@@ -376,8 +376,13 @@ export interface Message {
   isIntermediate?: boolean;
   // Turn ID: Correlation ID from the API's message.id, groups all messages in an assistant turn
   turnId?: string;
-  // Status type for special status messages (e.g., compacting)
-  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted';
+  // Status type for special status messages (e.g., compacting).
+  // POO-479 unit 4: the four turn-stop markers carry the localized stop note
+  // (chat.turnStop.*) in the renderer; no_response / compaction_failed also
+  // render the「重新发送」affordance. 'continuing' rides the transient status
+  // message the same way 'compacting' always has.
+  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed';
   // Info level for info messages (determines icon/color)
   infoLevel?: 'info' | 'warning' | 'error' | 'success';
   // Error-specific fields (for typed errors with diagnostics)
@@ -784,7 +789,10 @@ export interface AgentEventUsage {
  * turnId: Correlation ID from the API's message.id, groups all events in an assistant turn
  */
 export type AgentEvent =
-  | { type: 'status'; message: string }
+  // POO-479 unit 4: statusType carries the machine-readable phase the renderer
+  // localizes from (compacting = 整理对话, continuing = 接着写) instead of
+  // sniffing the English message text.
+  | { type: 'status'; message: string; statusType?: 'compacting' | 'continuing' }
   | { type: 'info'; message: string }
   | { type: 'text_delta'; text: string; turnId?: string; parentToolUseId?: string }
   | { type: 'text_complete'; text: string; isIntermediate?: boolean; turnId?: string; parentToolUseId?: string; sdkMessageId?: string }
@@ -832,7 +840,32 @@ export type AgentEvent =
   // stretch yields at most start+end; thinking_delta yields NOTHING — this
   // type deliberately has NO text field and must never gain one, so thinking
   // content can never reach the renderer, diagnostics or session.jsonl.
-  | { type: 'thinking_activity'; phase: 'start' | 'end'; turnId?: string };
+  | { type: 'thinking_activity'; phase: 'start' | 'end'; turnId?: string }
+  // POO-479 unit 4 — the pi worker's per-turn contract (plan §3 worker→main),
+  // mapped 1:1 by the Pi event adapter. `prompt_dispatched` is enqueued by
+  // pi-agent.ts right after the prompt is written to the subprocess: the
+  // SessionManager no-motion watchdog arms from it (the worker itself may
+  // wedge, so the fallback timer lives in the main process). `turn_outcome`
+  // is the worker's ONE per-turn terminal — outcome vocabulary is the worker
+  // state machine's (plan §3 回合终态), the auto counters are the worker's
+  // continuation/compaction tallies, reasons are machine tokens
+  // (`polo_turn_end.reasons`).
+  | { type: 'prompt_dispatched' }
+  | {
+      type: 'turn_outcome';
+      outcome: 'completed' | 'aborted' | 'error' | 'incomplete' | 'thinking_only' | 'empty_response' | 'stalled' | 'no_response' | 'compaction_failed';
+      auto: {
+        continuations: number;
+        thinkingRetries: number;
+        emptyRetries: number;
+        toolBlocks: number;
+        limitDowngrades: number;
+        overflowResends: number;
+        compactions: number;
+        segments: number;
+      };
+      reasons: string[];
+    };
 
 /**
  * Generate a unique message ID

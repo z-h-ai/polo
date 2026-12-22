@@ -107,7 +107,8 @@ export interface Session {
   isRegeneratingTitle?: boolean
   currentStatus?: {
     message: string
-    statusType?: string
+    // POO-479 unit 4: the machine phase the ProcessingIndicator localizes from.
+    statusType?: 'compacting' | 'continuing'
   }
   /**
    * POO-436: epoch ms timestamp of the OPEN thinking stretch, set by the
@@ -390,8 +391,10 @@ export type SessionEvent =
   | { type: 'typed_error'; sessionId: string; error: TypedError; timestamp?: number; billingClassification?: SessionBillingErrorClassification }
   | { type: 'complete'; sessionId: string; tokenUsage?: Session['tokenUsage']; hasUnread?: boolean }
   | { type: 'interrupted'; sessionId: string; message?: Message; queuedMessages?: string[] }
-  | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' }
-  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number }
+  // POO-479 unit 4: status gains 'continuing' (接着写 phase); info gains the
+  // four turn-stop markers the renderer maps to chat.turnStop.* copy.
+  | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' }
+  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number }
   | { type: 'title_generated'; sessionId: string; title: string }
   | { type: 'title_regenerating'; sessionId: string; isRegenerating: boolean }
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }
