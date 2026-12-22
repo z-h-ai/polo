@@ -10,7 +10,7 @@ export type DirectEditFace = 'markdown' | 'plain-text' | 'none'
 
 export interface DirectEditFaceControllerSlice {
   status: 'loading' | 'ready'
-  policy: { directEditMode: 'wysiwyg' | 'source' | 'plain-text' | 'none' }
+  policy: { directEditMode: 'wysiwyg' | 'source' | 'plain-text' | 'none'; selectionAllowed: boolean }
   snapshot: { loadError: string | null } | null
   getContent(): string | null
 }
@@ -24,7 +24,16 @@ export function resolveDirectEditFace(
   if (editor.snapshot?.loadError) return 'none'
   if (editor.getContent() === null) return 'none'
   const mode = editor.policy.directEditMode
-  if (previewType === 'markdown' && (mode === 'wysiwyg' || mode === 'source')) return 'markdown'
+  if (previewType === 'markdown') {
+    if (mode === 'wysiwyg' || mode === 'source') return 'markdown'
+    // D8 (staging acceptance): a held lease (or another non-size blocker)
+    // sets directEditMode 'none' but keeps selection capture allowed — the
+    // lease only ever gated DIRECT edit (editability's matrix), 指着说 must
+    // stay reachable. The markdown editor face doubles as the read-only
+    // capture surface: MarkdownFileEditor renders Tiptap editable:false when
+    // directEdit is false and gates its capture on selectionAllowed only.
+    if (mode === 'none' && editor.policy.selectionAllowed) return 'markdown'
+  }
   if ((previewType === 'code' || previewType === 'text' || previewType === 'json') && mode === 'plain-text') return 'plain-text'
   return 'none'
 }

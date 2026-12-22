@@ -45,6 +45,7 @@ mock.module('react-i18next', () => ({
 import * as registry from '../fileEditorRegistry'
 import { setFileEditorClockForTests } from '../fileEditorRegistry'
 import { setFileEditorBridgeForTests, __resetAutoSaveForTests } from '../useAutoSave'
+import { setEditLeaseClockForTests } from '../useEditLease'
 import { ManualClock, deferred } from './manual-clock'
 import type { FileWriteTextInput, FileWriteTextResult } from '@polo-ai/shared/protocol'
 
@@ -60,6 +61,15 @@ const REV2 = '2'.repeat(64)
 /** The file on disk — a form the guard canonicalizes (trailing newline). */
 const FILE_SOURCE = '# Notes\n\nSome **bold** text.\n'
 const CANONICAL = '# Notes\n\nSome **bold** text.'
+
+/** The other user's live lease (POL-403 wire shape) the mount read answers. */
+const HELD_LEASE_DTO = {
+  holderUserId: 'user-a',
+  holderDisplayName: '验收企业账号',
+  holderDeviceName: 'MacBook Pro',
+  acquiredAt: '2026-12-22T04:20:00.000Z',
+  expiresAt: '2099-01-01T00:00:00.000Z',
+}
 
 interface WriteCall {
   input: FileWriteTextInput
@@ -94,6 +104,8 @@ interface MountHarness {
 async function mountMarkdownFileEditor(options: {
   fileContent?: string
   sizeBytes?: number
+  /** D8: mount with a project lease scope whose asset read answers held-by-other. */
+  leaseHeldByOther?: boolean
 } = {}): Promise<MountHarness> {
   const clock = new ManualClock()
   setFileEditorClockForTests(clock)
@@ -143,6 +155,14 @@ async function mountMarkdownFileEditor(options: {
       throw new Error(`unexpected op ${request.op}`)
     },
     onSessionEvent: (_cb: unknown) => () => {},
+    // D8: the project lease scope's non-mutating read answers the OTHER
+    // user's live lease; pcEditLease must exist for the lease bridge.
+    ...(options.leaseHeldByOther
+      ? {
+          pcGetAsset: async (): Promise<unknown> => ({ asset: { editLease: HELD_LEASE_DTO } }),
+          pcEditLease: async (): Promise<unknown> => ({ status: 'held-by-other', lease: HELD_LEASE_DTO }),
+        }
+      : {}),
   }
   Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronApi })
 
@@ -165,7 +185,16 @@ async function mountMarkdownFileEditor(options: {
   const view = render(
     createElement(
       FileEditorHost,
-      { options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' as const } },
+      {
+        options: {
+          realPath: PATH,
+          fileName: 'notes.md',
+          format: 'markdown' as const,
+          ...(options.leaseHeldByOther
+            ? { project: { productSpaceId: 'ps1', projectId: 'p1', assetId: 'a1' }, workspaceId: 'ws1' }
+            : {}),
+        },
+      },
       Probe,
       Face,
     ),
@@ -198,6 +227,7 @@ afterEach(() => {
   __disposeMarkdownGuardForTests()
   setFileEditorClockForTests(null)
   setFileEditorBridgeForTests(null)
+  setEditLeaseClockForTests(null)
 })
 
 describe('POO-450 U10 markdown face: open, save, merge', () => {
@@ -605,5 +635,45 @@ describe('POO-450 review P1-8: the face re-seeds from the remount resync', () =>
     // An untouched re-seeded face never writes back.
     expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
     view.unmount()
+  })
+})
+
+describe('POO-450 D8 (staging): the lease-held markdown face stays the capture surface', () => {
+  it('mounts the read-only WYSIWYG face under held-by-other and still captures selections (指着说)', async () => {
+    setEditLeaseClockForTests(new ManualClock())
+    const h = await mountMarkdownFileEditor({ leaseHeldByOther: true })
+
+    // The capability verdict — direct edit closed by the lease, capture and
+    // point-and-say untouched (the lease only ever gated direct edit).
+    expect(h.context.current?.policy).toMatchObject({
+      directEdit: false,
+      directEditMode: 'none',
+      selectionAllowed: true,
+      pointAndSay: true,
+    })
+    // The lease the mount read answered: held-by-other with the holder name
+    // (the 「XX 正在编辑」 banner rides this state).
+    const lease = h.context.current?.lease as { state: { phase: string; holderName: string | null } }
+    expect(lease.state.phase).toBe('held-by-other')
+    expect(lease.state.holderName).toBe('验收企业账号')
+
+    // The EDITOR face mounted (not the bare <Markdown> viewer) — read-only
+    // Tiptap: prose rendered, not editable, no source textarea.
+    expect(h.face()).not.toBeNull()
+    expect(h.prose()).not.toBeNull()
+    expect(h.prose()?.getAttribute('contenteditable')).toBe('false')
+    expect(h.textarea()).toBeNull()
+
+    // 指着说: a selection on the read-only prose lands in the U8 context —
+    // the mini input renders from it and sends with it.
+    await act(async () => { h.handle.current?.selectRange(18, 22) })
+    const selection = h.context.current?.currentSelection as { text: string; format: string } | null
+    expect(selection).not.toBeNull()
+    expect(selection?.text).toBe('text')
+    expect(selection?.format).toBe('markdown')
+
+    // Collapsing clears it.
+    await act(async () => { h.handle.current?.selectRange(18, 18) })
+    expect(h.context.current?.currentSelection).toBeNull()
   })
 })
