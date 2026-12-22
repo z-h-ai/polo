@@ -45,3 +45,9 @@
 - 完整运维手册：`~/zeabur-migration/INFRA-PLAYBOOK.md`。
 
 核心三条：新子域名必须"双登记"（阿里云 alidns 生效解析 + 腾讯 DNSPod 登记，缺一可能被腾讯侧拦截）；CI 部署走 `https://deploy.z-h-ai.com` + token，禁止回退 SSH 传输；禁止给腾讯 CWP 加地区登录白名单（会把真实入侵静音）。
+
+## 发版（取号发车）
+- 发版只走 `git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`）。不要自己挑版本号、不要手工打或推 `v*` tag、不要挪已发的 tag。
+- 号由发号器在收尾那一刻分配；发布分支名里预写的号只是预测。同一时间只有一个版本在发，别人在发时会直接告诉你等谁。
+- CI 失败重跑 failed，不换号；要改内容用 `git-flow-release-finish --abandon` 作废跳号后重来。
+- 看谁在发：`git-flow-release-finish --status`。上线并核验更新通道后必须 `git-flow-release-finish --done` 交还，否则下一个版本发不出去。
