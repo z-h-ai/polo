@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, ListTree, RotateCw } from 'lucide-react'
 import {
@@ -9,6 +9,7 @@ import {
   JSONPreviewOverlay,
   Markdown,
   PdfPagedViewer,
+  Spinner,
   applyChangeHighlights,
   clearChangeHighlights,
   ensureFileEditorHighlightStyles,
@@ -21,8 +22,21 @@ import { activeHeadingIndex, collectHeadings, type MarkdownHeading } from '@/com
 import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
 import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
 import { resolveDirectEditFace } from '@/components/file-editor/direct-edit-face'
-import { MarkdownFileEditor } from '@/components/file-editor/MarkdownFileEditor'
-import { PlainTextFileEditor } from '@/components/file-editor/PlainTextFileEditor'
+
+// F1 (POO-450 staging acceptance): both editing faces pulled the tiptap
+// chunk (~838KB) into the first-screen static closure (7,052,844B >
+// 4,815,872B budget) — MarkdownFileEditor renders it directly, and
+// PlainTextFileEditor reaches it through the static markdown-editability
+// guard import (createMarkdownGuardEditor). FilePreviewPane is statically
+// imported by App.tsx, so both faces go behind lazy boundaries — same shape
+// as the POO-391 settings pages (settings-pages.ts + MainContentPanel's
+// centred-Spinner Suspense).
+const MarkdownFileEditor = lazy(() =>
+  import('@/components/file-editor/MarkdownFileEditor').then((m) => ({ default: m.MarkdownFileEditor })),
+)
+const PlainTextFileEditor = lazy(() =>
+  import('@/components/file-editor/PlainTextFileEditor').then((m) => ({ default: m.PlainTextFileEditor })),
+)
 
 export interface FilePreviewPaneProps {
   state: FilePreviewState
@@ -167,11 +181,19 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
   // overlay for the editing face (same autosave pipeline, U7 engine).
   if (directFace === 'plain-text' && text !== null && !state.error) {
     return (
-      <PlainTextFileEditor
-        onClose={onClose}
-        filePath={state.filePath}
-        {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
-      />
+      <Suspense
+        fallback={
+          <div className="h-full flex items-center justify-center">
+            <Spinner className="text-lg text-muted-foreground" />
+          </div>
+        }
+      >
+        <PlainTextFileEditor
+          onClose={onClose}
+          filePath={state.filePath}
+          {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
+        />
+      </Suspense>
     )
   }
   if (text !== null && !state.error && code) return <CodePreviewOverlay {...common} content={text} language={state.type === 'code' ? state.language : 'plaintext'} mode="read" />
@@ -231,7 +253,17 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
           // swaps. The ref'd container keeps carrying the headings + highlight
           // lookups for both effects above.
           <div ref={markdownScrollRef} className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-2">
-            <MarkdownFileEditor />
+            {/* F1: the tiptap chunk resolves on first markdown mount; the
+                local Suspense keeps the loading state inside the pane body. */}
+            <Suspense
+              fallback={
+                <div className="h-full flex items-center justify-center">
+                  <Spinner className="text-lg text-muted-foreground" />
+                </div>
+              }
+            >
+              <MarkdownFileEditor />
+            </Suspense>
           </div>
         ) : (
           <div ref={markdownScrollRef} className="flex-1 overflow-auto p-4"><Markdown mode="minimal">{text}</Markdown></div>
