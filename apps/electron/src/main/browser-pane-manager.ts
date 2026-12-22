@@ -13,7 +13,7 @@
 
 import {BrowserActionNotDispatched, digestFacts, type BrowserActionFacts} from '@polo-ai/shared/agent/browser-action-authorization'
 import type { AgentBrowserControlCommand, AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
-import { join, parse as parsePath } from 'path'
+import { join, normalize, parse as parsePath, sep } from 'path'
 import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, realpathSync } from 'fs'
 import { tmpdir } from 'os'
@@ -73,8 +73,11 @@ export type { BrowserInstanceInfo }
  * arbitrary script. Between the authorization and the dispatch the TOP-LEVEL
  * frame identity — url + documentId, the same trusted anchors the inspected
  * facts carry — must be UNCHANGED. Evaluate has no usable element digest (its
- * probe resolves the volatile page-level target by design), so the identity
- * comparison replaces the digest comparison the element verbs get.
+ * probe resolves the volatile page-level target by design), so this identity
+ * check is LAYERED ON TOP of the shared digest mechanism rather than a
+ * replacement of it: the digest comparison keeps guarding the element verbs,
+ * and evaluate runs the identity comparison as ITS additional gate in the
+ * same pre-dispatch position.
  *
  * A mismatch refuses with the SAME 「Browser target changed」 verdict the click
  * path uses: isPageChangeRefusal maps it to the settled 'page_or_policy_changed'
@@ -88,6 +91,27 @@ export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'u
 }
 
 /**
+ * POO-477 review P2-3: Polo's OWN temp STAGING prefixes — the tmpdir shapes
+ * Polo itself writes and a browser upload may legitimately consume:
+ *   - polo-ai-transfer-<uuid>/          chunked chat-transfer staging
+ *                                       (server-core handlers/rpc/transfer)
+ *   - polo-pc-upload-staging/<batchId>/ zip-batch staging
+ *                                       (server-core project-context/batch-staging)
+ *   - polo-transcode-<random>/          image transcode output (main/platform)
+ *   - polo-myapps-<random>/             genui app bundle staging (handlers/genui)
+ * Entries are PATH PREFIXES, not directory names: mkdtemp templates carry a
+ * random suffix, so the match is a literal startsWith against the canonical
+ * temp root (trailing separators are part of the prefix where the staging
+ * root is a fixed name).
+ */
+const BROWSER_UPLOAD_TMP_STAGING_PREFIXES: readonly string[] = [
+  'polo-ai-transfer-',
+  'polo-pc-upload-staging/',
+  'polo-transcode-',
+  'polo-myapps-',
+]
+
+/**
  * POO-404 rule 13 (承接于 POO-477, browser upload scenario only): the allowed
  * directories for an upload path check — the workspace whitelist PLUS the
  * canonical OS temp directory spelling. The shared containment compares the
@@ -95,6 +119,10 @@ export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'u
  * realpathed here: on macOS os.tmpdir() reports /var/folders/… while a real
  * file resolves to /private/var/…, and without the canonical spelling the
  * session-attachment upload was refused as outside allowed directories.
+ * (POO-477 review P2-3 narrows the EFFECTIVE temp allowance in
+ * {@link resolveUploadPaths} down to {@link BROWSER_UPLOAD_TMP_STAGING_PREFIXES}
+ * — this list stays the shared-validator input so canonical-spelling matches
+ * keep working there; the shared validator itself is untouched.)
  */
 export function browserUploadAllowedDirs(workspaceId: string | null | undefined): string[] {
   const dirs = [...getWorkspaceAllowedDirs(workspaceId)]
@@ -104,6 +132,29 @@ export function browserUploadAllowedDirs(workspaceId: string | null | undefined)
     dirs.push(tmpdir())
   }
   return dirs
+}
+
+/**
+ * POO-477 review P2-3: true when a REAL file path sits under the OS temp
+ * directory but OUTSIDE every Polo staging prefix. The shared validator's
+ * base set hardcodes the whole temp dir (shared code untouched), so the
+ * browser-upload scenario narrows AFTER it: an arbitrary app's file under
+ * tmpdir refuses with the shared wording, while Polo's staged attachments
+ * (chat transfer, zip batches, transcoded images, genui bundles) pass.
+ */
+export function outsideBrowserUploadTmpStaging(realPath: string): boolean {
+  let canonicalTmp: string
+  try {
+    canonicalTmp = realpathSync.native(tmpdir())
+  } catch {
+    canonicalTmp = tmpdir()
+  }
+  const candidate = normalize(realPath)
+  const tmpRoot = normalize(canonicalTmp)
+  const underTmp = candidate === tmpRoot || candidate.startsWith(tmpRoot + sep)
+  if (!underTmp)
+    return false
+  return !BROWSER_UPLOAD_TMP_STAGING_PREFIXES.some(prefix => candidate.startsWith(normalize(join(tmpRoot, prefix))))
 }
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
@@ -4245,14 +4296,20 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * directory — session attachments live under it, and the shared validator
    * judges the file's REAL path against the RAW tmpdir spelling, which on
    * macOS (/var/folders/… → /private/var/…) refused every real temp file as
-   * outside allowed directories. Scoped to this scenario on purpose: the
-   * shared validator and every other caller stay untouched.
+   * outside allowed directories. POO-477 review P2-3: the temp allowance is
+   * NARROWED to Polo's own staging prefixes afterwards — the shared
+   * validator's base set (and its verdict for home/workspace paths) stays
+   * untouched, but a temp-resident real path outside
+   * {@link BROWSER_UPLOAD_TMP_STAGING_PREFIXES} refuses with the shared
+   * wording. Scoped to this scenario on purpose: the shared validator and
+   * every other caller stay untouched.
    */
   private async resolveUploadPaths(filePaths: string[]): Promise<string[]> {
     const safePaths: string[] = []
     for (const p of filePaths) {
       const workspaceId = this.resolveLaunchWorkspaceId()
       const safePath = await validateFilePath(p, browserUploadAllowedDirs(workspaceId))
+      if (outsideBrowserUploadTmpStaging(safePath)) throw new Error('Access denied: file path is outside allowed directories')
       if (!existsSync(safePath)) throw new Error(`File not found: ${p}`)
       safePaths.push(safePath)
     }

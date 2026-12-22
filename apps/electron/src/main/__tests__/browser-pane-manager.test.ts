@@ -2350,34 +2350,105 @@ describe('POO-477 (承接 POO-292 遗留一): evaluate pre-dispatch review', asy
   })
 })
 
-describe('POO-404 rule 13 (承接于 POO-477): browser upload allows the OS temp directory', async () => {
-  const { browserUploadAllowedDirs } = await import('../browser-pane-manager')
+describe('POO-404 rule 13 (承接于 POO-477) + review P2-3: browser upload narrows the temp allowance to Polo staging prefixes', async () => {
+  const { browserUploadAllowedDirs, outsideBrowserUploadTmpStaging } = await import('../browser-pane-manager')
   const { validateFilePath } = await import('@polo-ai/server-core/handlers')
 
-  it('a REAL temp file under os.tmpdir() is no longer judged out of bounds for the browser upload', async () => {
-    // The shared validator judges the file's REAL path against the RAW dir
-    // spellings. On a symlinked-temp host (macOS /var/folders → /private/var)
-    // the raw tmpdir alone refused every real temp file — the exact POO-404
-    // rule 13 breakage that blocked the external upload acceptance.
+  it('the allowed dirs still carry the canonical tmpdir spelling (shared-validator input, unchanged)', async () => {
     const canonicalTmp = realpathSync.native(tmpdir())
     const dirs = browserUploadAllowedDirs(null)
     expect(dirs).toContain(canonicalTmp)
-    const dir = mkdtempSync(join(tmpdir(), 'poo404-upload-'))
+  })
+
+  it('a REAL staged file under a Polo staging prefix passes; a non-Polo tmpdir path refuses', async () => {
+    // Review P2-3: the browser upload consumes Polo's OWN temp staging shapes
+    // only (chat transfer / zip batch / transcode / genui staging). An
+    // arbitrary app's file under the OS temp directory is no longer uploadable.
+    const canonicalTmp = realpathSync.native(tmpdir())
+    const staged = mkdtempSync(join(tmpdir(), 'polo-transcode-'))
+    const foreign = mkdtempSync(join(tmpdir(), 'foreign-app-'))
     try {
-      const attachment = join(dir, 'session-attachment.jsonl')
-      writeFileSync(attachment, 'poo404-fixture')
-      // The baseline: RAW tmpdir alone may refuse the real file (host-dependent).
-      const rawOnly = await validateFilePath(attachment, [tmpdir()]).then(() => 'allowed', (e: Error) => e.message)
-      if (rawOnly !== 'allowed') expect(rawOnly).toContain('outside allowed directories')
-      // The fix: the browser-upload allowed dirs pass on EVERY host.
-      await expect(validateFilePath(attachment, dirs)).resolves.toContain('session-attachment.jsonl')
-      // The sensitive-file list still wins INSIDE the temp dir.
-      const sensitive = join(dir, 'secrets.txt')
+      const stagedFile = join(staged, 'out.jpg')
+      writeFileSync(stagedFile, 'jpeg-bytes')
+      // The prefix guard answers by REAL path (macOS /var → /private/var).
+      expect(outsideBrowserUploadTmpStaging(realpathSync.native(stagedFile))).toBe(false)
+      // The shared validator accepts it through the canonical tmpdir spelling…
+      await expect(validateFilePath(stagedFile, browserUploadAllowedDirs(null))).resolves.toContain('out.jpg')
+      // …and a non-Polo temp path refuses.
+      const foreignFile = join(foreign, 'other-app.dat')
+      writeFileSync(foreignFile, 'x')
+      expect(outsideBrowserUploadTmpStaging(realpathSync.native(foreignFile))).toBe(true)
+      // Every listed staging prefix passes the guard; tmpdir-root and other
+      // Polo-ish-but-unlisted names do not.
+      for (const prefix of ['polo-ai-transfer-x', join('polo-pc-upload-staging', 'batch'), 'polo-myapps-x']) {
+        expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, prefix, 'file.bin'))).toBe(false)
+      }
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'random-download.bin'))).toBe(true)
+      expect(outsideBrowserUploadTmpStaging(join(canonicalTmp, 'polo-unknown-1', 'f'))).toBe(true)
+      // Paths OUTSIDE the temp directory are not this guard's concern (home/
+      // workspace handling stays with the shared validator).
+      expect(outsideBrowserUploadTmpStaging(join(homedir(), 'docs', 'report.txt'))).toBe(false)
+      // The sensitive-file list still wins INSIDE a staging prefix.
+      const sensitive = join(staged, 'secrets.txt')
       writeFileSync(sensitive, 'nope')
-      await expect(validateFilePath(sensitive, dirs)).rejects.toThrow('sensitive')
-      // Paths outside home/temp/workspace stay refused.
-      const outside = sep === '\\' ? 'Z:\\forbidden\\x.txt' : '/forbidden/poo404.txt'
-      await expect(validateFilePath(outside, dirs)).rejects.toThrow('Access denied')
-    } finally { rmSync(dir, { recursive: true, force: true }) }
+      await expect(validateFilePath(sensitive, browserUploadAllowedDirs(null))).rejects.toThrow('sensitive')
+    } finally {
+      rmSync(staged, { recursive: true, force: true })
+      rmSync(foreign, { recursive: true, force: true })
+    }
+  })
+
+  it('resolveUploadPaths refuses a temp file outside the Polo staging prefixes before dispatch', async () => {
+    // End-to-end through the upload validation seam: the foreign temp file is
+    // refused with the shared wording (mapped to [BROWSER_PRE_DISPATCH] by the
+    // authorized-upload branch), the staged file passes validation.
+    const { BrowserPaneManager } = await import('../browser-pane-manager')
+    const manager = new BrowserPaneManager()
+    const staged = mkdtempSync(join(tmpdir(), 'polo-transcode-'))
+    const foreign = mkdtempSync(join(tmpdir(), 'foreign-app-'))
+    try {
+      manager.createInstance('p2-3-upload')
+      const instance = (manager as any).instances.get('p2-3-upload')
+      const coreFacts = {
+        connected: true, frameUrl: 'https://example.com/', url: 'https://example.com/', tag: 'input',
+        role: '', name: '', href: '', inputType: 'file', formText: '', fields: {},
+        hasInlineMutation: false, zoomFactor: 1, documentId: 'doc:1',
+      }
+      const setFiles = mock(async () => ({}))
+      ;(instance as any).cdp = {
+        inspectAction: mock(async () => coreFacts),
+        withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+        beforeActionInput: mock(async () => {}),
+        setFileInputFiles: setFiles,
+      }
+      writeFileSync(join(staged, 'attachment.pdf'), 'pdf')
+      const stagedFile = realpathSync.native(join(staged, 'attachment.pdf'))
+      writeFileSync(join(foreign, 'nope.txt'), 'x')
+      const foreignFile = realpathSync.native(join(foreign, 'nope.txt'))
+      await expect(manager.executeAuthorizedAction(
+        'p2-3-upload',
+        ['upload', '@e3', foreignFile],
+        { ...coreFacts, browserId: 'p2-3-upload' } as any,
+        'upload',
+        ['@e3', [foreignFile]],
+        'a'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('outside allowed directories')
+      expect((setFiles as any).mock.calls.length).toBe(0)
+      await manager.executeAuthorizedAction(
+        'p2-3-upload',
+        ['upload', '@e3', stagedFile],
+        { ...coreFacts, browserId: 'p2-3-upload' } as any,
+        'upload',
+        ['@e3', [stagedFile]],
+        'b'.repeat(36),
+        Date.now() + 60_000,
+      )
+      expect((setFiles as any).mock.calls.length).toBe(1)
+    } finally {
+      rmSync(staged, { recursive: true, force: true })
+      rmSync(foreign, { recursive: true, force: true })
+      manager.destroyAll?.()
+    }
   })
 })
