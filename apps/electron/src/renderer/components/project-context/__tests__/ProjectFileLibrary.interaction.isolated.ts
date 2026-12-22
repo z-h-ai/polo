@@ -727,9 +727,13 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
     // The empty face offers the upload entry on the same canShare gate.
     const emptyUpload = screen.getByTestId('pc-empty-upload') as HTMLButtonElement
     expect(emptyUpload.disabled).toBe(false)
-    // The personal merged empty hint replaces the team phrasing (POO-328).
-    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMergedPersonal'))
-    expect(screen.getByTestId('pc-empty').textContent).not.toContain(i18n.t('projectContext.library.emptyHintMerged'))
+    // POO-456/POO-454: the empty card reads the files-scope keys (emptyTitle /
+    // emptyHint) whose VALUE is now one unified sentence — the old POO-328
+    // Merged-vs-MergedPersonal discrimination is meaningless at the text level
+    // (POO-454 naming-changed) and lives on as key-level assertions in the
+    // library-chrome suite (LIB-LIB-03). Here we keep the POO-269 gate intent:
+    // personal space + canShare → the card renders WITH a usable upload entry.
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHint'))
   })
 
   it('the ENTERPRISE gate keeps libraryReady: the same fixture stays disabled', async () => {

@@ -3,7 +3,7 @@
  * FreeFormInput.submit-gate.isolated.ts).
  *
  * Proven here: the flat panel opens on 「+」 with the three groups, upload →
- * the hidden file input, 引用项目文件 → the `@` handed to the project-file
+ * the hidden file input, 引用资料 → the `@` handed to the project-file
  * popover, a picked skill (and a second one) landing in the composer body as
  * `[skill:slug] ` mentions, the 「创建技能…」 tail callback, the empty-group
  * tail-only shape, the prompts group (pick / create / failure / loading /
@@ -97,7 +97,7 @@ mock.module('@/components/app-shell/AttachmentPreview', () => ({
 mock.module('@/components/chat/ElementReferenceChips', () => ({ ElementReferenceChips: () => null }))
 mock.module('@/components/project-context/ProjectAssetChip', () => ({ ProjectAssetDraftChips: () => null }))
 
-// The @ project-file popover — the 引用项目文件 entry hands the new `@`
+// The @ project-file popover — the 引用资料 entry hands the new `@`
 // trigger HERE; the stub records the handoff (its real behavior is POO-196's).
 const assetStub = {
   openCalls: [] as Array<{ value: string; caret: number }>,
@@ -226,14 +226,14 @@ describe('POO-402 「+」 扁平面板', () => {
     fireEvent.click(screen.getByTestId('composer-plus-button'))
     expect(screen.getByTestId('composer-plus-panel')).toBeTruthy()
     expect(screen.getByTestId('composer-plus-upload').textContent).toContain('上传文件')
-    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用项目文件')
+    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用资料')
     expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
     // The old two-level surface is gone.
     expect(screen.queryByTestId('composer-plus-menu')).toBeNull()
     expect(screen.queryByTestId('composer-plus-skills')).toBeNull()
     expect(screen.queryByTestId('composer-plus-layer')).toBeNull()
     // 底部提示行（规则 07）。
-    expect(screen.getByTestId('flat-footer').textContent).toContain('项目文件')
+    expect(screen.getByTestId('flat-footer').textContent).toContain('资料')
   })
 
   it('the upload row drives the EXISTING hidden file input (limits unchanged)', () => {
@@ -250,7 +250,7 @@ describe('POO-402 「+」 扁平面板', () => {
     expect(screen.queryByTestId('composer-plus-panel')).toBeNull()
   })
 
-  it('引用项目文件 inserts `@` at the caret and hands the trigger to the project-file popover', async () => {
+  it('引用资料 inserts `@` at the caret and hands the trigger to the project-file popover', async () => {
     harness({ inputValue: '帮我核对' })
     typeComposerText('帮我核对')
     assetStub.openCalls.length = 0
@@ -621,7 +621,7 @@ describe('POO-402 紧凑抽屉 — 单视图同一分组列表（规则 18）', 
     harness({ compactMode: true, promptTemplates: PROMPTS })
     fireEvent.click(screen.getByTestId('composer-plus-button'))
     expect(screen.getByTestId('composer-plus-upload').textContent).toContain('上传文件')
-    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用项目文件')
+    expect(screen.getByTestId('composer-plus-mention-file').textContent).toContain('引用资料')
     expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
     expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
     expect(screen.getByTestId('skill-picker-add')).toBeTruthy()

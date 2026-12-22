@@ -6,8 +6,8 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
  * POO-383 U5 — the converged failure model's copy contracts (PFR-49/50/52):
  *
  * - PFR-49 前半: a DEAD NETWORK (transport loss / NETWORK_ERROR) reads
- *   「连不上服务器」 and never 「服务暂时不可用」;
- * - PFR-49 后半: a SERVER OUTAGE (5xx / SERVER_ERROR) reads 「服务暂时不可用」
+ *   「连不上服务器」 and never 「项目资料库暂时不可用」;
+ * - PFR-49 后半: a SERVER OUTAGE (5xx / SERVER_ERROR) reads 「项目资料库暂时不可用」
  *   and never 「检查网络」/「连不上服务器」;
  * - PFR-50 (置位部分): a signin-class failure marks the first-class state,
  *   a success or a different scope's read clears it;
@@ -64,16 +64,16 @@ describe('PFR-49: the offline vs serviceUnavailable copy split', () => {
     expect(i18n.t(coded)).not.toContain('服务暂时不可用')
   })
 
-  it('a server-side 5xx reads 服务暂时不可用 and never 检查网络 / 连不上服务器', () => {
+  it('a server-side 5xx reads 项目资料库暂时不可用 and never 检查网络 / 连不上服务器', () => {
     const key = projectContextErrorKey(Object.assign(new Error('server exploded'), { code: 'SERVER_ERROR', status: 503 }))
     expect(key).toBe('projectContext.failure.serviceUnavailable.message')
     const copy = i18n.t(key)
-    expect(copy).toContain('服务暂时不可用')
+    expect(copy).toContain('项目资料库暂时不可用')
     expect(copy).not.toContain('检查网络')
     expect(copy).not.toContain('连不上服务器')
     // A bare status-only failure lands on the same face.
     const statusOnly = projectContextErrorKey(Object.assign(new Error('boom'), { status: 500 }))
-    expect(i18n.t(statusOnly)).toContain('服务暂时不可用')
+    expect(i18n.t(statusOnly)).toContain('项目资料库暂时不可用')
   })
 })
 
@@ -215,7 +215,7 @@ describe('the converged wrappers keep the business-rule keys', () => {
 
   it('the file-tab faces: offline keeps 连不上服务器, the new serviceUnavailable face exists, signin reads the first-class copy', () => {
     expect(i18n.t('browserArea.file.failure.offline')).toContain('连不上服务器')
-    expect(i18n.t('browserArea.file.failure.serviceUnavailable')).toContain('服务暂时不可用')
+    expect(i18n.t('browserArea.file.failure.serviceUnavailable')).toContain('项目资料库暂时不可用')
     expect(i18n.t('browserArea.file.failure.serviceUnavailable')).not.toContain('检查网络')
     expect(i18n.t('projectContext.failure.signinRequired.title')).toBe('登录已失效')
   })

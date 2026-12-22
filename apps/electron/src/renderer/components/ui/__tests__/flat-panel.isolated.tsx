@@ -187,13 +187,13 @@ describe('flatDrawerListMaxHeight — 抽屉列表随视口收紧（M2）', () =
 })
 
 describe('FlatFooter — 底部提示行', () => {
-  it('renders the three hint labels (@ 项目文件 · / 模式与提示词 · $ 技能)', () => {
+  it('renders the three hint labels (@ 资料 · / 模式与提示词 · $ 技能)', () => {
     renderPanel([{ id: 'skills', title: '技能', rows: [itemRow('row-a', '发布检查清单')] }], {
       footer: createElement(flat.FlatFooter),
     })
     const footer = screen.getByTestId('flat-footer')
     expect(footer.textContent).toContain('@')
-    expect(footer.textContent).toContain('项目文件')
+    expect(footer.textContent).toContain('资料')
     expect(footer.textContent).toContain('/')
     expect(footer.textContent).toContain('模式与提示词')
     expect(footer.textContent).toContain('$')
