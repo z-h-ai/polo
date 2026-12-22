@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
 
+import { rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { parseArgs } from 'node:util'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { dump, load } from 'js-yaml'
 import {
   preparePlatformRuntime,
   stagePlatformRuntimeHelpers,
@@ -16,6 +18,83 @@ export interface ElectronDistOptions {
   dev: boolean
   rootDir: string
   electronDir: string
+}
+
+// POO-485: electron-builder.yml carries the double-click auto-install DMG
+// layout (new background, no Applications link). POLO_DMG_AUTO_INSTALL=0 must
+// ship the original drag-to-install layout instead — the marker script skips
+// on the same switch, so both halves of the fallback live on one flag.
+//
+// electron-builder's config merge (builder-util deepAssign) CONCATENATES
+// arrays instead of replacing them, so `dmg.contents` cannot be restored via
+// `--config.dmg.*` CLI overrides (the old icons would survive next to the
+// restored ones). Instead, for such runs we write a patched full copy of
+// electron-builder.yml next to the original (same directory, so every
+// relative path inside it resolves exactly like the original) and point
+// `--config` at it for this one invocation; the copy is removed afterwards.
+const DRAG_FALLBACK_ENV = 'POLO_DMG_AUTO_INSTALL'
+
+export const DRAG_FALLBACK_DMG_CONFIG = {
+  // Byte-for-byte the dmg section of electron-builder.yml before POO-485.
+  background: 'resources/dmg-background-drag.tiff',
+  contents: [
+    { x: 130, y: 200 },
+    { x: 410, y: 200, type: 'link', path: '/Applications' },
+  ],
+} as const
+
+export function usesDragFallbackDmgLayout(
+  platform: Platform,
+  env: Record<string, string | undefined>,
+): boolean {
+  return platform === 'darwin' && env[DRAG_FALLBACK_ENV] === '0'
+}
+
+/** Pure: returns a copy of `config` whose `dmg` section carries the
+ * drag-to-install fallback layout; everything outside `dmg` is untouched and
+ * the input is never mutated. */
+export function applyDragFallbackDmgConfig(
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...config,
+    dmg: {
+      ...(typeof config.dmg === 'object' && config.dmg !== null ? config.dmg : {}),
+      ...DRAG_FALLBACK_DMG_CONFIG,
+    },
+  }
+}
+
+/** Writes the patched builder config for a drag-fallback run and returns its
+ * absolute path; the caller must remove it once electron-builder exits. */
+export async function writeDragFallbackBuilderConfig(electronDir: string): Promise<string> {
+  const baseConfigPath = resolve(electronDir, 'electron-builder.yml')
+  const config = applyDragFallbackDmgConfig(
+    (await Bun.YAML.parse(await Bun.file(baseConfigPath).text())) as Record<string, unknown>,
+  )
+  const fallbackConfigPath = resolve(electronDir, `.electron-builder-drag-fallback-${process.pid}.yml`)
+  // Serialize with the repo's js-yaml — the same library electron-builder uses
+  // to read configs. Bun.YAML.stringify escapes U+00A9 (©) as the literal `\P`,
+  // which js-yaml 4.1.1 parses back as U+2029: the packaged Info.plist would
+  // carry `Copyright <U+2029> 2026 Polo AI` instead of
+  // `copyright: Copyright © 2026 Polo AI` from electron-builder.yml.
+  // Options match finalize-electron-update-manifest.ts (no folding, no anchors).
+  const serialized = dump(config, { lineWidth: -1, noRefs: true })
+  // Round-trip guard: what electron-builder will read back must deep-equal the
+  // config assembled here — checked BEFORE writing, so a lossy serialization
+  // fails the build instead of shipping a silently altered fallback layout.
+  if (!isDeepStrictEqual(load(serialized), config)) {
+    throw new Error(
+      `Drag-fallback builder config for ${baseConfigPath} does not survive a `
+      + `js-yaml round trip; refusing to write a config that would package a `
+      + `different layout than the assembled one`,
+    )
+  }
+  await Bun.write(fallbackConfigPath, serialized)
+  console.log(
+    `${DRAG_FALLBACK_ENV}=0: packaging the drag-to-install DMG layout via ${fallbackConfigPath}`,
+  )
+  return fallbackConfigPath
 }
 
 interface ElectronDistDependencies {
@@ -65,22 +144,31 @@ const defaultDependencies: ElectronDistDependencies = {
       win32: '--win',
       linux: '--linux',
     }[options.platform]
-    await runCommand(
-      [
-        process.execPath,
-        'x',
-        'electron-builder',
-        '--config',
-        'electron-builder.yml',
-        targetFlag,
-        `--${options.arch}`,
-        ...(options.platform === 'darwin' && options.dev
-          ? ['--config.mac.notarize=false']
-          : []),
-      ],
-      options.electronDir,
-      env,
-    )
+    const dragFallbackConfigPath = usesDragFallbackDmgLayout(options.platform, env)
+      ? await writeDragFallbackBuilderConfig(options.electronDir)
+      : null
+    try {
+      await runCommand(
+        [
+          process.execPath,
+          'x',
+          'electron-builder',
+          '--config',
+          dragFallbackConfigPath ?? 'electron-builder.yml',
+          targetFlag,
+          `--${options.arch}`,
+          ...(options.platform === 'darwin' && options.dev
+            ? ['--config.mac.notarize=false']
+            : []),
+        ],
+        options.electronDir,
+        env,
+      )
+    } finally {
+      if (dragFallbackConfigPath) {
+        await rm(dragFallbackConfigPath, { force: true })
+      }
+    }
   },
   async finalizeArtifacts(options) {
     if (options.platform === 'darwin') {

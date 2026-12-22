@@ -1,5 +1,6 @@
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { writeDmgAutoInstallMarker } = require('./dmg-auto-install-marker.cjs');
 
 function requireMacNotaryCredentials(env) {
   const credentials = {
@@ -56,24 +57,41 @@ function notarizeMacDmgArtifacts(artifactPaths, { env = process.env, run = spawn
   }
 }
 
-async function afterAllArtifactBuild(context) {
+// `dependencies` is test-injection only (production callers omit it):
+// - markerInjector: the DMG repack step (overridable to record call ordering)
+// - run: spawnSync for notary commands and final artifact validation
+// - env: credential/validation-mode source (defaults to the real process env)
+async function afterAllArtifactBuild(context, { markerInjector = writeDmgAutoInstallMarker, run = spawnSync, env = process.env } = {}) {
   const artifactPaths = context.artifactPaths || [];
   const releaseDir = context.outDir
     || (artifactPaths[0] ? path.dirname(artifactPaths[0]) : path.join(__dirname, '..', 'release'));
   const joinedNames = artifactPaths.map((artifact) => path.basename(artifact)).join('\n');
   const arch = /(?:^|[-_])arm64(?:[.-]|$)|aarch64/i.test(joinedNames) ? 'arm64' : 'x64';
-  const mode = process.env.POLO_AI_ARTIFACT_VALIDATION_MODE || 'smoke';
-  const previousArtifact = process.env.POLO_AI_PREVIOUS_ARTIFACT;
+  const mode = env.POLO_AI_ARTIFACT_VALIDATION_MODE || 'smoke';
+  const previousArtifact = env.POLO_AI_PREVIOUS_ARTIFACT;
   if (mode === 'full' && !previousArtifact) {
     throw new Error(
       'POO-14 full artifact validation requires POLO_AI_PREVIOUS_ARTIFACT',
     );
   }
 
+  // POO-485 double-click auto-install: bake the marker into every darwin DMG
+  // BEFORE the outer notarization below — repacking rewrites the image and
+  // its file hash, which would invalidate an already stapled notary ticket
+  // (PKG-D05). Runs in every darwin mode including smoke: local E2E consumes
+  // smoke DMGs and needs the marker too. POO_DMG_AUTO_INSTALL=0 skips it
+  // (drag-to-install fallback build, PKG-D03).
+  if (process.platform === 'darwin') {
+    const dmgPaths = artifactPaths.filter((artifact) => path.extname(artifact).toLowerCase() === '.dmg');
+    for (const dmgPath of dmgPaths) {
+      markerInjector(dmgPath);
+    }
+  }
+
   // Development smoke builds deliberately disable notarization. Production
   // release modes must finalize the outer DMG before its release audit runs.
   if (process.platform === 'darwin' && mode !== 'smoke') {
-    notarizeMacDmgArtifacts(artifactPaths);
+    notarizeMacDmgArtifacts(artifactPaths, { env, run });
   }
 
   let command;
@@ -110,11 +128,11 @@ async function afterAllArtifactBuild(context) {
     ];
   }
 
-  const result = spawnSync(command, args, {
+  const result = run(command, args, {
     encoding: 'utf8',
     stdio: 'inherit',
     timeout: mode === 'full' || mode === 'bootstrap' || mode === 'signing' ? 15 * 60_000 : 5 * 60_000,
-    env: process.env,
+    env,
   });
   if (result.error || result.status !== 0) {
     throw new Error(
