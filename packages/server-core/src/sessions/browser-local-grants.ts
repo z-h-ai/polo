@@ -14,6 +14,7 @@
 
 import { getPermissionMode, type PermissionMode } from '@polo-ai/shared/agent/mode-manager'
 import type { BrowserActionSettleReason } from '@polo-ai/shared/agent/browser-action-authorization'
+import type { WebsiteGrantCategory } from '@polo-ai/shared/agent/core/remembered-grants'
 
 /**
  * Session-scoped "always allow" grants (POO-378 rule 10): per session a set
@@ -44,6 +45,66 @@ export class BrowserLocalSessionGrants {
   clear(sessionId: string): void {
     this.bySession.delete(sessionId)
   }
+}
+
+/**
+ * POO-472 (spec §4 记住的授权): session-scoped 「这次对话都允许」 grants for
+ * REAL website actions, hosted on the SessionManager in the same pattern as
+ * `BrowserLocalSessionGrants` — the `BrowserActionAuthorization` instance is
+ * rebuilt every turn, so the session level must live outside it: in-memory
+ * only, surviving per-turn rebuilds, cleared with the session, never
+ * persisted. One grant is keyed by the full remember dimension —
+ * 每 会话 × 账号 × 网站 origin × 动作类别 (outbound/script/upload) — so
+ * switching accounts never inherits a grant and a different category of the
+ * same site still asks. The FOREVER level (「始终允许」) lives in the
+ * persistent remembered-grants store instead (`hasWebsiteGrant` there); the
+ * two hosts are read together by the authorization wiring.
+ *
+ * The LOCAL-page semantics of `BrowserLocalSessionGrants` are untouched:
+ * loopback preview pages keep their own per-origin grants (POO-378 rule 10).
+ */
+export class BrowserAuthorizationGrants {
+  /** sessionId → accountId → origin → granted categories. */
+  private readonly bySession = new Map<string, Map<string, Map<string, Set<WebsiteGrantCategory>>>>()
+
+  has(sessionId: string, accountId: string, origin: string, category: WebsiteGrantCategory): boolean {
+    return this.bySession.get(sessionId)?.get(accountId)?.get(origin)?.has(category) ?? false
+  }
+
+  add(sessionId: string, accountId: string, origin: string, category: WebsiteGrantCategory): void {
+    let byAccount = this.bySession.get(sessionId)
+    if (!byAccount) {
+      byAccount = new Map()
+      this.bySession.set(sessionId, byAccount)
+    }
+    let byOrigin = byAccount.get(accountId)
+    if (!byOrigin) {
+      byOrigin = new Map()
+      byAccount.set(accountId, byOrigin)
+    }
+    let categories = byOrigin.get(origin)
+    if (!categories) {
+      categories = new Set()
+      byOrigin.set(origin, categories)
+    }
+    categories.add(category)
+  }
+
+  /** Session deletion clears its grants (same sites as
+   *  `BrowserLocalSessionGrants.clear`); user takeover/stop does NOT. */
+  clear(sessionId: string): void {
+    this.bySession.delete(sessionId)
+  }
+}
+
+/** The remembered level of one 账号+网站+类别 query (POO-472): the session
+ *  level is fresher and wins when both exist; `null` = not remembered. The
+ *  authorization signal itself consumes the two boolean flags separately
+ *  (the model reads `grant.session` before `grant.forever`), this naming is
+ *  for diagnostics and tests. */
+export function websiteGrantLevel(sessionHosted: boolean, foreverStored: boolean): 'session' | 'forever' | null {
+  if (sessionHosted) return 'session'
+  return foreverStored ? 'forever' : null
 }
 
 /**

@@ -1,11 +1,14 @@
 import { expect, test } from 'bun:test'
 import {
+  BrowserAuthorizationGrants,
   BrowserLocalSessionGrants,
   requiresInteractiveConfirmation,
   resolveBrowserPermissionMode,
   settleReasonNoticeKey,
+  websiteGrantLevel,
 } from '../browser-local-grants'
 import type { BrowserActionSettleReason } from '@polo-ai/shared/agent/browser-action-authorization'
+import type { WebsiteGrantCategory } from '@polo-ai/shared/agent/core/remembered-grants'
 
 const ORIGIN = 'http://127.0.0.1:5173'
 const OTHER_ORIGIN = 'http://localhost:3000'
@@ -61,4 +64,57 @@ test('the mode resolves to the managed mirror and falls back to the mode store',
   expect(resolveBrowserPermissionMode(undefined, 's', () => 'safe')).toBe('safe')
   // Store failure → undefined (fail-safe: the authorization keeps asking).
   expect(resolveBrowserPermissionMode(undefined, 's', () => { throw new Error('store unavailable') })).toBeUndefined()
+})
+
+// ---------------------------------------------------------------------------
+// POO-472 (spec §4): session-scoped 「这次对话都允许」 grants for real
+// websites — 每会话 × 每账号 × 每origin × 每类别, in-memory only. The
+// local-page host above keeps its own semantics untouched (AUTHZ-GRANT-05
+// 一半：本机页三通道原样).
+// ---------------------------------------------------------------------------
+const SITE = 'https://app.example.test'
+
+test('a website session grant survives turn rebuilds and is isolated per session/account/origin/category', () => {
+  const grants = new BrowserAuthorizationGrants()
+  expect(grants.has('s1', 'a1', SITE, 'script')).toBe(false)
+  grants.add('s1', 'a1', SITE, 'script')
+  // Later "turn" of the same session (the host has no turn concept — that is
+  // the point: per-turn authorization rebuilds must not lose it).
+  expect(grants.has('s1', 'a1', SITE, 'script')).toBe(true)
+  // Another category of the same site is NOT covered.
+  expect(grants.has('s1', 'a1', SITE, 'outbound')).toBe(false)
+  expect(grants.has('s1', 'a1', SITE, 'upload')).toBe(false)
+  // Another site, another account, another session: not covered.
+  expect(grants.has('s1', 'a1', 'https://other.example.test', 'script')).toBe(false)
+  expect(grants.has('s1', 'a2', SITE, 'script')).toBe(false)
+  expect(grants.has('s2', 'a1', SITE, 'script')).toBe(false)
+  // All three recordable categories can be hosted independently.
+  grants.add('s1', 'a1', SITE, 'outbound')
+  grants.add('s1', 'a1', SITE, 'upload')
+  expect(grants.has('s1', 'a1', SITE, 'outbound') && grants.has('s1', 'a1', SITE, 'upload')).toBe(true)
+})
+
+test('clearing a session drops its website grants and never touches other sessions', () => {
+  const grants = new BrowserAuthorizationGrants()
+  grants.add('s1', 'a1', SITE, 'script')
+  grants.add('s2', 'a1', SITE, 'script')
+  grants.clear('s1')
+  expect(grants.has('s1', 'a1', SITE, 'script')).toBe(false)
+  expect(grants.has('s2', 'a1', SITE, 'script')).toBe(true)
+})
+
+test('websiteGrantLevel names session over forever and null when nothing is remembered', () => {
+  expect(websiteGrantLevel(true, false)).toBe('session')
+  expect(websiteGrantLevel(true, true)).toBe('session')
+  expect(websiteGrantLevel(false, true)).toBe('forever')
+  expect(websiteGrantLevel(false, false)).toBeNull()
+})
+
+test('the session level of a type-checked category compiles from the shared category set', () => {
+  // The host keys by the model's recordable categories only — the type import
+  // is the guard; this pins the runtime membership the wiring may pass.
+  const categories: WebsiteGrantCategory[] = ['outbound', 'script', 'upload']
+  const grants = new BrowserAuthorizationGrants()
+  for (const category of categories) grants.add('s', 'a', SITE, category)
+  expect(categories.every((category) => grants.has('s', 'a', SITE, category))).toBe(true)
 })
