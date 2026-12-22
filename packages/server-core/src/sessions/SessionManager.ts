@@ -12761,6 +12761,15 @@ export class SessionManager implements ISessionManager {
       // turn_outcome), consumed by the terminal table at the `complete`
       // event (plan §3 终态 → 主进程处理).
       let turnOutcomeEvent: Extract<AgentEvent, { type: 'turn_outcome' }> | undefined
+      // POO-480 unit 8 review P1: the「回一句」hand-off tail must come from
+      // THIS turn's own final text. A turn that only made tool calls (W24:
+      // truncated tool calls exhausted the budget) wrote no body — falling
+      // back to the session-wide last non-intermediate assistant message
+      // would quote a PREVIOUS turn's closing line as "It ended with", and
+      // that reverse-find also lets sub-agent text (parentToolUseId)
+      // through. Record the last top-level final text seen in THIS turn's
+      // event stream; none → no tail parked.
+      let turnFinalText: string | undefined
 
       for await (const event of chatIterator) {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
@@ -12788,6 +12797,9 @@ export class SessionManager implements ISessionManager {
           turnTiming?.noteHttpError()
         } else if (event.type === 'text_complete') {
           piEndedOnToolUse = event.isIntermediate === true
+          // POO-480 unit 8 review P1: only a FINAL (non-intermediate),
+          // top-level (no parentToolUseId) text of THIS turn feeds the tail.
+          if (event.isIntermediate === false && !event.parentToolUseId) turnFinalText = event.text
         } else if (event.type === 'tool_start') {
           piEndedOnToolUse = true
         } else if (event.type === 'turn_outcome') {
@@ -13032,18 +13044,27 @@ export class SessionManager implements ISessionManager {
           // hand-off. The tail is THIS turn's final assistant text (末 200 字)
           // and only the incomplete row consumes it — the other rows resume
           // from the visible conversation, not an exact point.
-          // Ruling ⑧ (plan §7): a GOAL-bound turn never renders the「先停了，
-          // 你回一句」note for incomplete / empty_response — the goal
-          // controller auto-continues and the hand-off rides the goal
-          // continuation prompt instead; the error-route rows keep their notes
-          // in goal mode (照终态表).
+          // Ruling ⑧ (plan §7, extended by the unit 8 review): a GOAL-bound
+          // turn never renders the「先停了，你回一句」note for ANY of the
+          // three explanatory complete-route terminals (incomplete /
+          // thinking_only / empty_response) — the goal controller
+          // auto-continues and the「你回一句」note would fight it; the
+          // hand-off rides the goal continuation prompt instead
+          // (lastSystemStop still parks). The error-route rows keep their
+          // notes in goal mode (照终态表).
           const goalAutoContinues = managed.goalRuntime?.turn !== undefined
           if (turnOutcome) {
             if (managed.stopRequested || turnOutcome === 'completed' || turnOutcome === 'aborted' || turnOutcome === 'error') {
               managed.lastSystemStop = undefined
             } else {
-              const tailText = turnOutcome === 'incomplete' && lastAssistantMsg && typeof lastAssistantMsg.content === 'string'
-                ? sanitizeGenUiWidgetContext(lastAssistantMsg.content).slice(-LAST_SYSTEM_STOP_TAIL_CHARS)
+              // POO-480 unit 8 review P1: the tail comes from THIS turn's
+              // own final top-level text (turnFinalText, gathered in the
+              // event loop) — never from the session-wide lastAssistantMsg,
+              // which a body-less turn (W24 tool-exhaustion shape) would
+              // resolve to a PREVIOUS round's closing line. No body this
+              // turn → no tail.
+              const tailText = turnOutcome === 'incomplete' && typeof turnFinalText === 'string'
+                ? sanitizeGenUiWidgetContext(turnFinalText).slice(-LAST_SYSTEM_STOP_TAIL_CHARS)
                 : undefined
               managed.lastSystemStop = {
                 outcome: turnOutcome,
@@ -13072,13 +13093,13 @@ export class SessionManager implements ISessionManager {
               turnTimingStopReason = 'error'
             } else if (turnOutcome === 'incomplete' || turnOutcome === 'thinking_only') {
               turnTimingStopReason = turnOutcome === 'incomplete' ? 'output_limit' : 'thinking_only'
-              // Ruling ⑧: ONLY incomplete/empty_response lose the note in goal
-              // mode (the goal auto-continues); thinking_only keeps its note
-              // per the terminal table.
-              if (!(goalAutoContinues && turnOutcome === 'incomplete')) this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
+              // Ruling ⑧ (extended): goal mode auto-continues — the「你回一句」
+              // note is suppressed for BOTH rows, same reasoning as
+              // incomplete/empty_response.
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
             } else if (turnOutcome === 'empty_response') {
               turnTimingStopReason = 'empty_response'
-              // Ruling ⑧: goal mode auto-continues — no「你回一句」note.
+              // Ruling ⑧ (extended): goal mode auto-continues — no「你回一句」note.
               if (!goalAutoContinues) this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
             } else {
               turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'

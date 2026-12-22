@@ -319,8 +319,73 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
       .toEqual({ outcome: 'incomplete', tail: 'partial under goal' })
   }, 20_000)
 
-  it('thinking_only: complete route with the turn_incomplete note and thinking_only timing', async () => {
-    const managed = buildSession('term-thinking', { goalBound: true })
+  it('POO-480 review P1: a body-less incomplete turn (W24 tool-exhaustion shape) parks NO tail — never the PREVIOUS round\'s closing line', async () => {
+    const managed = buildSession('term-incomplete-no-body') as unknown as {
+      agent?: unknown
+      messages: Array<{ id: string; role: string; isIntermediate?: boolean; content: string; timestamp: number }>
+      lastSystemStop?: { outcome: string; tail?: string } | undefined
+    }
+    const chatMessages: string[] = []
+    // The PREVIOUS round's full reply lives on the session transcript — the
+    // session-wide reverse-find WOULD have resolved to it.
+    managed.messages.push({
+      id: 'm-prev-round', role: 'assistant', isIntermediate: false,
+      content: 'The previous round finished with this closing sentence.',
+      timestamp: Date.now() - 60_000,
+    })
+    // THIS turn: tool calls only (no text_complete at all) → the truncated
+    // tool calls exhausted the budget → incomplete with no written body.
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(yieldsFor('incomplete', [
+      { type: 'tool_start', toolName: 'read', toolUseId: 'tu-1' },
+      { type: 'tool_result', toolUseId: 'tu-1', isError: false },
+    ]), chatMessages)
+    await sm.sendMessage('term-incomplete-no-body', 'go on', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // Parked WITHOUT a tail: this turn wrote nothing.
+    expect(managed.lastSystemStop).toEqual({ outcome: 'incomplete' })
+
+    // The「回一句」reminder must not claim a resume point it does not have.
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(yieldsFor('completed'), chatMessages)
+    await sm.sendMessage('term-incomplete-no-body', 'ok continue', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(chatMessages[1]).toContain('Your previous reply stopped before finishing')
+    expect(chatMessages[1]).not.toContain('It ended with:')
+    expect(chatMessages[1]).not.toContain('The previous round finished with this closing sentence.')
+  }, 20_000)
+
+  it('POO-480 review P1: the tail is THIS turn\'s own final text, truncated to its last 200 chars', async () => {
+    const managed = buildSession('term-incomplete-tail-turn') as unknown as {
+      agent?: unknown
+      messages: Array<{ id: string; role: string; isIntermediate?: boolean; content: string; timestamp: number }>
+      lastSystemStop?: { outcome: string; tail?: string } | undefined
+    }
+    // A PREVIOUS round's reply that would win a session-wide reverse-find…
+    managed.messages.push({
+      id: 'm-prev-round', role: 'assistant', isIntermediate: false,
+      content: 'STALE previous-round closing text that must never appear in the tail.',
+      timestamp: Date.now() - 60_000,
+    })
+    // …and a >200-char final text in THIS turn.
+    const thisTurnBody = `start-${'x'.repeat(220)}-END-OF-THIS-TURN`
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('incomplete', [
+      { type: 'text_complete', text: 'an intermediate flush', isIntermediate: true, turnId: 't-mid' },
+      textComplete(thisTurnBody),
+    ]))
+    await sm.sendMessage('term-incomplete-tail-turn', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await singleSubmittedRecord()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const parked = (managed as unknown as { lastSystemStop?: { outcome: string; tail?: string } }).lastSystemStop
+    expect(parked?.outcome).toBe('incomplete')
+    // Exactly the LAST 200 chars of THIS turn's text — the intermediate flush
+    // and the stale previous-round text are both excluded.
+    expect(parked?.tail).toBe(thisTurnBody.slice(-200))
+    expect(parked?.tail).not.toContain('STALE previous-round')
+    expect(parked?.tail).not.toContain('an intermediate flush')
+  }, 20_000)
+
+  it('thinking_only: complete route with the turn_incomplete note and thinking_only timing (ordinary session)', async () => {
+    const managed = buildSession('term-thinking')
     ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('thinking_only'))
 
     await sm.sendMessage('term-thinking', 'hello', undefined, undefined, { invocationSource: 'desktop' })
@@ -328,11 +393,27 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     await new Promise(resolve => setTimeout(resolve, 20))
 
     expect(record.stopReason).toBe('thinking_only')
-    // Ruling ⑧ covers incomplete/empty_response only — the thinking_only note
-    // still renders in goal mode.
+    // Ordinary session: the note renders (the user must reply to continue).
     expect(noteOf(managed)).toMatchObject({ statusType: 'turn_incomplete' })
-    expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
+    expect(goalCalls.map(call => call.method)).toEqual([])
     // Parked without a tail (no written point to resume).
+    expect((managed as unknown as { lastSystemStop?: { outcome: string; tail?: string } }).lastSystemStop)
+      .toEqual({ outcome: 'thinking_only' })
+  }, 20_000)
+
+  it('thinking_only under a RUNNING goal (ruling ⑧ extended): NO「先停了」note — same reasoning as incomplete/empty_response', async () => {
+    const managed = buildSession('term-thinking-goal', { goalBound: true })
+    ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('thinking_only'))
+
+    await sm.sendMessage('term-thinking-goal', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await singleSubmittedRecord()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // Ruling ⑧ (extended): the goal auto-continues — the「你回一句」note
+    // would fight it; all three explanatory terminals stay silent in goal mode.
+    expect(noteOf(managed)).toBeUndefined()
+    expect(goalCalls.map(call => call.method)).toEqual(['onTurnComplete'])
+    // The hand-off still parks for the continuation prompt to carry.
     expect((managed as unknown as { lastSystemStop?: { outcome: string; tail?: string } }).lastSystemStop)
       .toEqual({ outcome: 'thinking_only' })
   }, 20_000)
