@@ -1,0 +1,20 @@
+# POO-466 发号机制：v* tag 只能由发号器推送。发号器（git-flow-release-finish）
+# 推送时自带 GIT_FLOW_RELEASE_LANE=1；其余任何 v* tag 推送在此拦下。
+# husky 以 `sh -e` 执行本文件；stdin 每行格式：
+#   <本地引用> <本地sha> <远端引用> <远端sha>
+if [ "${GIT_FLOW_RELEASE_LANE-}" = "1" ]; then
+  exit 0
+fi
+
+status=0
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  case "$remote_ref" in
+    refs/tags/v[0-9]*)
+      echo "POO-466: 拒绝推送 $remote_ref —— v* tag 只能由发号器推送。" >&2
+      echo "  改用发号器收尾: git-flow-release-finish \"<发布说明>\"" >&2
+      echo "  查看谁在发版:   git-flow-release-finish --status" >&2
+      status=1
+      ;;
+  esac
+done
+exit $status
