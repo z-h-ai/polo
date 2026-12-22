@@ -115,10 +115,12 @@ export function readSeenLedgerDocument(accountId: string, workspaceRoot: string)
   }
 }
 
-/** Read the seen entries for a scope, newest seen first. */
+/** Read the seen entries for a scope, newest seen first (same-ms ties: the
+ *  NEWER event first — deterministic, two writes in one millisecond stay
+ *  ordered). */
 export function readSeenEntries(accountId: string, workspaceRoot: string): SeenLedgerEntry[] {
   return capEntries(readSeenLedgerDocument(accountId, workspaceRoot).entries)
-    .sort((a, b) => b.seenAt - a.seenAt)
+    .sort((a, b) => b.seenAt - a.seenAt || b.at - a.at || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
 }
 
 /** Write the entries for a scope under the cross-process file lock. */
