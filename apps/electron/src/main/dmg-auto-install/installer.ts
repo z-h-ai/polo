@@ -10,14 +10,17 @@
  *    rename→目标（失败回滚）→ 删 backup。暂存目录创建后任一步失败都会
  *    递归清理暂存（best-effort，POO-484 审查 P1-1），失败仅告警不掩盖原错。
  * 3. 停旧：`ps -axo pid=,command=` 精确前缀匹配目标 bundle（`=== target` 或
- *    `target + '/'` 开头，防 `X.app copy.app` 误杀）、排除自身；ps 本身失败
- *    按 fail-closed 抛错中止替换（审查 P2-6）；SIGTERM 轮询 40×200ms（8s，
- *    给被停实例的 app.quit 刷盘留时间，审查 P1-3）→ SIGKILL 5×200ms。
+ *    `target + '/'` 开头，防 `X.app copy.app` 误杀；目标先 realpath 归一，
+ *    E2E bug①：/tmp 软链环境裸拼写与 ps 里的 /private/tmp 形态失配）、排除
+ *    自身；ps 本身失败按 fail-closed 抛错中止替换（审查 P2-6）；SIGTERM
+ *    轮询 40×200ms（8s，给被停实例的 app.quit 刷盘留时间，审查 P1-3）→
+ *    SIGKILL 5×200ms。
  * 4. 启动：`lsregister -f`（3s 尽力）→ `open -n`（15s，env 清洗）→ 退化
  *    `open` → detached spawn 可执行（env 同样清洗，可执行名读 Info.plist 的
  *    CFBundleExecutable，退第一个条目）→ 全败抛 launch_failed。
  * 5. 启动确认：launch 后 3s 内轮询 ps 确认新副本进程出现（审查 P2-13），
- *    未出现返回 false 由编排层走 launch_failed 失败对话框。
+ *    未出现返回 false 由编排层走 launch_failed 失败对话框；installedPath
+ *    同样先 realpath 归一（E2E bug①）再前缀匹配。
  * 6. 弹卷：detached `sh -c 'sleep 2; hdiutil detach -quiet 卷 || (sleep 3;
  *    hdiutil detach -force -quiet 卷)'`；仅接受 /Volumes/<一级>；失败绝不影响结果。
  *
@@ -32,10 +35,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
 } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { W_OK, X_OK } from 'node:constants'
 import { DmgInstallError, classifyNodeError } from './classify'
 import {
@@ -145,10 +149,29 @@ export function detachedSpawnOptions(env?: NodeJS.ProcessEnv): {
 }
 
 /**
+ * 把可能经过软链的路径解析成真实路径（E2E bug①：macOS 的 /tmp 是
+ * /private/tmp 的软链，目标传 /tmp/... 而 ps 命令行里的进程路径是
+ * /private/tmp/... 形态，裸字符串前缀匹配永远失配）。存在时 realpathSync
+ * 解析全部软链；不存在或解析失败退 path.resolve（仅词法归一，调用点语义
+ * 不变 —— 绝对路径 resolve 后与原拼写一致）。
+ * 只归一化目标侧：Finder/open 启动的进程命令行本身就是 realpath 形态，
+ * ps 输出行不改写（parseRunningPids 保持纯函数）。
+ */
+export function canonicalizeExistingPath(p: string): string {
+  try {
+    return realpathSync(p)
+  } catch {
+    return resolve(p)
+  }
+}
+
+/**
  * ps 输出 → 需要停掉的 pid 列表：命令行恰好等于目标 bundle 路径、或以
  * `目标路径 + '/'` 为前缀（排除自身；`X.app copy.app` 这类只共享前缀文本的
  * 目录绝不能误杀，POO-484 审查 P2-5）。DMG 副本自身的前缀是卷路径，永远不会
  * 撞目标前缀，selfPid 只是双保险。
+ * targetBundlePath 必须是 realpath 归一后的形态（调用方先过
+ * canonicalizeExistingPath）：ps 命令行是进程的真实路径，软链拼写会失配。
  */
 export function parseRunningPids(
   psOutput: string,
@@ -172,7 +195,8 @@ export function parseRunningPids(
 /**
  * 停掉正在运行的目标 bundle 实例（DMG-A04：不弹确认）。无人可停时静默返回；
  * ps 本身失败按 fail-closed 抛错中止替换（审查 P2-6：定位不到旧实例就替换，
- * 可能造成新旧混跑的不一致状态）。
+ * 可能造成新旧混跑的不一致状态）。targetAppPath 先 realpath 归一再前缀匹配
+ * （E2E bug①：目标目录在软链下时 ps 命令行是 realpath 形态，裸拼写失配）。
  */
 export async function stopRunningInstances(
   runtime: InstallRuntime,
@@ -190,7 +214,7 @@ export async function stopRunningInstances(
       `ps failed while locating old instances: ${errorText(error)}`,
     )
   }
-  const pids = parseRunningPids(psOutput, targetAppPath, selfPid)
+  const pids = parseRunningPids(psOutput, canonicalizeExistingPath(targetAppPath), selfPid)
   if (pids.length === 0) return
   runtime.log('info', '[dmg-install] stopping old instances', { pids })
 
@@ -480,6 +504,8 @@ export async function launchInstalledBundle(
 /**
  * 启动确认（审查 P2-13）：LAUNCH_VERIFY_WINDOW_MS 内轮询 ps，确认有目标
  * bundle（`<installedPath>/Contents/MacOS/` 前缀）的新进程且排除自身。
+ * installedPath 先 realpath 归一（E2E bug①：installedPath 带软链拼写时，
+ * ps 命令行是 realpath 形态，裸前缀匹配永远失配 → 误判 launch_failed）。
  * ps 单轮失败按「本轮未确认」继续轮询；全程未出现返回 false，编排层据此
  * 走 launch_failed 失败对话框（真实失败而非静默收场）。
  */
@@ -488,7 +514,7 @@ export async function waitForLaunchedProcess(
   installedPath: string,
   selfPid: number,
 ): Promise<boolean> {
-  const executableDir = join(installedPath, 'Contents', 'MacOS')
+  const executableDir = join(canonicalizeExistingPath(installedPath), 'Contents', 'MacOS')
   for (let elapsed = 0; elapsed <= LAUNCH_VERIFY_WINDOW_MS; elapsed += LAUNCH_VERIFY_POLL_MS) {
     try {
       const psOutput = (await runtime.execFile(PS, ['-axo', 'pid=,command='], { timeout: PS_TIMEOUT_MS })).stdout

@@ -34,13 +34,15 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execFile as execFileCallback } from 'node:child_process'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { DmgInstallError, classifyNodeError, classifyInstallError, isOsascriptUserCancel } from '../classify'
 import {
@@ -77,6 +79,7 @@ import {
 } from '../privileged'
 import {
   buildEjectShellCommand,
+  canonicalizeExistingPath,
   cleanedLaunchEnvironment,
   detachedSpawnOptions,
   DITTO_TIMEOUT_MS,
@@ -405,7 +408,9 @@ describe('classify：reasonCode 全矩阵（每码至少一例）', () => {
     // stop_running_failed：旧实例 SIGTERM/SIGKILL 都打不死。
     const target = join(root, 'Apps', 'Polo AI.app')
     const stubborn = makeFakeRuntime()
-    stubborn.setPsOutput(`  4242 ${target}/Contents/MacOS/Polo AI\n`)
+    // ps 命令行是 realpath 形态（macOS tmpdir 在 /private/var 下）；目标侧
+    // 由 stopRunningInstances canonicalize（E2E bug①），夹具须用真机 ps 拼写。
+    stubborn.setPsOutput(`  4242 ${realpathSync(target)}/Contents/MacOS/Polo AI\n`)
     stubborn.runtime.isPidAlive = () => true
     try {
       await stopRunningInstances(stubborn.runtime, target, process.pid)
@@ -1037,6 +1042,42 @@ describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）
     expect(parseRunningPids(`  300 ${TARGET}\n`, TARGET, process.pid)).toEqual([300])
   })
 
+  it('canonicalizeExistingPath：软链路径归一成 realpath；不存在/坏链退 path.resolve（E2E bug① 纯辅助）', () => {
+    const realDir = join(root, 'real')
+    const appDir = join(realDir, 'Polo AI.app')
+    mkdirSync(join(appDir, 'Contents', 'MacOS'), { recursive: true })
+    const link = join(root, 'apps-link')
+    symlinkSync(realDir, link)
+    // macOS 的 tmpdir 本身在软链下（/var/folders → /private/var/folders），
+    // 规范形以 realpathSync 为准 —— 与真实 ps 命令行的形态一致。
+    const canonical = realpathSync(appDir)
+    expect(canonicalizeExistingPath(join(link, 'Polo AI.app'))).toBe(canonical)
+    // 已是规范形 → 原样返回。
+    expect(canonicalizeExistingPath(canonical)).toBe(canonical)
+    // 不存在 → 退词法归一（不抛）。
+    const missing = join(root, 'absent', 'X.app')
+    expect(canonicalizeExistingPath(missing)).toBe(resolve(missing))
+    // 坏链（指向不存在的目标）→ 同样退 resolve。
+    const broken = join(root, 'broken-link')
+    symlinkSync(join(root, 'nowhere'), broken)
+    expect(canonicalizeExistingPath(broken)).toBe(resolve(broken))
+  })
+
+  it('parseRunningPids + 软链目标：裸拼写失配、canonicalize 后才匹配（E2E bug① 形态复现，/tmp→/private/tmp 同型）', () => {
+    const realDir = join(root, 'real')
+    mkdirSync(join(realDir, 'Polo AI.app', 'Contents', 'MacOS'), { recursive: true })
+    const link = join(root, 'apps-link')
+    symlinkSync(realDir, link)
+    // ps 命令行是 realpath 形态（macOS 上 /tmp、/var 拼写在 ps 里是
+    // /private/tmp、/private/var 形态；Finder/open 启动的进程命令行本就如此）。
+    const psOutput = `  4242 ${realpathSync(join(realDir, 'Polo AI.app'))}/Contents/MacOS/Polo AI\n`
+    const linkTarget = join(link, 'Polo AI.app')
+    // 原始 bug：软链拼写做前缀 → 永远匹配不到 realpath 形态的进程命令行。
+    expect(parseRunningPids(psOutput, linkTarget, process.pid)).toEqual([])
+    // 修复：目标侧先 realpath 归一 → 匹配到 pid。
+    expect(parseRunningPids(psOutput, canonicalizeExistingPath(linkTarget), process.pid)).toEqual([4242])
+  })
+
   it('ps 执行失败 → fail-closed 抛 stop_running_failed 中止替换（审查 P2-6）', async () => {
     const fake = makeFakeRuntime()
     const target = join(root, 'Apps', 'Polo AI.app')
@@ -1101,6 +1142,25 @@ describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）
     await stopRunningInstances(fake.runtime, join(root, 'Apps', 'absent.app'), process.pid)
     expect(fake.calls).toEqual([])
     expect(fake.signals).toEqual([])
+  })
+
+  it('stopRunningInstances：目标在软链目录下 → 归一后仍能定位旧实例（E2E bug① 回归）', async () => {
+    const realDir = join(root, 'real')
+    mkdirSync(join(realDir, 'Polo AI.app', 'Contents', 'MacOS'), { recursive: true })
+    const link = join(root, 'apps-link')
+    symlinkSync(realDir, link)
+    const canonicalTarget = realpathSync(join(realDir, 'Polo AI.app'))
+    // ps 命令行是 realpath 形态；目标传软链拼写（生产形态：open/Finder 启动
+    // 的进程命令行本就是 realpath，而 /tmp 类目录传入的是软链拼写）。
+    const fake = makeFakeRuntime()
+    fake.setPsOutput(`  777 ${canonicalTarget}/Contents/MacOS/Polo AI\n`)
+    await stopRunningInstances(fake.runtime, join(link, 'Polo AI.app'), process.pid)
+    expect(fake.signals).toEqual([{ pid: 777, signal: 'SIGTERM' }])
+    // 规范形目标（无软链拼写）行为不变。
+    const direct = makeFakeRuntime()
+    direct.setPsOutput(`  778 ${canonicalTarget}/Contents/MacOS/Polo AI\n`)
+    await stopRunningInstances(direct.runtime, canonicalTarget, process.pid)
+    expect(direct.signals).toEqual([{ pid: 778, signal: 'SIGTERM' }])
   })
 })
 
@@ -1426,7 +1486,9 @@ describe('installBundle：失败路径清理暂存 / 超时常量 / backup lefto
     // 旧目标在跑（SIGTERM/SIGKILL 都打不死）。
     cpSync(src, join(root, 'Apps', 'Polo AI.app'), { recursive: true })
     const target = join(root, 'Apps', 'Polo AI.app')
-    fake.setPsOutput(`  4242 ${target}/Contents/MacOS/Polo AI\n`)
+    // ps 命令行是 realpath 形态（macOS tmpdir 在 /private/var 下）；目标侧
+    // 由 stopRunningInstances canonicalize（E2E bug①），夹具须用真机 ps 拼写。
+    fake.setPsOutput(`  4242 ${realpathSync(target)}/Contents/MacOS/Polo AI\n`)
     fake.runtime.isPidAlive = () => true
     try {
       await installBundle(fake.runtime, makeRequest(), () => {})
@@ -1634,6 +1696,24 @@ describe('launchInstalledBundle：lsregister → open -n → open → spawn 降�
     const broken = makeFakeRuntime()
     broken.setPsBehavior('explode')
     expect(await waitForLaunchedProcess(broken.runtime, installed, process.pid)).toBe(false)
+  })
+
+  it('waitForLaunchedProcess：installedPath 在软链目录下仍能确认新副本（E2E bug① 回归：/tmp→/private/tmp 形态）', async () => {
+    const realDir = join(root, 'real')
+    const installed = join(realDir, 'Polo AI.app')
+    mkdirSync(join(installed, 'Contents', 'MacOS'), { recursive: true })
+    const link = join(root, 'apps-link')
+    symlinkSync(realDir, link)
+    // ps 命令行是 realpath 形态（Finder/open 启动的进程本就如此）。
+    const fake = makeFakeRuntime()
+    fake.setPsOutput(`  888 ${realpathSync(installed)}/Contents/MacOS/Polo AI\n`)
+    // 软链拼写 installedPath + realpath 形态 ps 输出：修复前永远 false
+    // （误判 launch_failed → 弹失败对话框挂起原实例）。
+    expect(await waitForLaunchedProcess(fake.runtime, join(link, 'Polo AI.app'), process.pid)).toBe(true)
+    // 规范形 installedPath 行为不变。
+    const direct = makeFakeRuntime()
+    direct.setPsOutput(`  889 ${realpathSync(installed)}/Contents/MacOS/Polo AI\n`)
+    expect(await waitForLaunchedProcess(direct.runtime, installed, process.pid)).toBe(true)
   })
 })
 
