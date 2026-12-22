@@ -45,6 +45,9 @@ mock.module('@polo-ai/ui', async () => {
   // POO-304 type table — the REAL pure module (no react-pdf in its graph).
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: passthrough('div'),
     // The real FilePreviewPane (unmocked) also imports these from '@polo-ai/ui'.
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),

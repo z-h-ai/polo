@@ -71,6 +71,9 @@ mock.module('@polo-ai/ui', async () => {
   // opened here (no pointer events), so the radix internals stay inert.
   const realTooltip = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/components/tooltip.tsx', import.meta.url)))
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: passthrough('div'),
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),

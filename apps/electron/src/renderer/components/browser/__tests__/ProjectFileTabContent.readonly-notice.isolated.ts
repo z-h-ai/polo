@@ -33,6 +33,9 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: passthrough('div'),
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),

@@ -63,6 +63,9 @@ mock.module('@polo-ai/ui', async () => {
   // stand-in pattern the project-context suites use.
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: passthrough('div'),
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),

@@ -41,6 +41,9 @@ const { createElement } = React
  */
 let markdownRenderCalls = 0
 mock.module('@polo-ai/ui', () => ({
+  // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+  // Suspense — stubbed here like the rest of the barrel.
+  Spinner: ({ children }: { children?: unknown }) => children ?? null,
   // POO-450 (U9): the pane imports the shared change-highlight helpers from
   // '@polo-ai/ui' — stubs (this suite never marks text).
   applyChangeHighlights: () => {},

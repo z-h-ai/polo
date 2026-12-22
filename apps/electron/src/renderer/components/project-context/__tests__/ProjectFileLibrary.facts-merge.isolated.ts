@@ -49,6 +49,16 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: ({ children }: { children?: unknown }) => children ?? null,
+    // U9/F1 stub completion: FilePreviewPane's barrel imports the shared
+    // change-highlight helpers (no-op here — these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     Tooltip: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),
     TooltipTrigger: ({ children, ...props }: { children?: React.ReactNode } & Record<string, unknown>) => createElement('div', props, children),
     TooltipContent: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),

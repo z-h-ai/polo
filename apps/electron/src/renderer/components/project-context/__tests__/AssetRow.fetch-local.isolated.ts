@@ -73,6 +73,16 @@ mock.module('@polo-ai/ui', async () => {
   const TooltipTrigger = ({ children }: { children?: unknown }) => children ?? null
   const TooltipContent = ({ children }: { children?: unknown }) => children ?? null
   return {
+    // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
+    // Suspense — stubbed here like the rest of the barrel.
+    Spinner: ({ children }: { children?: unknown }) => children ?? null,
+    // U9/F1 stub completion: FilePreviewPane's barrel imports the shared
+    // change-highlight helpers (no-op here — these suites never mark text).
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
     CodeBlock: () => null,
     FullscreenOverlayBaseHeader: () => null,
     CodePreviewOverlay: () => null,
