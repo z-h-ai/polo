@@ -3036,6 +3036,13 @@ export default function App() {
         badges: badges.length > 0 ? badges : undefined,
         isPending: true,  // Optimistic - will be confirmed by backend
         isQueued: sendingMidStream,
+        // D2 (staging acceptance): the 指着说 reference snapshots ride the
+        // optimistic bubble too — the confirm merge below re-stamps the
+        // authoritative copy, but until it lands the chips must render (the
+        // message card reads this field).
+        ...(fileEditSend?.fileSelectionReferences && fileEditSend.fileSelectionReferences.length > 0
+          ? { fileSelectionReferences: fileEditSend.fileSelectionReferences }
+          : {}),
       }
       optimisticUserMessageId = userMessage.id
 
