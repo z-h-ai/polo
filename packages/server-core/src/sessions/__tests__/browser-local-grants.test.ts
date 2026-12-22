@@ -142,46 +142,52 @@ function hintsFixture() {
 }
 
 test('an unattended turn answers the empty grant even with remembered grants present (AUTHZ-GRANT-06)', () => {
-  const { store, host } = hintsFixture()
-  const hints = createWebsiteGrantHints({
-    sessionId: 's1',
-    accountId: () => 'a1',
-    attended: () => false,
-    sessionHost: host,
-    store,
-  })
-  // Remembered (session script + forever outbound) — but nobody is present.
-  expect(hints({ origin: SITE, categories: ['script', 'outbound'] })).toEqual({ grant: { session: false, forever: false }, deniedThisTurn: false })
+  const { store, host, dispose } = hintsFixture()
+  try {
+    const hints = createWebsiteGrantHints({
+      sessionId: 's1',
+      accountId: () => 'a1',
+      attended: () => false,
+      sessionHost: host,
+      store,
+    })
+    // Remembered (session script + forever outbound) — but nobody is present.
+    expect(hints({ origin: SITE, categories: ['script', 'outbound'] })).toEqual({ grant: { session: false, forever: false }, deniedThisTurn: false })
+  } finally { dispose() }
 })
 
 test('an attended turn queries both levels and keeps deniedThisTurn false for the core list', () => {
-  const { store, host } = hintsFixture()
-  const hints = createWebsiteGrantHints({
-    sessionId: 's1',
-    accountId: () => 'a1',
-    attended: () => true,
-    sessionHost: host,
-    store,
-  })
-  expect(hints({ origin: SITE, categories: ['script', 'outbound'] })).toEqual({ grant: { session: true, forever: true }, deniedThisTurn: false })
-  // Per-category: only the outbound query sees the store record.
-  expect(hints({ origin: SITE, categories: ['outbound'] }).grant).toEqual({ session: false, forever: true })
-  // Another session or account: nothing.
-  const other = createWebsiteGrantHints({ sessionId: 's2', accountId: () => 'a2', attended: () => true, sessionHost: host, store })
-  expect(other({ origin: SITE, categories: ['script', 'outbound'] }).grant).toEqual({ session: false, forever: false })
+  const { store, host, dispose } = hintsFixture()
+  try {
+    const hints = createWebsiteGrantHints({
+      sessionId: 's1',
+      accountId: () => 'a1',
+      attended: () => true,
+      sessionHost: host,
+      store,
+    })
+    expect(hints({ origin: SITE, categories: ['script', 'outbound'] })).toEqual({ grant: { session: true, forever: true }, deniedThisTurn: false })
+    // Per-category: only the outbound query sees the store record.
+    expect(hints({ origin: SITE, categories: ['outbound'] }).grant).toEqual({ session: false, forever: true })
+    // Another session or account: nothing.
+    const other = createWebsiteGrantHints({ sessionId: 's2', accountId: () => 'a2', attended: () => true, sessionHost: host, store })
+    expect(other({ origin: SITE, categories: ['script', 'outbound'] }).grant).toEqual({ session: false, forever: false })
+  } finally { dispose() }
 })
 
 test('an empty origin, an empty category set or an unavailable account answer empty (fail-safe)', () => {
-  const { store, host } = hintsFixture()
-  const hints = createWebsiteGrantHints({
-    sessionId: 's1',
-    accountId: () => { throw new Error('trusted scope unavailable') },
-    attended: () => true,
-    sessionHost: host,
-    store,
-  })
-  expect(hints({ origin: SITE, categories: ['script'] }).grant).toEqual({ session: false, forever: false })
-  const withAccount = createWebsiteGrantHints({ sessionId: 's1', accountId: () => 'a1', attended: () => true, sessionHost: host, store })
-  expect(withAccount({ origin: '', categories: ['script'] }).grant).toEqual({ session: false, forever: false })
-  expect(withAccount({ origin: SITE, categories: [] }).grant).toEqual({ session: false, forever: false })
+  const { store, host, dispose } = hintsFixture()
+  try {
+    const hints = createWebsiteGrantHints({
+      sessionId: 's1',
+      accountId: () => { throw new Error('trusted scope unavailable') },
+      attended: () => true,
+      sessionHost: host,
+      store,
+    })
+    expect(hints({ origin: SITE, categories: ['script'] }).grant).toEqual({ session: false, forever: false })
+    const withAccount = createWebsiteGrantHints({ sessionId: 's1', accountId: () => 'a1', attended: () => true, sessionHost: host, store })
+    expect(withAccount({ origin: '', categories: ['script'] }).grant).toEqual({ session: false, forever: false })
+    expect(withAccount({ origin: SITE, categories: [] }).grant).toEqual({ session: false, forever: false })
+  } finally { dispose() }
 })

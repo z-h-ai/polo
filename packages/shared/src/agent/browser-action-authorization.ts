@@ -836,28 +836,28 @@ export class BrowserActionAuthorization {
                 : verb === 'select' ? selectInputValue(parts)
                     : '';
         // ------------------------------------------------------------------
-        // POO-472（spec §4 记住维度 = 账号 + 网站 + 动作类别）：把这次动作可能
-        // 归入的可记类别算出来交给 hints 查询。类别与模型的分类面一致：
-        //   - evaluate → 任意脚本（匹配文本恒空，外发词不可能命中）；
-        //   - navigate / scroll → 无（导航跳过外发词、滚动是浏览——模型的
-        //     grant 分支根本不可达，传空即可）；
-        //   - upload → 外发词或上传（匹配文本只有控件标签，两者都可达——
-        //     「发送附件」标签按外发出卡，仍属同一张网站的授权查询）；
-        //   - 其余动词 → 外发词（可记命中只有 outbound）。
-        // origin 取受信的顶层页面 http(s) origin（与卡面/本机授权同一锚点）；
-        // facts.url 解析不出 http(s) origin 时传 ''——库端校验按「无授权」
-        // 兜底，绝不朝放行方向出错。
+        // POO-472（spec §4 记住维度 = 账号 + 网站 + 动作类别）：审查修复（upload
+        // 授权查询类别隔离）—— 两阶段判定，可记类别与模型的命中项一一对应
+        // （RECORDABLE_ITEMS，不合并）：
+        //   1) 先以空 grant 调 decideBrowserAuthorization 取命中项 —— classify
+        //      不读 grant，命中项与授权无关，结果精确；grant 只影响模型的记住
+        //      授权分支；
+        //   2) 结果为可记卡且命中项映射到 website 类别时，只按
+        //      {origin, categories:[该类别]} 查 hints，再调一次 decide。
+        // 此前 upload 一次查询合并 ['outbound','upload'] 两类别，hints 多类别
+        // 取 OR —— 只记住其中一类时，另一类同站动作不再出卡，违反「记住维度
+        // = 账号 + 网站 + 动作类别」。origin 取受信的顶层页面 http(s) origin
+        // （与卡面/本机授权同一锚点）；facts.url 解析不出 http(s) origin 时传
+        // ''——库端校验按「无授权」兜底，绝不朝放行方向出错。
         // ------------------------------------------------------------------
-        const websiteGrantCategories: readonly WebsiteGrantCategory[] = verb === 'evaluate' ? ['script']
-            : verb === 'navigate' || verb === 'scroll' ? []
-                : verb === 'upload' ? ['outbound', 'upload']
-                    : ['outbound'];
         const websiteGrantOrigin = websiteGrantOriginPattern(facts.url) ?? '';
-        const websiteGrantRequest = { origin: websiteGrantOrigin, categories: websiteGrantCategories };
         const externalModelDecision: BrowserAuthzDecision | null = external
             ? (() => {
-                const authzHints = this.deps.authzSignalHints?.(websiteGrantRequest);
-                const signal: BrowserAuthSignal = {
+                // 两阶段共用同一份信号底座；grant 与 deniedThisTurn 按阶段注入
+                // （deniedThisTurn 第二阶段按命中类别单查后仍与本核心的回合拒绝
+                // 清单取 OR —— 「本回合明确拒绝 > 记住的授权」在两条来源下都
+                // 成立，由 wiring 用例钉住）。
+                const signalBase: Omit<BrowserAuthSignal, 'grant'> = {
                     pageType: 'external',
                     mode: mode === 'allow-all' ? 'allow-all' : mode === 'safe' ? 'safe' : 'ask',
                     verb: verb as BrowserAuthVerb,
@@ -874,12 +874,7 @@ export class BrowserActionAuthorization {
                     isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue.replace(/\s+/g, '').replace(/-/g, '')),
                     factsIncomplete: facts.incomplete === true,
                     opsWords: policy.policy.dangerousWords,
-                    grant: authzHints?.grant ?? { session: false, forever: false },
-                    // POO-472：真实接线不自带拒绝清单 —— hints 的 deniedThisTurn 与
-                    // 本核心的回合拒绝清单取 OR，spec §4「本回合明确拒绝 > 记住的
-                    // 授权」在两条来源下都成立（477 缺省接缝的替换语义随之消亡，
-                    // 由 wiring 用例钉住）。
-                    deniedThisTurn: (authzHints?.deniedThisTurn ?? false) || this.deniedCommands.has(denialKey),
+                    deniedThisTurn: this.deniedCommands.has(denialKey),
                     tag: facts.tag,
                     href: facts.href,
                     hasInlineMutation: facts.hasInlineMutation,
@@ -888,7 +883,20 @@ export class BrowserActionAuthorization {
                     containerText: facts.display?.containerText,
                     role: facts.role,
                 };
-                return decideBrowserAuthorization(signal);
+                // 第一阶段：空 grant，只为取命中项。
+                const blankGrantDecision = decideBrowserAuthorization({ ...signalBase, grant: { session: false, forever: false } });
+                const hitCategory = blankGrantDecision.kind === 'card' && blankGrantDecision.tier === 'recordable' && blankGrantDecision.blacklistItem !== null
+                    ? asWebsiteGrantCategory(blankGrantDecision.blacklistItem.item)
+                    : null;
+                if (hitCategory === null)
+                    return blankGrantDecision;
+                // 第二阶段：命中类别的单类别授权查询（类别隔离的落点）。
+                const authzHints = this.deps.authzSignalHints?.({ origin: websiteGrantOrigin, categories: [hitCategory] });
+                return decideBrowserAuthorization({
+                    ...signalBase,
+                    grant: authzHints?.grant ?? { session: false, forever: false },
+                    deniedThisTurn: (authzHints?.deniedThisTurn ?? false) || this.deniedCommands.has(denialKey),
+                });
             })()
             : null;
         const externalModelAuto = externalModelDecision?.kind === 'execute';

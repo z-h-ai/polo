@@ -802,4 +802,118 @@ describe('POO-472 记住的授权：真存储 hints、四键卡与档位写入',
 			expect(f.effects).toBe(0)
 		} finally { f.dispose() }
 	})
+
+	// ---------------------------------------------------------------
+	// 审查修复（upload 授权查询类别隔离）：两阶段判定的反向用例 —— hints
+	// 只按模型命中项的单类别查询（可记类别与 RECORDABLE_ITEMS 一一对应）。
+	// 此前 upload 的授权查询合并 ['outbound','upload']、多类别取 OR，只记住
+	// 其中一类时另一类同站动作被错误放行（不再出卡），违反「记住维度 =
+	// 账号 + 网站 + 动作类别」。
+	// ---------------------------------------------------------------
+	test('类别隔离 outbound→upload（会话级）：只记 outbound，upload「选择文件」仍出 blacklist:upload 卡', async () => {
+		const f = grantFixture({ mode: 'allow-all' })
+		try {
+			// 布置：发布评论（外发词命中 outbound）→「这次对话都允许」写会话级。
+			f.setTarget('发布评论')
+			const outbound = f.auth.perform(['click', '@e1'], f.dispatch)
+			const outboundCard = await pendingOf(f)
+			expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:outbound', blacklistItem: 'outbound' })
+			f.auth.resolve(outboundCard.requestId, f.scope, { allowed: true, alwaysAllow: true, actionDigest: outboundCard.actionDigest })
+			expect(await outbound).toBe(1)
+			expect(f.sessionHas(ORIGIN, 'outbound')).toBe(true)
+			expect(f.storeHas(ORIGIN, 'outbound')).toBe(false)
+			// upload「选择文件」（upload 命中）：只记住 outbound 盖不过 upload → 仍出可记卡。
+			f.clearRequest()
+			f.setTarget('选择文件')
+			const upload = f.auth.perform(['upload', '@e1', '/tmp/owned-fixture'], f.dispatch)
+			const uploadCard = await pendingOf(f)
+			// hints 只按命中类别单查（不再合并 ['outbound','upload']）。
+			expect(f.hintQueries.at(-1)).toEqual({ origin: ORIGIN, categories: ['upload'] })
+			expect(lastAuditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:upload', blacklistItem: 'upload' })
+			expect(uploadCard.browserAction.card?.scope).toBe('rememberable')
+			f.auth.resolve(uploadCard.requestId, f.scope, { allowed: true, actionDigest: uploadCard.actionDigest })
+			expect(await upload).toBe(2)
+			// 允许一次不落库：upload 类别仍无授权。
+			expect(f.sessionHas(ORIGIN, 'upload')).toBe(false)
+			expect(f.storeHas(ORIGIN, 'upload')).toBe(false)
+		} finally { f.dispose() }
+	})
+
+	test('类别隔离 outbound→upload（持久）：只记 outbound（真库），upload「选择文件」仍出 blacklist:upload 卡', async () => {
+		const f = grantFixture({ mode: 'ask' })
+		try {
+			f.setTarget('发布评论')
+			const outbound = f.auth.perform(['click', '@e1'], f.dispatch)
+			const outboundCard = await pendingOf(f)
+			f.auth.resolve(outboundCard.requestId, f.scope, { allowed: true, alwaysAllow: true, persistent: true, actionDigest: outboundCard.actionDigest })
+			expect(await outbound).toBe(1)
+			expect(f.storeHas(ORIGIN, 'outbound')).toBe(true)
+			expect(f.sessionHas(ORIGIN, 'outbound')).toBe(false)
+			f.clearRequest()
+			f.setTarget('选择文件')
+			const upload = f.auth.perform(['upload', '@e1', '/tmp/owned-fixture'], f.dispatch)
+			const uploadCard = await pendingOf(f)
+			expect(f.hintQueries.at(-1)).toEqual({ origin: ORIGIN, categories: ['upload'] })
+			expect(lastAuditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:upload', blacklistItem: 'upload' })
+			f.auth.resolve(uploadCard.requestId, f.scope, { allowed: false, actionDigest: uploadCard.actionDigest })
+			await expect(upload).rejects.toThrow('denied')
+			expect(f.effects).toBe(1)
+		} finally { f.dispose() }
+	})
+
+	test('类别隔离 upload→outbound：只记 upload，upload「发送附件」（外发词标签）仍出 blacklist:outbound 卡', async () => {
+		const f = grantFixture({ mode: 'allow-all' })
+		try {
+			// 布置：upload「选择文件」→「这次对话都允许」写会话级 upload 授权。
+			f.setTarget('选择文件')
+			const first = f.auth.perform(['upload', '@e1', '/tmp/owned-fixture'], f.dispatch)
+			const firstCard = await pendingOf(f)
+			expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:upload', blacklistItem: 'upload' })
+			f.auth.resolve(firstCard.requestId, f.scope, { allowed: true, alwaysAllow: true, actionDigest: firstCard.actionDigest })
+			expect(await first).toBe(1)
+			expect(f.sessionHas(ORIGIN, 'upload')).toBe(true)
+			// 同站 upload「发送附件」按外发词命中 outbound —— 只记 upload 盖不过 outbound。
+			f.clearRequest()
+			f.setTarget('发送附件')
+			const second = f.auth.perform(['upload', '@e1', '/tmp/owned-fixture'], f.dispatch)
+			const secondCard = await pendingOf(f)
+			expect(f.hintQueries.at(-1)).toEqual({ origin: ORIGIN, categories: ['outbound'] })
+			expect(lastAuditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:outbound', blacklistItem: 'outbound' })
+			f.auth.resolve(secondCard.requestId, f.scope, { allowed: false, actionDigest: secondCard.actionDigest })
+			await expect(second).rejects.toThrow('denied')
+			expect(f.effects).toBe(1)
+		} finally { f.dispose() }
+	})
+
+	test('类别隔离端到端：upload「发送附件」始终允许（真库）后，「选择文件」仍出卡；同类「发送附件」免问（对照）', async () => {
+		const f = grantFixture({ mode: 'ask' })
+		try {
+			// 「发送附件」出 outbound 可记卡 → 始终允许写真库。
+			f.setTarget('发送附件')
+			const send = f.auth.perform(['upload', '@e1', '/tmp/owned-fixture'], f.dispatch)
+			const sendCard = await pendingOf(f)
+			expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:outbound', blacklistItem: 'outbound' })
+			// hints 单类别查询：upload 动词按命中项只查 outbound。
+			expect(f.hintQueries).toEqual([{ origin: ORIGIN, categories: ['outbound'] }])
+			f.auth.resolve(sendCard.requestId, f.scope, { allowed: true, alwaysAllow: true, persistent: true, actionDigest: sendCard.actionDigest })
+			expect(await send).toBe(1)
+			expect(f.storeHas(ORIGIN, 'outbound')).toBe(true)
+			// 对照：同类（outbound 命中）的 upload 免问直接派发 —— 隔离不是全局失效。
+			f.clearRequest()
+			expect(await f.auth.perform(['upload', '@e2', '/tmp/owned-fixture'], f.dispatch)).toBe(2)
+			expect(f.request).toBeUndefined()
+			expect(lastAuditOf(f, 'dispatching')).toMatchObject({ reason: 'model:grant:forever', reasonKey: 'grant:forever', blacklistItem: 'outbound' })
+			// 「选择文件」是另一类别（upload 命中）——旧合并查询下这里被错误放行，
+			// 修复后仍出可记卡。
+			f.clearRequest()
+			f.setTarget('选择文件')
+			const pick = f.auth.perform(['upload', '@e1', '/tmp/owned-fixture'], f.dispatch)
+			const pickCard = await pendingOf(f)
+			expect(f.hintQueries.at(-1)).toEqual({ origin: ORIGIN, categories: ['upload'] })
+			expect(lastAuditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:upload', blacklistItem: 'upload' })
+			f.auth.resolve(pickCard.requestId, f.scope, { allowed: false, actionDigest: pickCard.actionDigest })
+			await expect(pick).rejects.toThrow('denied')
+			expect(f.effects).toBe(2)
+		} finally { f.dispose() }
+	})
 })
