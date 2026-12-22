@@ -23,9 +23,9 @@ const platformIcons: Record<MessagingPlatform, string> = {
 }
 
 const platformFallback: Record<MessagingPlatform, { bg: string; initial: string }> = {
-  telegram: { bg: '#229ED9', initial: 'T' },
-  whatsapp: { bg: '#25D366', initial: 'W' },
-  lark: { bg: '#00D6B9', initial: 'L' },
+  telegram: { bg: '#229ED9', initial: 'T' }, // uio3-exempt: Telegram 品牌色（Q7-B 派生色不含品牌识别）
+  whatsapp: { bg: '#25D366', initial: 'W' }, // uio3-exempt: WhatsApp 品牌色
+  lark: { bg: '#00D6B9', initial: 'L' }, // uio3-exempt: Lark 品牌色
 }
 
 interface MessagingPlatformIconProps {
@@ -48,7 +48,7 @@ export function MessagingPlatformIcon({
         alt=""
         width={size}
         height={size}
-        className={`rounded-[3px] flex-shrink-0 ${className}`}
+        className={`rounded-sm flex-shrink-0 ${className}`}
         style={{ width: size, height: size }}
       />
     )
@@ -57,7 +57,7 @@ export function MessagingPlatformIcon({
   const { bg, initial } = platformFallback[platform]
   return (
     <div
-      className={`rounded-[3px] flex items-center justify-center flex-shrink-0 text-white font-semibold ${className}`}
+      className={`rounded-sm flex items-center justify-center flex-shrink-0 text-white font-semibold ${className}`}
       style={{ width: size, height: size, backgroundColor: bg, fontSize: Math.round(size * 0.6) }}
     >
       {initial}

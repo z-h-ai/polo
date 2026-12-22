@@ -710,7 +710,7 @@ export function ProjectMembersPanel({
                             aria-hidden="true"
                             className={cn(
                               'inline-flex size-[24px] shrink-0 items-center justify-center rounded-md border transition-colors',
-                              selected ? 'border-accent bg-accent text-[var(--on-accent,#fff)]' : 'border-border bg-transparent',
+                              selected ? 'border-accent bg-accent text-accent-foreground' : 'border-border bg-transparent',
                             )}
                           >
                             {selected ? <Check className="size-3.5" /> : null}

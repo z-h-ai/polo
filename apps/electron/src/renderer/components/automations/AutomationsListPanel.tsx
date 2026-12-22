@@ -128,7 +128,7 @@ function AutomationItem({
             </MicroBadge>
           )}
           {automation.actions.some(a => a.type === 'webhook') && (
-            <MicroBadge colorClass="bg-orange-500/10 text-orange-600 dark:text-orange-400">
+            <MicroBadge colorClass="bg-info/10 text-info-text">
               {t('automations.badgeWebhook')}
             </MicroBadge>
           )}
@@ -352,7 +352,7 @@ export function AutomationsListPanel({
             <EditPopover
               align="center"
               trigger={
-                <button className="inline-flex items-center h-7 px-3 text-xs font-medium rounded-[8px] bg-background shadow-minimal hover:bg-foreground/[0.03] transition-colors">
+                <button className="inline-flex items-center h-7 px-3 text-xs font-medium rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.03] transition-colors">
                   {t('automations.addAutomation')}
                 </button>
               }

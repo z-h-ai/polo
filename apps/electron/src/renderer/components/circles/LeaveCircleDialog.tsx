@@ -132,7 +132,7 @@ export function LeaveCircleDialog({
         <div className="px-[20px] pb-[18px]" data-testid="leave-circle-dialog-body">
           {rechecking ? (
             <div
-              className="rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+              className="rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
               role="status"
               data-testid="leave-circle-dialog-recheck"
             >
@@ -147,7 +147,7 @@ export function LeaveCircleDialog({
             <>
               {state.failure && (
                 <div
-                  className="mb-[10px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+                  className="mb-[10px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
                   role="alert"
                   data-testid="leave-circle-dialog-error"
                 >
@@ -192,7 +192,7 @@ export function LeaveCircleDialog({
             data-testid="leave-circle-dialog-cancel"
             ref={cancelRef}
             disabled={cancelDisabled}
-            className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5 disabled:cursor-not-allowed disabled:opacity-50"
             onClick={cancel}
           >
             {t('poo70.c7.dialog.cancel')}
@@ -201,7 +201,7 @@ export function LeaveCircleDialog({
             type="button"
             data-testid="leave-circle-dialog-confirm"
             disabled={confirmDisabled}
-            className="inline-flex min-h-[32px] items-center justify-center gap-[6px] whitespace-nowrap rounded-[8px] border border-destructive bg-destructive px-[12px] text-[14px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex min-h-[32px] items-center justify-center gap-[6px] whitespace-nowrap rounded-lg border border-destructive bg-destructive px-[12px] text-[14px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             onClick={onConfirm}
           >
             {confirming ? t('poo70.c7.dialog.confirming') : t('poo70.c7.dialog.confirm')}

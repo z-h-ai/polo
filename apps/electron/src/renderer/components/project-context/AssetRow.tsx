@@ -96,7 +96,7 @@ export function assetStatusBadge(asset: PcAssetDto, t: (key: string, options?: R
         // 超期 (Q4): the minutes OVER the row's own deadline, at least 1.
         return {
           label: t('projectContext.status.prepTimedOut', { minutes: Math.max(1, Math.ceil(-remainingMs / 60_000)) }),
-          className: 'bg-amber-500/15 text-amber-600',
+          className: 'bg-info/15 text-info-text',
         }
       }
       if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
@@ -435,7 +435,7 @@ export function AssetRow({
             // trigger the row preview.
             'relative shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80',
             asset.current.processing === 'processing'
-              ? 'bg-amber-500/15 text-amber-600'
+              ? 'bg-info/15 text-info-text'
               : 'bg-destructive/10 text-destructive',
           )}
           data-testid={`pc-asset-status-${asset.id}`}

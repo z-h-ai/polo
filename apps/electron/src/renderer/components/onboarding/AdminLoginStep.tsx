@@ -86,7 +86,7 @@ export function AdminLoginStep({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 8 }}
       transition={{ duration: 0.18, ease: "easeOut" }}
-      className="mt-[15px] rounded-[10px] border border-destructive/20 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
+      className="mt-[15px] rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
       role="alert"
       data-testid="credential-store-recovery"
     >
@@ -106,7 +106,7 @@ export function AdminLoginStep({
             data-testid="credential-store-reset"
             disabled={isLoading}
             onClick={() => { void requestCredentialStoreReset() }}
-            className="inline-flex min-h-[36px] items-center justify-center rounded-[8px] border border-destructive/30 bg-background px-[12px] text-[13px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50 client-material-control"
+            className="inline-flex min-h-[36px] items-center justify-center rounded-lg border border-destructive/30 bg-background px-[12px] text-[13px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50 client-material-control"
           >
             {t('onboarding.adminLogin.credentialStoreResetAction')}
           </button>
@@ -146,7 +146,7 @@ export function AdminLoginStep({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 8 }}
       transition={{ duration: 0.18, ease: "easeOut" }}
-      className="mt-[15px] flex items-start gap-2 rounded-[10px] border border-success/20 bg-success/10 px-3 py-2.5 text-sm text-success"
+      className="mt-[15px] flex items-start gap-2 rounded-xl border border-success/20 bg-success/10 px-3 py-2.5 text-sm text-success"
       role="status"
       data-testid="credential-store-reset-done"
     >
@@ -164,7 +164,7 @@ export function AdminLoginStep({
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 8 }}
           transition={{ duration: 0.18, ease: "easeOut" }}
-          className="mt-[15px] flex items-start gap-2 rounded-[10px] border border-destructive/20 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
+          className="mt-[15px] flex items-start gap-2 rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
           role="alert"
         >
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -220,12 +220,12 @@ export function AdminLoginStep({
         }}
       />
 
-      <section className="relative grid min-h-[570px] grid-cols-[1.08fr_0.92fr] overflow-hidden rounded-[24px] border border-border bg-surface shadow-modal-small client-material-card [@media(max-width:760px)]:grid-cols-1 [@media(max-width:760px)]:min-h-0 [@media(max-width:760px)]:rounded-[18px]">
+      <section className="relative grid min-h-[570px] grid-cols-[1.08fr_0.92fr] overflow-hidden rounded-2xl border border-border bg-surface client-material-card [@media(max-width:760px)]:grid-cols-1 [@media(max-width:760px)]:min-h-0 [@media(max-width:760px)]:rounded-2xl">
         {/* === LEFT: brand story (prototype `.login-story`) === */}
         <div className="flex flex-col justify-between bg-foreground-3 p-[54px] client-material-brand [@media(max-width:760px)]:hidden">
           <div>
             <div className="flex items-center gap-[9px] pb-[16px] pl-[8px] pt-[4px]">
-              <span className="grid size-[26px] flex-none place-items-center rounded-[8px] bg-foreground text-[14px] font-extrabold text-background">
+              <span className="grid size-[26px] flex-none place-items-center rounded-lg bg-foreground text-[14px] font-extrabold text-background">
                 P
               </span>
               <span className="text-[14px] font-bold text-foreground">

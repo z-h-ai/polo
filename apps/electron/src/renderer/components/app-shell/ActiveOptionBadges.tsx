@@ -623,8 +623,11 @@ export function PermissionModeDropdown({
       shadowVar: 'var(--foreground-rgb)',
     },
     'ask': {
+      // D3 复审小尾巴：className 里的 text-info 留给 pill 内图标（色块/图标
+      // 保留裸色），文字走 textClassName = text-info-text（非 toolbar 变体
+      // 由下方内层 span 显式取用；toolbar 变体沿用按钮级 textClassName）。
       className: 'bg-info/10 text-info',
-      textClassName: 'text-info',
+      textClassName: 'text-info-text',
       shadowVar: 'var(--info-rgb)',
     },
     'allow-all': {
@@ -655,7 +658,7 @@ export function PermissionModeDropdown({
           style={toolbar ? undefined : ({ '--shadow-color': currentStyle.shadowVar } as React.CSSProperties)}
         >
           <PermissionModeIcon mode={optimisticMode} className="h-3.5 w-3.5" />
-          <span>
+          <span className={currentStyle.textClassName}>
             {goalModeActive
               ? t('goal.activeButtonLabel', { mode: t(`mode.${optimisticMode}`) })
               : t(`mode.${optimisticMode}`)}

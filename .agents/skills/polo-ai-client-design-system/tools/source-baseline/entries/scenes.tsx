@@ -12,6 +12,9 @@ import { HomePage } from '@/components/tab-browser/HomePage'
 import { TabShell } from '@/components/tab-browser/TabShell'
 import { MyCirclesPage } from '@/components/circles/MyCirclesPage'
 import { CircleDetailPage } from '@/components/circles/CircleDetailPage'
+import { CircleSupportPanel } from '@/components/circles/CircleSupportPanel'
+import { ProjectSkillsListPanel } from '@/components/project-skills/ProjectSkillsListPanel'
+import { ProjectPromptsPage } from '@/components/project-prompts/ProjectPromptsPage'
 import { ChatDisplay } from '@/components/app-shell/ChatDisplay'
 import { SessionList } from '@/components/app-shell/SessionList'
 import { ProductSpaceSkillsDialog } from '@/components/product-space/ProductSpaceSkillsDialog'
@@ -23,6 +26,10 @@ import { SETTINGS_PAGE_COMPONENTS } from '@/pages/settings/settings-pages'
 import { NavigationProvider } from '@/contexts/NavigationContext'
 import { ActionRegistryProvider } from '@/actions/registry'
 import { chatComponents } from '@/playground/registry/chat'
+import { automationComponents } from '@/playground/registry/automations'
+import { messagingComponents } from '@/playground/registry/messaging'
+import { productSpaceSelectComponents } from '@/playground/registry/product-space-select'
+import type { ComponentEntry } from '@/playground/registry/types'
 import { GenUiAppCard } from '@polo-ai/ui/chat/GenUiAppCard'
 import { ChatTransferRow } from '@polo-ai/ui/chat/ChatTransferRow'
 import { ImageCardStack } from '@polo-ai/ui/markdown'
@@ -35,7 +42,15 @@ import { POLO_APP_DEFINITION } from '../../../../../../apps/electron/src/shared/
 import { ComponentGallery } from './gallery'
 import {
   baselineAssistantSession,
+  fixtureCircleSupportTarget,
+  fixtureProjectEnablements,
+  fixtureProjectPrompts,
+  fixtureProjectSkillLocalStates,
+  fixtureProjectSkills,
+  fixtureProjectSkillsScope,
   fixtureSessionMetas,
+  fixtureSpaceSkills,
+  fixtureSystemSkill,
   MOCK_LABELS,
   MOCK_SESSION_STATUSES,
   MOCK_SOURCES,
@@ -115,6 +130,36 @@ function chatEntryScene(id: string, entryId: string, title: string, note: string
     region: '助手',
     title,
     note,
+    render: () => (Wrapper ? <Wrapper><Component {...props} /></Wrapper> : <Component {...props} />),
+  }
+}
+
+/**
+ * POO-453 B3 U0：通用 playground 注册表场景（automations / messaging /
+ * product-space-select）。整体复用注册表条目（wrapper/mockData 协议同源，
+ * 与 chatEntryScene 同一路径）；propOverrides 允许场景固定某个代表变体；
+ * wrapperOverride 在条目自身没有 wrapper 时补基线侧上下文（playground 全局
+ * 有 NavigationProvider，基线场景层要自己挂）。
+ */
+function registryEntryScene(
+  registry: ComponentEntry[],
+  scene: { id: string; region: string; title: string; note: string },
+  entryId: string,
+  options?: {
+    propOverrides?: Record<string, unknown>
+    wrapperOverride?: (props: { children: ReactNode }) => ReactNode
+  },
+): BaselineScene | null {
+  const entry = registry.find(c => c.id === entryId)
+  if (!entry) return null
+  const Component = entry.component
+  const Wrapper = entry.wrapper ?? options?.wrapperOverride
+  const props = { ...entryProps(entry), ...options?.propOverrides }
+  return {
+    id: scene.id,
+    region: scene.region,
+    title: scene.title,
+    note: scene.note,
     render: () => (Wrapper ? <Wrapper><Component {...props} /></Wrapper> : <Component {...props} />),
   }
 }
@@ -588,6 +633,67 @@ const chatTransferRowScene: BaselineScene = {
   ),
 }
 
+// ---------------------------------------------------------------------------
+// POO-453 B3 U0：playground 注册表复用场景（自动化列表/详情、空间选择、
+// 两个消息对话框）。条目缺失时 filter 掉（与 chatScenes 同一容错协议）。
+// ---------------------------------------------------------------------------
+const registryScenes = [
+  registryEntryScene(
+    automationComponents,
+    {
+      id: 'automations-list-panel',
+      region: '技能与自动化',
+      title: 'AutomationsListPanel（自动化列表）',
+      note: '整体复用 playground 注册（wrapper/mockData 协议同源）：8 条混合状态 fixture，选中第一条。',
+    },
+    'automations-list-panel',
+    { wrapperOverride: messagingWrapper },
+  ),
+  registryEntryScene(
+    automationComponents,
+    {
+      id: 'automation-info-page',
+      region: '技能与自动化',
+      title: 'AutomationInfoPage（自动化详情）',
+      note: '整体复用 playground 注册：When/Then/Settings 分区 + 执行历史（Scheduled 变体）。',
+    },
+    'automation-info-page',
+    { wrapperOverride: messagingWrapper },
+  ),
+  registryEntryScene(
+    productSpaceSelectComponents,
+    {
+      id: 'product-space-select',
+      region: '空间',
+      title: 'ProductSpaceSelectScreen（登录后空间选择）',
+      note: '整体复用 playground 注册：个人 + 企业空间 fixture，回访默认上次空间（stored）。',
+    },
+    'product-space-select',
+  ),
+  registryEntryScene(
+    messagingComponents,
+    {
+      id: 'messaging-pairing-code-dialog',
+      region: '消息',
+      title: 'PairingCodeDialog（配对码对话框 · Telegram）',
+      note: '整体复用 playground 注册：6 位配对码 + 倒计时 + 打开机器人链接（对话框组件自管开合）。',
+    },
+    'messaging-pairing-code-dialog',
+    { wrapperOverride: messagingWrapper },
+  ),
+  registryEntryScene(
+    messagingComponents,
+    {
+      id: 'messaging-whatsapp-connect-dialog',
+      region: '消息',
+      title: 'WhatsAppConnectDialog（WhatsApp 连接二维码）',
+      note: '整体复用 playground 注册：show_qr 阶段合成二维码（预览件经 messaging handle 驱动状态机）。',
+    },
+    'messaging-whatsapp-connect-dialog',
+    { wrapperOverride: messagingWrapper },
+  ),
+].filter((s): s is BaselineScene => s !== null)
+
 export const baselineScenes: BaselineScene[] = [
   {
     id: 'components-gallery',
@@ -662,6 +768,65 @@ export const baselineScenes: BaselineScene[] = [
     note: '真实组件；section=subscription，fixture 返回可退订的月度订阅。',
     render: () => <CircleDetailPage circleId="circle-baseline-monthly" section="subscription" />,
   },
+  {
+    // POO-453 B3 U0：圈子支持分区（原对象例外摘要 + 回跳，C9 语义）。
+    id: 'circle-detail-support',
+    region: '圈子',
+    title: 'CircleSupportPanel（圈子支持）',
+    note: '真实组件；fixture 支持 target（原对象晨星增长圈 + 例外摘要），回跳与人工核对回调 no-op。',
+    render: () => (
+      <div className="w-[560px] rounded-lg border border-border bg-background">
+        <CircleSupportPanel target={fixtureCircleSupportTarget} onBack={() => {}} onRecheck={() => {}} />
+      </div>
+    ),
+  },
+  // ---------------------------------------------------------------------------
+  // POO-453 B3 U0：第 3 批闸门场景（技能/提示词/自动化/空间选择/消息对话框）。
+  // 面板类包一层卡片容器保持截图构图稳定；自动化与消息复用 playground 注册
+  // 条目（wrapper/mockData 协议同源，见下方 registryScenes）；skill/prompts
+  // 走 fixtures 夹具 props。
+  // ---------------------------------------------------------------------------
+  {
+    id: 'project-skills-list',
+    region: '技能与自动化',
+    title: 'ProjectSkillsListPanel（项目技能列表）',
+    note: '真实组件；fixture 三条项目技能（本地改动/已保存/待审核）+ 空间技能 + 系统技能；initialSkills 直挂，不走 IPC。',
+    render: () => (
+      <div className="w-[420px] rounded-lg border border-border bg-background">
+        <ProjectSkillsListPanel
+          scope={fixtureProjectSkillsScope}
+          initialSkills={fixtureProjectSkills}
+          initialEnablements={fixtureProjectEnablements}
+          localStates={fixtureProjectSkillLocalStates}
+          spaceSkills={fixtureSpaceSkills}
+          systemSkills={[fixtureSystemSkill]}
+          pendingReviewCount={1}
+          onSelectSkill={() => {}}
+          onCreateInChat={() => {}}
+        />
+      </div>
+    ),
+  },
+  {
+    id: 'project-prompts-page',
+    region: '技能与自动化',
+    title: 'ProjectPromptsPage（常用提示词）',
+    note: '真实组件；fixture 两条提示词（一条可直编、一条他人待审核），prompts 直挂不走 IPC。',
+    render: () => (
+      <div className="w-[420px] rounded-lg border border-border bg-background">
+        <ProjectPromptsPage
+          scope={fixtureProjectSkillsScope}
+          prompts={fixtureProjectPrompts}
+          loadFailed={false}
+          onRetry={() => {}}
+          pendingReviewCount={1}
+          onSelectPrompt={() => {}}
+          onCreate={() => {}}
+        />
+      </div>
+    ),
+  },
+  ...registryScenes,
   ...chatScenes,
   genuiCardScene,
   genuiAppCardScene,
@@ -704,6 +869,6 @@ export const baselineScenes: BaselineScene[] = [
 ]
 
 /** Layer 2 (组件画廊) first, then layer-3 page/region scenes in product order. */
-export const sceneRegions = ['组件画廊', '登录', '工作台整页', '工作台首页', '圈子', '助手', '设置']
+export const sceneRegions = ['组件画廊', '登录', '工作台整页', '工作台首页', '圈子', '技能与自动化', '空间', '消息', '助手', '设置']
 
 export { productSpaceFixture }

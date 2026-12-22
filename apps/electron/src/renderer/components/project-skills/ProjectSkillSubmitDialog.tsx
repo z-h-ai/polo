@@ -82,7 +82,7 @@ export function ProjectSkillSubmitDialog({ open, submitting, errorMessage, onCan
             onChange={(e) => setNote(e.target.value.slice(0, NOTE_MAX_CHARS))}
             placeholder={t('projectSkills.submitDialogNoteRequired')}
             rows={4}
-            className="w-full resize-none rounded-[8px] border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
+            className="w-full resize-none rounded-lg border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
           />
           <div className="flex items-center justify-end gap-2">
             {trimmed.length === 0 && (
@@ -107,7 +107,7 @@ export function ProjectSkillSubmitDialog({ open, submitting, errorMessage, onCan
             data-testid="project-skill-submit-cancel"
             disabled={submitting}
             onClick={onCancel}
-            className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05] disabled:opacity-40"
+            className="h-8 px-3 rounded-md text-[13px] text-muted-foreground hover:bg-foreground/[0.05] disabled:opacity-40"
           >
             {t('projectSkills.detailCancel')}
           </button>
@@ -116,7 +116,7 @@ export function ProjectSkillSubmitDialog({ open, submitting, errorMessage, onCan
             data-testid="project-skill-submit-confirm"
             disabled={!canSubmit}
             onClick={() => onSubmit(trimmed)}
-            className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-accent text-accent-foreground disabled:opacity-40 hover:opacity-90"
+            className="h-8 px-3 rounded-md text-[13px] font-medium bg-accent text-accent-foreground disabled:opacity-40 hover:opacity-90"
           >
             {t('projectSkills.submitUpdate')}
           </button>

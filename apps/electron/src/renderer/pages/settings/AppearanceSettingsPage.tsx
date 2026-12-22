@@ -354,8 +354,9 @@ export default function AppearanceSettingsPage() {
                     />
                   </SettingsRow>
                 </SettingsCard>
+                {/* D3 复审小尾巴：提示文字 text-info-text。 */}
                 {themeLoadError && (
-                  <p className="mt-2 text-xs text-info">
+                  <p className="mt-2 text-xs text-info-text">
                     {t("settings.appearance.themeLoadFailed")} ({themeResolvedFrom === 'fallback' ? t("settings.appearance.usingBundledFallback") : t("settings.appearance.usingDefaultTheme")})
                   </p>
                 )}

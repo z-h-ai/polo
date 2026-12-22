@@ -439,7 +439,7 @@ export function ProjectSkillsListPanel({
             onClick={() => void handleExportAll()}
             title={t('projectSkills.exportAll')}
             aria-label={t('projectSkills.exportAll')}
-            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
           >
             <Download className="size-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">{t('projectSkills.exportAll')}</span>
@@ -451,7 +451,7 @@ export function ProjectSkillsListPanel({
                 type="button"
                 data-testid="project-skills-add-trigger"
                 aria-label={t('projectSkills.addButton')}
-                className="titlebar-no-drag inline-flex size-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+                className="titlebar-no-drag inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
               >
                 <Plus className="size-4" aria-hidden="true" />
               </button>
@@ -488,7 +488,7 @@ export function ProjectSkillsListPanel({
           face; the list keeps only its header). */}
       {!(showEmptyState && spaceSkills.length === 0 && systemSkills.length === 0) && (
         <div className="px-3 py-2 border-b border-border/40 shrink-0">
-          <div className="flex items-center gap-1.5 rounded-[6px] bg-foreground/[0.04] px-2 py-1">
+          <div className="flex items-center gap-1.5 rounded-md bg-foreground/[0.04] px-2 py-1">
             <Search className="size-3.5 text-muted-foreground shrink-0" aria-hidden="true" />
             <input
               type="text"
@@ -524,9 +524,9 @@ export function ProjectSkillsListPanel({
               {(pendingReviewCount ?? 0) > 0 && (
                 <span
                   data-testid="project-skills-group-review-badge"
-                  className="ml-auto inline-flex items-center rounded-[5px] bg-amber-500/10 px-1.5 py-0 text-[10px] font-bold text-amber-700 dark:text-amber-400"
+                  className="ml-auto inline-flex items-center rounded-md bg-info/10 px-1.5 py-0 text-[10px] font-bold text-info-text"
                 >
-                  {t('projectSkills.reviewsNav')}
+                  {t('projectSkills.reviewsNavCount', { count: pendingReviewCount })}
                 </span>
               )}
               {(pendingReviewCount ?? 0) <= 0 && (
@@ -555,13 +555,13 @@ export function ProjectSkillsListPanel({
                       onClick={() => onSelectSkill(skill)}
                       onKeyDown={(e) => handleRowKeyDown(e, () => onSelectSkill(skill))}
                       className={cn(
-                        'group flex items-center gap-2 rounded-[8px] px-2 py-2 cursor-pointer transition-colors',
+                        'group flex items-center gap-2 rounded-lg px-2 py-2 cursor-pointer transition-colors',
                         isSelected
                           ? selectedSkillRowClassName
                           : 'hover:bg-foreground/[0.04]',
                       )}
                     >
-                      <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-background text-[14px] shadow-minimal">
                         {skill.icon ? <span>{skill.icon}</span> : <Zap className="size-3.5 text-muted-foreground" />}
                       </div>
 
@@ -576,7 +576,7 @@ export function ProjectSkillsListPanel({
                               role="img"
                               title={t('projectSkills.localChangesTag')}
                               aria-label={t('projectSkills.localChangesTag')}
-                              className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
+                              className="inline-block size-1.5 shrink-0 rounded-full bg-info"
                             />
                           )}
                         </div>
@@ -645,14 +645,14 @@ export function ProjectSkillsListPanel({
                       onClick={() => onSelectSpaceSkill?.(skill)}
                       onKeyDown={onSelectSpaceSkill ? (e) => handleRowKeyDown(e, () => onSelectSpaceSkill?.(skill)) : undefined}
                       className={cn(
-                        'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
+                        'flex items-center gap-2 rounded-lg px-2 py-2 transition-colors',
                         onSelectSpaceSkill ? 'cursor-pointer' : '',
                         isSelected
                           ? selectedSkillRowClassName
                           : 'hover:bg-foreground/[0.04]',
                       )}
                     >
-                      <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-background text-[14px] shadow-minimal">
                         {skill.icon ? <span>{skill.icon}</span> : <Sparkles className="size-3.5 text-muted-foreground" />}
                       </div>
 
@@ -719,14 +719,14 @@ export function ProjectSkillsListPanel({
                       onClick={() => onSelectSystemSkill?.(skill)}
                       onKeyDown={onSelectSystemSkill ? (e) => handleRowKeyDown(e, () => onSelectSystemSkill?.(skill)) : undefined}
                       className={cn(
-                        'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
+                        'flex items-center gap-2 rounded-lg px-2 py-2 transition-colors',
                         onSelectSystemSkill ? 'cursor-pointer' : '',
                         isSelected
                           ? selectedSkillRowClassName
                           : 'hover:bg-foreground/[0.04]',
                       )}
                     >
-                      <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-background text-[14px] shadow-minimal">
                         {skill.icon ? <span>{skill.icon}</span> : <Sparkles className="size-3.5 text-muted-foreground" />}
                       </div>
 
@@ -737,7 +737,7 @@ export function ProjectSkillsListPanel({
                           </span>
                           <span
                             data-testid={`system-skill-tag-${skill.slug}`}
-                            className="shrink-0 rounded-[5px] bg-foreground/[0.06] px-1.5 py-0 text-[10px] font-semibold text-muted-foreground"
+                            className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0 text-[10px] font-semibold text-muted-foreground"
                           >
                             {t('chat.skillPicker.systemTag')}
                           </span>
@@ -784,7 +784,7 @@ export function ProjectSkillsListPanel({
                     data-testid={`personal-skill-option-${item.slug}`}
                     onClick={() => setSelectedPersonalSlug(item.slug)}
                     className={cn(
-                      'w-full text-left rounded-[8px] px-2.5 py-2 border transition-colors',
+                      'w-full text-left rounded-lg px-2.5 py-2 border transition-colors',
                       selected
                         ? 'border-foreground/40 bg-foreground/[0.06]'
                         : 'border-transparent hover:bg-foreground/[0.04]',
@@ -801,7 +801,7 @@ export function ProjectSkillsListPanel({
             <button
               type="button"
               onClick={() => setPersonalPickerOpen(false)}
-              className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
+              className="h-8 px-3 rounded-md text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
             >
               {t('projectSkills.personalPickerCancel')}
             </button>
@@ -810,7 +810,7 @@ export function ProjectSkillsListPanel({
               data-testid="project-skills-personal-picker-confirm"
               disabled={!selectedPersonalSlug || importingPersonal}
               onClick={() => void handleConfirmImportPersonal()}
-              className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
+              className="h-8 px-3 rounded-md text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
             >
               {t('projectSkills.personalPickerConfirm')}
             </button>
@@ -837,13 +837,13 @@ export function ProjectSkillsListPanel({
             onChange={(e) => setConflictRenameInput(e.target.value)}
             disabled={retryingConflictImport}
             placeholder={t('projectSkills.draft.renamePlaceholder')}
-            className="w-full rounded-[6px] border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
+            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
           />
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
               onClick={() => setImportConflict(null)}
-              className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
+              className="h-8 px-3 rounded-md text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
             >
               {t('projectSkills.detailCancel')}
             </button>
@@ -852,7 +852,7 @@ export function ProjectSkillsListPanel({
               data-testid="project-skills-import-conflict-confirm"
               disabled={!conflictRenameInput.trim() || retryingConflictImport}
               onClick={() => void handleRetryConflictImport()}
-              className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
+              className="h-8 px-3 rounded-md text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
             >
               {t('projectSkills.detailSave')}
             </button>

@@ -210,7 +210,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
     if (relationsState === 'loading') {
       return (
         <div
-          className="mt-[16px] flex items-center gap-[8px] rounded-[13px] border border-border px-4 py-3 text-xs text-muted-foreground"
+          className="mt-[16px] flex items-center gap-[8px] rounded-xl border border-border px-4 py-3 text-xs text-muted-foreground"
           data-testid="circle-content-relations-loading"
         >
           <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
@@ -228,8 +228,8 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
         <div
           className={
             relationsState === 'error'
-              ? 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive'
-              : 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text'
+              ? 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive'
+              : 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text'
           }
           data-testid={`circle-content-relations-${relationsState}`}
         >
@@ -238,7 +238,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             <button
               type="button"
               data-testid="circle-content-relations-retry"
-              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={onRefreshRelations}
             >
               {t('homeApps.actions.tryAgain')}
@@ -250,7 +250,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
     if (relationsState === 'denied') {
       return (
         <div
-          className="mt-[16px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+          className="mt-[16px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
           data-testid="circle-content-relations-denied"
         >
           {t('homeApps.organization.accessError')}
@@ -261,10 +261,10 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
     // exit fact — the exited verdict, with no rows and no actions.
     return (
       <div
-        className="mt-[16px] grid justify-items-center gap-[10px] rounded-[20px] border border-dashed border-border px-[20px] py-[34px] text-center"
+        className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-border px-[20px] py-[34px] text-center"
         data-testid="circle-content-exited"
       >
-        <span className="grid size-[52px] place-items-center rounded-[14px] bg-muted text-muted-foreground">
+        <span className="grid size-[52px] place-items-center rounded-2xl bg-muted text-muted-foreground">
           <UserRoundX className="size-[25px]" aria-hidden="true" />
         </span>
         <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
@@ -303,7 +303,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
     <div className="mt-[20px]" data-testid="circle-content-panel">
       {circleStatus !== 'active' && (
         <div
-          className="rounded-[13px] border border-info/25 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="rounded-xl border border-info/25 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-content-circle-status"
           data-circle-status={circleStatus}
         >
@@ -312,7 +312,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
       )}
       {relationsPhase === 'partial' && (
         <div
-          className="mt-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-content-relations-partial"
         >
           <span>{t('poo70.c4.content.relationsPartial')}</span>
@@ -320,7 +320,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             <button
               type="button"
               data-testid="circle-content-relations-retry"
-              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={onRefreshRelations}
             >
               {t('homeApps.actions.tryAgain')}
@@ -331,10 +331,10 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
 
       {contentEmpty ? (
         <div
-          className="mt-[16px] grid justify-items-center gap-[10px] rounded-[20px] border border-dashed border-border px-[20px] py-[34px] text-center"
+          className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-border px-[20px] py-[34px] text-center"
           data-testid="circle-content-empty"
         >
-          <span className="grid size-[52px] place-items-center rounded-[14px] bg-info/10 text-info">
+          <span className="grid size-[52px] place-items-center rounded-2xl bg-info/10 text-info">
             <LayoutGrid className="size-[25px]" aria-hidden="true" />
           </span>
           <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
@@ -354,7 +354,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
 
             {catalogPhase === 'loading' && (
               <div
-                className="mt-[12px] flex items-center gap-[8px] rounded-[13px] border border-border px-4 py-3 text-xs text-muted-foreground"
+                className="mt-[12px] flex items-center gap-[8px] rounded-xl border border-border px-4 py-3 text-xs text-muted-foreground"
                 data-testid="circle-content-loading"
               >
                 <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
@@ -363,7 +363,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             )}
             {catalogPhase === 'offline' && (
               <div
-                className="mt-[12px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+                className="mt-[12px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
                 data-testid="circle-content-offline"
               >
                 {t('homeApps.organization.offlineWarning')}
@@ -371,7 +371,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             )}
             {catalogPhase === 'denied' && (
               <div
-                className="mt-[12px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+                className="mt-[12px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
                 data-testid="circle-content-denied"
               >
                 {t('homeApps.organization.accessError')}
@@ -379,14 +379,14 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             )}
             {catalogPhase === 'error' && (
               <div
-                className="mt-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+                className="mt-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
                 data-testid="circle-content-error"
               >
                 <span>{t('homeApps.allApps.loadFailed')}</span>
                 <button
                   type="button"
                   data-testid="circle-content-catalog-retry"
-                  className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+                  className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
                   onClick={() => { void catalog.sync(true) }}
                 >
                   {t('homeApps.actions.tryAgain')}
@@ -395,7 +395,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             )}
             {catalogPhase === 'no-space' && (
               <div
-                className="mt-[12px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+                className="mt-[12px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
                 data-testid="circle-content-no-space"
               >
                 {t('homeApps.errors.unavailable')}
@@ -403,7 +403,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             )}
             {directoryRejected && (
               <div
-                className="mt-[12px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+                className="mt-[12px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
                 data-testid="circle-content-rejected"
               >
                 <p className="m-0 font-medium">{t('poo70.h3.home.rejectedTitle')}</p>
@@ -420,7 +420,7 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
             )}
             {appsUnverified && (
               <div
-                className="mt-[12px] rounded-[13px] border border-info/25 bg-info/8 px-4 py-3 text-xs text-info-text"
+                className="mt-[12px] rounded-xl border border-info/25 bg-info/8 px-4 py-3 text-xs text-info-text"
                 data-testid="circle-content-apps-partial"
               >
                 {t('poo70.c4.content.appsUnverified')}
