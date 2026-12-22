@@ -1216,6 +1216,11 @@ export class BrowserCDP {
                     for (const control of region.querySelectorAll('[role="button"]')) {
                       const controlTag = String(control.localName || '').toLowerCase();
                       if (controlTag === 'a') continue;
+                      // POO-477 终审 P3-1: an explicit <button type="button"
+                      // role="button"> is NOT submit-class either — without this
+                      // skip its label dyed the key region and Enter asked a
+                      // card the explicit round would never have asked.
+                      if (controlTag === 'button' && trim(control.getAttribute('type')).toLowerCase() === 'button') continue;
                       if (controlTag === 'input') {
                         if (trim(control.getAttribute('type')).toLowerCase() !== 'submit') continue;
                         const submitValue = trim(control.getAttribute('value'));

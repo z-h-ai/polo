@@ -1387,6 +1387,43 @@ describe('BrowserCDP', () => {
       }
     })
 
+    it('regionText fallback round also excludes an explicit <button type="button" role="button"> (POO-477 final review P3-1)', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // No explicit submit control → the role=button fallback runs. The
+        // only role=button control is a BUTTON element with an EXPLICIT
+        // type="button" — non-submit by declaration, yet its 删除 label dyed
+        // the region and Enter asked a deletion card the explicit round
+        // would never have asked. A role=button span without the explicit
+        // type still joins (submit-class default unchanged).
+        '<form id="p31-form"><textarea id="p31-msg" placeholder="输入消息"></textarea>'
+        + '<button id="p31-draft" type="button" role="button">删除草稿</button>'
+        + '<span id="p31-send" role="button">发送</span></form>',
+        // Contrast: a default-typed <button role="button"> (submit-class by
+        // HTML default) keeps joining the fallback labels.
+        '<form id="p31-default"><textarea id="p31-msg2" placeholder="输入消息"></textarea>'
+        + '<button id="p31-submit" role="button">发送</button></form>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      const focused = q('p31-msg') as any
+      focused.focus()
+      if (win.document.activeElement === focused) {
+        const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('删除草稿')
+      }
+      const defaultMsg = q('p31-msg2') as any
+      defaultMsg.focus()
+      if (win.document.activeElement === defaultMsg) {
+        const keyed = probe.call(defaultMsg, 'key', '', false) as { regionText: string }
+        expect(keyed.regionText).toContain('发送')
+      }
+    })
+
     it('inspectAction attaches only meaningful clue keys and tolerates a failing probe', async () => {
       // Default route: the clue probe answer carries no meaningful value —
       // the display block stays lean (pageTitle/targetLabel only).
