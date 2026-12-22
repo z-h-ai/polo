@@ -1034,6 +1034,28 @@ export class BrowserCDP {
             if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }
             if (type === 'submit' || type === 'button' || type === 'reset') { const value = trim(target.value); if (value) return value; }
           }
+          // POO-404 rule 01 (review P2-2): an ICON-ONLY button's accessible name
+          // lives in its SUBTREE — the svg's own aria-label or <title>, or a
+          // nested img's alt. These join the fallback chain ahead of
+          // placeholder/title so the word lists see 删除 on
+          // <button><svg><title>删除</title></svg></button> (and the targetText
+          // the authorization model receives is non-empty). aria-label outranks
+          // <title> within the svg, mirroring the target element's own chain.
+          // Gated on NO direct text: a button with visible text already carries
+          // it in facts.name via innerText (the plain-button pin below).
+          if (!trim(target.innerText) && typeof target.querySelector === 'function') {
+            const svg = target.querySelector('svg');
+            if (svg) {
+              const svgLabel = trim(svg.getAttribute('aria-label'));
+              if (svgLabel) return svgLabel;
+              const svgTitle = svg.querySelector('title');
+              const svgTitleText = svgTitle ? trim(svgTitle.textContent) : '';
+              if (svgTitleText) return svgTitleText;
+            }
+            const img = target.querySelector('img[alt]');
+            const imgAlt = img ? trim(img.getAttribute('alt')) : '';
+            if (imgAlt) return imgAlt;
+          }
           const placeholder = trim(target.getAttribute('placeholder'));
           if (placeholder) return placeholder;
           const title = trim(target.getAttribute('title'));
@@ -1045,37 +1067,57 @@ export class BrowserCDP {
       } catch { /* keep the empty label */ }
     }
     // POO-477 §5 classification clue probes — ① credential markers (password
-    // type, autofill tokens, 密码/验证码/卡号 naming, 16-19-digit card values),
-    // ③ icon clues (class names, data-icon / icon-* attributes, svg-use
-    // hrefs), ④ a confirm-type button's dialog text, ⑤ an auto-submitting
-    // input's form/container text and the key command's focused-region text.
-    // Clues ONLY feed the black-list model's classification (the POO-477
-    // wiring reads them from the non-digest display block); they never reach
-    // a confirmation card and never enter the action digest. Best-effort like
-    // every display probe: a failing read leaves the clue unset and never
-    // fails the inspection or marks facts incomplete. Keys are attached only
-    // when meaningful, so clue-less pages keep the lean display block.
+    // type, autofill tokens, credential words in the element's identity plus
+    // its <label> text, 16-19-digit card values), ③ icon clues (class names,
+    // data-icon / icon-* attributes, svg-use hrefs), ④ a confirm-type
+    // button's dialog text, ⑤ an onsubmit-form's container text and the key
+    // command's focused-editable own text. Clues ONLY feed the black-list
+    // model's classification (the POO-477 wiring reads them from the
+    // non-digest display block); they never reach a confirmation card and
+    // never enter the action digest. Best-effort like every display probe: a
+    // failing read leaves the clue unset and never fails the inspection or
+    // marks facts incomplete. Keys are attached only when meaningful, so
+    // clue-less pages keep the lean display block.
     if (objectId) {
       try {
         const clue = await this.send('Runtime.callFunctionOn', { objectId, returnByValue: true,
           arguments: [
             { value: parts[0]?.toLowerCase() ?? '' },
             { value: display.targetLabel || read.result.value.name },
-            { value: hasInputListeners },
           ],
-          functionDeclaration: `function(verb, targetLabelText, inline) {
+          functionDeclaration: `function(verb, targetLabelText) {
             const target = this.nodeType === 1 ? this : document.body;
             const trim = (v) => String(v ?? '').trim();
             const visibleText = (el) => el ? trim(el.innerText) : '';
             // ① credential: password inputs; autofill tokens; credential words
-            // in name/id/placeholder/aria-label; a 16-19 digit value in a
-            // card-named numeric/text inputmode field.
+            // in name/id/placeholder/aria-label AND the <label> text (review
+            // P1-3①: label[for] and the wrapping label — a field named "code"
+            // labelled 验证码 is a credential target even though its name is
+            // clean); a 16-19 digit value in a card-named numeric/text
+            // inputmode field. The English card-number wording is loosened
+            // (review P1-3②): card + separator-insensitive number/no/num/#
+            // (cardNumber, card-number, card_no, "Card no.", card #…) — the
+            // value the user is ABOUT to type is judged at the authorization
+            // core instead, where the 16-19 digit rule runs on the input value.
             let isCredentialTarget = false;
             if (target.localName === 'input' || target.localName === 'textarea') {
               const type = trim(target.getAttribute('type')).toLowerCase();
               const autocomplete = trim(target.getAttribute('autocomplete')).toLowerCase();
-              const identity = trim([target.getAttribute('name'), target.getAttribute('id'), target.getAttribute('placeholder'), target.getAttribute('aria-label')].join(' ')).toLowerCase();
-              const words = /密码|验证码|卡号|安全码|password|passcode|otp|card number/i;
+              let labelText = '';
+              if (target.labels && typeof target.labels[Symbol.iterator] === 'function') {
+                for (const l of target.labels) { labelText += ' ' + trim(l.textContent); }
+              } else {
+                const domId = trim(target.getAttribute('id'));
+                if (domId && typeof document.querySelectorAll === 'function') {
+                  for (const l of document.querySelectorAll('label[for]')) {
+                    if (trim(l.getAttribute('for')) === domId) labelText += ' ' + trim(l.textContent);
+                  }
+                }
+                const wrapping = target.closest && typeof target.closest === 'function' ? target.closest('label') : null;
+                if (wrapping) labelText += ' ' + trim(wrapping.textContent);
+              }
+              const identity = trim([target.getAttribute('name'), target.getAttribute('id'), target.getAttribute('placeholder'), target.getAttribute('aria-label'), labelText].join(' ')).toLowerCase();
+              const words = /密码|验证码|卡号|安全码|password|passcode|otp|card[\\s._#-]*(?:number|no|num|#)/i;
               const inputMode = trim(target.getAttribute('inputmode')).toLowerCase();
               isCredentialTarget = (target.localName === 'input' && type === 'password')
                 || ['password', 'cc-number', 'cc-csc', 'one-time-code'].some(marker => autocomplete.includes(marker))
@@ -1098,26 +1140,44 @@ export class BrowserCDP {
             const use = typeof target.querySelector === 'function' ? target.querySelector('use') : null;
             if (use) iconParts.push(trim(use.getAttribute('href') || use.getAttribute('xlink:href')));
             const iconClueText = iconParts.filter(Boolean).join(' ').slice(0, 500);
-            // ④/⑤ container text — ONLY the two spec'd shapes: a confirm-type
-            // button reads its nearest dialog; an auto-submitting input
-            // (inline mutation) reads its form or nearest container (≤300).
+            // ④/⑤ container text — ONLY the two spec'd shapes (review P1-4):
+            // (a) a confirm-type button (word-boundary hit on 确认|确定|ok|
+            // confirm — P2-1: Book now / Look up / Cookie settings carry an
+            // "ok" INSIDE a word and must not read as confirm-type) reads its
+            // nearest dialog; (b) a target inside a form that carries an
+            // INLINE onsubmit attribute (a real auto-submit signal) reads that
+            // form's text. Delegated listeners (React) never trigger container
+            // text — checkout forms must not dye an address fill with the
+            // submit button's words. Every other case answers ''.
             let containerText = '';
             const targetText = trim(targetLabelText) || trim(target.innerText);
-            if (/确认|确定|ok|confirm/i.test(targetText)) {
+            if (/(?:确认|确定|\b(?:ok|confirm)\b)/i.test(targetText)) {
               containerText = visibleText(target.closest('dialog,[role="dialog"]')).slice(0, 300);
-            } else if (['fill', 'type', 'paste', 'select'].includes(verb) && inline) {
+            } else {
               // NOTE: the form selector below uses double quotes on purpose —
               // the CDP test mock routes the facts probe by that single-quoted
               // form-substring literal, which this probe must not match.
               const form = target.form || target.closest("form");
-              containerText = (visibleText(form) || visibleText(target.closest('dialog,[role="dialog"]')) || visibleText(target.parentElement)).slice(0, 300);
+              if (form && form.hasAttribute('onsubmit'))
+                containerText = visibleText(form).slice(0, 300);
             }
-            // ⑤ key region text: the focused editable's parent container (≤300).
+            // ⑤ key region text (review P3-④): the focused editable element's
+            // OWN text only (placeholder / value / label / aria-label, ≤300).
+            // The old dialog/form/parent-container read dyed a chat Enter with
+            // unrelated page words (a 「删除草稿」 link beside the composer).
             let regionText = '';
             if (verb === 'key') {
               const editable = (document.activeElement || target).closest('[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],textarea,input');
-              const region = editable ? (editable.closest('dialog,[role="dialog"],form') || editable.parentElement) : null;
-              regionText = visibleText(region).slice(0, 300);
+              if (editable) {
+                const ownPlaceholder = trim(editable.getAttribute('placeholder'));
+                const ownValue = typeof editable.value === 'string' ? trim(editable.value) : trim(editable.textContent);
+                let ownLabelText = '';
+                if (editable.labels && typeof editable.labels[Symbol.iterator] === 'function') {
+                  for (const l of editable.labels) { const t = trim(l.textContent); if (t) { ownLabelText = t; break; } }
+                }
+                const ownAriaLabel = trim(editable.getAttribute('aria-label'));
+                regionText = [ownPlaceholder, ownValue, ownLabelText, ownAriaLabel].filter(Boolean).join(' ').slice(0, 300);
+              }
             }
             return { isCredentialTarget, iconClueText, containerText, regionText };
           }` });
