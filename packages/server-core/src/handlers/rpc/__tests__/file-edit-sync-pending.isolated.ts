@@ -32,7 +32,8 @@ interface UploadCall {
 let uploadCalls: UploadCall[] = []
 let uploadAnswer: unknown = { asset: { id: 'asset-1', name: 'plan.md', currentVersion: 7, revision: 41 } }
 let uploadError: Error | null = null
-let getAssetAnswer: unknown = { asset: { id: 'asset-1', revision: 40 } }
+let getAssetCalls = 0
+let getAssetAnswer: unknown = null
 let getAssetError: Error | null = null
 
 function serviceModuleMock() {
@@ -50,6 +51,7 @@ function serviceModuleMock() {
       return uploadAnswer
     },
     pcGetAsset: async () => {
+      getAssetCalls += 1
       if (getAssetError) throw getAssetError
       return getAssetAnswer
     },
@@ -109,7 +111,8 @@ beforeEach(() => {
   uploadError = null
   uploadAnswer = { asset: { id: 'asset-1', name: 'plan.md', currentVersion: 7, revision: 41 } }
   getAssetError = null
-  getAssetAnswer = { asset: { id: 'asset-1', revision: 40 } }
+  getAssetCalls = 0
+  getAssetAnswer = { asset: { id: 'asset-1', revision: 40, current: { version: 6, checksumSha256: PLAN_REV } } }
 })
 
 describe('POO-450 U13: syncPending targeted publish', () => {
@@ -174,6 +177,7 @@ describe('POO-450 U13: syncPending targeted publish', () => {
       productSpaceId: 'sp1',
       projectId: 'pj1',
       assetId: 'asset-1',
+      baselineChecksumSha256: PLAN_REV,
     })
     if (response.op !== 'syncPending') return
     expect(response.result.attempted).toBe(1)
@@ -221,6 +225,7 @@ describe('POO-450 U13: before-quit bounded drain', () => {
       productSpaceId: 'sp1',
       projectId: 'pj1',
       assetId: 'asset-1',
+      baselineChecksumSha256: PLAN_REV,
       name: 'plan.md',
       mime: 'text/markdown',
       sizeBytes: PLAN_CONTENT.length,
@@ -291,15 +296,16 @@ describe('POO-450 U13: before-quit bounded drain', () => {
   })
 })
 
-describe('POO-450 review P1-6: publish never goes out without a CAS token', () => {
-  it('resolves the CURRENT revision via pcGetAsset when expectedRevision is omitted', async () => {
+describe('POO-450 review P1-6 + R3 #2: publish never goes out blind (CAS or validated baseline)', () => {
+  it('publishes with the fetched CAS when the caller\'s BASELINE matches the server checksum', async () => {
     const result = await publishProjectFileEdit({
       realPath: PLAN_PATH,
       productSpaceId: 'sp1',
       projectId: 'pj1',
       assetId: 'asset-1',
+      baselineChecksumSha256: PLAN_REV,
       reason: 'ai-edit',
-      // expectedRevision deliberately omitted
+      // expectedRevision deliberately omitted — the baseline validates
     }, { deps, ctx })
     expect(result.status).toBe('published')
     expect(uploadCalls.length).toBe(1)
@@ -309,6 +315,62 @@ describe('POO-450 review P1-6: publish never goes out without a CAS token', () =
     expect(listPendingUploads().length).toBe(0)
   })
 
+  it('R3 #2: WITHOUT a baseline the publish fails closed to retry — never blind', async () => {
+    const result = await publishProjectFileEdit({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      reason: 'ai-edit',
+      // no expectedRevision AND no baselineChecksumSha256
+    }, { deps, ctx })
+    expect(result.status).toBe('retry')
+    expect(uploadCalls.length).toBe(0) // never a blind upload
+    // The old fallback (fetch the CURRENT revision and CAS against it) is
+    // gone: a stale local copy would have sailed straight over a colleague's
+    // newer version. It did not even reach pcGetAsset.
+    expect(getAssetCalls).toBe(0)
+    // the journal keeps the entry for the next sync
+    const { listPendingUploads } = await import('../../../file-edit/journal')
+    expect(listPendingUploads().length).toBe(1)
+  })
+
+  it('R3 #2: a STALE local copy (baseline ≠ server checksum) answers STRUCTURED conflict and keeps the journal entry', async () => {
+    // The colleague published newer bytes (checksum "d"…) after this copy
+    // was based on PLAN_REV — publishing would silently replace them.
+    getAssetAnswer = { asset: { id: 'asset-1', revision: 44, current: { version: 8, checksumSha256: 'd'.repeat(64) } } }
+    const result = await publishProjectFileEdit({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      baselineChecksumSha256: PLAN_REV,
+      reason: 'ai-edit',
+    }, { deps, ctx })
+    expect(result.status).toBe('conflict')
+    expect((result as { currentRevision?: number }).currentRevision).toBe(44)
+    expect(uploadCalls.length).toBe(0) // the overwrite never left the machine
+    // The journal entry STAYS — the renderer's three-option card owns it.
+    const { listPendingUploads } = await import('../../../file-edit/journal')
+    const entry = listPendingUploads()[0]
+    expect(entry).toBeDefined()
+    expect(entry?.baselineChecksumSha256).toBe(PLAN_REV)
+  })
+
+  it('answers retry when the server checksum is unavailable (cannot validate, never blind)', async () => {
+    getAssetAnswer = { asset: { id: 'asset-1', revision: 40 } } // no current.checksumSha256
+    const result = await publishProjectFileEdit({
+      realPath: PLAN_PATH,
+      productSpaceId: 'sp1',
+      projectId: 'pj1',
+      assetId: 'asset-1',
+      baselineChecksumSha256: PLAN_REV,
+      reason: 'ai-edit',
+    }, { deps, ctx })
+    expect(result.status).toBe('retry')
+    expect(uploadCalls.length).toBe(0)
+  })
+
   it('answers retry/unavailable WITHOUT uploading when the revision cannot be resolved', async () => {
     getAssetError = pcError('pc_network_unreachable', 'offline')
     const result = await publishProjectFileEdit({
@@ -316,6 +378,7 @@ describe('POO-450 review P1-6: publish never goes out without a CAS token', () =
       productSpaceId: 'sp1',
       projectId: 'pj1',
       assetId: 'asset-1',
+      baselineChecksumSha256: PLAN_REV,
       reason: 'ai-edit',
     }, { deps, ctx })
     expect(result.status).toBe('retry')
@@ -323,19 +386,6 @@ describe('POO-450 review P1-6: publish never goes out without a CAS token', () =
     // the journal keeps the entry for the next sync
     const { listPendingUploads } = await import('../../../file-edit/journal')
     expect(listPendingUploads().length).toBe(1)
-  })
-
-  it('answers retry when pcGetAsset answers a shape without a usable revision', async () => {
-    getAssetAnswer = { asset: { id: 'asset-1' } } // no revision key
-    const result = await publishProjectFileEdit({
-      realPath: PLAN_PATH,
-      productSpaceId: 'sp1',
-      projectId: 'pj1',
-      assetId: 'asset-1',
-      reason: 'ai-edit',
-    }, { deps, ctx })
-    expect(result.status).toBe('retry')
-    expect(uploadCalls.length).toBe(0)
   })
 })
 

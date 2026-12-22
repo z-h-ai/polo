@@ -84,7 +84,7 @@ const REV2 = 'b'.repeat(64)
 const REV3 = 'c'.repeat(64)
 
 interface SyncBridgeCalls {
-  syncPending: Array<{ expectedRevision?: number; path?: string; assetId?: string }>
+  syncPending: Array<{ expectedRevision?: number; baselineChecksumSha256?: string; path?: string; assetId?: string }>
   pcGetAsset: number
   pcFetch: number
   writeText: Array<{ content: string; baseRev?: string; reason: string; path: string }>
@@ -152,7 +152,7 @@ function installBridge() {
         }
       }
       if (request.op === 'syncPending') {
-        calls.syncPending.push({ expectedRevision: request.expectedRevision, path: request.path, assetId: request.assetId })
+        calls.syncPending.push({ expectedRevision: request.expectedRevision, baselineChecksumSha256: request.baselineChecksumSha256, path: request.path, assetId: request.assetId })
         if (heldPublish) {
           return heldPublish.promise
         }
@@ -248,7 +248,13 @@ describe('POO-450 U13: 停手 30s 只多一版', () => {
     clock.advance(1_000)
     await settleMicrotasks()
     expect(calls.syncPending.length).toBe(1)
-    expect(calls.syncPending[0]?.expectedRevision).toBe(40)
+    // Review R3 #2: with NO recheck knowledge the publish does NOT adopt the
+    // freshly probed revision as CAS (that comparison is vacuous) — the
+    // PRE-CHANGE checksum rides instead (here: the registry baseline REV1;
+    // the probe's checksum is null so it cannot even dedupe) and the trusted
+    // side validates it against the server's current bytes.
+    expect(calls.syncPending[0]?.expectedRevision).toBeUndefined()
+    expect(calls.syncPending[0]?.baselineChecksumSha256).toBe(REV1)
     expect(calls.syncPending[0]?.assetId).toBe('asset-1')
     expect(getSnapshot(PATH)?.phase).toBe('idle')
     expect(getSnapshot(PATH)?.uploadPending).toBe(false)
@@ -338,9 +344,11 @@ describe('POO-450 U13: CAS 冲突三选一', () => {
     const snapshot = getSnapshot(PATH)
     expect(snapshot?.conflict?.currentRevision).toBe(publishRevision + 1)
     expect(snapshot?.phase).toBe('failed')
-    // The conflict record advanced the known revision (the card's merge
-    // publishes against THEIR revision, not the stale one).
-    expect(calls.syncPending[0]?.expectedRevision).toBe(40)
+    // Review R3 #2: the no-revision publish rode the PRE-CHANGE checksum
+    // (never a freshly probed revision); the structured conflict carries the
+    // current revision so the card's merge publishes against THEIRS.
+    expect(calls.syncPending[0]?.expectedRevision).toBeUndefined()
+    expect(calls.syncPending[0]?.baselineChecksumSha256).toBe(REV1)
 
     // While the conflict stands, further publishes are suppressed.
     scheduleSelfSavePublish(PATH)
@@ -667,7 +675,7 @@ describe('POO-450 U13: the tab recheck knowledge flows in', () => {
     expect(calls.syncPending.length).toBe(1)
   })
 
-  it('publishEntry learns the CAS revision via pcGetAsset when the recheck has not run', async () => {
+  it('R3 #2: publishEntry probes pcGetAsset for dedupe knowledge but NEVER adopts its revision as CAS', async () => {
     const clock = new ManualClock()
     setFileEditorClockForTests(clock)
     attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
@@ -676,6 +684,12 @@ describe('POO-450 U13: the tab recheck knowledge flows in', () => {
     await settleMicrotasks()
     // No noteServerAsset call happened — publishEntry asked pcGetAsset once.
     expect(calls.pcGetAsset).toBe(1)
-    expect(calls.syncPending[0]?.expectedRevision).toBe(40)
+    // The OLD behavior adopted the probed revision (40) as the CAS token —
+    // a comparison that could not fail, sailing a stale copy straight over a
+    // colleague's newer version. Now the PRE-CHANGE checksum rides (the
+    // registry baseline REV1; the probe's null checksum cannot even dedupe)
+    // and the trusted side validates it against the server's current bytes.
+    expect(calls.syncPending[0]?.expectedRevision).toBeUndefined()
+    expect(calls.syncPending[0]?.baselineChecksumSha256).toBe(REV1)
   })
 })

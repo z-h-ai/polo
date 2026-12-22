@@ -13,7 +13,10 @@
  *   publishes at once. The publish ENQUEUES into the trusted-side journal
  *   first, so even a quit mid-upload is retried by the next 启动补传
  *   (syncPending) and the before-quit drain.
- * - 冲突绝不静默覆盖: every publish carries the pc revision we last saw; a
+ * - 冲突绝不静默覆盖: every publish carries the pc revision we last saw —
+ *   and, when no revision is known, the PRE-CHANGE checksum the trusted side
+ *   validates against the server's current bytes (a stale local copy
+ *   conflicts instead of overwriting, review R3 #2); a
  *   `pc_revision_conflict` becomes the structured THREE-OPTION card (保留我的
  *   并合并 / 用新版本 / 看看差别), never a silent overwrite.
  * - 「保留我的并合并」: pull the latest version, then put MY edits back on
@@ -446,24 +449,34 @@ export async function publishEntry(
   if (!diskRev) return 'clean'
   if (!options.force && entry.lastPublishedRev === diskRev) return 'clean'
 
+  // Review R3 #2: the publish's PRE-CHANGE checksum — the server state THIS
+  // content chain was built on (the tab recheck's last knowledge, else the
+  // disk rev at the last successful publish, else the registry's clean
+  // baseline). Computed BEFORE any fresh probe: a freshly fetched revision
+  // must never become the CAS token — that comparison is vacuous and a
+  // stale local copy would publish straight over a colleague's newer
+  // version. The trusted side validates the baseline against the server's
+  // CURRENT checksum when no revision rides along (mismatch → conflict,
+  // three-option).
+  const baselineChecksum = entry.knownServerChecksum
+    ?? entry.lastPublishedRev
+    ?? fileEditorRegistry.getWrittenBaseline(realPath)?.rev
+    ?? null
+
   // CAS knowledge: the tab recheck keeps it fresh; otherwise ONE pcGetAsset
-  // learns it (冲突绝不静默覆盖 — we never publish without a revision).
+  // probe learns the version + a dedupe checksum for THIS attempt. Its
+  // revision/checksum are NEVER adopted as CAS/baseline knowledge (they
+  // would launder a stale copy into a "current" verdict).
   let revision = entry.knownRevision
   let serverChecksum = entry.knownServerChecksum
   if (revision === null) {
     try {
       const detail = await syncBridge().pcGetAsset({ ...entry.project })
-      const assetRevision = detail?.asset?.revision
       const version = detail?.asset?.current?.version ?? detail?.asset?.currentVersion
-      if (typeof assetRevision === 'number' && assetRevision >= 1) revision = assetRevision
       if (typeof version === 'number' && version >= 1) {
         patchEntry(realPath, { knownVersion: version })
       }
       serverChecksum = detail?.asset?.current?.checksumSha256
-      patchEntry(realPath, {
-        knownRevision: revision,
-        knownServerChecksum: serverChecksum,
-      })
     } catch (error) {
       patchEntry(realPath, {
         phase: 'failed',
@@ -488,6 +501,7 @@ export async function publishEntry(
       projectId: entry.project.projectId,
       assetId: entry.project.assetId,
       ...(revision !== null ? { expectedRevision: revision } : {}),
+      ...(baselineChecksum !== null ? { baselineChecksumSha256: baselineChecksum } : {}),
     })
     if (response.op !== 'syncPending') {
       patchEntry(realPath, { publishing: false, phase: 'failed', lastError: 'unexpected syncPending response' })

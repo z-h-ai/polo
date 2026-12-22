@@ -23,10 +23,49 @@ import { mock } from 'bun:test'
 // writes must ride it (no bypass), so the mock records every dispatch.
 const dispatchCalls: Array<{ path: string; edits: unknown[]; reason: string; origin?: { kind: string; toolUseId?: string } }> = []
 let dispatchOutcome: unknown = { status: 'applied', rev: 'a'.repeat(64), changes: [], notDone: [] }
+// Review R3 #2/#5 seams: the deferred retry's fetch-latest and BOTH publish
+// call sites must ride the pc chain (no bypass), so the mocks record every
+// call and let the tests script the answers.
+const trace: string[] = []
+const fetchCalls: Array<{ assetId?: string; sessionId?: string }> = []
+let fetchOutcome: 'ok' | 'error' | 'needs-confirm' | 'refresh' = 'ok'
+let refreshedBytes: string | null = null
+let refreshTarget: string | null = null
+const publishCalls: Array<{ realPath?: string; baselineChecksumSha256?: string; expectedRevision?: number; reason?: string }> = []
+let publishOutcome: unknown = { status: 'published', assetId: 'as-1', version: 8, revision: 42 }
+
 mock.module('../../file-edit/apply-edits', () => ({
   applyEditsTo: async (request: { path: string; edits: unknown[]; reason: string; origin?: { kind: string; toolUseId?: string } }) => {
     dispatchCalls.push({ path: request.path, edits: request.edits, reason: request.reason, origin: request.origin })
+    trace.push('apply')
     return dispatchOutcome
+  },
+}))
+mock.module('../../project-context/service', () => ({
+  pcFetchProjectFile: async (_deps: unknown, _ctx: unknown, input: { assetId: string; sessionId?: string }) => {
+    fetchCalls.push({ assetId: input.assetId, sessionId: input.sessionId })
+    trace.push('fetch')
+    if (fetchOutcome === 'error') throw Object.assign(new Error('offline'), { code: 'pc_network_unreachable' })
+    if (fetchOutcome === 'needs-confirm') return { needsConfirm: true, sizeBytes: 99_999_999, version: 7, name: 'report.md' }
+    if (fetchOutcome === 'refresh' && refreshedBytes !== null) {
+      // Simulate the fetch chain pulling a NEWER server version into the
+      // registered local copy.
+      const { writeFileSync: w } = require('fs') as typeof import('fs')
+      w(refreshTarget ?? '', refreshedBytes, 'utf-8')
+    }
+    return { path: '/x', version: 7, name: 'report.md', reused: false }
+  },
+}))
+mock.module('../../file-edit/project-sync', () => ({
+  publishProjectFileEdit: async (input: { realPath: string; baselineChecksumSha256?: string; expectedRevision?: number; reason?: string }) => {
+    publishCalls.push({
+      realPath: input.realPath,
+      baselineChecksumSha256: input.baselineChecksumSha256,
+      expectedRevision: input.expectedRevision,
+      reason: input.reason,
+    })
+    if (publishOutcome instanceof Error) throw publishOutcome
+    return publishOutcome
   },
 }))
 
@@ -315,6 +354,68 @@ describe('edit_file_at facade full chain (POO-450 U6)', () => {
     expect(second).not.toBe(first)
   });
 
+  it('R3 #5: an external-location fork under allow-all proceeds WITHOUT a grant (assistant origin + mode decide)', async () => {
+    resetFileEditTurnGrantsForTests()
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    dispatchOutcome = { status: 'applied', rev: 'g'.repeat(64), changes: [], notDone: [] }
+    // ~/Documents classifies as a personal_folder → writeScope `external`
+    // (same verdict shape project-copy-scope.isolated pins). The OLD
+    // preflight judged by a hardcoded `user` origin and mis-blocked here.
+    const { homedir: home } = await import('os')
+    const dir = mkdtempSync(join(home(), 'Documents', '.polo450-forkext-'))
+    const externalFile = join(dir, 'note.md')
+    writeFileSync(externalFile, '# 笔记\n2026\n', 'utf-8')
+    const resolved = realpathSync.native(externalFile)
+    registerFileEditTurnGrant('s-ext', { realPath: resolved, turnGeneration: 5, forkOnWrite: true })
+    const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
+    const facade = createFileEditAtToolFacade({
+      deps,
+      sessionId: 's-ext',
+      workspaceId: 'w1',
+      resolveTurnContext: () => ({ sessionDir: '/tmp/w/grant-suite/session', permissionMode: 'allow-all', projectFilesWritable: true, turnGeneration: 5 }),
+      emitFileEditEvent: (event) => events.fileEdit.push(event as Record<string, unknown>),
+      emitOpenFileInSidebar: () => {},
+    })
+    const outcome = await facade.applyEdits({ file: externalFile, edits: [opFor(externalFile)], scope: 'selection', forkOnWrite: true, toolUseId: 'fe-ext' })
+    // The in-place assistant write needs no grant in allow-all — neither does
+    // the fork preflight. The clone was made and the dispatch hit it.
+    expect(outcome.status).toBe('applied')
+    const forked = (outcome as { forkedPath?: string }).forkedPath
+    if (!forked) throw new Error('the outcome carries no forkedPath')
+    expect(forked).toContain('（助手的版本）')
+    expect(dispatchCalls).toHaveLength(1)
+    expect(dispatchCalls[0]!.path).toBe(forked)
+    expect(events.fileEdit[0]).toMatchObject({ status: 'applied', forkedPath: forked })
+    rmSync(dir, { recursive: true, force: true })
+  });
+
+  it('R3 #5: the same external fork under ask mode still demands the grant (never opened up)', async () => {
+    resetFileEditTurnGrantsForTests()
+    dispatchCalls.length = 0
+    const { homedir: home } = await import('os')
+    const dir = mkdtempSync(join(home(), 'Documents', '.polo450-forkext-ask-'))
+    const externalFile = join(dir, 'note.md')
+    writeFileSync(externalFile, '# 笔记\n', 'utf-8')
+    registerFileEditTurnGrant('s-ext-ask', { realPath: realpathSync.native(externalFile), turnGeneration: 5, forkOnWrite: true })
+    const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
+    const facade = createFileEditAtToolFacade({
+      deps,
+      sessionId: 's-ext-ask',
+      workspaceId: 'w1',
+      resolveTurnContext: () => ({ sessionDir: '/tmp/w/grant-suite/session', permissionMode: 'ask', projectFilesWritable: true, turnGeneration: 5 }),
+      emitFileEditEvent: (event) => events.fileEdit.push(event as Record<string, unknown>),
+      emitOpenFileInSidebar: () => {},
+    })
+    const outcome = await facade.applyEdits({ file: externalFile, edits: [opFor(externalFile)], scope: 'selection', forkOnWrite: true, toolUseId: 'fe-ext-ask' })
+    expect(outcome.status).toBe('blocked')
+    expect((outcome as { reason?: string }).reason).toBe('grant-required')
+    expect(dispatchCalls).toHaveLength(0) // nothing landed, no clone
+    expect(events.fileEdit[0]).toMatchObject({ status: 'blocked', reason: 'grant-required' })
+    rmSync(dir, { recursive: true, force: true })
+  });
+
   it('grant-required maps to blocked(grant-required); failures map honestly', async () => {
     resetDeferredFileEditQueueForTests()
     const file = realFile()
@@ -470,6 +571,75 @@ describe('deferred retry re-checks (POO-450 review P1-6)', () => {
     expect(existsSync(original)).toBe(false)
     void originalBytes
     rmSync(dir, { recursive: true, force: true })
+  });
+
+  it('R3 #2: a project-file retry fetches the LATEST version FIRST (mechanism 6), applies on it, and publishes with the pre-change baseline', async () => {
+    resetDeferredFileEditQueueForTests()
+    resetChangeSetStoreForTests()
+    dispatchCalls.length = 0
+    trace.length = 0
+    fetchCalls.length = 0
+    publishCalls.length = 0
+    fetchOutcome = 'refresh'
+    publishOutcome = { status: 'published', assetId: 'as-1', version: 9, revision: 43 }
+    dispatchOutcome = {
+      status: 'applied',
+      rev: 'e'.repeat(64),
+      changes: [{ id: 'rf:1', anchor: { kind: 'text', line: 2, col: 1 }, before: '2026', after: '2027', op: 'replace-text', locate: { line: 2 } }],
+      notDone: [],
+    }
+    const file = realFile()
+    refreshTarget = file
+    // The bytes the colleague published (what the fetch chain writes into the
+    // local copy BEFORE the queued edit re-applies on top).
+    refreshedBytes = '# 报告\n2026 年度总结\n同事的新段落\n'
+    const entry = retryEntry(file, { project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as-1' } })
+    const outcome = await runDeferredFileEditRetry({ ...retryCtx(), entry } as never)
+    expect(outcome.status).toBe('applied')
+    // The fetch PRECEDED the apply — the stale copy never got edited.
+    expect(trace).toEqual(['fetch', 'apply'])
+    expect(fetchCalls[0]).toMatchObject({ assetId: 'as-1', sessionId: 's-retry' })
+    expect(readFileSync(file, 'utf-8')).toContain('同事的新段落')
+    // The publish rides the PRE-CHANGE sha256 (the freshly fetched bytes —
+    // what the server holds), so the trusted baseline validation passes and
+    // a moved server would turn this into a structured conflict instead of
+    // a silent overwrite.
+    const { createHash } = await import('crypto')
+    const expectedBaseline = createHash('sha256').update(readFileSync(file)).digest('hex')
+    await new Promise((resolve) => setTimeout(resolve, 0)) // the void publish settles
+    expect(publishCalls).toHaveLength(1)
+    expect(publishCalls[0]).toMatchObject({ realPath: file, reason: 'ai-edit' })
+    expect(publishCalls[0]?.baselineChecksumSha256).toBe(expectedBaseline)
+  });
+
+  it('R3 #2: a failed fetch-latest keeps the entry DEFERRED — never an apply on unverified bytes', async () => {
+    resetDeferredFileEditQueueForTests()
+    dispatchCalls.length = 0
+    trace.length = 0
+    fetchOutcome = 'error'
+    const file = realFile()
+    const before = readFileSync(file, 'utf-8')
+    const entry = retryEntry(file, { project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as-1' } })
+    const outcome = await runDeferredFileEditRetry({ ...retryCtx(), entry } as never)
+    expect(outcome.status).toBe('deferred')
+    expect((outcome as { retryAt: number }).retryAt).toBeGreaterThan(Date.now())
+    expect(trace).toEqual(['fetch'])
+    expect(dispatchCalls).toHaveLength(0)
+    expect(readFileSync(file, 'utf-8')).toBe(before)
+    fetchOutcome = 'ok'
+  });
+
+  it('R3 #2: a needs-confirm fetch (>50 MB latest) is a terminal failed — the retry cannot ask', async () => {
+    resetDeferredFileEditQueueForTests()
+    dispatchCalls.length = 0
+    fetchOutcome = 'needs-confirm'
+    const file = realFile()
+    const entry = retryEntry(file, { project: { productSpaceId: 'sp', projectId: 'pj', assetId: 'as-1' } })
+    const outcome = await runDeferredFileEditRetry({ ...retryCtx(), entry } as never)
+    expect(outcome.status).toBe('failed')
+    expect((outcome as { reason?: string }).reason).toBe('needs-confirm')
+    expect(dispatchCalls).toHaveLength(0)
+    fetchOutcome = 'ok'
   });
 });
 

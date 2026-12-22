@@ -327,6 +327,31 @@ describe('POO-450 U10 markdown face: undo, Esc, modes', () => {
     expect(h.prose()?.textContent).toContain('Edited in source.')
   })
 
+  it('R3 #4: a SOURCE-mode save flashes 「已保存」 — the baseline watch no longer judges the settled baseline external', async () => {
+    const h = await mountMarkdownFileEditor()
+    await act(async () => {
+      fireEvent.click(h.view.container.querySelector('[data-testid="markdown-mode-source"]')!)
+    })
+    const edited = '# Notes\n\nEdited in source.\n'
+    await act(async () => {
+      fireEvent.change(h.textarea()!, { target: { value: edited } })
+    })
+    h.clock.advance(1000)
+    expect(h.calls.length).toBe(1)
+    await act(async () => { await settleWritten(h.calls[0]!) })
+
+    // The regression: onSourceChange did not advance lastGoodRef, so the
+    // settled baseline ALWAYS differed from it — the watch treated every
+    // source save as an external change, resynced (clearing the flash) and
+    // re-seeded the textarea. Now the save shows 「已保存」.
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+    expect(registry.getSnapshot(PATH)?.savedFlashVisible).toBe(true)
+    const chip = h.view.container.querySelector('[data-testid="file-editor-save-status"]')
+    expect(chip?.getAttribute('data-save-state')).toBe('saved')
+    // The textarea keeps the user's text — no re-seed jitter.
+    expect(h.textarea()?.value).toBe(edited)
+  })
+
   it('pasting an HTML table downgrades to source and inserts verbatim (文件不被改坏)', async () => {
     const h = await mountMarkdownFileEditor()
     const rawTable = '<table><tr><td>cell A</td><td>cell B</td></tr></table>'

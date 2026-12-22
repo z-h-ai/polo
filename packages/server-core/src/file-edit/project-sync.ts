@@ -42,6 +42,17 @@ export interface PublishProjectFileEditInput {
   assetId: string
   /** The revision the editor last saw; absent publishes without CAS. */
   expectedRevision?: number
+  /**
+   * Review R3 #2: the sha256 of the bytes this change was applied ON TOP OF —
+   * the caller's pre-change knowledge (the tool facade hashes the target
+   * before the apply; the renderer passes the server checksum it last saw /
+   * the registry baseline). When no CAS revision rides along, the publish
+   * validates the server's CURRENT checksum against it: a mismatch means a
+   * colleague published newer bytes and this upload would silently replace
+   * them → structured `conflict`, journal entry kept for the three-option
+   * card. WITHOUT a baseline the publish fails closed (never blind).
+   */
+  baselineChecksumSha256?: string
   reason: 'self-save' | 'ai-edit' | 'undo' | 'restore' | 'merge' | 'revert'
 }
 
@@ -97,6 +108,7 @@ export async function publishProjectFileEdit(
     projectId: input.projectId,
     assetId: input.assetId,
     ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
+    ...(input.baselineChecksumSha256 !== undefined ? { baselineChecksumSha256: input.baselineChecksumSha256 } : {}),
     // Review P1-7: the entry carries the workspace so a journal-wide flush
     // (before-quit, startup 补传) can build a ctx that RESOLVES the
     // workspace — the old null-workspace ctx failed every entry forever.
@@ -108,13 +120,19 @@ export async function publishProjectFileEdit(
     reason: input.reason,
   })
 
-  // Review P1-6: a publish WITHOUT a CAS token is never sent blind —
-  // pcUploadFile rejects expectedRevision 0 outright, and the upload would
-  // clobber whoever published in between. Resolve the CURRENT revision
-  // first; when it cannot be resolved, fail to `retry` (the journal entry
-  // stays) instead of publishing without CAS.
+  // Review P1-6 + R3 #2: a publish WITHOUT a CAS token is never sent blind —
+  // pcUploadFile rejects expectedRevision 0 outright. The old fallback
+  // resolved the CURRENT revision and used it as `expectedRevision`, which
+  // made the comparison vacuous (a stale local copy published straight over
+  // a colleague's newer version). Now the caller's PRE-CHANGE checksum is
+  // validated against the server's CURRENT checksum first: a mismatch is a
+  // structured `conflict` (the journal entry stays for the three-option
+  // card), and WITHOUT a baseline the publish fails closed to `retry`.
   let expectedRevision = input.expectedRevision
   if (expectedRevision === undefined) {
+    if (typeof input.baselineChecksumSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(input.baselineChecksumSha256)) {
+      return { status: 'retry', reason: 'unavailable', detail: 'no baseline checksum — publish would be blind' }
+    }
     try {
       const assetResult = await pcGetAsset(publish.deps, publish.ctx, {
         workspaceId: publish.ctx.workspaceId ?? '',
@@ -122,7 +140,21 @@ export async function publishProjectFileEdit(
         projectId: input.projectId,
         assetId: input.assetId,
       })
-      const revision = (assetResult as { asset?: { revision?: unknown } } | null)?.asset?.revision
+      const asset = (assetResult as { asset?: { revision?: unknown; current?: { checksumSha256?: unknown } } } | null)?.asset
+      const revision = asset?.revision
+      const serverChecksum = typeof asset?.current?.checksumSha256 === 'string' ? asset.current.checksumSha256 : null
+      if (serverChecksum === null) {
+        // Cannot verify what the server holds — sending would be blind.
+        return { status: 'retry', reason: 'unavailable', detail: 'asset checksum unavailable — publish would be blind' }
+      }
+      if (serverChecksum !== input.baselineChecksumSha256) {
+        // The server moved past the bytes this change was applied on. The
+        // journal entry STAYS — the renderer's three-option card owns the
+        // decision (合并我的修改 / 用新版本 / 看看差别).
+        markPendingUploadAttempt(journalEntry.id, `baseline mismatch — server holds ${serverChecksum.slice(0, 12)}…, change was applied on ${input.baselineChecksumSha256.slice(0, 12)}…`)
+        const currentRevision = typeof revision === 'number' && Number.isInteger(revision) && revision >= 1 ? revision : undefined
+        return { status: 'conflict', ...(currentRevision !== undefined ? { currentRevision } : {}) }
+      }
       if (typeof revision === 'number' && Number.isInteger(revision) && revision >= 1) {
         expectedRevision = revision
       }
@@ -227,6 +259,7 @@ export async function syncPendingUploads(
       projectId: entry.projectId,
       assetId: entry.assetId,
       ...(entry.expectedRevision !== undefined ? { expectedRevision: entry.expectedRevision } : {}),
+      ...(entry.baselineChecksumSha256 !== undefined ? { baselineChecksumSha256: entry.baselineChecksumSha256 } : {}),
       reason: entry.reason,
     }, { deps: publish.deps, ctx: entryCtx })
     if (result.status === 'conflict') {

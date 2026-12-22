@@ -585,13 +585,27 @@ export function readHistoryEntry(path: string, id: string): FileHistoryReadResul
 /* grants                                                              */
 /* ------------------------------------------------------------------ */
 
-export async function checkWriteGrantFor(path: string, ctx: WritePipelineContext, sessionId?: string): Promise<FileWriteGrantCheckResult> {
+export async function checkWriteGrantFor(
+  path: string,
+  ctx: WritePipelineContext,
+  sessionId?: string,
+  /**
+   * Review R3 #5: whose write this pre-check answers. The fork preflight
+   * (U6) passes the assistant origin so the session's MODE decides
+   * (`allow-all` exempts, `ask` requires) — a hardcoded `user` origin would
+   * block an external-location fork that the actual assistant write would
+   * have landed without any grant. The renderer's writeGrant check keeps
+   * the default (user writes always need a grant for external locations).
+   */
+  origin: import('@polo-ai/shared/protocol').FileEditOrigin = { kind: 'user' },
+): Promise<FileWriteGrantCheckResult> {
   const resolved = await resolveForRead(path, ctx)
   if (!resolved.ok) return { required: false, granted: false, writeScope: 'blocked' }
   const grant = checkWriteGrant({
     realPath: resolved.resolved.realPath,
     writeScope: resolved.resolved.scope.scope,
-    origin: { kind: 'user' },
+    origin,
+    sessionPermissionMode: ctx.sessionPermissionMode,
     sessionId: sessionId ?? ctx.sessionId,
     workspaceId: ctx.workspaceId ?? undefined,
   })

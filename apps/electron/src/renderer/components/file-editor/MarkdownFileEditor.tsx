@@ -385,7 +385,14 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
 
   const onSourceChange = useCallback((event: React.ChangeEvent<HTMLTextAreaElement>) => {
     userEditedSinceSeedRef.current = true
+    // Review R3 #4: the source face's good content FOLLOWS the typed text
+    // (a textarea stores markdown verbatim — no canonicalization guard
+    // applies). Without this the post-save baseline always differed from
+    // `lastGoodRef`, so EVERY source-mode save was judged an external
+    // change: the baseline watch resynced (clearing the 「已保存」 flash)
+    // and re-seeded the textarea.
     setSourceDraft(event.target.value)
+    lastGoodRef.current = event.target.value
     setContent(event.target.value)
   }, [setContent])
 

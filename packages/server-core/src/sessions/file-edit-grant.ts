@@ -27,7 +27,8 @@
  * Every expected outcome is a STRUCTURED return, never a throw with details.
  */
 
-import { copyFileSync, existsSync, realpathSync, statSync } from 'fs'
+import { createHash } from 'crypto'
+import { copyFileSync, existsSync, readFileSync, realpathSync, statSync } from 'fs'
 import { basename, dirname, extname, join } from 'path'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
@@ -47,6 +48,7 @@ import { applyEditsTo } from '../file-edit/apply-edits'
 import { DEFERRED_FILE_EDIT_LIMITS, enqueueDeferredFileEdit, type DeferredFileEditEntry } from '../file-edit/deferred-queue'
 import { recordChangeSet } from '../file-edit/change-set-store'
 import { publishProjectFileEdit } from '../file-edit/project-sync'
+import { pcFetchProjectFile } from '../project-context/service'
 import { checkWriteGrantFor, describeFile, type WritePipelineContext } from '../file-edit/write-pipeline'
 import type { RequestContext } from '../transport/types'
 import type { PermissionMode } from '@polo-ai/shared/agent/mode-types'
@@ -265,6 +267,35 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
     }
   }
 
+  // Review R3 #2 (mechanism 6 verbatim): the deferred retry for a PROJECT
+  // file pulls the LATEST server version into the local copy FIRST —
+  // applying the queued edit on a stale copy would silently replace a
+  // colleague's newer version once the publish went through. The pcFetch
+  // chain refreshes the registered local copy in place (same-version
+  // fetches reuse it untouched). A fetch failure keeps the entry queued
+  // for the next tick — never an in-place apply on unverified bytes.
+  if (entry.project) {
+    try {
+      const fetched = await pcFetchProjectFile(input.deps, input.requestContext, {
+        workspaceId: entry.workspaceId,
+        productSpaceId: entry.project.productSpaceId,
+        projectId: entry.project.projectId,
+        ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+        assetId: entry.project.assetId,
+      })
+      if ('needsConfirm' in fetched) {
+        // The latest version exceeds the size a background retry may pull —
+        // nobody is there to confirm. Terminal and honest, never an apply on
+        // the stale bytes.
+        input.logger?.warn?.('[file-edit] deferred retry fetch-latest needs confirm (>50 MB); giving up')
+        return { status: 'failed', reason: 'needs-confirm', detail: 'the latest version needs a size confirmation the retry cannot ask for' }
+      }
+    } catch (error) {
+      input.logger?.warn?.('[file-edit] deferred retry fetch-latest failed; keeping the entry queued:', error instanceof Error ? error.message : String(error))
+      return { status: 'deferred', retryAt: Date.now() + DEFERRED_FILE_EDIT_LIMITS.retryIntervalMs }
+    }
+  }
+
   // ⑤ forkOnWrite at RETRY time (review P1-6): the queue entry pointed at
   // the ORIGINAL file (deferred on a lease hit, before any clone) — the
   // clone happens now, once, and the original stays untouched. A clone
@@ -285,6 +316,20 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
         input.logger?.warn?.('[file-edit] deferred fork clone failed:', error instanceof Error ? error.message : String(error))
         return { status: 'failed', reason: 'fork-failed', detail: error instanceof Error ? error.message : String(error) }
       }
+    }
+  }
+
+  // Review R3 #2: the publish baseline — the target bytes BEFORE the queued
+  // edit lands. After the fetch-latest above these ARE the server's current
+  // bytes, so the no-CAS publish validates cleanly; a moved server turns the
+  // publish into a structured conflict instead of a silent overwrite.
+  let baselineChecksumSha256: string | undefined
+  if (entry.project) {
+    try {
+      baselineChecksumSha256 = createHash('sha256').update(readFileSync(targetPath)).digest('hex')
+    } catch {
+      // Unreadable → the apply below fails anyway; the publish then fails
+      // closed (no baseline → never blind).
     }
   }
 
@@ -315,6 +360,7 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
         productSpaceId: entry.project.productSpaceId,
         projectId: entry.project.projectId,
         assetId: entry.project.assetId,
+        ...(baselineChecksumSha256 !== undefined ? { baselineChecksumSha256 } : {}),
         reason: 'ai-edit',
       }, { deps: input.deps, ctx: input.requestContext }).catch(() => {
         // The journal entry stays (enqueuePendingUpload inside publish);
@@ -598,7 +644,10 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
           return outcome
         }
         if (described.writeScope === 'external') {
-          const grantState = await checkWriteGrantFor(realPath, toolCtx)
+          // Review R3 #5: judge by the ASSISTANT origin + the session's mode —
+          // the hardcoded user origin mis-blocked an external fork in
+          // allow-all mode (the in-place assistant write needs no grant there).
+          const grantState = await checkWriteGrantFor(realPath, toolCtx, sessionId, { kind: 'assistant' })
           if (grantState.required && !grantState.granted) {
             const outcome: FileEditAtOutcome = { status: 'blocked', reason: 'grant-required', detail: 'the file is outside the session territory and needs the user\'s location approval' }
             emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'blocked', reason: 'grant-required', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
@@ -616,6 +665,21 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
           const outcome: FileEditAtOutcome = { status: 'failed', reason: 'fork-failed', detail: error instanceof Error ? error.message : String(error) }
           emitFileEditEvent({ toolUseId: req.toolUseId, path: realPath, status: 'failed', reason: 'fork-failed', ...(req.note !== undefined ? { note: req.note } : {}), ...(req.needsReply !== undefined ? { needsReply: req.needsReply } : {}) })
           return outcome
+        }
+      }
+
+      // Review R3 #2: the publish baseline — the target bytes BEFORE the
+      // assistant's change lands. The no-CAS publish (ai-edit) validates the
+      // server's current checksum against it: a stale local copy turns the
+      // publish into a structured conflict (three-option) instead of
+      // silently replacing a colleague's newer version.
+      let baselineChecksumSha256: string | undefined
+      if (grant.project) {
+        try {
+          baselineChecksumSha256 = createHash('sha256').update(readFileSync(targetPath)).digest('hex')
+        } catch {
+          // Unreadable → the apply below fails anyway; the publish then
+          // fails closed (no baseline → never blind).
         }
       }
 
@@ -668,6 +732,7 @@ export function createFileEditAtToolFacade(input: FileEditAtToolFacadeInput): Fi
             productSpaceId: grant.project.productSpaceId,
             projectId: grant.project.projectId,
             assetId: grant.project.assetId,
+            ...(baselineChecksumSha256 !== undefined ? { baselineChecksumSha256 } : {}),
             reason: 'ai-edit',
           }, { deps, ctx: facadeRequestContext(workspaceId) }).then((published) => {
             if (published.status === 'conflict') {

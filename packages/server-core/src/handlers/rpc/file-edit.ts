@@ -66,6 +66,7 @@ async function dispatchSyncPending(
       projectId: request.projectId,
       assetId: request.assetId,
       ...(request.expectedRevision !== undefined ? { expectedRevision: request.expectedRevision } : {}),
+      ...(request.baselineChecksumSha256 !== undefined ? { baselineChecksumSha256: request.baselineChecksumSha256 } : {}),
       reason: 'self-save',
     }, publish)
     if (result.status === 'retry') {

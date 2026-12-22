@@ -723,6 +723,14 @@ export function notifyForkOpenRequest(event: { sessionId?: string; path: string 
  * U9: mark change records undone after a successful undo batch (the quiet
  * marker's N and every panel read the same registry truth). `rev` adopts the
  * post-undo file rev so a FOLLOW-UP undo validates correctly.
+ *
+ * Review R3 #3 (the round-B "adopt only when clean" invariant's second gap):
+ * the rev is adopted ONLY while the face holds NO unwritten changes. A dirty
+ * face skipped the undo's resync (gated on clean there too) — adopting the
+ * new rev anyway would let the NEXT self-save's CAS pass and write the
+ * undone content right back while the records say "已撤销". Keeping the
+ * stale rev makes that save answer `conflict` instead (冲突绝不静默覆盖).
+ * Office entries carry no pendingContent, so the gate stays open for them.
  */
 export function markChangeRecordsUndone(realPath: string, recordIds: readonly string[], rev?: string): void {
   const entry = entries.get(realPath)
@@ -735,10 +743,11 @@ export function markChangeRecordsUndone(realPath: string, recordIds: readonly st
     changed = true
     return { ...set, undoneIds: [...set.undoneIds, ...hits.map((record) => record.id)] }
   })
-  if (!changed && !rev) return
+  const adoptRev = rev !== undefined && !hasUnwrittenChanges(entry.lastWrittenContent, entry.pendingContent)
+  if (!changed && !adoptRev) return
   patchEntry(realPath, {
     ...(changed ? { changeSets: nextSets } : {}),
-    ...(rev ? { lastWrittenRev: rev, initialRev: rev } : {}),
+    ...(adoptRev ? { lastWrittenRev: rev, initialRev: rev } : {}),
   })
 }
 

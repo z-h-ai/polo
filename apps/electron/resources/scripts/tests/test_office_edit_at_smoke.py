@@ -122,6 +122,7 @@ def make_xlsx(path: Path) -> None:
     ws["B1"] = "old value"
     ws["A2"] = "Target 2026"
     ws["B2"] = 10
+    ws["C2"] = True  # boolean cell for the set-value undo-fidelity smoke
     ws["A3"] = "Total formula"
     ws["B3"] = "=SUM(B2:B2)"
     red = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
@@ -293,6 +294,44 @@ class OfficeEditAtSmokeTests(unittest.TestCase):
         self.assertTrue(any("chart" in n for n in sha_by_part(out)), "chart part preserved")
         with zipfile.ZipFile(out) as zf:
             self.assertIn('fullCalcOnLoad="1"', zf.read("xl/workbook.xml").decode("utf-8"))
+
+    def test_xlsx_set_value_undo_fidelity(self) -> None:
+        """数字格与布尔格撤销后类型与原值一致 (review R3 #1): valueBefore
+        must carry the ORIGINAL typed value — not the value being written —
+        and replaying the inverse op restores both value and type."""
+        out1 = self.dir / "xlsx-undo-step1.xlsx"
+        result = self.run_engine(
+            self.xlsx,
+            [
+                {"anchor": {"kind": "xlsx", "sheetName": "Sheet1", "range": "B2"}, "set": {"value": 12.5}},
+                {"anchor": {"kind": "xlsx", "sheetName": "Sheet1", "range": "C2"}, "set": {"value": False}},
+            ],
+            out1,
+        )
+        self.assertEqual(len(result["changes"]), 2)
+        by_cell = {c["locate"]["cell"]: c for c in result["changes"]}
+        self.assertEqual(by_cell["B2"]["valueBefore"], 10, "numeric original recorded, not the new value")
+        self.assertIs(by_cell["C2"]["valueBefore"], True, "boolean original recorded, not the new value")
+
+        # Replay the inverse ops (as ai-change-model.inverseOf would) and
+        # check the restored cells keep their original type.
+        out2 = self.dir / "xlsx-undo-step2.xlsx"
+        undo = self.run_engine(
+            out1,
+            [
+                {"anchor": {"kind": "xlsx", "sheetName": "Sheet1", "range": "B2"}, "set": {"value": by_cell["B2"]["valueBefore"]}},
+                {"anchor": {"kind": "xlsx", "sheetName": "Sheet1", "range": "C2"}, "set": {"value": by_cell["C2"]["valueBefore"]}},
+            ],
+            out2,
+        )
+        self.assertEqual(len(undo["changes"]), 2)
+        from openpyxl import load_workbook
+
+        ws = load_workbook(str(out2))["Sheet1"]
+        self.assertIsInstance(ws["B2"].value, int)
+        self.assertEqual(ws["B2"].value, 10)
+        self.assertIsInstance(ws["C2"].value, bool)
+        self.assertIs(ws["C2"].value, True)
 
     def test_xlsx_anchor_miss_writes_no_file(self) -> None:
         out = self.dir / "xlsx-miss.xlsx"

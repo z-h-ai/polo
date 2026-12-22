@@ -288,6 +288,14 @@ export const FileEditRequestSchema = z.discriminatedUnion('op', [
     assetId: z.string().min(1).max(128).optional(),
     /** The pc revision the caller last saw — the CAS token (409 → three-option). */
     expectedRevision: z.number().int().min(1).optional(),
+    /**
+     * Review R3 #2: the sha256 of the bytes the change was applied ON TOP OF
+     * (the sync store's last-known server checksum / the registry baseline).
+     * Without a CAS revision the trusted publish validates the server's
+     * CURRENT checksum against it — mismatch → conflict (three-option),
+     * absent → the publish fails closed (never blind).
+     */
+    baselineChecksumSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   }).strict(),
 ])
 export type FileEditRequest = z.output<typeof FileEditRequestSchema>

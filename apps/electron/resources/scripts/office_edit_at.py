@@ -819,6 +819,28 @@ class XlsxPackage:
             return "".join((t.text or "") for t in cell.findall(f"{{{SS_NS}}}is/{{{SS_NS}}}t"))
         return cell.findtext(f"{{{SS_NS}}}v") or ""
 
+    def cell_value(self, cell: etree._Element) -> Any:
+        """Typed cell value for undo fidelity: `t="b"` → bool, `t="s"` /
+        `t="inlineStr"` → str, otherwise numeric (raw string as a last
+        resort). None when the cell carries no `<v>` (empty / style-only).
+        Must be read BEFORE the cell's children are cleared."""
+        cell_type = cell.get("t")
+        if cell_type == "b":
+            return (cell.findtext(f"{{{SS_NS}}}v") or "0").strip().lower() in ("1", "true")
+        if cell_type in ("s", "inlineStr"):
+            return self.cell_text(cell)
+        raw = cell.findtext(f"{{{SS_NS}}}v")
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+        try:
+            return float(raw)
+        except ValueError:
+            return raw
+
     @staticmethod
     def is_formula_cell(cell: etree._Element) -> bool:
         return cell.find(f"{{{SS_NS}}}f") is not None
@@ -1005,6 +1027,10 @@ def _xlsx_set_value(
     outcome: EngineOutcome,
 ) -> None:
     before = pkg.cell_text(cell) if cell is not None else ""
+    # Read the ORIGINAL typed value now — the loop below clears the cell's
+    # children, after which the old type is unrecoverable (`before` is only
+    # a display string).
+    value_before = pkg.cell_value(cell) if cell is not None else None
     target = cell if cell is not None else pkg.ensure_cell(sheet_root, ref)
     for child in list(target):
         target.remove(child)
@@ -1037,7 +1063,7 @@ def _xlsx_set_value(
             after=after,
             op="set-value",
             locate={"sheetName": sheet_name, "cell": ref},
-            value_before=value,
+            value_before=value_before,
         )
     )
 

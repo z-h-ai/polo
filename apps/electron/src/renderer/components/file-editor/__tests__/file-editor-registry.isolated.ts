@@ -259,6 +259,33 @@ describe('POO-450 U7 registry: subscriptions', () => {
 })
 
 describe('POO-450 review B: stale-overwrite guard + queue consumption + session binding', () => {
+  it('R3 #3: a dirty face keeps the STALE rev after a checklist undo — the follow-up self-save conflicts instead of overwriting', () => {
+    // The checklist undo lands on disk (post-undo rev ccc…) while the face
+    // holds unwritten edits (its resync was skipped as dirty). Adopting the
+    // post-undo rev here would make the NEXT self-save's CAS PASS and write
+    // the undone content right back while the records say 已撤销.
+    registry.markLoaded(PATH, { content: 'v1', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    registry.queueFileEditResult(appliedEvent()) // change set with record r1
+    registry.setPendingContent(PATH, 'my draft') // dirty
+    registry.markChangeRecordsUndone(PATH, ['r1'], 'c'.repeat(64))
+
+    // The undo MARKS landed (the quiet marker's N and the panel read them).
+    expect(registry.getSnapshot(PATH)?.changeSets[0]?.undoneIds).toEqual(['r1'])
+    // …but the rev stays STALE: the follow-up self-save writes with this
+    // baseRev, misses against the post-undo disk bytes and answers
+    // `conflict` (the same-baseRev race is pinned in write-pipeline.isolated).
+    expect(registry.getWriteMeta(PATH).baseRev).toBe('a'.repeat(64))
+
+    // Clean face → the post-undo rev IS adopted (a follow-up undo validates
+    // against the post-edit bytes). Office entries carry no pendingContent
+    // and stay on the clean path.
+    registry.__resetForTests()
+    registry.markLoaded(PATH, { content: 'v1', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
+    registry.queueFileEditResult(appliedEvent())
+    registry.markChangeRecordsUndone(PATH, ['r1'], 'c'.repeat(64))
+    expect(registry.getWriteMeta(PATH).baseRev).toBe('c'.repeat(64))
+  })
+
   it('P1-8: an applied event adopts the event rev ONLY while the editor is clean', () => {
     registry.markLoaded(PATH, { content: 'v1', rev: 'a'.repeat(64), eol: 'lf', bom: false, describe: null })
 
